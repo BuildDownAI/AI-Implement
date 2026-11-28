@@ -897,7 +897,9 @@ describe("projects page agents tab", () => {
     expect(field(m.doc, "value", "review", "fallbackModel").value).toBe(value);
     expect(preview(m.doc, "review", "fallbackModel")).toContain(value);
     for (const stage of ["planning", "implementation", "review"]) {
-      expect(field(m.doc, "value", stage, "fallbackModel").parentElement!.textContent).toContain("Used for the rest of the run after this stage's model reports it is at capacity.");
+      expect(field(m.doc, "value", stage, "fallbackModel").parentElement!.textContent).toContain(
+        "Without a fallback account: used for the rest of the run after this stage's model reports it is at capacity. With a fallback account: runs on that account, as the first fallback and as row 2 of the A/B test.",
+      );
     }
     const mode = field(m.doc, "mode", "review", "fallbackModel");
     mode.value = "inherit";
@@ -906,6 +908,68 @@ describe("projects page agents tab", () => {
     expect(m.doc.querySelector("#md-agents-stages img")).toBeNull();
     await m.win.saveAgentConfig();
     expect(puts(m)[0].body).toEqual({ stages: { review: { fallbackModel: null } } });
+  });
+
+  it("shows the fallback account row only on implementation, below fallback model", async () => {
+    const fallback = account({ profileId: "acct-fallback", identity: "Fallback <img src=x onerror=alert(1)>" });
+    const m = mountAgents({ accounts: [account(), fallback] });
+    await open(m);
+    for (const stage of ["planning", "review"]) {
+      expect(field(m.doc, "mode", stage, "fallbackAccountProfileId")).toBeNull();
+    }
+    const implementation = m.doc.querySelector<HTMLElement>('[data-ag-mode][data-stage="implementation"][data-field="fallbackAccountProfileId"]')!;
+    const fallbackModel = m.doc.querySelector<HTMLElement>('[data-ag-mode][data-stage="implementation"][data-field="fallbackModel"]')!;
+    expect(implementation.closest("div")!.previousElementSibling).toBe(fallbackModel.closest("div"));
+    expect(implementation.closest("div")!.parentElement!.textContent).toContain("Fallback account profile");
+    expect(m.doc.querySelector("#md-agents-stages img")).toBeNull();
+    expect(m.doc.querySelector('[data-ag-preview="implementation.fallbackAccountProfileId"]')!.textContent).toContain("not set");
+    for (const stage of ["planning", "implementation", "review"]) {
+      expect(field(m.doc, "value", stage, "fallbackModel").parentElement!.textContent).toContain(
+        "Without a fallback account: used for the rest of the run after this stage's model reports it is at capacity. With a fallback account: runs on that account, as the first fallback and as row 2 of the A/B test.",
+      );
+    }
+  });
+
+  it("offers cross-provider fallback accounts and saves the implementation row", async () => {
+    const claudeFallback = account({ profileId: "claude-fallback", identity: "Claude fallback", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" });
+    const m = mountAgents({ accounts: [account(), claudeFallback] });
+    await open(m);
+    const mode = field(m.doc, "mode", "implementation", "fallbackAccountProfileId");
+    mode.value = "override";
+    fire(m.doc, mode);
+    const select = field(m.doc, "value", "implementation", "fallbackAccountProfileId");
+    expect([...select.options].map((o) => o.value)).toEqual(["", "acct-1", "claude-fallback"]);
+    select.value = "claude-fallback";
+    fire(m.doc, select);
+    const fallbackMode = field(m.doc, "mode", "implementation", "fallbackModel");
+    fallbackMode.value = "override";
+    fire(m.doc, fallbackMode);
+    const fallbackModel = field(m.doc, "value", "implementation", "fallbackModel");
+    fallbackModel.value = "claude-fallback-model";
+    fallbackModel.dispatchEvent(new m.doc.defaultView!.Event("input", { bubbles: true }));
+    await m.win.saveAgentConfig();
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: {
+      fallbackModel: "claude-fallback-model", fallbackAccountProfileId: "claude-fallback",
+    } } });
+  });
+
+  it("loads and clears a stored fallback account with Save agent settings", async () => {
+    const value = "claude-fallback";
+    const identity = '"<img src=x onerror="alert(1)">';
+    const m = mountAgents({
+      accounts: [account(), account({ profileId: value, identity, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" })],
+      stored: { stages: { implementation: { fallbackAccountProfileId: value, fallbackModel: "m" } } },
+    });
+    await open(m);
+    expect(field(m.doc, "value", "implementation", "fallbackAccountProfileId").value).toBe(value);
+    expect(field(m.doc, "value", "implementation", "fallbackAccountProfileId").textContent).toContain(identity);
+    expect(preview(m.doc, "implementation", "fallbackAccountProfileId")).toContain(value);
+    expect(m.doc.querySelector("#md-agents-stages img")).toBeNull();
+    const mode = field(m.doc, "mode", "implementation", "fallbackAccountProfileId");
+    mode.value = "inherit";
+    fire(m.doc, mode);
+    await m.win.saveAgentConfig();
+    expect(puts(m)[0].body).toEqual({ stages: { implementation: { fallbackAccountProfileId: null } } });
   });
 
   it("saves only the trimmed fallback override and retains refused drafts safely", async () => {

@@ -882,8 +882,11 @@ export const projectsScript = `
 
   // ---- Agents tab: mode and inherited stage settings (AII-968) ----
   var AG_STAGES = ['planning', 'implementation', 'review'];
-  var AG_FIELDS = ['agent', 'provider', 'model', 'fallbackModel', 'accountProfileId', 'invocationTimeoutMs'];
-  var AG_LABELS = { agent: 'Agent', provider: 'Provider', model: 'Model', fallbackModel: 'Fallback model', accountProfileId: 'Account profile', invocationTimeoutMs: 'Invocation timeout (ms)' };
+  var AG_FIELDS = ['agent', 'provider', 'model', 'fallbackModel', 'fallbackAccountProfileId', 'accountProfileId', 'invocationTimeoutMs'];
+  var AG_LABELS = { agent: 'Agent', provider: 'Provider', model: 'Model', fallbackModel: 'Fallback model', fallbackAccountProfileId: 'Fallback account profile', accountProfileId: 'Account profile', invocationTimeoutMs: 'Invocation timeout (ms)' };
+  function agFields(stage) {
+    return stage === 'implementation' ? AG_FIELDS : AG_FIELDS.filter(function (field) { return field !== 'fallbackAccountProfileId'; });
+  }
   var AG_ERRORS = {
     resolution_failed: 'These settings do not resolve to a usable configuration. Check that every stage has an agent, provider, model, profile and timeout.',
     readiness_unavailable: 'Readiness could not be checked right now. Nothing was changed; try again later.',
@@ -927,6 +930,10 @@ export const projectsScript = `
     });
   }
 
+  function agFallbackProfiles() {
+    return agentState.accounts.filter(function (a) { return a.profileStatus === 'active'; });
+  }
+
   function agStageProblem(stage) {
     var profile = agEffective(stage, 'accountProfileId').value;
     if (profile === undefined) return 'No account profile is selected for ' + stage + '.';
@@ -950,12 +957,15 @@ export const projectsScript = `
         return '<option value="' + window.escAttr(o) + '"' + (shown === o ? ' selected' : '') + '>' + window.esc(o) + '</option>';
       }).join('') + '</select>';
     }
-    if (field === 'accountProfileId') {
-      var eligible = agEligibleProfiles(stage);
+    if (field === 'accountProfileId' || field === 'fallbackAccountProfileId') {
+      var eligible = field === 'fallbackAccountProfileId' ? agFallbackProfiles() : agEligibleProfiles(stage);
       var html = '<select class="select"' + attrs + '><option value=""></option>';
       html += eligible.map(function (a) {
         return '<option value="' + window.escAttr(a.profileId) + '"' + (String(d.value) === a.profileId ? ' selected' : '') + '>' + window.esc(a.identity + ' (' + a.profileId + ')') + '</option>';
       }).join('');
+      if (d.value !== '' && !eligible.some(function (a) { return a.profileId === d.value; })) {
+        html += '<option value="' + window.escAttr(agText(d.value)) + '" selected>' + window.esc(agText(d.value)) + '</option>';
+      }
       return html + '</select>';
     }
     return '<input class="input mono"' + (field === 'invocationTimeoutMs' ? ' inputmode="numeric"' : '') + attrs + ' value="' + window.escAttr(agText(d.value)) + '">';
@@ -983,14 +993,14 @@ export const projectsScript = `
     document.getElementById('md-agents-mode').textContent = 'Mode: ' + agentState.mode + '. An admin changes it with the tool set_project_agent_mode.';
     agRenderProfiles();
     document.getElementById('md-agents-stages').innerHTML = AG_STAGES.map(function (stage) {
-      var rows = AG_FIELDS.map(function (field) {
+      var rows = agFields(stage).map(function (field) {
         var d = agDraft(stage, field);
         var sel = '<select class="select" data-ag-mode data-stage="' + window.escAttr(stage) + '" data-field="' + window.escAttr(field) + '" aria-label="' + window.escAttr(AG_LABELS[field] + ' mode for ' + stage) + '">'
           + '<option value="inherit"' + (d.mode === 'inherit' ? ' selected' : '') + '>Inherit</option>'
           + '<option value="override"' + (d.mode === 'override' ? ' selected' : '') + '>Override</option></select>';
         return '<div style="display:grid;grid-template-columns:150px 110px 1fr;gap:8px;align-items:center;margin-bottom:6px">'
           + '<label class="field-label" style="margin:0">' + window.esc(AG_LABELS[field]) + '</label>' + sel
-          + '<div>' + agValueControl(stage, field) + (field === 'fallbackModel' ? '<div class="field-hint">Used for the rest of the run after this stage&#39;s model reports it is at capacity.</div>' : '') + '<div class="field-hint" data-ag-preview="' + window.escAttr(stage + '.' + field) + '">' + window.esc(agPreviewText(stage, field)) + '</div></div></div>';
+          + '<div>' + agValueControl(stage, field) + (field === 'fallbackModel' ? '<div class="field-hint">Without a fallback account: used for the rest of the run after this stage&#39;s model reports it is at capacity. With a fallback account: runs on that account, as the first fallback and as row 2 of the A/B test.</div>' : '') + '<div class="field-hint" data-ag-preview="' + window.escAttr(stage + '.' + field) + '">' + window.esc(agPreviewText(stage, field)) + '</div></div></div>';
       }).join('');
       if (stage === 'implementation') rows += '<label><input type="checkbox" id="md-agents-ab-test"' + (agentState.abTest ? ' checked' : '') + '> A/B test: divide issues between row 1 and row 2 of the account list</label><div class="field-hint">When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.</div>';
       var problem = agStageProblem(stage);
@@ -1001,9 +1011,10 @@ export const projectsScript = `
 
   function agUpdatePreviews() {
     for (var i = 0; i < AG_STAGES.length; i++) {
-      for (var j = 0; j < AG_FIELDS.length; j++) {
-        var el = document.querySelector('[data-ag-preview="' + AG_STAGES[i] + '.' + AG_FIELDS[j] + '"]');
-        if (el) el.textContent = agPreviewText(AG_STAGES[i], AG_FIELDS[j]);
+      var fields = agFields(AG_STAGES[i]);
+      for (var j = 0; j < fields.length; j++) {
+        var el = document.querySelector('[data-ag-preview="' + AG_STAGES[i] + '.' + fields[j] + '"]');
+        if (el) el.textContent = agPreviewText(AG_STAGES[i], fields[j]);
       }
     }
   }
@@ -1015,7 +1026,7 @@ export const projectsScript = `
     agentState.abTest = !!(stored.implementation && stored.implementation.abTest);
     AG_STAGES.forEach(function (stage) {
       agentState.draft[stage] = {};
-      AG_FIELDS.forEach(function (field) {
+      agFields(stage).forEach(function (field) {
         var v = agStoredValue(stage, field);
         agentState.draft[stage][field] = v === undefined ? { mode: 'inherit', value: '' } : { mode: 'override', value: v };
       });
@@ -1065,7 +1076,7 @@ export const projectsScript = `
     var body = {};
     var stages = {};
     AG_STAGES.forEach(function (stage) {
-      AG_FIELDS.forEach(function (field) {
+      agFields(stage).forEach(function (field) {
         var d = agDraft(stage, field);
         var stored = agStoredValue(stage, field);
         var next;
@@ -1090,15 +1101,16 @@ export const projectsScript = `
 
   function agOverrideProblem() {
     for (var i = 0; i < AG_STAGES.length; i++) {
-      for (var j = 0; j < AG_FIELDS.length; j++) {
-        var d = agDraft(AG_STAGES[i], AG_FIELDS[j]);
+      var fields = agFields(AG_STAGES[i]);
+      for (var j = 0; j < fields.length; j++) {
+        var d = agDraft(AG_STAGES[i], fields[j]);
         if (d.mode !== 'override') continue;
         var raw = String(d.value == null ? '' : d.value).trim();
-        if (AG_FIELDS[j] === 'invocationTimeoutMs') {
+        if (fields[j] === 'invocationTimeoutMs') {
           var n = Number(raw);
-          if (!raw || !Number.isInteger(n) || n <= 0) return AG_STAGES[i] + ': ' + AG_LABELS[AG_FIELDS[j]] + ' must be a positive whole number, or switch it to Inherit.';
+          if (!raw || !Number.isInteger(n) || n <= 0) return AG_STAGES[i] + ': ' + AG_LABELS[fields[j]] + ' must be a positive whole number, or switch it to Inherit.';
         } else if (!raw) {
-          return AG_STAGES[i] + ': ' + AG_LABELS[AG_FIELDS[j]] + ' is blank. Enter a value or switch it to Inherit.';
+          return AG_STAGES[i] + ': ' + AG_LABELS[fields[j]] + ' is blank. Enter a value or switch it to Inherit.';
         }
       }
     }

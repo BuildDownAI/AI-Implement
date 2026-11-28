@@ -10,6 +10,8 @@ import {
   STAGE_NAMES,
   STORED_STAGE_SELECTION_FIELDS,
   validateFallbackModel,
+  validateFallbackAccountProfileId,
+  validateProjectFallbackAccount,
   validateAbTest,
   validateDefaultAccounts,
   validateAccounts,
@@ -180,7 +182,7 @@ function validateProfileInput(input: SaveAccountProfileRevisionInput): void {
   }
 }
 
-function assertConfigShape(config: StageAgentConfigurationV1, name: string): void {
+function assertConfigShape(config: StageAgentConfigurationV1, name: string, db?: Database.Database): void {
   if (typeof config !== "object" || config === null || Array.isArray(config)) throw new Error(`${name} must be an object`);
   const extra = Object.keys(config).filter((k) => !["version", "mode", "stages"].includes(k));
   if (extra.length > 0) throw new Error(`${name} contains unknown key(s)`);
@@ -199,9 +201,20 @@ function assertConfigShape(config: StageAgentConfigurationV1, name: string): voi
     }
     validateAbTest(patch, stage, name === "projectConfig");
     validateFallbackModel(patch.fallbackModel, stage);
+    validateFallbackAccountProfileId(patch, stage, name === "projectConfig");
+    if (patch.fallbackAccountProfileId != null && db && !loadProfiles(db).some(profile => profile.id === patch.fallbackAccountProfileId)) {
+      throw new Error(`${name}.stages.${stage}.fallbackAccountProfileId does not reference a known profile`);
+    }
     if (Object.keys(patch).some((f) => !(STORED_STAGE_SELECTION_FIELDS as readonly string[]).includes(f))) {
       throw new Error(`${name}.stages.${stage} contains unknown key(s)`);
     }
+  }
+  if (name === "projectConfig" && db) {
+    validateProjectFallbackAccount(
+      config,
+      parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
+      loadProfiles(db),
+    );
   }
 }
 
@@ -424,6 +437,7 @@ function assertProjectResolves(db: Database.Database, projectConfig: StageAgentC
     orchestratorDefaults: parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
     projectConfig,
     accountProfiles: loadProfiles(db),
+    requireFallbackAccount: true,
   });
 }
 
@@ -432,8 +446,8 @@ function assertNonEmptyProjectKey(projectKey: string): void {
 }
 
 export function setOrchestratorDefaults(config: StageAgentConfigurationV1, createdBy: string | null = null): StoredStageConfig {
-  assertConfigShape(config, "orchestratorDefaults");
   const db = getDb();
+  assertConfigShape(config, "orchestratorDefaults", db);
   return db
     .transaction(() => {
       config = validateDefaultAccounts(config, loadProfiles(db));
@@ -493,8 +507,8 @@ export function resolveCandidateProjectStageConfig(
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
-  assertConfigShape(candidate, "projectConfig");
   const db = getDb();
+  assertConfigShape(candidate, "projectConfig", db);
   return db.transaction(() => {
     const projectRow = latestConfigRow(db, "project", projectKey);
     const defaultsRow = currentDefaults(db);
@@ -504,6 +518,7 @@ export function resolveCandidateProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
+      requireFallbackAccount: true,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
     if (!defaultsRow) throw new Error("configured resolution requires orchestrator config row");
@@ -526,8 +541,8 @@ export function setProjectStageConfig(
   expectedInputs?: string,
 ): StoredStageConfig {
   assertNonEmptyProjectKey(projectKey);
-  assertConfigShape(config, "projectConfig");
   const db = getDb();
+  assertConfigShape(config, "projectConfig", db);
   return db
     .transaction(() => {
       if (expectedInputs !== undefined && inputsFingerprint(db, projectKey) !== expectedInputs) throw new StaleStageInputsError();
@@ -555,6 +570,9 @@ export function clearProjectStageField(
   if (field === "abTest" && stage !== "implementation") {
     throw new Error("abTest is only supported in project implementation settings");
   }
+  if (field === "fallbackAccountProfileId" && stage !== "implementation") {
+    throw new Error("fallbackAccountProfileId is only supported in project implementation settings");
+  }
   const db = getDb();
   return db
     .transaction(() => {
@@ -565,7 +583,7 @@ export function clearProjectStageField(
         stages: { ...current.stages, [stage]: { ...current.stages?.[stage], [field]: null } },
       };
       if (field === "abTest") delete next.stages![stage]!.abTest;
-      assertConfigShape(next, "projectConfig");
+      assertConfigShape(next, "projectConfig", db);
       if (next.mode === "configured") assertProjectResolves(db, next);
       return appendConfig(db, "project", projectKey, next, createdBy);
     })

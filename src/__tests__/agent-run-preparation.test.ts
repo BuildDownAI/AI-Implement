@@ -1087,6 +1087,36 @@ describe("explicit A/B rows", () => {
     expect(abTest.row).toBe("first");
 
   });
+
+  it("uses the project fallback account for the second A/B row", async () => {
+    store.saveAccountProfileRevision({ profileId: "fallback", identity: "Fallback", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:fallback" } });
+    secrets.set("model-account:fallback", API_SENTINEL);
+    configure();
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: {
+      fallbackAccountProfileId: "fallback", fallbackModel: "project-fallback",
+    } } });
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages.implementation).toMatchObject({
+      accountProfileId: "fallback", provider: "anthropic", model: "project-fallback",
+    });
+    expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+  });
+
+  it("puts the project fallback account first among the first row's stored fallbacks", async () => {
+    store.saveAccountProfileRevision({ profileId: "fallback", identity: "Fallback", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:fallback" } });
+    secrets.set("model-account:fallback", API_SENTINEL);
+    configure();
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: {
+      fallbackAccountProfileId: "fallback", fallbackModel: "project-fallback",
+    } } });
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "issue" } }), deps));
+    expect(result.accountFallbacks!.implementation!.map(entry => [entry.accountProfileId, entry.model])).toEqual([
+      ["fallback", "project-fallback"], ["brk", "second"], ["sub", "third"],
+    ]);
+  });
   it.each(["singleton", "identical", "unsupported", "missing", "throwing", "reserved"])("falls back safely for %s", async kind => {
     if (kind === "reserved") {
       // Exercise reservation eligibility even though current production modes use stored tokens.

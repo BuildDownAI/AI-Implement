@@ -4669,6 +4669,12 @@ function validateStagesBody(stages: unknown, defaults = false): string | null {
         if (defaults || stage !== "implementation" || typeof value !== "boolean") return "abTest must be a boolean in project implementation settings";
         continue;
       }
+      if (field === "fallbackAccountProfileId") {
+        if (defaults || stage !== "implementation") return "fallbackAccountProfileId is only supported in project implementation settings";
+        if (value === null) continue;
+        if (typeof value !== "string" || value.trim() === "") return `stages.${stage}.${field} is malformed`;
+        continue;
+      }
       if (value === null) continue;
       if (field === "invocationTimeoutMs" ? !Number.isSafeInteger(value) || (value as number) <= 0 : typeof value !== "string" || value.trim() === "") {
         return `stages.${stage}.${field} is malformed`;

@@ -102,6 +102,14 @@ These things about that table are easy to miss:
 
 The project Agents tab stores the implementation-only **A/B test: divide issues between row 1 and row 2 of the account list** checkbox with **Save agent settings**. It defaults to unchecked. With the toggle on, the orchestrator divides the project's issues between row 1 and row 2; see [A/B test toggle](stage-agent-configuration.md#ab-test-toggle).
 
+The implementation stage also has **Fallback account profile** directly below
+**Fallback model**, with the same Inherit/Override control as **Account profile**
+and the active account profiles as options. Saving it with **Save agent settings**
+stores `fallbackAccountProfileId`; Inherit clears it with `null`. The fallback model
+hint explains that without a fallback account the model is the overload fallback for
+the rest of the run, while with one it runs on that account as the first fallback and
+as row 2 of the A/B test. Stored profile IDs and identities are escaped as text.
+
 ### The stub routes
 
 Five routes render a "Coming soon" section from `pages/stubs.ts`: `channels` (Triggers & channels), `policies` (Policies & risk), `secrets` (Secrets), `webhooks` (Webhooks) and `updates` (Updates). Each is built by `stubPage()` with a status badge, "Partially implemented" for `channels`, `secrets` and `webhooks` and "Not implemented yet" for `policies` and `updates`; the three partial ones also link to where related functionality lives today. Stubs have no script, so they are exempt from the pageScript alignment test.

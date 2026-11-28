@@ -250,6 +250,15 @@ After adoption, gap-fill runs read the snapshot, not config.yml at the PR head. 
 
 On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, preserving workspace changes and reporting the account that actually ran. Planning does not switch. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
 
+On a project's Agents tab, **Fallback account profile** on the implementation stage
+names a second account paired with **Fallback model**. It becomes entry 2 of that
+project's account list, ahead of the orchestrator defaults, and row 2 of the A/B test.
+Its agent, provider and authentication come from the profile, so the fallback model
+may use a different provider from entry 1. The same field is accepted by the
+`set_project_stage` tool as `fallbackAccountProfileId`. The named account must be an
+active, compatible profile; the fallback model is not also used as an overload
+fallback on entry 1.
+
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile and set its write-only key on Models & providers (see [Add an account profile](#add-an-account-profile)). OpenRouter is a paid API mode, so it cannot follow a subscription in an account list. Claude Code routing uses the environment described in [OpenRouter API credentials](#openrouter-api-credentials); Codex routing is delivered ([AII-1893](https://linear.app/eudoxus/issue/AII-1893/send-codex-through-openrouter-for-an-openrouter-account)).
 
 A provider or auth mode change requires removing the stored key first. Delete the credential,
