@@ -664,6 +664,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch });
     expect(r.exitCode).toBe(0);
     expect(prompts.join("")).toContain("say in the plan which claims the checkout confirms and which it contradicts");
+    expect(posted[0]).toMatchObject({ outcome: "success", referenceRepoResults: [{ ...referenceRepos[0], arrived: true }] });
   });
 
   it("a configured run that fails reports the clone outcomes in its result", async () => {
