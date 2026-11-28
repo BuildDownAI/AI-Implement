@@ -218,3 +218,14 @@ The `Dockerfile` final stage turns three build arguments into environment variab
 `resolveDeployTarget` lets the `deploy_watched_repo` and `deploy_watched_ref` rows, set on `/admin#deployments`, replace the stamped repo and branch when both are set and the repo is well-formed; the running commit always comes from the stamp. What the target drives (availability, automatic deploy, the watch layers) is in [deployment.md](deployment.md).
 
 `KG_SOURCE_REPO` is also a build argument copied into the image environment by the final stage, because the build clones the knowledge-graph source; see [kg-sidecar.md](kg-sidecar.md).
+
+The `settings` row `kg_sources_yml` holds the full sources document, edited through
+**Sources** on `/admin#kg-pipelines`. It has no environment variable. Empty or
+missing means no document; clearing persists an empty row so boot cannot restore it.
+When no row exists, boot seeds the exact text from `/app/kg/sources.yml` only if
+that file exists and `/app/kg/.base-only` does not. Existing rows (including empty
+rows) win. The seed uses the same validation as the settings API: a YAML map, at
+most 32,768 characters, with no absolute paths or `..` segments in primary or
+secondary repository `doc_globs` and `doc_exclude`. Invalid text stores nothing and
+logs one warning. Checkout `path:` values are not validated. The stored document
+is not yet read by refresh runs.

@@ -35,6 +35,7 @@ describe("getOrchestratorSettings", () => {
       flySessionsRegion: null,
       kgRefreshReportIssue: null,
       kgBaseRepo: null,
+      kgSourcesYml: null,
       kgCodeRepo: null,
       kgGraphLabel: null,
       linearPickupLabel: null,
@@ -49,6 +50,7 @@ describe("getOrchestratorSettings", () => {
       flySessionsRegion: null,
       kgRefreshReportIssue: null,
       kgBaseRepo: null,
+      kgSourcesYml: null,
       kgCodeRepo: null,
       kgGraphLabel: null,
       linearPickupLabel: null,
@@ -570,5 +572,30 @@ describe("KG identity boot seeds", () => {
     if (content !== undefined) writeFileSync(join(dir, "sources.yml"), content);
     expect(() => seeds.seedSettingsFromEnv({}, dir)).not.toThrow();
     expect(row("kg_code_repo")).toBeUndefined();
+  });
+});
+
+describe("sources document seed", () => {
+  const row = () => dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_sources_yml'").get();
+  it("stores exact text and preserves a clear through reseeding", () => {
+    const dir = testDir();
+    const text = "# sources\ncode_repo: {slug: owner/repo}\n";
+    writeFileSync(join(dir, "sources.yml"), text);
+    seeds.seedSettingsFromEnv({}, dir);
+    expect(settings.getOrchestratorSettings().kgSourcesYml).toBe(text);
+    settings.setOrchestratorSetting("kgSourcesYml", null);
+    seeds.seedSettingsFromEnv({}, dir);
+    expect(row()).toEqual({ value: "" });
+  });
+  it.each(["existing", "empty", "missing", "base", "invalid"])("handles %s", kind => {
+    const dir = testDir();
+    if (kind !== "missing") writeFileSync(join(dir, "sources.yml"), kind === "invalid" ? "[]" : "code_repo: {}\n");
+    if (kind === "base") writeFileSync(join(dir, ".base-only"), "");
+    if (kind === "existing" || kind === "empty") settings.setOrchestratorSetting("kgSourcesYml", kind === "empty" ? "" : "saved: true");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    warn.mockClear();
+    seeds.seedSettingsFromEnv({}, dir);
+    expect(row()).toEqual(kind === "existing" ? { value: "saved: true" } : kind === "empty" ? { value: "" } : undefined);
+    expect(warn).toHaveBeenCalledTimes(kind === "invalid" ? 1 : 0);
   });
 });

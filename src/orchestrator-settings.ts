@@ -12,6 +12,7 @@ const FLY_SESSIONS_REGION_KEY = "fly_sessions_region";
 const RETRY_POLICY_KEY = "retry_policy";
 const KG_REFRESH_REPORT_ISSUE_KEY = "kg_refresh_report_issue";
 export const KG_BASE_REPO_KEY = "kg_base_repo";
+export const KG_SOURCES_YML_KEY = "kg_sources_yml";
 export const KG_CODE_REPO_KEY = "kg_code_repo";
 export const KG_GRAPH_LABEL_KEY = "kg_graph_label";
 export const LINEAR_PICKUP_LABEL_KEY = "linear_pickup_label";
@@ -20,13 +21,14 @@ export const RUNNER_IMAGE_ALLOWED_PREFIXES_KEY = "runner_image_allowed_prefixes"
 /** Default Linear pickup label when no `linear_pickup_label` row exists (AII-694). */
 export const DEFAULT_LINEAR_PICKUP_LABEL = "AI-Implement";
 
-type SettingKey = "flySessionsApp" | "flySessionsRegion" | "kgRefreshReportIssue" | "kgBaseRepo" | "kgCodeRepo" | "kgGraphLabel" | "linearPickupLabel" | "runnerImageAllowedPrefixes";
+type SettingKey = "kgSourcesYml" | "flySessionsApp" | "flySessionsRegion" | "kgRefreshReportIssue" | "kgBaseRepo" | "kgCodeRepo" | "kgGraphLabel" | "linearPickupLabel" | "runnerImageAllowedPrefixes";
 
 const SETTING_KEYS: Record<SettingKey, string> = {
   flySessionsApp: FLY_SESSIONS_APP_KEY,
   flySessionsRegion: FLY_SESSIONS_REGION_KEY,
   kgRefreshReportIssue: KG_REFRESH_REPORT_ISSUE_KEY,
   kgBaseRepo: KG_BASE_REPO_KEY,
+  kgSourcesYml: KG_SOURCES_YML_KEY,
   kgCodeRepo: KG_CODE_REPO_KEY,
   kgGraphLabel: KG_GRAPH_LABEL_KEY,
   linearPickupLabel: LINEAR_PICKUP_LABEL_KEY,
@@ -40,6 +42,8 @@ export interface OrchestratorSettings {
   kgRefreshReportIssue: string | null;
   /** owner/repo of the base template repo the KG PR-triggered dry-run check watches (AII-633). Seeded once from KG_BASE_REPO. */
   kgBaseRepo: string | null;
+  /** Full sources.yml text; empty means no document. No environment variable. */
+  kgSourcesYml: string | null;
   /** owner/name of the KG code repo. Seeded once from KG_CODE_REPO, then local sources.yml. */
   kgCodeRepo: string | null;
   /** Optional graph label, seeded once from KG_GRAPH_LABEL; base mode defaults to the repo name. */
@@ -62,6 +66,7 @@ export function getOrchestratorSettings(): OrchestratorSettings {
       flySessionsRegion: get(FLY_SESSIONS_REGION_KEY),
       kgRefreshReportIssue: get(KG_REFRESH_REPORT_ISSUE_KEY),
       kgBaseRepo: get(KG_BASE_REPO_KEY),
+      kgSourcesYml: get(KG_SOURCES_YML_KEY),
       kgCodeRepo: get(KG_CODE_REPO_KEY),
       kgGraphLabel: get(KG_GRAPH_LABEL_KEY),
       linearPickupLabel: get(LINEAR_PICKUP_LABEL_KEY),
@@ -73,6 +78,7 @@ export function getOrchestratorSettings(): OrchestratorSettings {
       flySessionsRegion: null,
       kgRefreshReportIssue: null,
       kgBaseRepo: null,
+      kgSourcesYml: null,
       kgCodeRepo: null,
       kgGraphLabel: null,
       linearPickupLabel: null,
@@ -257,6 +263,7 @@ export function validateRunnerImagePrefixes(raw: unknown): { value: string | nul
 export function setOrchestratorSetting(key: SettingKey, value: string | null): void {
   const dbKey = SETTING_KEYS[key];
   const db = getDb();
+  if (key === "kgSourcesYml") value = value ?? ""; // A clear must survive the image seed.
   if (value === null) {
     db.prepare("DELETE FROM settings WHERE key = ?").run(dbKey);
   } else {
