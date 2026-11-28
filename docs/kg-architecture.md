@@ -5,8 +5,8 @@ lifecycle stage, and the single fact that governs every operational decision —
 and the KG are one deployable unit.**
 
 Reference for the configured KG source repository (set via `KG_SOURCE_REPO`; unset builds with base code for Stardog,
-inactive until stored Stardog values exist), its `kg_ingest/`, `kg_query/`,
-and `snapshot/` directories, the KG stages of `Dockerfile`, `docker-entrypoint.sh`, and
+inactive until stored Stardog values exist), the base repository’s `kg_ingest/` and `kg_query/`,
+and the customer’s `snapshot/` directory, the KG stages of `Dockerfile`, `docker-entrypoint.sh`, and
 `src/deploy.ts`. For the `/mcp` endpoint, the OAuth flow, and the ways a build ships degraded, see
 [kg-sidecar.md](kg-sidecar.md). For deploy paths and their flags, see [deployment.md](deployment.md).
 
@@ -35,8 +35,8 @@ a release.
 
 With no `KG_SOURCE_REPO`, the image downloads the public `KG_BASE_REPO` (default
 `BuildDownAI/bd-knowledge-graph-base`) main branch using a remote Dockerfile `ADD`.
-The artifact stage is selected from `KG_SOURCE_REPO`, so customer builds skip the
-base download. BuildKit checks the tar content on each base build. Extraction
+Both customer and base-only artifact stages download this tarball. BuildKit checks
+the tar content on each build. Extraction
 strips the top directory
 and copies `kg_query`, `kg_ingest` (imported by query code), and `requirements.txt`;
 no snapshot, `sources.yml`, or Git checkout is included. The tar's pax comment
@@ -57,6 +57,13 @@ retries the seed.
 
 With a customer `KG_SOURCE_REPO`, the Dockerfile clones the KG repository with `git clone --depth 1` and **no ref pin**, so every build
 takes whatever is on that repository's default branch (`main`) at that moment.
+
+With a non-empty `kg_token` build secret, `/app/kg/kg_query`, `kg_ingest`, and
+`requirements.txt` come from the base tarball; only `snapshot/` and `sources.yml`
+come from the customer repository. Customer code and requirements are ignored.
+The customer build never writes `.base-only`, so search uses the local graph.
+Without the secret, no KG code or customer data is copied: there is no `kg_query/`,
+`start.sh`, or sidecar. The downloaded tarball is removed in either case.
 
 An orchestrator release that touches nothing about the KG will still re-materialize the graph from
 the newest committed snapshot. **The graph's age stamp can change without anyone running a refresh.**
@@ -634,9 +641,13 @@ flowchart TD
 ### Two materialize paths (AII-599)
 
 The materialize-direct setting (seeded by `KG_MATERIALIZE_DIRECT=true` on first boot) switches the refresh rail to the base repo's low-memory `--direct`
-path (KGB-15, base PR #34), gated behind the flag because it requires the configured
-`KG_SOURCE_REPO` derivative to already carry that base change — an image whose venv predates it
-fails the materialize step and the rail reverts safely, same as any other staging failure.
+path (KGB-15, base PR #34). Before materializing, the rail removes the fetched
+`kg_ingest/` and copies `/app/kg/kg_ingest` in its place, using the image’s base
+code even for a data-only customer repository. It retains the fetched working
+directory, `PYTHONPATH`, command arguments, and the image’s venv, so `snapshot/`
+and `out/` remain beside the code. If image ingest code is absent (local development),
+the fetched ingest directory is left intact. An incompatible image venv fails
+staging and the rail reverts safely, as with any other staging failure.
 
 | | Off (default) — rdflib | On — `--direct` |
 |---|---|---|

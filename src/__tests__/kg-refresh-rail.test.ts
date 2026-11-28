@@ -36,7 +36,7 @@ describe("kg-refresh-rail", () => {
   let canary: { count: number; degraded: boolean };
   let sidecarUp: boolean;
   let restart: ReturnType<typeof vi.fn>;
-  let materialize: ReturnType<typeof vi.fn>;
+  let materialize: ReturnType<typeof vi.fn<(python: string, cwd: string) => Promise<void>>>;
   let persistSnapshotSha: ReturnType<typeof vi.fn>;
 
   const mcpToolCall = vi.fn(async (_url: string, tool: string) => {
@@ -209,6 +209,45 @@ describe("kg-refresh-rail", () => {
       expect(existsSync(join(staging, "graph.trig"))).toBe(true);
       expect(existsSync(join(staging, "embeddings.npz"))).toBe(true);
       expect(existsSync(join(staging, COMPLETION_MARKER))).toBe(true);
+    });
+
+    it.each([true, false])("uses image ingest code when fetched ingest exists: %s", async (hasFetchedIngest) => {
+      const input = await fetchedInput();
+      const sourceDir = input.sourceDir!;
+      const kgDir = testDir("kgimage");
+      mkdirSync(join(kgDir, "kg_ingest"));
+      writeFileSync(join(kgDir, "kg_ingest", "materialize.py"), "image code");
+      if (hasFetchedIngest) {
+        mkdirSync(join(sourceDir, "kg_ingest"));
+        writeFileSync(join(sourceDir, "kg_ingest", "customer-marker"), "customer code");
+      }
+      const inspectMaterialize = vi.fn(async (python: string, cwd: string) => {
+        expect(python).toBe(join(kgDir, ".venv", "bin", "python"));
+        expect(cwd).toBe(sourceDir);
+        expect(readFileSync(join(cwd, "kg_ingest", "materialize.py"), "utf8")).toBe("image code");
+        expect(existsSync(join(cwd, "kg_ingest", "customer-marker"))).toBe(false);
+        expect(readFileSync(join(cwd, "sources.yml"), "utf8")).toContain(NAMESPACE);
+        expect(existsSync(join(cwd, "snapshot", "embeddings.npz"))).toBe(true);
+        await materialize(python, cwd);
+      });
+
+      await stageGate(makeDeps({ kgDir, materialize: inspectMaterialize }), input);
+      expect(inspectMaterialize).toHaveBeenCalledOnce();
+      expect(existsSync(join(dataRoot, "staging", COMPLETION_MARKER))).toBe(true);
+    });
+
+    it("preserves fetched ingest code when image ingest is absent", async () => {
+      const input = await fetchedInput();
+      const kgDir = testDir("kgimage");
+      mkdirSync(join(input.sourceDir!, "kg_ingest"));
+      writeFileSync(join(input.sourceDir!, "kg_ingest", "customer-marker"), "customer code");
+      const inspectMaterialize = vi.fn(async (python: string, cwd: string) => {
+        expect(readFileSync(join(cwd, "kg_ingest", "customer-marker"), "utf8")).toBe("customer code");
+        await materialize(python, cwd);
+      });
+
+      await stageGate(makeDeps({ kgDir, materialize: inspectMaterialize }), input);
+      expect(inspectMaterialize).toHaveBeenCalledWith(join(kgDir, ".venv", "bin", "python"), input.sourceDir);
     });
 
     it("permanent failure: a materialize failure throws RailGateError(staging)", async () => {
