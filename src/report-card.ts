@@ -711,7 +711,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   });
 
   const projects = new Map<string, Record<"first" | "second", Array<{
-    job: FleetDispatchRow; issueId: string; chosen: number; selection: { provider: string; model: string } | null;
+    job: FleetDispatchRow; issueId: string; chosen: number; reason?: string; selection: { provider: string; model: string } | null;
   }>>>();
   const implementationCalls = calls.filter(call => call.stage === "implementation");
   const callsByDispatch = new Map<string, typeof calls>();
@@ -727,11 +727,11 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     let project = projects.get(stored.projectKey);
     if (!project) { project = { first: [], second: [] }; projects.set(stored.projectKey, project); }
     const selection = loadStoredSnapshot(job.dispatch_id)?.stages.implementation ?? null;
-    project[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, selection });
+    project[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
   }
   const abTest = Array.from(projects, ([projectKey, project]) => {
     const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
-      const moved = new Set(rows.filter(({ job, selection, chosen }) => chosen !== expectedChosen || (selection &&
+      const moved = new Set(rows.filter(({ job, selection, chosen, reason }) => reason === "no-second-row" || chosen !== expectedChosen || (selection &&
         (callsByDispatch.get(job.dispatch_id!) ?? []).some(call => call.model !== selection.model || call.provider !== selection.provider)))
         .map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));

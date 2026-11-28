@@ -1317,6 +1317,27 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("moves no-second-row issues even when the chosen entry and calls match", () => {
+    const db = dedup.getDb();
+    for (const [dispatchId, cost] of [["stable", 2], ["fallback", 50], ["retry", 20]] as const) {
+      const id = insertDispatch({ repo: "acme/repo", dispatchId });
+      insertFeedbackLoopStep(id, { approved: dispatchId === "stable", iterations: cost,
+        terminationReason: "done", passes: [{ iteration: 1, costUsd: cost, implementOutcome: "success", reviewApproved: true }] });
+      storeSnapshot(dispatchId, "second-model", false, { row: "second", chosen: 1,
+        issueId: dispatchId === "stable" ? "stable" : "moved",
+        ...(dispatchId === "fallback" ? { reason: "no-second-row" as const } : {}) });
+      db.prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, ?, 'implementation', 'test', 1, 'codex', 'openai', 'second-model', 'test', 'succeeded', 1, ?)`)
+        .run(dispatchId, dispatchId, JSON.stringify({ costUsd: cost, tokensIn: cost * 10, tokensOut: cost, costStatus: "reported" }));
+    }
+    expect(rc.getFleetReport().abTest[0]!.second).toMatchObject({
+      provider: "openai", model: "second-model", issues: 2, movedIssues: 1, jobs: 1,
+      approvedJobs: 1, approvedPct: 1, avgPasses: 2, stoppedJobs: 0,
+      costUsd: 2, estimatedCostUsd: null, tokensIn: 20, tokensOut: 2,
+    });
+  });
+
   it("takes labels only from unmoved issues, excluding every run of a moved issue", () => {
     for (const dispatchId of ["stable", "fallback", "retry"]) insertDispatch({ repo: "acme/repo", dispatchId });
     storeSnapshot("stable", "second-model", false, { row: "second", issueId: "stable" });

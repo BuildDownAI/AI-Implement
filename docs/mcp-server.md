@@ -241,10 +241,11 @@ excludes `test-org/%` repos. The response has:
   that are not moved (null for empty groups, groups with only moved issues,
   invalid snapshots, or differing eligible selections), distinct `issues`,
   and `movedIssues`. Issue identity comes from stored `abTest.issueId`, including
-  review-fix jobs. The stored row always comes from ModelAbTest; `no-second-row`
-  stays in group `second` and is moved. A stored chosen entry index differing from
-  the row (0 for first, 1 for second), or an implementation call on another model
-  or provider than the stored selection, marks its issue moved within that group. All jobs and calls of
+  review-fix jobs. The stored row always comes from ModelAbTest. A stored
+  reason of `no-second-row`, a stored chosen entry index differing from the row
+  (0 for first, 1 for second), or an implementation call on another model or
+  provider than the stored selection marks its issue moved within that group.
+  A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
   `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match

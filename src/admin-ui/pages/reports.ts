@@ -44,7 +44,7 @@ export const reportsHtml = `
       <div class="card-header"><h2 class="card-title">A/B test</h2>
         <div class="card-subtitle">Moved issues stay in their group and are excluded from comparison figures.</div></div>
       <div class="card-body tight"><table class="tbl">
-        <thead><tr><th>Project</th><th>Group</th><th>Provider</th><th>Model</th><th>Issues</th><th>Moved issues</th><th>Jobs</th><th>One-shot</th><th>Approved jobs</th><th>Approved</th><th>Avg passes</th><th>Avg duration (ms)</th><th>Stopped jobs</th><th>Cost (USD)</th><th>Estimated cost (USD)</th><th>Tokens in</th><th>Tokens out</th></tr></thead>
+        <thead><tr><th>Project</th><th>Group</th><th>Provider</th><th>Model</th><th>Issues</th><th>Moved issues</th><th>Jobs</th><th>One-shot</th><th>Approved jobs</th><th>Approved</th><th>Avg passes</th><th>Avg duration (ms)</th><th>Stopped jobs</th><th>Cost (USD)</th><th>Tokens in</th><th>Tokens out</th></tr></thead>
         <tbody id="reports-ab-test-body"></tbody>
       </table></div>
     </div>
@@ -256,7 +256,7 @@ export const reportsScript = `
           const m = project[group];
           const values = [project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,
             m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
-            m.avgDurationMs, m.stoppedJobs, fmtCost(m.costUsd), fmtCost(m.estimatedCostUsd), m.tokensIn, m.tokensOut];
+            m.avgDurationMs, m.stoppedJobs, fmtCost(m.costUsd), m.tokensIn, m.tokensOut];
           const tr = document.createElement('tr');
           tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
           abBody.appendChild(tr);
