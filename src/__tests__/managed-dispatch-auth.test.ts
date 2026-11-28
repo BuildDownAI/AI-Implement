@@ -2,7 +2,7 @@
  * Tests for `src/managed-dispatch-auth.ts` (AII-1386) against a temp SQLite file with the real config store,
  * ownership layer and session store. Synthetic runtime, no network.
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import { serializeChatGptPlanRecord } from "../chatgpt-plan-token.js";
 import type * as DedupModule from "../dedup.js";
 import type * as AdapterModule from "../managed-dispatch-auth.js";
@@ -520,6 +520,48 @@ describe("managed A/B assignment", () => {
       .get(dispatchId) as { resolved_config_json: string };
     return JSON.parse(row.resolved_config_json);
   }
+
+  it.each(["absent", "healthy"])("falls back from a reserved second row with a %s session", async session => {
+    // Model the reserved subscription mode from the reported scenario; stores remain real.
+    const contract = await import("../model-auth-contract.js");
+    const spy = vi.spyOn(contract, "reservesModelAccount").mockImplementation(mode => mode === "claude-subscription");
+    onTestFinished(() => spy.mockRestore());
+    toggle();
+    store.saveAccountProfileRevision({
+      profileId: "api", identity: "Api", revision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api" },
+    });
+    prepDepsOverride = deps => ({ ...deps, credentials: { ...deps.credentials,
+      resolveProtectedSecret: ref => ref === "model-account:api" ? "synthetic-api-key" : null,
+    } });
+    if (session === "healthy") {
+      const reserved = ownership.reserve({ dispatchId: "seed", profiles: [{ profileId: "sub", authMode: "subscription" }] });
+      if (reserved.status !== "reserved") throw new Error("seed reserve failed");
+      const generation = reserved.reservations[0]!.generation;
+      expect(sessions.importSession({ profileId: "sub", ownerGeneration: generation,
+        sessionData: "synthetic-subscription-session", operator: OPERATOR }).ok).toBe(true);
+      expect(ownership.releaseLaunchRejected({ dispatchId: "seed", profileId: "sub", generation }).status).toBe("ok");
+    }
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "first-model" },
+      { accountProfileId: "sub", model: "second-model" },
+    ] };
+    store.setOrchestratorDefaults(config);
+    runtime.assignModelAbTestRow = async () => "second";
+    await admit();
+    const launch = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(launch.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first-model" });
+    expect(payload().selection.implementation.chosen).toBe(0);
+    expect(payload().abTest).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id", reason: "no-second-row" });
+    expect(dedup.getDb().prepare("SELECT * FROM model_profile_reservations WHERE dispatch_id = ?").all("d1")).toEqual([]);
+    const bootstrap = launch.takeBootstrap()!;
+    expect(bootstrap.bindings.every(binding => binding.ownerGeneration === undefined)).toBe(true);
+    // The subscription may remain a fallback, but it must never acquire an owner generation.
+    const frozen = payload();
+    expect(await adapter.prepareManagedDispatch(req(), runtime)).toEqual({ kind: "hold", code: "bootstrap_consumed" });
+    expect(payload()).toEqual(frozen);
+  });
 
   it("assigns issue and linked PR runs by the same tracker identity and freezes the row", async () => {
     toggle();
