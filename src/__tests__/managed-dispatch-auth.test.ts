@@ -593,7 +593,7 @@ describe("managed A/B assignment", () => {
     });
     await admit("later", true);
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "later" }), runtime));
-    expect(assign.mock.calls).toEqual(Array(3).fill(["AII", "tracker-id"]));
+    expect(assign.mock.calls).toEqual(Array(2).fill(["AII", "tracker-id"]));
     expect(payload("later").abTest).toEqual(frozen.abTest);
   });
 
@@ -632,6 +632,31 @@ describe("managed A/B assignment", () => {
     expect(assign).not.toHaveBeenCalled();
     db.exec("RELEASE baseline");
     vi.restoreAllMocks();
+  });
+
+  it("launches from a frozen snapshot without contacting an unavailable assignment service", async () => {
+    toggle();
+    await admit();
+    // A prior queued preparation has frozen the selection but has not minted a launch grant.
+    const resolved = store.resolveProjectStageConfig("AII");
+    if (resolved.resolution.mode !== "configured") throw new Error("expected configured");
+    const refs = resolved.configReferences!;
+    dedup.getDb().prepare(
+      `INSERT INTO run_agent_config_snapshots (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run("s1", "d1", "AII", JSON.stringify({ stages: resolved.resolution.stages, profiles: resolved.resolution.profiles,
+      abTest: { stage: "implementation", row: "first", issueId: "tracker-id" } }),
+      JSON.stringify(resolved.resolution.sources), JSON.stringify({ orchestratorDefault: refs.orchestratorDefault, project: refs.project }), Date.now());
+    const frozen = payload();
+    const assign = vi.fn(async () => { throw new Error("assignment service unavailable"); });
+    runtime.assignModelAbTestRow = assign;
+
+    const launch = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(launch.snapshot).toEqual(prepMod.loadStoredSnapshot("d1"));
+    expect(launch.takeBootstrap()?.bearer).toBeTruthy();
+    expect(await adapter.prepareManagedDispatch(req(), runtime)).toEqual({ kind: "hold", code: "bootstrap_consumed" });
+    expect(assign).not.toHaveBeenCalled();
+    expect(payload()).toEqual(frozen);
   });
 
   it("holds without preparing or storing a snapshot when assignment fails", async () => {

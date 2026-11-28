@@ -94,7 +94,9 @@ export async function prepareManagedDispatch(
   let result;
   try {
     let abTest;
-    if (runtime.assignModelAbTestRow && req.issueModels?.implementation === undefined
+    // A frozen dispatch needs no new assignment, including while the assignment service is unavailable.
+    if (loadStoredSnapshot(req.dispatchId) === null
+      && runtime.assignModelAbTestRow && req.issueModels?.implementation === undefined
       && getProjectStageConfig(req.projectKey)?.config.stages?.implementation?.abTest === true) {
       const admission = readAdmission(req.dispatchId);
       if (admission && admission.kind !== "planning") {
