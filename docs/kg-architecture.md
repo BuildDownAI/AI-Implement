@@ -753,6 +753,20 @@ the start. No new top-level function, no new route branch.
 
 ## kg-refresh run kind
 
+In customer (local) mode, refresh prefers the KG code baked into the runner image at
+`/opt/kg-base`. It removes and replaces only `kg_ingest/`, `kg_query/`, and `ontology/`
+in the cloned workspace, then runs `/opt/kg-base/.venv/bin/python` with that workspace
+as the current directory. No virtual environment or pip installation runs; embeddings
+remain enabled. The CLI resolves data paths beside its code, so output and snapshot
+stay in the customer clone. Root inputs (`docs/`, `learnings/`, `README.md`,
+`sources.yml`, and `snapshot/`) are never copied from the image. The step logs
+`[kg-ingest] KG code: /opt/kg-base @ <commit>` using the image's `.base-commit`.
+For a custom runner image without `/opt/kg-base/kg_ingest`, refresh falls back to
+workspace `kg_ingest/`, creates the workspace venv and installs `requirements.txt`
+as before, logging `[kg-ingest] KG code: workspace`. If neither has code, it fails
+with `KgIngestError`. Base mode continues to run in `/opt/kg-base` with its baked
+venv and `--no-embed`.
+
 AII-493 adds a `kg-refresh` runner pipeline. The ingest runs as a **deterministic pipeline step**
 (`src/pipeline/steps/kg-ingest.ts`): `kg-ingest` spawns `python -m kg_ingest refresh` as a
 subprocess, streams its output, and on success writes `ai-output/kg-stats.json` from CLI-emitted
