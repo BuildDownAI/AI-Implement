@@ -474,8 +474,9 @@ export const EXTERNAL_REVIEW_PENDING_NEXT_STEP = "Open the pull request's checks
 
 /**
  * `summaryBlockingGates` is set under AI-Implement and the Claude Code Review processes:
- * a `blocking` finding from a trusted Claude summary gates approval. Minor findings stay
- * advisory; medium findings gate only when enabled by the reviewer selection.
+ * a `blocking` finding from a trusted Claude summary gates approval. Minor findings stay advisory.
+ * Any other finding gates when its source does: an internal reviewer's, medium or blocking alike,
+ * when the selection makes that reviewer gating (or there is no selection) and its definition is not the branch's.
  */
 export function isReviewLedgerFindingGating(
   finding: Pick<ReviewLedgerFinding, "source" | "severity" | "reviewerId" | "reviewerProvenance">,
