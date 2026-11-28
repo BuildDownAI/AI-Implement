@@ -121,7 +121,7 @@ export const kgPipelinesHtml = `
         <div class="field">
           <label for="kg-sources-yml">Sources</label>
           <textarea class="input" id="kg-sources-yml" rows="12"></textarea>
-          <div class="text-tertiary">The orchestrator writes this document into the KG repository at each refresh. Do not edit sources.yml in the KG repository.</div>
+          <div class="text-tertiary">The orchestrator stores and validates this document only. Refresh runs do not use it yet; continue editing sources.yml in the KG repository to change refresh behavior.</div>
           <button class="btn btn-sm" id="btn-kg-sources-save" onclick="window.saveKgSources()" disabled>Save Sources</button>
           <span id="kg-sources-status"></span>
         </div>

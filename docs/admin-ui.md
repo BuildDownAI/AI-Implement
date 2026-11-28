@@ -261,5 +261,5 @@ Once the gate passes, the page itself is public: `GET /admin` (any query string)
 On `/admin#kg-pipelines`, the **Graph source** card includes a **Sources** text area
 with its own Save Sources button. It stores the complete `sources.yml` text and
 shows validation errors without discarding edits. Its help text is:
-“The orchestrator writes this document into the KG repository at each refresh. Do not edit sources.yml in the KG repository.”
+“The orchestrator stores and validates this document only. Refresh runs do not use it yet; continue editing sources.yml in the KG repository to change refresh behavior.”
 This release stores and validates the document only; refresh consumption follows separately.
