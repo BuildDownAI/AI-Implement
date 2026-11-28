@@ -62,7 +62,7 @@ describe("reviewStep", () => {
     }
   });
 
-  it("names the reference repositories and how to rate a contradicted claim, before the diff", async () => {
+  it("names the reference repositories and where a contradicted claim goes in its verdict, before the diff", async () => {
     const invoke = vi.fn(async (_input: { prompt: string }) => reviewResult());
     await reviewStep.run(makeCtx(invoke), {
       diff: "diff", issueTitle: "T", issueDescription: "D", iteration: 1,
@@ -70,7 +70,7 @@ describe("reviewStep", () => {
     }, { report: vi.fn() });
     const prompt = invoke.mock.calls[0][0].prompt;
     expect(prompt).toContain("`https://github.com/acme/orchestrator` at `v2.0.1` — available at `orchestrator-source`");
-    expect(prompt).toContain("rate it minor if it only describes");
+    expect(prompt).toContain("in blocking_issues when acting on it fails");
     expect(prompt.indexOf("## Reference Repositories")).toBeLessThan(prompt.indexOf("## Implementation Diff"));
   });
 

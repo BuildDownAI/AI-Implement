@@ -5,6 +5,7 @@ import {
   normalizeGitHubRepo,
   normalizeReferenceRepos,
   type ReferenceRepoResult,
+  type ReferenceReposReader,
 } from "../reference-repos.js";
 
 describe("buildReferenceReposSection", () => {
@@ -23,24 +24,59 @@ describe("buildReferenceReposSection", () => {
     expect(section).toContain("`https://github.com/acme/orchestrator` at its default branch");
   });
 
-  it("asks every stage to confirm a claim about an arrived repository against its checkout", () => {
-    for (const stage of ["implementation", "review"] as const) {
-      expect(buildReferenceReposSection([arrived], stage)).toContain("confirm the claim against its checkout");
+  const readers: readonly ReferenceReposReader[] = ["planning", "implementation", "in-loop-review", "post-push-review"];
+
+  it("gives every reader the shared opening, then instructions of its own", () => {
+    const sections = readers.map((reader) => buildReferenceReposSection([arrived], reader));
+    for (const section of sections) expect(section).toContain("available in the workspace as read-only reference material");
+    expect(new Set(sections).size).toBe(readers.length);
+  });
+
+  it("asks planning to confirm the issue's claims and record in the plan which the checkout confirms and which it contradicts", () => {
+    const section = buildReferenceReposSection([arrived], "planning");
+    expect(section).toContain("When the issue states how one of them behaves, confirm the claim against its checkout");
+    expect(section).toContain("say in the plan which claims the checkout confirms and which it contradicts");
+  });
+
+  it("asks implementation to confirm the claims it was given before it edits, naming no plan, since a project may run without planning", () => {
+    const section = buildReferenceReposSection([arrived], "implementation");
+    expect(section).toContain("Before you edit, confirm against its checkout each claim you were given");
+    expect(section).toContain("where a claim and the checkout disagree, follow the checkout");
+    expect(section).not.toMatch(/\bplan\b/i);
+  });
+
+  it("asks both reviews to check the claims the change adds and those the sections it edits still make", () => {
+    for (const reader of ["in-loop-review", "post-push-review"] as const) {
+      expect(buildReferenceReposSection([arrived], reader)).toContain("the claims the change adds, and those the sections it edits still make");
     }
   });
 
-  it("tells only a reviewer how to rate a contradicted claim: minor when it only describes, blocking when acting on it fails", () => {
-    const review = buildReferenceReposSection([arrived], "review");
-    expect(review).toContain("rate it minor if it only describes");
-    expect(review).toContain("blocking if acting on it fails");
-    expect(buildReferenceReposSection([arrived], "implementation")).not.toContain("rate it");
+  it("tells the in-loop review where a contradicted claim goes in its verdict, which has no severity levels", () => {
+    const section = buildReferenceReposSection([arrived], "in-loop-review");
+    expect(section).toContain("in blocking_issues when acting on it fails");
+    expect(section).toContain("Note it in feedback when it only describes");
+    expect(section).not.toMatch(/\b(?:minor|medium)\b/);
   });
 
-  it("names a repository that did not arrive with its cause, and asks for nothing to be confirmed against it", () => {
-    const section = buildReferenceReposSection([missed], "review");
-    expect(section).toContain("`https://github.com/acme/private`: the repository is private");
-    expect(section).toContain("Do not assert anything");
-    expect(section).not.toContain("confirm the claim");
+  it("tells a post-push reviewer to rate a claim that fails when acted on blocking, never medium, so the project's reviewer selection cannot make it advisory", () => {
+    const section = buildReferenceReposSection([arrived], "post-push-review");
+    expect(section).toContain("rate it blocking, never medium, if acting on it fails");
+    expect(section).toContain("Rate it minor if it only describes");
+  });
+
+  it("gives neither planning nor implementation a rule for reporting a contradicted claim", () => {
+    for (const reader of ["planning", "implementation"] as const) {
+      expect(buildReferenceReposSection([arrived], reader)).not.toMatch(/rate it|blocking_issues/i);
+    }
+  });
+
+  it("names a repository that did not arrive with its cause, and asks no reader to confirm anything against it", () => {
+    for (const reader of readers) {
+      const section = buildReferenceReposSection([missed], reader);
+      expect(section).toContain("`https://github.com/acme/private`: the repository is private");
+      expect(section).toContain("Do not assert anything");
+      expect(section).not.toMatch(/confirm/i);
+    }
   });
 });
 

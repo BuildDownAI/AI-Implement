@@ -1790,7 +1790,7 @@ async function runSelectedInternalReviewers(params: {
         humanComments: params.humanComments,
       });
       if (params.referenceRepoResults && params.referenceRepoResults.length > 0) {
-        prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "review")}`;
+        prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "post-push-review")}`;
       }
       prompt += isTimeBudget
         ? `\n\nYou have a time budget of ${reviewBudgetLabel.replace(/^timeout /, "")} for this review. Finish within the time budget and reserve time for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`
