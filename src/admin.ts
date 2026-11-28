@@ -1,4 +1,4 @@
-import { validateKgCodeRepo, validateKgGraphLabel } from "./kg-refresh-source.js";
+import { validateKgSourcesDocument, validateKgCodeRepo, validateKgGraphLabel } from "./kg-refresh-source.js";
 import { VALID_CPUS, PERFORMANCE_MIN_MB_PER_CPU } from "./fly-machine-sizing.js";
 import { readKeyBinding } from "./key-bindings.js";
 import type { KeyBindOutcome } from "./restate/key-binding.js";
@@ -3137,6 +3137,7 @@ function handleGetSettings(
     kg_stardog_run_platform: stardog.runPlatform,
     kg_namespace: stardog.namespace,
     kg_graph_name: stardog.graphName,
+    kg_sources_yml: dbSettings.kgSourcesYml,
     kg_code_repo: dbSettings.kgCodeRepo,
     kg_graph_label: dbSettings.kgGraphLabel,
     stardogTokenSet: stardog.tokenSet,
@@ -3174,6 +3175,7 @@ async function handlePostSettings(
     kg_stardog_run_platform?: string | null;
     kg_namespace?: string | null;
     kg_graph_name?: string | null;
+    kg_sources_yml?: string | null;
     kg_code_repo?: string | null;
     kg_graph_label?: string | null;
     kgGraphSource?: unknown;
@@ -3222,9 +3224,11 @@ async function handlePostSettings(
     }
   }
 
+  let kgSourcesYml: string | null | undefined;
   let kgCodeRepo: string | null | undefined;
   let kgGraphLabel: string | null | undefined;
   try {
+    if ("kg_sources_yml" in body) kgSourcesYml = validateKgSourcesDocument(body.kg_sources_yml);
     if ("kg_code_repo" in body) kgCodeRepo = validateKgCodeRepo(body.kg_code_repo);
     if ("kg_graph_label" in body) kgGraphLabel = validateKgGraphLabel(body.kg_graph_label);
   } catch (err) {
@@ -3330,6 +3334,7 @@ async function handlePostSettings(
     setOrchestratorSetting("kgBaseRepo", val);
   }
 
+  if (kgSourcesYml !== undefined) setOrchestratorSetting("kgSourcesYml", kgSourcesYml);
   if (kgCodeRepo !== undefined) setOrchestratorSetting("kgCodeRepo", kgCodeRepo);
   if (kgGraphLabel !== undefined) setOrchestratorSetting("kgGraphLabel", kgGraphLabel);
 
@@ -3359,6 +3364,7 @@ async function handlePostSettings(
     kg_stardog_run_platform: stardog.runPlatform,
     kg_namespace: stardog.namespace,
     kg_graph_name: stardog.graphName,
+    kg_sources_yml: dbSettings.kgSourcesYml,
     kg_code_repo: dbSettings.kgCodeRepo,
     kg_graph_label: dbSettings.kgGraphLabel,
     stardogTokenSet: stardog.tokenSet,

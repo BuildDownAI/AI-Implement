@@ -1,3 +1,4 @@
+import { validateKgSourcesDocument } from "../kg-refresh-source.js";
 import { sealModelAuthBootstrap } from "../model-auth-seal.js";
 import { MODEL_AUTH_ENV } from "../model-auth-contract.js";
 import { makeGrant } from "./helpers/fixtures/configured-run.js";
@@ -1172,5 +1173,23 @@ describe("Fly execution policy binding", () => {
     { ...credentials, executionPolicy: { ...policy, backend: "gha" } },
   ])("rejects an unbound or cross-backend policy", (raw) => {
     expect(() => validateRunCredentials(raw)).toThrow(/^run_config.credentials.executionPolicy /);
+  });
+});
+
+describe("KG sources document transport", () => {
+  it("preserves whitespace and Unicode through public/trusted codecs and diagnostics", () => {
+    const kgSourcesYml = "# café 🐈\r\nnamespace: https://kg/  \n\n";
+    const config = buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml });
+    expect(decodeRunConfig(encodeRunConfig(config)).kgSourcesYml).toBe(kgSourcesYml);
+    expect(decodeTrustedRunConfig(encodeTrustedRunConfig(config)).kgSourcesYml).toBe(kgSourcesYml);
+    expect(diagnosticProjection(config).kgSourcesYml).toBe(kgSourcesYml);
+  });
+  it("transports the largest accepted document within the workflow input limit", () => {
+    const kgSourcesYml = "a: " + "x".repeat(32763);
+    const encoded = encodeRunConfig(buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml }));
+    expect(Buffer.byteLength(JSON.stringify(kgSourcesYml), "utf8")).toBe(32768);
+    expect(validateKgSourcesDocument(kgSourcesYml)).toBe(kgSourcesYml);
+    expect(decodeRunConfig(encoded).kgSourcesYml).toBe(kgSourcesYml);
+    expect(encoded.length).toBeLessThan(65535);
   });
 });

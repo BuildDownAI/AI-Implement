@@ -15,7 +15,7 @@ import type { AppConfig } from "../index.js";
 import { createPipelineSchedule } from "./pipeline-schedule.js";
 import { createKgSidecarHealth, probeKgSidecarIfUnavailable } from "./kg-sidecar-health.js";
 import { createKgRefreshSchedulePipeline } from "./kg-refresh-schedule.js";
-import { getFlySessionsConfig } from "../orchestrator-settings.js";
+import { getFlySessionsConfig, getOrchestratorSettings } from "../orchestrator-settings.js";
 import {
   CANARY_DEADLINE_MS,
   CANARY_RETRY_MS,
@@ -413,15 +413,19 @@ export function createProductionKgRefreshServices(
       };
     },
     dispatch: createKgRefreshDispatch(input),
-    buildEnvelope: (run, issueIdentifier) => buildKgRefreshRunConfig({
-      kgSourceRepo: runRepo,
-      issueIdentifier,
-      runnerCallbackUrl: config.runnerCallbackBaseUrl ?? undefined,
-      dependencyTokenScope: findKgMapping(runRepo)?.[1]?.dependencyTokenScope ?? undefined,
-      ...(input.source?.mode === "base" ? { ...input.source, kgBaseMode: true as const, ...(run.baseline ? { baseline: run.baseline } : {}) } : {}),
-      dryRun: run.dryRun,
-      kgSourceRef: run.kgSourceRef,
-    }),
+    buildEnvelope: (run, issueIdentifier) => {
+      const kgSourcesYml = getOrchestratorSettings().kgSourcesYml;
+      return buildKgRefreshRunConfig({
+        ...(kgSourcesYml ? { kgSourcesYml } : {}),
+        kgSourceRepo: runRepo,
+        issueIdentifier,
+        runnerCallbackUrl: config.runnerCallbackBaseUrl ?? undefined,
+        dependencyTokenScope: findKgMapping(runRepo)?.[1]?.dependencyTokenScope ?? undefined,
+        ...(input.source?.mode === "base" ? { ...input.source, kgBaseMode: true as const, ...(run.baseline ? { baseline: run.baseline } : {}) } : {}),
+        dryRun: run.dryRun,
+        kgSourceRef: run.kgSourceRef,
+      });
+    },
     // Idempotent on dispatch_id: a replay after a crash between the insert and the journal write reuses the row.
     resolveDispatchRecord: (dispatchId) => {
       const executionMode = (input.resolveExecutionMode ?? (() => resolveKgExecutionMode(config, input.source?.mode === "base").mode))();

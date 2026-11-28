@@ -73,6 +73,23 @@ On GitHub Actions a run mints its own installation token: the synced `claude-imp
 
 Deployments with `KG_SOURCE_REPO` ship the orchestrator **and** the knowledge graph as one image: a data refresh is a code deploy, and a code deploy re-materializes the graph from the KG repository's default branch. Shared published images omit the knowledge graph. [kg-architecture.md](kg-architecture.md#the-monolith) covers what that couples.
 
+The KG files in `/app/kg` depend on the build inputs:
+
+| Build | Code and Python requirements | Graph data and configuration | Mode marker |
+|---|---|---|---|
+| No `KG_SOURCE_REPO` | `kg_query/`, `kg_ingest/`, `requirements.txt` from the public `KG_BASE_REPO` main tarball | No `snapshot/` or `sources.yml` | `.base-only` selects Stardog; `.base-commit` records the base commit |
+| Customer repo and non-empty `kg_token` secret | The same base tarball’s code and requirements | Only `snapshot/` and `sources.yml` from the customer default branch | No `.base-only`; local graph |
+| Customer repo without a usable secret | No KG code or requirements copied | No customer data copied | No `.base-only`, `kg_query/`, or generated `start.sh`; no sidecar |
+
+`KG_BASE_REPO` defaults to `BuildDownAI/bd-knowledge-graph-base`. Customer builds
+download the base tarball too, but extract its code only when the secret is usable.
+The venv and generated start script use the selected base code and requirements.
+During a local graph refresh, the rail replaces fetched `kg_ingest/` with the
+image’s copy before materializing in the fetched directory using the image venv.
+If image ingest code is absent, it preserves the fetched copy for local development.
+The orchestrator and runner images each acquire base code at their own build time,
+so they can temporarily use different base commits.
+
 Three ways an orchestrator gets deployed, in descending order of how often they are actually used.
 
 ### Self-deploy — the standard path

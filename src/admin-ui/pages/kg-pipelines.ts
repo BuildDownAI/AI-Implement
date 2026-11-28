@@ -8,7 +8,7 @@ export const kgPipelinesHtml = `
       <div class="page-subtitle">Refresh the knowledge graph and watch its runs</div>
     </div>
     <div class="page-header-actions">
-      <button class="btn btn-sm" onclick="loadKgStatus(); loadKgExecutionMode(); loadKgMaterializeMode(); loadKgRunProfile(); loadKgSchedule(); loadKgGraphSettings()">&#8635; Refresh</button>
+      <button class="btn btn-sm" onclick="loadKgStatus(); loadKgExecutionMode(); loadKgMaterializeMode(); loadKgRunProfile(); loadKgSchedule(); loadKgGraphSettings(); loadKgSources()">&#8635; Refresh</button>
     </div>
   </header>
   <div class="page-body">
@@ -117,6 +117,13 @@ export const kgPipelinesHtml = `
           <label for="kg-stardog-import-host">Import host</label>
           <input class="input" id="kg-stardog-import-host" placeholder="https://app.stardog.run">
           <div class="text-tertiary" style="font-size:11px;margin-top:3px">Empty means https://app.stardog.run.</div>
+        </div>
+        <div class="field">
+          <label for="kg-sources-yml">Sources</label>
+          <textarea class="input" id="kg-sources-yml" rows="12"></textarea>
+          <div class="text-tertiary">The saved document controls refreshes in both customer and base modes. The repository sources.yml is a generated copy, replaced on each refresh; hand edits there are lost. Without a saved document, refreshes use the repository file.</div>
+          <button class="btn btn-sm" id="btn-kg-sources-save" onclick="window.saveKgSources()" disabled>Save Sources</button>
+          <span id="kg-sources-status"></span>
         </div>
         <div class="field">
           <label for="kg-code-repo">KG code repo</label>
@@ -524,6 +531,44 @@ export const kgPipelinesScript = `
   function kgPaintStardogSave() {
     document.getElementById('btn-kg-stardog-save').disabled = kgStardogBusy || !kgGraphSettingsLoaded;
   }
+
+  let kgSourcesSaved = '';
+  let kgSourcesLoaded = false;
+  let kgSourcesBusy = false;
+  async function loadKgSources() {
+    if (kgSourcesBusy) return;
+    const input = document.getElementById('kg-sources-yml');
+    try {
+      const res = await window.api('/api/settings');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (input.value === kgSourcesSaved) {
+        input.value = data.kg_sources_yml || '';
+        kgSourcesSaved = input.value;
+      }
+      kgSourcesLoaded = true;
+      document.getElementById('btn-kg-sources-save').disabled = false;
+    } catch (e) { /* next poll retries */ }
+  }
+  window.loadKgSources = loadKgSources;
+  window.saveKgSources = async function () {
+    if (!kgSourcesLoaded || kgSourcesBusy) return;
+    const text = document.getElementById('kg-sources-yml').value;
+    const status = document.getElementById('kg-sources-status');
+    kgSourcesBusy = true;
+    document.getElementById('btn-kg-sources-save').disabled = true;
+    try {
+      const res = await window.api('/api/settings', { method: 'POST', body: JSON.stringify({ kg_sources_yml: text }) });
+      const data = await res.json();
+      if (!res.ok) { status.textContent = data.error || 'Could not save Sources'; return; }
+      kgSourcesSaved = text;
+      status.textContent = 'Saved.';
+    } catch (e) { status.textContent = 'Could not save Sources: ' + String(e); }
+    finally {
+      kgSourcesBusy = false;
+      document.getElementById('btn-kg-sources-save').disabled = false;
+    }
+  };
 
   async function loadKgGraphSettings() {
     try {
@@ -990,6 +1035,8 @@ export const kgPipelinesScript = `
     loadKgRunProfile();
     loadKgSchedule();
     loadKgGraphSettings();
+    loadKgSources();
+    setInterval(loadKgSources, 15000);
     setInterval(loadKgSchedule, 15000);
     setInterval(loadKgStatus, 15000);
     setInterval(loadKgExecutionMode, 15000);

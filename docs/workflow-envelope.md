@@ -505,3 +505,26 @@ including finding severity, file:line and body (or an incomplete-review verdict 
 reviewer failure). The result carries `reviewOnly: true`. Its callback records the
 terminal dispatch status but writes no findings, dispositions or approval mark and
 never submits `LateExternalReview`. The verdict is not a merge gate.
+
+## KG sources document
+
+The orchestrator's stored Sources document is the source of truth. At dispatch,
+the journaled envelope step reads the current document into optional
+`kgSourcesYml` in both customer (local) and base (Stardog) modes; retries reuse
+that frozen run data. Each refresh writes it to the workspace `sources.yml`
+before any source readers run, then applies the existing base identity values
+and mapped repositories and teams. Base mode retains the template's
+`knowledge_graph` block when the document has no such map.
+
+The file in the KG repository is a written copy: each refresh replaces it, so
+hand edits there are lost. This also applies to dry runs starting from a KG
+repository PR; they use the orchestrator document rather than the PR's file.
+Customer publication stages the copy with the snapshot even when scope reports
+no additions. Document runs require a successful authenticated scope fetch;
+mapped additions are written but reported as in sync.
+
+Without a stored document, the existing workspace-file behavior remains.
+The dev harness has no orchestrator document and keeps its local `sources.yml`.
+The document must be at most 32,768 bytes in its JSON-encoded UTF-8 form,
+so the base64-encoded run data stays under GitHub Actions' workflow input limit
+of 65,535 characters.

@@ -2730,6 +2730,38 @@ describe("admin settings", () => {
       expect(settings).not.toHaveProperty("token");
     });
 
+    it("round-trips Sources in both responses, preserves omitted text, and clears", async () => {
+      const token = await login("secret");
+      const text = "# exact text\ncode_repo: {doc_globs: ['docs/**']}\n";
+      const saved = await request("/api/settings", "POST", "secret", { kg_sources_yml: text } as never, token);
+      expect(saved.statusCode).toBe(200);
+      expect(JSON.parse(saved.body as string).kg_sources_yml).toBe(text);
+      expect((await getSettings(token)).kg_sources_yml).toBe(text);
+      await request("/api/settings", "POST", "secret", { kg_graph_label: "Label" } as never, token);
+      expect((await getSettings(token)).kg_sources_yml).toBe(text);
+      for (const value of [null, ""]) {
+        await request("/api/settings", "POST", "secret", { kg_sources_yml: value } as never, token);
+        expect((await getSettings(token)).kg_sources_yml).toBe("");
+      }
+    });
+
+    it.each([
+      ["[]", "YAML map"], ["scalar", "YAML map"], ["a: [", "invalid YAML"],
+      ["x".repeat(32769), "32,768"],
+      ...["code_repo", "secondary_repos"].flatMap(repo => ["doc_globs", "doc_exclude"].flatMap(field =>
+        ["/etc/passwd", "docs/../secret"].map(path => {
+          const entry = { [field]: [path] };
+          return [JSON.stringify({ [repo]: repo === "code_repo" ? entry : [entry] }), field];
+        }))),
+    ])("refuses invalid Sources without changing other settings", async (text, cause) => {
+      const token = await login("secret");
+      await request("/api/settings", "POST", "secret", { kg_sources_yml: "saved: true\n", kg_graph_label: "Original" } as never, token);
+      const res = await request("/api/settings", "POST", "secret", { kg_sources_yml: text, kg_graph_label: "Changed" } as never, token);
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toContain(cause);
+      expect(await getSettings(token)).toMatchObject({ kg_sources_yml: "saved: true\n", kg_graph_label: "Original" });
+    });
+
     it("POST /api/settings stores and returns the graph details and namespace rows", async () => {
       const token = await login("secret");
       const res = await request("/api/settings", "POST", "secret", {

@@ -3368,7 +3368,53 @@ describe("kgIngestStep", () => {
   beforeEach(() => {
     tmpDir = testDir("kgingest");
   });
+  it.each([false, true])("prefers image code when workspace code exists=%s", async (workspaceCode) => {
+    const operations: unknown[][] = [];
+    const spawnImpl = vi.fn(() => makeFakeProcess(0, ['{"quads":1}']) as unknown as ChildProcess);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      await kgIngestStep.run(makeContext(), {
+        workspaceDir: tmpDir,
+        codeRepoDir: "/code",
+        reposRootDir: "/repos",
+        ghToken: "test-token",
+        existsSyncImpl: (p) => p === "/opt/kg-base/kg_ingest" ||
+          (workspaceCode && p === join(tmpDir, "kg_ingest")) || p === join(tmpDir, "tracker-data.json"),
+        rmSyncImpl: (p, opts) => { operations.push(["remove", p, opts]); },
+        cpSyncImpl: (src, dest, opts) => { operations.push(["copy", src, dest, opts]); },
+        readFileSyncImpl: (p) => {
+          expect(p).toBe("/opt/kg-base/.base-commit");
+          return "bf368755\n";
+        },
+        mkdirSyncImpl: () => undefined,
+        writeFileSyncImpl: () => undefined,
+        spawnImpl,
+      }, noopReporter);
+      expect(operations).toEqual(["kg_ingest", "kg_query", "ontology"].flatMap((dir) => [
+        ["remove", join(tmpDir, dir), { recursive: true, force: true }],
+        ["copy", `/opt/kg-base/${dir}`, join(tmpDir, dir), { recursive: true }],
+      ]));
+      expect(spawnImpl).toHaveBeenCalledExactlyOnceWith("/opt/kg-base/.venv/bin/python",
+        ["-m", "kg_ingest", "refresh", "--code-repo", "/code", "--repos-root", "/repos", "--tracker-data", join(tmpDir, "tracker-data.json")],
+        { cwd: tmpDir, stdio: ["ignore", "pipe", "pipe"], env: expect.objectContaining({ GH_TOKEN: "test-token" }) });
+      expect(log).toHaveBeenCalledWith("[kg-ingest] KG code: /opt/kg-base @ bf368755");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("fails before spawning when neither image nor workspace has KG code", async () => {
+    const spawnImpl = vi.fn();
+    const err = await kgIngestStep.run(makeContext(), {
+      workspaceDir: tmpDir, codeRepoDir: "/code", existsSyncImpl: () => false, spawnImpl,
+    }, noopReporter).catch((e) => e);
+    expect(err).toBeInstanceOf(KgIngestError);
+    expect(err.message).toContain("no KG code: the runner image has no /opt/kg-base and the KG repository has no kg_ingest");
+    expect(spawnImpl).not.toHaveBeenCalled();
+  });
+
   it("spawns python -m kg_ingest refresh with --code-repo and --tracker-data when both present", async () => {
+    const log = vi.spyOn(console, "log");
     const capturedArgs: string[][] = [];
     const capturedCwd: string[] = [];
     const spawnImpl = (cmd: string, args: string[], opts: { cwd: string }) => {
@@ -3388,7 +3434,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: (p, d) => writtenFiles.push([p, d]),
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: (p) => p === join(tmpDir, "tracker-data.json"),
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest") || p === join(tmpDir, "tracker-data.json"),
       },
       noopReporter,
     );
@@ -3405,6 +3451,8 @@ describe("kgIngestStep", () => {
     const stats = JSON.parse(statsEntry[1]) as Record<string, unknown>;
     expect(stats.quads).toBe(100);
     expect(stats.vectors).toBe(50);
+    expect(log).toHaveBeenCalledWith("[kg-ingest] KG code: workspace");
+    log.mockRestore();
   });
 
   it("spawns without --tracker-data when tracker-data.json is absent", async () => {
@@ -3422,7 +3470,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: () => undefined,
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
       },
       noopReporter,
     );
@@ -3442,7 +3490,7 @@ describe("kgIngestStep", () => {
           spawnImpl,
           writeFileSyncImpl: () => undefined,
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       )
@@ -3463,7 +3511,7 @@ describe("kgIngestStep", () => {
           spawnImpl,
           writeFileSyncImpl: () => undefined,
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       )
@@ -3478,7 +3526,7 @@ describe("kgIngestStep", () => {
       makeFakeProcess(2, [], errorLines) as unknown as ChildProcess;
 
     const err = await kgIngestStep
-      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: () => false }, noopReporter)
+      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest") }, noopReporter)
       .catch((e) => e);
 
     expect(err).toBeInstanceOf(KgIngestError);
@@ -3499,7 +3547,7 @@ describe("kgIngestStep", () => {
     };
 
     const err = await kgIngestStep
-      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: () => false }, noopReporter)
+      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest") }, noopReporter)
       .catch((e) => e);
 
     expect(err).toBeInstanceOf(KgIngestError);
@@ -3516,7 +3564,7 @@ describe("kgIngestStep", () => {
     };
 
     const err = await kgIngestStep
-      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: () => false }, noopReporter)
+      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest") }, noopReporter)
       .catch((e) => e);
 
     expect(err).toBeInstanceOf(KgIngestError);
@@ -3537,7 +3585,7 @@ describe("kgIngestStep", () => {
     };
 
     const err = await kgIngestStep
-      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: () => false }, noopReporter)
+      .run(makeContext(), { workspaceDir: tmpDir, codeRepoDir: "/fake/code-repo", spawnImpl, existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest") }, noopReporter)
       .catch((e) => e);
 
     expect(err).toBeInstanceOf(KgIngestError);
@@ -3561,7 +3609,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: (p, d) => written.push([p, d]),
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
       },
       noopReporter,
     );
@@ -3585,7 +3633,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: () => undefined,
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: (p: string) => p.endsWith("source-results.json"),
+        existsSyncImpl: (p: string) => p === join(tmpDir, "kg_ingest") || p.endsWith("source-results.json"),
         readFileSyncImpl: () => JSON.stringify([good, { source: "x", status: "bogus" }, "junk"]),
       },
       noopReporter,
@@ -3602,11 +3650,11 @@ describe("kgIngestStep", () => {
       writeFileSyncImpl: () => undefined,
       mkdirSyncImpl: () => undefined,
     };
-    const absent = await kgIngestStep.run(makeContext(), { ...base, existsSyncImpl: () => false }, noopReporter);
+    const absent = await kgIngestStep.run(makeContext(), { ...base, existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest") }, noopReporter);
     expect(absent.sourceResults).toEqual([]);
     const malformed = await kgIngestStep.run(
       makeContext(),
-      { ...base, existsSyncImpl: (p: string) => p.endsWith("source-results.json"), readFileSyncImpl: () => "{not json" },
+      { ...base, existsSyncImpl: (p: string) => p === join(tmpDir, "kg_ingest") || p.endsWith("source-results.json"), readFileSyncImpl: () => "{not json" },
       noopReporter,
     );
     expect(malformed.sourceResults).toEqual([]);
@@ -3629,7 +3677,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: (p, d) => written.push([p, d]),
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: (p) => !p.endsWith("tracker-data.json"),
+        existsSyncImpl: (p) => p !== "/opt/kg-base/kg_ingest" && !p.endsWith("tracker-data.json"),
       },
       noopReporter,
     );
@@ -3655,7 +3703,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: (p, d) => written.push([p, d]),
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
       },
       noopReporter,
     );
@@ -3686,7 +3734,7 @@ describe("kgIngestStep", () => {
         ghToken: "dep-token-xyz",
         writeFileSyncImpl: () => undefined,
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
       },
       noopReporter,
     );
@@ -3711,7 +3759,7 @@ describe("kgIngestStep", () => {
         spawnImpl,
         writeFileSyncImpl: () => undefined,
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
       },
       noopReporter,
     );
@@ -3732,7 +3780,7 @@ describe("kgIngestStep", () => {
           spawnImpl,
           writeFileSyncImpl: () => undefined,
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       );
@@ -3757,7 +3805,7 @@ describe("kgIngestStep", () => {
           ghToken: "super-secret-dep-token",
           writeFileSyncImpl: () => undefined,
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       );
@@ -3818,7 +3866,7 @@ describe("kgIngestStep — log file and signal echo", () => {
           spawnImpl,
           writeFileSyncImpl: (p, d) => written.push([p, d]),
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       );
@@ -3862,7 +3910,7 @@ describe("kgIngestStep — log file and signal echo", () => {
           spawnImpl,
           writeFileSyncImpl: (p, d) => written.push([p, d]),
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       )
@@ -3890,7 +3938,7 @@ describe("kgIngestStep — log file and signal echo", () => {
           spawnImpl,
           writeFileSyncImpl: () => undefined,
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       );
@@ -3916,7 +3964,7 @@ describe("kgIngestStep — log file and signal echo", () => {
           spawnImpl,
           writeFileSyncImpl: () => undefined,
           mkdirSyncImpl: () => undefined,
-          existsSyncImpl: () => false,
+          existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         },
         noopReporter,
       );
@@ -5029,7 +5077,7 @@ describe("kgIngestStep — --repos-root flag", () => {
         spawnImpl,
         writeFileSyncImpl: () => undefined,
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         readdirSyncImpl: () => [],
         readFileSyncImpl: () => "",
       },
@@ -5059,7 +5107,7 @@ describe("kgIngestStep — --repos-root flag", () => {
         spawnImpl,
         writeFileSyncImpl: () => undefined,
         mkdirSyncImpl: () => undefined,
-        existsSyncImpl: () => false,
+        existsSyncImpl: (p) => p === join(tmpDir, "kg_ingest"),
         readdirSyncImpl: () => [],
         readFileSyncImpl: () => "",
       },
@@ -5973,6 +6021,35 @@ describe("kgSnapshotPushStep — refresh PR flow", () => {
     expect(committedFiles).not.toContain("sources.yml");
   });
 
+  it("stages the orchestrator document with no scope additions and reports in sync", async () => {
+    initGitRepo(tmpDir);
+    execSync(`git remote add origin "${bareDir}"`, { cwd: tmpDir, stdio: "ignore" });
+    execSync("git push origin HEAD:refs/heads/main", { cwd: tmpDir, stdio: "ignore" });
+    const clonedRef = resolveHead(tmpDir);
+    redirectGithubRemote();
+
+    mkdirSync(join(tmpDir, "snapshot", "parts"), { recursive: true });
+    writeFileSync(join(tmpDir, "snapshot", "parts", "docs.nt"), "<s> <p> <o> .\n");
+    writeFileSync(join(tmpDir, "snapshot", "embeddings.npz"), "binary");
+    writeFileSync(join(tmpDir, "snapshot", "embeddings.stamp"), "2026-09-05T08:00:00Z");
+    // The orchestrator document must be staged even when no scope additions are declared.
+    writeFileSync(join(tmpDir, "sources.yml"), "code_repo:\n  slug: org/code-repo\n");
+
+    const github = refreshPrApi(19);
+
+    const ctx = makeContext({ kgSourcesYml: "code_repo:\n  slug: org/code-repo\n" });
+    await kgSnapshotPushStep.run(
+      ctx,
+      makeInputs({ clonedRef, scope: { addedRepos: [], addedTeams: [], mappedProjectCount: 1 } }),
+      noopReporter,
+    );
+
+    const committedFiles = execSync("git show --name-only --pretty=format: HEAD", { cwd: tmpDir }).toString();
+    expect(committedFiles).toContain("sources.yml");
+    expect(committedFiles).toContain("snapshot/");
+    expect(JSON.parse(github.calls[0].body).body).toContain("in sync");
+  });
+
   it("titles the PR with '?' quads when kg-stats.json is absent", async () => {
     initGitRepo(tmpDir);
     execSync(`git remote add origin "${bareDir}"`, { cwd: tmpDir, stdio: "ignore" });
@@ -6871,9 +6948,33 @@ describe("base-mode runner", () => {
     expect(resolveKgRefreshInputs({ AI_IMPLEMENT_RUN_CONFIG: encoded, GITHUB_OWNER: "acme", GITHUB_REPO: "code", GITHUB_TOKEN: "token" })).toMatchObject(fields);
   });
   it("ingests with the baked venv and no embeddings or dependency installation", async () => {
+    const workspaceDir = "/base-workspace";
     const spawnImpl = vi.fn(() => makeFakeProcess(0, ['{"quads":1}']) as unknown as ChildProcess);
-    await kgIngestStep.run(makeContext(), { workspaceDir: "/opt/kg-base", kgBaseMode: true, codeRepoDir: "/opt/kg-base/code-repo", spawnImpl, mkdirSyncImpl: () => {}, writeFileSyncImpl: () => {}, existsSyncImpl: () => false }, noopReporter);
-    expect(spawnImpl).toHaveBeenCalledExactlyOnceWith("/opt/kg-base/.venv/bin/python", ["-m", "kg_ingest", "refresh", "--no-embed", "--code-repo", "/opt/kg-base/code-repo"], expect.anything());
+    const rmSyncImpl = vi.fn();
+    const cpSyncImpl = vi.fn();
+    await kgIngestStep.run(makeContext(), {
+      workspaceDir,
+      kgBaseMode: true,
+      codeRepoDir: join(workspaceDir, "code-repo"),
+      reposRootDir: join(workspaceDir, "repos"),
+      ghToken: "test-token",
+      spawnImpl,
+      mkdirSyncImpl: () => {},
+      writeFileSyncImpl: () => {},
+      existsSyncImpl: (p) => [
+        "/opt/kg-base/kg_ingest",
+        join(workspaceDir, "kg_ingest"),
+        join(workspaceDir, "tracker-data.json"),
+      ].includes(p),
+      rmSyncImpl,
+      cpSyncImpl,
+    }, noopReporter);
+    expect(spawnImpl).toHaveBeenCalledExactlyOnceWith(join(workspaceDir, ".venv/bin/python"),
+      ["-m", "kg_ingest", "refresh", "--no-embed", "--code-repo", join(workspaceDir, "code-repo"),
+        "--repos-root", join(workspaceDir, "repos"), "--tracker-data", join(workspaceDir, "tracker-data.json")],
+      { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: expect.objectContaining({ GH_TOKEN: "test-token" }) });
+    expect(rmSyncImpl).not.toHaveBeenCalled();
+    expect(cpSyncImpl).not.toHaveBeenCalled();
   });
   it.each(["clean", "warnings"] as const)("reports a %s base snapshot without git, PR APIs, embeddings or a stamp file", async verdict => {
     const api = fakeFetch({}).install();
@@ -7078,5 +7179,96 @@ describe("Stardog package guard integration", () => {
     expect(send).toHaveBeenCalledTimes(shouldSend ? 1 : 0);
     send.mockReset();
     send.mockResolvedValue(undefined);
+  });
+});
+
+describe("orchestrator sources document", () => {
+  const document = "# authoritative\nnamespace: https://stored/\ncode_repo:\n  slug: acme/code\n";
+
+  it.each([false, true])("carries the document through the actual runner context (base=%s)", async kgBaseMode => {
+    const dir = testDir("document-runner");
+    vi.stubEnv("GITHUB_OWNER", "acme");
+    vi.stubEnv("GITHUB_REPO", "kg");
+    vi.stubEnv("GITHUB_TOKEN", "token");
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", dispatchedRunConfig({ kgSourcesYml: document, ...(kgBaseMode ? { kgBaseMode: true } : {}) }));
+    const seen: string[] = [];
+    try {
+      const result = await runKgRefresh({
+        workspaceDir: dir, reporter: noopReporter,
+        stepsOverride: {
+          clone: makeStepModule({ workspaceDir: dir }),
+          dependencyAuth: makeStepModule({ acquired: false }),
+          kgScopeReconcile: { run: async (ctx, inputs) => {
+            expect(inputs.kgSourcesYml).toBe(document);
+            seen.push(ctx.data.kgSourcesYml!);
+            return {};
+          } },
+          kgTrackerData: makeStepModule(), kgIngest: makeStepModule(),
+          kgSnapshotPush: makeStepModule({ snapshotPushed: false }),
+        },
+      });
+      expect(result.exitCode).toBe(0);
+      expect(seen).toEqual([document]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("keeps an existing document graph map instead of the template map", async () => {
+    const dir = testDir("document-graph");
+    writeFileSync(join(dir, "sources.yml"), "knowledge_graph: { group: template }\n");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "token");
+    try {
+      await kgScopeReconcileStep.run(makeContext(), {
+        workspaceDir: dir, kgSourcesYml: document + "knowledge_graph: { name: stored, label: Stored, group: document }\n",
+        kgBaseMode: true, kgNamespace: "https://new/", kgCodeRepo: "acme/code", kgGraphName: "new", kgGraphLabel: "New",
+        callbackUrl: "https://orch", fetchImpl: (async () => new Response("[]")) as typeof fetch,
+      }, noopReporter);
+      expect(parseDocument(readFileSync(join(dir, "sources.yml"), "utf8")).toJS().knowledge_graph)
+        .toEqual({ name: "new", label: "New", group: "document" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([false, true])("resolves and wires the document in both modes (base=%s)", kgBaseMode => {
+    const encoded = encodeRunConfig(buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml: document, ...(kgBaseMode ? { kgBaseMode: true } : {}) }));
+    const resolved = resolveKgRefreshInputs({ AI_IMPLEMENT_RUN_CONFIG: encoded, GITHUB_OWNER: "acme", GITHUB_REPO: "kg", GITHUB_TOKEN: "token" });
+    expect(resolved.kgSourcesYml).toBe(document);
+    const pipeline = loadPipelineDefinition("pipelines/kg-refresh.yml", { existsSyncImpl: () => false, readFileSyncImpl: () => KG_REFRESH_PIPELINE_YAML });
+    const ctx = makeContext({ kgSourcesYml: resolved.kgSourcesYml });
+    ctx.setOutputs("clone", { workspaceDir: "/ws" });
+    expect(ctx.resolveInputs(pipeline.steps.find(s => s.id === "kg-scope-reconcile")!.inputs).kgSourcesYml).toBe(document);
+  });
+  it.each([false, true])("replaces the workspace and adds mapped scope without reporting additions (base=%s)", async kgBaseMode => {
+    const dir = testDir("document-scope");
+    writeFileSync(join(dir, "sources.yml"), "namespace: old\nknowledge_graph:\n  name: old\n  label: Old\n  group: retained\ntrackers:\n  - team: LOST\n");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "token");
+    try {
+      const result = await kgScopeReconcileStep.run(makeContext(), {
+        workspaceDir: dir, kgSourcesYml: document, kgBaseMode, kgNamespace: "https://new/", kgCodeRepo: "acme/code", kgGraphName: "new", kgGraphLabel: "New", callbackUrl: "https://orch",
+        fetchImpl: (async () => new Response(JSON.stringify([{ repo: "acme/extra", teamKey: "NEW", defaultBranch: "main", ticketingProvider: "linear" }]))) as typeof fetch,
+      }, noopReporter);
+      const raw = readFileSync(join(dir, "sources.yml"), "utf8");
+      const parsed = parseDocument(raw).toJS();
+      expect(parsed.trackers).toEqual([{ kind: "linear", team: "NEW", tier: "secondary" }]);
+      expect(parsed.secondary_repos).toEqual([{ slug: "acme/extra", branch: "main" }]);
+      if (kgBaseMode) expect(parsed.knowledge_graph).toEqual({ name: "new", label: "New", group: "retained" });
+      else expect(raw).toBe(document + "secondary_repos:\n  - slug: acme/extra\n    branch: main\ntrackers:\n  - kind: linear\n    team: NEW\n    tier: secondary\n");
+      expect(result).toEqual({ addedRepos: 0, addedTeams: 0, addedRepoSlugs: [], addedTeamNames: [], mappedProjectCount: 1 });
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([false, true].flatMap(kgBaseMode => ["callback", "token", "http", "throw", "malformed"].map(failure => ({ kgBaseMode, failure }))))("fails document reconciliation on $failure failure (base=$kgBaseMode)", async ({ kgBaseMode, failure }) => {
+    const dir = testDir("document-failure");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", failure === "token" ? "" : "token");
+    try {
+      await expect(kgScopeReconcileStep.run(makeContext(), {
+        workspaceDir: dir, kgSourcesYml: document, kgBaseMode, callbackUrl: failure === "callback" ? null : "https://orch",
+        fetchImpl: (async () => {
+          if (failure === "throw") throw new Error("network");
+          return failure === "http" ? new Response("", { status: 500 }) : new Response("{}");
+        }) as typeof fetch,
+      }, noopReporter)).rejects.toThrow(
+        failure === "callback" ? "requires a callback URL"
+          : failure === "token" ? "requires RUN_PROGRESS_TOKEN"
+          : failure === "http" ? "scope fetch failed: HTTP 500"
+          : failure === "throw" ? "scope fetch failed: Error: network"
+          : "scope fetch failed: Error: invalid scope response",
+      );
+    } finally { vi.unstubAllEnvs(); }
   });
 });

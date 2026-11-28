@@ -211,6 +211,14 @@ export async function stageGate(deps: KgRailDeps, input: RailContext): Promise<R
   const sourceDir = input.sourceDir;
   const stagedAt = new Date().toISOString();
   try {
+    // Keep code beside the fetched snapshot: materialize resolves snapshot/ and out/
+    // relative to its module. Local dev without image code keeps the fetched copy.
+    const imageIngest = join(deps.kgDir, "kg_ingest");
+    if (existsSync(imageIngest)) {
+      const fetchedIngest = join(sourceDir, "kg_ingest");
+      await rm(fetchedIngest, { recursive: true, force: true });
+      await cp(imageIngest, fetchedIngest, { recursive: true });
+    }
     // KGB-9's contract: this copies committed vectors and hard-fails on a stamp mismatch
     // or missing artifact. Nothing embeds — ever.
     await deps.materialize(join(deps.kgDir, ".venv", "bin", "python"), sourceDir);

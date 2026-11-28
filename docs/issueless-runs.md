@@ -265,6 +265,20 @@ The `clone-code-repo` step clones with **full history** (`depth: full` in `pipel
 
 The `code-repo/` directory is passed as `--code-repo code-repo/` to the `kg-ingest` pipeline step, which spawns `python -m kg_ingest refresh`. When `codeRepoDir` is absent (because `clone-code-repo` was skipped or failed), `kg-ingest` fails immediately with `KG_INGEST_FAILED: no code repo in workspace` before invoking the CLI — a missing code repo is a loud, coded failure, never a silent continuation.
 
+In customer (local) mode, refresh prefers the KG code baked into the runner image at
+`/opt/kg-base`. It removes and replaces only `kg_ingest/`, `kg_query/`, and `ontology/`
+in the cloned workspace, then runs `/opt/kg-base/.venv/bin/python` with that workspace
+as the current directory. No virtual environment or pip installation runs; embeddings
+remain enabled. The CLI resolves data paths beside its code, so output and snapshot
+stay in the customer clone. Root inputs (`docs/`, `learnings/`, `README.md`,
+`sources.yml`, and `snapshot/`) are never copied from the image. The step logs
+`[kg-ingest] KG code: /opt/kg-base @ <commit>` using the image's `.base-commit`.
+For a custom runner image without `/opt/kg-base/kg_ingest`, refresh falls back to
+workspace `kg_ingest/`, creates the workspace venv and installs `requirements.txt`
+as before, logging `[kg-ingest] KG code: workspace`. If neither has code, it fails
+with `KgIngestError`. Base mode continues to run in `/opt/kg-base` with its baked
+venv and `--no-embed`.
+
 The `kg-ingest` step also receives the dependency token as `GH_TOKEN` in the subprocess environment so that `gh` commands (e.g. `gh pr list`) can authenticate against the GitHub API. The token is sourced from `ctx.data.dependencyToken` (set by `dependency-auth`) and is never written to the step log or passed as a CLI argument. When the dependency token is absent, the step logs one warning and the subprocess runs without `GH_TOKEN`.
 
 The dependency token does not grant write access to any repository; it is scoped to `contents: read` and `pull_requests: read` across all repositories the GitHub App installation covers.
@@ -298,7 +312,7 @@ Each secondary repo is cloned using a bare `https://github.com/<slug>.git` URL. 
 
 **Mounted mode:** when `AI_IMPLEMENT_WORKSPACE_MODE=mounted`, all secondary clones are skipped with a warning (the bind-mount covers the KG source repo only).
 
-**Future additions:** adding a fourth secondary repo, or changing a branch, requires only a `sources.yml` change in the KG source repo — the step reads the list dynamically and no orchestrator change is needed.
+**Future additions:** adding a fourth secondary repo, or changing a branch, requires only a change to the orchestrator Sources document — the step reads the list dynamically and no code change is needed.
 
 ### `--repos-root` flag to the ingest
 
@@ -307,6 +321,29 @@ The `kg-ingest` step passes `--repos-root <workspaceDir>/repos` to `python -m kg
 ### KG push token
 
 The runner's `kg-snapshot-push` step pushes the snapshot branch with the primary token, exactly as the implement pipeline's `push` step does; there is no separate push-token endpoint. The publication token (§6) is the credential the runner exchanges for that scoped token.
+
+### KG sources document
+
+The orchestrator's stored Sources document is the source of truth. At dispatch,
+the journaled envelope step reads the current document into optional
+`kgSourcesYml` in both customer (local) and base (Stardog) modes; retries reuse
+that frozen run data. Each refresh writes it to the workspace `sources.yml`
+before any source readers run, then applies the existing base identity values
+and mapped repositories and teams. Base mode retains the template's
+`knowledge_graph` block when the document has no such map.
+
+The file in the KG repository is a written copy: each refresh replaces it, so
+hand edits there are lost. This also applies to dry runs starting from a KG
+repository PR; they use the orchestrator document rather than the PR's file.
+Customer publication stages the copy with the snapshot even when scope reports
+no additions. Document runs require a successful authenticated scope fetch;
+mapped additions are written but reported as in sync.
+
+Without a stored document, the existing workspace-file behavior remains.
+The dev harness has no orchestrator document and keeps its local `sources.yml`.
+The document must be at most 32,768 bytes in its JSON-encoded UTF-8 form,
+so the base64-encoded run data stays under GitHub Actions' workflow input limit
+of 65,535 characters.
 
 ### Scope endpoint
 
@@ -325,7 +362,7 @@ The endpoint (`handleKgScopeRequest` in `src/runner-callback.ts`) is gated the s
 ]
 ```
 
-Only these four fields cross the boundary — no `ticketingConfig`, token, or other credential-shaped field ever leaves the orchestrator. The step diffs this scope against `secondary_repos`/`trackers` already present in the cloned `sources.yml` and appends any missing entries (see `docs/kg-architecture.md`'s "Scope contract" section for what the rail will and will not touch). It parses `sources.yml` with `yaml` only to find offsets and splices the new entries into the original text, so comments and alignment on unrelated lines stay byte-for-byte. For an empty value (`trackers:` or `trackers: []`, as the `bd-knowledge-graph-base` template ships) the block is spliced in after the key's `:`, and the commented example lines that follow stay in the file. Before writing, the step re-parses its output and passes it only when the document has no parse errors, `secondary_repos` and `trackers` are sequences, and every added slug and team is present. On failure it logs the generated text under the `[kg-scope-reconcile]` prefix and throws without writing, so the run fails at this step rather than letting `kg-ingest` run against a scope it was not given. A dry run does the same splice, parse check and write into its own scratch clone and logs `dry-run: added repos=N teams=M to the scratch clone (not pushed)`, so `kg-tracker-data` and `kg-ingest` test the scope a live run would use; `kg-snapshot-push` exits before any commit, so the reconciled manifest is never pushed.
+Only these four fields cross the boundary — no `ticketingConfig`, token, or other credential-shaped field ever leaves the orchestrator. The step diffs this scope against `secondary_repos`/`trackers` already present in the workspace `sources.yml` (after writing the orchestrator document when supplied) and appends any missing entries (see `docs/kg-architecture.md`'s "Scope contract" section for what the rail will and will not touch). It parses `sources.yml` with `yaml` only to find offsets and splices the new entries into the original text, so comments and alignment on unrelated lines stay byte-for-byte. For an empty value (`trackers:` or `trackers: []`, as the `bd-knowledge-graph-base` template ships) the block is spliced in after the key's `:`, and the commented example lines that follow stay in the file. Before writing, the step re-parses its output and passes it only when the document has no parse errors, `secondary_repos` and `trackers` are sequences, and every added slug and team is present. On failure it logs the generated text under the `[kg-scope-reconcile]` prefix and throws without writing, so the run fails at this step rather than letting `kg-ingest` run against a scope it was not given. A dry run does the same splice, parse check and write into its own scratch clone and logs `dry-run: added repos=N teams=M to the scratch clone (not pushed)`, so `kg-tracker-data` and `kg-ingest` test the scope a live run would use; `kg-snapshot-push` exits before any commit, so the reconciled manifest is never pushed.
 
 ### Tracker-data endpoint
 
@@ -563,6 +600,8 @@ After the refresh PR is open, `kg-snapshot-push` classifies the run and, for exa
 ---
 
 ## 10. Local dev path for kg-refresh
+
+When the runner image contains `/opt/kg-base`, the ingest step runs the image's `kg_ingest/`, `kg_query/`, and `ontology/`. Local edits to those directories in the KG checkout are not run.
 
 The dev harness supports a `--phase kg-refresh` mode that runs the kg-refresh pipeline locally without an orchestrator, without mounted-workspace mode, and without contacting GitHub for the primary clone. It is the fastest way to verify `sources.yml` changes and the snapshot guard locally before dispatching a real run.
 

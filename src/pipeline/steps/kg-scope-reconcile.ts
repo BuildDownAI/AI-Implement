@@ -25,6 +25,7 @@ interface KgScopeReconcileInputs extends Record<string, unknown> {
   kgCodeRepo?: string;
   kgGraphName?: string;
   kgGraphLabel?: string;
+  kgSourcesYml?: string;
   /** Dev-harness / dry-run mode: reconcile into the run's scratch clone like a live run, so later steps test the same scope; the clone is never pushed. */
   dryRun?: boolean;
   /**
@@ -260,6 +261,24 @@ export const kgScopeReconcileStep: StepModule<KgScopeReconcileInputs, KgScopeRec
       writeFileSyncImpl: writeFn = writeFileSync,
     } = inputs;
 
+    const hasDocument = Boolean(inputs.kgSourcesYml);
+    const strictScope = inputs.kgBaseMode || hasDocument;
+    const scopeMode = inputs.kgBaseMode ? "base-mode" : "document";
+    if (hasDocument) {
+      const workspace = parseDocument(readSourcesYmlRaw(workspaceDir));
+      const graph = workspace.get("knowledge_graph", true);
+      let raw = inputs.kgSourcesYml!;
+      if (inputs.kgBaseMode) {
+        const document = parseDocument(raw);
+        if (!isMap(document.get("knowledge_graph", true)) && isMap(graph)) {
+          document.set("knowledge_graph", graph);
+          raw = document.toString();
+        }
+      }
+      writeFn(join(workspaceDir, "sources.yml"), raw);
+    }
+    console.log(`[kg-scope-reconcile] sources.yml source: ${hasDocument ? "orchestrator document" : "workspace file"}`);
+
     if (inputs.kgBaseMode) {
       const doc = parseDocument(readSourcesYmlRaw(workspaceDir));
       if (doc.errors.length) throw new Error("base sources.yml is invalid");
@@ -274,7 +293,7 @@ export const kgScopeReconcileStep: StepModule<KgScopeReconcileInputs, KgScopeRec
     }
 
     if (!callbackUrl) {
-      if (inputs.kgBaseMode) throw new Error("base-mode scope reconcile requires a callback URL");
+      if (strictScope) throw new Error(`${scopeMode} scope reconcile requires a callback URL`);
       console.log("[kg-scope-reconcile] no callback URL; scope reconcile skipped");
       return EMPTY_OUTPUTS;
     }
@@ -283,7 +302,7 @@ export const kgScopeReconcileStep: StepModule<KgScopeReconcileInputs, KgScopeRec
     // in step inputs, which are persisted to the step log and exposed via the admin API.
     const progressToken = process.env.RUN_PROGRESS_TOKEN?.trim() || null;
     if (!progressToken) {
-      if (inputs.kgBaseMode) throw new Error("base-mode scope reconcile requires RUN_PROGRESS_TOKEN");
+      if (strictScope) throw new Error(`${scopeMode} scope reconcile requires RUN_PROGRESS_TOKEN`);
       console.log("[kg-scope-reconcile] no progress token (RUN_PROGRESS_TOKEN); scope reconcile skipped");
       return EMPTY_OUTPUTS;
     }
@@ -297,15 +316,15 @@ export const kgScopeReconcileStep: StepModule<KgScopeReconcileInputs, KgScopeRec
         headers: { Authorization: `Bearer ${progressToken}` },
       });
       if (!res.ok) {
-        if (inputs.kgBaseMode) throw new Error(`base-mode scope fetch failed: HTTP ${res.status}`);
+        if (strictScope) throw new Error(`${scopeMode} scope fetch failed: HTTP ${res.status}`);
         console.warn(`[kg-scope-reconcile] ${url} returned HTTP ${res.status}; scope reconcile skipped`);
         return EMPTY_OUTPUTS;
       }
       const parsed = (await res.json()) as unknown;
-      if (inputs.kgBaseMode && !Array.isArray(parsed)) throw new Error("invalid scope response");
+      if (strictScope && !Array.isArray(parsed)) throw new Error("invalid scope response");
       mappings = Array.isArray(parsed) ? (parsed as KgScopeMapping[]) : [];
     } catch (err) {
-      if (inputs.kgBaseMode) throw new Error(`base-mode scope fetch failed: ${String(err)}`);
+      if (strictScope) throw new Error(`${scopeMode} scope fetch failed: ${String(err)}`);
       console.warn(
         `[kg-scope-reconcile] fetch failed: ${err instanceof Error ? err.message : String(err)}; scope reconcile skipped`,
       );
@@ -380,6 +399,7 @@ export const kgScopeReconcileStep: StepModule<KgScopeReconcileInputs, KgScopeRec
         ? `[kg-scope-reconcile] dry-run: added repos=${repoAdditions.length} teams=${teamAdditions.length} to the scratch clone (not pushed)`
         : `[kg-scope-reconcile] added repos=${repoAdditions.length} teams=${teamAdditions.length}`,
     );
+    if (hasDocument) return { ...EMPTY_OUTPUTS, mappedProjectCount };
     return { addedRepos: repoAdditions.length, addedTeams: teamAdditions.length, addedRepoSlugs, addedTeamNames, mappedProjectCount };
   },
 };

@@ -1,8 +1,8 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { KG_DIR } from "./kg-sidecar.js";
-import { validateKgCodeRepo, validateKgGraphLabel } from "./kg-refresh-source.js";
+import { validateKgSourcesDocument, validateKgCodeRepo, validateKgGraphLabel } from "./kg-refresh-source.js";
 
 /**
  * Settings an environment variable writes once, when no row exists. From then on the row is the
@@ -129,4 +129,15 @@ export function seedSettingsFromEnv(env: Readonly<Record<string, string | undefi
     }
     if (codeRepo) db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("kg_code_repo", codeRepo);
   }
+  if (!db.prepare("SELECT 1 FROM settings WHERE key = ?").get("kg_sources_yml") &&
+      !existsSync(join(kgDir, ".base-only")) && existsSync(join(kgDir, "sources.yml"))) {
+    try {
+      const text = readFileSync(join(kgDir, "sources.yml"), "utf8");
+      validateKgSourcesDocument(text);
+      db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("kg_sources_yml", text);
+    } catch (error) {
+      console.warn(`[settings] kg_sources_yml was not seeded: ${(error as Error).message}`);
+    }
+  }
+
 }

@@ -1,3 +1,4 @@
+import { setOrchestratorSetting } from "../orchestrator-settings.js";
 // Unit tests for the kg-refresh production composer and ingress client (AII-895).
 // No Docker and no Restate runtime: the services are only constructed, the GHA dispatch
 // is exercised against a mocked postWorkflowDispatch, and the client against a faked fetch.
@@ -408,6 +409,22 @@ describe("the dispatch closure writes nothing", () => {
 });
 
 describe("buildEnvelope", () => {
+  it.each([false, true])("reads the current sources document at envelope time (base=%s)", async base => {
+    await testDb({ mode: "memory" });
+    const source = base ? { mode: "base" as const, runRepo: "acme/kg", kgCodeRepo: "acme/kg", kgNamespace: "https://kg/", kgGraphName: "graph", kgGraphLabel: "Graph", kgStardogDb: "database" } : undefined;
+    createProductionKgRefreshServices(makeInput({ source }));
+    const build = () => capturedWorkflowDeps.current!.buildEnvelope({ triggerId: "sources" }, "KG");
+    expect(build()).not.toHaveProperty("kgSourcesYml");
+    for (const document of ["namespace: https://one/\n", "# café\nnamespace: https://two/\n"]) {
+      setOrchestratorSetting("kgSourcesYml", document);
+      expect(build().kgSourcesYml).toBe(document);
+    }
+    for (const empty of ["", null]) {
+      setOrchestratorSetting("kgSourcesYml", empty);
+      expect(build()).not.toHaveProperty("kgSourcesYml");
+    }
+  });
+
   it("builds the envelope from the run input, the mapping's token scope and the callback URL", () => {
     createProductionKgRefreshServices(makeInput());
     const envelope = capturedWorkflowDeps.current!.buildEnvelope(
