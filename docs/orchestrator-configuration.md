@@ -227,5 +227,7 @@ that file exists and `/app/kg/.base-only` does not. Existing rows (including emp
 rows) win. The seed uses the same validation as the settings API: a YAML map, at
 most 32,768 characters, with no absolute paths or `..` segments in primary or
 secondary repository `doc_globs` and `doc_exclude`. Invalid text stores nothing and
-logs one warning. Checkout `path:` values are not validated. The stored document
-is not yet read by refresh runs.
+logs one warning. Checkout `path:` values are not validated. Refresh runs read the
+stored document into the dispatch envelope as `kgSourcesYml` and apply it to the
+workspace's `sources.yml` in both customer and base modes. Without a stored
+document, refresh runs use the existing workspace file.
