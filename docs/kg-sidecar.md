@@ -37,11 +37,10 @@ Inside the orchestrator process, `KgSidecar.start()` sets `KG_SIDECAR_URL` only 
 
 ### Acquiring the KG source
 
-The knowledge-graph repository is private. A **BuildKit build secret** mounts a GitHub token for exactly one `RUN` layer to clone it; the token is never written to `ARG`, `ENV`, or image history.
+The customer knowledge-graph repository is private; the base code repository is public. A **BuildKit build secret** mounts a GitHub token for exactly one `RUN` layer to clone the customer repository; the token is never written to `ARG`, `ENV`, or image history.
 
 Set `KG_SOURCE_REPO` to a GitHub `owner/repo` value to bundle a graph — for example
-`Answer9-llc/knowledge-graph-answer9-app` for a project-specific graph. An unset value builds
-without a sidecar: the orchestrator boots normally, and `/mcp` serves without the `kg_*` tools. `KG_SOURCE_REPO` is
+`Answer9-llc/knowledge-graph-answer9-app` for a project-specific graph. An unset value bakes base `kg_query`, `kg_ingest`, and `requirements.txt` with a `.base-only` marker and no customer data, ready for a remote store once credentials are configured. `KG_SOURCE_REPO` is
 deliberately a repo identifier, not a URL: `src/deploy.ts` validates it before minting a
 repo-scoped installation token, and the Dockerfile validates the same build arg before
 constructing the clone URL.
@@ -57,11 +56,11 @@ That requirement is a consequence of automating the deploy, and it is worth unde
 
 The App installation was chosen because it adds no new secret and keeps the per-deploy token scoped to a single repository. Its cost is that installation-*wide* tokens — the dependency-token vending path mints one — now reach the knowledge-graph repository too. That is bounded: the setting defaults to off per project, and a per-project repository list is already planned to replace the all-or-nothing scope. Revisit this if that plan changes.
 
-The mount is declared `required=false`, so a build with no secret still succeeds — it logs `[kg] sidecar-less build` and produces a working orchestrator without `/mcp`. That fail-soft behaviour is deliberate, and it is also the trap described below.
+The mount is declared `required=false`, so a customer build with no secret still succeeds — it logs `[kg] sidecar-less build` and produces a working orchestrator whose `/mcp` serves without the `kg_*` tools. That fail-soft behaviour is deliberate, and it is also the trap described below.
 
 ### The four build stages
 
-1. **Clone** — copies `kg_query`, `kg_ingest`, and `snapshot` plus the top-level files, then generates `start.sh` with the runtime environment baked in.
+1. **Assemble** — copies `kg_query`, `kg_ingest`, and `requirements.txt` from the public base archive. Authenticated customer builds add only `snapshot` and `sources.yml` from the customer clone, with no `.base-only` marker. Customer builds with an absent or empty token copy no KG inputs. When `kg_query` is present, the build generates `start.sh` with the runtime environment baked in.
 2. **Dependency install** — creates `/app/kg/.venv` from `requirements.txt`. Absent requirements means no venv, and everything downstream skips.
 3. **Model bake** — warms the fastembed model `BAAI/bge-small-en-v1.5` into `FASTEMBED_CACHE_PATH=/app/kg/.fastembed-cache` so the running sidecar never fetches it at query time. **Soft failure** — logs `[kg] WARNING: EMBEDDINGS BUILD FAILED`, writes `kg/.embeddings-failed`, and continues lexical-only.
 4. **Materialize and embed** — `kg_ingest.materialize --no-embed` produces `out/graph.trig`, then a second full pass adds semantic vectors. The graph pass is a **hard failure**: it is the one step not wrapped in a fallback, so a broken graph fails the build. The embed pass is **soft**: it writes `kg/.embeddings-failed` and falls back to lexical-only search.
@@ -72,7 +71,7 @@ When `docker-entrypoint.sh` detects `kg/.embeddings-failed` at boot (or finds `o
 
 ### The graph is built from committed data, at build time
 
-The clone brings three directories — `kg_query` (the server), `kg_ingest` (the transformer), and `snapshot` (the source data) — plus `requirements.txt` and `sources.yml`. The KG repository owns both the mechanism and the data.
+The public base archive supplies `kg_query` (the server), `kg_ingest` (the transformer), and `requirements.txt`. The customer clone supplies only `snapshot` (the source data) and `sources.yml`. Customer code and dependencies are not copied into the image.
 
 **There is no runtime ingestion.** Nothing crawls, refreshes, or re-materializes while the orchestrator runs. The graph's freshness is a product of two separate things: when the snapshot was last committed to the KG repository, and when this image was last built. A perfectly healthy sidecar can serve a months-old view of the world, and nothing in its responses indicates the age of what it is serving. The clone is `--depth 1`, so the image does not carry the history that would let you check.
 
