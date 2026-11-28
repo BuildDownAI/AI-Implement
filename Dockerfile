@@ -6,8 +6,8 @@
 #
 # Keep the Node version aligned with the repo pins (.node-version / .nvmrc).
 # better-sqlite3 is a native addon whose lifecycle behavior can change across Node releases.
-# Select an artifact stage before the runtime stage. BuildKit skips the unused
-# base download entirely when a customer repository is configured.
+# Select an artifact stage before the runtime stage. Both modes use base KG code;
+# customer builds add only graph data and sources.yml from the configured repository.
 ARG KG_SOURCE_REPO
 ARG KG_ARTIFACT_KIND=${KG_SOURCE_REPO:+customer}
 
@@ -38,7 +38,8 @@ ARG KG_BASE_REPO=BuildDownAI/bd-knowledge-graph-base
 ADD https://codeload.github.com/${KG_BASE_REPO}/tar.gz/refs/heads/main /tmp/kg-base.tgz
 
 FROM kg-runtime AS kg-artifact-customer
-RUN mkdir -p /tmp
+ARG KG_BASE_REPO=BuildDownAI/bd-knowledge-graph-base
+ADD https://codeload.github.com/${KG_BASE_REPO}/tar.gz/refs/heads/main /tmp/kg-base.tgz
 
 FROM kg-artifact-${KG_ARTIFACT_KIND:-base} AS kg-artifact
 
@@ -116,13 +117,16 @@ RUN --mount=type=secret,id=kg_token,required=false \
                /tmp/kg-src \
         && unset KG_TOKEN \
         && mkdir -p /app/kg \
-        && for d in kg_query kg_ingest snapshot; do \
+        && mkdir -p /tmp/kg-base \
+        && tar -xzf /tmp/kg-base.tgz -C /tmp/kg-base --strip-components=1 \
+        && cp -r /tmp/kg-base/kg_query /tmp/kg-base/kg_ingest /tmp/kg-base/requirements.txt /app/kg/ \
+        && for d in snapshot; do \
                [ -d /tmp/kg-src/$d ] && cp -r /tmp/kg-src/$d /app/kg/ || true; \
            done \
-        && for f in requirements.txt sources.yml; do \
+        && for f in sources.yml; do \
                [ -f /tmp/kg-src/$f ] && cp /tmp/kg-src/$f /app/kg/ || true; \
            done \
-        && rm -rf /tmp/kg-src; \
+        && rm -rf /tmp/kg-src /tmp/kg-base; \
     else \
         echo "[kg] sidecar-less build — kg_token secret absent or empty, /mcp will serve without kg_* tools"; \
     fi
