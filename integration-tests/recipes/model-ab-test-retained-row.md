@@ -12,11 +12,14 @@ Manual: use a disposable project and issues with fake runner transports.
 
 1. Enable the project's A/B test with two distinct implementation account entries.
    Admit issues until ModelAbTest assigns one to row second.
-2. Make entry 2 unavailable, then prepare that issue's run. Inspect its immutable
+2. Add a usable entry 3. Make entry 2 unavailable (for example, use a Bedrock
+   entry on local-docker), then prepare that issue's run. Inspect its immutable
    snapshot and request get_fleet_report for the project repository.
 3. Restore entry 2 and prepare a later run of the same issue.
 4. In isolated report fixtures, include first/chosen-1 and second/chosen-2 runs,
    a call with the selected model but another provider, and a matching control.
+5. Include an unmoved second-row issue alongside the no-second-row issue, with
+   different providers and models. Also inspect a group with only moved issues.
 
 ## Asserts
 
@@ -27,4 +30,6 @@ Manual: use a disposable project and issues with fake runner transports.
 - Both wrong-entry fixtures and the provider mismatch count as moved within
   their assigned groups; the matching control contributes normally.
 - The checkbox hint starts with “When set” whether checked or clear.
+- Group provider and model labels come only from unmoved issues, excluding all
+  runs of each moved issue. A group with only moved issues has null labels.
 - Fleet report response keys remain unchanged.

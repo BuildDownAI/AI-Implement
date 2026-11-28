@@ -1043,6 +1043,18 @@ describe("explicit A/B rows", () => {
   function payload(dispatchId: string) {
     return JSON.parse((dedup.getDb().prepare("SELECT resolved_config_json FROM run_agent_config_snapshots WHERE dispatch_id = ?") .get(dispatchId) as { resolved_config_json: string }).resolved_config_json);
   }
+  it("uses ordinary resolution when entry 2 fails even if entry 3 is usable", async () => {
+    configure();
+    deps.checkRunnerCapability = async () => true;
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTest: { row: "second", issueId: "issue" },
+    }), deps));
+    expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(prep.loadStoredAbTest("d1")).toEqual({
+      row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0,
+    });
+  });
+
   it("selects and freezes the second entry with only later fallbacks", async () => {
     configure();
     const baseline = ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
