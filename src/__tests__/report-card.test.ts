@@ -1116,7 +1116,7 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }, provider = "openai") {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }, provider = "openai", fallbackModel?: string) {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
     agent: "codex", provider, model: stage === "implementation" ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
@@ -1130,7 +1130,7 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
     VALUES (?, ?, 'project', ?, ?, ?, 1)`).run(dispatchId, dispatchId,
-      malformed ? "{" : JSON.stringify({ stages, profiles, ...(abTest ? { selection: { implementation: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
+      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { implementation: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
 
@@ -1317,6 +1317,20 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("moves an issue with one implementation call on the stored stage fallback model", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "stage-fallback" });
+    storeSnapshot("stage-fallback", "primary", false, { row: "second", issueId: "issue" }, "openai", "stage-fallback-model");
+    const db = dedup.getDb();
+    db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('call', 'stage-fallback', 'implementation', 'profile', 1, 'codex', 'openai',
+        'stage-fallback-model', 'openai-api-key', 'succeeded', 1, ?)`)
+      .run(JSON.stringify({ costUsd: 5, tokensIn: 100, tokensOut: 10, costStatus: "reported" }));
+    expect(rc.getFleetReport().abTest[0]!.second).toMatchObject({
+      issues: 1, movedIssues: 1, jobs: 0, costUsd: null, tokensIn: null, tokensOut: null,
+    });
+  });
+
   it("moves no-second-row issues even when the chosen entry and calls match", () => {
     const db = dedup.getDb();
     for (const [dispatchId, cost] of [["stable", 2], ["fallback", 50], ["retry", 20]] as const) {

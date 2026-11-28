@@ -245,6 +245,7 @@ excludes `test-org/%` repos. The response has:
   reason of `no-second-row`, a stored chosen entry index differing from the row
   (0 for first, 1 for second), or an implementation call on another model or
   provider than the stored selection marks its issue moved within that group.
+  This includes a change to the stored stage fallback model on the same account.
   A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,

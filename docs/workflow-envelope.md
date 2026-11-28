@@ -417,7 +417,9 @@ Validation is strict (`parseModelAuthContext`, mirrored in the workflow `jq`): k
 Configured stage defaults and project overrides accept an optional `fallbackModel`
 (non-empty string or `null`). A non-null project value wins; null restores
 inheritance. A fallback must differ from the resolved primary model and shares the
-stage's account profile. The resolved admin route includes `values.fallbackModel`
+stage's account profile. A call on the stored stage fallback model is stored under
+that model, with the other attribution fields still checked against the stored
+account selection and profile. The resolved admin route includes `values.fallbackModel`
 and `sources.fallbackModel` (null when absent).
 
 Operators edit the orchestrator default in the "Fallback model" column of the
