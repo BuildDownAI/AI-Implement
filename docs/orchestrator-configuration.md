@@ -225,8 +225,8 @@ missing means no document; clearing persists an empty row so boot cannot restore
 When no row exists, boot seeds the exact text from `/app/kg/sources.yml` only if
 that file exists and `/app/kg/.base-only` does not. Existing rows (including empty
 rows) win. The seed uses the same validation as the settings API: a YAML map, at
-most 32,768 characters, with no absolute paths or `..` segments in primary or
-secondary repository `doc_globs` and `doc_exclude`. Invalid text stores nothing and
+most 32,768 bytes in its JSON-encoded UTF-8 form, with no absolute paths or
+`..` segments in primary or secondary repository `doc_globs` and `doc_exclude`. Invalid text stores nothing and
 logs one warning. Checkout `path:` values are not validated. Refresh runs read the
 stored document into the dispatch envelope as `kgSourcesYml` and apply it to the
 workspace's `sources.yml` in both customer and base modes. Without a stored

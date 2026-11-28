@@ -53,8 +53,8 @@ export function validateKgGraphLabel(raw: unknown): string | null {
 export function validateKgSourcesDocument(raw: unknown): string | null {
   if (raw !== null && typeof raw !== "string") throw new Error("kg_sources_yml must be a string or null");
   if (raw === null || raw === "") return null;
-  if (raw.length > 32768) throw new Error("kg_sources_yml must be 32,768 characters or fewer");
-  const document = parseDocument(raw);
+  if (Buffer.byteLength(JSON.stringify(raw), "utf8") > 32768) throw new Error("kg_sources_yml must be 32,768 bytes or fewer");
+  const document = parseDocument(raw, { merge: true });
   if (document.errors.length) throw new Error("kg_sources_yml contains invalid YAML: " + document.errors[0].message);
   if (!isMap(document.contents)) throw new Error("kg_sources_yml must be a YAML map");
   const sources = document.toJS({ maxAliasCount: 100 }) as Record<string, unknown>;

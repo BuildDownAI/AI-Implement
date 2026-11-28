@@ -6032,7 +6032,7 @@ describe("kgSnapshotPushStep — refresh PR flow", () => {
     writeFileSync(join(tmpDir, "snapshot", "parts", "docs.nt"), "<s> <p> <o> .\n");
     writeFileSync(join(tmpDir, "snapshot", "embeddings.npz"), "binary");
     writeFileSync(join(tmpDir, "snapshot", "embeddings.stamp"), "2026-09-05T08:00:00Z");
-    // An uncommitted, untracked sources.yml with no scope additions declared must not be staged.
+    // The orchestrator document must be staged even when no scope additions are declared.
     writeFileSync(join(tmpDir, "sources.yml"), "code_repo:\n  slug: org/code-repo\n");
 
     const github = refreshPrApi(19);
@@ -7262,7 +7262,13 @@ describe("orchestrator sources document", () => {
           if (failure === "throw") throw new Error("network");
           return failure === "http" ? new Response("", { status: 500 }) : new Response("{}");
         }) as typeof fetch,
-      }, noopReporter)).rejects.toThrow();
+      }, noopReporter)).rejects.toThrow(
+        failure === "callback" ? "requires a callback URL"
+          : failure === "token" ? "requires RUN_PROGRESS_TOKEN"
+          : failure === "http" ? "scope fetch failed: HTTP 500"
+          : failure === "throw" ? "scope fetch failed: Error: network"
+          : "scope fetch failed: Error: invalid scope response",
+      );
     } finally { vi.unstubAllEnvs(); }
   });
 });

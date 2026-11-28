@@ -1,3 +1,4 @@
+import { validateKgSourcesDocument } from "../kg-refresh-source.js";
 import { sealModelAuthBootstrap } from "../model-auth-seal.js";
 import { MODEL_AUTH_ENV } from "../model-auth-contract.js";
 import { makeGrant } from "./helpers/fixtures/configured-run.js";
@@ -1183,11 +1184,12 @@ describe("KG sources document transport", () => {
     expect(decodeTrustedRunConfig(encodeTrustedRunConfig(config)).kgSourcesYml).toBe(kgSourcesYml);
     expect(diagnosticProjection(config).kgSourcesYml).toBe(kgSourcesYml);
   });
-  it("transports a 32 KiB document", () => {
-    const kgSourcesYml = "#" + "x".repeat(32766) + "\n";
+  it("transports the largest accepted document within the workflow input limit", () => {
+    const kgSourcesYml = "a: " + "x".repeat(32763);
     const encoded = encodeRunConfig(buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml }));
-    expect(Buffer.byteLength(kgSourcesYml)).toBe(32768);
+    expect(Buffer.byteLength(JSON.stringify(kgSourcesYml), "utf8")).toBe(32768);
+    expect(validateKgSourcesDocument(kgSourcesYml)).toBe(kgSourcesYml);
     expect(decodeRunConfig(encoded).kgSourcesYml).toBe(kgSourcesYml);
-    expect(Buffer.byteLength(encoded)).toBe(43908);
+    expect(encoded.length).toBeLessThan(65535);
   });
 });

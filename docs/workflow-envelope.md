@@ -510,7 +510,7 @@ never submits `LateExternalReview`. The verdict is not a merge gate.
 
 The orchestrator's stored Sources document is the source of truth. At dispatch,
 the journaled envelope step reads the current document into optional
-`kgSourcesYml` in both customer (Stardog) and base (local) modes; retries reuse
+`kgSourcesYml` in both customer (local) and base (Stardog) modes; retries reuse
 that frozen run data. Each refresh writes it to the workspace `sources.yml`
 before any source readers run, then applies the existing base identity values
 and mapped repositories and teams. Base mode retains the template's
