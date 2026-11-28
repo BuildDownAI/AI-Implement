@@ -312,7 +312,7 @@ Each secondary repo is cloned using a bare `https://github.com/<slug>.git` URL. 
 
 **Mounted mode:** when `AI_IMPLEMENT_WORKSPACE_MODE=mounted`, all secondary clones are skipped with a warning (the bind-mount covers the KG source repo only).
 
-**Future additions:** adding a fourth secondary repo, or changing a branch, requires only a `sources.yml` change in the KG source repo — the step reads the list dynamically and no orchestrator change is needed.
+**Future additions:** adding a fourth secondary repo, or changing a branch, requires only a change to the orchestrator Sources document — the step reads the list dynamically and no orchestrator change is needed.
 
 ### `--repos-root` flag to the ingest
 
@@ -321,6 +321,28 @@ The `kg-ingest` step passes `--repos-root <workspaceDir>/repos` to `python -m kg
 ### KG push token
 
 The runner's `kg-snapshot-push` step pushes the snapshot branch with the primary token, exactly as the implement pipeline's `push` step does; there is no separate push-token endpoint. The publication token (§6) is the credential the runner exchanges for that scoped token.
+
+### KG sources document
+
+The orchestrator's stored Sources document is the source of truth. At dispatch,
+the journaled envelope step reads the current document into optional
+`kgSourcesYml` in both customer (Stardog) and base (local) modes; retries reuse
+that frozen run data. Each refresh writes it to the workspace `sources.yml`
+before any source readers run, then applies the existing base identity values
+and mapped repositories and teams. Base mode retains the template's
+`knowledge_graph` block when the document has no such map.
+
+The file in the KG repository is a written copy: each refresh replaces it, so
+hand edits there are lost. This also applies to dry runs starting from a KG
+repository PR; they use the orchestrator document rather than the PR's file.
+Customer publication stages the copy with the snapshot even when scope reports
+no additions. Document runs require a successful authenticated scope fetch;
+mapped additions are written but reported as in sync.
+
+Without a stored document, the existing workspace-file behavior remains.
+The dev harness has no orchestrator document and keeps its local `sources.yml`.
+The document can add up to 32 KiB before base64 encoding; there is no new
+transport size check.
 
 ### Scope endpoint
 
@@ -339,7 +361,7 @@ The endpoint (`handleKgScopeRequest` in `src/runner-callback.ts`) is gated the s
 ]
 ```
 
-Only these four fields cross the boundary — no `ticketingConfig`, token, or other credential-shaped field ever leaves the orchestrator. The step diffs this scope against `secondary_repos`/`trackers` already present in the cloned `sources.yml` and appends any missing entries (see `docs/kg-architecture.md`'s "Scope contract" section for what the rail will and will not touch). It parses `sources.yml` with `yaml` only to find offsets and splices the new entries into the original text, so comments and alignment on unrelated lines stay byte-for-byte. For an empty value (`trackers:` or `trackers: []`, as the `bd-knowledge-graph-base` template ships) the block is spliced in after the key's `:`, and the commented example lines that follow stay in the file. Before writing, the step re-parses its output and passes it only when the document has no parse errors, `secondary_repos` and `trackers` are sequences, and every added slug and team is present. On failure it logs the generated text under the `[kg-scope-reconcile]` prefix and throws without writing, so the run fails at this step rather than letting `kg-ingest` run against a scope it was not given. A dry run does the same splice, parse check and write into its own scratch clone and logs `dry-run: added repos=N teams=M to the scratch clone (not pushed)`, so `kg-tracker-data` and `kg-ingest` test the scope a live run would use; `kg-snapshot-push` exits before any commit, so the reconciled manifest is never pushed.
+Only these four fields cross the boundary — no `ticketingConfig`, token, or other credential-shaped field ever leaves the orchestrator. The step diffs this scope against `secondary_repos`/`trackers` already present in the workspace `sources.yml` (after writing the orchestrator document when supplied) and appends any missing entries (see `docs/kg-architecture.md`'s "Scope contract" section for what the rail will and will not touch). It parses `sources.yml` with `yaml` only to find offsets and splices the new entries into the original text, so comments and alignment on unrelated lines stay byte-for-byte. For an empty value (`trackers:` or `trackers: []`, as the `bd-knowledge-graph-base` template ships) the block is spliced in after the key's `:`, and the commented example lines that follow stay in the file. Before writing, the step re-parses its output and passes it only when the document has no parse errors, `secondary_repos` and `trackers` are sequences, and every added slug and team is present. On failure it logs the generated text under the `[kg-scope-reconcile]` prefix and throws without writing, so the run fails at this step rather than letting `kg-ingest` run against a scope it was not given. A dry run does the same splice, parse check and write into its own scratch clone and logs `dry-run: added repos=N teams=M to the scratch clone (not pushed)`, so `kg-tracker-data` and `kg-ingest` test the scope a live run would use; `kg-snapshot-push` exits before any commit, so the reconciled manifest is never pushed.
 
 ### Tracker-data endpoint
 

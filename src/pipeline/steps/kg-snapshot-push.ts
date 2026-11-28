@@ -1069,7 +1069,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
       "git config user.email",
     );
     runGit(workspaceDir, ["add", "snapshot/"], githubToken, "git add snapshot/");
-    if (scope.addedRepos.length > 0 || scope.addedTeams.length > 0) {
+    if (context.data.kgSourcesYml || scope.addedRepos.length > 0 || scope.addedTeams.length > 0) {
       // kg-scope-reconcile already wrote sources.yml earlier in this run; stage it
       // alongside the snapshot so a scope-only refresh still counts as staged below.
       runGit(workspaceDir, ["add", "sources.yml"], githubToken, "git add sources.yml");

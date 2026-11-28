@@ -155,6 +155,7 @@ export interface RunConfigV1 {
   kgCodeRepo?: string;
   kgGraphName?: string;
   kgGraphLabel?: string;
+  kgSourcesYml?: string;
   kgStardogDb?: string;
 
   /** True when this kg-refresh dispatch should run kg-snapshot-push in dry-run mode (AII-632). */
@@ -671,6 +672,7 @@ export interface KgRefreshRunConfigInput {
   kgCodeRepo?: string;
   kgGraphName?: string;
   kgGraphLabel?: string;
+  kgSourcesYml?: string;
   kgStardogDb?: string;
 
   kgSourceRepo: string;
@@ -702,6 +704,7 @@ export function buildKgRefreshRunConfig(input: KgRefreshRunConfigInput): RunConf
     ...(input.kgCodeRepo !== undefined ? { kgCodeRepo: input.kgCodeRepo } : {}),
     ...(input.kgGraphName !== undefined ? { kgGraphName: input.kgGraphName } : {}),
     ...(input.kgGraphLabel !== undefined ? { kgGraphLabel: input.kgGraphLabel } : {}),
+    ...(input.kgSourcesYml !== undefined ? { kgSourcesYml: input.kgSourcesYml } : {}),
     ...(input.kgStardogDb !== undefined ? { kgStardogDb: input.kgStardogDb } : {}),
     ...(runnerCallbackUrl ? { runnerCallbackUrl } : {}),
     ...(dependencyTokenScope != null ? { dependencyTokenScope } : {}),
@@ -737,7 +740,7 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   const { v, issue, prNumber, baseBranch, runnerPhase, branchPrefix, skillsRepo,
     runnerCallbackUrl, maxTurns, maxIterations, commentInstruction, sensitiveFiles,
     profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, kgSourceRepo,
-    kgDryRun, kgSourceRef, referenceRepos, baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgStardogDb,
+    kgDryRun, kgSourceRef, referenceRepos, baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
     reviewers, reviewProcess, trustedReviewAuthors, retryPolicy, reviewFix, agentConfig } = cfg;
   const out: RunConfigV1 = { v, issue };
   const prices = copyModelPrices(cfg.modelPrices);
@@ -777,6 +780,7 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (kgCodeRepo !== undefined) out.kgCodeRepo = kgCodeRepo;
   if (kgGraphName !== undefined) out.kgGraphName = kgGraphName;
   if (kgGraphLabel !== undefined) out.kgGraphLabel = kgGraphLabel;
+  if (kgSourcesYml !== undefined) out.kgSourcesYml = kgSourcesYml;
   if (kgStardogDb !== undefined) out.kgStardogDb = kgStardogDb;
   if (kgDryRun !== undefined) out.kgDryRun = kgDryRun;
   if (kgSourceRef !== undefined) out.kgSourceRef = kgSourceRef;

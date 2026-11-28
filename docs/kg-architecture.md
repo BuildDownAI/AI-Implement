@@ -551,17 +551,30 @@ for the base repo reflects the Settings value, while `base:drift` reflects sourc
 
 ### Scope contract
 
-The orchestrator's project mappings are the scope for `sources.yml`. The `kg-scope-reconcile`
-pipeline step (`src/pipeline/steps/kg-scope-reconcile.ts`, [docs/issueless-runs.md](issueless-runs.md)
-§5 "Scope endpoint") runs on every refresh, on the refresh branch, before ingest: it fetches the
-mapping set from `POST /api/runner/kg-scope` and additively maintains the manifest — each mapped
-repo not already `code_repo` or an existing `secondary_repos` entry is added as a secondary (the KG
-repo itself is skipped — it self-ingests and is never its own secondary), and
-each mapped team not already present is added to `trackers`. It **never removes** an entry (a
-repo or team decommissioned on the orchestrator side stays in `sources.yml` until an operator
-prunes it by hand) and **never touches `docs_sites` or `code_repo`'s `docs_url`** — doc roots stay
-entirely operator-owned, maintained through `bd-mega-kg-refresh` rather than this rail. A refresh
-with nothing to add logs `scope in sync` and leaves the file byte-for-byte unchanged.
+The orchestrator's stored Sources document is the source of truth for refreshes in
+both customer and base modes. Edit it under `/admin#kg-pipelines` → **Sources**.
+On each refresh, `kg-scope-reconcile` replaces the workspace `sources.yml` with
+this document before applying mapped scope. The repository file is a generated
+copy; hand edits there are lost on the next refresh. Base mode also applies the
+orchestrator's graph identity and retains the template's `knowledge_graph` map
+when the document omits it. Without a stored document, reconciliation uses the
+existing workspace file.
+
+The orchestrator's project mappings supply additional scope. The
+`kg-scope-reconcile` pipeline step (`src/pipeline/steps/kg-scope-reconcile.ts`,
+[docs/issueless-runs.md](issueless-runs.md) §5 "Scope endpoint") runs on every
+refresh, on the refresh branch, before ingest: it fetches the mapping set from
+`POST /api/runner/kg-scope` and additively maintains the manifest. Each mapped
+repo not already `code_repo` or an existing `secondary_repos` entry is added as a
+secondary (the KG repo itself is skipped because it self-ingests), and each
+mapped team not already present is added to `trackers`. Scope additions never
+remove entries or change `docs_sites` or `code_repo`'s `docs_url`. Maintain those
+fields in the stored Sources document, or in the repository file when no document
+is stored. To remove a repo or team, remove its mapping and prune it from that
+source document. With a stored document, mapped additions are written to the
+generated copy but are not reported as new scope additions. Without a stored
+document, a refresh with nothing to add logs `scope in sync` and leaves the file
+byte-for-byte unchanged.
 
 ### Where to watch a refresh
 
