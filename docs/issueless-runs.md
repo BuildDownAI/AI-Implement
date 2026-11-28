@@ -265,6 +265,20 @@ The `clone-code-repo` step clones with **full history** (`depth: full` in `pipel
 
 The `code-repo/` directory is passed as `--code-repo code-repo/` to the `kg-ingest` pipeline step, which spawns `python -m kg_ingest refresh`. When `codeRepoDir` is absent (because `clone-code-repo` was skipped or failed), `kg-ingest` fails immediately with `KG_INGEST_FAILED: no code repo in workspace` before invoking the CLI — a missing code repo is a loud, coded failure, never a silent continuation.
 
+In customer (local) mode, refresh prefers the KG code baked into the runner image at
+`/opt/kg-base`. It removes and replaces only `kg_ingest/`, `kg_query/`, and `ontology/`
+in the cloned workspace, then runs `/opt/kg-base/.venv/bin/python` with that workspace
+as the current directory. No virtual environment or pip installation runs; embeddings
+remain enabled. The CLI resolves data paths beside its code, so output and snapshot
+stay in the customer clone. Root inputs (`docs/`, `learnings/`, `README.md`,
+`sources.yml`, and `snapshot/`) are never copied from the image. The step logs
+`[kg-ingest] KG code: /opt/kg-base @ <commit>` using the image's `.base-commit`.
+For a custom runner image without `/opt/kg-base/kg_ingest`, refresh falls back to
+workspace `kg_ingest/`, creates the workspace venv and installs `requirements.txt`
+as before, logging `[kg-ingest] KG code: workspace`. If neither has code, it fails
+with `KgIngestError`. Base mode continues to run in `/opt/kg-base` with its baked
+venv and `--no-embed`.
+
 The `kg-ingest` step also receives the dependency token as `GH_TOKEN` in the subprocess environment so that `gh` commands (e.g. `gh pr list`) can authenticate against the GitHub API. The token is sourced from `ctx.data.dependencyToken` (set by `dependency-auth`) and is never written to the step log or passed as a CLI argument. When the dependency token is absent, the step logs one warning and the subprocess runs without `GH_TOKEN`.
 
 The dependency token does not grant write access to any repository; it is scoped to `contents: read` and `pull_requests: read` across all repositories the GitHub App installation covers.

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, rmSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseSourceResults } from "../../kg-source-results.js";
 import type { SourceResult } from "../../kg-source-results.js";
@@ -58,6 +58,9 @@ interface KgIngestInputs extends Record<string, unknown> {
   mkdirSyncImpl?: (path: string, opts: { recursive: boolean }) => void;
   /** Injectable existsSync for testing. */
   existsSyncImpl?: (path: string) => boolean;
+  /** Injectable recursive directory removal/copy for testing. */
+  rmSyncImpl?: (path: string, opts: { recursive: boolean; force: boolean }) => void;
+  cpSyncImpl?: (src: string, dest: string, opts: { recursive: boolean }) => void;
   /** Injectable readdirSync for testing. */
   readdirSyncImpl?: (path: string) => string[];
   /** Injectable readFileSync for testing. */
@@ -157,6 +160,8 @@ export const kgIngestStep: StepModule<KgIngestInputs, KgIngestOutputs> = {
       writeFileSyncImpl: writeFn = writeFileSync,
       mkdirSyncImpl: mkdirFn = (p, o) => mkdirSync(p, o),
       existsSyncImpl: existsFn = existsSync,
+      rmSyncImpl: rmFn = rmSync,
+      cpSyncImpl: cpFn = cpSync,
       readdirSyncImpl: readdirFn = (p) => readdirSync(p) as string[],
       readFileSyncImpl: readFileFn = (p, enc) => readFileSync(p, enc),
     } = inputs;
@@ -213,13 +218,24 @@ export const kgIngestStep: StepModule<KgIngestInputs, KgIngestOutputs> = {
       });
     }
 
-    // Create Python virtual environment and install KG source repo dependencies.
-    // Dockerfile.session installs python3/python3-pip/python3-venv but not a
-    // bare `python` binary, so we use python3 throughout.
-    const venvPython = join(workspaceDir, ".venv", "bin", "python");
+    let venvPython = join(workspaceDir, ".venv", "bin", "python");
     const venvPip = join(workspaceDir, ".venv", "bin", "pip");
 
-    if (!inputs.kgBaseMode) {
+    if (!inputs.kgBaseMode && existsFn("/opt/kg-base/kg_ingest")) {
+      // The CLI resolves data paths beside its code, so execute image code from
+      // the customer workspace. Replace only code/ontology; root files feed self-ingest.
+      for (const dir of ["kg_ingest", "kg_query", "ontology"]) {
+        const destination = join(workspaceDir, dir);
+        rmFn(destination, { recursive: true, force: true });
+        cpFn(join("/opt/kg-base", dir), destination, { recursive: true });
+      }
+      venvPython = "/opt/kg-base/.venv/bin/python";
+      console.log(`[kg-ingest] KG code: /opt/kg-base @ ${readFileFn("/opt/kg-base/.base-commit", "utf-8").trim()}`);
+    } else if (!inputs.kgBaseMode) {
+      if (!existsFn(join(workspaceDir, "kg_ingest"))) {
+        throw new KgIngestError(1, "no KG code: the runner image has no /opt/kg-base and the KG repository has no kg_ingest");
+      }
+      console.log("[kg-ingest] KG code: workspace");
       console.log("[kg-ingest] python3 -m venv .venv");
       await runSetup("python3", ["-m", "venv", ".venv"]);
 
