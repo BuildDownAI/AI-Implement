@@ -698,10 +698,10 @@ describe("buildEnvelopeDispatchInputs", () => {
     expect(decodeRunConfig(inputs.run_config as string).referenceRepos).toBeUndefined();
   });
 
-  it("planning dispatch omits referenceRepos even when mapping has entries", () => {
+  it("planning dispatch carries referenceRepos when mapping has entries", () => {
     const repos = [{ repo: "https://github.com/org/ref-repo", path: "refs/repo-a" }];
     const inputs = buildEnvelopeDispatchInputs(makeMapping({ referenceRepos: repos }), baseIssue, { runnerPhase: "planning", retryPolicy: null });
-    expect(decodeRunConfig(inputs.run_config as string).referenceRepos).toBeUndefined();
+    expect(decodeRunConfig(inputs.run_config as string).referenceRepos).toEqual(repos);
   });
 
   it("kg-refresh dispatch omits referenceRepos even when mapping has entries", () => {
