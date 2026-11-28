@@ -138,7 +138,8 @@ export function normalizeInvocation(
       && fallbackModels[stage] === claim.model)),
   ) : undefined;
   const selection = { ...snapshot.stages[stage], ...account,
-    ...(account && claim ? { model: claim.model } : {}),
+    // The stage fallback changes only the model on the snapshot account.
+    ...(claim && (account || fallbackModels[stage] === claim.model) ? { model: claim.model } : {}),
   };
   const profile = account
     ? { id: account.accountProfileId, revision: account.profileRevision, authMode: account.authMode }

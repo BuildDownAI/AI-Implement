@@ -3,7 +3,7 @@
  * file with the real config store, ownership layer and session store. Synthetic
  * credentials and injected fakes only: no network, no paid model calls.
  */
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, onTestFinished, vi } from "vitest";
 import { createStageExecutor } from "../pipeline/stage-executor.js";
 import { issueDispatchFields, parseIssueConfig } from "../issue-config.js";
 import crypto from "node:crypto";
@@ -976,6 +976,7 @@ describe("ordered account preparation", () => {
             inserted = true;
             const winner = [...args];
             const payload = JSON.parse(winner[3] as string);
+            payload.abTest = { stage: "implementation", row: "first", issueId: "winner", reason: "no-second-row" };
             payload.selection = winnerSelection;
             payload.accountFallbacks = winnerFallbacks;
             winner[3] = JSON.stringify(payload);
@@ -989,6 +990,7 @@ describe("ordered account preparation", () => {
     try {
       const result = ready(await prep.prepareAgentRun(request(), deps));
       const stored = JSON.parse(rows("run_agent_config_snapshots")[0].resolved_config_json as string);
+      expect(prep.loadStoredAbTest("d1")).toEqual({ row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
       expect(stored.selection).toEqual(winnerSelection);
       expect(stored.accountFallbacks).toEqual(winnerFallbacks);
       expect(result.selection).toEqual(stored.selection);
@@ -1012,5 +1014,96 @@ describe("ordered account preparation", () => {
     expect(await prep.prepareAgentRun(request(), deps)).toMatchObject({ status: "authentication-required", profileId: "brk" });
     expect(prep.loadStoredSnapshot("d1")!.stages.implementation.accountProfileId).toBe("brk");
     expect(secretReads).toContain("model-account:api");
+  });
+});
+
+
+it("A/B test toggle leaves resolved selections and stored model records unchanged", async () => {
+  // API accounts allow two independent dispatches without session ownership conflicts.
+  useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+  const prepare = async (abTest: boolean) => {
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: { abTest } } });
+    const dispatchId = `ab-test-${abTest}`;
+    const result = ready(await prep.prepareAgentRun(request({ dispatchId }), deps));
+    const row = dedup.getDb().prepare("SELECT resolved_config_json FROM run_agent_config_snapshots WHERE dispatch_id = ?")
+      .get(dispatchId) as { resolved_config_json: string };
+    return { selections: result.snapshot.stages, selection: result.selection, stored: JSON.parse(row.resolved_config_json) };
+  };
+  expect(await prepare(true)).toEqual(await prepare(false));
+});
+
+
+describe("explicit A/B rows", () => {
+  function configure(accounts = [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }, { accountProfileId: "sub", model: "third" }]) {
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts };
+    store.setOrchestratorDefaults(config);
+    optIn();
+  }
+  function payload(dispatchId: string) {
+    return JSON.parse((dedup.getDb().prepare("SELECT resolved_config_json FROM run_agent_config_snapshots WHERE dispatch_id = ?") .get(dispatchId) as { resolved_config_json: string }).resolved_config_json);
+  }
+  it("uses ordinary resolution when entry 2 fails even if entry 3 is usable", async () => {
+    configure();
+    deps.checkRunnerCapability = async () => true;
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTest: { row: "second", issueId: "issue" },
+    }), deps));
+    expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(prep.loadStoredAbTest("d1")).toEqual({
+      row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0,
+    });
+  });
+
+  it("selects and freezes the second entry with only later fallbacks", async () => {
+    configure();
+    const baseline = ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "brk", provider: "bedrock", model: "second" });
+    expect(result.snapshot.sources.implementation).toMatchObject({ accountProfileId: "orchestrator-default", agent: "orchestrator-default", provider: "orchestrator-default" });
+    expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    expect(result.accountFallbacks!.implementation!.map(x => x.accountProfileId)).toEqual(["sub"]);
+    for (const stage of ["planning", "review"] as const) expect(result.snapshot.stages[stage]).toEqual(baseline.snapshot.stages[stage]);
+    expect(payload("d1").abTest).toEqual({ stage: "implementation", row: "second", issueId: "issue" });
+    const frozen = payload("d1");
+    ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "other" } }), deps));
+    expect(payload("d1")).toEqual(frozen);
+    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTest("base")).toBeUndefined();
+    const legacy = payload("d1");
+    delete legacy.selection;
+    dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      SELECT 'legacy', 'legacy', project_key, ?, source_map_json, config_revision_ids_json, created_at
+      FROM run_agent_config_snapshots WHERE dispatch_id = 'd1'`).run(JSON.stringify(legacy));
+    expect(prep.loadStoredAbTest("legacy")?.chosen).toBe(0);
+  });
+  it("first differs only by metadata", async () => {
+    configure();
+    ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
+    ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "issue" } }), deps));
+    const { abTest, ...rest } = payload("d1");
+    expect(rest).toEqual(payload("base"));
+    expect(abTest.row).toBe("first");
+
+  });
+  it.each(["singleton", "identical", "unsupported", "missing", "throwing", "reserved"])("falls back safely for %s", async kind => {
+    if (kind === "reserved") {
+      // Exercise reservation eligibility even though current production modes use stored tokens.
+      const contract = await import("../model-auth-contract.js");
+      const spy = vi.spyOn(contract, "reservesModelAccount").mockImplementation(mode => mode === "claude-subscription");
+      onTestFinished(() => spy.mockRestore());
+    }
+    if (kind === "identical") store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api" } });
+    configure(kind === "singleton" ? [{ accountProfileId: "api", model: "first" }] :
+      kind === "identical" ? [{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "" }] :
+      kind === "reserved" ? [{ accountProfileId: "api", model: "first" }, { accountProfileId: "sub", model: "second" }] :
+      [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }]);
+    if (kind === "missing") secrets.delete("model-account:brk");
+    if (kind === "throwing") { const original = deps.credentials.resolveProtectedSecret; deps.credentials.resolveProtectedSecret = ref => { if (ref === "model-account:brk") throw new Error("unavailable"); return original!(ref); }; }
+    deps.checkRunnerCapability = async () => true;
+    ready(await prep.prepareAgentRun(request({ backend: kind === "unsupported" ? "local-docker" : "github-actions", abTest: { row: "second", issueId: "issue" } }), deps));
+    expect(payload("d1").stages.implementation.accountProfileId).toBe("api");
+    expect(prep.loadStoredAbTest("d1")).toMatchObject({ row: "second", reason: "no-second-row", chosen: 0 });
   });
 });
