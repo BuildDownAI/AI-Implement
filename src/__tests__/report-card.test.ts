@@ -1116,9 +1116,9 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }) {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }, provider = "openai") {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
-    agent: "codex", provider: "openai", model: stage === "implementation" ? model : stage,
+    agent: "codex", provider, model: stage === "implementation" ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
   }]));
   const sources = Object.fromEntries(Object.entries(stages).map(([stage, selection]) =>
@@ -1317,6 +1317,17 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("takes labels only from unmoved issues, excluding every run of a moved issue", () => {
+    for (const dispatchId of ["stable", "fallback", "retry"]) insertDispatch({ repo: "acme/repo", dispatchId });
+    storeSnapshot("stable", "second-model", false, { row: "second", issueId: "stable" });
+    storeSnapshot("fallback", "first-model", false,
+      { row: "second", issueId: "moved", reason: "no-second-row" }, "anthropic");
+    storeSnapshot("retry", "other-model", false, { row: "second", issueId: "moved" }, "anthropic");
+    expect(rc.getFleetReport().abTest[0]!.second).toMatchObject({
+      provider: "openai", model: "second-model", issues: 2, movedIssues: 1, jobs: 1,
+    });
+  });
+
   it("uses stored issue identity, excludes whole moved issues, and shares model denominators", () => {
     const db = dedup.getDb();
     const call = db.prepare(`INSERT INTO model_invocation_attribution
@@ -1393,7 +1404,7 @@ describe("fleet A/B comparison", () => {
       storeSnapshot(dispatchId, "excluded", false, { row: "first", issueId: dispatchId });
     }
     const [project] = rc.getFleetReport({ repo: "acme/repo" }).abTest;
-    expect(project!.second).toMatchObject({ issues: 1, jobs: 0, movedIssues: 1, stoppedJobs: 0,
+    expect(project!.second).toMatchObject({ provider: null, model: null, issues: 1, jobs: 0, movedIssues: 1, stoppedJobs: 0,
       approvedJobs: 0, oneShotPct: null, avgPasses: null, avgDurationMs: null, costUsd: null, tokensIn: null });
     expect(project!.first).toMatchObject({ issues: 0, jobs: 0, provider: null, model: null });
   });

@@ -48,8 +48,10 @@ Preparation receives the assigned row and tracker issue id.
 Row `first` uses ordinary resolution. Row `second` starts implementation at entry 2,
 with blank models inherited from entry 1 before selection; entry 1 is excluded from
 selection and fallbacks, and a project account override is not mandatory for this row.
-Planning and review are unchanged. If second-row resolution fails, its chosen provider
-and model equal entry 1 (including an inherited blank model), or its credential is
+Planning and review are unchanged. The second row is usable only when the chosen
+implementation entry is entry 2 (stored chosen index 1). If resolution selects any
+other entry, fails, chooses the same provider and model as entry 1
+(including an inherited blank model), or its credential is
 not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
 reason `no-second-row`. This is a moved run in group `second`, never a refusal.
 Operational database failures still fail preparation.

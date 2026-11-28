@@ -237,8 +237,9 @@ excludes `test-org/%` repos. The response has:
   A stopped implementation job with no call rows is counted in `jobs` and `stoppedJobs` of the implementation model in its stored agent snapshot (`loadStoredSnapshot`), and adds no calls, tokens or cost.
   Jobs with multiple implementation models count in each entry. Empty windows return `[]`.
 * `abTest`: one entry per stored A/B project (`projectKey`), with `first` and
-  `second` groups. Each has stored implementation `provider` and `model` (null
-  for empty groups, invalid snapshots, or differing selections), distinct `issues`,
+  `second` groups. Each has stored implementation `provider` and `model` from runs of issues
+  that are not moved (null for empty groups, groups with only moved issues,
+  invalid snapshots, or differing eligible selections), distinct `issues`,
   and `movedIssues`. Issue identity comes from stored `abTest.issueId`, including
   review-fix jobs. The stored row always comes from ModelAbTest; `no-second-row`
   stays in group `second` and is moved. A stored chosen entry index differing from

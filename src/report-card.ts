@@ -734,12 +734,13 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       const moved = new Set(rows.filter(({ job, selection, chosen }) => chosen !== expectedChosen || (selection &&
         (callsByDispatch.get(job.dispatch_id!) ?? []).some(call => call.model !== selection.model || call.provider !== selection.provider)))
         .map(row => row.issueId));
-      const jobs = rows.filter(row => !moved.has(row.issueId)).map(row => row.job);
+      const eligibleRows = rows.filter(row => !moved.has(row.issueId));
+      const jobs = eligibleRows.map(row => row.job);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
       const ids = new Set(jobs.map(job => job.dispatch_id));
       for (const id of ids) for (const call of callsByDispatch.get(id!) ?? []) addCallTotals(totals, call, prices);
       const labels = (field: "provider" | "model") => {
-        const values = new Set(rows.map(row => row.selection?.[field] ?? null));
+        const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
       return { provider: labels("provider"), model: labels("model"),
