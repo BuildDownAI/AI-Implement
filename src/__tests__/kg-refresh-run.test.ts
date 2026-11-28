@@ -6021,6 +6021,35 @@ describe("kgSnapshotPushStep — refresh PR flow", () => {
     expect(committedFiles).not.toContain("sources.yml");
   });
 
+  it("stages the orchestrator document with no scope additions and reports in sync", async () => {
+    initGitRepo(tmpDir);
+    execSync(`git remote add origin "${bareDir}"`, { cwd: tmpDir, stdio: "ignore" });
+    execSync("git push origin HEAD:refs/heads/main", { cwd: tmpDir, stdio: "ignore" });
+    const clonedRef = resolveHead(tmpDir);
+    redirectGithubRemote();
+
+    mkdirSync(join(tmpDir, "snapshot", "parts"), { recursive: true });
+    writeFileSync(join(tmpDir, "snapshot", "parts", "docs.nt"), "<s> <p> <o> .\n");
+    writeFileSync(join(tmpDir, "snapshot", "embeddings.npz"), "binary");
+    writeFileSync(join(tmpDir, "snapshot", "embeddings.stamp"), "2026-09-05T08:00:00Z");
+    // An uncommitted, untracked sources.yml with no scope additions declared must not be staged.
+    writeFileSync(join(tmpDir, "sources.yml"), "code_repo:\n  slug: org/code-repo\n");
+
+    const github = refreshPrApi(19);
+
+    const ctx = makeContext({ kgSourcesYml: "code_repo:\n  slug: org/code-repo\n" });
+    await kgSnapshotPushStep.run(
+      ctx,
+      makeInputs({ clonedRef, scope: { addedRepos: [], addedTeams: [], mappedProjectCount: 1 } }),
+      noopReporter,
+    );
+
+    const committedFiles = execSync("git show --name-only --pretty=format: HEAD", { cwd: tmpDir }).toString();
+    expect(committedFiles).toContain("sources.yml");
+    expect(committedFiles).toContain("snapshot/");
+    expect(JSON.parse(github.calls[0].body).body).toContain("in sync");
+  });
+
   it("titles the PR with '?' quads when kg-stats.json is absent", async () => {
     initGitRepo(tmpDir);
     execSync(`git remote add origin "${bareDir}"`, { cwd: tmpDir, stdio: "ignore" });
@@ -7150,5 +7179,90 @@ describe("Stardog package guard integration", () => {
     expect(send).toHaveBeenCalledTimes(shouldSend ? 1 : 0);
     send.mockReset();
     send.mockResolvedValue(undefined);
+  });
+});
+
+describe("orchestrator sources document", () => {
+  const document = "# authoritative\nnamespace: https://stored/\ncode_repo:\n  slug: acme/code\n";
+
+  it.each([false, true])("carries the document through the actual runner context (base=%s)", async kgBaseMode => {
+    const dir = testDir("document-runner");
+    vi.stubEnv("GITHUB_OWNER", "acme");
+    vi.stubEnv("GITHUB_REPO", "kg");
+    vi.stubEnv("GITHUB_TOKEN", "token");
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", dispatchedRunConfig({ kgSourcesYml: document, ...(kgBaseMode ? { kgBaseMode: true } : {}) }));
+    const seen: string[] = [];
+    try {
+      const result = await runKgRefresh({
+        workspaceDir: dir, reporter: noopReporter,
+        stepsOverride: {
+          clone: makeStepModule({ workspaceDir: dir }),
+          dependencyAuth: makeStepModule({ acquired: false }),
+          kgScopeReconcile: { run: async (ctx, inputs) => {
+            expect(inputs.kgSourcesYml).toBe(document);
+            seen.push(ctx.data.kgSourcesYml!);
+            return {};
+          } },
+          kgTrackerData: makeStepModule(), kgIngest: makeStepModule(),
+          kgSnapshotPush: makeStepModule({ snapshotPushed: false }),
+        },
+      });
+      expect(result.exitCode).toBe(0);
+      expect(seen).toEqual([document]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("keeps an existing document graph map instead of the template map", async () => {
+    const dir = testDir("document-graph");
+    writeFileSync(join(dir, "sources.yml"), "knowledge_graph: { group: template }\n");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "token");
+    try {
+      await kgScopeReconcileStep.run(makeContext(), {
+        workspaceDir: dir, kgSourcesYml: document + "knowledge_graph: { name: stored, label: Stored, group: document }\n",
+        kgBaseMode: true, kgNamespace: "https://new/", kgCodeRepo: "acme/code", kgGraphName: "new", kgGraphLabel: "New",
+        callbackUrl: "https://orch", fetchImpl: (async () => new Response("[]")) as typeof fetch,
+      }, noopReporter);
+      expect(parseDocument(readFileSync(join(dir, "sources.yml"), "utf8")).toJS().knowledge_graph)
+        .toEqual({ name: "new", label: "New", group: "document" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([false, true])("resolves and wires the document in both modes (base=%s)", kgBaseMode => {
+    const encoded = encodeRunConfig(buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml: document, ...(kgBaseMode ? { kgBaseMode: true } : {}) }));
+    const resolved = resolveKgRefreshInputs({ AI_IMPLEMENT_RUN_CONFIG: encoded, GITHUB_OWNER: "acme", GITHUB_REPO: "kg", GITHUB_TOKEN: "token" });
+    expect(resolved.kgSourcesYml).toBe(document);
+    const pipeline = loadPipelineDefinition("pipelines/kg-refresh.yml", { existsSyncImpl: () => false, readFileSyncImpl: () => KG_REFRESH_PIPELINE_YAML });
+    const ctx = makeContext({ kgSourcesYml: resolved.kgSourcesYml });
+    ctx.setOutputs("clone", { workspaceDir: "/ws" });
+    expect(ctx.resolveInputs(pipeline.steps.find(s => s.id === "kg-scope-reconcile")!.inputs).kgSourcesYml).toBe(document);
+  });
+  it.each([false, true])("replaces the workspace and adds mapped scope without reporting additions (base=%s)", async kgBaseMode => {
+    const dir = testDir("document-scope");
+    writeFileSync(join(dir, "sources.yml"), "namespace: old\nknowledge_graph:\n  name: old\n  label: Old\n  group: retained\ntrackers:\n  - team: LOST\n");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "token");
+    try {
+      const result = await kgScopeReconcileStep.run(makeContext(), {
+        workspaceDir: dir, kgSourcesYml: document, kgBaseMode, kgNamespace: "https://new/", kgCodeRepo: "acme/code", kgGraphName: "new", kgGraphLabel: "New", callbackUrl: "https://orch",
+        fetchImpl: (async () => new Response(JSON.stringify([{ repo: "acme/extra", teamKey: "NEW", defaultBranch: "main", ticketingProvider: "linear" }]))) as typeof fetch,
+      }, noopReporter);
+      const raw = readFileSync(join(dir, "sources.yml"), "utf8");
+      const parsed = parseDocument(raw).toJS();
+      expect(parsed.trackers).toEqual([{ kind: "linear", team: "NEW", tier: "secondary" }]);
+      expect(parsed.secondary_repos).toEqual([{ slug: "acme/extra", branch: "main" }]);
+      if (kgBaseMode) expect(parsed.knowledge_graph).toEqual({ name: "new", label: "New", group: "retained" });
+      else expect(raw).toBe(document + "secondary_repos:\n  - slug: acme/extra\n    branch: main\ntrackers:\n  - kind: linear\n    team: NEW\n    tier: secondary\n");
+      expect(result).toEqual({ addedRepos: 0, addedTeams: 0, addedRepoSlugs: [], addedTeamNames: [], mappedProjectCount: 1 });
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([false, true].flatMap(kgBaseMode => ["callback", "token", "http", "throw", "malformed"].map(failure => ({ kgBaseMode, failure }))))("fails document reconciliation on $failure failure (base=$kgBaseMode)", async ({ kgBaseMode, failure }) => {
+    const dir = testDir("document-failure");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", failure === "token" ? "" : "token");
+    try {
+      await expect(kgScopeReconcileStep.run(makeContext(), {
+        workspaceDir: dir, kgSourcesYml: document, kgBaseMode, callbackUrl: failure === "callback" ? null : "https://orch",
+        fetchImpl: (async () => {
+          if (failure === "throw") throw new Error("network");
+          return failure === "http" ? new Response("", { status: 500 }) : new Response("{}");
+        }) as typeof fetch,
+      }, noopReporter)).rejects.toThrow();
+    } finally { vi.unstubAllEnvs(); }
   });
 });

@@ -399,6 +399,7 @@ function applyNormalWiring(step: YamlStep, options?: LoadPipelineOptions): StepD
           kgCodeRepo: ctx.data.kgCodeRepo,
           kgGraphName: ctx.data.kgGraphName,
           kgGraphLabel: ctx.data.kgGraphLabel,
+          kgSourcesYml: ctx.data.kgSourcesYml,
           dryRun: ctx.data.kgDryRun === true,
           // The KG repo is mapped in the orchestrator too; it must not become its own secondary.
           selfRepoSlug: (() => {

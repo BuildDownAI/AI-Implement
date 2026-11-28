@@ -1174,3 +1174,20 @@ describe("Fly execution policy binding", () => {
     expect(() => validateRunCredentials(raw)).toThrow(/^run_config.credentials.executionPolicy /);
   });
 });
+
+describe("KG sources document transport", () => {
+  it("preserves whitespace and Unicode through public/trusted codecs and diagnostics", () => {
+    const kgSourcesYml = "# café 🐈\r\nnamespace: https://kg/  \n\n";
+    const config = buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml });
+    expect(decodeRunConfig(encodeRunConfig(config)).kgSourcesYml).toBe(kgSourcesYml);
+    expect(decodeTrustedRunConfig(encodeTrustedRunConfig(config)).kgSourcesYml).toBe(kgSourcesYml);
+    expect(diagnosticProjection(config).kgSourcesYml).toBe(kgSourcesYml);
+  });
+  it("transports a 32 KiB document", () => {
+    const kgSourcesYml = "#" + "x".repeat(32766) + "\n";
+    const encoded = encodeRunConfig(buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgSourcesYml }));
+    expect(Buffer.byteLength(kgSourcesYml)).toBe(32768);
+    expect(decodeRunConfig(encoded).kgSourcesYml).toBe(kgSourcesYml);
+    expect(Buffer.byteLength(encoded)).toBe(43908);
+  });
+});

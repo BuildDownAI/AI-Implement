@@ -125,6 +125,7 @@ export interface PipelineContextData {
   kgCodeRepo?: string;
   kgGraphName?: string;
   kgGraphLabel?: string;
+  kgSourcesYml?: string;
   kgStardogDb?: string;
 
   /**
