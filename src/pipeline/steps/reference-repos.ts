@@ -14,6 +14,8 @@ export type SpawnSyncFn = (
 ) => SpawnSyncReturns<Buffer | string>;
 
 const SHA_RE = /^[0-9a-f]{40}$/i;
+/** A token request the orchestrator never answers falls through to unauthenticated clones instead of holding the run. */
+const REFERENCE_TOKEN_TIMEOUT_MS = 30_000;
 
 interface ReferenceReposInputs extends Record<string, unknown> {
   referenceRepos: ReferenceRepo[] | undefined;
@@ -40,6 +42,7 @@ async function fetchReferenceTokens(params: {
   const res = await fetchFn(url, {
     method: "POST",
     headers: { Authorization: `Bearer ${progressToken}` },
+    signal: AbortSignal.timeout(REFERENCE_TOKEN_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`reference-token endpoint returned ${res.status}`);
