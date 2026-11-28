@@ -41,6 +41,8 @@ export async function runLocalPlanningFromEnv(
     ...(config.planningContext?.siblings !== undefined ? { siblings: config.planningContext.siblings } : {}),
     ...(config.planningContext?.dependencies !== undefined ? { dependencies: config.planningContext.dependencies } : {}),
     ...(config.skillsRepo ? { skillsRepo: config.skillsRepo } : {}),
+    ...(config.referenceRepos ? { referenceRepos: config.referenceRepos } : {}),
+    ...(config.runnerCallbackUrl ? { callbackUrl: config.runnerCallbackUrl } : {}),
     ...(config.agentConfig ? { agentConfig: config.agentConfig } : {}),
     ...(deps.configured ? { configured: deps.configured } : {}),
   });

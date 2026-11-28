@@ -2,12 +2,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { referenceReposStep } from "../pipeline/steps/reference-repos.js";
+import { cloneReferenceRepos, referenceReposStep } from "../pipeline/steps/reference-repos.js";
 import type { SpawnSyncFn } from "../pipeline/steps/reference-repos.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
 import type { ReferenceRepo } from "../reference-repos.js";
 import { makeContext } from "./helpers/builders.js";
-import { fakeFetch, type Reply } from "./helpers/fake-fetch.js";
+import { fakeFetch, hangUntilAborted, stubAbortTimeout, type Reply } from "./helpers/fake-fetch.js";
 import { testDir } from "./helpers/test-dir.js";
 
 function git(args: string[], cwd: string): string {
@@ -489,6 +489,48 @@ describe("resolveRunnerInputs referenceRepos threading", () => {
   });
 });
 
+describe("cloneReferenceRepos", () => {
+  // Planning runs no pipeline and passes the workspace it plans in.
+  it("clones into the workspace it is given rather than WORKSPACE_DIR", async () => {
+    const planningWorkspace = testDir("ref-planning-workspace");
+    git(["init"], planningWorkspace);
+    const repo = makeRepo({ "README.md": "hello" });
+
+    const out = await cloneReferenceRepos({
+      referenceRepos: [{ repo: "https://github.com/acme/lib", path: "refs/lib" }],
+      callbackUrl: "http://localhost:8080",
+      workspaceDir: planningWorkspace,
+      fetchImpl: publicTokenEndpoint("acme"),
+      spawnSyncImpl: makeRedirectingSpawnSync(new Map([["https://github.com/acme/lib", repo]])),
+    });
+
+    expect(out.results[0].arrived).toBe(true);
+    expect(existsSync(join(planningWorkspace, "refs", "lib", "README.md"))).toBe(true);
+    expect(existsSync(join(workspaceDir, "refs", "lib"))).toBe(false);
+    expect(readFileSync(join(planningWorkspace, ".git", "info", "exclude"), "utf-8")).toContain("refs/lib");
+  });
+
+  it("bounds the token request, and clones without credentials when the orchestrator does not answer", async () => {
+    stubAbortTimeout(30_000);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const repo = makeRepo({ "README.md": "public" });
+
+    try {
+      const out = await cloneReferenceRepos({
+        referenceRepos: [{ repo: "https://github.com/acme/lib", path: "refs/lib" }],
+        callbackUrl: "http://localhost:8080",
+        fetchImpl: tokenEndpoint(hangUntilAborted),
+        spawnSyncImpl: makeRedirectingSpawnSync(new Map([["https://github.com/acme/lib", repo]])),
+      });
+
+      expect(out.results[0].arrived).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("failed to fetch tokens"));
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});
+
 describe("referenceReposStep — per-entry validation", () => {
   it("clones the valid entries when a sibling has an invalid path", async () => {
     const repoA = makeRepo({ "a.md": "A" });
@@ -557,6 +599,25 @@ describe("referenceReposStep — per-entry validation", () => {
     // The winner's content is present and the loser never overwrote it.
     expect(existsSync(join(workspaceDir, "refs/shared", "a.md"))).toBe(true);
     expect(existsSync(join(workspaceDir, "refs/shared", "b.md"))).toBe(false);
+  });
+
+  // A stored mapping saved before the rule existed is caught here, where its path becomes a clone destination.
+  it("refuses an entry inside the runner's scratch directory at clone time", async () => {
+    const repo = makeRepo({ "README.md": "not a plan" });
+
+    const out = await referenceReposStep.run(
+      makeContext(),
+      {
+        referenceRepos: [{ repo: "https://github.com/org/a", path: "ai-output/comments" }],
+        callbackUrl: "http://localhost:8080",
+        fetchImpl: publicTokenEndpoint("org"),
+        spawnSyncImpl: makeRedirectingSpawnSync(new Map([["https://github.com/org/a", repo]])),
+      },
+      new NoopStepReporter(),
+    );
+
+    expect(out.results).toEqual([{ repo: "https://github.com/org/a", path: "ai-output/comments", arrived: false, cause: "path-invalid" }]);
+    expect(existsSync(join(workspaceDir, "ai-output", "comments", "README.md"))).toBe(false);
   });
 
   it("reports every entry when all of them are invalid", async () => {

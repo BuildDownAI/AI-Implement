@@ -1195,7 +1195,7 @@ describe("postPushReviewStep", () => {
       for (const index of [0, 1]) {
         const prompt = invokePrompt(invoke, index);
         expect(prompt).toContain("`https://github.com/acme/orchestrator` at `v2.0.1` — available at `orchestrator-source`");
-        expect(prompt).toContain("rate it minor if it only describes");
+        expect(prompt).toContain("rate it blocking, never medium, if acting on it fails");
       }
     });
 
@@ -1209,7 +1209,7 @@ describe("postPushReviewStep", () => {
       );
       const fixPrompt = invokePrompt(invoke, 2);
       expect(fixPrompt).toMatch(/^You are fixing reviewer feedback/);
-      expect(fixPrompt).toContain("confirm the claim against its checkout");
+      expect(fixPrompt).toContain("Before you edit, confirm against its checkout each claim");
       expect(fixPrompt).not.toContain("rate it");
     });
 

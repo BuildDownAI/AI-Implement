@@ -9,6 +9,8 @@ import { ClaudeCliExecutor } from "./pipeline/executor.js";
 import type { InvocationAttributionV1, InvokeParams, LLMResult } from "./pipeline/types.js";
 import { DEFAULT_MODEL } from "./pipeline/default-model.js";
 import { installSkills, skillAgentsForSnapshot } from "./pipeline/steps/install-skills.js";
+import { cloneReferenceRepos } from "./pipeline/steps/reference-repos.js";
+import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResult } from "./reference-repos.js";
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
 
@@ -118,6 +120,25 @@ function installPlanningSkills(
     // installSkills does not throw; planning must proceed regardless.
     return undefined;
   }
+}
+
+/**
+ * Clones the project's reference repositories before any planning executor starts, as the pipeline's step does, and
+ * appends their section to the prompt. Non-fatal: a failure only warns, and planning proceeds with the prompt unchanged.
+ */
+async function withPlanningReferenceRepos(
+  prompt: string,
+  inputs: { referenceRepos: ReferenceRepo[] | undefined; callbackUrl: string | null | undefined; workspaceDir: string; fetchImpl?: typeof fetch },
+): Promise<{ prompt: string; results: ReferenceRepoResult[] }> {
+  if (!inputs.referenceRepos?.length) return { prompt, results: [] };
+  let results: ReferenceRepoResult[];
+  try {
+    ({ results } = await cloneReferenceRepos(inputs));
+  } catch (err) {
+    console.warn(`[reference-repos] planning proceeds without reference repositories: ${err instanceof Error ? err.message : String(err)}`);
+    return { prompt, results: [] };
+  }
+  return results.length > 0 ? { prompt: `${prompt}\n\n${buildReferenceReposSection(results, "planning")}`, results } : { prompt, results };
 }
 
 const INVALID_SNAPSHOT_REASON = "Configured planning failed (invalid_snapshot)";
@@ -233,6 +254,10 @@ export interface RunPlanningLocalOptions {
   agentConfig?: ResolvedAgentSnapshotV1;
   /** Project skills repository (envelope `skillsRepo`); absent = no install. */
   skillsRepo?: string;
+  /** Project reference repositories (envelope `referenceRepos`); absent = none cloned. */
+  referenceRepos?: ReferenceRepo[];
+  /** Orchestrator callback the clone's token request goes to (envelope `runnerCallbackUrl`). */
+  callbackUrl?: string;
   /**
    * Local configured-run sources (protected credential port, injected client, trust, Codex seam), validated by the
    * shared `prepareConfiguredRun`. A snapshot without a source fails closed. An injected `modelAuthClient` stays
@@ -287,6 +312,7 @@ export async function runPlanningLocally(
     if (parsed.body.trim()) prompt = parsed.body;
   }
   const skills = installPlanningSkills(opts.skillsRepo, opts.agentConfig);
+  ({ prompt } = await withPlanningReferenceRepos(prompt, { referenceRepos: opts.referenceRepos, callbackUrl: opts.callbackUrl, workspaceDir: opts.workspaceDir }));
   if (configured) {
     const outcome = await invokeConfiguredPlanning({
       workspaceDir: opts.workspaceDir,
@@ -383,6 +409,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   let envelopeCallbackUrl: string | undefined;
   let agentConfig: ResolvedAgentSnapshotV1 | undefined;
   let skillsRepo: string | undefined;
+  let referenceRepos: ReferenceRepo[] | undefined;
   let malformedConfiguredIntent = false;
   const rawConfig = process.env.AI_IMPLEMENT_RUN_CONFIG;
   if (rawConfig) {
@@ -393,6 +420,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       envelopeCallbackUrl = cfg.runnerCallbackUrl;
       agentConfig = cfg.agentConfig;
       skillsRepo = cfg.skillsRepo;
+      referenceRepos = cfg.referenceRepos;
     } catch {
       // Malformed envelope: fall back to env vars without failing — unless it shows configured intent (an
       // `agentConfig` or a protected grant), which is authoritative and must never degrade to legacy execution.
@@ -401,6 +429,8 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
     }
   }
   const callbackUrl = envelopeCallbackUrl ?? process.env.RUNNER_CALLBACK_URL?.trim() ?? null;
+  // Every result posted after the clone carries its outcomes, so a repository that missed is reported on the ticket.
+  let referenceRepoResults: ReferenceRepoResult[] = [];
   const failConfigured = async (failureReason: string, attribution?: InvocationAttributionV1): Promise<{ exitCode: number; attribution?: InvocationAttributionV1 }> => {
     await postRunnerResult({
       phase: "planning",
@@ -408,6 +438,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       outcome: "failure",
       failureReason,
       ...(attribution ? { attribution } : {}),
+      referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
     });
@@ -447,6 +478,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
     if (parsed.body.trim()) prompt = parsed.body;
   }
   const skills = installPlanningSkills(skillsRepo, agentConfig);
+  ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));
   if (configured) {
     const outcome = await invokeConfiguredPlanning({ workspaceDir, prompt, configured, skills, spawnImpl: opts.spawnImpl, ownsLifecycle: true });
     if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution);
@@ -455,6 +487,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       workspaceDir,
       outcome: "success",
       ...(outcome.attribution ? { attribution: outcome.attribution } : {}),
+      referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
     });
@@ -469,6 +502,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       workspaceDir,
       outcome: "failure",
       failureReason: "Planning write policy could not be set up; planning was not started",
+      referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
     });
@@ -495,6 +529,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       workspaceDir,
       outcome: "failure",
       failureReason: (result.stderr || "planning run failed").slice(-4000),
+      referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
     });
@@ -504,6 +539,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
     phase: "planning",
     workspaceDir,
     outcome: "success",
+    referenceRepoResults,
     callbackUrl,
     fetchImpl: opts.fetchImpl,
   });

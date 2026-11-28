@@ -474,8 +474,9 @@ export const EXTERNAL_REVIEW_PENDING_NEXT_STEP = "Open the pull request's checks
 
 /**
  * `summaryBlockingGates` is set under AI-Implement and the Claude Code Review processes:
- * a `blocking` finding from a trusted Claude summary gates approval. Minor findings stay
- * advisory; medium findings gate only when enabled by the reviewer selection.
+ * a `blocking` finding from a trusted Claude summary gates approval. Minor findings stay advisory.
+ * Any other finding gates when its source does: an internal reviewer's, medium or blocking alike,
+ * when the selection makes that reviewer gating (or there is no selection) and its definition is not the branch's.
  */
 export function isReviewLedgerFindingGating(
   finding: Pick<ReviewLedgerFinding, "source" | "severity" | "reviewerId" | "reviewerProvenance">,
@@ -1790,7 +1791,7 @@ async function runSelectedInternalReviewers(params: {
         humanComments: params.humanComments,
       });
       if (params.referenceRepoResults && params.referenceRepoResults.length > 0) {
-        prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "review")}`;
+        prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "post-push-review")}`;
       }
       prompt += isTimeBudget
         ? `\n\nYou have a time budget of ${reviewBudgetLabel.replace(/^timeout /, "")} for this review. Finish within the time budget and reserve time for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`

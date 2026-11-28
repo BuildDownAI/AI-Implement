@@ -125,4 +125,21 @@ describe("runLocalPlanningFromEnv", () => {
     );
     expect(runPlanning).toHaveBeenCalledWith(expect.objectContaining({ skillsRepo: "org/skills" }));
   });
+
+  it("forwards the envelope's reference repositories and callback URL to planning", async () => {
+    const runPlanning = vi.fn().mockResolvedValue({ exitCode: 0, planningContext: "x", planFound: true, diagnostics: "" });
+    const referenceRepos = [{ repo: "https://github.com/acme/orchestrator", path: "orchestrator-source", ref: "v2.0.1" }];
+    const runConfig = encodeRunConfig({
+      v: 1,
+      issue: { id: "i", identifier: "LOCAL-1", title: "T", description: "D" },
+      runnerPhase: "planning",
+      runnerCallbackUrl: "http://orch.test",
+      referenceRepos,
+    });
+    await runLocalPlanningFromEnv(
+      { AI_IMPLEMENT_RUN_CONFIG: runConfig, WORKSPACE_DIR: testDir("local-planning") },
+      { runPlanning, writeStdout: vi.fn(), writeStderr: vi.fn() },
+    );
+    expect(runPlanning).toHaveBeenCalledWith(expect.objectContaining({ referenceRepos, callbackUrl: "http://orch.test" }));
+  });
 });

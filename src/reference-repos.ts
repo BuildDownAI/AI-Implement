@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { StageName } from "./agent-config.js";
+import { SCRATCH_PATHS } from "./pipeline/scratch-exclude.js";
 
 /** Why a declared reference repository did not arrive in the workspace. */
 export type ReferenceRepoResultCause =
@@ -28,6 +29,8 @@ export interface ReferenceRepoResult extends ReferenceRepo {
 export const REPO_SHORTHAND = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const MAX_ENTRIES = 10;
 const MAX_PATH_LENGTH = 256;
+// The runner reads what lands in these as its own output: a checkout's Markdown would be posted as the run's comments.
+const SCRATCH_DIRS = SCRATCH_PATHS.map((p) => p.replace(/\/+$/, ""));
 
 // Keyed to the union rather than to `string`: adding a cause without a phrase then
 // fails the build instead of silently rendering "an unknown error" in a prompt.
@@ -43,8 +46,27 @@ export function describeReferenceRepoCause(cause: ReferenceRepoResultCause | und
   return cause ? CAUSE_PHRASES[cause] : "an unknown error prevented the clone";
 }
 
-/** The prompt section naming each declared repository. Every stage confirms its claims against them; a reviewer also rates a contradicted one by its effect. */
-export function buildReferenceReposSection(results: readonly ReferenceRepoResult[], agentStage: Exclude<StageName, "planning">): string {
+/** Who reads the section. The two reviews report on different scales, so review is split by where it runs. */
+export type ReferenceReposReader = Exclude<StageName, "review"> | "in-loop-review" | "post-push-review";
+
+const REVIEW_CONFIRM = "Confirm each claim about how one of them behaves against its checkout: the claims the change adds, and those the sections it edits still make.";
+
+// Keyed to the union, as CAUSE_PHRASES is: a reader added without its instructions fails the build.
+const READER_INSTRUCTIONS: Record<ReferenceReposReader, readonly string[]> = {
+  planning: ["When the issue states how one of them behaves, confirm the claim against its checkout, and say in the plan which claims the checkout confirms and which it contradicts."],
+  implementation: ["Before you edit, confirm against its checkout each claim you were given about how one of them behaves, and where a claim and the checkout disagree, follow the checkout."],
+  "in-loop-review": [
+    REVIEW_CONFIRM,
+    "Put a claim its checkout contradicts in blocking_issues when acting on it fails: a call the code refuses, a value it never sets, or a step that cannot succeed. Note it in feedback when it only describes.",
+  ],
+  "post-push-review": [
+    REVIEW_CONFIRM,
+    "When you report a claim its checkout contradicts, rate it blocking, never medium, if acting on it fails: a call the code refuses, a value it never sets, or a step that cannot succeed. Rate it minor if it only describes.",
+  ],
+};
+
+/** The prompt section naming each declared repository, with what its reader does with them. */
+export function buildReferenceReposSection(results: readonly ReferenceRepoResult[], reader: ReferenceReposReader): string {
   const arrived = results.filter((r) => r.arrived);
   const missed = results.filter((r) => !r.arrived);
   const lines: string[] = ["## Reference Repositories"];
@@ -53,8 +75,7 @@ export function buildReferenceReposSection(results: readonly ReferenceRepoResult
     lines.push(
       "",
       "The following repositories are available in the workspace as read-only reference material, each at the ref shown. Do not modify them.",
-      "When the work states how one of them behaves, confirm the claim against its checkout.",
-      ...(agentStage === "review" ? ["When you report a claim its checkout contradicts, rate it minor if it only describes, and blocking if acting on it fails: a call the code refuses, a value it never sets, or a step that cannot succeed."] : []),
+      ...READER_INSTRUCTIONS[reader],
       "",
     );
     for (const r of arrived) {
@@ -190,6 +211,10 @@ function normalizePath(raw: string, subject: string): string {
   }
   if (normalized.split("/")[0] === ".git") {
     throw new Error(`The path "${v}" in ${subject} must not write into the repository's own .git directory.`);
+  }
+  const scratch = SCRATCH_DIRS.find((dir) => normalized === dir || normalized.startsWith(`${dir}/`));
+  if (scratch) {
+    throw new Error(`The path "${v}" in ${subject} must not be inside ${scratch}, which the runner keeps for its own output.`);
   }
   return normalized;
 }

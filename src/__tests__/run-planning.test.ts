@@ -5,7 +5,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { collectedInvocations, collectedPushedCommits, recordInvocation, recordPushedCommits } from "../pipeline/job-accounting.js";
 import { runPlanning, runPlanningLocally } from "../run-planning.js";
-import { encodeRunConfig, encodeTrustedRunConfig, type ResolvedAgentSnapshotV1 } from "../run-config.js";
+import { encodeRunConfig, encodeTrustedRunConfig, type ResolvedAgentSnapshotV1, type RunConfigV1 } from "../run-config.js";
+import type { ReferenceRepo, ReferenceRepoResult } from "../reference-repos.js";
 import { fakeFetch, type FakeFetch, type FetchCall } from "./helpers/fake-fetch.js";
 import { resultAccepted } from "./helpers/replies/orchestrator.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -26,6 +27,13 @@ vi.mock("../pipeline/steps/install-skills.js", async (importOriginal) => {
   return { ...actual, installSkills: vi.fn(() => ({ skillsInstalled: 0, skillsRepoRef: null })) };
 });
 import { installSkills } from "../pipeline/steps/install-skills.js";
+
+// Planning uses only the clone's results, so the stub loses nothing; the clone itself is pinned by steps-reference-repos.test.ts.
+vi.mock("../pipeline/steps/reference-repos.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../pipeline/steps/reference-repos.js")>();
+  return { ...actual, cloneReferenceRepos: vi.fn(async () => ({ results: [] })) };
+});
+import { cloneReferenceRepos } from "../pipeline/steps/reference-repos.js";
 
 // Passthrough except while a test installs the fake `codex` child / planning protocol driver (helpers/fixtures/codex-composition.ts).
 type CodexSlots = { spawn?: (...args: unknown[]) => unknown; driver?: unknown };
@@ -520,7 +528,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   const okResult: LLMResult = { stdout: "done", exitCode: 0, tokensUsed: 1 };
 
   /** Managed dispatch environment: trusted envelope (snapshot + protected grant) and the launcher's bootstrap context. */
-  function configure(agent: "claude" | "codex", opts: { grant?: boolean; snapshot?: boolean } = {}) {
+  function configure(agent: "claude" | "codex", opts: { grant?: boolean; snapshot?: boolean; referenceRepos?: ReferenceRepo[] } = {}) {
     const snapshot = snapshotFor(agent);
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeTrustedRunConfig({
       v: 1,
@@ -528,6 +536,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       runnerPhase: "planning",
       runnerCallbackUrl: "http://cb.test/cb",
       planningContext: { parent: "PARENT-CTX", siblings: "SIB-CTX", dependencies: "DEP-CTX" },
+      ...(opts.referenceRepos ? { referenceRepos: opts.referenceRepos } : {}),
       ...(opts.snapshot === false ? {} : { agentConfig: snapshot }),
       ...(opts.grant === false ? {} : { credentials: { version: 1, modelAuthGrant: makeGrant(snapshot) } }),
     }));
@@ -644,6 +653,30 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     expect(existsSync(policyDirOf(args))).toBe(false);
     expect(JSON.stringify(posted)).not.toContain(SENTINEL_BEARER);
     expect(JSON.stringify(posted)).not.toContain(S_API);
+  });
+
+  it("a configured run's prompt carries the reference repositories section too", async () => {
+    const referenceRepos = [{ repo: "https://github.com/acme/orchestrator", path: "orchestrator-source", ref: "v2.0.1" }];
+    vi.mocked(cloneReferenceRepos).mockImplementationOnce(async () => ({ results: [{ ...referenceRepos[0], arrived: true }] }));
+    configure("claude", { referenceRepos });
+    stubModelAuthService();
+    const { impl, prompts } = fakeSpawn({ plan: true });
+    const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch });
+    expect(r.exitCode).toBe(0);
+    expect(prompts.join("")).toContain("say in the plan which claims the checkout confirms and which it contradicts");
+    expect(posted[0]).toMatchObject({ outcome: "success", referenceRepoResults: [{ ...referenceRepos[0], arrived: true }] });
+  });
+
+  it("a configured run that fails reports the clone outcomes in its result", async () => {
+    const referenceRepos = [{ repo: "https://github.com/acme/private", path: "private-source" }];
+    const missed = { ...referenceRepos[0], arrived: false, cause: "no-auth" as const };
+    vi.mocked(cloneReferenceRepos).mockImplementationOnce(async () => ({ results: [missed] }));
+    configure("claude", { referenceRepos });
+    stubModelAuthService();
+    const { impl } = fakeSpawn({ exitCode: 1 });
+    const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch });
+    expect(r.exitCode).toBe(1);
+    expect(posted[0]).toMatchObject({ outcome: "failure", referenceRepoResults: [missed] });
   });
 
   // ---- AII-1427: the trusted launch context arrives from the real GHA bootstrap, never from the test ----
@@ -1208,5 +1241,114 @@ describe("planning skills install", () => {
       workspaceDir: ws, issueIdentifier: "L-1", issueTitle: "T", issueDescription: "D", executor, skillsRepo: "org/skills",
     });
     expect(result.exitCode).toBe(0);
+  });
+});
+
+describe("planning reference repositories", () => {
+  let ws: string;
+  const order: string[] = [];
+  const prompts: string[] = [];
+  const referenceRepos: ReferenceRepo[] = [{ repo: "https://github.com/acme/orchestrator", path: "orchestrator-source", ref: "v2.0.1" }];
+  const arrived: ReferenceRepoResult = { ...referenceRepos[0], arrived: true };
+  const missed: ReferenceRepoResult = { repo: "https://github.com/acme/private", path: "private-source", arrived: false, cause: "no-auth" };
+  const envelope = (extra: Partial<RunConfigV1> = {}) => encodeRunConfig({
+    v: 1,
+    issue: { id: "e", identifier: "AII-9", title: "T", description: "D" },
+    runnerPhase: "planning",
+    runnerCallbackUrl: "http://orch",
+    ...extra,
+  });
+  const executor = (prompt: string) => {
+    order.push("executor");
+    prompts.push(prompt);
+    mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
+    writeFileSync(join(ws, "ai-output", "comments", "01-plan.md"), "# Plan");
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const failingExecutor = (prompt: string) => {
+    prompts.push(prompt);
+    return { status: 1, stdout: "", stderr: "boom" };
+  };
+  beforeEach(() => {
+    ws = testDir("plan-refs");
+    order.length = 0;
+    prompts.length = 0;
+    vi.mocked(cloneReferenceRepos).mockReset();
+    vi.mocked(cloneReferenceRepos).mockImplementation(async () => {
+      order.push("clone");
+      return { results: [arrived] };
+    });
+    setEnv();
+    vi.stubEnv("RUN_TOKEN", "tok");
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("runPlanning clones the envelope's repositories before the executor, and appends planning's section to the prompt", async () => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
+    const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+    await runPlanning({ workspaceDir: ws, executor, fetchImpl: orchestrator.fetch });
+    expect(order).toEqual(["clone", "executor"]);
+    expect(cloneReferenceRepos).toHaveBeenCalledWith({ referenceRepos, callbackUrl: "http://orch", workspaceDir: ws, fetchImpl: orchestrator.fetch });
+    expect(prompts[0]).toContain("## Reference Repositories");
+    expect(prompts[0]).toContain("say in the plan which claims the checkout confirms and which it contradicts");
+  });
+
+  it("appends the section after a PLANNING.md body, which replaces the built-in prompt", async () => {
+    writeFileSync(join(ws, "PLANNING.md"), "---\nmodel: m\n---\nPlan ${ISSUE_IDENTIFIER}");
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
+    await runPlanning({ workspaceDir: ws, executor, fetchImpl: fakeFetch({ "POST /runner/result": resultAccepted }).fetch });
+    expect(prompts[0]).toMatch(/^Plan AII-9\n\n## Reference Repositories\n/);
+  });
+
+  it.each([
+    ["succeeds", executor, "success"],
+    ["fails", failingExecutor, "failure"],
+  ] as const)("reports each clone outcome in the result when planning %s, so a repository that did not arrive is commented on the ticket", async (_label, run, outcome) => {
+    vi.mocked(cloneReferenceRepos).mockImplementation(async () => ({ results: [arrived, missed] }));
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
+    const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+    await runPlanning({ workspaceDir: ws, executor: run, fetchImpl: orchestrator.fetch });
+    expect(JSON.parse(orchestrator.calls[0].body)).toMatchObject({ outcome, referenceRepoResults: [arrived, missed] });
+  });
+
+  it("plans without the section when the clone throws, and logs why", async () => {
+    vi.mocked(cloneReferenceRepos).mockRejectedValue(new Error("disk full"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
+    const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+    const result = await runPlanning({ workspaceDir: ws, executor, fetchImpl: orchestrator.fetch });
+    expect(result.exitCode).toBe(0);
+    expect(prompts[0]).not.toContain("## Reference Repositories");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("planning proceeds without reference repositories: disk full"));
+    expect(JSON.parse(orchestrator.calls[0].body)).toMatchObject({ outcome: "success" });
+  });
+
+  it("leaves the prompt as it was when the project has no reference repositories, or the clone skipped them all", async () => {
+    const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope());
+    await runPlanning({ workspaceDir: ws, executor, fetchImpl: orchestrator.fetch });
+    expect(cloneReferenceRepos).not.toHaveBeenCalled();
+    // A run with no progress token or callback URL: the clone skips every entry and returns no results.
+    vi.mocked(cloneReferenceRepos).mockImplementation(async () => ({ results: [] }));
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
+    await runPlanning({ workspaceDir: ws, executor, fetchImpl: orchestrator.fetch });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toBe(prompts[0]);
+    expect(prompts[0]).not.toContain("## Reference Repositories");
+    expect("referenceRepoResults" in JSON.parse(orchestrator.calls[1].body)).toBe(false);
+  });
+
+  it("runPlanningLocally clones the given repositories before the executor and appends the section, and clones nothing without them", async () => {
+    const base = { workspaceDir: ws, issueIdentifier: "L-1", issueTitle: "T", issueDescription: "D", executor };
+    await runPlanningLocally({ ...base, referenceRepos, callbackUrl: "http://orch" });
+    expect(cloneReferenceRepos).toHaveBeenCalledWith({ referenceRepos, callbackUrl: "http://orch", workspaceDir: ws });
+    expect(order).toEqual(["clone", "executor"]);
+    expect(prompts[0]).toContain("say in the plan which claims the checkout confirms and which it contradicts");
+    vi.mocked(cloneReferenceRepos).mockClear();
+    await runPlanningLocally(base);
+    expect(cloneReferenceRepos).not.toHaveBeenCalled();
+    expect(prompts[1]).not.toContain("## Reference Repositories");
   });
 });

@@ -336,7 +336,7 @@ describe("buildRunConfig", () => {
   it.each([
     ["implementation", [...common, "dependencyTokenScope", "referenceRepos", "retryPolicy"]],
     ["gap-analysis", [...common, "dependencyTokenScope", "referenceRepos", "retryPolicy"]],
-    ["planning", common],
+    ["planning", [...common, "referenceRepos"]],
   ] as const)("emits each conditional key once for %s", (phase, expected) => {
     const cfg = build(phase);
     const keys = Object.keys(cfg);

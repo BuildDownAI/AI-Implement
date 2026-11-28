@@ -647,7 +647,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
       ? { sensitiveFiles: { add: mapping.sensitiveAddPatterns ?? undefined, allow: mapping.sensitiveAllowPatterns ?? undefined } }
       : {}),
     ...(mapping.dependencyTokenScope != null && input.runnerPhase !== "planning" ? { dependencyTokenScope: mapping.dependencyTokenScope } : {}),
-    ...(mapping.referenceRepos != null && input.runnerPhase !== "planning" && input.runnerPhase !== "kg-refresh" ? { referenceRepos: mapping.referenceRepos } : {}),
+    ...(mapping.referenceRepos != null && input.runnerPhase !== "kg-refresh" ? { referenceRepos: mapping.referenceRepos } : {}),
     ...(mapping.reviewers != null ? { reviewers: mapping.reviewers } : {}),
     ...(mapping.reviewProcess != null ? { reviewProcess: mapping.reviewProcess } : {}),
     ...(mapping.trustedReviewAuthors != null ? { trustedReviewAuthors: mapping.trustedReviewAuthors } : {}),
