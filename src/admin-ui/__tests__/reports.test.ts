@@ -286,6 +286,14 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   await win.loadReports();
   const rows = doc.querySelectorAll('#reports-ab-test-body tr');
   expect(rows).toHaveLength(2);
+  const headers = doc.querySelectorAll('#reports-ab-test thead th');
+  expect(headers).toHaveLength(16);
+  expect(Array.from(headers, cell => cell.textContent)).not.toContain('Estimated cost (USD)');
+  for (const row of rows) {
+    const cells = row.querySelectorAll('td');
+    expect(cells).toHaveLength(16);
+    expect(Array.from(cells).slice(13).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
+  }
   expect(rows[0]!.textContent).toContain('<project>first<provider><model>41');
   expect(rows[1]!.textContent).toContain('<project>second');
   expect(rows[0]!.querySelector('provider')).toBeNull();
