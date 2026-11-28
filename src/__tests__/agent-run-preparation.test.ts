@@ -3,7 +3,7 @@
  * file with the real config store, ownership layer and session store. Synthetic
  * credentials and injected fakes only: no network, no paid model calls.
  */
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, onTestFinished, vi } from "vitest";
 import { createStageExecutor } from "../pipeline/stage-executor.js";
 import { issueDispatchFields, parseIssueConfig } from "../issue-config.js";
 import crypto from "node:crypto";
@@ -1075,10 +1075,17 @@ describe("explicit A/B rows", () => {
     expect(abTest.row).toBe("first");
 
   });
-  it.each(["singleton", "identical", "unsupported", "missing", "throwing"])("falls back safely for %s", async kind => {
+  it.each(["singleton", "identical", "unsupported", "missing", "throwing", "reserved"])("falls back safely for %s", async kind => {
+    if (kind === "reserved") {
+      // Exercise reservation eligibility even though current production modes use stored tokens.
+      const contract = await import("../model-auth-contract.js");
+      const spy = vi.spyOn(contract, "reservesModelAccount").mockImplementation(mode => mode === "claude-subscription");
+      onTestFinished(() => spy.mockRestore());
+    }
     if (kind === "identical") store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api" } });
     configure(kind === "singleton" ? [{ accountProfileId: "api", model: "first" }] :
       kind === "identical" ? [{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "" }] :
+      kind === "reserved" ? [{ accountProfileId: "api", model: "first" }, { accountProfileId: "sub", model: "second" }] :
       [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }]);
     if (kind === "missing") secrets.delete("model-account:brk");
     if (kind === "throwing") { const original = deps.credentials.resolveProtectedSecret; deps.credentials.resolveProtectedSecret = ref => { if (ref === "model-account:brk") throw new Error("unavailable"); return original!(ref); }; }

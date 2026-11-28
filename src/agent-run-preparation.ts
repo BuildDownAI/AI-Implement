@@ -317,10 +317,11 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
           const chosen = resolution.stages.implementation;
           const first = resolution.accountEntries?.implementation?.[0];
           const profile = resolution.profiles.implementation;
-          if (first && (chosen.model !== first.model || chosen.provider !== getAccountProfile(first.accountProfileId)?.provider)) {
+          // Managed dispatch cannot launch profiles that require an account reservation.
+          if (!reservesModelAccount(profile.authMode) && first && (chosen.model !== first.model || chosen.provider !== getAccountProfile(first.accountProfileId)?.provider)) {
             const credential = { profileId: profile.id, revision: profile.revision, provider: profile.provider, authMode: profile.authMode };
-            const result = reservesModelAccount(profile.authMode) ? getCredentialStatus(credential, deps.credentials) : resolveModelCredential(credential, deps.credentials);
-            usable = "ok" in result ? result.ok : !result.failure;
+            const result = resolveModelCredential(credential, deps.credentials);
+            usable = result.ok;
           }
         }
       } catch (err) {
