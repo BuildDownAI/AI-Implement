@@ -7479,6 +7479,57 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect(count("stage_agent_config_revisions")).toBe(revs);
   });
 
+  it("stores, resolves and clears the implementation fallback account", async () => {
+    const t = await seed();
+    await call("/api/model-accounts", "POST", t, profileBody({ profileId: "cl-fallback", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" }));
+    modules.agentConfigStore.setProjectConfigured("APP", true);
+    const deps = readyDeps();
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: {
+      fallbackAccountProfileId: "cl-fallback", fallbackModel: "fallback-model",
+    } } }, deps)).status).toBe(200);
+    expect((await call("/api/mappings/APP/agent-config", "GET", t)).json.stages.implementation).toMatchObject({
+      fallbackAccountProfileId: "cl-fallback", fallbackModel: "fallback-model",
+    });
+    const resolved = (await call("/api/mappings/APP/agent-config/resolved", "GET", t, undefined, deps)).json.stages.implementation;
+    expect(resolved.entries.map((e: { accountProfileId: string; model: string }) => [e.accountProfileId, e.model])).toEqual([
+      ["oai-1", "gpt-x"], ["cl-fallback", "fallback-model"],
+    ]);
+    expect(resolved.values.fallbackModel).toBeNull();
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: { fallbackAccountProfileId: null } } }, deps)).status).toBe(200);
+    expect((await call("/api/mappings/APP/agent-config", "GET", t)).json.stages.implementation.fallbackAccountProfileId).toBeNull();
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: { fallbackModel: null } } }, deps)).status).toBe(200);
+    const revs = count("stage_agent_config_revisions");
+    for (const body of [
+      { stages: { planning: { fallbackAccountProfileId: "cl-fallback", fallbackModel: "m" } } },
+      { stages: { implementation: { fallbackAccountProfileId: "cl-fallback" } } },
+      { stages: { implementation: { fallbackAccountProfileId: "oai-1", fallbackModel: "m" } } },
+      { stages: { implementation: { fallbackAccountProfileId: "", fallbackModel: "m" } } },
+    ]) {
+      const r = await call("/api/mappings/APP/agent-config", "PUT", t, body, deps);
+      expect(r.status, JSON.stringify(r.json)).toBe(400);
+    }
+    expect((await call("/api/agent-defaults", "PUT", t, { mode: "configured", stages: { implementation: {
+      ...defaults.stages.implementation, fallbackAccountProfileId: "cl-fallback", fallbackModel: "m",
+    } } })).status).toBe(400);
+    expect(count("stage_agent_config_revisions")).toBe(revs);
+  });
+
+  it("refuses a Bedrock fallback for a legacy Fly project without writing", async () => {
+    const t = await seed();
+    await request("/api/mappings", "POST", "secret", { teamKey: "FLY", owner: "org", repo: "fly", executionMode: "fly-machines" }, t);
+    await call("/api/model-accounts", "POST", t, profileBody({ profileId: "brk", agent: "claude", provider: "bedrock", authMode: "bedrock" }));
+    expect(modules.agentConfigStore.setProjectStageConfig("FLY", { version: 1, mode: "legacy" }, "seed").config.mode).toBe("legacy");
+    const before = modules.agentConfigStore.getProjectStageConfig("FLY");
+    const revs = count("stage_agent_config_revisions");
+    const refused = await call("/api/mappings/FLY/agent-config", "PUT", t, { stages: { implementation: {
+      fallbackAccountProfileId: "brk", fallbackModel: "bedrock-model",
+    } } }, readyDeps());
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toBe("implementation.accounts: no entry resolves (unsupported_combination)");
+    expect(modules.agentConfigStore.getProjectStageConfig("FLY")).toEqual(before);
+    expect(count("stage_agent_config_revisions")).toBe(revs);
+  });
+
   it("validates defaults atomically", async () => {
     const t = await seed();
     const revs = count("stage_agent_config_revisions");

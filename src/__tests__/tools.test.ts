@@ -2624,6 +2624,9 @@ describe("model administration tools", () => {
   it("rejects unknown stages and fields", () => {
     expect(SetProjectStageArgsSchema.safeParse({ teamKey: "AII", stage: "unknown" }).success).toBe(false);
     expect(SetProjectStageArgsSchema.safeParse({ teamKey: "AII", stage: "review", key: "secret" }).success).toBe(false);
+    expect(SetProjectStageArgsSchema.safeParse({ teamKey: "AII", stage: "implementation", fallbackAccountProfileId: "acct" }).success).toBe(true);
+    expect(SetProjectStageArgsSchema.safeParse({ teamKey: "AII", stage: "implementation", fallbackAccountProfileId: null }).success).toBe(true);
+    expect(SetProjectStageArgsSchema.safeParse({ teamKey: "AII", stage: "implementation", fallbackAccountProfileId: 1 }).success).toBe(false);
   });
 
   it("forbids user callers before journaling", async () => {
@@ -2664,14 +2667,14 @@ describe("model administration tools", () => {
       },
     }, "seed");
     const result = await admin.putProjectAgentConfigAction("AII", {}, "operator", {
-      stages: { implementation: { model: "new", fallbackModel: null, abTest: true } },
+      stages: { implementation: { model: "new", fallbackModel: null, fallbackAccountProfileId: null, abTest: true } },
     });
     expect(result.status).toBe(200);
     const after = store.getProjectStageConfig("AII")!;
     expect(after.config.mode).toBe(before.config.mode);
     expect(after.config.stages?.planning).toEqual(before.config.stages?.planning);
     expect(after.config.stages?.review).toEqual(before.config.stages?.review);
-    expect(after.config.stages?.implementation).toMatchObject({ model: "new", fallbackModel: null, abTest: true });
+    expect(after.config.stages?.implementation).toMatchObject({ model: "new", fallbackModel: null, fallbackAccountProfileId: null, abTest: true });
     expect((await admin.putProjectAgentConfigAction("missing", {}, null, {})).status).toBe(404);
     expect((await admin.putProjectAgentConfigAction("AII", {}, null, { stages: { unknown: {} } })).status).toBe(400);
   });
@@ -2804,7 +2807,7 @@ describe("model administration acceptance through shared actions", () => {
       planning: { model: "plan" }, review: { model: "review" },
       implementation: { ...makeStageAgentDefaults().stages!.implementation, fallbackModel: "fallback" },
     } }, "seed");
-    const patch = { agent: null, provider: null, model: null, fallbackModel: null, accountProfileId: null, invocationTimeoutMs: null, abTest: true };
+    const patch = { agent: null, provider: null, model: null, fallbackModel: null, fallbackAccountProfileId: null, accountProfileId: null, invocationTimeoutMs: null, abTest: true };
     const calls: RunCall[] = [];
     const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", { teamKey: "AII", stage: "implementation", ...patch }, calls);
     expect(result.isError).toBeUndefined();
@@ -2813,6 +2816,85 @@ describe("model administration acceptance through shared actions", () => {
     expect(after.revision).toBe(before.revision + 1);
     expect(calls).toHaveLength(1);
     expect(inspectReadiness).toHaveBeenCalledTimes(mode === "configured" ? 1 : 0);
+  });
+
+  it.each(["legacy", "configured"] as const)("stores and clears a real fallback account through set_project_stage in %s mode", async mode => {
+    const { store, tools } = await setup();
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.saveAccountProfileRevision({
+      profileId: "fallback", identity: "Fallback", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    store.setProjectStageConfig("AII", { version: 1, mode, stages: {
+      implementation: { ...makeStageAgentDefaults().stages!.implementation, fallbackModel: "primary-fallback" },
+    } }, "seed");
+    const stored = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
+      teamKey: "AII", stage: "implementation", fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
+    });
+    expect(stored.isError).toBeUndefined();
+    expect(store.getProjectStageConfig("AII")!.config.stages!.implementation).toMatchObject({
+      fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
+    });
+    const cleared = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
+      teamKey: "AII", stage: "implementation", fallbackAccountProfileId: null,
+    });
+    expect(cleared.isError).toBeUndefined();
+    expect(store.getProjectStageConfig("AII")!.config.stages!.implementation).toMatchObject({
+      fallbackAccountProfileId: null, fallbackModel: "fallback-model",
+    });
+  });
+
+  it("refuses a Bedrock fallback for a legacy Fly project through set_project_stage", async () => {
+    const { admin, store, tools, deps } = await setup();
+    vi.mocked(getMappings).mockReturnValue({ AII: makeMapping({ executionMode: "fly-machines" }) });
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.saveAccountProfileRevision({
+      profileId: "bedrock", identity: "Bedrock", revision: 1,
+      agent: "claude", provider: "bedrock", authMode: "bedrock",
+    });
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    const before = store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
+    const args = { teamKey: "AII", stage: "implementation", fallbackAccountProfileId: "bedrock", fallbackModel: "bedrock-model" };
+    const expected = await admin.putProjectAgentConfigAction("AII", deps, "system", { stages: { implementation: {
+      fallbackAccountProfileId: "bedrock", fallbackModel: "bedrock-model",
+    } } });
+    expect(expected).toEqual({ status: 400, body: { error: "implementation.accounts: no entry resolves (unsupported_combination)" } });
+    const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", args);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual(expected);
+    expect(store.getProjectStageConfig("AII")).toEqual(before);
+    expect((await admin.putProjectAgentConfigAction("AII", deps, "system", { stages: { implementation: {
+      fallbackAccountProfileId: "bedrock", fallbackModel: "bedrock-model",
+    } } })).status).toBe(400);
+  });
+
+  it.each([
+    { name: "unknown profile", patch: { fallbackAccountProfileId: "missing", fallbackModel: "m" } },
+    { name: "disabled profile", patch: { fallbackAccountProfileId: "disabled", fallbackModel: "m" } },
+    { name: "missing model", patch: { fallbackAccountProfileId: "fallback" } },
+    { name: "entry 1 account", patch: { fallbackAccountProfileId: "health-test", fallbackModel: "m" } },
+    { name: "planning stage", stage: "planning", patch: { fallbackAccountProfileId: "fallback", fallbackModel: "m" } },
+  ])("matches the admin route refusal for $name through set_project_stage", async ({ stage = "implementation", patch }) => {
+    const { admin, store, tools, deps } = await setup();
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.saveAccountProfileRevision({
+      profileId: "fallback", identity: "Fallback", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    store.saveAccountProfileRevision({
+      profileId: "disabled", identity: "Disabled", revision: 1, status: "disabled",
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    const before = store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
+    const args = { teamKey: "AII", stage, ...patch };
+    const expected = await admin.putProjectAgentConfigAction("AII", deps, "system", { stages: { [stage]: patch } });
+    expect(expected.status).toBe(400);
+    const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", args);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual(expected);
+    expect(store.getProjectStageConfig("AII")).toEqual(before);
   });
 
   it.each([

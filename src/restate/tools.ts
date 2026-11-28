@@ -1714,6 +1714,7 @@ export const SetProjectStageArgsSchema = z.object({
   provider: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
   fallbackModel: z.string().nullable().optional(),
+  fallbackAccountProfileId: z.string().nullable().optional(),
   accountProfileId: z.string().nullable().optional(),
   invocationTimeoutMs: z.number().int().positive().nullable().optional(),
   abTest: z.boolean().optional(),

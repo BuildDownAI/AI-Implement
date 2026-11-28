@@ -2,7 +2,7 @@ export const STAGE_AGENT_CONFIG_VERSION = 1;
 export const STAGE_NAMES = ["planning", "implementation", "review"] as const;
 export const STAGE_SELECTION_FIELDS = ["agent", "provider", "model", "accountProfileId", "invocationTimeoutMs"] as const;
 
-export const STORED_STAGE_SELECTION_FIELDS = [...STAGE_SELECTION_FIELDS, "fallbackModel", "accounts", "abTest"] as const;
+export const STORED_STAGE_SELECTION_FIELDS = [...STAGE_SELECTION_FIELDS, "fallbackModel", "fallbackAccountProfileId", "accounts", "abTest"] as const;
 export type StoredStageSelectionField = (typeof STORED_STAGE_SELECTION_FIELDS)[number];
 
 export type StageName = (typeof STAGE_NAMES)[number];
@@ -39,7 +39,7 @@ export interface StageSelection {
 
 export type StageSelectionPatch = {
   [K in StageSelectionField]?: StageSelection[K] | null;
-} & { fallbackModel?: string | null; accounts?: AccountEntry[]; abTest?: boolean };
+} & { fallbackModel?: string | null; fallbackAccountProfileId?: string | null; accounts?: AccountEntry[]; abTest?: boolean };
 
 export interface AccountEntry { accountProfileId: string; model: string }
 export interface StageAccount extends AccountEntry {
@@ -53,9 +53,9 @@ export class StageAccountError extends Error {
   }
 }
 /** Evaluate each candidate once so selection and fallbacks share exactly the same checks. */
-export function chooseStageAccount(entries: readonly StageAccount[], check: (entry: StageAccount) => AccountFailure | null) {
+export function chooseStageAccount(entries: readonly StageAccount[], check: (entry: StageAccount, index: number) => AccountFailure | null) {
   const normalized = entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model }));
-  const results = normalized.map(check);
+  const results = normalized.map((entry, index) => check(entry, index));
   const index = results.findIndex(reason => reason === null);
   if (index < 0) return { chosen: null, failure: results[0] ?? "resolution_failed", skipped: [], fallbacks: [] } as const;
   return {
@@ -136,6 +136,8 @@ export interface ResolveStageAgentConfigInput {
   accountProfiles: readonly AccountProfile[];
   remainingJobMs?: number;
   checkAccount?: (entry: StageAccount) => AccountFailure | null;
+  /** Save/readiness candidates refuse an unusable named fallback; dispatch may skip it. */
+  requireFallbackAccount?: boolean;
 }
 
 type UnknownRecord = Record<string, unknown>;
@@ -155,6 +157,59 @@ export function validateFallbackModel(value: unknown, stage: string): void {
   if (value !== undefined && value !== null && (typeof value !== "string" || value.trim() === "")) {
     throw new Error(`${stage}.fallbackModel must be a non-empty string`);
   }
+}
+
+/** Project implementation-only account paired with the project fallback model. */
+export function validateFallbackAccountProfileId(patch: StageSelectionPatch, stage: string, project: boolean): void {
+  if (!Object.prototype.hasOwnProperty.call(patch, "fallbackAccountProfileId")) return;
+  if (!project || stage !== "implementation") {
+    throw new Error("fallbackAccountProfileId is only supported in project implementation settings");
+  }
+  const value = patch.fallbackAccountProfileId;
+  if (value !== null && (typeof value !== "string" || value.trim() === "")) {
+    throw new Error("implementation.fallbackAccountProfileId must be a non-empty string or null");
+  }
+  if (value !== null && (patch.fallbackModel === undefined || patch.fallbackModel === null)) {
+    throw new Error("implementation.fallbackAccountProfileId requires implementation.fallbackModel");
+  }
+  if (value !== null && patch.accountProfileId != null && patch.accountProfileId === value) {
+    throw new Error("implementation.fallbackAccountProfileId must differ from the account of entry 1");
+  }
+}
+
+/**
+ * Save-time checks for the project's named implementation fallback. These apply
+ * in legacy mode too, where the field is stored but execution ignores it.
+ */
+export function validateProjectFallbackAccount(
+  projectConfig: StageAgentConfigurationV1,
+  orchestratorDefaults: StageAgentConfigurationV1,
+  accountProfiles: readonly AccountProfile[],
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+): void {
+  const patch = projectConfig.stages?.implementation;
+  const fallbackAccountProfileId = patch?.fallbackAccountProfileId;
+  if (fallbackAccountProfileId == null) return;
+  if (patch?.fallbackModel == null) {
+    throw new Error("implementation.fallbackAccountProfileId requires implementation.fallbackModel");
+  }
+  if (!accountProfiles.some(profile => profile.id === fallbackAccountProfileId)) {
+    throw new Error("implementation.fallbackAccountProfileId does not reference a known profile");
+  }
+  const profileById = new Map(accountProfiles.map(profile => [profile.id, profile]));
+  const input: ResolveStageAgentConfigInput = {
+    orchestratorDefaults,
+    projectConfig,
+    accountProfiles,
+    checkAccount,
+    requireFallbackAccount: true,
+  };
+  const { entries, check } = stageAccountCandidates(input, "implementation", profileById);
+  if (entries[1].accountProfileId === entries[0].accountProfileId) {
+    throw new Error("implementation.fallbackAccountProfileId must differ from the account of entry 1");
+  }
+  const reason = check(entries[1]);
+  if (reason) throw new StageAccountError("implementation", reason);
 }
 
 /** Project toggle of the A/B test; `prepareManagedDispatch` reads it. */
@@ -190,6 +245,7 @@ function validateConfigShape(config: StageAgentConfigurationV1, name: string): v
     }
     validateAbTest(patch, stage, name === "projectConfig");
     validateFallbackModel(patch.fallbackModel, stage);
+    validateFallbackAccountProfileId(patch, stage, name === "projectConfig");
     assertKnownKeys(patch, STORED_STAGE_SELECTION_FIELDS, `${name}.stages.${stage}`);
   }
 }
@@ -321,14 +377,20 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
   const base = first ? { ...defaults, ...first, agent: firstProfile?.agent ?? defaults?.agent ?? "claude", provider: firstProfile?.provider ?? defaults?.provider ?? "anthropic" } : defaults;
   const resolved = resolveStage(stage, base, override, input.remainingJobMs);
   const projectAccount = override?.accountProfileId != null;
-  const raw = defaults?.accounts && !projectAccount ? defaults.accounts : [{ accountProfileId: resolved.selection.accountProfileId, model: resolved.selection.model }];
-  if (projectAccount) {
+  const fallbackAccountProfileId = stage === "implementation" ? override?.fallbackAccountProfileId ?? undefined : undefined;
+  const defaultEntries = defaults?.accounts ?? (defaults?.accountProfileId && defaults.model
+    ? [{ accountProfileId: defaults.accountProfileId, model: defaults.model }] : []);
+  const raw: AccountEntry[] = defaults?.accounts && !projectAccount && fallbackAccountProfileId == null
+    ? [...defaults.accounts]
+    : [{ accountProfileId: resolved.selection.accountProfileId, model: resolved.selection.model }];
+  if (fallbackAccountProfileId != null) {
+    raw.splice(1, 0, { accountProfileId: fallbackAccountProfileId, model: override?.fallbackModel ?? "" });
+  }
+  if (projectAccount || fallbackAccountProfileId != null) {
     // Normalize defaults before appending: blank models belong to the defaults,
     // even when their first entry is deduplicated against the project account.
-    const defaultEntries = defaults?.accounts ?? (defaults?.accountProfileId && defaults.model
-      ? [{ accountProfileId: defaults.accountProfileId, model: defaults.model }] : []);
-    const seen = new Set([resolved.selection.accountProfileId]);
-    let subscription = profileById.get(resolved.selection.accountProfileId)?.authMode.endsWith("subscription") ?? false;
+    const seen = new Set(raw.map(entry => entry.accountProfileId));
+    let subscription = raw.some(entry => profileById.get(entry.accountProfileId)?.authMode.endsWith("subscription") ?? false);
     for (const entry of defaultEntries) {
       if (seen.has(entry.accountProfileId)) continue;
       const isSubscription = profileById.get(entry.accountProfileId)?.authMode.endsWith("subscription") ?? false;
@@ -343,12 +405,21 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
     return { ...entry, ...(index === 0 ? resolved.selection : {}), profileRevision: p?.revision ?? 0,
       agent: index === 0 ? resolved.selection.agent : p?.agent!, provider: index === 0 ? resolved.selection.provider : p?.provider!, authMode: p?.authMode! };
   });
-  const check = (entry: StageAccount): AccountFailure | null => {
+  const fallbackCollision = fallbackAccountProfileId != null && entries[1]?.accountProfileId === entries[0].accountProfileId;
+  const check = (entry: StageAccount, index?: number): AccountFailure | null => {
+    if (fallbackCollision && index === 1) return "resolution_failed";
     const p = profileById.get(entry.accountProfileId);
     try { if (!p) throw new Error(); validateAgentProvider(stage, { ...resolved.selection, ...entry }, p); }
     catch { return "resolution_failed"; }
     return input.checkAccount?.(entry) ?? null;
   };
+  if (fallbackAccountProfileId != null) {
+    if (fallbackCollision && input.requireFallbackAccount) {
+      throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
+    }
+    const reason = check(entries[1], 1);
+    if (reason && input.requireFallbackAccount) throw new StageAccountError(stage, reason);
+  }
   return { resolved, entries, check };
 }
 
@@ -379,9 +450,10 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     const defaults = input.orchestratorDefaults.stages?.[stage];
     const { resolved, entries, check } = stageAccountCandidates(input, stage, profileById);
     const projectFallback = input.projectConfig.stages?.[stage]?.fallbackModel;
+    const fallbackAccountProfileId = stage === "implementation" ? input.projectConfig.stages?.[stage]?.fallbackAccountProfileId : undefined;
     const inheritsFallback = resolved.sources.provider !== "project" && resolved.sources.accountProfileId !== "project";
     const fallback = projectFallback ?? (inheritsFallback ? defaults?.fallbackModel : undefined);
-    if (fallback != null) {
+    if (fallback != null && fallbackAccountProfileId == null) {
       fallbackModels[stage] = fallback;
       fallbackModelSources[stage] = projectFallback != null ? "project" : "orchestrator-default";
     }
@@ -389,7 +461,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     const candidates = secondRow
       ? entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model })).slice(1)
       : entries;
-    const choice = chooseStageAccount(candidates, check);
+    const choice = chooseStageAccount(candidates, secondRow ? (entry, index) => check(entry, index + 1) : check);
     if (secondRow && choice.chosen) {
       choice.chosen.index += 1;
       for (const skipped of choice.skipped) skipped.index += 1;
@@ -408,7 +480,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
       }
       throw new StageAccountError(stage, choice.failure);
     }
-    if (defaults?.accounts || input.projectConfig.stages?.[stage]?.accountProfileId != null) {
+    if (defaults?.accounts || input.projectConfig.stages?.[stage]?.accountProfileId != null || fallbackAccountProfileId != null) {
       selection[stage] = { chosen: choice.chosen.index, skipped: choice.skipped };
       if (choice.fallbacks.length) accountFallbacks[stage] = choice.fallbacks;
     }
@@ -417,15 +489,17 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
       // the first candidate's effective model for model-only overrides.
       // Appended defaults have already had their blank models resolved.
       for (const field of ["accountProfileId", "agent", "provider"] as const) {
-        resolved.sources[field] = "orchestrator-default";
+        resolved.sources[field] = fallbackAccountProfileId != null && choice.chosen.index === 1 ? "project" : "orchestrator-default";
       }
-      if (entries[choice.chosen.index].model.trim()) resolved.sources.model = "orchestrator-default";
+      if (entries[choice.chosen.index].model.trim()) {
+        resolved.sources.model = fallbackAccountProfileId != null && choice.chosen.index === 1 ? "project" : "orchestrator-default";
+      }
     }
     for (const field of ["accountProfileId", "agent", "provider", "model"] as const) resolved.selection[field] = choice.chosen[field] as never;
     if (choice.chosen.agent !== entries[0].agent || choice.chosen.provider !== entries[0].provider) {
       delete fallbackModels[stage];
       delete fallbackModelSources[stage];
-    } else if (fallback === resolved.selection.model) {
+    } else if (fallbackAccountProfileId == null && fallback === resolved.selection.model) {
       if (choice.chosen.index === 0 && (!defaults?.accounts || input.projectConfig.stages?.[stage]?.accountProfileId != null)) {
         throw new Error(`${stage}.fallbackModel must differ from model`);
       }
@@ -467,7 +541,7 @@ export function inspectStageAccounts(input: ResolveStageAgentConfigInput): NonNu
     const firstModel = candidates.entries[0].model;
     entries[stage] = candidates.entries.map((entry, index) => {
       const normalized = { ...entry, model: entry.model.trim() ? entry.model : firstModel };
-      const reason = candidates.check(normalized);
+      const reason = candidates.check(normalized, index);
       return { index, accountProfileId: entry.accountProfileId, model: normalized.model, passes: reason === null, reason };
     });
   }

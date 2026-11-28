@@ -724,6 +724,110 @@ describe("A/B test stored toggle", () => {
   });
 });
 
+describe("project fallback account", () => {
+  const defaults = structuredClone(orchestratorDefaults);
+  defaults.stages!.implementation = {
+    ...defaults.stages!.implementation,
+    accounts: [
+      { accountProfileId: "openai-api", model: "default-first" },
+      { accountProfileId: "claude-subscription", model: "" },
+    ],
+  };
+  const project = (patch: Record<string, unknown>) => configuredProject({
+    implementation: {
+      agent: "codex", provider: "openai", model: "project-first", accountProfileId: "openai-api", ...patch,
+    } as never,
+  });
+
+  it("inserts the named account and its fallback model before deduplicated defaults", () => {
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaults,
+      projectConfig: project({ fallbackAccountProfileId: "claude-api", fallbackModel: "claude-fallback" }),
+      accountProfiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountEntries!.implementation!.map(e => [e.accountProfileId, e.model])).toEqual([
+      ["openai-api", "project-first"],
+      ["claude-api", "claude-fallback"],
+      ["claude-subscription", "default-first"],
+    ]);
+    expect([result.stages.implementation, ...(result.accountFallbacks.implementation ?? [])].map(e => [e.accountProfileId, e.model])).toEqual([
+      ["openai-api", "project-first"], ["claude-api", "claude-fallback"], ["claude-subscription", "default-first"],
+    ]);
+    expect(result.stages.implementation).toMatchObject({ agent: "codex", provider: "openai", model: "project-first" });
+    expect(result.accountFallbacks.implementation?.[0]).toMatchObject({ accountProfileId: "claude-api", model: "claude-fallback", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" });
+    expect(result.fallbackModels).toEqual({});
+    expect(result.fallbackModelSources).toEqual({});
+  });
+
+  it("lets the named fallback survive the subscription filter and deduplicates its own account", () => {
+    const subscriptionDefaults = structuredClone(orchestratorDefaults);
+    subscriptionDefaults.stages!.implementation = {
+      ...subscriptionDefaults.stages!.implementation,
+      accounts: [
+        { accountProfileId: "openai-subscription", model: "subscription-default" },
+        { accountProfileId: "claude-api", model: "paid-default" },
+      ],
+    };
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: subscriptionDefaults,
+      projectConfig: project({
+        accountProfileId: "openai-subscription",
+        fallbackAccountProfileId: "claude-api",
+        fallbackModel: "claude-fallback",
+      }),
+      accountProfiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountEntries!.implementation!.map(e => [e.accountProfileId, e.model])).toEqual([
+      ["openai-subscription", "project-first"],
+      ["claude-api", "claude-fallback"],
+    ]);
+    expect(result.accountFallbacks.implementation?.[0]).toMatchObject({
+      accountProfileId: "claude-api", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+    });
+  });
+
+  it("keeps the model fallback when no fallback account is set", () => {
+    const withModel = structuredClone(defaults);
+    withModel.stages!.implementation!.fallbackModel = "model-fallback";
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: withModel,
+      projectConfig: project({ fallbackModel: "project-fallback" }),
+      accountProfiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.fallbackModels).toEqual({ implementation: "project-fallback" });
+    expect(result.fallbackModelSources).toEqual({ implementation: "project" });
+  });
+
+  it("skips a named fallback that becomes unusable after save", () => {
+    const profiles = [...accountProfiles, { id: "claude-retired", identity: "Retired", revision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, disabled: true }];
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaults,
+      projectConfig: project({ fallbackAccountProfileId: "claude-retired", fallbackModel: "claude-fallback" }),
+      accountProfiles: profiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountEntries!.implementation!.map(e => [e.accountProfileId, e.passes])).toEqual([
+      ["openai-api", true], ["claude-retired", false], ["claude-subscription", true],
+    ]);
+    expect(result.accountFallbacks.implementation?.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+  });
+
+  it.each([
+    { name: "orchestrator defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, implementation: { ...defaults.stages!.implementation!, fallbackAccountProfileId: "claude-api" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
+    { name: "planning stage", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ planning: { fallbackAccountProfileId: "claude-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "review stage", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ review: { fallbackAccountProfileId: "claude-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "missing fallback model", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "claude-api" }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "inherited entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "unknown profile", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "missing", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
+  ])("refuses $name", ({ build }) => {
+    expect(() => resolveStageAgentConfig(build() as Parameters<typeof resolveStageAgentConfig>[0])).toThrow();
+  });
+});
+
 
 it("rebases second-row indexes and bypasses mandatory project accounts only in implementation", () => {
   const defaults = structuredClone(orchestratorDefaults);
