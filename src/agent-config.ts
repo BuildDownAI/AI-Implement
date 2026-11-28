@@ -53,9 +53,9 @@ export class StageAccountError extends Error {
   }
 }
 /** Evaluate each candidate once so selection and fallbacks share exactly the same checks. */
-export function chooseStageAccount(entries: readonly StageAccount[], check: (entry: StageAccount) => AccountFailure | null) {
+export function chooseStageAccount(entries: readonly StageAccount[], check: (entry: StageAccount, index: number) => AccountFailure | null) {
   const normalized = entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model }));
-  const results = normalized.map(check);
+  const results = normalized.map((entry, index) => check(entry, index));
   const index = results.findIndex(reason => reason === null);
   if (index < 0) return { chosen: null, failure: results[0] ?? "resolution_failed", skipped: [], fallbacks: [] } as const;
   return {
@@ -405,17 +405,19 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
     return { ...entry, ...(index === 0 ? resolved.selection : {}), profileRevision: p?.revision ?? 0,
       agent: index === 0 ? resolved.selection.agent : p?.agent!, provider: index === 0 ? resolved.selection.provider : p?.provider!, authMode: p?.authMode! };
   });
-  const check = (entry: StageAccount): AccountFailure | null => {
+  const fallbackCollision = fallbackAccountProfileId != null && entries[1]?.accountProfileId === entries[0].accountProfileId;
+  const check = (entry: StageAccount, index?: number): AccountFailure | null => {
+    if (fallbackCollision && index === 1) return "resolution_failed";
     const p = profileById.get(entry.accountProfileId);
     try { if (!p) throw new Error(); validateAgentProvider(stage, { ...resolved.selection, ...entry }, p); }
     catch { return "resolution_failed"; }
     return input.checkAccount?.(entry) ?? null;
   };
   if (fallbackAccountProfileId != null) {
-    if (entries[1].accountProfileId === entries[0].accountProfileId) {
+    if (fallbackCollision && input.requireFallbackAccount) {
       throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
     }
-    const reason = check(entries[1]);
+    const reason = check(entries[1], 1);
     if (reason && input.requireFallbackAccount) throw new StageAccountError(stage, reason);
   }
   return { resolved, entries, check };
@@ -459,7 +461,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     const candidates = secondRow
       ? entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model })).slice(1)
       : entries;
-    const choice = chooseStageAccount(candidates, check);
+    const choice = chooseStageAccount(candidates, secondRow ? (entry, index) => check(entry, index + 1) : check);
     if (secondRow && choice.chosen) {
       choice.chosen.index += 1;
       for (const skipped of choice.skipped) skipped.index += 1;
@@ -539,7 +541,7 @@ export function inspectStageAccounts(input: ResolveStageAgentConfigInput): NonNu
     const firstModel = candidates.entries[0].model;
     entries[stage] = candidates.entries.map((entry, index) => {
       const normalized = { ...entry, model: entry.model.trim() ? entry.model : firstModel };
-      const reason = candidates.check(normalized);
+      const reason = candidates.check(normalized, index);
       return { index, accountProfileId: entry.accountProfileId, model: normalized.model, passes: reason === null, reason };
     });
   }

@@ -33,6 +33,9 @@ fallback model belongs to that account, so `fallbackModels` is empty for the sta
 the model is not used as a same-account overload fallback on entry 1. Without the
 field, `fallbackModel` keeps its existing same-account behavior. Row 2 of the A/B test
 is entry 2, so a fallback account makes row 2 that account and model.
+If a later orchestrator defaults change makes entry 1 use the saved fallback account,
+dispatch skips that named entry like any other unusable fallback and continues with
+later defaults; the next project save is refused until the collision is cleared.
 
 A project account that does not resolve is refused at save; the default accounts after it are fallbacks for a failure during a run. Saving refuses an entry that does not resolve, a profile listed twice, an entry of another agent with a blank model, and an API-key or Bedrock entry after a subscription entry: a run never moves from subscription use to paid API use by itself. Errors name the stage and account index (starting at zero). The local harness uses these same rules for `stages`; its project-like `selections` block refuses lists.
 
