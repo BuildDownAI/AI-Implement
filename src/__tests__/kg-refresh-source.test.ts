@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveKgRefreshSource, type KgBaseSettings } from "../kg-refresh-source.js";
+import { validateKgSourcesDocument, resolveKgRefreshSource, type KgBaseSettings } from "../kg-refresh-source.js";
 const base = { kgCodeRepo: "acme/code", kgNamespace: "https://kg.example/", kgGraphName: "graph", kgGraphLabel: "Graph", kgStardogDb: "database" };
 describe("refresh source", () => {
   it("uses the code repo identity when all base values exist", () => {
@@ -19,4 +19,24 @@ describe("refresh source", () => {
       expect(resolved.reason).toContain(key.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`));
     }
   });
+});
+
+describe("sources document validation", () => {
+  it("preserves safe text, ignores checkout paths, and accepts the size boundary", () => {
+    const text = "# comment\ncode_repo: {path: /../checkout, doc_globs: ['docs/**/*.md'], doc_exclude: ['draft/*']}\n";
+    expect(validateKgSourcesDocument(text)).toBe(text);
+    expect(validateKgSourcesDocument("a: " + "x".repeat(32765))).toHaveLength(32768);
+    expect(validateKgSourcesDocument(null)).toBeNull();
+    expect(validateKgSourcesDocument("")).toBeNull();
+  });
+  it.each([["[]", "YAML map"], ["hello", "YAML map"], ["a: [", "invalid YAML"], ["x".repeat(32769), "32,768"]])("rejects invalid documents", (text, cause) => {
+    expect(() => validateKgSourcesDocument(text)).toThrow(cause);
+  });
+  for (const repo of ["code_repo", "secondary_repos"]) for (const field of ["doc_globs", "doc_exclude"]) {
+    it.each(["/etc/passwd", "C:/secret", "../secret", "docs/../secret", "docs\\..\\secret"])(`rejects unsafe ${repo}.${field}: %s`, path => {
+      const entry = { [field]: [path] };
+      const text = JSON.stringify({ [repo]: repo === "code_repo" ? entry : [entry] });
+      expect(() => validateKgSourcesDocument(text)).toThrow(`${repo}${repo === "secondary_repos" ? "[0]" : ""}.${field}`);
+    });
+  }
 });

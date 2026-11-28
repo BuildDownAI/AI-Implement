@@ -257,3 +257,9 @@ Once the gate passes, the page itself is public: `GET /admin` (any query string)
 5. Everything else needs `admin`, or a non-admin `GET` that `grantedRouteAllows` matches. Otherwise **403**.
 
 `POST /api/tools/<name>` with a bearer is handled before this list while a control-plane token is active: a bearer that verifies as the BuildDown control plane's token calls the tool as the control plane, and one that does not falls back to the list. No other `/api/` route accepts that token.
+
+On `/admin#kg-pipelines`, the **Graph source** card includes a **Sources** text area
+with its own Save Sources button. It stores the complete `sources.yml` text and
+shows validation errors without discarding edits. Its help text is:
+“The orchestrator stores and validates this document only. Refresh runs do not use it yet; continue editing sources.yml in the KG repository to change refresh behavior.”
+This release stores and validates the document only; refresh consumption follows separately.

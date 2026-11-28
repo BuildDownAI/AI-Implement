@@ -1,3 +1,6 @@
+import { parseDocument, isMap } from "yaml";
+import { posix, win32 } from "node:path";
+
 /** Refresh identity resolved once at orchestrator boot. Base code comes from the runner image. */
 export interface KgBaseSettings {
   kgCodeRepo?: string | null;
@@ -44,4 +47,33 @@ export function validateKgGraphLabel(raw: unknown): string | null {
   if (value.length > 200) throw new Error("kg_graph_label must be 200 characters or fewer");
   if (/[\x00-\x1f\x7f]/.test(value)) throw new Error("kg_graph_label must not contain control characters");
   return value.trim() || null;
+}
+
+/** Validate only the stored document boundary, retaining the original text verbatim. */
+export function validateKgSourcesDocument(raw: unknown): string | null {
+  if (raw !== null && typeof raw !== "string") throw new Error("kg_sources_yml must be a string or null");
+  if (raw === null || raw === "") return null;
+  if (raw.length > 32768) throw new Error("kg_sources_yml must be 32,768 characters or fewer");
+  const document = parseDocument(raw);
+  if (document.errors.length) throw new Error("kg_sources_yml contains invalid YAML: " + document.errors[0].message);
+  if (!isMap(document.contents)) throw new Error("kg_sources_yml must be a YAML map");
+  const sources = document.toJS({ maxAliasCount: 100 }) as Record<string, unknown>;
+  const checkRepo = (repo: unknown, name: string): void => {
+    if (!repo || typeof repo !== "object") return;
+    for (const field of ["doc_globs", "doc_exclude"]) {
+      const entries = (repo as Record<string, unknown>)[field];
+      for (const entry of Array.isArray(entries) ? entries : [entries]) {
+        if (typeof entry !== "string") continue;
+        if (posix.isAbsolute(entry) || win32.isAbsolute(entry)) {
+          throw new Error(`kg_sources_yml ${name}.${field} must not contain an absolute path`);
+        }
+        if (entry.split(/[\\/]/).includes("..")) {
+          throw new Error(`kg_sources_yml ${name}.${field} must not contain a .. segment`);
+        }
+      }
+    }
+  };
+  checkRepo(sources.code_repo, "code_repo");
+  if (Array.isArray(sources.secondary_repos)) sources.secondary_repos.forEach((repo, index) => checkRepo(repo, `secondary_repos[${index}]`));
+  return raw;
 }

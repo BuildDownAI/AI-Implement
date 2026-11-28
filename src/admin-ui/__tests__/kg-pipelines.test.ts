@@ -875,6 +875,31 @@ describe("kg graph source settings (AII-2077)", () => {
     expect(calls.filter((c) => c.url === "/api/kg/stardog")).toHaveLength(0);
   });
 
+  it("loads Sources as literal text and preserves edits through reloads", async () => {
+    const text = 'label: "</textarea><script>window.injected = true</script>"\n';
+    const { win, el, calls } = mount({ settings: { kg_sources_yml: text } });
+    await win.loadKgSources();
+    expect(el("kg-sources-yml").value).toBe(text);
+    expect(el("kg-graph-source-card").querySelector("script")).toBeNull();
+    el("kg-sources-yml").value = "edited: true\n";
+    await win.loadKgSources();
+    expect(el("kg-sources-yml").value).toBe("edited: true\n");
+    await win.saveKgSources();
+    expect(calls.find(c => c.body)?.body).toEqual({ kg_sources_yml: "edited: true\n" });
+    expect(el("kg-sources-status").textContent).toBe("Saved.");
+  });
+
+  it("shows a Sources validation error as text and keeps the edit", async () => {
+    const { win, el } = mount({ save: { status: 400, body: { error: "<b>invalid YAML</b>" } } });
+    await win.loadKgSources();
+    el("kg-sources-yml").value = "a: [";
+    await win.saveKgSources();
+    await win.loadKgSources();
+    expect(el("kg-sources-yml").value).toBe("a: [");
+    expect(el("kg-sources-status").textContent).toBe("<b>invalid YAML</b>");
+    expect(el("kg-sources-status").querySelector("b")).toBeNull();
+  });
+
   it("renders a hostile label as input value text, never as markup", async () => {
     const { win, el } = mount({ settings: { kg_graph_label: "<img src=x onerror=alert(1)>" } });
     await win.loadKgGraphSettings();
