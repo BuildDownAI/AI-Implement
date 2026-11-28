@@ -525,5 +525,6 @@ mapped additions are written but reported as in sync.
 
 Without a stored document, the existing workspace-file behavior remains.
 The dev harness has no orchestrator document and keeps its local `sources.yml`.
-The document can add up to 32 KiB before base64 encoding; there is no new
-transport size check.
+The document must be at most 32,768 bytes in its JSON-encoded UTF-8 form,
+so the base64-encoded run data stays under GitHub Actions' workflow input limit
+of 65,535 characters.
