@@ -398,6 +398,48 @@ describe("recorded usage", () => {
   });
 
   it.each([
+    { managed: true, overrides: {}, mismatches: [] },
+    { managed: false, overrides: {}, mismatches: [] },
+    { managed: true, overrides: { model: "unapproved-model" }, mismatches: ["model"] },
+    { managed: true, overrides: { profileId: "other-account" }, mismatches: ["profileId"] },
+    { managed: true, overrides: { provider: "anthropic" as const }, mismatches: ["provider"] },
+  ])("stores first-account stage fallback usage only when verified (managed=$managed, overrides=$overrides)", async ({ managed, overrides, mismatches }) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+    } });
+    const db = dedup.getDb();
+    const fallbackModels = { implementation: "stored-fallback" };
+    db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, 'first-account', 'ENG', ?, ?, ?, 1)`).run(snap.snapshotId,
+      JSON.stringify({ stages: snap.stages, profiles: snap.profiles, fallbackModels }),
+      JSON.stringify(snap.sources), JSON.stringify(snap.configRevisions));
+    if (managed) db.prepare(`INSERT INTO review_fix_attempts
+      (attempt_id, dispatch_id, mapping_key, installation_id, repository, pr_number, issue_scope,
+       issue_id, owner, state, created_at, deadline_at, task_snapshot_json, finding_versions_json)
+      VALUES ('first-account', 'first-account', 'ENG', '1', 'acme/widgets', 42, 'pr',
+              'acme/widgets#42', 'first-account', 'prepared', 1, 60001, '{}', '[]')`).run();
+    const attribution = claim("implementation", { model: "stored-fallback", ...overrides });
+    const row = usage.normalizeInvocation(snap, { attribution }, undefined, fallbackModels)!;
+    const rejected = managed && mismatches.length > 0;
+    expect(usage.recordUsage("first-account", usage.toRecordedUsage({
+      invocations: [{ attribution }], pushedCommits: [],
+    }))).toBe(rejected ? 1 : 0);
+    const stored = db.prepare("SELECT * FROM model_invocation_attribution WHERE dispatch_id = 'first-account'")
+      .all() as { usage_json: string }[];
+    expect(stored).toHaveLength(rejected ? 0 : 1);
+    expect(row.mismatches).toEqual(mismatches);
+    expect(row.attribution).toBe(mismatches.length ? "mismatch" : "verified");
+    if (!rejected) {
+      expect(stored[0]).toMatchObject({ model: "stored-fallback", provider: "openai", profile_id: "p-implementation" });
+      expect(JSON.parse(stored[0]!.usage_json)).toMatchObject({
+        attribution: "verified", mismatches: [], tokensIn: 100, tokensOut: 10, costUsd: 0.5,
+      });
+    }
+  });
+
+  it.each([
     { managed: true, mismatch: null, fallback: true, modelFallback: true },
     { managed: false, mismatch: null, fallback: true, modelFallback: true },
     { managed: true, mismatch: null, fallback: true },
