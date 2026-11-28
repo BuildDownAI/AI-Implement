@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { StageName } from "./agent-config.js";
+import { SCRATCH_PATHS } from "./pipeline/scratch-exclude.js";
 
 /** Why a declared reference repository did not arrive in the workspace. */
 export type ReferenceRepoResultCause =
@@ -28,6 +29,8 @@ export interface ReferenceRepoResult extends ReferenceRepo {
 export const REPO_SHORTHAND = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const MAX_ENTRIES = 10;
 const MAX_PATH_LENGTH = 256;
+// The runner reads what lands in these as its own output: a checkout's Markdown would be posted as the run's comments.
+const SCRATCH_DIRS = SCRATCH_PATHS.map((p) => p.replace(/\/+$/, ""));
 
 // Keyed to the union rather than to `string`: adding a cause without a phrase then
 // fails the build instead of silently rendering "an unknown error" in a prompt.
@@ -208,6 +211,10 @@ function normalizePath(raw: string, subject: string): string {
   }
   if (normalized.split("/")[0] === ".git") {
     throw new Error(`The path "${v}" in ${subject} must not write into the repository's own .git directory.`);
+  }
+  const scratch = SCRATCH_DIRS.find((dir) => normalized === dir || normalized.startsWith(`${dir}/`));
+  if (scratch) {
+    throw new Error(`The path "${v}" in ${subject} must not be inside ${scratch}, which the runner keeps for its own output.`);
   }
   return normalized;
 }

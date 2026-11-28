@@ -245,6 +245,9 @@ describe("normalizeReferenceRepos path rules", () => {
     ["whitespace only", "   "],
     ["the git directory", ".git"],
     ["a path inside the git directory", ".git/hooks"],
+    ["the runner's scratch directory", "ai-output"],
+    ["the planning comments directory inside it", "ai-output/comments"],
+    ["a path that normalizes into it", "docs/../ai-output/comments"],
     ["a backslash separator", "vendor\\upstream"],
     ["a backslash traversal attempt", "vendor\\..\\..\\etc"],
   ])("rejects %s", (_label, value) => {
@@ -259,6 +262,19 @@ describe("normalizeReferenceRepos path rules", () => {
 
   it("rejects a path over 256 characters", () => {
     expect(withPath("a".repeat(257))).toThrow(/is 257 characters/);
+  });
+
+  // A checkout there would be read as the run's own output: its Markdown posted as the run's comments, or taken for a plan.
+  it("tells the operator the scratch directory is the runner's own", () => {
+    expect(withPath("ai-output/comments")).toThrow(/must not be inside ai-output, which the runner keeps for its own output/);
+  });
+
+  it("allows a directory whose name only begins like the scratch directory, and one nested elsewhere", () => {
+    const entries = normalizeReferenceRepos([
+      { repo: "acme/docs", path: "ai-outputs" },
+      { repo: "acme/lib", path: "vendor/ai-output" },
+    ]);
+    expect(entries!.map((e) => e.path)).toEqual(["ai-outputs", "vendor/ai-output"]);
   });
 
   it("allows a dot-prefixed directory that is not .git", () => {
