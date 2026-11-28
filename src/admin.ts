@@ -54,8 +54,7 @@ import {
   validateAccounts,
   type StageAgentConfigurationV1,
   type StageName,
-  type StageAccount,
-  type AccountFailure,
+  type ResolveStageAgentConfigInput,
 } from "./agent-config.js";
 import {
   getAccountProfile,
@@ -4745,6 +4744,13 @@ function backendsFor(mapping: { executionMode: "github-actions" | "fly-machines"
   return path === "both" ? ["github-actions", "fly-machines"] : [path];
 }
 
+/** Bedrock credentials are only available on GitHub Actions, for every save mode. */
+function accountCheckFor(backends: readonly AgentRunRequest["backend"][]): NonNullable<ResolveStageAgentConfigInput["checkAccount"]> {
+  return entry => entry.authMode === "bedrock" && backends.some(backend => backend !== "github-actions")
+    ? "unsupported_combination"
+    : null;
+}
+
 const WORKFLOW_SYNC_ACTION =
   "Run the existing workflow sync for this project (/admin#projects) and merge its PR in the target repo; this API does not enable or rewrite workflows.";
 
@@ -4754,9 +4760,15 @@ interface ReadinessRefusal {
 }
 
 /** Read-only readiness of an uncommitted candidate for the backend(s) dispatch would use. Nothing is stored to inspect it. */
-async function readinessRefusal(projectKey: string, mapping: RepoMapping, candidate: StageAgentConfigurationV1, deps: AdminDeps): Promise<ReadinessRefusal | null> {
+async function readinessRefusal(
+  projectKey: string,
+  mapping: RepoMapping,
+  candidate: StageAgentConfigurationV1,
+  deps: AdminDeps,
+  checkAccount: NonNullable<ResolveStageAgentConfigInput["checkAccount"]>,
+): Promise<ReadinessRefusal | null> {
   try {
-    resolveCandidateProjectStageConfig(projectKey, candidate);
+    resolveCandidateProjectStageConfig(projectKey, candidate, undefined, checkAccount);
   } catch {
     return { status: 422, body: { error: "stage configuration does not resolve", code: "resolution_failed" } };
   }
@@ -4850,6 +4862,7 @@ async function putProjectAgentConfigLocked(
   if (enabled && !deps.agentConfig) {
     return { status: 501, body: { error: "agent configuration readiness inspection is not configured", code: "readiness_unavailable" } };
   }
+  const checkAccount = accountCheckFor(backendsFor(mapping));
   const stages = body.stages === undefined ? previous?.config.stages : overlayStages(previous?.config.stages, body.stages as Record<string, Record<string, unknown>>);
   const candidate: StageAgentConfigurationV1 = {
     version: STAGE_AGENT_CONFIG_VERSION,
@@ -4861,18 +4874,18 @@ async function putProjectAgentConfigLocked(
   const inputs = readStageInputsFingerprint(projectKey);
   if (enabled) {
     try {
-      resolveCandidateProjectStageConfig(projectKey, candidate);
+      resolveCandidateProjectStageConfig(projectKey, candidate, undefined, checkAccount);
     } catch (err) {
       return { status: 400, body: { error: err instanceof Error ? err.message : "invalid stage configuration" } };
     }
-    const refusal = await readinessRefusal(projectKey, mapping, candidate, deps);
+    const refusal = await readinessRefusal(projectKey, mapping, candidate, deps, checkAccount);
     if (refusal) {
       return { status: refusal.status, body: refusal.body };
     }
   }
   let stored;
   try {
-    stored = setProjectStageConfig(projectKey, candidate, actor, inputs); // re-validates resolution inside its own transaction
+    stored = setProjectStageConfig(projectKey, candidate, actor, inputs, checkAccount); // re-validates resolution inside its own transaction
   } catch (err) {
     if (err instanceof StaleStageInputsError) {
       return { status: 409, body: { error: "stage configuration inputs changed while readiness was inspected; retry", code: "stale_inputs" } };
@@ -4896,8 +4909,7 @@ function handleGetResolvedAgentConfig(res: http.ServerResponse, projectKey: stri
   const stored = getProjectStageConfig(projectKey);
   const base = { projectKey, enabled: stored?.config.mode === "configured" };
   const backends = backendsFor(mapping);
-  const checkAccount = (entry: StageAccount): AccountFailure | null =>
-    entry.authMode === "bedrock" && backends.some(backend => backend !== "github-actions") ? "unsupported_combination" : null;
+  const checkAccount = accountCheckFor(backends);
   let projection;
   try {
     projection = resolveProjectStageConfig(projectKey, undefined, checkAccount);

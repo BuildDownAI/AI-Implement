@@ -7514,6 +7514,22 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect(count("stage_agent_config_revisions")).toBe(revs);
   });
 
+  it("refuses a Bedrock fallback for a legacy Fly project without writing", async () => {
+    const t = await seed();
+    await request("/api/mappings", "POST", "secret", { teamKey: "FLY", owner: "org", repo: "fly", executionMode: "fly-machines" }, t);
+    await call("/api/model-accounts", "POST", t, profileBody({ profileId: "brk", agent: "claude", provider: "bedrock", authMode: "bedrock" }));
+    expect(modules.agentConfigStore.setProjectStageConfig("FLY", { version: 1, mode: "legacy" }, "seed").config.mode).toBe("legacy");
+    const before = modules.agentConfigStore.getProjectStageConfig("FLY");
+    const revs = count("stage_agent_config_revisions");
+    const refused = await call("/api/mappings/FLY/agent-config", "PUT", t, { stages: { implementation: {
+      fallbackAccountProfileId: "brk", fallbackModel: "bedrock-model",
+    } } }, readyDeps());
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toBe("implementation.accounts: no entry resolves (unsupported_combination)");
+    expect(modules.agentConfigStore.getProjectStageConfig("FLY")).toEqual(before);
+    expect(count("stage_agent_config_revisions")).toBe(revs);
+  });
+
   it("validates defaults atomically", async () => {
     const t = await seed();
     const revs = count("stage_agent_config_revisions");

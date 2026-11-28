@@ -2845,6 +2845,30 @@ describe("model administration acceptance through shared actions", () => {
     });
   });
 
+  it("refuses a Bedrock fallback for a legacy Fly project through set_project_stage", async () => {
+    const { admin, store, tools, deps } = await setup();
+    vi.mocked(getMappings).mockReturnValue({ AII: makeMapping({ executionMode: "fly-machines" }) });
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.saveAccountProfileRevision({
+      profileId: "bedrock", identity: "Bedrock", revision: 1,
+      agent: "claude", provider: "bedrock", authMode: "bedrock",
+    });
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    const before = store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
+    const args = { teamKey: "AII", stage: "implementation", fallbackAccountProfileId: "bedrock", fallbackModel: "bedrock-model" };
+    const expected = await admin.putProjectAgentConfigAction("AII", deps, "system", { stages: { implementation: {
+      fallbackAccountProfileId: "bedrock", fallbackModel: "bedrock-model",
+    } } });
+    expect(expected).toEqual({ status: 400, body: { error: "implementation.accounts: no entry resolves (unsupported_combination)" } });
+    const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", args);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual(expected);
+    expect(store.getProjectStageConfig("AII")).toEqual(before);
+    expect((await admin.putProjectAgentConfigAction("AII", deps, "system", { stages: { implementation: {
+      fallbackAccountProfileId: "bedrock", fallbackModel: "bedrock-model",
+    } } })).status).toBe(400);
+  });
+
   it.each([
     { name: "unknown profile", patch: { fallbackAccountProfileId: "missing", fallbackModel: "m" } },
     { name: "disabled profile", patch: { fallbackAccountProfileId: "disabled", fallbackModel: "m" } },

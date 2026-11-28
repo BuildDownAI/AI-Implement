@@ -182,7 +182,12 @@ function validateProfileInput(input: SaveAccountProfileRevisionInput): void {
   }
 }
 
-function assertConfigShape(config: StageAgentConfigurationV1, name: string, db?: Database.Database): void {
+function assertConfigShape(
+  config: StageAgentConfigurationV1,
+  name: string,
+  db?: Database.Database,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+): void {
   if (typeof config !== "object" || config === null || Array.isArray(config)) throw new Error(`${name} must be an object`);
   const extra = Object.keys(config).filter((k) => !["version", "mode", "stages"].includes(k));
   if (extra.length > 0) throw new Error(`${name} contains unknown key(s)`);
@@ -214,6 +219,7 @@ function assertConfigShape(config: StageAgentConfigurationV1, name: string, db?:
       config,
       parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
       loadProfiles(db),
+      checkAccount,
     );
   }
 }
@@ -432,11 +438,16 @@ function parseConfig(row: ConfigRow | undefined): StageAgentConfigurationV1 | nu
 }
 
 /** Throws unless a configured project config resolves against the stored defaults, profiles. */
-function assertProjectResolves(db: Database.Database, projectConfig: StageAgentConfigurationV1): void {
+function assertProjectResolves(
+  db: Database.Database,
+  projectConfig: StageAgentConfigurationV1,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+): void {
   resolveStageAgentConfig({
     orchestratorDefaults: parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
     projectConfig,
     accountProfiles: loadProfiles(db),
+    checkAccount,
     requireFallbackAccount: true,
   });
 }
@@ -508,7 +519,7 @@ export function resolveCandidateProjectStageConfig(
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(candidate, "projectConfig", db);
+  assertConfigShape(candidate, "projectConfig", db, checkAccount);
   return db.transaction(() => {
     const projectRow = latestConfigRow(db, "project", projectKey);
     const defaultsRow = currentDefaults(db);
@@ -539,14 +550,15 @@ export function setProjectStageConfig(
   config: StageAgentConfigurationV1,
   createdBy: string | null = null,
   expectedInputs?: string,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
 ): StoredStageConfig {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(config, "projectConfig", db);
+  assertConfigShape(config, "projectConfig", db, checkAccount);
   return db
     .transaction(() => {
       if (expectedInputs !== undefined && inputsFingerprint(db, projectKey) !== expectedInputs) throw new StaleStageInputsError();
-      if (config.mode === "configured") assertProjectResolves(db, config);
+      if (config.mode === "configured") assertProjectResolves(db, config, checkAccount);
       return appendConfig(db, "project", projectKey, config, createdBy);
     })
     .immediate();
