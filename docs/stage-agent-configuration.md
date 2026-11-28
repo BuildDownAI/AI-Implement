@@ -50,13 +50,18 @@ with blank models inherited from entry 1 before selection; entry 1 is excluded f
 selection and fallbacks, and a project account override is not mandatory for this row.
 Planning and review are unchanged. If second-row resolution fails, its chosen provider
 and model equal entry 1 (including an inherited blank model), or its credential is
-not ready, preparation uses row `first` with reason `no-second-row`.
+not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
+reason `no-second-row`. This is a moved run in group `second`, never a refusal.
 Operational database failures still fail preparation.
 
 The immutable `resolved_config_json` stores `abTest: { stage: "implementation", row,
-issueId }`, plus `reason: "no-second-row"` when reverted. Retries reuse that record;
-`loadStoredAbTest` reads it with the project key. Without an explicit row there is no
-new key. An implementation issue-model override ignores A/B input and writes no key.
+issueId }`, always retaining the row from ModelAbTest, plus `reason: "no-second-row"`
+when ordinary resolution is used instead. Retries reuse that record;
+`loadStoredAbTest` reads it with the project key and stored implementation selection
+`chosen` index (defaulting to 0 without a stored selection). A run is moved if that
+index differs from its row (0 for first, 1 for second), or an implementation call
+differs from its stored model or provider. Without an explicit row there is no
+new key. Managed dispatch omits A/B assignment for implementation issue-model overrides.
 Historical `preferOpenModel` metadata is discarded on read and omitted on the next save.
 
 Before rolling back this feature, remove the `abTest` key entirely from every

@@ -95,7 +95,7 @@ function seedFleet() {
     dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
       (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
       VALUES (?, ?, 'experiment', ?, ?, ?, ?)`)
-      .run(dispatchId, dispatchId, JSON.stringify({ stages, profiles, abTest: { stage: "implementation", row, issueId: issue } }),
+      .run(dispatchId, dispatchId, JSON.stringify({ stages, profiles, selection: { implementation: { chosen: row === "first" ? 0 : 1 } }, abTest: { stage: "implementation", row, issueId: issue } }),
         JSON.stringify(sources), JSON.stringify({ orchestratorDefault: revision, project: revision }), NOW - DAY);
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
