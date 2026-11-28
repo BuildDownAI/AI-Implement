@@ -265,13 +265,14 @@ export function loadStoredFallbackModels(dispatchId: string): Partial<Record<Sta
 
 interface StoredAbTest { stage: "implementation"; row: "first" | "second"; issueId: string; reason?: "no-second-row" }
 
-export function loadStoredAbTest(dispatchId: string): (Omit<StoredAbTest, "stage"> & { projectKey: string }) | undefined {
+export function loadStoredAbTest(dispatchId: string): (Omit<StoredAbTest, "stage"> & { projectKey: string; chosen: number }) | undefined {
   const row = readSnapshotRow(dispatchId);
   if (!row) return undefined;
   try {
-    const abTest = JSON.parse(row.resolved_config_json).abTest;
+    const parsed = JSON.parse(row.resolved_config_json);
+    const abTest = parsed.abTest;
     if (abTest?.stage !== "implementation" || !["first", "second"].includes(abTest.row) || typeof abTest.issueId !== "string") return undefined;
-    return { row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key };
+    return { row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key, chosen: parsed.selection?.implementation?.chosen ?? 0 };
   } catch { return undefined; }
 }
 
@@ -302,7 +303,7 @@ function resolutionFailure(err: unknown): ConfigurationErrorCode {
 }
 
 function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, candidate?: StageAgentConfigurationV1): Resolved {
-  let abTest: StoredAbTest | undefined = request.abTest && request.issueModels?.implementation === undefined
+  let abTest: StoredAbTest | undefined = request.abTest
     ? { stage: "implementation", ...request.abTest } : undefined;
   let projection;
   try {
@@ -327,7 +328,7 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
       }
       if (!usable) {
         projection = undefined;
-        abTest = { ...abTest, row: "first", reason: "no-second-row" };
+        abTest = { ...abTest, reason: "no-second-row" };
       }
     }
     projection ??= candidate
@@ -539,7 +540,7 @@ export async function inspectAgentReadiness(
   let resolved: Resolved;
   try {
     // A candidate is an uncommitted project config: it is resolved in place of the stored head and nothing is stored.
-    resolved = candidate ? resolveCurrent({ ...request, abTest: undefined }, deps, candidate) : resolveForRequest({ ...request, abTest: undefined }, deps);
+    resolved = candidate ? resolveCurrent(request, deps, candidate) : resolveForRequest(request, deps);
   } catch (err) {
     return { status: "not-ready", code: resolutionFailure(err) };
   }

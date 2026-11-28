@@ -990,7 +990,7 @@ describe("ordered account preparation", () => {
     try {
       const result = ready(await prep.prepareAgentRun(request(), deps));
       const stored = JSON.parse(rows("run_agent_config_snapshots")[0].resolved_config_json as string);
-      expect(prep.loadStoredAbTest("d1")).toEqual({ row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII" });
+      expect(prep.loadStoredAbTest("d1")).toEqual({ row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
       expect(stored.selection).toEqual(winnerSelection);
       expect(stored.accountFallbacks).toEqual(winnerFallbacks);
       expect(result.selection).toEqual(stored.selection);
@@ -1056,19 +1056,24 @@ describe("explicit A/B rows", () => {
     const frozen = payload("d1");
     ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "other" } }), deps));
     expect(payload("d1")).toEqual(frozen);
-    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
     expect(prep.loadStoredAbTest("base")).toBeUndefined();
+    const legacy = payload("d1");
+    delete legacy.selection;
+    dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      SELECT 'legacy', 'legacy', project_key, ?, source_map_json, config_revision_ids_json, created_at
+      FROM run_agent_config_snapshots WHERE dispatch_id = 'd1'`).run(JSON.stringify(legacy));
+    expect(prep.loadStoredAbTest("legacy")?.chosen).toBe(0);
   });
-  it("first differs only by metadata and implementation issue models ignore the row", async () => {
+  it("first differs only by metadata", async () => {
     configure();
     ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
     ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "issue" } }), deps));
     const { abTest, ...rest } = payload("d1");
     expect(rest).toEqual(payload("base"));
     expect(abTest.row).toBe("first");
-    (files as Record<string, string>)[".github/workflows/claude-implement.yml"] += "# ai-implement-capability: issue-models-v1\n";
-    ready(await prep.prepareAgentRun(request({ dispatchId: "override", issueModels: { implementation: "first" }, abTest: { row: "second", issueId: "issue" } }), deps));
-    expect(payload("override").abTest).toBeUndefined();
+
   });
   it.each(["singleton", "identical", "unsupported", "missing", "throwing"])("falls back safely for %s", async kind => {
     if (kind === "identical") store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api" } });
@@ -1080,6 +1085,6 @@ describe("explicit A/B rows", () => {
     deps.checkRunnerCapability = async () => true;
     ready(await prep.prepareAgentRun(request({ backend: kind === "unsupported" ? "local-docker" : "github-actions", abTest: { row: "second", issueId: "issue" } }), deps));
     expect(payload("d1").stages.implementation.accountProfileId).toBe("api");
-    expect(prep.loadStoredAbTest("d1")).toMatchObject({ row: "first", reason: "no-second-row" });
+    expect(prep.loadStoredAbTest("d1")).toMatchObject({ row: "second", reason: "no-second-row", chosen: 0 });
   });
 });

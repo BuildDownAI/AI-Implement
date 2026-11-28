@@ -711,7 +711,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   });
 
   const projects = new Map<string, Record<"first" | "second", Array<{
-    job: FleetDispatchRow; issueId: string; selection: { provider: string; model: string } | null;
+    job: FleetDispatchRow; issueId: string; chosen: number; selection: { provider: string; model: string } | null;
   }>>>();
   const implementationCalls = calls.filter(call => call.stage === "implementation");
   const callsByDispatch = new Map<string, typeof calls>();
@@ -727,12 +727,12 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     let project = projects.get(stored.projectKey);
     if (!project) { project = { first: [], second: [] }; projects.set(stored.projectKey, project); }
     const selection = loadStoredSnapshot(job.dispatch_id)?.stages.implementation ?? null;
-    project[stored.reason === "no-second-row" ? "first" : stored.row].push({ job, issueId: stored.issueId, selection });
+    project[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, selection });
   }
   const abTest = Array.from(projects, ([projectKey, project]) => {
-    const aggregate = (rows: typeof project.first): AbTestGroup => {
-      const moved = new Set(rows.filter(({ job, selection }) => selection &&
-        (callsByDispatch.get(job.dispatch_id!) ?? []).some(call => call.model !== selection.model))
+    const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
+      const moved = new Set(rows.filter(({ job, selection, chosen }) => chosen !== expectedChosen || (selection &&
+        (callsByDispatch.get(job.dispatch_id!) ?? []).some(call => call.model !== selection.model || call.provider !== selection.provider)))
         .map(row => row.issueId));
       const jobs = rows.filter(row => !moved.has(row.issueId)).map(row => row.job);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
@@ -746,7 +746,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
         ...implementationMetrics(db, jobs), ...totals };
     };
-    return { projectKey, first: aggregate(project.first), second: aggregate(project.second) };
+    return { projectKey, first: aggregate(project.first, 0), second: aggregate(project.second, 1) };
   });
 
   // --- Per-repo aggregates ---

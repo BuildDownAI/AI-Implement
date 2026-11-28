@@ -240,13 +240,15 @@ excludes `test-org/%` repos. The response has:
   `second` groups. Each has stored implementation `provider` and `model` (null
   for empty groups, invalid snapshots, or differing selections), distinct `issues`,
   and `movedIssues`. Issue identity comes from stored `abTest.issueId`, including
-  review-fix jobs; `no-second-row` belongs to `first`. An implementation call on
-  another model marks its issue moved within that group. All jobs and calls of
+  review-fix jobs. The stored row always comes from ModelAbTest; `no-second-row`
+  stays in group `second` and is moved. A stored chosen entry index differing from
+  the row (0 for first, 1 for second), or an implementation call on another model
+  or provider than the stored selection, marks its issue moved within that group. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
   `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match
   `byModel`; usage and costs include implementation calls only. Invalid snapshots
-  cannot establish movement; their labels are null. Empty windows or windows
+  have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.
 * `oneShotPct` and `eventualPct`: first-pass approval per eligible implementation
   dispatch and eventual approval per distinct implementation issue.

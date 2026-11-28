@@ -1116,7 +1116,7 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row" }) {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }) {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
     agent: "codex", provider: "openai", model: stage === "implementation" ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
@@ -1130,7 +1130,7 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
     VALUES (?, ?, 'project', ?, ?, ?, 1)`).run(dispatchId, dispatchId,
-      malformed ? "{" : JSON.stringify({ stages, profiles, ...(abTest ? { abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
+      malformed ? "{" : JSON.stringify({ stages, profiles, ...(abTest ? { selection: { implementation: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
 
@@ -1363,6 +1363,24 @@ describe("fleet A/B comparison", () => {
     expect(rc.getFleetReport({ repo: "missing" }).abTest).toEqual([]);
   });
 
+  it.each([
+    { name: "first row choosing entry 2 without calls", row: "first", chosen: 1, provider: null, moved: 1 },
+    { name: "second row choosing entry 3 without calls", row: "second", chosen: 2, provider: null, moved: 1 },
+    { name: "same model with another provider", row: "second", chosen: 1, provider: "anthropic", moved: 1 },
+    { name: "matching entry, model and provider", row: "second", chosen: 1, provider: "openai", moved: 0 },
+  ] as const)("$name", ({ row, chosen, provider, moved }) => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "run" });
+    storeSnapshot("run", "chosen", false, { row, chosen, issueId: "issue" });
+    if (provider) dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('call', 'run', 'implementation', 'test', 1, 'codex', ?, 'chosen', 'test', 'succeeded', 1, ?)`)
+      .run(provider, JSON.stringify({ costUsd: 5, tokensIn: 10, costStatus: "reported" }));
+    const project = rc.getFleetReport().abTest[0]!;
+    expect(project[row]).toMatchObject({ issues: 1, movedIssues: moved, jobs: 1 - moved,
+      costUsd: provider && !moved ? 5 : null, tokensIn: provider && !moved ? 10 : null });
+    expect(project[row === "first" ? "second" : "first"]).toMatchObject({ issues: 0, movedIssues: 0, jobs: 0 });
+  });
+
   it("counts no-second-row and call-free stopped jobs, preserving unknown measurements", () => {
     insertDispatch({ repo: "acme/repo", dispatchId: "only", status: "timed_out" });
     storeSnapshot("only", "chosen", false, { row: "second", issueId: "stored", reason: "no-second-row" });
@@ -1375,8 +1393,8 @@ describe("fleet A/B comparison", () => {
       storeSnapshot(dispatchId, "excluded", false, { row: "first", issueId: dispatchId });
     }
     const [project] = rc.getFleetReport({ repo: "acme/repo" }).abTest;
-    expect(project!.first).toMatchObject({ issues: 1, jobs: 1, movedIssues: 0, stoppedJobs: 1,
+    expect(project!.second).toMatchObject({ issues: 1, jobs: 0, movedIssues: 1, stoppedJobs: 0,
       approvedJobs: 0, oneShotPct: null, avgPasses: null, avgDurationMs: null, costUsd: null, tokensIn: null });
-    expect(project!.second).toMatchObject({ issues: 0, jobs: 0, provider: null, model: null });
+    expect(project!.first).toMatchObject({ issues: 0, jobs: 0, provider: null, model: null });
   });
 });
