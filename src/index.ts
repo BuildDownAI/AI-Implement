@@ -111,7 +111,7 @@ import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
 import { getStepRecord, getStepsByJobId, initStepLogTable } from "./step-log.js";
-import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, seedRunnerBackends, refreshRunnerBackendCache } from "./orchestrator-settings.js";
+import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache } from "./orchestrator-settings.js";
 import { seedSettingsFromEnv } from "./seed-once-settings.js";
 import { handleRunnerReviewPublication, createReviewPublicationIngressClient, handleRunnerPlanningContext, handleRunnerProgress, handleRunnerCycleSummary, handleRunnerResult, resubmitPendingGapFillReviews, ReviewFixIntakeUnavailableError, handleRunnerActivity, handleKgTrackerDataRequest, handleKgScopeRequest, planningDispatchBlockReason } from "./runner-callback.js";
 import { CYCLE_SUMMARY_MAX_BYTES } from "./pipeline/cycle-summary.js";
@@ -5123,6 +5123,17 @@ export interface RestateEndpointWireDeps {
   registerRestateEndpoint: () => Promise<RestateRegisterResult>;
   /** Runs once the endpoint registers, before boot settles as serving. A throw settles boot as `hook-failed`. */
   onRegistered?: () => Promise<void>;
+  /**
+   * Fills the Fly sessions cache from `RunnerBackend/fly-machines`. Runs once the sidecar
+   * serves, before registration, and again on each conflict retry until `cacheLoaded()`
+   * says the cache is filled. Never throws; the production refresher keeps its last value.
+   */
+  refreshCache?: () => Promise<void>;
+  /** Whether the Fly sessions cache has loaded at least once. */
+  cacheLoaded?: () => boolean;
+  /** Retry timer seam; production uses the global interval functions. */
+  setInterval?: (callback: () => void | Promise<void>, ms: number) => ReturnType<typeof setInterval>;
+  clearInterval?: (timer: ReturnType<typeof setInterval>) => void;
 }
 
 /** Recover legacy/crashed deploys only after this boot has successfully registered with Restate. */
@@ -5184,6 +5195,17 @@ const RESTATE_REGISTRATION_RETRY_MS = 60_000;
  * unconditionally — main()'s shutdown closure calls that so a shutdown doesn't leave a
  * pending retry, and `.unref()` means an armed timer never keeps the process alive on its
  * own either way.
+ *
+ * The Fly sessions cache loads as soon as the endpoint is up and before the first
+ * registration attempt. That read goes through the ingress, which still serves while
+ * registration is `declined-conflict`: "answers a RunnerBackend read through the ingress
+ * while registration is declined-conflict" in
+ * src/__tests__/restate/endpoint.restate.test.ts proves it against the pinned 1.7.10
+ * runtime, holding a workflow on a durable promise that stays non-completed across the
+ * read. So an invocation resumed after a restart can classify its machine instead of
+ * reading an empty cache until its deadline. A conflict tick repeats the refresh before
+ * retrying registration, only until the cache loads; dispatch and the poll loop still wait
+ * for registration and its hook.
  */
 export function createRestateRegistrationGate(
   isShuttingDown: () => boolean,
@@ -5193,10 +5215,41 @@ export function createRestateRegistrationGate(
   const settled = new Promise<RestateGateResult>(resolve => { settle = resolve; });
   let attempted = false;
   let retryTimer: ReturnType<typeof setInterval> | null = null;
+  let cacheRefreshPending: Promise<void> | null = null;
+  let earlyCacheLogged = false;
+  const setIntervalImpl = deps.setInterval ?? setInterval;
+  const clearIntervalImpl = deps.clearInterval ?? clearInterval;
+
+  function refreshCacheBeforeRegistration(reason: string): Promise<void> {
+    if (deps.cacheLoaded?.() === true) {
+      if (!earlyCacheLogged) {
+        earlyCacheLogged = true;
+        console.log("[main] Fly sessions cache loaded before registration");
+      }
+      return Promise.resolve();
+    }
+    if (cacheRefreshPending !== null) return cacheRefreshPending;
+    cacheRefreshPending = (async () => {
+      try {
+        await deps.refreshCache?.();
+        if (deps.cacheLoaded?.() === true && !earlyCacheLogged) {
+          earlyCacheLogged = true;
+          console.log("[main] Fly sessions cache loaded before registration");
+        }
+      } catch (err) {
+        // refreshRunnerBackendCache never throws, but an injected implementation might.
+        // A failed read must not stop registration retries.
+        console.warn(`[main] Fly sessions cache refresh before registration failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        cacheRefreshPending = null;
+      }
+    })();
+    return cacheRefreshPending;
+  }
 
   function clearRetry(): void {
     if (retryTimer !== null) {
-      clearInterval(retryTimer);
+      clearIntervalImpl(retryTimer);
       retryTimer = null;
     }
   }
@@ -5210,8 +5263,10 @@ export function createRestateRegistrationGate(
       console.log(`[restate] ${label}: ${result.outcome}${result.detail ? ` (${result.detail})` : ""}`);
       if (result.outcome === "declined-conflict") {
         if (retryTimer === null && !isShuttingDown()) {
-          retryTimer = setInterval(() => {
-            void attemptRegistration("registration retry");
+          retryTimer = setIntervalImpl(async () => {
+            await refreshCacheBeforeRegistration("registration retry");
+            if (isShuttingDown()) return;
+            await attemptRegistration("registration retry");
           }, RESTATE_REGISTRATION_RETRY_MS);
           retryTimer.unref();
         }
@@ -5243,6 +5298,8 @@ export function createRestateRegistrationGate(
         await deps.startRestateEndpoint();
         // Shutdown may begin while the endpoint is opening. Never start a registration
         // after that await if the process is already draining.
+        if (isShuttingDown()) return;
+        await refreshCacheBeforeRegistration("before registration");
         if (isShuttingDown()) return;
         await attemptRegistration("boot registration");
       } catch (err) {
@@ -5630,6 +5687,8 @@ async function main(): Promise<void> {
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
     startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
     registerRestateEndpoint,
+    refreshCache: refreshRunnerBackendCache,
+    cacheLoaded: () => getRunnerBackendSource() === "restate",
     onRegistered: async () => {
       // Boot settles as serving only once this hook returns, and the first poll waits for that.
       void hydrateSetupChecks();

@@ -843,6 +843,110 @@ describe("createRestateRegistrationGate", () => {
 
   const RETRY_MS = 60_000;
 
+  /** One manually fired interval; no wall-clock wait or fake global timer. */
+  function manualRetryTimer() {
+    let callback: (() => void | Promise<void>) | null = null;
+    let cleared = false;
+    const timer = { unref: vi.fn() } as unknown as ReturnType<typeof setInterval>;
+    return {
+      setInterval: (next: () => void | Promise<void>, ms: number) => {
+        expect(ms).toBe(RETRY_MS);
+        callback = next;
+        return timer;
+      },
+      clearInterval: (_timer: ReturnType<typeof setInterval>) => { cleared = true; },
+      timer,
+      async tick() {
+        expect(cleared).toBe(false);
+        expect(callback).not.toBeNull();
+        await callback!();
+      },
+    };
+  }
+
+  it("refreshes the Fly sessions cache before registration and again on a conflict retry while it is not loaded", async () => {
+    const calls: string[] = [];
+    const timers = manualRetryTimer();
+    const refreshCache = vi.fn(async () => { calls.push("refresh cache"); });
+    const registerRestateEndpoint = vi.fn(async () => { calls.push("register"); return { outcome: "declined-conflict" as const }; });
+    const gate = createRestateRegistrationGate(() => false, {
+      startRestateEndpoint: async () => { calls.push("start endpoint"); },
+      registerRestateEndpoint,
+      refreshCache,
+      cacheLoaded: () => false,
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+    });
+
+    await gate.attempt();
+    expect(calls).toEqual(["start endpoint", "refresh cache", "register"]);
+    expect(refreshCache).toHaveBeenCalledTimes(1);
+    expect(registerRestateEndpoint).toHaveBeenCalledTimes(1);
+
+    await timers.tick();
+    expect(calls).toEqual(["start endpoint", "refresh cache", "register", "refresh cache", "register"]);
+    expect(refreshCache).toHaveBeenCalledTimes(2);
+    expect(registerRestateEndpoint).toHaveBeenCalledTimes(2);
+    expect(timers.timer.unref).toHaveBeenCalledOnce();
+
+    gate.stopRetrying();
+  });
+
+  it("does not refresh again on a retry tick once the cache loaded, and logs the early load once", async () => {
+    const timers = manualRetryTimer();
+    let loaded = false;
+    const refreshCache = vi.fn(async () => { loaded = true; });
+    const log = vi.spyOn(console, "log");
+    const registerRestateEndpoint = vi
+      .fn<() => Promise<{ outcome: "declined-conflict" | "registered-no-force" }>>()
+      .mockResolvedValueOnce({ outcome: "declined-conflict" })
+      .mockResolvedValueOnce({ outcome: "registered-no-force" });
+    const gate = createRestateRegistrationGate(() => false, {
+      startRestateEndpoint: async () => undefined,
+      registerRestateEndpoint,
+      refreshCache,
+      cacheLoaded: () => loaded,
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+    });
+
+    await gate.attempt();
+    expect(refreshCache).toHaveBeenCalledOnce(); // empty read still counts as loaded
+    await timers.tick();
+
+    expect(refreshCache).toHaveBeenCalledOnce();
+    expect(registerRestateEndpoint).toHaveBeenCalledTimes(2);
+    expect(await gate.whenSettled()).toBe("serving");
+    expect(log.mock.calls.filter(([line]) => line === "[main] Fly sessions cache loaded before registration")).toHaveLength(1);
+    log.mockRestore();
+  });
+
+  it("a throwing cache refresh does not throw or stop registration retries", async () => {
+    const timers = manualRetryTimer();
+    const refreshCache = vi.fn(async () => { throw new Error("cache unavailable"); });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const registerRestateEndpoint = vi
+      .fn<() => Promise<{ outcome: "declined-conflict" | "registered-no-force" }>>()
+      .mockResolvedValueOnce({ outcome: "declined-conflict" })
+      .mockResolvedValueOnce({ outcome: "registered-no-force" });
+    const gate = createRestateRegistrationGate(() => false, {
+      startRestateEndpoint: async () => undefined,
+      registerRestateEndpoint,
+      refreshCache,
+      cacheLoaded: () => false,
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+    });
+
+    await expect(gate.attempt()).resolves.toBeUndefined();
+    await expect(timers.tick()).resolves.toBeUndefined();
+
+    expect(refreshCache).toHaveBeenCalledTimes(2);
+    expect(registerRestateEndpoint).toHaveBeenCalledTimes(2);
+    expect(await gate.whenSettled()).toBe("serving");
+    warn.mockRestore();
+  });
+
   it("a declined-conflict outcome retries registration every 60s until it succeeds", async () => {
     vi.useFakeTimers();
     try {
