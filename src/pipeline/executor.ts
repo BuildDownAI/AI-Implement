@@ -16,6 +16,7 @@ import {
   parseLine,
   formatEvent,
   finalText,
+  extractErrorMessage,
   finalStructuredOutput,
   extractTerminalStatus,
   extractTelemetry,
@@ -1017,7 +1018,9 @@ export class ClaudeCliExecutor implements LLMExecutor {
         // otherwise invisible in GHA logs at any log level.
         if (stderr.trim()) console.error("[claude] stderr:", stderr.trim());
         const telemetry = extractTelemetry(events);
+        const errorMessage = extractErrorMessage(events);
         console.log(summaryLine(telemetry));
+        if (errorMessage) console.log(`[claude] error: ${errorMessage}`);
         if (timeoutStop) {
           // The leader exited, but the group may still hold forked descendants: the write credential is
           // restored and the attempt settles as a timeout only once the whole group is proven gone.
@@ -1035,6 +1038,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
             }
             resolve({
               stdout: finalText(events),
+              errorMessage,
               stderr,
               exitCode: code ?? 1,
               tokensUsed: (telemetry.tokensIn ?? 0) + (telemetry.tokensOut ?? 0),
@@ -1057,6 +1061,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
         }
         resolve({
           stdout: finalText(events),
+          errorMessage,
           stderr,
           exitCode: code ?? 1,
           tokensUsed: (telemetry.tokensIn ?? 0) + (telemetry.tokensOut ?? 0),

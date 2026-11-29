@@ -234,6 +234,13 @@ Evidence capture (tailing and redaction) is best-effort: if it throws, the class
 
 The completion callback (`src/run-autonomous.ts` → `src/runner-callback.ts`) carries the terminal record as `failure` alongside the existing `failureReason`/`failureCode`, persisted on the job as `failure_json`. The orchestrator validates only the record's shape and never trusts `code` for anything but display — the closed `category` union is what any future retry logic is allowed to depend on. An unrecognised `failure` shape (e.g. a `category` this orchestrator predates) is **dropped with a warning, not rejected** — the rest of the callback (comments, the tracker transition, remediation) still runs, since the callback's token is already consumed by this point and the runner has no retry path. `listLog` strips the evidence tails from list rows (and forces `evidence.truncated: true` on them); a single-job read keeps the full record.
 
+The Claude executor reports the last result event's error text as `LLMResult.errorMessage`,
+with the same secret redaction and 2,000-character limit (plus ellipsis) as the Codex executor.
+It prints this sanitized text once on a `[claude] error:` line immediately after the
+invocation summary at both log levels. Missing or blank result text leaves
+`errorMessage` unset; success and `error_max_turns` retain their existing behavior.
+Failure details and issue comments prefer this error message over CLI stderr warnings.
+
 ### Rendering the failure record
 
 `src/completion-classification.ts`'s `classificationForFailure` turns a `FailureRecord` into the same `Classification` shape as every other terminal outcome (`summary`/`detail`/`remediation`/`docsUrl`), keyed on `category` through a closed remediation table (`unknown` says the cause could not be classified rather than guessing one). `formatFailureComment` (`src/runner-callback.ts`) and `classifyCompletion` both funnel through it — the runner callback and the GHA/Fly/local-docker monitor's own terminal-job detection render byte-identical comments for the same record. Only `SENSITIVE_FILES_BLOCKED` actually bypasses this path in `classifyCompletion`: it's checked before `classificationForFailure` runs, even when a persisted `failure` record carries that code. `REVIEW_UNAPPROVED`, `MAX_TURNS_EXHAUSTED` and `VERIFY_FAILED` are a different case, not a bypass — they're coded outcomes of the feedback loop ending without approval, not a classified failure, so no `FailureRecord` is ever attached to the job for them; `job.failure` stays null, `classifyCompletion` never sees them, and their guardrail-specific wording is rendered only once, synchronously, by `formatFailureComment` in the runner-callback path that reports the coded failure in the first place.

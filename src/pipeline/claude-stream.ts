@@ -1,3 +1,4 @@
+import { redactSecrets } from "./codex-stream.js";
 import type { LLMTerminalStatus, RunTelemetry } from "./types.js";
 
 export interface StreamEvent {
@@ -37,6 +38,19 @@ export function finalText(events: StreamEvent[]): string {
     }
   }
   return texts.join("\n");
+}
+
+const ERROR_MESSAGE_MAX = 2000;
+
+/** Only the final result supplies an error; assistant prose is never a fallback. */
+export function extractErrorMessage(events: StreamEvent[]): string | undefined {
+  const result = lastResult(events);
+  if (!result || result.subtype === "error_max_turns") return undefined;
+  if (result.is_error !== true && !(typeof result.subtype === "string" && result.subtype.startsWith("error"))) {
+    return undefined;
+  }
+  if (typeof result.result !== "string" || !result.result.trim()) return undefined;
+  return truncate(redactSecrets(result.result.trim()), ERROR_MESSAGE_MAX);
 }
 
 export function finalStructuredOutput(events: StreamEvent[]): unknown {

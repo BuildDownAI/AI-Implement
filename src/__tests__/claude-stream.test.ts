@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   parseLine,
   finalText,
+  extractErrorMessage,
   extractTelemetry,
   extractToolTrace,
   formatEvent,
@@ -320,5 +321,36 @@ describe("sawUnsafeToolUse", () => {
 
   it("sawToolUse also sees nested tool_use", () => {
     expect(sawToolUse([asst([{ type: "wrapper", content: [use("Read")] }])])).toBe(true);
+  });
+});
+
+
+describe("extractErrorMessage", () => {
+  it.each([{ is_error: true }, { subtype: "error_during_execution" }])("recognizes error signal %j", (signal) => {
+    expect(extractErrorMessage([{ type: "result", ...signal, result: "  Cause  " }])).toBe("Cause");
+  });
+
+  it.each([undefined, null, 42, "", "   "])("ignores missing or invalid error text %j", (result) => {
+    expect(extractErrorMessage([textEvent, { type: "result", is_error: true, result }])).toBeUndefined();
+  });
+
+  it("uses only the last result, including when it has no text", () => {
+    const error = { type: "result", is_error: true, result: "Earlier failure" };
+    expect(extractErrorMessage([error, resultSuccess])).toBeUndefined();
+    expect(extractErrorMessage([error, { type: "result", is_error: true }])).toBeUndefined();
+    expect(extractErrorMessage([resultSuccess, error])).toBe("Earlier failure");
+    expect(extractErrorMessage([textEvent])).toBeUndefined();
+  });
+
+  it.each(["success", "error_max_turns"])("ignores %s", (subtype) => {
+    expect(extractErrorMessage([{
+      type: "result", subtype, is_error: subtype !== "success", result: "Final text",
+    }])).toBeUndefined();
+  });
+
+  it("redacts before bounding the message to 2000 characters plus ellipsis", () => {
+    const text = "sk-" + "a".repeat(2100) + " " + "b".repeat(2100);
+    const message = extractErrorMessage([{ type: "result", is_error: true, result: text }]);
+    expect(message).toBe(("[redacted] " + "b".repeat(2100)).slice(0, 2000) + "…");
   });
 });
