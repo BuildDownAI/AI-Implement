@@ -21,6 +21,18 @@ import { makeJob } from "./helpers/builders.js";
 
 const PR = "https://github.com/org/repo/pull/1";
 
+it.each([
+  ["PROVIDER_AUTH", "The model provider refused the credential of the account. Set the key or sign in again for that account at /admin#models, then run it again."],
+  ["GIT_AUTH", "A credential expired or was rejected. Check the GitHub App and provider keys, then run it again."],
+])("renders the expected credential advice for %s", (code, nextStep) => {
+  const failure: FailureRecord = {
+    category: "auth", code, stage: "implement", attempt: 1, retryable: false,
+    message: "Credential rejected", evidence: { truncated: false },
+  };
+  expect(classificationForFailure(failure).remediation).toBe(nextStep);
+  expect(renderFailureRecord(failure)).toContain(`**Next step:** ${nextStep}`);
+});
+
 describe("classificationForFailure — code-specific next steps", () => {
   const failure: FailureRecord = {
     category: "config",
