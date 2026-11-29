@@ -577,6 +577,56 @@ describe("held profiles across stages", () => {
   });
 });
 
+describe("OpenRouter run session id (AII-2159)", () => {
+  const codexSnapshot = (): ResolvedAgentSnapshotV1 => ({
+    ...snapshot,
+    stages: {
+      planning: { ...snapshot.stages.planning, agent: "codex", provider: "openai", accountProfileId: "p-plan" },
+      implementation: { ...snapshot.stages.implementation, agent: "codex", provider: "openai", accountProfileId: "p-impl" },
+      review: { ...snapshot.stages.review, agent: "codex", provider: "openai", accountProfileId: "p-rev" },
+    },
+  });
+  const idsFor = async (): Promise<string[]> => {
+    codexCtorOptions.length = 0;
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: codexSnapshot(), auth: fakeAuth(),
+      codexOptions: { spawnImpl: (() => { throw Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }); }) as typeof spawn },
+    });
+    for (const agentStage of ["planning", "review", "implementation"] as const) {
+      await ex.invoke({ ...base, agentStage }).catch(() => undefined);
+    }
+    return codexCtorOptions.map((o) => String(o.openrouterSessionId));
+  };
+
+  it("gives every stage and profile executor of one run the same non-secret identifier", async () => {
+    const ids = await idsFor();
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(1);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ids[0].length).toBeLessThanOrEqual(256);
+    expect(ids[0]).not.toMatch(/key|token|secret|sk-/i);
+  });
+
+  it("gives separate runs different identifiers", async () => {
+    const [a] = await idsFor();
+    const [b] = await idsFor();
+    expect(a).not.toBe(b);
+  });
+
+  it("honours a run-scoped identifier so separately built stage executors share it", async () => {
+    codexCtorOptions.length = 0;
+    const build = (id: string) => createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: codexSnapshot(), auth: fakeAuth(), openrouterSessionId: id,
+      codexOptions: { spawnImpl: (() => { throw Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }); }) as typeof spawn },
+    });
+    const runId = "run-scoped-22222222-2222-4222-8222-222222222222";
+    for (const ex of [build(runId), build(runId)]) {
+      await ex.invoke({ ...base, agentStage: "planning" }).catch(() => undefined);
+    }
+    expect(codexCtorOptions.map((o) => o.openrouterSessionId)).toEqual([runId, runId]);
+  });
+});
+
 describe("trustedSkillsDir wiring", () => {
   let workspaceDir: string;
   beforeEach(() => {

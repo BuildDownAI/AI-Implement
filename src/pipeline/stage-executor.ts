@@ -79,7 +79,13 @@ export interface StageExecutorOptions {
   implementationFullAccess?: true;
   /** Construction seams, mainly for tests. Each is called at most once per executor (Codex: per profile). */
   createClaude?: () => ClaudeLike;
-  createCodex?: (profileId: string) => LLMExecutor;
+  /** `openrouterSessionId` is the run-wide sticky-routing id, passed through from the stage options. */
+  createCodex?: (profileId: string, openrouterSessionId: string) => LLMExecutor;
+  /**
+   * One non-secret OpenRouter sticky-routing id for the run. `prepareConfiguredRun` generates it once per run
+   * so separately built stage executors (e.g. local planning then implementation) share it; absent = a new one.
+   */
+  openrouterSessionId?: string;
 }
 
 /** Provider failures that permit trying the next configured account. Planning uses model fallback only. */
@@ -153,6 +159,9 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
     console.log(`[model-fallback] stage=${stage} from=${safeModel(from)} to=${safeModel(to)} after=PROVIDER_OVERLOADED`);
   };
 
+  // One non-secret identifier for every OpenRouter call this run makes: set on each Codex executor built below, so
+  // planning, implementation and review share it while separate runs do not. Absent providers ignore it.
+  const openrouterSessionId = options.openrouterSessionId ?? randomUUID();
   let claude: ClaudeLike | undefined;
   // Profiles held for recovery, shared by every stage (and agent) that selects them. The Claude child runs in
   // the one workspace, so a possibly-live Claude child also blocks every later Claude invocation.
@@ -181,7 +190,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
     let ex = codexByProfile.get(key);
     if (!ex) {
       ex =
-        options.createCodex?.(profileId) ??
+        options.createCodex?.(profileId, openrouterSessionId) ??
         new CodexExecutor(options.workspaceDir, {
           ...options.codexOptions,
           ...(kind !== "exec"
@@ -207,6 +216,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           profileId,
           allowRepositoryWrites: options.allowRepositoryWrites,
           cancelSignal: options.cancelSignal,
+          openrouterSessionId,
         });
       codexByProfile.set(key, ex);
     }

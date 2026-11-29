@@ -59,7 +59,24 @@ export const OPENROUTER_PROVIDER = "openrouter";
 const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY";
 
-export const openrouterProviderArgs = (): string[] => {
+/**
+ * One stable, non-secret identifier for every OpenRouter call of one run. OpenRouter's sticky routing
+ * keys on `session_id`, `x-session-id`, then `prompt_cache_key`; Codex sends a per-thread cache key and
+ * no `x-session-id`, so the runner supplies this header itself. Never a credential, at most 256 chars.
+ */
+export const OPENROUTER_SESSION_ID_HEADER = "x-session-id";
+export const OPENROUTER_SESSION_ID_MAX_LENGTH = 256;
+
+/** Validates the run identifier and returns the TOML assignment for the OpenRouter header. */
+const openrouterSessionHeader = (sessionId: string): string => {
+  if (sessionId.length === 0 || sessionId.length > OPENROUTER_SESSION_ID_MAX_LENGTH) {
+    throw new Error("OpenRouter run session id must be 1-256 characters");
+  }
+  return `${OPENROUTER_SESSION_ID_HEADER}=${JSON.stringify(sessionId)}`;
+};
+
+/** OpenRouter provider pairs; when a run session id is supplied, also its sticky-routing header. */
+export const openrouterProviderArgs = (sessionId?: string): string[] => {
   const t = `model_providers.${OPENROUTER_PROVIDER}`;
   return [
     `model_provider="${OPENROUTER_PROVIDER}"`,
@@ -69,6 +86,7 @@ export const openrouterProviderArgs = (): string[] => {
     `${t}.wire_api="responses"`,
     `${t}.requires_openai_auth=false`,
     `${t}.supports_websockets=false`,
+    ...(sessionId ? [`${t}.http_headers.${openrouterSessionHeader(sessionId)}`] : []),
   ].flatMap((pair) => ["-c", pair]);
 };
 
@@ -223,6 +241,11 @@ export interface CodexExecutorOptions {
   implementationFullAccess?: true;
   /** Admission seam (tests). Defaults to the real root and host Docker socket access check. */
   fullAccessAdmission?: () => FullAccessAdmissionReport;
+  /**
+   * One identifier for every OpenRouter call of one run, sent as `x-session-id`. Set by `createStageExecutor`
+   * so planning, implementation and review share it; absent = no header. Ignored for every other provider.
+   */
+  openrouterSessionId?: string;
 }
 
 const SKILLS_REJECTED = "The trusted skills directory is not allowed in the app-server view";
@@ -693,7 +716,7 @@ export class CodexExecutor implements LLMExecutor {
       "--ignore-rules",
       "--model",
       params.model,
-      ...(provider === "openrouter" ? openrouterProviderArgs() : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
+      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
       ...(provider === "openrouter" ? codexModelCatalogArgs(params.model) : []),
       ...shellEnvPolicyArgs(),
       ...(baseUrl && provider === undefined ? ["-c", `openai_base_url=${JSON.stringify(baseUrl)}`] : []),
@@ -717,7 +740,7 @@ export class CodexExecutor implements LLMExecutor {
       "-c",
       `model=${JSON.stringify(params.model)}`,
       ...(provider === "openrouter"
-        ? openrouterProviderArgs()
+        ? openrouterProviderArgs(this.options.openrouterSessionId)
         : provider === "chatgpt-plan"
           ? chatgptPlanProviderArgs()
           : apiKey
@@ -812,6 +835,10 @@ export class CodexExecutor implements LLMExecutor {
               'wire_api = "responses"',
               "requires_openai_auth = false",
               "supports_websockets = false",
+              // The run's sticky-routing header: one value for every OpenRouter call of the run.
+              ...(this.options.openrouterSessionId
+                ? [`[model_providers.${OPENROUTER_PROVIDER}.http_headers]`, `${openrouterSessionHeader(this.options.openrouterSessionId)}`]
+                : []),
             ]
           : []),
         ...(apiKey
