@@ -42,6 +42,7 @@ const CATEGORY_NEXT_STEPS: Record<FailureCategory, string> = {
 };
 
 const CODE_NEXT_STEPS: Partial<Record<string, string>> = {
+  PROVIDER_AUTH: "The model provider refused the credential of the account. Set the key or sign in again for that account at /admin#models, then run it again.",
   PLAN_STATUS_WRITE_FAILED: "The tracker refused a write the plan needs. Fix the tracker setup that the message above names, then use Unpark at /admin#runners.",
 };
 

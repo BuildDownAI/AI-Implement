@@ -129,6 +129,7 @@ export const PROVIDER_SIGNATURES: SignatureRow[] = [
       /\b(401|403)\b/.test(t) ||
       /authentication_error/i.test(t) ||
       /invalid x-api-key/i.test(t) ||
+      /invalid API key/i.test(t) ||
       (/expired/i.test(t) && /\btoken\b/i.test(t)),
   },
   {

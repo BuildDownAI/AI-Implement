@@ -27,6 +27,31 @@ function llmResult(overrides: Partial<LLMResult> = {}): LLMResult {
 
 const CTX = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
 
+describe("Claude invalid API key provider signature", () => {
+  it.each([1, 0])("classifies invalid API key errors at exit %i", (exitCode) => {
+    for (const errorMessage of [
+      "Invalid API key · Fix external API key",
+      "invalid api key · fix external api key",
+      "INVALID API KEY · FIX EXTERNAL API KEY",
+    ]) {
+      const record = classifyLlmResult(llmResult({
+        exitCode,
+        errorMessage,
+        terminalStatus: { isError: true, subtype: "error_during_execution" },
+      }), CTX);
+      expect(record).toMatchObject({ category: "auth", code: "PROVIDER_AUTH", retryable: false });
+    }
+  });
+
+  it("does not classify successful stdout prose mentioning invalid API key as provider auth", () => {
+    const record = classifyLlmResult(llmResult({
+      stdout: "Explain how to handle an invalid API key in the application.",
+      terminalStatus: { isError: false, subtype: "success" },
+    }), CTX);
+    expect(record.code).not.toBe("PROVIDER_AUTH");
+  });
+});
+
 describe("account usage-limit provider signatures", () => {
   const usageMessages = [
     "Usage limit reached",
