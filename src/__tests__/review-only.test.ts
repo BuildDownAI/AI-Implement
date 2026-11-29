@@ -21,6 +21,72 @@ vi.mock("node:child_process", async (importOriginal) => {
 const diff = "diff --git a/earlier.ts b/earlier.ts\n+earlier commit\ndiff --git a/package-lock.json b/package-lock.json\n+lockfile change";
 
 describe("advisory roll-up review", () => {
+  it("renders a blank-parent gap-analysis as not run and still approves", async () => {
+    const invoke = vi.fn(async () => ({ stdout: "", exitCode: 0, tokensUsed: 1,
+      terminalStatus: { subtype: "success", isError: false }, structuredOutput: {
+        approved: true, findings: [], summary: "Integration checked",
+        checks: [{ check: "Shared contract", result: "passed", evidence: "earlier.ts" }],
+      } }));
+    let body = "";
+    const gh = vi.fn((args: string[]) => {
+      if (args[1] === "comment") body = readFileSync(args[4], "utf8");
+      return { stdout: args[1] === "diff" ? diff : args[1] === "view" ? "a".repeat(40) : "https://github.com/org/repo/pull/42#issuecomment-99", exitCode: 0 };
+    });
+    const ctx = makeContext({ prNumber: "42", reviewOnly: { reviewers: [{ id: "integration-review", gates: true }],
+      gapAnalysisNotRunReason: "blank-parent-issue" } }, { invoke });
+    const result = await runReviewOnly(ctx, "/unused", new NoopStepReporter(), gh);
+    // The launch step removes gap-analysis; this also proves the marker alone never invokes it.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(result.approved).toBe(true);
+    expect(result.terminationReason).toBe("approved");
+    expect(result.rollupReview?.failedReviewers).toEqual([]);
+    expect(result.rollupReview?.incompleteReviews).toEqual([]);
+    const notRunLine = "- gap-analysis: not run (the parent issue has no requirements of its own)";
+    expect(body.split(notRunLine)).toHaveLength(2);
+    expect(body).toContain("Roll-up review: Approved");
+    expect(body).not.toContain("review incomplete");
+  });
+
+  it("does not invoke gap-analysis even if the marked selection still names it", async () => {
+    const invoke = vi.fn(async () => ({ stdout: "", exitCode: 0, tokensUsed: 1,
+      terminalStatus: { subtype: "success", isError: false }, structuredOutput: {
+        approved: true, findings: [], summary: "Integration checked",
+        checks: [{ check: "Shared contract", result: "passed", evidence: "earlier.ts" }],
+      } }));
+    let body = "";
+    const gh = vi.fn((args: string[]) => {
+      if (args[1] === "comment") body = readFileSync(args[4], "utf8");
+      return { stdout: args[1] === "diff" ? diff : args[1] === "view" ? "a".repeat(40) : "", exitCode: 0 };
+    });
+    const ctx = makeContext({ prNumber: "42", reviewOnly: { reviewers: [
+      { id: "gap-analysis", gates: true }, { id: "integration-review", gates: true },
+    ], gapAnalysisNotRunReason: "blank-parent-issue" } }, { invoke });
+    const result = await runReviewOnly(ctx, "/unused", new NoopStepReporter(), gh);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const [params] = invoke.mock.calls[0] as unknown as [{ stage: string }];
+    expect(params.stage).toBe("post-push-review/integration-review-review-1");
+    expect(result.approved).toBe(true);
+    expect(body).toContain("Roll-up review: Approved");
+  });
+
+  it("keeps a genuine reviewer failure incomplete even when gap-analysis was not run", async () => {
+    const invoke = vi.fn(async () => ({ stdout: "", exitCode: 1, tokensUsed: 0, errorMessage: "overloaded_error" }));
+    let body = "";
+    const gh = vi.fn((args: string[]) => {
+      if (args[1] === "comment") body = readFileSync(args[4], "utf8");
+      return { stdout: args[1] === "diff" ? diff : args[1] === "view" ? "a".repeat(40) : "", exitCode: 0 };
+    });
+    const ctx = makeContext({ prNumber: "42", reviewOnly: { reviewers: [{ id: "integration-review", gates: true }],
+      gapAnalysisNotRunReason: "blank-parent-issue" } }, { invoke });
+    const result = await runReviewOnly(ctx, "/unused", new NoopStepReporter(), gh);
+    expect(body).toContain("Roll-up review: Review incomplete");
+    expect(body).toContain("gap-analysis: not run (the parent issue has no requirements of its own)");
+    expect(result.rollupReview?.failedReviewers).toEqual(["integration-review"]);
+    expect(result.rollupReview?.incompleteReviews).toEqual([
+      expect.objectContaining({ reviewerId: "integration-review", failure: expect.objectContaining({ code: "PROVIDER_OVERLOADED" }) }),
+    ]);
+  });
+
   it("skips a retry queued for head A when the PR has moved to B", async () => {
     const invoke = vi.fn();
     const ctx = makeContext({ prNumber: "42", reviewOnly: { reviewers: [{ id: "code-review", gates: true }],

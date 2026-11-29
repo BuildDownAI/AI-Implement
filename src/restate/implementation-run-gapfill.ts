@@ -293,6 +293,16 @@ export function createImplementationGapfillDependencies(input: ImplementationRun
           const found = await (await input.resolveProvider(mapping)).findByKey(run.issueIdentifier, run.teamKey);
           const description = found?.description;
           if (description && description.trim() !== "") issueDescription = description;
+          // A successful read that finds a blank parent body means the parent has no
+          // requirements of its own. Roll-up `gap-analysis` would answer approved=false
+          // with no findings, which reads as a failed review; omit it and carry the
+          // reason for the verdict comment. Only a found, blank issue qualifies — a
+          // failed read (throw or missing issue) runs `gap-analysis` as before.
+          else if (found && reviewOnly?.reviewers.some(reviewer => reviewer.id === "gap-analysis")) {
+            reviewOnly = { ...reviewOnly,
+              reviewers: reviewOnly.reviewers.filter(reviewer => reviewer.id !== "gap-analysis"),
+              gapAnalysisNotRunReason: "blank-parent-issue" };
+          }
         } catch {
           // Fall back to the title, as before this read existed.
         }

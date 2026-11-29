@@ -1148,9 +1148,31 @@ describe("review-only envelope", () => {
     expect(decodeRunConfig(encodeRunConfig(config)).reviewOnly).toEqual(reviewOnly);
     expect(decodeRunConfig(encodeRunConfig(full)).reviewOnly).toBeUndefined();
   });
+  it("round trips the blank-parent reason alongside the reduced selection", () => {
+    const reviewOnly = { reviewers: [{ id: "integration-review", gates: true }],
+      expectedHeadSha: "a".repeat(40), gapAnalysisNotRunReason: "blank-parent-issue" as const };
+    const config = buildRunConfig({ runnerPhase: "gap-analysis", mapping: makeMapping(), issue: full.issue, prNumber: "42", reviewOnly, retryPolicy: null });
+    expect(decodeRunConfig(encodeRunConfig(config)).reviewOnly).toEqual(reviewOnly);
+  });
+  it("keeps the reason absent when the selection has no marker", () => {
+    const reviewOnly = { reviewers: [{ id: "integration-review", gates: true }], expectedHeadSha: "b".repeat(40) };
+    const config = buildRunConfig({ runnerPhase: "gap-analysis", mapping: makeMapping(), issue: full.issue, prNumber: "42", reviewOnly, retryPolicy: null });
+    const decoded = decodeRunConfig(encodeRunConfig(config));
+    expect(decoded.reviewOnly).toEqual(reviewOnly);
+    expect(decoded.reviewOnly).not.toHaveProperty("gapAnalysisNotRunReason");
+  });
   it("rejects malformed mode rather than silently implementing", () => {
     for (const reviewOnly of [true, {}, { reviewers: "integration-review" }]) {
       expect(() => decodeRunConfig(Buffer.from(JSON.stringify({ ...full, reviewOnly })).toString("base64"))).toThrow(/reviewOnly/);
+    }
+  });
+  it("rejects an unknown blank-parent reason and still rejects an empty reviewer list", () => {
+    for (const reviewOnly of [
+      { reviewers: [{ id: "integration-review", gates: true }], gapAnalysisNotRunReason: "blank" },
+      { reviewers: [], gapAnalysisNotRunReason: "blank-parent-issue" },
+    ]) {
+      expect(() => decodeRunConfig(Buffer.from(JSON.stringify({ ...full, runnerPhase: "gap-analysis", prNumber: "42", reviewOnly })).toString("base64")))
+        .toThrow(/reviewOnly/);
     }
   });
 });

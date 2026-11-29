@@ -143,7 +143,14 @@ export interface RunConfigV1 {
   accountFallbacks?: AccountFallbacks;
   v: 1;
   issue: { id: string; identifier: string; title: string; description: string };
-  reviewOnly?: { reviewers: ReviewerSelection[]; expectedHeadSha?: string };
+  reviewOnly?: {
+    reviewers: ReviewerSelection[];
+    expectedHeadSha?: string;
+    /** Set by the orchestrator when a roll-up parent's tracker body was read as blank:
+     *  `gap-analysis` was omitted from `reviewers`, and the verdict comment renders the
+     *  informational "not run" line instead of treating it as a failed reviewer. */
+    gapAnalysisNotRunReason?: "blank-parent-issue";
+  };
   prNumber?: string;
   baseBranch?: string;
   runnerPhase?: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
@@ -596,7 +603,7 @@ export interface RunConfigBuildInput {
   mapping: RepoMapping;
   baseBranch?: string;
   runnerCallbackUrl?: string;
-  reviewOnly?: { reviewers: ReviewerSelection[]; expectedHeadSha?: string };
+  reviewOnly?: RunConfigV1["reviewOnly"];
   prNumber?: string;
   /** Operator instruction forwarded from an /ai-implement PR comment. */
   commentInstruction?: string;
@@ -753,11 +760,13 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (cfg.reviewOnly !== undefined) {
     if (!isRec(cfg.reviewOnly) || !isReviewerSelectionArray(cfg.reviewOnly.reviewers) || cfg.reviewOnly.reviewers.length === 0
       || (cfg.reviewOnly.expectedHeadSha !== undefined && (typeof cfg.reviewOnly.expectedHeadSha !== "string" || !/^[a-f0-9]{40,64}$/i.test(cfg.reviewOnly.expectedHeadSha)))
+      || (cfg.reviewOnly.gapAnalysisNotRunReason !== undefined && cfg.reviewOnly.gapAnalysisNotRunReason !== "blank-parent-issue")
       || !prNumber || runnerPhase !== "gap-analysis" || reviewFix !== undefined) {
       throw new Error("invalid run_config.reviewOnly");
     }
     out.reviewOnly = { reviewers: cfg.reviewOnly.reviewers,
-      ...(cfg.reviewOnly.expectedHeadSha !== undefined ? { expectedHeadSha: cfg.reviewOnly.expectedHeadSha } : {}) };
+      ...(cfg.reviewOnly.expectedHeadSha !== undefined ? { expectedHeadSha: cfg.reviewOnly.expectedHeadSha } : {}),
+      ...(cfg.reviewOnly.gapAnalysisNotRunReason !== undefined ? { gapAnalysisNotRunReason: cfg.reviewOnly.gapAnalysisNotRunReason } : {}) };
   }
   if (baseBranch !== undefined) out.baseBranch = baseBranch;
   if (runnerPhase !== undefined) out.runnerPhase = runnerPhase;

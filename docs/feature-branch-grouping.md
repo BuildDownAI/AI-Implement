@@ -287,6 +287,16 @@ are filed as one `[roll-up-review]` child until the limit is reached. Findings
 with the same `stableReviewFindingKey` appear once with all reporting reviewer
 IDs and the strongest reported severity (`blocking` > `medium` > `minor`); findings are never merged by meaning.
 
+**Blank parent body.** When the launch step reads the parent issue successfully and its body is
+null, empty or whitespace, the parent has no requirements of its own, so the roll-up skips
+`gap-analysis` and records `gapAnalysisNotRunReason: "blank-parent-issue"` on
+`run_config.reviewOnly`. The verdict comment says `gap-analysis: not run (the parent issue has no
+requirements of its own)` instead of an incomplete review, the verdict can still be `Approved`,
+and no reviewer is added to `failedReviewers`/`incompleteReviews` (so no "Gap-fill failed" tracker
+comment). A failed tracker read — a throw or a missing issue — is not a blank body, so
+`gap-analysis` still runs as before. A parent with a body and every non-roll-up review are also
+unchanged. `integration-review` always runs, so the selection is never empty.
+
 Blocking findings from a complete review on an open roll-up also produce
 **one pickup-ready child** under that tree's parent, containing all blockers and
 the reviewed head, PR, and verdict

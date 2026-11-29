@@ -52,7 +52,7 @@ import * as admission from "../../dispatch-admission.js";
 import * as github from "../../github.js";
 import { enqueueCommentGapfill, enqueueConflictResolution, getCommentGapfillItem } from "../../comment-gapfill-queue.js";
 import { getInvocationAttribution, getJobByDispatchId } from "../../log.js";
-import { makeMapping } from "../helpers/builders.js";
+import { makeMapping, makeIssue } from "../helpers/builders.js";
 import { makeJob } from "../helpers/builders.js";
 import { finishImplementationJob } from "../../restate/implementation-run-finish.js";
 import {
@@ -984,6 +984,55 @@ describe("ImplementationRun durable workflow", () => {
     expect(fly).toHaveBeenCalledTimes(1);
     expect(fly.mock.calls[0][0]).not.toHaveProperty("baseBranch");
   }, 60_000);
+
+  it.each(labels.flatMap(label => ([null, "", "Requirements body"] as const).map(description => ({ label, description }))))(
+    "a roll-up launch selects reviewers from the read parent body ($label, body=$description)", async ({ label, description }) => {
+      onTestFinished(() => { vi.restoreAllMocks(); });
+      const nonce = "ROLLUP-NONCE";
+      vi.spyOn(runnerTokens, "mintLaunchTokens").mockReturnValue({ runToken: SECRET_TOKEN, runProgressToken: SECRET_TOKEN, runPublicationToken: SECRET_TOKEN });
+      vi.spyOn(auth, "getScopedInstallationToken").mockResolvedValue({ token: SECRET_TOKEN } as Awaited<ReturnType<typeof auth.getScopedInstallationToken>>);
+      vi.spyOn(managedAuth, "isManagedProject").mockReturnValue(false);
+      vi.spyOn(gapfillDrain, "resolveManagedDecision").mockResolvedValue({ kind: "legacy" });
+      vi.spyOn(gapfillDrain, "gapfillAccounting").mockResolvedValue({ trackerKind: "linear", issueUrl: "https://tracker.test/ENG-1" });
+      const provider = new FakeProvider({ initialIssues: [
+        makeIssue({ id: "rollup-parent", identifier: "ENG-1", title: "Parent", description, scopeKey: "ENG" }),
+      ] });
+      const local = vi.spyOn(localGapfill, "dispatchLocalGapfill").mockImplementation(async args => {
+        expect(args.githubToken).toBe(SECRET_TOKEN);
+        expect(args.runToken).toBe(SECRET_TOKEN);
+        args.onBeforeLaunch!(nonce);
+        return { containerId: "local-rollup", containerName: args.runName!, runConfig: { bootstrap: nonce } as never };
+      });
+      const production = createImplementationGapfillDependencies({ config: {
+        githubAppId: "app", githubAppPrivateKey: "key", runnerCallbackBaseUrl: "https://callback.test", runnerTokenSecret: "secret",
+        anthropicApiKey: "synthetic-key", flySessionsToken: SECRET_TOKEN, flySessionsApp: "sessions", sessionImage: "runner:test", localRunnerImage: "runner:test",
+      }, resolveProvider: async () => provider } as unknown as ImplementationRunProductionInput,
+      () => makeMapping({ owner: "Org", repo: "repo" }));
+      // A fresh PR avoids the per-PR 24h budget entries earlier cases in this file created for #42.
+      const rollupPr = 7000 + counter++;
+      const queueItemId = enqueueCommentGapfill({ owner: "Org", repo: "repo", prNumber: rollupPr, commentId: 920000 + counter,
+        commenter: "ai-implement-rollup-review",
+        instruction: `Review the feature-branch roll-up at head ${"a".repeat(40)}. Post an advisory verdict in the PR conversation.` });
+      const w = begin(slow, label, { status: "ended", row: makeJob({ status: "completed" }),
+        reserveImpl: async input => production.reserve(input),
+        releaseImpl: (id, reason) => { admission.releaseByDispatchId(id, reason); },
+        launchImpl: production.launch,
+      }, { backend: "local-docker", gapFill: { queueItemId, installationId: "123", repository: "Org/repo", prNumber: rollupPr, prDispatchBudget: 5, humanRequested: false } });
+
+      expect(await w.done).toMatchObject({ reason: "finalized" });
+      expect(local).toHaveBeenCalledTimes(1);
+      const args = local.mock.calls[0][0];
+      if (description && description.trim() !== "") {
+        expect(args.reviewOnly?.reviewers).toContainEqual({ id: "gap-analysis", gates: true });
+        expect(args.reviewOnly).not.toHaveProperty("gapAnalysisNotRunReason");
+        expect(args.issue.description).toBe(description);
+      } else {
+        expect(args.reviewOnly?.reviewers).not.toContainEqual(expect.objectContaining({ id: "gap-analysis" }));
+        expect(args.reviewOnly?.gapAnalysisNotRunReason).toBe("blank-parent-issue");
+        expect(args.reviewOnly?.reviewers).toContainEqual({ id: "integration-review", gates: true });
+      }
+      expect(getCommentGapfillItem(queueItemId)?.status).toBe("dispatched");
+    }, 60_000);
 
   it.each(labels)("a github-actions conflict repair does not read the PR (%s)", async (label) => {
     onTestFinished(() => { vi.restoreAllMocks(); });
