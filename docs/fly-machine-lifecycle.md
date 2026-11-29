@@ -12,6 +12,18 @@ Owner recovery for Fly and local Docker serve runs removes the machine or contai
 
 Session configs omit `services` in both modes, keeping port 9080 off the public Fly proxy. `getMachineRunnerAddress` reads the machine through the Machines API and returns `http://<machineId>.vm.<appName>.internal:9080`, or `null` while no private address is assigned. The Fly hostname is required because Restate server 1.7 cannot register a bracketed IPv6 address. API errors propagate; an address does not establish service readiness.
 
+The runner service and the implementation agent run as the same user, so the agent
+and tests it starts can signal the runner service. Production listens on port 9080;
+repository process-entry tests use an ephemeral port and never probe the live runner.
+Readiness is logged only after the listener successfully binds.
+
+If SIGTERM or SIGINT arrives during pipeline execution, the runner writes one line:
+`[runner-service] received SIGTERM while a pipeline run was in flight` (or `SIGINT`).
+This records interruption during an unfinished pipeline, including one whose Restate
+invocation was cancelled; it does not identify who sent the signal. Idle or completed
+pipelines produce no such diagnostic. Signal termination and normal orchestrator
+stops otherwise behave as before.
+
 ## Why a kept machine
 
 `create` pulls the runner image every time (5 to 39 s measured on 2026-10-06 and 2026-10-07). `update` then `start` on a stopped machine gives a clean disk, the new env, the new size, and the current image in about 2.5 s (`update` about 0.5 s, `start` about 2 s). Fly facts the design relies on: `update` takes the whole config; `update` on a stopped machine applies it and does not start it; `update` on a running machine reboots it; `update` resets the machine's event history.
