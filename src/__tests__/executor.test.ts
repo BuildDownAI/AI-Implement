@@ -10,6 +10,7 @@ import { EventEmitter } from "node:events";
 import { ClaudeCliExecutor, groupHasLiveMembers, isPossiblyLiveChild, readTelemetryFlag, suspendOriginWriteCredential, type ActivityReportingConfig } from "../pipeline/executor.js";
 import { computeBackoffMs, DEFAULT_RETRY_POLICY, type RetryPolicy } from "../pipeline/retry-backoff.js";
 import type { ActivitySink, ActivityIdentity, ActivityToolResult } from "../pipeline/types.js";
+import { formatLlmResultDetail } from "../pipeline/step-utils.js";
 import { READ_ONLY_TOOL_PARAMS } from "../pipeline/steps/read-only-tools.js";
 import { testDir } from "./helpers/test-dir.js";
 
@@ -222,6 +223,35 @@ describe("readTelemetryFlag", () => {
 });
 
 describe.skipIf(isWindows)("ClaudeCliExecutor", () => {
+  it.each(["summary", "stream"] as const)("reports sanitized result errors after the summary at %s level", async (level) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const proc = makeTestProcess(JSON.stringify({
+      type: "result", is_error: true, result: "Provider rejected sk-syntheticSecret123",
+    }), 1, "Workspace is not trusted");
+    const exec = new ClaudeCliExecutor("/tmp", level, false, (() => proc) as unknown as typeof spawn);
+    const result = await exec.invoke({ prompt: "do it", model: "claude-x" });
+
+    expect(result.errorMessage).toBe("Provider rejected [redacted]");
+    expect(formatLlmResultDetail(result)).toContain("Provider rejected [redacted]");
+    expect(formatLlmResultDetail(result)).not.toContain("Workspace is not trusted");
+    const lines = log.mock.calls.map((args) => args.join(" "));
+    const summary = lines.findIndex((line) => line.startsWith("[claude] result="));
+    expect(lines[summary + 1]).toBe("[claude] error: Provider rejected [redacted]");
+    expect(lines.filter((line) => line.startsWith("[claude] error:"))).toHaveLength(1);
+  });
+
+  it.each(["success", "error_max_turns"])("leaves %s without an error message or log", async (subtype) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const proc = makeTestProcess(JSON.stringify({
+      type: "result", subtype, is_error: subtype !== "success", result: "Final text",
+    }), 0);
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, (() => proc) as unknown as typeof spawn);
+    const result = await exec.invoke({ prompt: "do it", model: "claude-x" });
+    expect(result.errorMessage).toBeUndefined();
+    expect(log.mock.calls.flat().some((line) => String(line).startsWith("[claude] error:"))).toBe(false);
+  });
+
   it("returns the result event's text as stdout (compat) plus telemetry", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const fakeProc = makeTestProcess(SUCCESS_LINES.join("\n") + "\n", 0);
