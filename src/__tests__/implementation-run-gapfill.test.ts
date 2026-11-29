@@ -523,6 +523,88 @@ it.each(["github-actions", "fly-machines", "local-docker"] as const)("launches p
   expect(resolveSessionImage).toHaveBeenCalledTimes(backend === "local-docker" ? 0 : 1);
 });
 
+it.each(["github-actions", "fly-machines", "local-docker"] as const)("blank-parent roll-up omits gap-analysis and carries the reason on %s", async backend => {
+  configureContainer();
+  for (const description of [null, "", "  \n\t "]) {
+    vi.clearAllMocks();
+    intents.clear();
+    vi.mocked(resolveManagedDecision).mockResolvedValue({ kind: "legacy" });
+    vi.mocked(resolveSessionImage).mockResolvedValue({ image: "paired-image", source: "default" });
+    vi.mocked(prepareGhaGapfillLaunch).mockResolvedValue({ contract: "envelope", runnerImage: undefined, inputs: {} });
+    vi.mocked(dispatchGhaGapfill).mockResolvedValue({ success: true, status: 200, runId: 88 });
+    vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({ workflow_runs: [] }) } as Response);
+    input.resolveProvider = vi.fn(async () => ({ findByKey: vi.fn(async () => ({ id: run.issueId, identifier: run.issueIdentifier,
+      title: "Recovered title", description, scopeKey: run.teamKey, nativeStatus: "open" })) })) as never;
+    createProductionImplementationRunServices(input);
+    const deps = captured.deps as ImplementationRunDependencies;
+    const item = vi.mocked(getCommentGapfillItem).getMockImplementation()!(1)!;
+    vi.mocked(getCommentGapfillItem).mockReturnValue({ ...item, commenter: "ai-implement-rollup-review",
+      instruction: `Review the feature-branch roll-up at head ${"a".repeat(40)}. Post an advisory verdict in the PR conversation.` });
+    expect(await deps.launch({ ...run, backend })).toEqual({ outcome: "accepted", jobId: backend === "github-actions" ? "88" : "machine" });
+    const helper = backend === "github-actions" ? prepareGhaGapfillLaunch : backend === "fly-machines" ? dispatchFlyGapfill : dispatchLocalGapfill;
+    const reviewOnly = (vi.mocked(helper).mock.calls.at(-1)![0] as { reviewOnly: import("../run-config.js").RunConfigV1["reviewOnly"] }).reviewOnly!;
+    expect(reviewOnly.gapAnalysisNotRunReason).toBe("blank-parent-issue");
+    expect(reviewOnly.reviewers).not.toContainEqual(expect.objectContaining({ id: "gap-analysis" }));
+    expect(reviewOnly.reviewers).toContainEqual({ id: "integration-review", gates: true });
+    expect(reviewOnly.reviewers.length).toBeGreaterThan(0);
+  }
+});
+
+it.each(["github-actions", "fly-machines", "local-docker"] as const)("failed tracker read runs gap-analysis as before on %s", async backend => {
+  configureContainer();
+  for (const read of ["throws", "missing"] as const) {
+    vi.clearAllMocks();
+    intents.clear();
+    vi.mocked(resolveManagedDecision).mockResolvedValue({ kind: "legacy" });
+    vi.mocked(resolveSessionImage).mockResolvedValue({ image: "paired-image", source: "default" });
+    vi.mocked(prepareGhaGapfillLaunch).mockResolvedValue({ contract: "envelope", runnerImage: undefined, inputs: {} });
+    vi.mocked(dispatchGhaGapfill).mockResolvedValue({ success: true, status: 200, runId: 88 });
+    vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({ workflow_runs: [] }) } as Response);
+    input.resolveProvider = vi.fn(async () => ({ findByKey: vi.fn(async () => {
+      if (read === "throws") throw new Error("tracker unavailable");
+      return null;
+    }) })) as never;
+    createProductionImplementationRunServices(input);
+    const deps = captured.deps as ImplementationRunDependencies;
+    const item = vi.mocked(getCommentGapfillItem).getMockImplementation()!(1)!;
+    vi.mocked(getCommentGapfillItem).mockReturnValue({ ...item, commenter: "ai-implement-rollup-review",
+      instruction: `Review the feature-branch roll-up at head ${"a".repeat(40)}. Post an advisory verdict in the PR conversation.` });
+    expect(await deps.launch({ ...run, backend })).toEqual({ outcome: "accepted", jobId: backend === "github-actions" ? "88" : "machine" });
+    const helper = backend === "github-actions" ? prepareGhaGapfillLaunch : backend === "fly-machines" ? dispatchFlyGapfill : dispatchLocalGapfill;
+    const reviewOnly = (vi.mocked(helper).mock.calls.at(-1)![0] as { reviewOnly: import("../run-config.js").RunConfigV1["reviewOnly"] }).reviewOnly!;
+    expect(reviewOnly.reviewers).toContainEqual({ id: "gap-analysis", gates: true });
+    expect(reviewOnly).not.toHaveProperty("gapAnalysisNotRunReason");
+  }
+});
+
+it.each(["github-actions", "fly-machines", "local-docker"] as const)("a parent with a body keeps gap-analysis on %s", async backend => {
+  configureContainer();
+  const body = `Requirements for ${backend}`;
+  input.resolveProvider = vi.fn(async () => ({ findByKey: vi.fn(async () => ({ id: run.issueId, identifier: run.issueIdentifier,
+    title: "Recovered title", description: body, scopeKey: run.teamKey, nativeStatus: "open" })) })) as never;
+  createProductionImplementationRunServices(input);
+  const deps = captured.deps as ImplementationRunDependencies;
+  const item = vi.mocked(getCommentGapfillItem).getMockImplementation()!(1)!;
+  vi.mocked(getCommentGapfillItem).mockReturnValue({ ...item, commenter: "ai-implement-rollup-review",
+    instruction: `Review the feature-branch roll-up at head ${"a".repeat(40)}. Post an advisory verdict in the PR conversation.` });
+  expect(await deps.launch({ ...run, backend })).toEqual({ outcome: "accepted", jobId: backend === "github-actions" ? "88" : "machine" });
+  const helper = backend === "github-actions" ? prepareGhaGapfillLaunch : backend === "fly-machines" ? dispatchFlyGapfill : dispatchLocalGapfill;
+  const args = vi.mocked(helper).mock.calls.at(-1)![0] as { reviewOnly: import("../run-config.js").RunConfigV1["reviewOnly"];
+    issueDescription?: string; issue?: { description?: string } };
+  expect(args.reviewOnly?.reviewers).toContainEqual({ id: "gap-analysis", gates: true });
+  expect(args.reviewOnly).not.toHaveProperty("gapAnalysisNotRunReason");
+  expect(backend === "local-docker" ? args.issue?.description : args.issueDescription).toBe(body);
+});
+
+it("a non-roll-up gap-fill ignores a blank parent body and keeps its existing selection", async () => {
+  input.resolveProvider = vi.fn(async () => ({ findByKey: vi.fn(async () => ({ id: run.issueId, identifier: run.issueIdentifier,
+    title: "Title", description: "", scopeKey: run.teamKey, nativeStatus: "open" })) })) as never;
+  createProductionImplementationRunServices(input);
+  d = captured.deps as ImplementationRunDependencies;
+  expect(await d.launch(run)).toEqual({ outcome: "accepted", jobId: "88" });
+  expect(prepareGhaGapfillLaunch).toHaveBeenCalledWith(expect.objectContaining({ reviewOnly: undefined, issueDescription: undefined }));
+});
+
 it("conflict repair carries the tracker body but still rejects when the base branch is unreadable", async () => {
   configureContainer();
   const body = "Conflict repair tracker body";

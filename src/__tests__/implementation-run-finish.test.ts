@@ -84,6 +84,16 @@ describe("finishImplementationJob", () => {
       expect(deps.clearWorkingState).not.toHaveBeenCalled();
       expect(job).toMatchObject({ status, conclusion: "rollup_review", approved: false });
     });
+
+    it("a completed blank-parent roll-up succeeds without failure remediation or a tracker move", async () => {
+      const job = makeJob({ status: "completed", conclusion: "rollup_review", approved: true, prUrl: PR });
+      const deps = setup(job, true);
+      expect(await finishImplementationJob(deps, "d", { kind: "run_ended" })).toEqual({});
+      expect(deps.closeRow).not.toHaveBeenCalled();
+      expect(deps.finalize).not.toHaveBeenCalled();
+      expect(deps.remediateStuck).not.toHaveBeenCalled();
+      expect(job).toMatchObject({ status: "completed", conclusion: "rollup_review", approved: true });
+    });
   });
 
   it("backend ended with no callback writes failed/ended_without_callback, then the fix-up", async () => {

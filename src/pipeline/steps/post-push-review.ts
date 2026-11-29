@@ -3090,7 +3090,8 @@ export default postPushReviewStep;
 
 // Keep one comment below GitHub's 65,536-character limit. Allocate finding
 // space before summaries, and make any omitted detail explicit.
-function rollupReviewBody(verdict: string, feedback: string, findings: ReviewLedgerFinding[], reviewedHead: string): string {
+function rollupReviewBody(verdict: string, feedback: string, findings: ReviewLedgerFinding[], reviewedHead: string,
+  notRun: string[] = []): string {
   const limit = 65_000;
   const clip = (value: string, size: number) => {
     if (value.length <= size) return value;
@@ -3121,7 +3122,8 @@ function rollupReviewBody(verdict: string, feedback: string, findings: ReviewLed
     return prefix + clip(f.body, Math.max(30, perFinding - prefix.length - attribution.length - 2)) + attribution;
   }).join("\n\n");
   const omitted = unique.length > shown.length ? `\n\n${unique.length - shown.length} additional findings omitted from this comment.` : "";
-  const body = [header, details + omitted].filter(Boolean).join("\n\n");
+  const skipped = notRun.length ? notRun.map(line => `- ${line}`).join("\n") : "";
+  const body = [header, skipped, details + omitted].filter(Boolean).join("\n\n");
   return `${body}\n\n${clip(feedback, limit - body.length - 2)}`;
 }
 
@@ -3138,6 +3140,11 @@ export async function runReviewOnly(context: PipelineContext, workspaceDir: stri
   let incompleteReviews: import("../../runner-result.js").RollupReviewResult["incompleteReviews"] = [];
   let approved = false;
   let costUsd: number | null = null;
+  // Informational only: a reviewer the roll-up deliberately did not run. It is not an
+  // incomplete review and never enters failedReviewers or incompleteReviews.
+  const notRun: string[] = context.data.reviewOnly?.gapAnalysisNotRunReason === "blank-parent-issue"
+    ? ["gap-analysis: not run (the parent issue has no requirements of its own)"]
+    : [];
   try {
     const headArgs = ["pr", "view", prNumber, "--json", "headRefOid", "--jq", ".headRefOid"];
     const head = gh(headArgs);
@@ -3162,7 +3169,12 @@ export async function runReviewOnly(context: PipelineContext, workspaceDir: stri
       reviewers: context.data.reviewOnly!.reviewers, trustedReviewerDefinitions: context.data.trustedReviewerDefinitions,
     });
     const definitions = await resolveConfigReviewerDefinitions([], context.data.trustedReviewerDefinitions, trustedConfig);
-    const resolved = await resolveSelectedInternalReviewers(context.data.reviewOnly!.reviewers, context.data.trustedReviewerDefinitions,
+    // Belt-and-braces: a blank-parent marker means `gap-analysis` has no requirements to
+    // read, so never invoke it even if a selection still names it.
+    const selected = notRun.length
+      ? context.data.reviewOnly!.reviewers.filter(reviewer => reviewer.id !== "gap-analysis")
+      : context.data.reviewOnly!.reviewers;
+    const resolved = await resolveSelectedInternalReviewers(selected, context.data.trustedReviewerDefinitions,
       definitions.trustedDefinitions, definitions.branchDefinitions);
     if (resolved.unresolvedIds.length) throw new Error(selectionFailureMessage("unresolved", resolved.unresolvedIds));
     const result = await runSelectedInternalReviewers({ context, reporter, reviewers: resolved.reviewers,
@@ -3181,7 +3193,7 @@ export async function runReviewOnly(context: PipelineContext, workspaceDir: stri
     feedback = error instanceof Error ? error.message : String(error);
   }
   const verdict = failed ? "Review incomplete" : approved ? "Approved" : "Changes recommended";
-  const body = rollupReviewBody(verdict, feedback, findings, reviewedHead);
+  const body = rollupReviewBody(verdict, feedback, findings, reviewedHead, notRun);
   let verdictUrl = "";
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "rollup-review-"));
   try {

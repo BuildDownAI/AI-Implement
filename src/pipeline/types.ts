@@ -49,7 +49,7 @@ export interface PipelineContextData {
   /** Autonomous runner: fully rendered implementation prompt from WORKFLOW.md or fallback. */
   implementationPrompt?: string;
   /** Autonomous runner: existing PR number for gap-fill runs, "" if none. */
-  reviewOnly?: { reviewers: ReviewerSelection[]; expectedHeadSha?: string };
+  reviewOnly?: import("../run-config.js").RunConfigV1["reviewOnly"];
   prNumber?: string;
   /** Autonomous runner: target GitHub repo owner. */
   githubOwner?: string;
