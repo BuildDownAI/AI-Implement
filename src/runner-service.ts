@@ -73,6 +73,7 @@ export interface RunnerServiceDeps {
   abortTimeoutMs?: number;
   /** Test seam for the event payload scrubber; production reads `process.env`. */
   env?: NodeJS.ProcessEnv;
+  onPipelineActivity?: (active: boolean) => void;
 }
 
 const MAX_FAILURE_MESSAGE_CHARS = 2_000;
@@ -141,6 +142,7 @@ export class RunnerFlight {
   constructor(
     private readonly run: (options: import("./run-autonomous.js").RunAutonomousOptions) => Promise<RunAutonomousResult>,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly onPipelineActivity?: (active: boolean) => void,
   ) {
     // Installed for this flight, not for the process: `runAutonomous()` resets the
     // accounting list when it starts, and `resetJobAccounting()` must leave the
@@ -152,6 +154,7 @@ export class RunnerFlight {
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.onPipelineActivity?.(true);
     void this.execute();
   }
 
@@ -166,6 +169,7 @@ export class RunnerFlight {
       this.push({ kind: "failed", message: sanitizeRunnerFailure(err, this.env) });
     } finally {
       this.detachInvocationListener();
+      this.onPipelineActivity?.(false);
     }
   }
 
@@ -223,7 +227,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   const flightFor = (invocationId: string): RunnerFlight => {
     let flight = flights.get(invocationId);
     if (!flight) {
-      flight = new RunnerFlight(runPipeline, env);
+      flight = new RunnerFlight(runPipeline, env, deps.onPipelineActivity);
       flights.set(invocationId, flight);
     }
     flight.start();
@@ -317,12 +321,31 @@ export function resolveRunnerServiceConfig(env: NodeJS.ProcessEnv = process.env)
  */
 export function startRunnerServiceServer(
   config: RunnerServiceEndpointConfig,
-  deps: Pick<RunnerServiceDeps, "runAutonomous"> = {},
+  deps: Pick<RunnerServiceDeps, "runAutonomous" | "onPipelineActivity"> = {},
+  port = RUNNER_SERVICE_PORT,
 ): http2.Http2Server {
   const service = createRunnerService({ runId: config.runId, ...deps });
   const server = http2.createServer(createEndpointHandler({ services: [service], identityKeys: [config.identityKey] }));
-  server.listen(RUNNER_SERVICE_PORT, RUNNER_SERVICE_HOST);
+  server.listen(port, RUNNER_SERVICE_HOST);
   return server;
+}
+
+/** Observe interruption without changing Node's default signal termination. */
+export function installRunnerStopDiagnostics(isRunInFlight: () => boolean): () => void {
+  const handlers = new Map<NodeJS.Signals, () => void>();
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    const handler = () => {
+      if (isRunInFlight()) console.error(`[runner-service] received ${signal} while a pipeline run was in flight`);
+      dispose();
+      process.kill(process.pid, signal);
+    };
+    handlers.set(signal, handler);
+    process.on(signal, handler);
+  }
+  function dispose(): void {
+    for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+  }
+  return dispose;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -332,12 +355,26 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exitCode = 1;
   } else {
     try {
-      const server = startRunnerServiceServer(resolved.config);
+      // Only the test process can override the production port; no operator setting.
+      const testPort = process.env.NODE_ENV === "test"
+        ? process.argv.find(arg => /^--test-port=\d+$/.test(arg))?.split("=")[1]
+        : undefined;
+      const port = testPort === undefined ? RUNNER_SERVICE_PORT : Number(testPort);
+      let activePipelines = 0;
+      const server = startRunnerServiceServer(resolved.config, {
+        onPipelineActivity: active => { activePipelines += active ? 1 : -1; },
+      }, port);
+      const dispose = installRunnerStopDiagnostics(() => activePipelines > 0);
+      server.once("close", dispose);
       server.once("error", (err) => {
-        console.error(`[runner-service] failed to listen on ${RUNNER_SERVICE_HOST}:${RUNNER_SERVICE_PORT}: ${err.message}`);
+        console.error(`[runner-service] failed to listen on ${RUNNER_SERVICE_HOST}:${port}: ${err.message}`);
+        dispose();
         process.exitCode = 1;
       });
-      console.log(`[runner-service] ${runnerServiceName(resolved.config.runId)} listening on ${RUNNER_SERVICE_HOST}:${RUNNER_SERVICE_PORT}`);
+      server.once("listening", () => {
+        const address = server.address() as import("node:net").AddressInfo;
+        console.log(`[runner-service] ${runnerServiceName(resolved.config.runId)} listening on ${RUNNER_SERVICE_HOST}:${address.port}`);
+      });
     } catch (err) {
       console.error(`[runner-service] failed to start: ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 1;

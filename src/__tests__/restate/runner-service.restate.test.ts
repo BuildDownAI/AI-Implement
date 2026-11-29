@@ -69,7 +69,6 @@ import {
 const require = createRequire(import.meta.url);
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 const RUNNER_HOST = "127.0.0.1";
-const RUNNER_PROCESS_URI = `http://${RUNNER_HOST}:${RUNNER_SERVICE_PORT}`;
 /** The server under test runs with two-second invoker timeouts (startVariants below). */
 const SERVER_INACTIVITY_TIMEOUT_MS = 2_000;
 
@@ -1043,6 +1042,8 @@ describe("runner-service process entry (AII-2034)", () => {
   let buildDir: string;
   let entry: string;
   let child: ChildProcess | undefined;
+  let sentinel: http2.Http2Server | undefined;
+  let productionPortRequests = 0;
 
   beforeAll(async () => {
     // Inside the repo so the compiled entry resolves `@restatedev/*` from the repo's node_modules.
@@ -1054,16 +1055,24 @@ describe("runner-service process entry (AII-2034)", () => {
       env: { ...process.env, NODE_DISABLE_COMPILE_CACHE: "1" },
     });
     entry = path.join(buildDir, "runner-service.js");
+    const listener = http2.createServer();
+    listener.on("stream", stream => { productionPortRequests++; stream.respond({ ":status": 500 }); stream.end(); });
+    await new Promise<void>((resolve, reject) => {
+      listener.once("error", (err: NodeJS.ErrnoException) => err.code === "EADDRINUSE" ? resolve() : reject(err));
+      listener.listen(RUNNER_SERVICE_PORT, "::", () => { sentinel = listener; resolve(); });
+    });
   }, 120_000);
 
   afterAll(async () => {
+    if (sentinel) await new Promise<void>(resolve => sentinel!.close(() => resolve()));
+    expect(productionPortRequests).toBe(0);
     await rm(buildDir, { recursive: true, force: true });
   });
 
   afterEach(async () => {
     const proc = child;
     child = undefined;
-    if (proc && proc.exitCode === null) {
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
       proc.kill("SIGTERM");
       await new Promise<void>((resolve) => proc.once("exit", () => resolve()));
     }
@@ -1080,12 +1089,13 @@ describe("runner-service process entry (AII-2034)", () => {
       // signed ingress call still executes the real handler and returns its failure.
       AI_IMPLEMENT_RUN_CONFIG: "not-a-valid-envelope",
       NODE_DISABLE_COMPILE_CACHE: "1",
+      NODE_ENV: "test",
       ...extra,
     };
   }
 
-  async function startEntry(runId: string, identityKey: string): Promise<ChildProcess> {
-    const proc = spawn(process.execPath, [entry], {
+  async function startEntry(runId: string, identityKey: string): Promise<{ proc: ChildProcess; port: number }> {
+    const proc = spawn(process.execPath, [entry, "--test-port=0"], {
       env: childEnv({ [RUNNER_ID_ENV]: runId, [RUNNER_IDENTITY_KEY_ENV]: identityKey }),
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -1103,7 +1113,10 @@ describe("runner-service process entry (AII-2034)", () => {
       { label: "the runner process entry to listen", timeoutMs: 15_000 },
     );
     if (proc.exitCode !== null) throw new Error(`runner entry exited during startup: ${output}`);
-    return proc;
+    const port = Number(output.match(/listening on :::(\d+)/)?.[1]);
+    expect(port).toBeGreaterThan(0);
+    expect(port).not.toBe(RUNNER_SERVICE_PORT);
+    return { proc, port };
   }
 
   it.each(VARIANTS)("serves a signed run through ingress on 127.0.0.1 and signed discovery on ::1 (%s)", async (label) => {
@@ -1112,8 +1125,8 @@ describe("runner-service process entry (AII-2034)", () => {
     if (!identityKey) throw new Error("the variant was not started with requestIdentity");
     const runId = randomUUID();
     const service = runnerServiceName(runId);
-    const proc = await startEntry(runId, identityKey);
-    const id = await registerDeployment(env, RUNNER_PROCESS_URI, [service], "the spawned runner deployment");
+    const { proc, port } = await startEntry(runId, identityKey);
+    const id = await registerDeployment(env, `http://${RUNNER_HOST}:${port}`, [service], "the spawned runner deployment");
     deployments.push({ env, id });
 
     // The ingress call is the product path: the Restate server signs with its private
@@ -1132,19 +1145,78 @@ describe("runner-service process entry (AII-2034)", () => {
     expect(proc.exitCode).toBeNull();
     const privatePem = await privateIdentityPem(env);
     for (const host of ["127.0.0.1", "::1"] as const) {
-      expect(await directStatus(RUNNER_SERVICE_PORT, {}, host)).toBe(401);
-      const discovered = await directDiscover(RUNNER_SERVICE_PORT, signedHeaders(env, privatePem, "/discover"), host);
+      expect(await directStatus(port, {}, host)).toBe(401);
+      const discovered = await directDiscover(port, signedHeaders(env, privatePem, "/discover"), host);
       expect(discovered.status, discovered.body).toBe(200);
       expect(JSON.parse(discovered.body)).toMatchObject({ services: expect.arrayContaining([expect.objectContaining({ name: service })]) });
     }
 
     // The listener must also accept a signed run on IPv6. The answer is the real
     // pipeline's failure, so a 401 or a protocol rejection (415) cannot pass it.
-    const ipv6Run = await directInvoke(RUNNER_SERVICE_PORT, service, signedHeaders(env, privatePem, `/invoke/${service}/run`), "::1");
+    const ipv6Run = await directInvoke(port, service, signedHeaders(env, privatePem, `/invoke/${service}/run`), "::1");
     expect(ipv6Run.status, ipv6Run.body).toBe(200);
     expect(ipv6Run.body).toContain("run_config is not valid base64 JSON");
     expect(proc.exitCode).toBeNull();
   }, 60_000);
+
+  it.each(["SIGTERM", "SIGINT"] as const)("diagnoses %s only while pipeline execution is in flight", async signal => {
+    for (const state of ["active", "cancelled", "idle", "settled", "failed"]) {
+      const script = `
+        import { RunnerFlight, installRunnerStopDiagnostics } from ${JSON.stringify(entry)};
+        let active = false;
+        installRunnerStopDiagnostics(() => active);
+        const flight = new RunnerFlight(async () => {
+          if (${JSON.stringify(state)} === "failed") throw new Error("expected failure");
+          if (${JSON.stringify(state)} === "settled") return { exitCode: 0 };
+          await new Promise(() => {});
+          return { exitCode: 0 };
+        }, {}, value => { active = value; });
+        if (${JSON.stringify(state)} !== "idle") flight.start();
+        if (${JSON.stringify(state)} === "cancelled") flight.cancel();
+        // Microtasks settle the immediate success/failure before readiness.
+        await Promise.resolve();
+        await Promise.resolve();
+        console.log("signal-ready");
+        setInterval(() => {}, 1000);
+      `;
+      const proc = spawn(process.execPath, ["--input-type=module", "-e", script], { env: childEnv({}), stdio: "pipe" });
+      child = proc;
+      let output = "";
+      proc.stderr!.on("data", chunk => { output += chunk; });
+      await new Promise<void>((resolve, reject) => {
+        proc.stdout!.on("data", chunk => { if (String(chunk).includes("signal-ready")) resolve(); });
+        proc.once("exit", () => reject(new Error(`child exited before ready: ${output}`)));
+      });
+      const closed = new Promise<NodeJS.Signals | null>(resolve => proc.once("close", (_code, received) => resolve(received)));
+      proc.kill(signal);
+      expect(await closed).toBe(signal);
+      const expected = state === "active" || state === "cancelled";
+      expect(output.split("\n").filter(line => line.includes("run was in flight"))).toEqual(expected
+        ? [`[runner-service] received ${signal} while a pipeline run was in flight`] : []);
+    }
+  });
+
+  it("reports a failed bind without announcing readiness", async () => {
+    const occupied = http2.createServer();
+    await new Promise<void>(resolve => occupied.listen(0, "::", resolve));
+    const port = (occupied.address() as import("node:net").AddressInfo).port;
+    try {
+      const proc = spawn(process.execPath, [entry, `--test-port=${port}`], {
+        env: childEnv({ [RUNNER_ID_ENV]: randomUUID(), [RUNNER_IDENTITY_KEY_ENV]: envs.get("strict")!.identityKey()! }),
+        stdio: "pipe",
+      });
+      child = proc;
+      let output = "";
+      proc.stdout!.on("data", chunk => { output += chunk; });
+      proc.stderr!.on("data", chunk => { output += chunk; });
+      const code = await new Promise<number | null>(resolve => proc.once("close", resolve));
+      expect(code).toBe(1);
+      expect(output).toContain("failed to listen on");
+      expect(output).not.toContain("listening on");
+    } finally {
+      await new Promise<void>(resolve => occupied.close(() => resolve()));
+    }
+  });
 
   it("exits with an error when AI_IMPLEMENT_RUNNER_ID or RESTATE_IDENTITY_KEY is missing", () => {
     const publicKey = envs.get("strict")!.identityKey()!;
