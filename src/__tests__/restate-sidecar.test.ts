@@ -8,6 +8,50 @@ import { getRestateStatus, resetRestateStatus } from "../restate/status.js";
 import { createRestateExitHandler, createRestateRegistrationGate, createMainShutdown, runMainBoot, waitForRestateServing, RESTATE_BOOT_DEADLINE_MS, stopSidecarsConcurrently, onRestateRegistered } from "../index.js";
 import { testDir } from "./helpers/test-dir.js";
 
+import { readFlyMachinesViaAdminQuery, refreshRunnerBackendCache, resetRunnerBackendCache, getFlySessionsConfig, getRunnerBackendSource } from "../orchestrator-settings.js";
+import { fakeFetch } from "./helpers/fake-fetch.js";
+
+describe("RunnerBackend admin query before registration (AII-2152)", () => {
+  afterEach(() => resetRunnerBackendCache());
+
+  it("reads the stored state row without ingress", async () => {
+    const fake = fakeFetch({ "POST /query": { json: { rows: [{ value_utf8: JSON.stringify({ app: "sessions", region: "ord" }) }] } } });
+    await expect(readFlyMachinesViaAdminQuery({ fetchImpl: fake.fetch })).resolves.toEqual({ app: "sessions", region: "ord" });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].url.origin).toBe(RESTATE_ADMIN_BASE_URL);
+    expect(JSON.parse(fake.calls[0].body)).toEqual({
+      query: "SELECT value_utf8 FROM state WHERE service_name = 'RunnerBackend' AND service_key = 'fly-machines' AND key = 'state'",
+    });
+  });
+
+  it("returns null for no row and marks the cache loaded with null fields", async () => {
+    const fake = fakeFetch({ "POST /query": { json: { rows: [] } } });
+    const readFlyMachines = () => readFlyMachinesViaAdminQuery({ fetchImpl: fake.fetch });
+    await expect(readFlyMachines()).resolves.toBeNull();
+    await refreshRunnerBackendCache({ readFlyMachines });
+    expect(getRunnerBackendSource()).toBe("restate");
+    expect(getFlySessionsConfig()).toMatchObject({ app: null, region: null });
+  });
+
+  it.each([
+    ["invalid JSON", { json: { rows: [{ value_utf8: "not JSON" }] } }],
+    ["query error", { status: 503, text: "unavailable" }],
+  ])("throws on %s, retaining the cache and warning once per outage", async (_label, reply) => {
+    const fake = fakeFetch({ "POST /query": reply });
+    const readFlyMachines = () => readFlyMachinesViaAdminQuery({ fetchImpl: fake.fetch });
+    await expect(readFlyMachines()).rejects.toThrow();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await refreshRunnerBackendCache({ readFlyMachines: async () => ({ app: "last-app", region: "last-region" }) });
+    await refreshRunnerBackendCache({ readFlyMachines });
+    await refreshRunnerBackendCache({ readFlyMachines });
+    expect(getFlySessionsConfig()).toMatchObject({ app: "last-app", region: "last-region" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    await refreshRunnerBackendCache({ readFlyMachines: async () => null });
+    await refreshRunnerBackendCache({ readFlyMachines });
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Helpers — mirrors src/__tests__/kg-sidecar.test.ts
 // ---------------------------------------------------------------------------

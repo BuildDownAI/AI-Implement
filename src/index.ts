@@ -111,7 +111,7 @@ import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
 import { getStepRecord, getStepsByJobId, initStepLogTable } from "./step-log.js";
-import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache } from "./orchestrator-settings.js";
+import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache, readFlyMachinesViaAdminQuery } from "./orchestrator-settings.js";
 import { seedSettingsFromEnv } from "./seed-once-settings.js";
 import { handleRunnerReviewPublication, createReviewPublicationIngressClient, handleRunnerPlanningContext, handleRunnerProgress, handleRunnerCycleSummary, handleRunnerResult, resubmitPendingGapFillReviews, ReviewFixIntakeUnavailableError, handleRunnerActivity, handleKgTrackerDataRequest, handleKgScopeRequest, planningDispatchBlockReason } from "./runner-callback.js";
 import { CYCLE_SUMMARY_MAX_BYTES } from "./pipeline/cycle-summary.js";
@@ -5687,7 +5687,7 @@ async function main(): Promise<void> {
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
     startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
     registerRestateEndpoint,
-    refreshCache: refreshRunnerBackendCache,
+    refreshCache: () => refreshRunnerBackendCache({ readFlyMachines: readFlyMachinesViaAdminQuery }),
     cacheLoaded: () => getRunnerBackendSource() === "restate",
     onRegistered: async () => {
       // Boot settles as serving only once this hook returns, and the first poll waits for that.
