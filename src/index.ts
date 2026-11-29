@@ -5197,15 +5197,17 @@ const RESTATE_REGISTRATION_RETRY_MS = 60_000;
  * own either way.
  *
  * The Fly sessions cache loads as soon as the endpoint is up and before the first
- * registration attempt. That read goes through the ingress, which still serves while
- * registration is `declined-conflict`: "answers a RunnerBackend read through the ingress
- * while registration is declined-conflict" in
+ * registration attempt. That early read calls `readFlyMachinesViaAdminQuery`, which reads
+ * the stored `RunnerBackend/fly-machines` state without starting an invocation, so it can
+ * work while registration is `declined-conflict`. "reads RunnerBackend state through the
+ * admin query while registration is declined-conflict" in
  * src/__tests__/restate/endpoint.restate.test.ts proves it against the pinned 1.7.10
  * runtime, holding a workflow on a durable promise that stays non-completed across the
- * read. So an invocation resumed after a restart can classify its machine instead of
- * reading an empty cache until its deadline. A conflict tick repeats the refresh before
- * retrying registration, only until the cache loads; dispatch and the poll loop still wait
- * for registration and its hook.
+ * read and asserting the `RunnerBackend` invocation count is unchanged. So an invocation
+ * resumed after a restart can classify its machine instead of reading an empty cache until
+ * its deadline. A conflict tick repeats the refresh before retrying registration, only
+ * until the cache loads; dispatch and the poll loop still wait for registration and its
+ * hook.
  */
 export function createRestateRegistrationGate(
   isShuttingDown: () => boolean,
