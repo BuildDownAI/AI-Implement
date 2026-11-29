@@ -23,6 +23,7 @@ import { resetRestateStatus, setRestateStatus } from "../../restate/status.js";
 import { systemCaller } from "../../mcp-identity.js";
 import * as dedup from "../../dedup.js";
 import { initSettingsTable } from "../../runner-mode.js";
+import { readFlyMachinesViaAdminQuery } from "../../orchestrator-settings.js";
 import { runnerBackend } from "../../restate/runner-backend.js";
 import { startBinaryEnvironment, type BinaryEnvironment } from "./binary-environment.js";
 import { callObject, callService, callWorkflow, eventually, killInvocation, queryInvocations } from "./harness.js";
@@ -267,7 +268,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
   );
 });
 
-describe("RunnerBackend ingress reads during declined registration (AII-2150)", () => {
+describe("RunnerBackend reads during declined registration (AII-2150, AII-2152)", () => {
   // A workflow parked on a durable promise with nothing that releases it on a timer. The
   // scenario kills it in `finally`, so the invocation is still non-completed when the ingress
   // read answers — the property the boot fix depends on, not an elapsed-time race. A `ctx.sleep`
@@ -343,6 +344,60 @@ describe("RunnerBackend ingress reads during declined registration (AII-2150)", 
       await expect(
         callObject(ingressBaseUrl, "RunnerBackend", "fly-machines", "get", undefined),
       ).resolves.toEqual({ app: "proof-app", region: "proof-region" });
+
+      // The read answered while the hold was still not completed — this is the shape of the
+      // orchestrator's restart: an invocation wait that registration does not release.
+      const afterRead = await queryInvocations(adminBaseUrl, `id = '${heldId}'`);
+      expect(afterRead).toHaveLength(1);
+      expect(afterRead[0].status).not.toBe("completed");
+    } finally {
+      if (heldId !== null) {
+        await killInvocation(adminBaseUrl, heldId);
+        await eventually(
+          () => queryInvocations(adminBaseUrl, `id = '${heldId}'`),
+          (rows) => rows.length === 1 && rows[0].status === "completed",
+          { label: "the killed hold invocation to reach a terminal state" },
+        );
+      }
+      await inFlight.catch(() => undefined);
+    }
+  }, 60_000);
+
+  it("reads RunnerBackend state through the admin query while registration is declined-conflict", async () => {
+    changedHandler = createEndpointHandler({ services: [holdProbe, runnerBackend] });
+    expect(["registered-no-force", "registered-drained-force"]).toContain((await register({ adminBaseUrl })).outcome);
+    await callObject(ingressBaseUrl, "RunnerBackend", "fly-machines", "seed", {
+      app: "proof-app",
+      region: "proof-region",
+    });
+
+    const { host, port } = restateBindAddress();
+    const oldUri = `http://${host}:${port}`;
+    const key = randomUUID();
+    const holdWhere = `target_service_name = '${holdProbe.name}' AND target_service_key = '${key}' AND target_handler_name = 'run'`;
+    const inFlight = callWorkflow<string>(ingressBaseUrl, holdProbe.name, key, "run", {});
+    void inFlight.catch(() => undefined);
+    let heldId: string | null = null;
+    try {
+      // Observe the invocation at its durable-promise wait before registration is touched: no
+      // timer can end it, so every later assertion runs while the hold is genuinely active.
+      const held = await eventually(
+        () => queryInvocations(adminBaseUrl, holdWhere),
+        (rows) => rows.length === 1 && (rows[0].status === "running" || rows[0].status === "suspended"),
+        { label: "the hold invocation to reach its durable-promise wait" },
+      );
+      heldId = String(held[0].id);
+      expect(await queryNonCompletedInvocations(fetch, adminBaseUrl, oldUri)).toBeGreaterThan(0);
+
+      changedHandler = createEndpointHandler({ services: [holdProbe, newProbe, runnerBackend] });
+      expect((await register({ adminBaseUrl })).outcome).toBe("declined-conflict");
+
+      const before = await queryInvocations(adminBaseUrl, "target_service_name = 'RunnerBackend'");
+      await expect(
+        readFlyMachinesViaAdminQuery({ adminBaseUrl }),
+      ).resolves.toEqual({ app: "proof-app", region: "proof-region" });
+
+      expect(await queryInvocations(adminBaseUrl, "target_service_name = 'RunnerBackend'")).toHaveLength(before.length);
 
       // The read answered while the hold was still not completed — this is the shape of the
       // orchestrator's restart: an invocation wait that registration does not release.

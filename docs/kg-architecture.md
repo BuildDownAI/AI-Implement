@@ -444,6 +444,12 @@ real (non-dry-run) refresh carries `lastRefresh.partTable` and a part-naming `de
 `get_kg_status` (AII-638) — only a real success omits `guardVerdict`/`partTable`, since it reports a
 snapshot commit instead.
 
+The dry run tests the PR's `snapshot/` data. It uses the PR's `sources.yml` only when the orchestrator
+has no stored sources document; when one is stored, the scope step replaces the workspace file. It
+does not test the PR's code (`kg_ingest/`, `kg_query/`, or `ontology/`): in customer mode the ingest
+step supplies those from the runner image. A custom image without `/opt/kg-base` falls back to the
+repository's code, but that case does not restore the check.
+
 **Redeploy remains the path for code, not data** — a change that touches the sidecar's code rather
 than its data ships by deploy, and the image build reads whatever snapshot is on the KG repo's default
 branch at that moment (the rail keeps it current):
@@ -464,11 +470,11 @@ reloadable on its own; here it rides a release, so the release has to be sequenc
 
 ### PR check (AII-633)
 
-A PR that touches `kg_ingest/**`, `sources.yml`, `ontology/**`, or `snapshot/**` on the bound KG
-source repo (`kg.sourceRepo` in the `get_project_binding` answer), or whose head branch matches
-`kg-upstream/*` or `sync/upstream-*` (an upstream merge, guard-relevant regardless of which files it
-happens to touch), gets the same dry run described above run against the PR's head instead of the
-default branch: the webhook (`opened` / `synchronize`) dispatches
+A PR that touches `sources.yml` or `snapshot/**` on the bound KG source repo (`kg.sourceRepo` in the
+`get_project_binding` answer), or whose head branch matches `kg-upstream/*` or `sync/upstream-*` (an
+upstream merge, guard-relevant regardless of which files it happens to touch), gets the same dry run
+described above run against the PR's head instead of the default branch: the webhook (`opened` /
+`synchronize`) dispatches
 `trigger({ dryRun: true, ref: <head branch>, report })`, which runs `kg-snapshot-push`'s guards
 without committing or pushing.
 
@@ -481,8 +487,8 @@ changes get their dry run one step later, on the source repo's upstream-merge PR
 dispatch ends the run `dispatch_rejected` with `dispatch was rejected: <reason>`, and that text
 reaches the sticky comment and the commit status description.
 
-A PR that changes nothing guard-relevant — docs, an unrelated code path — gets no dispatch at
-all.
+A PR that changes nothing guard-relevant — docs, or code such as `kg_ingest/` or `ontology/` — gets no
+dispatch at all.
 
 The verdict always lands as a sticky PR comment headed `## kg-refresh dry-run — <sha>`, updated in
 place (not duplicated) on every subsequent push, carrying the per-part line-count table

@@ -111,7 +111,7 @@ import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
 import { getStepRecord, getStepsByJobId, initStepLogTable } from "./step-log.js";
-import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache } from "./orchestrator-settings.js";
+import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache, readFlyMachinesViaAdminQuery } from "./orchestrator-settings.js";
 import { seedSettingsFromEnv } from "./seed-once-settings.js";
 import { handleRunnerReviewPublication, createReviewPublicationIngressClient, handleRunnerPlanningContext, handleRunnerProgress, handleRunnerCycleSummary, handleRunnerResult, resubmitPendingGapFillReviews, ReviewFixIntakeUnavailableError, handleRunnerActivity, handleKgTrackerDataRequest, handleKgScopeRequest, planningDispatchBlockReason } from "./runner-callback.js";
 import { CYCLE_SUMMARY_MAX_BYTES } from "./pipeline/cycle-summary.js";
@@ -5197,15 +5197,17 @@ const RESTATE_REGISTRATION_RETRY_MS = 60_000;
  * own either way.
  *
  * The Fly sessions cache loads as soon as the endpoint is up and before the first
- * registration attempt. That read goes through the ingress, which still serves while
- * registration is `declined-conflict`: "answers a RunnerBackend read through the ingress
- * while registration is declined-conflict" in
+ * registration attempt. That early read calls `readFlyMachinesViaAdminQuery`, which reads
+ * the stored `RunnerBackend/fly-machines` state without starting an invocation, so it can
+ * work while registration is `declined-conflict`. "reads RunnerBackend state through the
+ * admin query while registration is declined-conflict" in
  * src/__tests__/restate/endpoint.restate.test.ts proves it against the pinned 1.7.10
  * runtime, holding a workflow on a durable promise that stays non-completed across the
- * read. So an invocation resumed after a restart can classify its machine instead of
- * reading an empty cache until its deadline. A conflict tick repeats the refresh before
- * retrying registration, only until the cache loads; dispatch and the poll loop still wait
- * for registration and its hook.
+ * read and asserting the `RunnerBackend` invocation count is unchanged. So an invocation
+ * resumed after a restart can classify its machine instead of reading an empty cache until
+ * its deadline. A conflict tick repeats the refresh before retrying registration, only
+ * until the cache loads; dispatch and the poll loop still wait for registration and its
+ * hook.
  */
 export function createRestateRegistrationGate(
   isShuttingDown: () => boolean,
@@ -5687,7 +5689,7 @@ async function main(): Promise<void> {
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
     startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
     registerRestateEndpoint,
-    refreshCache: refreshRunnerBackendCache,
+    refreshCache: () => refreshRunnerBackendCache({ readFlyMachines: readFlyMachinesViaAdminQuery }),
     cacheLoaded: () => getRunnerBackendSource() === "restate",
     onRegistered: async () => {
       // Boot settles as serving only once this hook returns, and the first poll waits for that.
