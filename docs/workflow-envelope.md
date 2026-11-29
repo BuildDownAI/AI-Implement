@@ -477,7 +477,8 @@ the unchanged GitHub shape; machine launches remain a later slice.
 
 ### Advisory review-only gap-fills
 
-`reviewOnly: { reviewers: ReviewerSelection[]; expectedHeadSha?: string }` selects a single internal review pass
+`reviewOnly: { reviewers: ReviewerSelection[]; expectedHeadSha?: string; gapAnalysisNotRunReason?: "blank-parent-issue" }`
+selects a single internal review pass
 for an existing `prNumber` with `runnerPhase: "gap-analysis"`. The selection must be
 nonempty. Absent mode preserves the normal implement/fix gap-fill flow. Malformed
 mode fails decoding; it cannot be combined with `reviewFix`.
@@ -488,6 +489,15 @@ reviewers. A mismatch returns a successful skip with `rollupReview.skipReason`
 explaining both heads: no reviewer runs, no PR verdict is posted, and the callback
 files no child or retry. Omitting the field preserves review of the current head.
 The head is still checked again after reading the diff to catch concurrent moves.
+
+`gapAnalysisNotRunReason` is optional and accepts only `"blank-parent-issue"`. The
+orchestrator sets it on a roll-up review when it successfully reads a blank parent
+issue body (null, empty or whitespace) and removes `gap-analysis` from `reviewers`.
+The verdict comment then says
+`gap-analysis: not run (the parent issue has no requirements of its own)` as
+information. It is neither a failed nor an incomplete reviewer, so the roll-up can
+still be `Approved`. A failed tracker read (a throw or a missing issue) leaves
+`gap-analysis` selected and omits the field.
 
 GHA envelope dispatch, Fly and local Docker retain this payload. Legacy per-input
 GHA workflows reject the mode before launch. Roll-up reviews on GHA and Fly launch
@@ -502,7 +512,8 @@ implementation, fixes, preflight, commit/push, and external-review polling.
 
 It posts one advisory PR verdict comment marked `<!-- ai-implement rollup-review -->`,
 including finding severity, file:line and body (or an incomplete-review verdict on
-reviewer failure). The result carries `reviewOnly: true`. Its callback records the
+reviewer failure), plus the informational not-run line when the reason field is set.
+The result carries `reviewOnly: true`. Its callback records the
 terminal dispatch status but writes no findings, dispositions or approval mark and
 never submits `LateExternalReview`. The verdict is not a merge gate.
 

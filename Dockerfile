@@ -138,7 +138,15 @@ RUN if [ -d /app/kg/kg_query ]; then \
 RUN if [ -f /app/kg/requirements.txt ]; then \
         echo "[kg] installing Python dependencies into /app/kg/.venv" \
         && python3 -m venv /app/kg/.venv \
-        && /app/kg/.venv/bin/pip install --no-cache-dir -r /app/kg/requirements.txt; \
+        && for attempt in 1 2 3; do \
+               echo "[kg] pip install attempt ${attempt}/3" \
+               && if /app/kg/.venv/bin/pip install --no-cache-dir --retries 10 --timeout 60 -r /app/kg/requirements.txt; then \
+                      exit 0; \
+                  fi \
+               && [ "$attempt" -lt 3 ] \
+               && sleep 5; \
+           done; \
+        exit 1; \
     else \
         echo "[kg] requirements.txt absent — sidecar will be unavailable at runtime"; \
     fi
