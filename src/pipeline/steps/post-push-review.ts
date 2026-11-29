@@ -142,6 +142,9 @@ const FIX_MAX_TURNS = 45;
 const DEFAULT_MAX_ITERATIONS = 3;
 const GITHUB_CLAUDE_CODE_REVIEW_PROVIDER = "github-claude-code-review";
 const DEFAULT_REVIEW_WAIT_POLL_MS = 5000;
+// `gh pr diff` on a large pull request can exceed Node's 1 MiB spawnSync default.
+// The review step must read the whole diff, so both default gh callers share this bound.
+const GH_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 // November 3–10, 2026: comment p90 6m14s; retrieved check-job p90 6m53s.
 // Ten minutes leaves over three minutes of margin while keeping the wait bounded.
 const DEFAULT_REVIEW_WAIT_TIMEOUT_MS = 600_000;
@@ -2060,7 +2063,7 @@ async function reportChecksPermissionDenied(
 
 export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReviewOutputs> = {
   async run(context, inputs, reporter) {
-    const ghSpawn = inputs.ghSpawn ?? makeDefaultGhSpawn(inputs.workspaceDir);
+    const ghSpawn = inputs.ghSpawn ?? makeDefaultGhSpawn(inputs.workspaceDir, GH_MAX_BUFFER_BYTES);
     const gitSpawn = inputs.gitSpawn ?? makeDefaultGitSpawn(inputs.workspaceDir);
     const maxIterations = inputs.maxIterations ?? DEFAULT_MAX_ITERATIONS;
     const model = inputs.model ?? context.data.model ?? DEFAULT_MODEL;
@@ -3130,7 +3133,7 @@ function rollupReviewBody(verdict: string, feedback: string, findings: ReviewLed
 /** Single advisory pass. No native review, external polling, fix, commit or push. */
 export async function runReviewOnly(context: PipelineContext, workspaceDir: string, reporter: StepReporter, ghSpawn?: (args: string[]) => SpawnResult) {
   // Bound memory explicitly; overflow is an incomplete review, never a partial diff review.
-  const gh = ghSpawn ?? makeDefaultGhSpawn(workspaceDir, 64 * 1024 * 1024);
+  const gh = ghSpawn ?? makeDefaultGhSpawn(workspaceDir, GH_MAX_BUFFER_BYTES);
   const prNumber = context.data.prNumber!;
   let reviewedHead = "";
   let findings: ReviewLedgerFinding[] = [];

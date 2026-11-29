@@ -364,3 +364,68 @@ describe("review-only pipeline integration", () => {
     }
   });
 });
+
+// AII-2157: `gh pr diff` on a large PR exceeds Node's 1 MiB spawnSync default.
+// Both default gh callers must pass the shared 64 MiB buffer bound through to spawnSync.
+describe("gh diff buffer limit", () => {
+  const GH_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+  const diffOptions = (spawn: ReturnType<typeof vi.mocked<typeof childProcess.spawnSync>>, command: string, action: string) => {
+    const call = spawn.mock.calls.find(([cmd, args]) => cmd === command && (args as string[])[0] === "pr" && (args as string[])[1] === action);
+    expect(call, `missing ${command} pr ${action}`).toBeDefined();
+    return (call![2] as childProcess.SpawnSyncOptions).maxBuffer;
+  };
+  const reviewerDefinitions = new Map([["code-review", {
+    id: "code-review",
+    buildPrompt: () => "Review the diff",
+    outputSchema: { type: "object" as const },
+  }]]);
+
+  it("passes 64 MiB to spawnSync when the post-push review step reads the diff", async () => {
+    const workspaceDir = testDir("post-push-buffer");
+    const realSpawn = (await vi.importActual<typeof import("node:child_process")>("node:child_process")).spawnSync;
+    const spawn = vi.mocked(childProcess.spawnSync).mockClear().mockImplementation(((command: string, args: string[]) => {
+      if (command === "git") return { status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") };
+      if (args[0] === "pr" && args[1] === "diff") return { status: 0, stdout: Buffer.from(diff), stderr: Buffer.from("") };
+      return { status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") };
+    }) as typeof childProcess.spawnSync);
+    try {
+      const invoke = vi.fn(async () => ({ stdout: "", exitCode: 1, tokensUsed: 0, errorMessage: "reviewer unavailable" }));
+      const ctx = makeContext({ issueId: "filesystem:buffer", workspaceDir, prNumber: "42" }, { invoke });
+      await postPushReviewStep.run(ctx, {
+        prNumber: "42",
+        workspaceDir,
+        maxIterations: 1,
+        reviewers: [{ id: "code-review", gates: true }],
+        trustedReviewerDefinitions: reviewerDefinitions,
+        gitSpawn: () => ({ stdout: "", exitCode: 0 }),
+        sleep: async () => undefined,
+      }, new NoopStepReporter());
+      expect(diffOptions(spawn, "gh", "diff")).toBe(GH_MAX_BUFFER_BYTES);
+    } finally {
+      spawn.mockImplementation(realSpawn);
+    }
+  });
+
+  it("passes the same 64 MiB limit to spawnSync from runReviewOnly", async () => {
+    const realSpawn = (await vi.importActual<typeof import("node:child_process")>("node:child_process")).spawnSync;
+    const spawn = vi.mocked(childProcess.spawnSync).mockClear().mockImplementation(((command: string, args: string[]) => {
+      if (command !== "gh") throw new Error(`Unexpected command: ${command}`);
+      if (args[0] === "pr" && args[1] === "diff") return { status: 0, stdout: Buffer.from(diff), stderr: Buffer.from("") };
+      if (args[0] === "pr" && args[1] === "view") return { status: 0, stdout: Buffer.from("a".repeat(40)), stderr: Buffer.from("") };
+      return { status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") };
+    }) as typeof childProcess.spawnSync);
+    try {
+      const invoke = vi.fn(async () => ({ stdout: "", exitCode: 0, tokensUsed: 1,
+        terminalStatus: { subtype: "success", isError: false }, structuredOutput: {
+          approved: true, findings: [], summary: "Reviewed",
+          checks: [{ check: "Contract", result: "passed", evidence: "earlier.ts" }],
+        } }));
+      const ctx = makeContext({ prNumber: "42", reviewOnly: { reviewers: [{ id: "code-review", gates: true }] },
+        trustedReviewerDefinitions: reviewerDefinitions }, { invoke });
+      await runReviewOnly(ctx, "/unused", new NoopStepReporter());
+      expect(diffOptions(spawn, "gh", "diff")).toBe(GH_MAX_BUFFER_BYTES);
+    } finally {
+      spawn.mockImplementation(realSpawn);
+    }
+  });
+});
