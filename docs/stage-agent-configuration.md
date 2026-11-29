@@ -137,3 +137,71 @@ Recover by setting the project to legacy, or by merging the workflow sync pull r
 and removing the park.
 
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider at `https://openrouter.ai/api/v1`, using the selected key in `OPENROUTER_API_KEY`.
+
+### Codex model catalog for OpenRouter
+
+`session/codex-model-catalog.json` supplies metadata for
+`deepseek/deepseek-v4.1-flash-1017`, using the exact model name sent to OpenRouter.
+Only matching OpenRouter `codex exec` runs receive `-c model_catalog_json="..."`.
+OpenAI, ChatGPT plan, unmatched models, and the restricted planning/review
+app-server retain their existing arguments. The catalog replaces Codex's built-in
+list, so it must never be attached globally.
+
+The executor checks `/opt/ai-implement/codex-model-catalog.json` first, then
+`session/codex-model-catalog.json` relative to the installed module's package root
+(in both source and compiled layouts), independently of the target workspace.
+`Dockerfile.session` copies `session/` to `/opt/ai-implement/`, covering GitHub
+Actions, Fly, and local Docker. Missing or unreadable catalogs are optional: the
+run continues without the catalog argument. No setting or environment variable
+is needed; credentials remain in the existing provider environment.
+
+To add a model, start with a complete entry from the pinned binary's
+`codex debug models --bundled`, then change only metadata published by the model
+vendor and set `slug` to the exact OpenRouter name. This entry started from
+0.159.2's first bundled entry (`gpt-6-astra`); vendor values come from
+[DeepSeek's Codex integration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex.md),
+retrieved 2026-11-29. The current publication calls its Flash entry
+`deepseek-flash`; this catalog maps that metadata to the requested OpenRouter
+slug. Fields absent from DeepSeek's publication retain their bundled values.
+The published `minimal_client_version` is ignored by 0.159.2. Keep
+`use_responses_lite: false` and `tool_mode: null`.
+
+The pinned parser rejects omission of both `base_instructions` and
+`model_messages.instructions_template`. An empty
+`base_instructions` string is accepted, so this file uses that placeholder and
+omits both long published instruction texts.
+Do not remove required fields based on a newer schema. Re-run the loopback proof
+after editing the catalog or upgrading Codex:
+
+```bash
+CODEX_PINNED_PROOF=required npx vitest run src/__tests__/codex-executor.test.ts
+```
+
+The 2026-11-29 proof used real Codex 0.159.2 requests to a synthetic loopback
+Responses provider, with generated executor arguments (only the provider URL was
+redirected and the temporary non-repository check disabled). Recorded request
+fields with the catalog included:
+
+```json
+{
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "reasoning": { "effort": "high" },
+  "tools": [
+    { "type": "custom", "name": "apply_patch" },
+    { "type": "function", "name": "exec_command" }
+  ]
+}
+```
+
+This excerpt omits other tools and request fields. The proof asserts that
+`instructions` is absent: the empty base-instructions placeholder does not
+propagate text to the request. The pipeline prompt still arrives as user input.
+Compared with the same argv without the catalog, `default_reasoning_level`
+supplied high effort and `apply_patch_tool_type` enabled freeform patching;
+the control request had neither reasoning effort nor `apply_patch`.
+Despite `shell_type: "shell_command"`, the exec request still advertised
+`exec_command`. Context size is accepted metadata, but this short request does
+not prove compaction behavior or performance. Other published fields are not
+individually isolated by this proof. The operator should compare the DeepSeek
+row in `get_fleet_report.abTest` after deployment for runtime, calls per run, and
+first-pass rate.
