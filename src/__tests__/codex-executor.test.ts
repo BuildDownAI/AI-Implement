@@ -1,11 +1,13 @@
 import { parse as parseToml } from "smol-toml";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { execFileSync, type spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn as realSpawn, execFileSync, type spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
+import { codexModelCatalogArgs, CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
 import { buildModelInvocationEnv, ModelAuthClientError, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { READ_ONLY_TOOL_PARAMS } from "../pipeline/steps/read-only-tools.js";
@@ -176,7 +178,7 @@ describe("CodexExecutor result contract", () => {
     let config: string | undefined;
     const run = vi.fn<CodexProtocolDriver["run"]>(async (input) => {
       expect(input.modelProvider).toBe("openrouter");
-      expect(input.model).toBe("openai/example");
+      expect(input.model).toBe("deepseek/deepseek-v4.1-flash-1017");
       config = readFileSync(join(log[0].env.CODEX_HOME, "config.toml"), "utf8");
       return {
         result: { stdout: "done", stderr: "", exitCode: 0, tokensUsed: 0,
@@ -188,7 +190,7 @@ describe("CodexExecutor result contract", () => {
       auth: { invoke: async (_id, cb) => cb({ ...selected, codexProvider: "openrouter", env: { ...selected.env, CODEX_API_KEY: "synthetic-collision", OPENAI_BASE_URL: "http://127.0.0.1:8080/v1" } }) },
       ...(agentStage !== "implementation" ? { protocolDriver: { policy: agentStage, run } } : {}),
     });
-    const result = await executor.invoke({ ...base, model: "openai/example", agentStage });
+    const result = await executor.invoke({ ...base, model: "deepseek/deepseek-v4.1-flash-1017", agentStage });
     expect(result.terminalStatus?.isError).toBe(false);
     const args = log[0].args;
     const policyArg = args.find((arg) => arg.startsWith("shell_environment_policy.exclude="));
@@ -211,10 +213,12 @@ describe("CodexExecutor result contract", () => {
     ]) expect(args).toContain(pair);
     expect(args.join(" ")).not.toMatch(/openai_api_key|chatgpt_plan|openai_base_url/);
     expect(args.join(" ")).not.toContain(SYNTHETIC_KEY);
-    expect(args.join(" ")).toContain("openai/example");
+    expect(args.join(" ")).toContain("deepseek/deepseek-v4.1-flash-1017");
+    expect(args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(agentStage === "implementation");
     if (agentStage !== "implementation") {
+      expect(config).not.toContain("model_catalog_json");
       expect(parseToml(config!)).toMatchObject({
-        model: "openai/example",
+        model: "deepseek/deepseek-v4.1-flash-1017",
         model_provider: "openrouter",
         model_providers: { openrouter: {
           name: "OpenRouter", base_url: "https://openrouter.ai/api/v1",
@@ -1934,5 +1938,85 @@ describe("ephemeral full access (AII-1437)", () => {
       expect(out.failure?.code).toBe("CODEX_CONFIG_REJECTED");
       expect(log).toHaveLength(1);
     });
+  });
+});
+
+const deepseekModel = "deepseek/deepseek-v4.1-flash-1017";
+describe("OpenRouter model catalog", () => {
+  it.each([undefined, "chatgpt-plan", "openrouter"] as const)("keeps unmatched provider/model behavior: %s", async (provider) => {
+    for (const model of [deepseekModel, "unknown/model"]) {
+      const { executor, log } = make([{ stdout: message("done") }], {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: provider, strippedKeys: [], env: {} }) },
+      });
+      await executor.invoke({ ...base, model });
+      expect(log[0].args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(provider === "openrouter" && model === deepseekModel);
+    }
+  });
+
+  it("resolves packaged and local assets independently of workspace and tolerates missing assets", () => {
+    const local = join(import.meta.dirname, "../../session/codex-model-catalog.json");
+    const packaged = join(testDir("catalog-package"), "codex-model-catalog.json");
+    writeFileSync(packaged, readFileSync(local));
+    expect(codexModelCatalogArgs(deepseekModel, [packaged, local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(packaged)}`]);
+    expect(codexModelCatalogArgs(deepseekModel, ["/missing/catalog", local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(local)}`]);
+    expect(codexModelCatalogArgs(deepseekModel, ["/missing/catalog"])).toEqual([]);
+    expect(readFileSync(local, "utf8")).not.toContain(SYNTHETIC_KEY);
+  });
+});
+
+const pinnedVersion = (() => {
+  try { return execFileSync("codex", ["--version"], { encoding: "utf8" }).trim(); } catch { return ""; }
+})();
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned exec catalog proof", () => {
+  it("accepts generated argv and records the real Responses request", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const bodies: Record<string, any>[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        bodies.push(JSON.parse(body));
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const events = [
+          { type: "response.created", response: { id: "resp_proof" } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_proof", content: [{ type: "output_text", text: "done" }] } },
+          { type: "response.completed", response: { id: "resp_proof", usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+        ];
+        res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { executor, log } = make([{ stdout: message("done") }], {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: {} }) },
+      });
+      await executor.invoke({ ...base, model: deepseekModel });
+      const args = [...log[0].args];
+      args.splice(args.length - 1, 0, "--skip-git-repo-check", "-c", `model_providers.openrouter.base_url="http://127.0.0.1:${(server.address() as AddressInfo).port}/v1"`);
+      for (const withCatalog of [true, false]) {
+        const runArgs = withCatalog ? args : args.filter((arg, index) => !arg.startsWith("model_catalog_json=") && !(arg === "-c" && args[index + 1]?.startsWith("model_catalog_json=")));
+        const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+          const child = realSpawn("codex", runArgs, { cwd: workspace, env: { PATH: process.env.PATH, HOME: testDir("proof-user"), CODEX_HOME: testDir("proof-codex"), OPENROUTER_API_KEY: SYNTHETIC_KEY } });
+          let stderr = "";
+          child.stdout.resume();
+          child.stderr.on("data", (chunk) => { stderr += chunk; });
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, stderr }));
+          child.stdin.end("Reply done without using tools.");
+        });
+        if (withCatalog) expect(result.stderr).not.toContain("Defaulting to fallback metadata");
+        expect(result.code, result.stderr).toBe(0);
+      }
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0].reasoning.effort).toBe("high");
+      expect(bodies[0].tools).toEqual(expect.arrayContaining([expect.objectContaining({ type: "custom", name: "apply_patch" })]));
+      expect(bodies[0].tools.some((tool: { name?: string }) => tool.name === "exec_command")).toBe(true);
+      expect(bodies[0].instructions).toBeUndefined();
+      expect(bodies[1].reasoning?.effort).toBeUndefined();
+      expect(bodies[1].tools.some((tool: { name?: string }) => tool.name === "apply_patch")).toBe(false);
+      console.info("[catalog-proof] real request fields", JSON.stringify(bodies.map((body) => ({ model: body.model, reasoning: body.reasoning, text: body.text, tools: body.tools.map((tool: { type: string; name?: string }) => ({ type: tool.type, name: tool.name })), instructionsLength: body.instructions?.length }))));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { checkFullAccessAdmission, CodexFullAccessRefusedError, type FullAccessAdmissionReport } from "./full-access-admission.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import type { InvokeParams, LLMExecutor, LLMResult, RunTelemetry } from "./types.js";
@@ -70,6 +71,24 @@ export const openrouterProviderArgs = (): string[] => {
     `${t}.supports_websockets=false`,
   ].flatMap((pair) => ["-c", pair]);
 };
+
+/** Trusted runner assets only: never resolve catalogs relative to the target repository. */
+export function codexModelCatalogArgs(model: string, paths = [
+  "/opt/ai-implement/codex-model-catalog.json",
+  fileURLToPath(new URL("../../session/codex-model-catalog.json", import.meta.url)),
+]): string[] {
+  for (const path of paths) {
+    try {
+      const catalog = JSON.parse(readFileSync(path, "utf8")) as { models?: { slug: string }[] };
+      if (catalog.models?.some((entry) => entry.slug === model)) {
+        return ["-c", `model_catalog_json=${JSON.stringify(path)}`];
+      }
+    } catch {
+      // Older runner images can omit this optional asset; retain Codex's existing fallback.
+    }
+  }
+  return [];
+}
 
 /** App-server only: an OpenAI invocation with an API key needs the provider that reads it. */
 const usesApiKeyProvider = (provider: CodexProviderKind | undefined, env: Record<string, string>): boolean =>
@@ -675,6 +694,7 @@ export class CodexExecutor implements LLMExecutor {
       "--model",
       params.model,
       ...(provider === "openrouter" ? openrouterProviderArgs() : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
+      ...(provider === "openrouter" ? codexModelCatalogArgs(params.model) : []),
       ...shellEnvPolicyArgs(),
       ...(baseUrl && provider === undefined ? ["-c", `openai_base_url=${JSON.stringify(baseUrl)}`] : []),
       ...(resumeThreadId ? this.resumeSandboxArgs(params) : this.sandboxArgs(params)),
