@@ -1,7 +1,7 @@
 // src/orchestrator-settings.ts
 import * as restateClients from "@restatedev/restate-sdk-clients";
 import { getDb } from "./dedup.js";
-import { RESTATE_INGRESS_BASE_URL } from "./restate/server.js";
+import { RESTATE_ADMIN_BASE_URL, RESTATE_INGRESS_BASE_URL } from "./restate/server.js";
 import type { RunnerBackendDefinition } from "./restate/runner-backend.js";
 import { DEFAULT_RETRY_POLICY, normalizeRetryPolicy, type RetryPolicy } from "./pipeline/retry-backoff.js";
 
@@ -135,6 +135,20 @@ const RUNNER_BACKEND_SEED_TIMEOUT_MS = 3_000;
 export interface RunnerBackendCacheDeps {
   /** Reads `RunnerBackend/fly-machines`; null when the object holds nothing. Throws when Restate is unreachable. */
   readFlyMachines?: () => Promise<{ app?: string | null; region?: string | null } | null>;
+}
+
+/** Reads stored state without starting an invocation, including before registration (AII-2152). */
+export async function readFlyMachinesViaAdminQuery(
+  deps: { fetchImpl?: typeof fetch; adminBaseUrl?: string } = {},
+): Promise<{ app?: string | null; region?: string | null } | null> {
+  // Endpoint services import settings too; defer loading them until this read to avoid a boot cycle.
+  const { runIntrospectionQuery } = await import("./restate/endpoint.js");
+  const rows = await runIntrospectionQuery(
+    deps.fetchImpl ?? fetch,
+    deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL,
+    "SELECT value_utf8 FROM state WHERE service_name = 'RunnerBackend' AND service_key = 'fly-machines' AND key = 'state'",
+  );
+  return rows.length === 0 ? null : JSON.parse(String(rows[0].value_utf8));
 }
 
 async function readFlyMachinesViaIngress(): Promise<{ app?: string | null; region?: string | null } | null> {
