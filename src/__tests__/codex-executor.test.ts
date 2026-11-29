@@ -7,11 +7,11 @@ import { PassThrough } from "node:stream";
 import { spawn as realSpawn, execFileSync, type spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { codexModelCatalogArgs, CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
+import { codexModelCatalogArgs, CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, openrouterProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
 import { buildModelInvocationEnv, ModelAuthClientError, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { READ_ONLY_TOOL_PARAMS } from "../pipeline/steps/read-only-tools.js";
-import type { CodexProtocolDriver, CodexTransportResult, CodexTransportRunInput } from "../pipeline/codex-planning-adapter.js";
+import { createCodexPlanningDriver, type CodexProtocolDriver, type CodexTransportResult, type CodexTransportRunInput } from "../pipeline/codex-planning-adapter.js";
 import type { InvokeParams } from "../pipeline/types.js";
 import { testDir, testTempRoot } from "./helpers/test-dir.js";
 
@@ -1964,9 +1964,376 @@ describe("OpenRouter model catalog", () => {
   });
 });
 
+const SESSION_ID = "run-session-11111111-1111-4111-8111-111111111111";
+
+const sessionOkDriver = (): CodexTransportResult => ({
+  result: {
+    stdout: "ok", stderr: "", exitCode: 0, tokensUsed: 0,
+    terminalStatus: { subtype: "success", isError: false }, signal: null,
+  },
+  sawUnsafe: false,
+  stopReason: null,
+});
+
+describe("OpenRouter sticky-routing session header (AII-2159)", () => {
+  const headers = (config: string): Record<string, string> => {
+    const parsed = parseToml(config) as { model_providers?: Record<string, { http_headers?: Record<string, string> }> };
+    return parsed.model_providers?.openrouter?.http_headers ?? {};
+  };
+  const selectedFor = (provider: "openrouter" | "chatgpt-plan" | undefined) => ({
+    invoke: async <T>(_id: string, cb: (i: ModelInvocation) => Promise<T>): Promise<T> =>
+      cb({
+        codexProvider: provider,
+        strippedKeys: [],
+        env: {
+          PATH: "/usr/bin",
+          ...(provider === "openrouter"
+            ? { OPENROUTER_API_KEY: SYNTHETIC_KEY }
+            : provider === "chatgpt-plan"
+              ? { CHATGPT_PLAN_ACCESS_TOKEN: "synthetic-plan-token-0000" }
+              : { CODEX_API_KEY: SYNTHETIC_KEY }),
+        },
+      }),
+  });
+  it("exec: one header for two invocations of one run, and no provider.order", async () => {
+    const { executor, log } = make([{ stdout: message("done") }, { stdout: message("done") }], {
+      auth: selectedFor("openrouter"),
+      openrouterSessionId: SESSION_ID,
+    });
+    const call = { ...base, model: deepseekModel, agentStage: "implementation" as const };
+    await executor.invoke(call);
+    await executor.invoke(call);
+    expect(log).toHaveLength(2);
+    for (const spawned of log) {
+      expect(spawned.args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+      expect(spawned.args.join(" ")).not.toContain("provider.order");
+      expect(spawned.args.join(" ")).not.toMatch(/provider_order|model_providers\.openrouter\.order/);
+    }
+    expect(log[1].args).toEqual(log[0].args);
+  });
+
+  it("a transient retry of one invocation carries the same header", async () => {
+    const { executor, log } = make(
+      [{ exitCode: 1, stderr: "stream error: 503 service unavailable", stdout: [ev({ type: "turn.started" })] }, { stdout: message("done") }],
+      { auth: selectedFor("openrouter"), openrouterSessionId: SESSION_ID, sleepImpl: async () => {} },
+    );
+    const result = await executor.invoke({ ...base, model: deepseekModel, agentStage: "implementation", ...retry });
+    expect(result.attempts).toBe(2);
+    expect(log).toHaveLength(2);
+    expect(log[1].args).toEqual(log[0].args);
+    for (const spawned of log) {
+      expect(spawned.args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+    }
+  });
+
+  it("app-server: writes the header into the provider table, identical across invocations", async () => {
+    const configs: string[] = [];
+    let n = 0;
+    const protocolDriver: CodexProtocolDriver = {
+      policy: "planning",
+      async run() {
+        configs.push(readFileSync(join(log[n++].env.CODEX_HOME, "config.toml"), "utf8"));
+        return sessionOkDriver();
+      },
+    };
+    const log: Spawned[] = [];
+    const executor = new CodexExecutor(workspace, {
+      auth: selectedFor("openrouter"),
+      profileId: "p1",
+      allowRepositoryWrites: true,
+      protocolDriver,
+      openrouterSessionId: SESSION_ID,
+      spawnImpl: makeSpawn([{ hang: true, dieOn: ["SIGTERM"] }, { hang: true, dieOn: ["SIGTERM"] }], log),
+      sleepImpl: async () => {},
+      termWaitMs: 30,
+      killWaitMs: 30,
+    });
+    const call = { ...base, model: deepseekModel, agentStage: "planning" as const };
+    await executor.invoke(call);
+    await executor.invoke(call);
+    expect(log).toHaveLength(2);
+    expect(headers(configs[0])).toEqual({ "x-session-id": SESSION_ID });
+    expect(headers(configs[1])).toEqual({ "x-session-id": SESSION_ID });
+    expect(log[0].args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+    expect(log[1].args).toEqual(log[0].args);
+    expect(configs[0]).not.toContain("provider.order");
+  });
+
+  it.each([undefined, "chatgpt-plan"] as const)("adds no header for provider %s", async (provider) => {
+    const { executor, log } = make([{ stdout: message("done") }], {
+      auth: selectedFor(provider),
+      openrouterSessionId: SESSION_ID,
+    });
+    await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(log[0].args.join(" ")).not.toContain("x-session-id");
+    expect(log[0].args.join(" ")).not.toContain("http_headers");
+  });
+
+  it("adds no header when no run identifier is supplied", async () => {
+    const { executor, log } = make([{ stdout: message("done") }], { auth: selectedFor("openrouter") });
+    await executor.invoke({ ...base, model: deepseekModel, agentStage: "implementation" });
+    expect(log[0].args.join(" ")).not.toContain("x-session-id");
+    expect(log[0].args.join(" ")).not.toContain("http_headers");
+  });
+
+  it("treats an empty identifier as absent and rejects an oversized one", () => {
+    expect(() => openrouterProviderArgs("")).not.toThrow();
+    expect(() => openrouterProviderArgs("x".repeat(257))).toThrow(/1-256/);
+    expect(openrouterProviderArgs(SESSION_ID)).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+    expect(openrouterProviderArgs(SESSION_ID).join(" ")).not.toContain("provider.order");
+  });
+});
+
 const pinnedVersion = (() => {
   try { return execFileSync("codex", ["--version"], { encoding: "utf8" }).trim(); } catch { return ""; }
 })();
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned acceptance of the OpenRouter session header", () => {
+  // Each case reuses the executor's generated OpenRouter argv and redirects only the provider URL to a loopback
+  // Responses provider; the pinned CLI must accept the arguments and deliver `x-session-id` on the real request.
+  const spawnArgs = async (agentStage: "implementation" | "planning"): Promise<string[]> => {
+    const { executor, log } = make(
+      agentStage === "implementation" ? [{ stdout: message("done") }] : [{ hang: true, dieOn: ["SIGTERM"] }],
+      {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: process.env.PATH ?? "/usr/bin" } }) },
+        openrouterSessionId: SESSION_ID,
+        ...(agentStage === "planning" ? { protocolDriver: { policy: "planning", run: async () => sessionOkDriver() } } : {}),
+      },
+    );
+    await executor.invoke({ ...base, model: deepseekModel, agentStage });
+    return log[0].args;
+  };
+  const accepts = async (args: string[]): Promise<string> => {
+    const child = realSpawn("codex", args, {
+      cwd: workspace,
+      env: { PATH: process.env.PATH, HOME: testDir("session-proof-user"), CODEX_HOME: testDir("session-proof-codex"), OPENROUTER_API_KEY: SYNTHETIC_KEY },
+    });
+    let stderr = "";
+    child.stdout.resume();
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const exit = new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code) => resolve(code));
+    });
+    child.stdin.end("Reply done without using tools.");
+    return `${await exit}:${stderr}`;
+  };
+
+  it("exec: accepts the generated argv and delivers the header to a loopback Responses provider", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const seen: Array<string | undefined> = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        seen.push(req.headers["x-session-id"] as string | undefined);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end([
+          { type: "response.created", response: { id: "resp_session_proof" } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_session_proof", content: [{ type: "output_text", text: "done" }] } },
+          { type: "response.completed", response: { id: "resp_session_proof", usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const raw = await spawnArgs("implementation");
+      const args = raw
+        .filter((arg, index) => !arg.startsWith("model_catalog_json=") && !(arg === "-c" && raw[index + 1]?.startsWith("model_catalog_json=")))
+        .map((arg) => (arg.startsWith("model_providers.openrouter.base_url=")
+          ? `model_providers.openrouter.base_url=${JSON.stringify(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`)}`
+          : arg));
+      args.splice(args.length - 1, 0, "--skip-git-repo-check");
+      const out = await accepts(args);
+      expect(out).toMatch(/^0:/);
+      expect(seen).toEqual([SESSION_ID]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it("app-server --strict-config: accepts the generated argv and delivers the header through the driver", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const seen: Array<string | undefined> = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        seen.push(req.headers["x-session-id"] as string | undefined);
+        const id = `resp_${seen.length}`;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.end([
+          { type: "response.created", response: { id } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_session_proof", content: [{ type: "output_text", text: "done" }] } },
+          { type: "response.completed", response: { id, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const loopback = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+      // Redirect only the fixed provider URL to the loopback; every other generated argument stays byte-identical.
+      const spawnImpl = ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) =>
+        realSpawn(cmd, args.map((arg) => (arg.startsWith("model_providers.openrouter.base_url=")
+          ? `model_providers.openrouter.base_url=${JSON.stringify(loopback)}`
+          : arg)), opts)) as typeof spawn;
+      let spawnArgs: string[] = [];
+      const recordingSpawn = ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) => {
+        spawnArgs = args;
+        return spawnImpl(cmd, args, opts);
+      }) as typeof spawn;
+      const executor = new CodexExecutor(workspace, {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: process.env.PATH ?? "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } }) },
+        profileId: "p",
+        allowRepositoryWrites: true,
+        protocolDriver: createCodexPlanningDriver(),
+        openrouterSessionId: SESSION_ID,
+        spawnImpl: recordingSpawn,
+      });
+      const result = await executor.invoke({ ...base, model: deepseekModel, agentStage: "planning" });
+      expect(result.failure).toBeUndefined();
+      expect(spawnArgs[0]).toBe("app-server");
+      expect(spawnArgs).toContain("--strict-config");
+      expect(spawnArgs).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+      expect(seen).toEqual([SESSION_ID]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 90_000);
+});
+
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned proof of Codex's OpenRouter cache key", () => {
+  type SessionProofRequest = {
+    promptCacheKey: string | undefined;
+    sessionHeader: string | undefined;
+    threadHeader: string | undefined;
+    xSessionHeader: string | undefined;
+  };
+
+  // A loopback Responses provider that answers the first request for each session with one harmless tool call,
+  // so a single Codex session makes two requests. Later requests for that session finish the turn.
+  const startProvider = async () => {
+    const requests: SessionProofRequest[] = [];
+    const requestsByKey = new Map<string, number>();
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { prompt_cache_key?: unknown };
+        const promptCacheKey = typeof parsed.prompt_cache_key === "string" ? parsed.prompt_cache_key : undefined;
+        const key = promptCacheKey ?? `missing-${requests.length}`;
+        requests.push({
+          promptCacheKey,
+          sessionHeader: req.headers["session-id"] as string | undefined,
+          threadHeader: req.headers["thread-id"] as string | undefined,
+          xSessionHeader: req.headers["x-session-id"] as string | undefined,
+        });
+        const count = (requestsByKey.get(key) ?? 0) + 1;
+        requestsByKey.set(key, count);
+        const id = `resp_session_proof_${requests.length}`;
+        const events = count === 1
+          ? [
+              { type: "response.created", response: { id } },
+              { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: `fc_${requests.length}`, call_id: `call_${requests.length}`, name: "exec_command", arguments: JSON.stringify({ cmd: "true", login: false }) } },
+              { type: "response.completed", response: { id, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+            ]
+          : [
+              { type: "response.created", response: { id } },
+              { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: `msg_session_proof_${requests.length}`, content: [{ type: "output_text", text: "done" }] } },
+              { type: "response.completed", response: { id, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+            ];
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { server, requests, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
+  };
+
+  const runCodex = async (args: string[], home: string, prompt: string): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve, reject) => {
+      const child = realSpawn("codex", args, {
+        cwd: workspace,
+        env: { PATH: process.env.PATH ?? "/usr/bin", HOME: home, CODEX_HOME: home, OPENROUTER_API_KEY: SYNTHETIC_KEY },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      child.stdin.end(prompt);
+    });
+
+  const threadId = (stdout: string): string | undefined => {
+    for (const line of stdout.split("\n")) {
+      try {
+        const event = JSON.parse(line) as { type?: string; thread_id?: string };
+        if (event.type === "thread.started") return event.thread_id;
+      } catch {
+        // Ignore non-JSON progress lines.
+      }
+    }
+    return undefined;
+  };
+
+  it("prompt_cache_key is stable within one session but differs between fresh invocations", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const provider = await startProvider();
+    try {
+      const providerArgs = openrouterProviderArgs().map((arg) =>
+        arg.startsWith("model_providers.openrouter.base_url=")
+          ? `model_providers.openrouter.base_url=${JSON.stringify(provider.baseUrl)}`
+          : arg);
+      const execArgs = [
+        "exec", "--json", "--ignore-user-config", "--ignore-rules", "--model", base.model,
+        ...providerArgs, "--sandbox", "workspace-write", "--skip-git-repo-check", "-",
+      ];
+      const firstHome = testDir("session-proof-first");
+      const secondHome = testDir("session-proof-second");
+
+      const firstStart = provider.requests.length;
+      const first = await runCodex(execArgs, firstHome, "Use a tool, then reply done.");
+      expect(first.code, first.stderr).toBe(0);
+      const firstRequests = provider.requests.slice(firstStart);
+      const firstThread = threadId(first.stdout);
+      expect(firstThread).toMatch(/^[0-9a-f-]{36}$/);
+      expect(firstRequests).toHaveLength(2);
+      expect(firstRequests.map((request) => request.promptCacheKey)).toEqual([firstThread, firstThread]);
+
+      const resumeStart = provider.requests.length;
+      const resumed = await runCodex([
+        "exec", "resume", "--json", "--ignore-user-config", "--model", base.model,
+        ...providerArgs, "-c", 'sandbox_mode="workspace-write"', "--skip-git-repo-check", firstThread!, "-",
+      ], firstHome, "Reply done again.");
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const resumeRequests = provider.requests.slice(resumeStart);
+      expect(resumeRequests).toHaveLength(1);
+      expect(resumeRequests[0].promptCacheKey).toBe(firstThread);
+
+      const secondStart = provider.requests.length;
+      const second = await runCodex(execArgs, secondHome, "Use a tool, then reply done.");
+      expect(second.code, second.stderr).toBe(0);
+      const secondRequests = provider.requests.slice(secondStart);
+      const secondThread = threadId(second.stdout);
+      expect(secondThread).toMatch(/^[0-9a-f-]{36}$/);
+      expect(secondRequests).toHaveLength(2);
+      expect(secondRequests.map((request) => request.promptCacheKey)).toEqual([secondThread, secondThread]);
+      expect(secondThread).not.toBe(firstThread);
+
+      for (const request of [...firstRequests, ...resumeRequests, ...secondRequests]) {
+        expect(request.sessionHeader).toBe(request.promptCacheKey);
+        expect(request.threadHeader).toBe(request.promptCacheKey);
+        expect(request.xSessionHeader).toBeUndefined();
+      }
+      console.info("[session-proof] prompt_cache_key observations", JSON.stringify({
+        firstInvocation: firstRequests.map((request) => request.promptCacheKey),
+        resume: resumeRequests.map((request) => request.promptCacheKey),
+        secondInvocation: secondRequests.map((request) => request.promptCacheKey),
+      }));
+    } finally {
+      await new Promise<void>((resolve) => provider.server.close(() => resolve()));
+    }
+  }, 90_000);
+});
+
 describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned exec catalog proof", () => {
   it("accepts generated argv and records the real Responses request", async () => {
     expect(pinnedVersion).toBe("codex-cli 0.159.2");

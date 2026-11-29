@@ -834,6 +834,33 @@ describe("prepareConfiguredRun", () => {
     await run.finish("completed");
   });
 
+  it("gives every separately built stage executor of one run the same OpenRouter session id, and another run a different one", async () => {
+    const idsFor = async (): Promise<string[]> => {
+      const seen: string[] = [];
+      const codex: LLMExecutor = { invoke: vi.fn().mockResolvedValue({ stdout: "ok", exitCode: 0, tokensUsed: 0 }) };
+      const run = (await prepare(envelopeEnv(snap, makeGrant(snap)), {
+        modelAuthClient: fakeClient(),
+        createCodex: (_profileId, sessionId) => {
+          seen.push(sessionId);
+          return codex;
+        },
+      }))!;
+      // Two executors are built for one run, as local planning then implementation do.
+      for (const legacy of [makeExecutor(), makeExecutor()]) {
+        const ex = run.createExecutor({ workspaceDir: "/workspace", legacy });
+        await ex.invoke({ prompt: "p", model: "m", agentStage: "implementation" }).catch(() => undefined);
+      }
+      return seen;
+    };
+    const [a, b] = await idsFor();
+    expect(a).toBe(b);
+    expect(a).toMatch(/^[0-9a-f-]{36}$/);
+    expect(a.length).toBeLessThanOrEqual(256);
+    expect(a).not.toMatch(/key|token|secret/i);
+    const [c] = await idsFor();
+    expect(c).not.toBe(a);
+  });
+
   it("requires an explicit agentStage and never infers one", async () => {
     const run = (await prepare(envelopeEnv(snap, makeGrant(snap)), { modelAuthClient: fakeClient() }))!;
     const ex = run.createExecutor({ workspaceDir: "/tmp/ws-x", legacy: makeExecutor() });

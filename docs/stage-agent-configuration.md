@@ -138,6 +138,67 @@ and removing the park.
 
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider at `https://openrouter.ai/api/v1`, using the selected key in `OPENROUTER_API_KEY`.
 
+### Codex sticky routing for OpenRouter
+
+A prompt cache lives at one provider, so OpenRouter's
+[sticky routing](https://openrouter.ai/docs/guides/features/prompt-caching.md)
+keeps one run's calls on one provider. Its key is `session_id` in the request
+body or the `x-session-id` header; when neither is set, OpenRouter falls back to
+`prompt_cache_key`.
+
+What Codex 0.159.2 sends, proven 2026-11-29 against a synthetic loopback
+Responses provider with `openrouterProviderArgs()`-shaped arguments. The
+provider answered the first request for each session with one harmless tool call,
+so one session made two requests; the test captured the request body and headers:
+
+- Within one `codex exec` session, both requests carried the same
+  `prompt_cache_key`. The value equalled the `thread.started` thread id and the
+  `session-id` and `thread-id` headers. No request carried `x-session-id`.
+- An `exec resume` of that thread carried the same `prompt_cache_key` again.
+- A second fresh `codex exec`, in a separate `CODEX_HOME`, carried a **different**
+  `prompt_cache_key` (a new thread id): each fresh exec starts a new Codex
+  session, even though both invocations belong to one run.
+
+One observed run on 2026-11-29:
+
+```text
+firstInvocation:  ["01a229a5-4568-7f01-8e93-3499949618b2", "01a229a5-4568-7f01-8e93-3499949618b2"]
+resume:           ["01a229a5-4568-7f01-8e93-3499949618b2"]
+secondInvocation: ["01a229a5-4a19-7f10-90bb-fef507189e82", "01a229a5-4a19-7f10-90bb-fef507189e82"]
+```
+
+The `session-id` and `thread-id` headers matched `prompt_cache_key` on every
+request; `x-session-id` was absent. Values are Codex thread ids, so they differ
+on every run; the comparison is the point, not the specific ids.
+
+So `prompt_cache_key` is stable within one Codex invocation but not across the
+fresh invocations of one run, and the pinned CLI does not emit the header
+OpenRouter consults first. The executor therefore sets
+`model_providers.openrouter.http_headers.x-session-id` to one non-secret UUID per
+run. `prepareConfiguredRun` generates it once per run, and every stage executor
+that run builds passes it to its Codex executors, so planning, implementation and
+review share it; separate runs get different values. A stage executor built
+without one (a direct unit-test construction) generates its own. It is sent as a
+`-c` pair on `codex exec` and as a
+provider-table entry in the app-server's generated TOML. Nothing else changes:
+OpenAI and ChatGPT plan providers get no header, and `provider.order` is never
+set, because a manual provider order turns sticky routing off. There is no new
+setting or environment variable.
+
+Re-run the proof with:
+
+```bash
+CODEX_PINNED_PROOF=required npx vitest run src/__tests__/codex-executor.test.ts \
+  -t "prompt_cache_key is stable within one session but differs between fresh invocations"
+```
+
+The proof test `pinned proof of Codex's OpenRouter cache key` records the actual
+`prompt_cache_key` arrays in its console output. It does not establish
+OpenRouter's own use of that field, which is documentation only. The separate
+test `pinned acceptance of the OpenRouter session header` re-runs the generated
+arguments on the pinned CLI and asserts that the loopback provider receives
+`x-session-id` on both the exec and app-server (`--strict-config`) paths.
+
 ### Codex model catalog for OpenRouter
 
 `session/codex-model-catalog.json` supplies metadata for

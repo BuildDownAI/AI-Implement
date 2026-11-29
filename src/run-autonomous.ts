@@ -2,6 +2,7 @@ import { commentInstructionReviewRubric } from "./pipeline/feedback-loop-core.js
 import type { RunModelPrices } from "./run-config.js";
 import { sanitizeAttribution, type InvocationAttributionV1 } from "./pipeline/types.js";
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -1150,6 +1151,8 @@ function buildConfiguredRun(
   };
 
   const provider = snapshot.stages.implementation.provider === "bedrock" ? "bedrock" : "anthropic";
+  // One OpenRouter sticky-routing id per run: every stage executor this run builds shares it, and a new run differs.
+  const openrouterSessionId = randomUUID();
   const run: ConfiguredRun = {
     snapshot,
     provider,
@@ -1162,6 +1165,7 @@ function buildConfiguredRun(
           },
         },
         snapshot,
+        openrouterSessionId,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
         auth,
