@@ -119,8 +119,8 @@ export interface KgPrCheckConfig {
   forgetKgPr?: (repo: string, prNumber: number) => void | Promise<void>;
 }
 
-/** Paths whose change on a KG repo PR proves the dry-run rail before merge (AII-633). */
-const KG_GUARD_PATH_PATTERNS: RegExp[] = [/^kg_ingest\//, /^sources\.yml$/, /^ontology\//, /^snapshot\//];
+/** Paths whose change on a KG repo PR starts the dry-run rail before merge (AII-633). */
+const KG_GUARD_PATH_PATTERNS: RegExp[] = [/^sources\.yml$/, /^snapshot\//];
 /** Head branch names that indicate an upstream merge, guard-relevant regardless of changed files. */
 const KG_GUARD_BRANCH_PATTERNS: RegExp[] = [/^kg-upstream\//, /^sync\/upstream-/];
 

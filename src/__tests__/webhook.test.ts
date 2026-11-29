@@ -391,10 +391,10 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
     };
   }
 
-  it("dispatches a dry-run when a KG source repo PR touches kg_ingest/", async () => {
+  it("dispatches a dry-run when a KG source repo PR touches sources.yml", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(42, ["kg_ingest/loader.py"]);
+    prFiles(42, ["sources.yml"]);
 
     const { req, res, deliveryId } = makeRequest(
       SECRET,
@@ -411,6 +411,35 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
       { idempotencyKey: deliveryId },
     );
     expect(res.statusCode).toBe(202);
+  });
+
+  it.each([
+    { action: "opened", files: ["kg_ingest/loader.py"], label: "kg_ingest/ on opened" },
+    { action: "synchronize", files: ["kg_ingest/loader.py"], label: "kg_ingest/ on synchronize" },
+    { action: "opened", files: ["ontology/terms.ttl"], label: "ontology/ on opened" },
+    { action: "synchronize", files: ["ontology/terms.ttl"], label: "ontology/ on synchronize" },
+    { action: "opened", files: ["kg_ingest/loader.py", "ontology/terms.ttl"], label: "code and ontology on opened" },
+    { action: "synchronize", files: ["kg_ingest/loader.py", "ontology/terms.ttl"], label: "code and ontology on synchronize" },
+  ] as const)("does not dispatch a KG source repo PR changing only $label", async ({ action, files }) => {
+    const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
+    const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
+    prFiles(43, [...files]);
+
+    const { req, res } = makeRequest(
+      SECRET,
+      "pull_request",
+      prPayload({ action, number: 43, ref: "feature/code-only", sha: "sha-43", repo: KG_SOURCE_REPO }),
+    );
+    webhook.handleGitHubWebhook(req as never, res as never, SECRET, undefined, undefined, undefined, kgPrCheck);
+    await res.done;
+
+    expect(enqueueDryRun).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual(
+      action === "opened"
+        ? { ignored: true, reason: "no_guard_relevant_change" }
+        : { ignored: true, reason: "no matching dispatch" },
+    );
   });
 
   it("ignores the rail's own kg-refresh/ snapshot PR without fetching files or enqueueing (AII-1107)", async () => {
@@ -450,10 +479,27 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
     expect(res.statusCode).toBe(202);
   });
 
+  it("dispatches when a mixed code/data PR includes snapshot/**", async () => {
+    const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
+    const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
+    prFiles(57, ["kg_ingest/loader.py", "snapshot/parts/doc.nt"]);
+
+    const { req, res } = makeRequest(
+      SECRET,
+      "pull_request",
+      prPayload({ action: "opened", number: 57, ref: "feature/mixed", sha: "sha-57", repo: KG_SOURCE_REPO }),
+    );
+    webhook.handleGitHubWebhook(req as never, res as never, SECRET, undefined, undefined, undefined, kgPrCheck);
+    await res.done;
+
+    expect(enqueueDryRun).toHaveBeenCalledTimes(1);
+    expect(res.statusCode).toBe(202);
+  });
+
   it("skips a base-repo-only PR touching a guarded path without enqueueing", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(6, ["kg_ingest/loader.py"]);
+    prFiles(6, ["sources.yml"]);
 
     const { req, res } = makeRequest(
       SECRET,
@@ -471,7 +517,7 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
   it("still enqueues when the base repo is also the source repo", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun, kgBaseRepo: KG_SOURCE_REPO });
-    prFiles(8, ["kg_ingest/loader.py"]);
+    prFiles(8, ["sources.yml"]);
 
     const { req, res } = makeRequest(
       SECRET,
@@ -484,7 +530,10 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
     expect(enqueueDryRun).toHaveBeenCalledTimes(1);
   });
 
-  it("dispatches on the source repo when the head branch matches an upstream-merge pattern, even with no guard-path change", async () => {
+  it.each([
+    { ref: "kg-upstream/2026-09-13", prNumber: 5 },
+    { ref: "sync/upstream-2026-09-13", prNumber: 15 },
+  ])("dispatches on the source repo when the head branch $ref matches an upstream-merge pattern, even with no guard-path change", async ({ ref, prNumber }) => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
 
@@ -493,9 +542,9 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
       "pull_request",
       prPayload({
         action: "opened",
-        number: 5,
-        ref: "kg-upstream/2026-09-13",
-        sha: "sha-5",
+        number: prNumber,
+        ref,
+        sha: `sha-${prNumber}`,
         repo: KG_SOURCE_REPO,
       }),
     );
@@ -504,8 +553,8 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
 
     expect(enqueueDryRun).toHaveBeenCalledTimes(1);
     expect(enqueueDryRun).toHaveBeenCalledWith(
-      `${KG_SOURCE_REPO}#5`,
-      { ref: "kg-upstream/2026-09-13", report: { repo: KG_SOURCE_REPO, prNumber: 5, sha: "sha-5" } },
+      `${KG_SOURCE_REPO}#${prNumber}`,
+      { ref, report: { repo: KG_SOURCE_REPO, prNumber, sha: `sha-${prNumber}` } },
       { idempotencyKey: deliveryId },
     );
     expect(res.statusCode).toBe(202);
@@ -623,7 +672,7 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
   it("a guard-relevant synchronize on the KG source repo runs both rails: the dry-run dispatches and the normal pull_request handling answers (AII-639)", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(70, ["kg_ingest/tracker.py"]);
+    prFiles(70, ["snapshot/parts/doc.nt"]);
 
     const { req, res } = makeRequest(
       SECRET,
@@ -643,7 +692,7 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
   it("a KG-repo PR with a live dispatch_log match gets both the dry-run trigger and the gap-fill acknowledgement (AII-639/AII-640)", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(80, ["kg_ingest/tracker.py"]);
+    prFiles(80, ["snapshot/parts/doc.nt"]);
 
     const jobId = appendDispatch({ issueId: "issue-kg-1", issueIdentifier: "AII-900", repo: KG_SOURCE_REPO });
     log.updateJobStatus(jobId, "running", null, `https://github.com/${KG_SOURCE_REPO}/pull/80`);
@@ -721,7 +770,7 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
   it("a dry-run held behind a running refresh answers queued and logs the queued dispatch", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { queued: true } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(20, ["kg_ingest/loader.py"]);
+    prFiles(20, ["snapshot/parts/doc.nt"]);
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
     const { req, res } = makeRequest(
@@ -741,7 +790,7 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
   it("passes the x-github-delivery header as the idempotency key (Q6)", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(21, ["kg_ingest/loader.py"]);
+    prFiles(21, ["sources.yml"]);
 
     const { req, res } = makeRequest(
       SECRET,
@@ -768,7 +817,7 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
       .mockResolvedValueOnce({ status: "unavailable" })
       .mockResolvedValueOnce({ status: "accepted", value: { triggerId: "t-2" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
-    prFiles(22, ["kg_ingest/loader.py"]);
+    prFiles(22, ["sources.yml"]);
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     const payload = prPayload({ action: "opened", number: 22, ref: "br1", sha: "sha-22", repo: KG_SOURCE_REPO });
     const redelivery = { "x-github-delivery": "delivery-22" };
