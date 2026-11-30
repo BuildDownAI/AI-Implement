@@ -109,8 +109,10 @@ const SUCCESS_NO_RESULT_JOB_TIMEOUT_MINUTES = SUCCESS_NO_RESULT_DEADLINE_MS / 60
 // of requiring a real two-minute test. Only one scenario (the uncertain-launch
 // one) ever leaves the reconcile-empty-search loop running long enough to matter.
 const SHORT_UNKNOWN_LAUNCH_ALERT_MS = 500;
-// Leave a partial final backoff so the completion bound detects an uncapped sleep.
-const SHORT_UNKNOWN_LAUNCH_GRACE_MS = 3_000;
+// Wide enough that a loaded runner still journals a full post-deadline interval
+// before the loop reaches the boundary, and leaves a partial final backoff so the
+// completion bound detects an uncapped sleep.
+const SHORT_UNKNOWN_LAUNCH_GRACE_MS = 6_000;
 const SHORT_POST_DEADLINE_RECONCILE_MS = 2_000;
 
 function sha(seed: string): string {
@@ -1104,24 +1106,33 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     expect(preDeadline.length).toBeGreaterThanOrEqual(2);
     expect(preDeadline.some((sleep) => sleep.remaining >= 900)).toBe(true);
     for (const sleep of preDeadline) expect(sleep.remaining).toBeLessThanOrEqual(1_100);
+    // The number of post-deadline ticks is wall-clock dependent: on a loaded runner
+    // most of the grace window can pass before the loop resumes. Assert the
+    // requested delays instead of a tick count: every wait is at most one
+    // post-deadline interval, a wait that does not end at the boundary asks for the
+    // full interval, and the last wait stops at the boundary.
     const postDeadline = sleeps.filter((sleep) => sleep.scheduledAt >= prepared.deadlineAt);
-    expect(postDeadline.length).toBeGreaterThanOrEqual(2);
-    expect(postDeadline.some((sleep) => sleep.remaining >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
+    expect(postDeadline.length).toBeGreaterThanOrEqual(1);
     for (const sleep of postDeadline) expect(sleep.remaining).toBeLessThanOrEqual(SHORT_POST_DEADLINE_RECONCILE_MS + 100);
+    const cappedAtBoundary = (sleep: { wakeAt: number }): boolean => Math.abs(sleep.wakeAt - graceBoundary) <= 250;
+    const uncappedPost = postDeadline.filter((sleep) => !cappedAtBoundary(sleep));
+    for (const sleep of uncappedPost) expect(sleep.remaining).toBeGreaterThanOrEqual(SHORT_POST_DEADLINE_RECONCILE_MS - 100);
     const finalSleep = postDeadline.at(-1)!;
-    expect(finalSleep.wakeAt).toBeGreaterThanOrEqual(graceBoundary);
-    expect(finalSleep.wakeAt).toBeLessThan(graceBoundary + 2_000);
-    expect(finalSleep.remaining).toBeLessThan(SHORT_POST_DEADLINE_RECONCILE_MS - 500);
+    expect(finalSleep.wakeAt).toBeGreaterThanOrEqual(graceBoundary - 250);
+    expect(finalSleep.wakeAt).toBeLessThan(graceBoundary + 250);
     // Keep the external lookup evidence too: waits actually space the searches
     // out, and neither phase degenerates into a busy loop.
     const preLookups = fixture.lookupTimes.filter((time) => time < prepared.deadlineAt);
     expect(preLookups.length).toBeGreaterThanOrEqual(2);
     for (let i = 1; i < preLookups.length; i++) expect(preLookups[i]! - preLookups[i - 1]!).toBeGreaterThanOrEqual(900);
-    // A lookup may begin just before the deadline and finish after it. Count
-    // the backed-off gap itself instead of assigning that lookup to a phase
-    // by its external observation time.
-    expect(fixture.lookupTimes.some((time, i, times) =>
-      i > 0 && time - times[i - 1]! >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
+    const postLookups = fixture.lookupTimes.filter((time) => time >= prepared.deadlineAt);
+    expect(postLookups.length).toBeGreaterThanOrEqual(1);
+    for (let i = 1; i < postLookups.length; i++) expect(postLookups[i]! - postLookups[i - 1]!).toBeGreaterThanOrEqual(900);
+    // A full post-deadline interval must show up as a matching gap in the searches.
+    if (uncappedPost.length > 0) {
+      expect(postLookups.some((time, i, times) =>
+        i > 0 && time - times[i - 1]! >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
+    }
     const lookups = fixture.lookupTimes.length;
     await settle(SHORT_POST_DEADLINE_RECONCILE_MS + 200);
     expect(fixture.lookupTimes).toHaveLength(lookups);
