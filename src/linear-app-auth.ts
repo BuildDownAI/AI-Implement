@@ -57,6 +57,15 @@ export function configureLinearAuthFromEnv(env: Readonly<Record<string, string |
       console.warn("LINEAR_TOKEN_SOURCE=builddown needs BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
       return false;
     }
+    try {
+      const issuer = new URL(env.BUILDDOWN_OIDC_ISSUER);
+      if (issuer.protocol !== "https:" || issuer.username || issuer.password || issuer.search || issuer.hash) {
+        throw new Error("Invalid issuer");
+      }
+    } catch {
+      console.warn("LINEAR_TOKEN_SOURCE=builddown needs a valid HTTPS BUILDDOWN_OIDC_ISSUER without credentials, query or fragment");
+      return false;
+    }
     clientId = env.BUILDDOWN_OIDC_CLIENT_ID;
     clientSecret = env.BUILDDOWN_OIDC_CLIENT_SECRET;
     builddownIssuer = env.BUILDDOWN_OIDC_ISSUER.replace(/\/+$/, "");

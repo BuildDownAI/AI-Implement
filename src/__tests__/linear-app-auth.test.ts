@@ -193,6 +193,22 @@ describe("token source selection", () => {
     expect(isLinearAuthConfigured()).toBe(false);
     expect(log).toHaveBeenCalledWith("LINEAR_TOKEN_SOURCE=builddown needs BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
   });
+  it.each([
+    "http://control.example", "not-a-url", "https://", "ftp://control.example",
+    "https://user:password@control.example", "https://control.example?redirect=http://other.example",
+    "https://control.example#fragment",
+  ])("rejects unsafe BuildDown issuer %s before sending credentials", async (issuer) => {
+    const fake = fakeFetch({}).install();
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(configureLinearAuthFromEnv({
+      ...builddownEnv, BUILDDOWN_OIDC_ISSUER: issuer,
+      LINEAR_CLIENT_ID: "own-id", LINEAR_CLIENT_SECRET: "own-secret",
+    })).toBe(false);
+    expect(isLinearAuthConfigured()).toBe(false);
+    await expect(getLinearToken()).rejects.toThrow("Linear auth not configured");
+    expect(fake.calls).toHaveLength(0);
+    expect(log).toHaveBeenCalledWith("LINEAR_TOKEN_SOURCE=builddown needs a valid HTTPS BUILDDOWN_OIDC_ISSUER without credentials, query or fragment");
+  });
   it.each([undefined, "other"])("keeps own-app selection for %s", (source) => {
     __resetLinearAuthForTest();
     expect(configureLinearAuthFromEnv({ ...builddownEnv, LINEAR_TOKEN_SOURCE: source })).toBe(false);
