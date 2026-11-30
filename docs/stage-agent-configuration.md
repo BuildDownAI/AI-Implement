@@ -175,9 +175,13 @@ So `prompt_cache_key` is stable within one Codex invocation but not across the
 fresh invocations of one run, and the pinned CLI does not emit the header
 OpenRouter consults first. The executor therefore sets
 `model_providers.openrouter.http_headers.x-session-id` to one non-secret UUID per
-run. `prepareConfiguredRun` generates it once per run, and every stage executor
-that run builds passes it to its Codex executors, so planning, implementation and
-review share it; separate runs get different values. A stage executor built
+runner process. `prepareConfiguredRun` generates it once for that process, and
+every stage executor it builds passes it to its Codex executors. A dispatched
+planning run and the implementation run of the same issue have different
+`x-session-id` values; implementation and review share one value because they
+run in the same process. Only the local full-loop (`src/local/full-loop.ts`),
+which reuses one configured run in one process, shares a value across planning,
+implementation and review. A stage executor built
 without one (a direct unit-test construction) generates its own. It is sent as a
 `-c` pair on `codex exec` and as a
 provider-table entry in the app-server's generated TOML. Nothing else changes:
