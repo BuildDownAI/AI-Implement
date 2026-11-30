@@ -6,7 +6,7 @@ The orchestrator talks to issue trackers through one interface, `TicketingProvid
 
 | Id | Module | Credentials (`.env.example`) |
 |---|---|---|
-| `linear` | `linear.ts` | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` (app actor); `LINEAR_WORKSPACE_URL` for links |
+| `linear` | `linear.ts` | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` (app actor), or `LINEAR_TOKEN_SOURCE=builddown` with the BuildDown OIDC credentials ([configuration](orchestrator-configuration.md#linear-token-source)); `LINEAR_WORKSPACE_URL` for links |
 | `jira` | `jira.ts`, `jira-client.ts` | `JIRA_TOKEN` + `JIRA_SITE_URL`, plus `JIRA_EMAIL` (Basic) or `JIRA_CLOUD_ID` (OAuth) |
 | `filesystem` | `filesystem.ts` | none; local runner mode only ([filesystem-tickets.md](filesystem-tickets.md)) |
 
@@ -85,11 +85,11 @@ The admin UI warns about this on save, without blocking it: `POST /api/mappings`
 
 ## Linear setup
 
-The Linear provider relies on the app's credentials and on four things in the workspace. The setup checks get the app's token, then read the rest in one GraphQL request (`LinearProvider.fetchSetupFacts`), which never writes, and report each by id ([setup-checks.md § tracker](setup-checks.md#tracker)).
+The Linear provider relies on the selected token source and on four things in the workspace. The setup checks get the app's token, then read the rest in one GraphQL request (`LinearProvider.fetchSetupFacts`), which never writes, and report each by id ([setup-checks.md § tracker](setup-checks.md#tracker)).
 
 ### The app's credentials
 
-The orchestrator acts in Linear as an OAuth app, never as a person. Boot reads `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` (`configureLinearAuthFromEnv`, `src/linear-app-auth.ts`), and the first request mints an app-actor token through the client-credentials grant, so the app needs client credentials tokens enabled. The token is cached and minted again an hour before it expires; a request answered 401 mints a fresh token and retries once. A refused grant is a `LinearApiError` carrying Linear's HTTP status, and without a token every Linear read and write fails.
+The orchestrator acts in Linear as an OAuth app, never as a person. Boot selects the token source (`configureLinearAuthFromEnv`, `src/linear-app-auth.ts`). By default it reads `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET`, and the first request mints an app-actor token through the client-credentials grant, so the app needs client credentials tokens enabled. With `LINEAR_TOKEN_SOURCE=builddown`, it instead exchanges the BuildDown OIDC credentials for the connected workspace's Linear token; see [Linear token source](orchestrator-configuration.md#linear-token-source) for configuration and HTTPS requirements. The token is cached and minted again an hour before it expires; a request answered 401 mints a fresh token and retries once. A refused grant is a `LinearApiError` carrying Linear's HTTP status, and without a token every Linear read and write fails.
 
 ### Team access
 

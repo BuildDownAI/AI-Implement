@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   configureLinearAuth,
@@ -171,5 +173,79 @@ describe("isLinearAuthConfigured", () => {
     mintEndpoint();
     expect(isLinearAuthConfigured()).toBe(false);
     await expect(getLinearToken()).rejects.toThrow(/not configured/);
+  });
+});
+
+const builddownEnv = {
+  LINEAR_TOKEN_SOURCE: "builddown", BUILDDOWN_OIDC_ISSUER: "https://control.example",
+  BUILDDOWN_OIDC_CLIENT_ID: "oidc-id", BUILDDOWN_OIDC_CLIENT_SECRET: "oidc-secret",
+};
+
+describe("token source selection", () => {
+  it.each([{}, { LINEAR_CLIENT_ID: "own-id", LINEAR_CLIENT_SECRET: "own-secret" }])("selects BuildDown ahead of own credentials %j", async (own) => {
+    const fake = fakeFetch({ "POST /api/auth/oauth2/token": [{ json: { access_token: "control-token" } }], "POST /api/connections/linear/token": [{ json: { accessToken: "linear-token", expiresAt: "2027-01-01T00:00:00.000Z" } }] }).install();
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, ...own })).toBe(true);
+    expect(isLinearAuthConfigured()).toBe(true);
+    expect(await getLinearToken()).toBe("linear-token");
+    expect(new URLSearchParams(fake.calls[0].body).get("client_id")).toBe("oidc-id");
+  });
+  it.each(["BUILDDOWN_OIDC_ISSUER", "BUILDDOWN_OIDC_CLIENT_ID", "BUILDDOWN_OIDC_CLIENT_SECRET"])("refuses BuildDown missing %s without fallback", (key) => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, [key]: "", LINEAR_CLIENT_ID: "own", LINEAR_CLIENT_SECRET: "secret" })).toBe(false);
+    expect(isLinearAuthConfigured()).toBe(false);
+    expect(log).toHaveBeenCalledWith("LINEAR_TOKEN_SOURCE=builddown needs BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
+  });
+  it.each([
+    "http://control.example", "not-a-url", "https://", "ftp://control.example",
+    "https://user:password@control.example", "https://control.example?redirect=http://other.example",
+    "https://control.example#fragment",
+  ])("rejects unsafe BuildDown issuer %s before sending credentials", async (issuer) => {
+    const fake = fakeFetch({}).install();
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(configureLinearAuthFromEnv({
+      ...builddownEnv, BUILDDOWN_OIDC_ISSUER: issuer,
+      LINEAR_CLIENT_ID: "own-id", LINEAR_CLIENT_SECRET: "own-secret",
+    })).toBe(false);
+    expect(isLinearAuthConfigured()).toBe(false);
+    await expect(getLinearToken()).rejects.toThrow("Linear auth not configured");
+    expect(fake.calls).toHaveLength(0);
+    expect(log).toHaveBeenCalledWith("LINEAR_TOKEN_SOURCE=builddown needs a valid HTTPS BUILDDOWN_OIDC_ISSUER without credentials, query or fragment");
+  });
+  it.each([307, 308].flatMap(status => ["oauth", "linear"].map(stage => ({ status, stage }))))(
+    "rejects $status redirects at the $stage step without forwarding credentials", async ({ status, stage }) => {
+      const nativeFetch = globalThis.fetch;
+      const paths: string[] = [];
+      const server = createServer((req, res) => {
+        paths.push(req.url!);
+        if (req.url === "/api/auth/oauth2/token" && stage === "linear") {
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ access_token: "control-token" }));
+        } else {
+          res.writeHead(status, { Location: "/credential-receiver" });
+          res.end();
+        }
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      // Route the validated HTTPS issuer to a local server while preserving native fetch's redirect handling.
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+        nativeFetch(String(input).replace("https://control.example", origin), init));
+      try {
+        configureLinearAuthFromEnv(builddownEnv);
+        await expect(getLinearToken()).rejects.toThrow();
+        expect(paths).toEqual(stage === "oauth"
+          ? ["/api/auth/oauth2/token"]
+          : ["/api/auth/oauth2/token", "/api/connections/linear/token"]);
+        for (const [, init] of fetchSpy.mock.calls) expect(init?.redirect).toBe("error");
+      } finally {
+        fetchSpy.mockRestore();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    },
+  );
+  it.each([undefined, "other"])("keeps own-app selection for %s", (source) => {
+    __resetLinearAuthForTest();
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, LINEAR_TOKEN_SOURCE: source })).toBe(false);
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, LINEAR_TOKEN_SOURCE: source, LINEAR_CLIENT_ID: "own", LINEAR_CLIENT_SECRET: "secret" })).toBe(true);
   });
 });

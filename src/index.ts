@@ -330,7 +330,7 @@ export function loadConfig(): AppConfig {
   }
 
   if (!configureLinearAuthFromEnv()) {
-    console.warn("[main] LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET not set — Linear mappings will be skipped (the ProviderRegistry tolerates missing per-provider config)");
+    console.warn("[main] Configure LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET or LINEAR_TOKEN_SOURCE=builddown with BUILDDOWN_OIDC_ISSUER/BUILDDOWN_OIDC_CLIENT_ID/BUILDDOWN_OIDC_CLIENT_SECRET — Linear mappings will be skipped (the ProviderRegistry tolerates missing per-provider config)");
   }
 
   return {
