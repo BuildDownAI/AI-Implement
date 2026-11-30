@@ -3070,7 +3070,11 @@ describe("set_kg_graph_source (AII-1974)", () => {
     const runCalls: RunCall[] = [];
     const { ctx, restarts } = stage({ runCalls, sidecarGraphPresent: false });
     const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "sidecar" } });
-    expect(parse(result)).toEqual({ switched: false, error: "no-sidecar-graph" });
+    expect(parse(result)).toEqual({
+      switched: false,
+      error: "no-sidecar-graph",
+      message: "This image has no local graph. Stardog is the only graph source on this image.",
+    });
     expect(runCalls.map((c) => c.name)).toEqual(["read-source", "log-source"]);
     expect(restarts).toEqual([]);
   });

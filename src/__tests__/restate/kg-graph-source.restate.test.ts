@@ -434,7 +434,11 @@ describe("set_kg_graph_source (Restate)", () => {
     setKgGraphSourceToolDeps(kgGraphSourceDeps({ stardogQueryCodePresent: () => { throw new Error("sidecar must not read Stardog capability"); } }));
     const result = await switchSource(env, "sidecar");
     expect(result.isError).not.toBe(true);
-    expect(resultBody(result)).toEqual({ switched: false, error: "no-sidecar-graph" });
+    expect(resultBody(result)).toEqual({
+      switched: false,
+      error: "no-sidecar-graph",
+      message: "This image has no local graph. Stardog is the only graph source on this image.",
+    });
     expect(fixture.calls).toBe(0);
     expect(fixture.saves).toEqual([]);
     expect(fixture.restarts).toBe(0);

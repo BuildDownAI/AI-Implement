@@ -167,8 +167,9 @@ stored values (`src/stardog-client.ts`: the console `POST /api/token` exchange,
 then the edge's `/edge/token`), retrying for up to 6 minutes because a sleeping
 endpoint takes 2–5 minutes to wake. Only a passing test saves the row and restarts
 the sidecar. A failing test changes nothing. `sidecar` saves and restarts with no
-test, and is refused with `no-sidecar-graph` on a base-only image. There is
-nothing to undo: switching back is another call.
+test, and is refused with `no-sidecar-graph` on a base-only image. That refusal
+carries the message “This image has no local graph. Stardog is the only graph
+source on this image.” There is nothing to undo: switching back is another call.
 
 The switch is a Restate handler, so a client that gives up at its own timeout must
 repeat the call with the same `Idempotency-Key`; the repeat attaches to the first
