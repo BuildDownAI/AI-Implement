@@ -113,6 +113,11 @@ describe("tracker.provider", () => {
 });
 
 describe("tracker.linear.credentials", () => {
+  it("names the control-plane configuration when BuildDown refuses credentials", async () => {
+    const rows = await run("tracker.linear.credentials", { ...onLinear(REFUSED), env: { LINEAR_TOKEN_SOURCE: "builddown" } });
+    expect(rows[0].fix).toContain("BUILDDOWN_OIDC_ISSUER");
+    expect(rows[0].fix).toContain("connect Linear on the BuildDown control plane");
+  });
   it("passes once Linear gives the app a token", async () => {
     expect(await run("tracker.linear.credentials", onLinear(makeLinearSetupFacts()))).toEqual([{ state: "pass", detail: "Linear gave the app a token" }]);
   });

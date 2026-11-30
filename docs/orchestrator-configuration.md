@@ -231,3 +231,20 @@ logs one warning. Checkout `path:` values are not validated. Refresh runs read t
 stored document into the dispatch envelope as `kgSourcesYml` and apply it to the
 workspace's `sources.yml` in both customer and base modes. Without a stored
 document, refresh runs use the existing workspace file.
+
+### Linear token source
+
+By default, Linear uses the orchestrator's own app credentials,
+`LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET`. Unset or unrecognized
+`LINEAR_TOKEN_SOURCE` values keep this behavior.
+
+Set `LINEAR_TOKEN_SOURCE=builddown` to get Linear tokens from the BuildDown control
+plane instead. This requires `BUILDDOWN_OIDC_ISSUER`, `BUILDDOWN_OIDC_CLIENT_ID`
+and `BUILDDOWN_OIDC_CLIENT_SECRET`, and a connected Linear workspace on the control
+plane. This selection takes precedence over own-app credentials; missing OIDC
+configuration disables Linear rather than falling back. The orchestrator exchanges
+its OIDC credentials for `connections:linear` access, then requests a Linear token.
+Token caching and the single retry on 401 are shared by both sources.
+
+Restart after changing these startup settings. To roll back to the own-app source,
+unset `LINEAR_TOKEN_SOURCE` and retain the Linear app credentials.

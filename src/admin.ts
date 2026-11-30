@@ -1485,7 +1485,9 @@ export function handleAdminRequest(
 
     if (url === "/api/admin/config-status" && method === "GET") {
       json(res, 200, {
-        linear: !!(process.env.LINEAR_CLIENT_ID && process.env.LINEAR_CLIENT_SECRET),
+        linear: process.env.LINEAR_TOKEN_SOURCE === "builddown"
+          ? !!(process.env.BUILDDOWN_OIDC_ISSUER && process.env.BUILDDOWN_OIDC_CLIENT_ID && process.env.BUILDDOWN_OIDC_CLIENT_SECRET)
+          : !!(process.env.LINEAR_CLIENT_ID && process.env.LINEAR_CLIENT_SECRET),
         jira: !!(
           process.env.JIRA_TOKEN &&
           process.env.JIRA_SITE_URL &&

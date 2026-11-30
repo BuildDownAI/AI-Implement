@@ -173,3 +173,29 @@ describe("isLinearAuthConfigured", () => {
     await expect(getLinearToken()).rejects.toThrow(/not configured/);
   });
 });
+
+const builddownEnv = {
+  LINEAR_TOKEN_SOURCE: "builddown", BUILDDOWN_OIDC_ISSUER: "https://control.example",
+  BUILDDOWN_OIDC_CLIENT_ID: "oidc-id", BUILDDOWN_OIDC_CLIENT_SECRET: "oidc-secret",
+};
+
+describe("token source selection", () => {
+  it.each([{}, { LINEAR_CLIENT_ID: "own-id", LINEAR_CLIENT_SECRET: "own-secret" }])("selects BuildDown ahead of own credentials %j", async (own) => {
+    const fake = fakeFetch({ "POST /api/auth/oauth2/token": [{ json: { access_token: "control-token" } }], "POST /api/connections/linear/token": [{ json: { accessToken: "linear-token", expiresAt: "2027-01-01T00:00:00.000Z" } }] }).install();
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, ...own })).toBe(true);
+    expect(isLinearAuthConfigured()).toBe(true);
+    expect(await getLinearToken()).toBe("linear-token");
+    expect(new URLSearchParams(fake.calls[0].body).get("client_id")).toBe("oidc-id");
+  });
+  it.each(["BUILDDOWN_OIDC_ISSUER", "BUILDDOWN_OIDC_CLIENT_ID", "BUILDDOWN_OIDC_CLIENT_SECRET"])("refuses BuildDown missing %s without fallback", (key) => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, [key]: "", LINEAR_CLIENT_ID: "own", LINEAR_CLIENT_SECRET: "secret" })).toBe(false);
+    expect(isLinearAuthConfigured()).toBe(false);
+    expect(log).toHaveBeenCalledWith("LINEAR_TOKEN_SOURCE=builddown needs BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
+  });
+  it.each([undefined, "other"])("keeps own-app selection for %s", (source) => {
+    __resetLinearAuthForTest();
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, LINEAR_TOKEN_SOURCE: source })).toBe(false);
+    expect(configureLinearAuthFromEnv({ ...builddownEnv, LINEAR_TOKEN_SOURCE: source, LINEAR_CLIENT_ID: "own", LINEAR_CLIENT_SECRET: "secret" })).toBe(true);
+  });
+});

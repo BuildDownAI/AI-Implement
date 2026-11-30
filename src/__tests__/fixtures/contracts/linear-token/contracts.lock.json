@@ -1,0 +1,15 @@
+{
+  "repo": "BuildDownAI/Control-Plane",
+  "commit": "7c57c7bbfda2148bf5053535d87043c4061f7dd4",
+  "files": {
+    "ineligible-client.json": "b87532a988141882224b88ad49fff8bd375b8d9c88d1e56b08900cd90ac23f70",
+    "invalid-bearer.json": "445ea8e271c1f23e286232fe2292dfd1cf1189c2c75fb5ee58f7db4ab85782eb",
+    "missing-settings.json": "9a9a1a4a611cac16d8825d38f6b15fb7f1179d2f57fffdd2848dd4ab069b630a",
+    "not-connected.json": "d397b8ded973440e4971698642251ff471684f2a838f9ed98f757a22616f8103",
+    "ok.json": "c97a10108c188fbf2018c3eeeb5e93ad0721584328514a0416e237fbe0dd1018",
+    "reconnect-needed.json": "c322071af833ad3f34fa07fd78ab81ba8caf0fa7c4264b5dc5caae60e2833dd0",
+    "refresh-failed.json": "9a9a1a4a611cac16d8825d38f6b15fb7f1179d2f57fffdd2848dd4ab069b630a",
+    "response.schema.json": "65fd8852e7af845875125dc94d5c24313d57a7082954a32ebd3d4f571f852be7",
+    "wrong-scope-or-audience.json": "b87532a988141882224b88ad49fff8bd375b8d9c88d1e56b08900cd90ac23f70"
+  }
+}

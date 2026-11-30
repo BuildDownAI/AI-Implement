@@ -195,19 +195,21 @@ export const TRACKER_CONFIG_CHECKS: readonly SetupCheck[] = [
     onAdminPath: false,
     perProject: false,
     verifiable: true,
-    contextReaders: ["mappings", "trackerSetupFacts"],
+    contextReaders: ["mappings", "trackerSetupFacts", "env"],
     run: async (ctx) => {
       if (projectsOn(ctx, "linear").length === 0) return NO_LINEAR_PROJECT;
       const facts = await ctx.trackerSetupFacts("linear");
       if (facts === null || facts.kind !== "linear") return [{ state: "cannot-verify", detail: "The Linear provider reads no setup facts", fix: "Check the app's credentials by hand." }];
       if (facts.token === "minted") return [{ state: "pass", detail: "Linear gave the app a token" }];
       if (facts.status === null) {
-        return [{ state: "cannot-verify", detail: `Linear could not be reached: ${facts.error}`, fix: "Check that the orchestrator can reach api.linear.app." }];
+        return [{ state: "cannot-verify", detail: `Linear could not be reached: ${facts.error}`, fix: ctx.env.LINEAR_TOKEN_SOURCE === "builddown" ? "Check that the orchestrator can reach BUILDDOWN_OIDC_ISSUER and connect Linear on the BuildDown control plane." : "Check that the orchestrator can reach api.linear.app." }];
       }
       return [{
         state: "fail",
         detail: `Linear refused the app's credentials with HTTP ${facts.status}`,
-        fix: "Check LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET against the app's client credentials in Linear, and that client credentials tokens are enabled on the app.",
+        fix: ctx.env.LINEAR_TOKEN_SOURCE === "builddown"
+          ? "Check BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET, and connect Linear on the BuildDown control plane."
+          : "Check LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET against the app's client credentials in Linear, and that client credentials tokens are enabled on the app.",
       }];
     },
   }),

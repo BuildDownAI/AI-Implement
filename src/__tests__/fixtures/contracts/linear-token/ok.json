@@ -1,0 +1,21 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/api/connections/linear/token",
+    "headers": {
+      "authorization": "Bearer <JWT>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "accessToken": "<ACCESS_TOKEN>",
+      "expiresAt": "2027-01-01T00:00:00.000Z"
+    }
+  }
+}
