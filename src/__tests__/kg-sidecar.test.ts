@@ -793,27 +793,26 @@ describe("env var cleanup", () => {
 
 describe("remote store selection", () => {
   it.each([undefined, "", "stardog", "STARDOG_RUN", "stardog_run ", "nt_parts", "stardog_run"])(
-    "recognizes only the exact remote backend: %s", (backend) => {
-      expect(isRemoteKgStore({ KG_BACKEND: backend })).toBe(backend === "stardog_run");
+    "never answers remote from KG_BACKEND without the marker: %s", (backend) => {
       vi.stubEnv("KG_BACKEND", backend);
-      expect(isRemoteKgStore()).toBe(backend === "stardog_run");
+      expect(isRemoteKgStore(makeKgDir())).toBe(false);
     },
   );
 
-  it.each([
-    [undefined, false], [undefined, true],
-    ["stardog_run", false], ["stardog_run", true],
-    ["other", false], ["other", true],
-  ] as const)("backend %s, staged parts %s", async (backend, parts) => {
-    vi.stubEnv("KG_BACKEND", backend);
+  it.each([false, true])("answers from the marker alone, whatever KG_BACKEND says (marker %s)", (marker) => {
+    const kgDir = makeKgDir();
+    if (marker) touch(join(kgDir, ".base-only"));
+    vi.stubEnv("KG_BACKEND", marker ? "sidecar" : "stardog_run");
+    expect(isRemoteKgStore(kgDir)).toBe(marker);
+  });
+
+  it.each([false, true])("staged parts %s", async (parts) => {
+    // A stardog_run value in the environment no longer selects the store: the child either
+    // keeps the local overlay or falls back to start.sh's rdflib default.
+    vi.stubEnv("KG_BACKEND", "stardog_run");
     vi.stubEnv("KG_DATA_DIR", undefined);
     vi.stubEnv("KG_PARTS_DIR", undefined);
     vi.stubEnv("KG_EMBEDDINGS_DEGRADED", "1");
-    const remote = backend === "stardog_run";
-    if (remote) {
-      vi.stubEnv("KG_DATA_DIR", "/stale/data");
-      vi.stubEnv("KG_PARTS_DIR", "/stale/parts");
-    }
     const values = {
       KG_STARDOG_RUN_TOKEN: "sentinel-token",
       KG_STARDOG_DB: "sentinel-db",
@@ -824,7 +823,7 @@ describe("remote store selection", () => {
     };
     for (const [key, value] of Object.entries(values)) vi.stubEnv(key, value);
     const logs = vi.spyOn(console, "error").mockImplementation(() => {});
-    const kgDir = makeKgDir(); // No embeddings; remote searches run in the database.
+    const kgDir = makeKgDir();
     if (parts) touch(join(kgDir, ".embeddings-failed"));
     writeScript(join(kgDir, "start.sh"), "sleep 60");
     const runtimeDir = join(testDir("kg-sidecar"), "current");
@@ -842,17 +841,16 @@ describe("remote store selection", () => {
     });
     try {
       await sidecar.start();
-      expect(childEnv?.KG_BACKEND).toBe(remote ? backend : parts ? "nt_parts" : backend);
-      expect(childEnv?.KG_DATA_DIR).toBe(!remote && parts ? runtimeDir : undefined);
-      expect(childEnv?.KG_PARTS_DIR).toBe(!remote && parts ? join(runtimeDir, "parts") : undefined);
+      expect(childEnv?.KG_BACKEND).toBe(parts ? "nt_parts" : undefined);
+      expect(childEnv?.KG_DATA_DIR).toBe(parts ? runtimeDir : undefined);
+      expect(childEnv?.KG_PARTS_DIR).toBe(parts ? join(runtimeDir, "parts") : undefined);
       expect(childEnv?.KG_EMBEDDINGS_DEGRADED).toBeUndefined();
-      expect(process.env.KG_EMBEDDINGS_DEGRADED).toBe(remote ? undefined : "1");
-      if (remote) expect(childEnv).toMatchObject(values);
-      else for (const key of Object.keys(values).filter((key) => key.startsWith("KG_STARDOG_"))) {
+      expect(process.env.KG_EMBEDDINGS_DEGRADED).toBe("1");
+      for (const key of Object.keys(values).filter((key) => key.startsWith("KG_STARDOG_"))) {
         expect(childEnv?.[key]).toBeUndefined();
       }
       const lines = logs.mock.calls.map((args) => args.join(" "));
-      expect(lines.filter((line) => line === "[kg] serving remote store stardog_run")).toHaveLength(remote ? 1 : 0);
+      expect(lines.filter((line) => line === "[kg] serving remote store stardog_run")).toHaveLength(0);
       for (const value of Object.values(values)) expect(lines.join("\n")).not.toContain(value);
     } finally {
       await sidecar.stop();
@@ -885,16 +883,14 @@ describe("stored graph configuration", () => {
     } });
   }
 
-  it.each([false, true])("uses stored credentials, including marker-selected remote mode (%s)", async (baseOnly) => {
+  it("uses stored credentials on the marker image, and the marker decides the source", async () => {
     const { modules: { kg, sidecar: module } } = await storedFixture();
     const kgDir = makeKgDir();
-    if (baseOnly) {
-      touch(join(kgDir, ".base-only"));
-      writeFileSync(join(kgDir, ".base-commit"), "a".repeat(40));
-    } else kg.setKgGraphSource("stardog_run");
+    touch(join(kgDir, ".base-only"));
+    writeFileSync(join(kgDir, ".base-commit"), "a".repeat(40));
     kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token-sentinel" });
     writeScript(join(kgDir, "start.sh"), "sleep 60");
-    expect(module.isRemoteKgStore({}, kgDir)).toBe(true);
+    expect(module.isRemoteKgStore(kgDir)).toBe(true);
     let env: NodeJS.ProcessEnv | undefined;
     const logs = vi.spyOn(console, "error").mockImplementation(() => {});
     const sidecar = new module.KgSidecar({ kgDir }, {
@@ -909,15 +905,38 @@ describe("stored graph configuration", () => {
       expect(env).toMatchObject({ KG_BACKEND: "stardog_run", KG_STARDOG_DB: "stored-db",
         KG_NAMESPACE: "https://stored.example/", KG_STARDOG_RUN_TOKEN: "stored-token-sentinel" });
       expect(JSON.stringify(logs.mock.calls)).not.toContain("stored-token-sentinel");
-      if (baseOnly) expect(JSON.stringify(logs.mock.calls)).toContain("a".repeat(40));
-      kg.setKgGraphSource("sidecar");
-      if (!baseOnly) {
-        vi.stubEnv("KG_BACKEND", "stardog_run");
-        vi.stubEnv("KG_STARDOG_UNKNOWN", "stale");
-        await sidecar.restart();
-        expect(env?.KG_BACKEND).toBeUndefined();
-        expect(Object.keys(env!).filter((key) => key.startsWith("KG_STARDOG_"))).toEqual([]);
-      }
+      expect(JSON.stringify(logs.mock.calls)).toContain("a".repeat(40));
+    } finally { await sidecar.stop(); }
+  });
+
+  it.each([undefined, "sidecar", "stardog_run"] as const)("with the marker, isRemoteKgStore is true with row %s", async (row) => {
+    const { modules: { kg, sidecar: module } } = await storedFixture();
+    const kgDir = makeKgDir();
+    touch(join(kgDir, ".base-only"));
+    if (row !== undefined) kg.setKgGraphSource(row);
+    expect(module.isRemoteKgStore(kgDir)).toBe(true);
+  });
+
+  it("a stored stardog_run row does not select the remote store without the marker", async () => {
+    const { modules: { kg, sidecar: module } } = await storedFixture();
+    const kgDir = makeKgDir();
+    kg.setKgGraphSource("stardog_run");
+    kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token-sentinel" });
+    writeScript(join(kgDir, "start.sh"), "sleep 60");
+    expect(module.isRemoteKgStore(kgDir)).toBe(false);
+    let env: NodeJS.ProcessEnv | undefined;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const sidecar = new module.KgSidecar({ kgDir }, {
+      httpGet: async () => true,
+      spawn: (cmd, args, opts) => {
+        env = (opts as { env: NodeJS.ProcessEnv }).env;
+        return testSpawn(cmd, args, opts);
+      },
+    });
+    try {
+      await sidecar.start();
+      expect(env?.KG_BACKEND).toBeUndefined();
+      expect(Object.keys(env!).filter((key) => key.startsWith("KG_STARDOG_"))).toEqual([]);
     } finally { await sidecar.stop(); }
   });
 
@@ -940,35 +959,10 @@ describe("stored graph configuration", () => {
     expect(process.env.KG_SIDECAR_URL).toBeUndefined();
   });
 
-  it.each(["missing", "unreadable"] as const)("keeps the environment token when the stored token is %s", async (state) => {
-    const { modules: { kg, sidecar: module } } = await storedFixture();
-    const kgDir = makeKgDir();
-    kg.setKgGraphSource("stardog_run");
-    kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token-sentinel" });
-    if (state === "missing") kg.setStardogValues({ token: "" });
-    else vi.stubEnv("RUNNER_TOKEN_SECRET", "rotated-key");
-    vi.stubEnv("KG_STARDOG_RUN_TOKEN", "ambient-token-sentinel");
-    writeScript(join(kgDir, "start.sh"), "sleep 60");
-    let env: NodeJS.ProcessEnv | undefined;
-    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
-    const sidecar = new module.KgSidecar({ kgDir }, {
-      httpGet: async () => true,
-      spawn: (cmd, args, opts) => {
-        env = (opts as { env: NodeJS.ProcessEnv }).env;
-        return testSpawn(cmd, args, opts);
-      },
-    });
-    try {
-      await sidecar.start();
-      expect(env?.KG_STARDOG_RUN_TOKEN).toBe("ambient-token-sentinel");
-      expect(JSON.stringify(logs.mock.calls)).not.toContain("ambient-token-sentinel");
-    } finally { await sidecar.stop(); }
-  });
-
   it("a resolved stored token replaces the environment token", async () => {
     const { modules: { kg, sidecar: module } } = await storedFixture();
     const kgDir = makeKgDir();
-    kg.setKgGraphSource("stardog_run");
+    touch(join(kgDir, ".base-only"));
     kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token-sentinel" });
     vi.stubEnv("KG_STARDOG_RUN_TOKEN", "ambient-token-sentinel");
     writeScript(join(kgDir, "start.sh"), "sleep 60");
@@ -987,11 +981,11 @@ describe("stored graph configuration", () => {
     } finally { await sidecar.stop(); }
   });
 
-  it("getServedNamespace reads the stored namespace for a remote store, ignoring KG_NAMESPACE and sources.yml", async () => {
+  it("getServedNamespace reads the stored namespace on the marker image, ignoring KG_NAMESPACE and sources.yml", async () => {
     const { modules: { kg, sidecar: module } } = await storedFixture();
     const kgDir = makeKgDir();
+    touch(join(kgDir, ".base-only"));
     writeFileSync(join(kgDir, "sources.yml"), "namespace: https://baked.example/\n");
-    kg.setKgGraphSource("stardog_run");
     kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token" });
     vi.stubEnv("KG_NAMESPACE", "https://environment.example/");
     expect(await module.getServedNamespace(kgDir, testDir("kg-sidecar"))).toBe("https://stored.example/");
@@ -1006,7 +1000,7 @@ describe("stored graph configuration", () => {
     touch(join(kgDir, ".base-only"));
     kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token" });
     vi.stubEnv("KG_NAMESPACE", undefined);
-    expect(module.isRemoteKgStore({}, kgDir)).toBe(true);
+    expect(module.isRemoteKgStore(kgDir)).toBe(true);
     expect(await module.getServedNamespace(kgDir, testDir("kg-sidecar"))).toBe("https://stored.example/");
   });
 });

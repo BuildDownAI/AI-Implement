@@ -1,4 +1,4 @@
-import { getKgGraphSource, getStardogValues, stardogChildEnv } from "./kg-graph-source.js";
+import { getStardogValues, stardogChildEnv } from "./kg-graph-source.js";
 import http from "node:http";
 import { existsSync, accessSync, constants, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -7,11 +7,9 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { stopChildWithBackstop } from "./process-stop.js";
 
-/** Whether the selected backend serves the graph from a remote store. */
-export function isRemoteKgStore(env: NodeJS.ProcessEnv = process.env, kgDir: string = KG_DIR): boolean {
-  if (existsSync(join(kgDir, ".base-only"))) return true;
-  try { return getKgGraphSource() === "stardog_run"; }
-  catch { return env.KG_BACKEND === "stardog_run"; }
+/** Whether the image serves the graph from a remote store. The image alone decides. */
+export function isRemoteKgStore(kgDir: string = KG_DIR): boolean {
+  return existsSync(join(kgDir, ".base-only"));
 }
 
 /** Default directory where the baked KG graph lives inside the image. */
@@ -42,7 +40,7 @@ export async function getServedNamespace(
 ): Promise<string | null> {
   // A base-only image has no local graph, and the sidecar child takes its namespace from the
   // stored row. Reading the environment first would disagree with what the child serves.
-  if (isRemoteKgStore(process.env, kgDir)) {
+  if (isRemoteKgStore(kgDir)) {
     try {
       return getStardogValues().namespace || null;
     } catch {
@@ -187,7 +185,7 @@ export class KgSidecar {
     process.env.KG_SIDECAR_URL = SIDECAR_URL;
     console.error(`[kg] KG_SIDECAR_URL set to ${SIDECAR_URL}`);
 
-    if (!isRemoteKgStore(childEnv, this._kgDir) && checkDegraded(this._kgDir)) {
+    if (!isRemoteKgStore(this._kgDir) && checkDegraded(this._kgDir)) {
       console.error("[kg] WARNING: embeddings missing — hybrid search is lexical-only");
       process.env.KG_EMBEDDINGS_DEGRADED = "1";
     }
@@ -247,7 +245,7 @@ export class KgSidecar {
   private _resolveChildEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
 
-    if (isRemoteKgStore(env, this._kgDir)) {
+    if (isRemoteKgStore(this._kgDir)) {
       try { Object.assign(env, stardogChildEnv(), { KG_BACKEND: "stardog_run" }); }
       catch { /* Database unavailable: retain the legacy environment fallback. */ }
       delete env.KG_DATA_DIR;

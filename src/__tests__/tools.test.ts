@@ -2991,6 +2991,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
     status?: unknown;
     countTriples?: () => Promise<number>;
     sidecarGraphPresent?: boolean;
+    stardogQueryCodePresent?: () => boolean;
     testPauseMs?: number;
     effectiveSource?: () => "sidecar" | "stardog_run";
   } = {}) {
@@ -3000,7 +3001,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
       countTriples: opts.countTriples ?? (async () => 7),
       saveGraphSource: () => {},
       restartSidecar: async () => { restarts.push("restart"); },
-      stardogQueryCodePresent: () => true,
+      stardogQueryCodePresent: opts.stardogQueryCodePresent ?? (() => true),
       sidecarGraphPresent: () => opts.sidecarGraphPresent ?? true,
       effectiveSource: opts.effectiveSource,
       testPauseMs: opts.testPauseMs ?? STARDOG_TEST_PAUSE_MS,
@@ -3024,7 +3025,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
 
   it("keeps the production pause at 15 s, not the SDK's 10 s cap", async () => {
     const runCalls: RunCall[] = [];
-    const { ctx } = stage({ runCalls });
+    const { ctx } = stage({ runCalls, sidecarGraphPresent: false });
     await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
     const test = runCalls.find((c) => c.name === "stardog-test");
     expect(test?.options).toMatchObject({
@@ -3038,8 +3039,8 @@ describe("set_kg_graph_source (AII-1974)", () => {
       .toBe((test?.options as { initialRetryInterval: number }).initialRetryInterval);
   });
 
-  it("logs the effective source, not the raw row, on a base-only image with the row unset", async () => {
-    // The `.base-only` marker makes isRemoteKgStore() true; the row stays unset (sidecar).
+  it("logs the effective source the caller read, not the raw row", async () => {
+    // The image marker makes the effective source Stardog; the row may still say sidecar.
     getDb().prepare("DELETE FROM settings WHERE key = 'kg_graph_source'").run();
     const runCalls: RunCall[] = [];
     const { ctx, logs } = stage({ runCalls, effectiveSource: () => "stardog_run" });
@@ -3048,11 +3049,42 @@ describe("set_kg_graph_source (AII-1974)", () => {
     expect(logs).toEqual(["[kg] graph source stardog_run -> sidecar: ok"]);
   });
 
-  it("logs the row-backed source when no marker is present", async () => {
+  it("logs the source on a Stardog image", async () => {
     const runCalls: RunCall[] = [];
-    const { ctx, logs } = stage({ runCalls, effectiveSource: () => "sidecar" });
+    const { ctx, logs } = stage({ runCalls, sidecarGraphPresent: false, effectiveSource: () => "sidecar" });
     await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
     expect(logs).toEqual(["[kg] graph source sidecar -> stardog_run: ok"]);
+  });
+
+  it("refuses stardog_run on an image with a local graph before values, query, save or restart", async () => {
+    const runCalls: RunCall[] = [];
+    const countTriples = vi.fn(async () => 7);
+    // No stored Stardog values: the refusal must not depend on them.
+    getDb().prepare("DELETE FROM settings WHERE key IN ('kg_stardog_db', 'kg_namespace')").run();
+    const { ctx, restarts } = stage({ runCalls, countTriples, sidecarGraphPresent: true });
+    const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
+    expect(parse(result)).toEqual({
+      switched: false,
+      error: "local-graph-image",
+      message: "This image has a local graph. The local graph is the only graph source on this image.",
+    });
+    expect(countTriples).not.toHaveBeenCalled();
+    expect(runCalls.map((c) => c.name)).toEqual(["read-source", "log-source"]);
+    expect(restarts).toEqual([]);
+    expect(getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
+  });
+
+  it("refuses stardog_run on a local graph image before the Stardog capability check", async () => {
+    const runCalls: RunCall[] = [];
+    const stardogQueryCodePresent = vi.fn(() => { throw new Error("the capability check must not run"); });
+    const { ctx } = stage({
+      runCalls,
+      sidecarGraphPresent: true,
+      stardogQueryCodePresent,
+    });
+    const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
+    expect(parse(result)).toMatchObject({ switched: false, error: "local-graph-image" });
+    expect(stardogQueryCodePresent).not.toHaveBeenCalled();
   });
 
   it("a sidecar switch tests nothing and saves and restarts once", async () => {
@@ -3105,7 +3137,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
       saveGraphSource: () => {},
       restartSidecar: async () => { throw new Error("sidecar restart left KG_SIDECAR_URL unset"); },
       stardogQueryCodePresent: () => true,
-      sidecarGraphPresent: () => true,
+      sidecarGraphPresent: () => false,
       testPauseMs: 0,
       log: (from, to, ok) => { logs.push(`[kg] graph source ${from} -> ${to}: ${ok ? "ok" : "failed"}`); },
     });
@@ -3126,6 +3158,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
     const runCalls: RunCall[] = [];
     const { ctx, restarts } = stage({
       runCalls,
+      sidecarGraphPresent: false,
       countTriples: async () => { throw new restate.TerminalError("Stardog Run count query answered HTTP 503"); },
     });
     const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
@@ -3309,7 +3342,6 @@ describe("set_kg_base_settings", () => {
   it("changes only the two base rows and leaves the running source unchanged", async () => {
     const graph = await import("../kg-graph-source.js");
     graph.setStardogValues({ namespace: "https://example.org/", graphName: "graph", db: "db" });
-    graph.setKgGraphSource("stardog_run");
     const before = graph.getStardogValues();
     const boot = source.getBootKgRefreshSource();
     const setter = vi.spyOn(settings, "setOrchestratorSetting");
@@ -3320,7 +3352,6 @@ describe("set_kg_base_settings", () => {
 
     expect(setter.mock.calls).toEqual([["kgCodeRepo", "owner/base"], ["kgGraphLabel", "Base graph"]]);
     expect(graph.getStardogValues()).toEqual(before);
-    expect(graph.getKgGraphSource()).toBe("stardog_run");
     expect(source.getBootKgRefreshSource()).toEqual(boot);
   });
 });

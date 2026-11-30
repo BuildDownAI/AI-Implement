@@ -2848,11 +2848,10 @@ describe("admin settings", () => {
       expect((await getSettings(token)).kg_graph_label).toBe(label);
     });
 
-    it("POST /api/settings with kgGraphSource does not change the source", async () => {
+    it("POST /api/settings with kgGraphSource does not write the source row", async () => {
       const token = await login("secret");
       const res = await request("/api/settings", "POST", "secret", { kgGraphSource: "stardog_run" } as never, token);
       expect(res.statusCode).toBe(200);
-      expect((await getSettings(token)).kgGraphSource).toBe("sidecar");
       expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
     });
 
@@ -2870,13 +2869,21 @@ describe("admin settings", () => {
       }
     });
 
-    it("GET /api/settings shows the base-only image as stardog_run while the row is unset", async () => {
+    it("GET /api/settings reports the Stardog image as stardog_run", async () => {
       const token = await login("secret");
-      // `isRemoteKgStore` is true with the `.base-only` marker (src/__tests__/kg-sidecar.test.ts
-      // proves the marker itself); the admin read must report that effective source, not the row.
-      expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
       const res = await requestWithDeps("/api/settings", "GET", token, { isRemoteKgStore: () => true });
       expect(JSON.parse(res.body).kgGraphSource).toBe("stardog_run");
+    });
+
+    it("GET /api/settings answers sidecar on a local graph image whatever the stored row says", async () => {
+      const token = await login("secret");
+      // `isRemoteKgStore` is false without the `.base-only` marker (src/__tests__/kg-sidecar.test.ts
+      // proves the marker itself). A stale `stardog_run` row must not change what the image serves.
+      modules.kgGraphSource.setKgGraphSource("stardog_run");
+      expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get())
+        .toEqual({ value: "stardog_run" });
+      const res = await requestWithDeps("/api/settings", "GET", token, { isRemoteKgStore: () => false });
+      expect(JSON.parse(res.body).kgGraphSource).toBe("sidecar");
     });
   });
 
