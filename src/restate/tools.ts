@@ -2046,7 +2046,7 @@ export const setKgGraphSourceTool = tool(
 
     let suspended = false;
     try {
-      if (to === "sidecar" && !deps.sidecarGraphPresent()) return await failLogged("no-sidecar-graph");
+      if (to === "sidecar" && !deps.sidecarGraphPresent()) return await failLogged("no-sidecar-graph", "This image has no local graph. Stardog is the only graph source on this image.");
 
       let triples: number | undefined;
       if (to === "stardog_run") {
