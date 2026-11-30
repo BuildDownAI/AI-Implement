@@ -2360,10 +2360,14 @@ describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNE
       await executor.invoke({ ...base, model: deepseekModel });
       const args = [...log[0].args];
       args.splice(args.length - 1, 0, "--skip-git-repo-check", "-c", `model_providers.openrouter.base_url="http://127.0.0.1:${(server.address() as AddressInfo).port}/v1"`);
-      for (const withCatalog of [true, false]) {
+      const captures: Record<"control" | "catalog", Record<string, any>> = {} as never;
+      const proofHome = testDir("proof-home");
+      for (const withCatalog of [false, true]) {
+        const capture = withCatalog ? "catalog" : "control";
         const runArgs = withCatalog ? args : args.filter((arg, index) => !arg.startsWith("model_catalog_json=") && !(arg === "-c" && args[index + 1]?.startsWith("model_catalog_json=")));
+        const before = bodies.length;
         const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-          const child = realSpawn("codex", runArgs, { cwd: workspace, env: { PATH: process.env.PATH, HOME: testDir("proof-user"), CODEX_HOME: testDir("proof-codex"), OPENROUTER_API_KEY: SYNTHETIC_KEY } });
+          const child = realSpawn("codex", runArgs, { cwd: workspace, env: { PATH: process.env.PATH, HOME: proofHome, CODEX_HOME: proofHome, OPENROUTER_API_KEY: SYNTHETIC_KEY } });
           let stderr = "";
           child.stdout.resume();
           child.stderr.on("data", (chunk) => { stderr += chunk; });
@@ -2373,15 +2377,34 @@ describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNE
         });
         if (withCatalog) expect(result.stderr).not.toContain("Defaulting to fallback metadata");
         expect(result.code, result.stderr).toBe(0);
+        expect(bodies).toHaveLength(before + 1);
+        captures[capture] = bodies[before];
       }
       expect(bodies).toHaveLength(2);
-      expect(bodies[0].reasoning.effort).toBe("high");
-      expect(bodies[0].tools).toEqual(expect.arrayContaining([expect.objectContaining({ type: "custom", name: "apply_patch" })]));
-      expect(bodies[0].tools.some((tool: { name?: string }) => tool.name === "exec_command")).toBe(true);
-      expect(bodies[0].instructions).toBeUndefined();
-      expect(bodies[1].reasoning?.effort).toBeUndefined();
-      expect(bodies[1].tools.some((tool: { name?: string }) => tool.name === "apply_patch")).toBe(false);
-      console.info("[catalog-proof] real request fields", JSON.stringify(bodies.map((body) => ({ model: body.model, reasoning: body.reasoning, text: body.text, tools: body.tools.map((tool: { type: string; name?: string }) => ({ type: tool.type, name: tool.name })), instructionsLength: body.instructions?.length }))));
+      const { control, catalog } = captures;
+      const toolNames = (body: Record<string, any>): string[] => body.tools.map((tool: { type: string; name?: string }) => `${tool.type}:${tool.name ?? ""}`).sort();
+      const catalogTools = toolNames(catalog);
+      const controlTools = toolNames(control);
+      expect(typeof control.instructions).toBe("string");
+      expect(control.instructions.length).toBeGreaterThan(0);
+      expect(control.instructions).toContain("You are a coding agent running in the Codex CLI");
+      expect(catalog.instructions).toBe(control.instructions);
+      expect(catalogTools.filter((name) => name !== "custom:apply_patch")).toEqual(controlTools);
+      expect(catalogTools).toContain("custom:apply_patch");
+      expect(catalog.reasoning.effort).toBe("high");
+      expect(control.reasoning?.effort).toBeUndefined();
+      expect(catalog.tools).toContainEqual(expect.objectContaining({ type: "custom", name: "apply_patch", description: expect.stringContaining("FREEFORM"), format: expect.objectContaining({ type: "grammar", syntax: "lark" }) }));
+      const namespaceTools = (body: Record<string, any>, name: string) => body.tools.find((tool: { type: string; name?: string }) => tool.type === "namespace" && tool.name === name);
+      const controlNamespace = namespaceTools(control, "multi_agent_v1");
+      expect(controlNamespace).toBeDefined();
+      expect(namespaceTools(catalog, "multi_agent_v1")?.tools.map((tool: { name: string }) => tool.name).sort()).toEqual(controlNamespace.tools.map((tool: { name: string }) => tool.name).sort());
+      expect(namespaceTools(catalog, "collaboration")).toBeUndefined();
+      const developerText = (body: Record<string, any>): string[] => body.input
+        .filter((item: { role?: string }) => item.role === "developer")
+        .map((item: { content?: Array<{ text?: string }> }) => item.content?.map((part) => part.text ?? "").join("") ?? "");
+      expect(developerText(catalog)).toEqual(developerText(control));
+      expect(catalog.text).toEqual({ verbosity: "low" });
+      console.info("[catalog-proof] real request fields", JSON.stringify({ control: { instructionsLength: control.instructions?.length, reasoning: control.reasoning, text: control.text, tools: controlTools }, catalog: { instructionsLength: catalog.instructions?.length, reasoning: catalog.reasoning, text: catalog.text, tools: catalogTools } }));
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
