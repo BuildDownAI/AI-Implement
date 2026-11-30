@@ -1,15 +1,17 @@
 import { parse as parseToml } from "smol-toml";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { execFileSync, type spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn as realSpawn, execFileSync, type spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
+import { codexModelCatalogArgs, CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, openrouterProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
 import { buildModelInvocationEnv, ModelAuthClientError, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { READ_ONLY_TOOL_PARAMS } from "../pipeline/steps/read-only-tools.js";
-import type { CodexProtocolDriver, CodexTransportResult, CodexTransportRunInput } from "../pipeline/codex-planning-adapter.js";
+import { createCodexPlanningDriver, type CodexProtocolDriver, type CodexTransportResult, type CodexTransportRunInput } from "../pipeline/codex-planning-adapter.js";
 import type { InvokeParams } from "../pipeline/types.js";
 import { testDir, testTempRoot } from "./helpers/test-dir.js";
 
@@ -176,7 +178,7 @@ describe("CodexExecutor result contract", () => {
     let config: string | undefined;
     const run = vi.fn<CodexProtocolDriver["run"]>(async (input) => {
       expect(input.modelProvider).toBe("openrouter");
-      expect(input.model).toBe("openai/example");
+      expect(input.model).toBe("deepseek/deepseek-v4.1-flash-1017");
       config = readFileSync(join(log[0].env.CODEX_HOME, "config.toml"), "utf8");
       return {
         result: { stdout: "done", stderr: "", exitCode: 0, tokensUsed: 0,
@@ -188,7 +190,7 @@ describe("CodexExecutor result contract", () => {
       auth: { invoke: async (_id, cb) => cb({ ...selected, codexProvider: "openrouter", env: { ...selected.env, CODEX_API_KEY: "synthetic-collision", OPENAI_BASE_URL: "http://127.0.0.1:8080/v1" } }) },
       ...(agentStage !== "implementation" ? { protocolDriver: { policy: agentStage, run } } : {}),
     });
-    const result = await executor.invoke({ ...base, model: "openai/example", agentStage });
+    const result = await executor.invoke({ ...base, model: "deepseek/deepseek-v4.1-flash-1017", agentStage });
     expect(result.terminalStatus?.isError).toBe(false);
     const args = log[0].args;
     const policyArg = args.find((arg) => arg.startsWith("shell_environment_policy.exclude="));
@@ -211,10 +213,13 @@ describe("CodexExecutor result contract", () => {
     ]) expect(args).toContain(pair);
     expect(args.join(" ")).not.toMatch(/openai_api_key|chatgpt_plan|openai_base_url/);
     expect(args.join(" ")).not.toContain(SYNTHETIC_KEY);
-    expect(args.join(" ")).toContain("openai/example");
+    expect(args.join(" ")).toContain("deepseek/deepseek-v4.1-flash-1017");
+    expect(args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(true);
     if (agentStage !== "implementation") {
+      expect(args).toContain(`model_catalog_json=${JSON.stringify(join(log[0].env.CODEX_HOME, "codex-model-catalog.json"))}`);
+      expect(config).not.toContain("model_catalog_json");
       expect(parseToml(config!)).toMatchObject({
-        model: "openai/example",
+        model: "deepseek/deepseek-v4.1-flash-1017",
         model_provider: "openrouter",
         model_providers: { openrouter: {
           name: "OpenRouter", base_url: "https://openrouter.ai/api/v1",
@@ -1187,6 +1192,60 @@ describe("app-server trusted view (AII-1002)", () => {
     expect(log[0].args[0]).toBe("exec");
     expect(viewDirs()).toEqual([]);
   });
+
+  it.each(["planning", "review"] as const)("writes the same read-only catalog copy for %s", async (agentStage) => {
+    const source = JSON.parse(readFileSync(join(import.meta.dirname, "../../session/codex-model-catalog.json"), "utf8")) as {
+      models: Array<Record<string, unknown>>;
+    };
+    let seen: { args: string[]; config: string; copy: string; mode: number; root: string } | undefined;
+    const log: Spawned[] = [];
+    const driver: CodexProtocolDriver = {
+      policy: agentStage,
+      async run() {
+        const home = log[0].env.CODEX_HOME;
+        const copy = join(home, "codex-model-catalog.json");
+        seen = {
+          args: log[0].args,
+          config: readFileSync(join(home, "config.toml"), "utf8"),
+          copy: readFileSync(copy, "utf8"),
+          mode: statSync(copy).mode & 0o777,
+          root: dirname(home),
+        };
+        return okResult();
+      },
+    };
+    const { executor } = run([{ hang: true, dieOn: ["SIGTERM"] }], log, driver.run, {
+      auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin" } }) },
+      ...(agentStage === "review" ? { protocolDriver: driver } : {}),
+    });
+    await executor.invoke({ ...base, model: deepseekModel, agentStage });
+
+    const copyPath = join(log[0].env.CODEX_HOME, "codex-model-catalog.json");
+    expect(seen!.args).toContain(`model_catalog_json=${JSON.stringify(copyPath)}`);
+    expect(seen!.config).not.toContain("model_catalog_json");
+    expect(seen!.mode).toBe(0o400);
+    const copy = JSON.parse(seen!.copy) as typeof source;
+    expect(copy.models).toHaveLength(source.models.length);
+    for (const [index, entry] of copy.models.entries()) {
+      expect(entry).toEqual({ ...source.models[index], apply_patch_tool_type: null });
+    }
+    expect(JSON.parse(readFileSync(join(import.meta.dirname, "../../session/codex-model-catalog.json"), "utf8"))).toEqual(source);
+    expect(existsSync(seen!.root)).toBe(false);
+  });
+
+  it("does not attach a catalog on the app-server path for a non-OpenRouter provider", async () => {
+    let files: string[] = [];
+    const log: Spawned[] = [];
+    const { executor } = run([{ hang: true, dieOn: ["SIGTERM"] }], log, async () => {
+      files = readdirSync(log[0].env.CODEX_HOME).sort();
+      return okResult();
+    }, {
+      auth: { invoke: async (_id, cb) => cb({ codexProvider: "chatgpt-plan", strippedKeys: [], env: { PATH: "/usr/bin" } }) },
+    });
+    await executor.invoke({ ...base, model: deepseekModel, agentStage: "planning" });
+    expect(log[0].args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(files).toEqual(["config.toml"]);
+  });
 });
 
 describe("invocation deadline across attempts", () => {
@@ -1935,4 +1994,686 @@ describe("ephemeral full access (AII-1437)", () => {
       expect(log).toHaveLength(1);
     });
   });
+});
+
+const deepseekModel = "deepseek/deepseek-v4.1-flash-1017";
+
+const catalogOkResult = (): CodexTransportResult => ({
+  result: {
+    stdout: "plan",
+    stderr: "",
+    exitCode: 0,
+    tokensUsed: 0,
+    terminalStatus: { subtype: "success", isError: false },
+    signal: null,
+  },
+  sawUnsafe: false,
+  stopReason: null,
+});
+
+async function invokeOpenRouterCatalog(
+  transport: "exec" | "app-server",
+  catalogPaths: string[],
+  model = deepseekModel,
+) {
+  let files: string[] = [];
+  let copy = "";
+  let config = "";
+  const driver: CodexProtocolDriver = {
+    policy: "planning",
+    async run() {
+      const home = log[0].env.CODEX_HOME;
+      files = readdirSync(home).sort();
+      if (files.includes("codex-model-catalog.json")) copy = readFileSync(join(home, "codex-model-catalog.json"), "utf8");
+      config = readFileSync(join(home, "config.toml"), "utf8");
+      return catalogOkResult();
+    },
+  };
+  const { executor, log } = make(transport === "exec" ? [{ stdout: message("done") }] : [{ hang: true, dieOn: ["SIGTERM"] }], {
+    codexModelCatalogPaths: catalogPaths,
+    auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin" } }) },
+    ...(transport === "app-server" ? { protocolDriver: driver } : {}),
+  });
+  const result = await executor.invoke({ ...base, model, agentStage: transport === "exec" ? "implementation" : "planning" });
+  return { result, log, args: log[0]?.args ?? [], files, copy, config };
+}
+
+describe("OpenRouter model catalog", () => {
+  it.each([undefined, "chatgpt-plan", "openrouter"] as const)("keeps unmatched provider/model behavior: %s", async (provider) => {
+    for (const model of [deepseekModel, "unknown/model"]) {
+      const { executor, log } = make([{ stdout: message("done") }], {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: provider, strippedKeys: [], env: {} }) },
+      });
+      await executor.invoke({ ...base, model });
+      expect(log[0].args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(provider === "openrouter" && model === deepseekModel);
+    }
+  });
+
+  it("resolves packaged and local assets independently of workspace and tolerates missing assets", () => {
+    const local = join(import.meta.dirname, "../../session/codex-model-catalog.json");
+    const packaged = join(testDir("catalog-package"), "codex-model-catalog.json");
+    writeFileSync(packaged, readFileSync(local));
+    expect(codexModelCatalogArgs(deepseekModel, [packaged, local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(packaged)}`]);
+    expect(codexModelCatalogArgs(deepseekModel, ["/missing/catalog", local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(local)}`]);
+    expect(codexModelCatalogArgs(deepseekModel, ["/missing/catalog"])).toEqual([]);
+    expect(readFileSync(local, "utf8")).not.toContain(SYNTHETIC_KEY);
+  });
+
+  it("continues past a valid catalog without the requested model on both transports", async () => {
+    const local = join(import.meta.dirname, "../../session/codex-model-catalog.json");
+    const unmatched = join(testDir("catalog-unmatched-prefix"), "codex-model-catalog.json");
+    writeFileSync(unmatched, JSON.stringify({ models: [{ slug: "other/model" }] }));
+
+    expect(codexModelCatalogArgs(deepseekModel, [unmatched, local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(local)}`]);
+
+    const appServer = await invokeOpenRouterCatalog("app-server", [unmatched, local]);
+    expect(appServer.result.failure).toBeUndefined();
+    const catalogArg = appServer.args.find((arg) => arg.startsWith("model_catalog_json="));
+    expect(catalogArg).toBeDefined();
+    expect(JSON.parse(catalogArg!.slice("model_catalog_json=".length))).toBe(join(dirname(appServer.log[0].env.CODEX_HOME), "home", "codex-model-catalog.json"));
+    expect(appServer.files).toEqual(["codex-model-catalog.json", "config.toml"]);
+    expect(JSON.parse(appServer.copy)).toMatchObject({
+      models: [expect.objectContaining({ slug: deepseekModel, apply_patch_tool_type: null })],
+    });
+  });
+
+  it("leaves app-server argv and config unchanged for an unmatched model and writes no copy", async () => {
+    const unmatched = join(testDir("catalog-unmatched"), "codex-model-catalog.json");
+    writeFileSync(unmatched, JSON.stringify({ models: [{ slug: "other/model" }] }));
+    const missing = join(testDir("catalog-absent"), "codex-model-catalog.json");
+
+    const control = await invokeOpenRouterCatalog("app-server", [missing]);
+    const actual = await invokeOpenRouterCatalog("app-server", [unmatched]);
+
+    expect(actual.result.failure).toBeUndefined();
+    expect(actual.args).toEqual(control.args);
+    expect(actual.args).not.toEqual([]);
+    expect(actual.config).toContain('model_provider = "openrouter"');
+    expect(actual.config).toContain(`model = ${JSON.stringify(deepseekModel)}`);
+    expect(actual.config).not.toContain("model_catalog_json");
+    expect(actual.args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(actual.files).toEqual(["config.toml"]);
+    expect(control.files).toEqual(["config.toml"]);
+  });
+
+  it.each(["exec", "app-server"] as const)("is silent for a missing catalog on %s", async (transport) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const missing = join(testDir("catalog-missing-transport"), "codex-model-catalog.json");
+    const actual = await invokeOpenRouterCatalog(transport, [missing]);
+
+    expect(actual.result.failure).toBeUndefined();
+    expect(actual.log).toHaveLength(1);
+    expect(actual.args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(actual.files).toEqual(transport === "app-server" ? ["config.toml"] : []);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["exec", "invalid JSON", '{"models": [', "invalid JSON"],
+    ["exec", "absent models", '{"other":true}', "missing models array"],
+    ["exec", "non-array models", '{"models":"not-an-array"}', "missing models array"],
+    ["app-server", "invalid JSON", '{"models": [', "invalid JSON"],
+    ["app-server", "absent models", '{"other":true}', "missing models array"],
+    ["app-server", "non-array models", '{"models":"not-an-array"}', "missing models array"],
+  ] as const)("warns once for %s with %s", async (transport, _name, content, fault) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const damaged = join(testDir("catalog-damaged-transport"), "codex-model-catalog.json");
+    writeFileSync(damaged, content);
+    const actual = await invokeOpenRouterCatalog(transport, [damaged]);
+
+    expect(actual.result.failure).toBeUndefined();
+    expect(actual.log).toHaveLength(1);
+    expect(actual.args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(actual.files).toEqual(transport === "app-server" ? ["config.toml"] : []);
+    expect(warn.mock.calls).toHaveLength(1);
+    expect(String(warn.mock.calls[0][0])).toContain(damaged);
+    expect(String(warn.mock.calls[0][0])).toContain(fault);
+    expect(String(warn.mock.calls[0][0])).not.toContain(content);
+  });
+
+  it("warns once for a damaged catalog and not for a missing one", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const missing = join(testDir("catalog-missing"), "codex-model-catalog.json");
+    const invalid = join(testDir("catalog-invalid"), "codex-model-catalog.json");
+    const noModels = join(testDir("catalog-no-models"), "codex-model-catalog.json");
+    writeFileSync(invalid, '{"models": [');
+    writeFileSync(noModels, JSON.stringify({ models: { slug: deepseekModel } }));
+
+    expect(codexModelCatalogArgs(deepseekModel, [missing])).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+
+    expect(codexModelCatalogArgs(deepseekModel, [invalid])).toEqual([]);
+    expect(warn.mock.calls).toEqual([[expect.stringContaining(invalid)]]);
+    expect(String(warn.mock.calls[0][0])).toContain("invalid JSON");
+    expect(String(warn.mock.calls[0][0])).not.toContain('{"models": [');
+
+    warn.mockClear();
+    expect(codexModelCatalogArgs(deepseekModel, [noModels])).toEqual([]);
+    expect(warn.mock.calls).toEqual([[expect.stringContaining(noModels)]]);
+    expect(String(warn.mock.calls[0][0])).toContain("missing models array");
+    expect(String(warn.mock.calls[0][0])).not.toContain(deepseekModel);
+  });
+});
+
+const SESSION_ID = "run-session-11111111-1111-4111-8111-111111111111";
+
+const sessionOkDriver = (): CodexTransportResult => ({
+  result: {
+    stdout: "ok", stderr: "", exitCode: 0, tokensUsed: 0,
+    terminalStatus: { subtype: "success", isError: false }, signal: null,
+  },
+  sawUnsafe: false,
+  stopReason: null,
+});
+
+describe("OpenRouter sticky-routing session header (AII-2159)", () => {
+  const headers = (config: string): Record<string, string> => {
+    const parsed = parseToml(config) as { model_providers?: Record<string, { http_headers?: Record<string, string> }> };
+    return parsed.model_providers?.openrouter?.http_headers ?? {};
+  };
+  const selectedFor = (provider: "openrouter" | "chatgpt-plan" | undefined) => ({
+    invoke: async <T>(_id: string, cb: (i: ModelInvocation) => Promise<T>): Promise<T> =>
+      cb({
+        codexProvider: provider,
+        strippedKeys: [],
+        env: {
+          PATH: "/usr/bin",
+          ...(provider === "openrouter"
+            ? { OPENROUTER_API_KEY: SYNTHETIC_KEY }
+            : provider === "chatgpt-plan"
+              ? { CHATGPT_PLAN_ACCESS_TOKEN: "synthetic-plan-token-0000" }
+              : { CODEX_API_KEY: SYNTHETIC_KEY }),
+        },
+      }),
+  });
+  it("exec: one header for two invocations of one run, and no provider.order", async () => {
+    const { executor, log } = make([{ stdout: message("done") }, { stdout: message("done") }], {
+      auth: selectedFor("openrouter"),
+      openrouterSessionId: SESSION_ID,
+    });
+    const call = { ...base, model: deepseekModel, agentStage: "implementation" as const };
+    await executor.invoke(call);
+    await executor.invoke(call);
+    expect(log).toHaveLength(2);
+    for (const spawned of log) {
+      expect(spawned.args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+      expect(spawned.args.join(" ")).not.toContain("provider.order");
+      expect(spawned.args.join(" ")).not.toMatch(/provider_order|model_providers\.openrouter\.order/);
+    }
+    expect(log[1].args).toEqual(log[0].args);
+  });
+
+  it("a transient retry of one invocation carries the same header", async () => {
+    const { executor, log } = make(
+      [{ exitCode: 1, stderr: "stream error: 503 service unavailable", stdout: [ev({ type: "turn.started" })] }, { stdout: message("done") }],
+      { auth: selectedFor("openrouter"), openrouterSessionId: SESSION_ID, sleepImpl: async () => {} },
+    );
+    const result = await executor.invoke({ ...base, model: deepseekModel, agentStage: "implementation", ...retry });
+    expect(result.attempts).toBe(2);
+    expect(log).toHaveLength(2);
+    expect(log[1].args).toEqual(log[0].args);
+    for (const spawned of log) {
+      expect(spawned.args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+    }
+  });
+
+  it("app-server: writes the header into the provider table, identical across invocations", async () => {
+    const configs: string[] = [];
+    let n = 0;
+    const protocolDriver: CodexProtocolDriver = {
+      policy: "planning",
+      async run() {
+        configs.push(readFileSync(join(log[n++].env.CODEX_HOME, "config.toml"), "utf8"));
+        return sessionOkDriver();
+      },
+    };
+    const log: Spawned[] = [];
+    const executor = new CodexExecutor(workspace, {
+      auth: selectedFor("openrouter"),
+      profileId: "p1",
+      allowRepositoryWrites: true,
+      protocolDriver,
+      openrouterSessionId: SESSION_ID,
+      spawnImpl: makeSpawn([{ hang: true, dieOn: ["SIGTERM"] }, { hang: true, dieOn: ["SIGTERM"] }], log),
+      sleepImpl: async () => {},
+      termWaitMs: 30,
+      killWaitMs: 30,
+    });
+    const call = { ...base, model: deepseekModel, agentStage: "planning" as const };
+    await executor.invoke(call);
+    await executor.invoke(call);
+    expect(log).toHaveLength(2);
+    expect(headers(configs[0])).toEqual({ "x-session-id": SESSION_ID });
+    expect(headers(configs[1])).toEqual({ "x-session-id": SESSION_ID });
+    expect(log[0].args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+    const stableArgs = (args: string[]): string[] => args.map((arg) => arg.replace(/codex-view-[^/]+/g, "codex-view-<id>"));
+    expect(stableArgs(log[1].args)).toEqual(stableArgs(log[0].args));
+    expect(log[1].args).toContain(`model_catalog_json=${JSON.stringify(join(log[1].env.CODEX_HOME, "codex-model-catalog.json"))}`);
+    expect(configs[0]).not.toContain("provider.order");
+  });
+
+  it.each([undefined, "chatgpt-plan"] as const)("adds no header for provider %s", async (provider) => {
+    const { executor, log } = make([{ stdout: message("done") }], {
+      auth: selectedFor(provider),
+      openrouterSessionId: SESSION_ID,
+    });
+    await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(log[0].args.join(" ")).not.toContain("x-session-id");
+    expect(log[0].args.join(" ")).not.toContain("http_headers");
+  });
+
+  it("adds no header when no run identifier is supplied", async () => {
+    const { executor, log } = make([{ stdout: message("done") }], { auth: selectedFor("openrouter") });
+    await executor.invoke({ ...base, model: deepseekModel, agentStage: "implementation" });
+    expect(log[0].args.join(" ")).not.toContain("x-session-id");
+    expect(log[0].args.join(" ")).not.toContain("http_headers");
+  });
+
+  it("treats an empty identifier as absent and rejects an oversized one", () => {
+    expect(() => openrouterProviderArgs("")).not.toThrow();
+    expect(() => openrouterProviderArgs("x".repeat(257))).toThrow(/1-256/);
+    expect(openrouterProviderArgs(SESSION_ID)).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+    expect(openrouterProviderArgs(SESSION_ID).join(" ")).not.toContain("provider.order");
+  });
+});
+
+const pinnedVersion = (() => {
+  try { return execFileSync("codex", ["--version"], { encoding: "utf8" }).trim(); } catch { return ""; }
+})();
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned acceptance of the OpenRouter session header", () => {
+  // Each case reuses the executor's generated OpenRouter argv and redirects only the provider URL to a loopback
+  // Responses provider; the pinned CLI must accept the arguments and deliver `x-session-id` on the real request.
+  const spawnArgs = async (agentStage: "implementation" | "planning"): Promise<string[]> => {
+    const { executor, log } = make(
+      agentStage === "implementation" ? [{ stdout: message("done") }] : [{ hang: true, dieOn: ["SIGTERM"] }],
+      {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: process.env.PATH ?? "/usr/bin" } }) },
+        openrouterSessionId: SESSION_ID,
+        ...(agentStage === "planning" ? { protocolDriver: { policy: "planning", run: async () => sessionOkDriver() } } : {}),
+      },
+    );
+    await executor.invoke({ ...base, model: deepseekModel, agentStage });
+    return log[0].args;
+  };
+  const accepts = async (args: string[]): Promise<string> => {
+    const child = realSpawn("codex", args, {
+      cwd: workspace,
+      env: { PATH: process.env.PATH, HOME: testDir("session-proof-user"), CODEX_HOME: testDir("session-proof-codex"), OPENROUTER_API_KEY: SYNTHETIC_KEY },
+    });
+    let stderr = "";
+    child.stdout.resume();
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const exit = new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code) => resolve(code));
+    });
+    child.stdin.end("Reply done without using tools.");
+    return `${await exit}:${stderr}`;
+  };
+
+  it("exec: accepts the generated argv and delivers the header to a loopback Responses provider", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const seen: Array<string | undefined> = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        seen.push(req.headers["x-session-id"] as string | undefined);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end([
+          { type: "response.created", response: { id: "resp_session_proof" } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_session_proof", content: [{ type: "output_text", text: "done" }] } },
+          { type: "response.completed", response: { id: "resp_session_proof", usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const raw = await spawnArgs("implementation");
+      const args = raw
+        .filter((arg, index) => !arg.startsWith("model_catalog_json=") && !(arg === "-c" && raw[index + 1]?.startsWith("model_catalog_json=")))
+        .map((arg) => (arg.startsWith("model_providers.openrouter.base_url=")
+          ? `model_providers.openrouter.base_url=${JSON.stringify(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`)}`
+          : arg));
+      args.splice(args.length - 1, 0, "--skip-git-repo-check");
+      const out = await accepts(args);
+      expect(out).toMatch(/^0:/);
+      expect(seen).toEqual([SESSION_ID]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it("app-server --strict-config: accepts the generated argv and delivers the header through the driver", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const seen: Array<string | undefined> = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        seen.push(req.headers["x-session-id"] as string | undefined);
+        const id = `resp_${seen.length}`;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.end([
+          { type: "response.created", response: { id } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_session_proof", content: [{ type: "output_text", text: "done" }] } },
+          { type: "response.completed", response: { id, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const loopback = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+      // Redirect only the fixed provider URL to the loopback; every other generated argument stays byte-identical.
+      const spawnImpl = ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) =>
+        realSpawn(cmd, args.map((arg) => (arg.startsWith("model_providers.openrouter.base_url=")
+          ? `model_providers.openrouter.base_url=${JSON.stringify(loopback)}`
+          : arg)), opts)) as typeof spawn;
+      let spawnArgs: string[] = [];
+      const recordingSpawn = ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) => {
+        spawnArgs = args;
+        return spawnImpl(cmd, args, opts);
+      }) as typeof spawn;
+      const executor = new CodexExecutor(workspace, {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: process.env.PATH ?? "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } }) },
+        profileId: "p",
+        allowRepositoryWrites: true,
+        protocolDriver: createCodexPlanningDriver(),
+        openrouterSessionId: SESSION_ID,
+        spawnImpl: recordingSpawn,
+      });
+      const result = await executor.invoke({ ...base, model: deepseekModel, agentStage: "planning" });
+      expect(result.failure).toBeUndefined();
+      expect(spawnArgs[0]).toBe("app-server");
+      expect(spawnArgs).toContain("--strict-config");
+      expect(spawnArgs).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
+      expect(seen).toEqual([SESSION_ID]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 90_000);
+});
+
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned proof of Codex's OpenRouter cache key", () => {
+  type SessionProofRequest = {
+    promptCacheKey: string | undefined;
+    sessionHeader: string | undefined;
+    threadHeader: string | undefined;
+    xSessionHeader: string | undefined;
+  };
+
+  // A loopback Responses provider that answers the first request for each session with one harmless tool call,
+  // so a single Codex session makes two requests. Later requests for that session finish the turn.
+  const startProvider = async () => {
+    const requests: SessionProofRequest[] = [];
+    const requestsByKey = new Map<string, number>();
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { prompt_cache_key?: unknown };
+        const promptCacheKey = typeof parsed.prompt_cache_key === "string" ? parsed.prompt_cache_key : undefined;
+        const key = promptCacheKey ?? `missing-${requests.length}`;
+        requests.push({
+          promptCacheKey,
+          sessionHeader: req.headers["session-id"] as string | undefined,
+          threadHeader: req.headers["thread-id"] as string | undefined,
+          xSessionHeader: req.headers["x-session-id"] as string | undefined,
+        });
+        const count = (requestsByKey.get(key) ?? 0) + 1;
+        requestsByKey.set(key, count);
+        const id = `resp_session_proof_${requests.length}`;
+        const events = count === 1
+          ? [
+              { type: "response.created", response: { id } },
+              { type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: `fc_${requests.length}`, call_id: `call_${requests.length}`, name: "exec_command", arguments: JSON.stringify({ cmd: "true", login: false }) } },
+              { type: "response.completed", response: { id, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+            ]
+          : [
+              { type: "response.created", response: { id } },
+              { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: `msg_session_proof_${requests.length}`, content: [{ type: "output_text", text: "done" }] } },
+              { type: "response.completed", response: { id, usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+            ];
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return { server, requests, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
+  };
+
+  const runCodex = async (args: string[], home: string, prompt: string): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve, reject) => {
+      const child = realSpawn("codex", args, {
+        cwd: workspace,
+        env: { PATH: process.env.PATH ?? "/usr/bin", HOME: home, CODEX_HOME: home, OPENROUTER_API_KEY: SYNTHETIC_KEY },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      child.stdin.end(prompt);
+    });
+
+  const threadId = (stdout: string): string | undefined => {
+    for (const line of stdout.split("\n")) {
+      try {
+        const event = JSON.parse(line) as { type?: string; thread_id?: string };
+        if (event.type === "thread.started") return event.thread_id;
+      } catch {
+        // Ignore non-JSON progress lines.
+      }
+    }
+    return undefined;
+  };
+
+  it("prompt_cache_key is stable within one session but differs between fresh invocations", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const provider = await startProvider();
+    try {
+      const providerArgs = openrouterProviderArgs().map((arg) =>
+        arg.startsWith("model_providers.openrouter.base_url=")
+          ? `model_providers.openrouter.base_url=${JSON.stringify(provider.baseUrl)}`
+          : arg);
+      const execArgs = [
+        "exec", "--json", "--ignore-user-config", "--ignore-rules", "--model", base.model,
+        ...providerArgs, "--sandbox", "workspace-write", "--skip-git-repo-check", "-",
+      ];
+      const firstHome = testDir("session-proof-first");
+      const secondHome = testDir("session-proof-second");
+
+      const firstStart = provider.requests.length;
+      const first = await runCodex(execArgs, firstHome, "Use a tool, then reply done.");
+      expect(first.code, first.stderr).toBe(0);
+      const firstRequests = provider.requests.slice(firstStart);
+      const firstThread = threadId(first.stdout);
+      expect(firstThread).toMatch(/^[0-9a-f-]{36}$/);
+      expect(firstRequests).toHaveLength(2);
+      expect(firstRequests.map((request) => request.promptCacheKey)).toEqual([firstThread, firstThread]);
+
+      const resumeStart = provider.requests.length;
+      const resumed = await runCodex([
+        "exec", "resume", "--json", "--ignore-user-config", "--model", base.model,
+        ...providerArgs, "-c", 'sandbox_mode="workspace-write"', "--skip-git-repo-check", firstThread!, "-",
+      ], firstHome, "Reply done again.");
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const resumeRequests = provider.requests.slice(resumeStart);
+      expect(resumeRequests).toHaveLength(1);
+      expect(resumeRequests[0].promptCacheKey).toBe(firstThread);
+
+      const secondStart = provider.requests.length;
+      const second = await runCodex(execArgs, secondHome, "Use a tool, then reply done.");
+      expect(second.code, second.stderr).toBe(0);
+      const secondRequests = provider.requests.slice(secondStart);
+      const secondThread = threadId(second.stdout);
+      expect(secondThread).toMatch(/^[0-9a-f-]{36}$/);
+      expect(secondRequests).toHaveLength(2);
+      expect(secondRequests.map((request) => request.promptCacheKey)).toEqual([secondThread, secondThread]);
+      expect(secondThread).not.toBe(firstThread);
+
+      for (const request of [...firstRequests, ...resumeRequests, ...secondRequests]) {
+        expect(request.sessionHeader).toBe(request.promptCacheKey);
+        expect(request.threadHeader).toBe(request.promptCacheKey);
+        expect(request.xSessionHeader).toBeUndefined();
+      }
+      console.info("[session-proof] prompt_cache_key observations", JSON.stringify({
+        firstInvocation: firstRequests.map((request) => request.promptCacheKey),
+        resume: resumeRequests.map((request) => request.promptCacheKey),
+        secondInvocation: secondRequests.map((request) => request.promptCacheKey),
+      }));
+    } finally {
+      await new Promise<void>((resolve) => provider.server.close(() => resolve()));
+    }
+  }, 90_000);
+});
+
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned exec catalog proof", () => {
+  it("accepts generated argv and records the real Responses request", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const bodies: Record<string, any>[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        bodies.push(JSON.parse(body));
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const events = [
+          { type: "response.created", response: { id: "resp_proof" } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_proof", content: [{ type: "output_text", text: "done" }] } },
+          { type: "response.completed", response: { id: "resp_proof", usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+        ];
+        res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { executor, log } = make([{ stdout: message("done") }], {
+        auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: {} }) },
+      });
+      await executor.invoke({ ...base, model: deepseekModel });
+      const args = [...log[0].args];
+      args.splice(args.length - 1, 0, "--skip-git-repo-check", "-c", `model_providers.openrouter.base_url="http://127.0.0.1:${(server.address() as AddressInfo).port}/v1"`);
+      const captures: Record<"control" | "catalog", Record<string, any>> = {} as never;
+      const proofHome = testDir("proof-home");
+      for (const withCatalog of [false, true]) {
+        const capture = withCatalog ? "catalog" : "control";
+        const runArgs = withCatalog ? args : args.filter((arg, index) => !arg.startsWith("model_catalog_json=") && !(arg === "-c" && args[index + 1]?.startsWith("model_catalog_json=")));
+        const before = bodies.length;
+        const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+          const child = realSpawn("codex", runArgs, { cwd: workspace, env: { PATH: process.env.PATH, HOME: proofHome, CODEX_HOME: proofHome, OPENROUTER_API_KEY: SYNTHETIC_KEY } });
+          let stderr = "";
+          child.stdout.resume();
+          child.stderr.on("data", (chunk) => { stderr += chunk; });
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, stderr }));
+          child.stdin.end("Reply done without using tools.");
+        });
+        if (withCatalog) expect(result.stderr).not.toContain("Defaulting to fallback metadata");
+        expect(result.code, result.stderr).toBe(0);
+        expect(bodies).toHaveLength(before + 1);
+        captures[capture] = bodies[before];
+      }
+      expect(bodies).toHaveLength(2);
+      const { control, catalog } = captures;
+      const toolNames = (body: Record<string, any>): string[] => body.tools.map((tool: { type: string; name?: string }) => `${tool.type}:${tool.name ?? ""}`).sort();
+      const catalogTools = toolNames(catalog);
+      const controlTools = toolNames(control);
+      expect(typeof control.instructions).toBe("string");
+      expect(control.instructions.length).toBeGreaterThan(0);
+      expect(control.instructions).toContain("You are a coding agent running in the Codex CLI");
+      expect(catalog.instructions).toBe(control.instructions);
+      expect(catalogTools.filter((name) => name !== "custom:apply_patch")).toEqual(controlTools);
+      expect(catalogTools).toContain("custom:apply_patch");
+      expect(catalog.reasoning.effort).toBe("high");
+      expect(control.reasoning?.effort).toBeUndefined();
+      expect(catalog.tools).toContainEqual(expect.objectContaining({ type: "custom", name: "apply_patch", description: expect.stringContaining("FREEFORM"), format: expect.objectContaining({ type: "grammar", syntax: "lark" }) }));
+      const namespaceTools = (body: Record<string, any>, name: string) => body.tools.find((tool: { type: string; name?: string }) => tool.type === "namespace" && tool.name === name);
+      const controlNamespace = namespaceTools(control, "multi_agent_v1");
+      expect(controlNamespace).toBeDefined();
+      expect(namespaceTools(catalog, "multi_agent_v1")?.tools.map((tool: { name: string }) => tool.name).sort()).toEqual(controlNamespace.tools.map((tool: { name: string }) => tool.name).sort());
+      expect(namespaceTools(catalog, "collaboration")).toBeUndefined();
+      const developerText = (body: Record<string, any>): string[] => body.input
+        .filter((item: { role?: string }) => item.role === "developer")
+        .map((item: { content?: Array<{ text?: string }> }) => item.content?.map((part) => part.text ?? "").join("") ?? "");
+      expect(developerText(catalog)).toEqual(developerText(control));
+      expect(catalog.text).toEqual({ verbosity: "low" });
+      console.info("[catalog-proof] real request fields", JSON.stringify({ control: { instructionsLength: control.instructions?.length, reasoning: control.reasoning, text: control.text, tools: controlTools }, catalog: { instructionsLength: catalog.instructions?.length, reasoning: catalog.reasoning, text: catalog.text, tools: catalogTools } }));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned app-server catalog proof", () => {
+  it("keeps the planning tool list and instructions while applying catalog reasoning", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const bodies: Record<string, any>[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        bodies.push(JSON.parse(body));
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end([
+          { type: "response.created", response: { id: "resp_app_server_proof" } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_app_server_proof", content: [{ type: "output_text", text: "plan complete" }] } },
+          { type: "response.completed", response: { id: "resp_app_server_proof", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const loopback = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+      const makeExecutor = (spawnLog: Spawned[], observed: Array<{ files: string[]; copy?: string }>) => {
+        const spawnImpl = ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) =>
+          realSpawn(cmd, args.map((arg) => (arg.startsWith("model_providers.openrouter.base_url=")
+            ? `model_providers.openrouter.base_url=${JSON.stringify(loopback)}`
+            : arg)), opts)) as typeof spawn;
+        return new CodexExecutor(workspace, {
+          auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: process.env.PATH ?? "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } }) },
+          profileId: "p",
+          allowRepositoryWrites: true,
+          protocolDriver: createCodexPlanningDriver(),
+          spawnImpl: ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) => {
+            spawnLog.push({ cmd, args, env: opts.env as Record<string, string>, cwd: opts.cwd as string | undefined, stdin: "", signals: [] });
+            const home = (opts.env as Record<string, string>).CODEX_HOME;
+            const files = readdirSync(home).sort();
+            observed.push({
+              files,
+              ...(files.includes("codex-model-catalog.json") ? { copy: readFileSync(join(home, "codex-model-catalog.json"), "utf8") } : {}),
+            });
+            return spawnImpl(cmd, args, opts);
+          }) as typeof spawn,
+        });
+      };
+
+      const observed: Array<{ files: string[]; copy?: string }> = [];
+      for (const [index, model] of ["unknown/control-model", deepseekModel].entries()) {
+        const log: Spawned[] = [];
+        const result = await makeExecutor(log, observed).invoke({ ...base, model, agentStage: "planning", invocationTimeoutMs: 90_000 });
+        expect(result.failure).toBeUndefined();
+        expect(log).toHaveLength(1);
+        expect(log[0].args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(index === 1);
+      }
+      expect(observed).toHaveLength(2);
+      expect(observed[0].files).toEqual(["config.toml"]);
+      expect(observed[1].files).toEqual(["codex-model-catalog.json", "config.toml"]);
+      expect(observed[0].copy).toBeUndefined();
+      expect(JSON.parse(observed[1].copy!)).toMatchObject({ models: [expect.objectContaining({ slug: deepseekModel, apply_patch_tool_type: null })] });
+
+      expect(bodies).toHaveLength(2);
+      const [control, catalog] = bodies;
+      const toolNames = (body: Record<string, any>): string[] => body.tools.map((tool: { type: string; name: string }) => `${tool.type}:${tool.name}`).sort();
+      expect(toolNames(catalog)).toEqual(toolNames(control));
+      expect(toolNames(catalog)).not.toContain("custom:apply_patch");
+      expect(typeof control.instructions).toBe("string");
+      expect(control.instructions.length).toBeGreaterThan(0);
+      expect(catalog.instructions).toBe(control.instructions);
+      expect(catalog.reasoning.effort).toBe("high");
+      expect(control.reasoning?.effort).toBeUndefined();
+      console.info("[catalog-proof] app-server request fields", JSON.stringify({ control: { instructionsLength: control.instructions?.length, reasoning: control.reasoning, tools: toolNames(control) }, catalog: { instructionsLength: catalog.instructions?.length, reasoning: catalog.reasoning, tools: toolNames(catalog) } }));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 120_000);
 });

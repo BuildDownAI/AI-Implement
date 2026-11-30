@@ -137,3 +137,156 @@ Recover by setting the project to legacy, or by merging the workflow sync pull r
 and removing the park.
 
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider at `https://openrouter.ai/api/v1`, using the selected key in `OPENROUTER_API_KEY`.
+
+### Codex sticky routing for OpenRouter
+
+A prompt cache lives at one provider, so OpenRouter's
+[sticky routing](https://openrouter.ai/docs/guides/features/prompt-caching.md)
+keeps one run's calls on one provider. Its key is `session_id` in the request
+body or the `x-session-id` header; when neither is set, OpenRouter falls back to
+`prompt_cache_key`.
+
+What Codex 0.159.2 sends, proven 2026-11-29 against a synthetic loopback
+Responses provider with `openrouterProviderArgs()`-shaped arguments. The
+provider answered the first request for each session with one harmless tool call,
+so one session made two requests; the test captured the request body and headers:
+
+- Within one `codex exec` session, both requests carried the same
+  `prompt_cache_key`. The value equalled the `thread.started` thread id and the
+  `session-id` and `thread-id` headers. No request carried `x-session-id`.
+- An `exec resume` of that thread carried the same `prompt_cache_key` again.
+- A second fresh `codex exec`, in a separate `CODEX_HOME`, carried a **different**
+  `prompt_cache_key` (a new thread id): each fresh exec starts a new Codex
+  session, even though both invocations belong to one run.
+
+One observed run on 2026-11-29:
+
+```text
+firstInvocation:  ["01a229a5-4568-7f01-8e93-3499949618b2", "01a229a5-4568-7f01-8e93-3499949618b2"]
+resume:           ["01a229a5-4568-7f01-8e93-3499949618b2"]
+secondInvocation: ["01a229a5-4a19-7f10-90bb-fef507189e82", "01a229a5-4a19-7f10-90bb-fef507189e82"]
+```
+
+The `session-id` and `thread-id` headers matched `prompt_cache_key` on every
+request; `x-session-id` was absent. Values are Codex thread ids, so they differ
+on every run; the comparison is the point, not the specific ids.
+
+So `prompt_cache_key` is stable within one Codex invocation but not across the
+fresh invocations of one run, and the pinned CLI does not emit the header
+OpenRouter consults first. The executor therefore sets
+`model_providers.openrouter.http_headers.x-session-id` to one non-secret UUID per
+runner process. `prepareConfiguredRun` generates it once for that process, and
+every stage executor it builds passes it to its Codex executors. A dispatched
+planning run and the implementation run of the same issue have different
+`x-session-id` values; implementation and review share one value because they
+run in the same process. Only the local full-loop (`src/local/full-loop.ts`),
+which reuses one configured run in one process, shares a value across planning,
+implementation and review. A stage executor built
+without one (a direct unit-test construction) generates its own. It is sent as a
+`-c` pair on `codex exec` and as a
+provider-table entry in the app-server's generated TOML. Nothing else changes:
+OpenAI and ChatGPT plan providers get no header, and `provider.order` is never
+set, because a manual provider order turns sticky routing off. There is no new
+setting or environment variable.
+
+Re-run the proof with:
+
+```bash
+CODEX_PINNED_PROOF=required npx vitest run src/__tests__/codex-executor.test.ts \
+  -t "prompt_cache_key is stable within one session but differs between fresh invocations"
+```
+
+The proof test `pinned proof of Codex's OpenRouter cache key` records the actual
+`prompt_cache_key` arrays in its console output. It does not establish
+OpenRouter's own use of that field, which is documentation only. The separate
+test `pinned acceptance of the OpenRouter session header` re-runs the generated
+arguments on the pinned CLI and asserts that the loopback provider receives
+`x-session-id` on both the exec and app-server (`--strict-config`) paths.
+
+### Codex model catalog for OpenRouter
+
+`session/codex-model-catalog.json` supplies metadata for
+`deepseek/deepseek-v4.1-flash-1017`, using the exact model name sent to OpenRouter.
+Matching OpenRouter runs receive `model_catalog_json` on both transports: the
+implementation stage through `codex exec`'s `-c model_catalog_json="..."`, and
+planning/review through the app-server argument. The app-server does not receive
+the source catalog directly. It receives a read-only copy written beside the
+generated `config.toml` in the trusted per-invoke view, with
+`apply_patch_tool_type` set to `null` in every entry. That keeps the read-only
+planning/review tool list unchanged while still supplying the model's reasoning
+metadata. The copy is removed with the view. OpenAI, ChatGPT plan, and unmatched
+models retain their existing arguments. The catalog replaces Codex's built-in
+list, so it must never be attached globally.
+
+The executor checks `/opt/ai-implement/codex-model-catalog.json` first, then
+`session/codex-model-catalog.json` relative to the installed module's package root
+(in both source and compiled layouts), independently of the target workspace.
+`Dockerfile.session` copies `session/` to `/opt/ai-implement/`, covering GitHub
+Actions, Fly, and local Docker. A missing catalog is optional: the run continues
+without the catalog argument and without a log line. A catalog that exists but
+is not valid JSON, or has no `models` array, is also optional, but the executor
+prints one `console.warn` naming the path and the fault without printing file
+content. No setting or environment variable is needed; credentials remain in the
+existing provider environment.
+
+To add a model, start with a complete entry from the pinned binary's
+`codex debug models --bundled`, then change only metadata published by the model
+vendor and set `slug` to the exact OpenRouter name. This entry started from
+0.159.2's first bundled entry (`gpt-6-astra`); vendor values come from
+[DeepSeek's Codex integration](https://api-docs.deepseek.com/quick_start/agent_integrations/codex.md),
+retrieved 2026-11-29. The current publication calls its Flash entry
+`deepseek-flash`; this catalog maps that metadata to the requested OpenRouter
+slug. Fields absent from DeepSeek's publication retain their bundled values.
+The published `minimal_client_version` is ignored by 0.159.2. Keep
+`use_responses_lite: false` and `tool_mode: null`.
+
+`base_instructions` is the fallback instruction text that the pinned Codex
+0.159.2 sends for this model when no catalog is attached. It was copied from
+the `instructions` field of a recorded no-catalog request to the loopback
+Responses provider, not written for this file. An empty `base_instructions`
+string is accepted by the parser but removes the instructions from the request,
+so never use it as a placeholder. The pinned parser also rejects omission of
+both `base_instructions` and `model_messages.instructions_template`; this entry
+sets `base_instructions` and omits the vendor's instruction template.
+Do not remove required fields based on a newer schema. Re-run the loopback proof
+after editing the catalog or upgrading Codex:
+
+```bash
+CODEX_PINNED_PROOF=required npx vitest run src/__tests__/codex-executor.test.ts
+```
+
+The 2026-11-30 proof records two real Codex 0.159.2 requests to a synthetic
+loopback Responses provider, one with no catalog and one with the catalog, using
+generated executor arguments (only the provider URL was redirected and the
+temporary non-repository check disabled). Recorded request fields with the
+catalog included:
+
+```json
+{
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "reasoning": { "effort": "high" },
+  "text": { "verbosity": "low" },
+  "tools": [
+    { "type": "custom", "name": "apply_patch" },
+    { "type": "function", "name": "exec_command" }
+  ]
+}
+```
+
+This excerpt omits other tools and request fields. The proof asserts that the
+catalog and no-catalog requests have the same nonempty `instructions` field,
+that the catalog request's tool names are the control names plus
+`custom:apply_patch`, and that both requests carry the same multi-agent setup
+and developer instructions. `default_reasoning_level` supplies high effort and
+`apply_patch_tool_type: "freeform"` supplies the grammar-backed `apply_patch`
+tool. The entry sets `multi_agent_version: "v1"` and
+`supports_search_tool: false`; without those values the catalog would switch to
+the v2 `collaboration` namespace and add `tool_search`, which the no-catalog
+request does not have. `text.verbosity: "low"` is kept because DeepSeek's
+published catalog sets `support_verbosity: true` and `default_verbosity: "low"`.
+Despite `shell_type: "shell_command"`, the exec request still advertised
+`exec_command`. Context size is accepted metadata, but this short request does
+not prove compaction behavior or performance. Other published fields are not
+individually isolated by this proof. The operator should compare the DeepSeek
+row in `get_fleet_report.abTest` after deployment for runtime, calls per run, and
+first-pass rate.
