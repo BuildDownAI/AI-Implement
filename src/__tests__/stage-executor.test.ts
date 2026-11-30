@@ -621,9 +621,11 @@ describe("OpenRouter run session id (AII-2159)", () => {
     });
     const runId = "run-scoped-22222222-2222-4222-8222-222222222222";
     for (const ex of [build(runId), build(runId)]) {
-      await ex.invoke({ ...base, agentStage: "planning" }).catch(() => undefined);
+      for (const agentStage of ["planning", "implementation", "review"] as const) {
+        await ex.invoke({ ...base, agentStage }).catch(() => undefined);
+      }
     }
-    expect(codexCtorOptions.map((o) => o.openrouterSessionId)).toEqual([runId, runId]);
+    expect(codexCtorOptions.map((o) => o.openrouterSessionId)).toEqual(Array(6).fill(runId));
   });
 });
 
