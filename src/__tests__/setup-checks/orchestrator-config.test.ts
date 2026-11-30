@@ -1,5 +1,5 @@
 import { countFailingCore, runSetupChecks } from "../../setup-checks/index.js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as SeedOnceSettingsModule from "../../seed-once-settings.js";
 import type * as SetupChecksModule from "../../setup-checks/index.js";
 import type { SetupCheckContext, SetupCheckId, SetupCheckOutcome } from "../../setup-checks/index.js";
@@ -7,6 +7,13 @@ import { isAdminPathConfigured, ORCHESTRATOR_CONFIG_CHECKS } from "../../setup-c
 import { makeAccessEntry, makeAppPrivateKey, makeMapping } from "../helpers/builders.js";
 import { makeSetupCheckContext } from "../helpers/fixtures/setup-checks.js";
 import { testDb } from "../helpers/test-db.js";
+
+// The image marker now decides the graph source; this suites drives that identity directly.
+const kgImage = vi.hoisted(() => ({ remote: false }));
+vi.mock("../../kg-sidecar.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../kg-sidecar.js")>(),
+  isRemoteKgStore: () => kgImage.remote,
+}));
 
 const pkcs1Key = makeAppPrivateKey("pkcs1");
 
@@ -107,24 +114,33 @@ describe("kg.remote-store", () => {
       kg: () => import("../../kg-graph-source.js"),
       checks: () => import("../../setup-checks/orchestrator-config.js"),
     } });
-    f.modules.kg.setKgGraphSource("stardog_run");
     const check = f.modules.checks.ORCHESTRATOR_CONFIG_CHECKS.find((c) => c.id === "kg.remote-store")!;
     return { ...f.modules, check };
   }
 
-  it("reads stored values without ambient credentials and never exposes the token", async () => {
+  afterEach(() => { kgImage.remote = false; });
+
+  it("is not applicable on a local-graph image, whatever the row or KG_BACKEND says", async () => {
     const { kg, check } = await storedCheck();
+    kg.setKgGraphSource("stardog_run");
+    kg.setStardogValues({ db: "graph", namespace: "https://kg.example/", token: "token-sentinel" });
+    kgImage.remote = false;
+    expect(await check.run(makeSetupCheckContext({ env: { KG_BACKEND: "stardog_run" } })))
+      .toMatchObject([{ state: "not-applicable", detail: "The knowledge graph is served from the local sidecar store" }]);
+  });
+
+  it("reads stored values on the Stardog image without ambient credentials and never exposes the token", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
     kg.setStardogValues({ db: "graph", namespace: "https://kg.example/", token: "token-sentinel" });
     const result = await check.run(makeSetupCheckContext({ env: {} }));
     expect(result).toEqual([{ state: "pass", detail: "The Stardog store values are set" }]);
     expect(JSON.stringify(result)).not.toContain("token-sentinel");
-    kg.setKgGraphSource("sidecar");
-    expect(await check.run(makeSetupCheckContext({ env: { KG_BACKEND: "stardog_run" } })))
-      .toMatchObject([{ state: "not-applicable" }]);
   });
 
-  it("ignores ambient credentials and retains feature-tier classification", async () => {
+  it("ignores ambient credentials on the Stardog image and retains feature-tier classification", async () => {
     const { check } = await storedCheck();
+    kgImage.remote = true;
     const result = await runSetupChecks(makeSetupCheckContext({ env: {
       KG_BACKEND: "stardog_run", KG_STARDOG_DB: "ambient", KG_NAMESPACE: "https://ambient/", KG_STARDOG_RUN_TOKEN: "ambient-token",
     } }), [check]);

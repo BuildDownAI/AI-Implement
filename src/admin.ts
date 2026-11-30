@@ -3342,8 +3342,8 @@ async function handlePostSettings(
   if (kgGraphLabel !== undefined) setOrchestratorSetting("kgGraphLabel", kgGraphLabel);
 
   // The non-secret Stardog values, already validated above. `kgGraphSource` is deliberately
-  // ignored: only set_kg_graph_source writes that row, after it has tested Stardog. An empty
-  // value clears its row; an omitted one preserves it.
+  // ignored: only set_kg_graph_source writes that row, and the image alone decides the source.
+  // An empty value clears its row; an omitted one preserves it.
   if (Object.keys(stardogPatch).length > 0) {
     setStardogValues(stardogPatch);
   }

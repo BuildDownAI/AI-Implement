@@ -99,7 +99,7 @@ describe("KG page — Graph source card", () => {
     );
     expect((doc.getElementById("kg-stardog-token") as HTMLInputElement).type).toBe("password");
     expect(doc.getElementById("kg-stardog-token-status")?.textContent).toBe("Token set");
-    expect(doc.getElementById("kg-graph-customer-repo-note")?.hidden).toBe(true);
+    expect(doc.getElementById("kg-graph-local-source-note")?.hidden).toBe(false);
     expect(doc.body.textContent).toContain("Stardog bills each query.");
     expect(doc.body.textContent).not.toContain("Dataset");
     expect(doc.body.textContent).not.toContain("Graph details");
@@ -107,14 +107,13 @@ describe("KG page — Graph source card", () => {
     expect((doc.getElementById("kg-graph-name") as HTMLInputElement).value).toBe("");
   });
 
-  it("defaults an empty import host and shows the customer-repo note when set", async () => {
+  it("defaults an empty import host and shows the local-graph note on a local graph image", async () => {
     const { win } = mount(async (url) => {
       if (url === "/api/settings") {
         return response(200, {
           ...SETTINGS,
           kg_stardog_run_platform: "",
-          kgGraphSource: "stardog_run",
-          kgCustomerRepo: true,
+          kgGraphSource: "sidecar",
         });
       }
       throw new Error(`unexpected api call ${url}`);
@@ -125,11 +124,22 @@ describe("KG page — Graph source card", () => {
     expect((doc.getElementById("kg-stardog-import-host") as HTMLInputElement).value).toBe(
       "https://app.stardog.run",
     );
-    expect((doc.getElementById("kg-graph-source") as HTMLSelectElement).value).toBe("stardog_run");
-    expect(doc.getElementById("kg-graph-customer-repo-note")?.hidden).toBe(false);
-    expect(doc.getElementById("kg-graph-customer-repo-note")?.textContent).toBe(
-      "Only a base-repo refresh loads Stardog. With a customer KG repo, nothing refreshes the Stardog graph.",
+    expect((doc.getElementById("kg-graph-source") as HTMLSelectElement).value).toBe("sidecar");
+    expect(doc.getElementById("kg-graph-local-source-note")?.hidden).toBe(false);
+    expect(doc.getElementById("kg-graph-local-source-note")?.textContent).toBe(
+      "This image serves its local graph. A different graph source needs a different image.",
     );
+  });
+
+  it("hides the local-graph note on the Stardog image", async () => {
+    const { win } = mount(async (url) => {
+      if (url === "/api/settings") return response(200, { ...SETTINGS, kgGraphSource: "stardog_run" });
+      throw new Error(`unexpected api call ${url}`);
+    });
+    await win.loadKgGraphSettings();
+    const doc = win.document as Document;
+    expect((doc.getElementById("kg-graph-source") as HTMLSelectElement).value).toBe("stardog_run");
+    expect(doc.getElementById("kg-graph-local-source-note")?.hidden).toBe(true);
   });
 
   it("keeps hostile settings values literal, adds no markup or handler attributes, and runs nothing", async () => {
@@ -161,7 +171,7 @@ describe("KG page — Graph source card", () => {
       hostile.kg_stardog_run_platform,
     );
     expect(doc.getElementById("kg-stardog-token-status")?.textContent).toBe("Token not set");
-    expect(doc.getElementById("kg-graph-customer-repo-note")?.hidden).toBe(false);
+    expect(doc.getElementById("kg-graph-local-source-note")?.hidden).toBe(false);
 
     expect(doc.querySelector("img, svg, iframe, script")).toBeNull();
     for (const id of ["kg-graph-source", "kg-stardog-db", "kg-stardog-endpoint", "kg-stardog-console", "kg-stardog-import-host"]) {
@@ -290,6 +300,38 @@ describe("KG page — switching the graph source", () => {
     expect(error?.hidden).toBe(false);
     expect(error?.textContent).toContain(errorText);
     expect(doc.querySelector("img")).toBeNull();
+  });
+
+  it("shows the local-graph refusal message and restores the source to sidecar", async () => {
+    const message = "This image has a local graph. The local graph is the only graph source on this image.";
+    const calls: ApiCall[] = [];
+    const { win } = mount(async (url, init) => {
+      calls.push({ url, init });
+      if (url === "/api/settings") return response(200, { ...SETTINGS, kgGraphSource: "sidecar" });
+      if (url === "/api/tools/set_kg_graph_source") {
+        return response(200, toolAnswer({
+          switched: false,
+          error: "local-graph-image",
+          message,
+        }));
+      }
+      throw new Error(`unexpected api call ${url}`);
+    });
+    await win.loadKgGraphSettings();
+    const doc = win.document as Document;
+    const select = doc.getElementById("kg-graph-source") as HTMLSelectElement;
+    expect(select.value).toBe("sidecar");
+    expect(doc.getElementById("kg-graph-local-source-note")?.hidden).toBe(false);
+    select.value = "stardog_run";
+
+    await win.saveKgGraphSource();
+
+    expect(calls.filter((c) => c.url === "/api/tools/set_kg_graph_source")).toHaveLength(1);
+    expect(select.value).toBe("sidecar");
+    const error = doc.getElementById("kg-graph-source-error");
+    expect(error?.hidden).toBe(false);
+    expect(error?.textContent).toContain("local-graph-image");
+    expect(error?.textContent).toContain(message);
   });
 
   it("does not retry a terminal non-503 response, shows its error, and restores the old source", async () => {

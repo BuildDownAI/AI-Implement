@@ -6,7 +6,7 @@
 
 ## Context
 
-Two seams exist for a KG connector. The sidecar has a `Store` class (`kg_query/store.py` in the KG base) with one method that runs a SPARQL query; `KG_BACKEND` selects the store, and the orchestrator passes that value to the sidecar. The orchestrator has a `MemoryProvider` interface (`src/kg-provider.ts`); `MEMORY_PROVIDER` selects it, and `sidecar` is the only provider. `docs/kg-architecture.md` called the store seam "evaluated, not committed".
+Two seams exist for a KG connector. The sidecar has a `Store` class (`kg_query/store.py` in the KG base) with one method that runs a SPARQL query; the image decides which store serves it, and `KG_BACKEND` is the value the orchestrator passes to the sidecar child to select that store (`stardog_run` on the Stardog image; the local store value on a local graph image). A variable or a stored row does not choose the image's source. The orchestrator has a `MemoryProvider` interface (`src/kg-provider.ts`); `MEMORY_PROVIDER` selects it, and `sidecar` is the only provider. `docs/kg-architecture.md` called the store seam "evaluated, not committed".
 
 ## Decision
 
@@ -17,5 +17,6 @@ Two seams exist for a KG connector. The sidecar has a `Store` class (`kg_query/s
 ## Consequences
 
 - The store seam is committed. The seven `kg_*` tools stay written one time.
+- One image has one graph source. The image alone decides it; a running orchestrator cannot switch between the local graph and Stardog, and a change of source is a deploy of the other image. See [kg-architecture.md](../kg-architecture.md#graph-source-types).
 - The graph namespace can no longer come only from `sources.yml` in a customer repo.
 - ADR 011's store row (rdflib to Oxigraph) stays valid; Stardog is one more store.
