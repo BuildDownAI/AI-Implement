@@ -227,10 +227,14 @@ slug. Fields absent from DeepSeek's publication retain their bundled values.
 The published `minimal_client_version` is ignored by 0.159.2. Keep
 `use_responses_lite: false` and `tool_mode: null`.
 
-The pinned parser rejects omission of both `base_instructions` and
-`model_messages.instructions_template`. An empty
-`base_instructions` string is accepted, so this file uses that placeholder and
-omits both long published instruction texts.
+`base_instructions` is the fallback instruction text that the pinned Codex
+0.159.2 sends for this model when no catalog is attached. It was copied from
+the `instructions` field of a recorded no-catalog request to the loopback
+Responses provider, not written for this file. An empty `base_instructions`
+string is accepted by the parser but removes the instructions from the request,
+so never use it as a placeholder. The pinned parser also rejects omission of
+both `base_instructions` and `model_messages.instructions_template`; this entry
+sets `base_instructions` and omits the vendor's instruction template.
 Do not remove required fields based on a newer schema. Re-run the loopback proof
 after editing the catalog or upgrading Codex:
 
@@ -238,15 +242,17 @@ after editing the catalog or upgrading Codex:
 CODEX_PINNED_PROOF=required npx vitest run src/__tests__/codex-executor.test.ts
 ```
 
-The 2026-11-29 proof used real Codex 0.159.2 requests to a synthetic loopback
-Responses provider, with generated executor arguments (only the provider URL was
-redirected and the temporary non-repository check disabled). Recorded request
-fields with the catalog included:
+The 2026-11-30 proof records two real Codex 0.159.2 requests to a synthetic
+loopback Responses provider, one with no catalog and one with the catalog, using
+generated executor arguments (only the provider URL was redirected and the
+temporary non-repository check disabled). Recorded request fields with the
+catalog included:
 
 ```json
 {
   "model": "deepseek/deepseek-v4.1-flash-1017",
   "reasoning": { "effort": "high" },
+  "text": { "verbosity": "low" },
   "tools": [
     { "type": "custom", "name": "apply_patch" },
     { "type": "function", "name": "exec_command" }
@@ -254,12 +260,17 @@ fields with the catalog included:
 }
 ```
 
-This excerpt omits other tools and request fields. The proof asserts that
-`instructions` is absent: the empty base-instructions placeholder does not
-propagate text to the request. The pipeline prompt still arrives as user input.
-Compared with the same argv without the catalog, `default_reasoning_level`
-supplied high effort and `apply_patch_tool_type` enabled freeform patching;
-the control request had neither reasoning effort nor `apply_patch`.
+This excerpt omits other tools and request fields. The proof asserts that the
+catalog and no-catalog requests have the same nonempty `instructions` field,
+that the catalog request's tool names are the control names plus
+`custom:apply_patch`, and that both requests carry the same multi-agent setup
+and developer instructions. `default_reasoning_level` supplies high effort and
+`apply_patch_tool_type: "freeform"` supplies the grammar-backed `apply_patch`
+tool. The entry sets `multi_agent_version: "v1"` and
+`supports_search_tool: false`; without those values the catalog would switch to
+the v2 `collaboration` namespace and add `tool_search`, which the no-catalog
+request does not have. `text.verbosity: "low"` is kept because DeepSeek's
+published catalog sets `support_verbosity: true` and `default_verbosity: "low"`.
 Despite `shell_type: "shell_command"`, the exec request still advertised
 `exec_command`. Context size is accepted metadata, but this short request does
 not prove compaction behavior or performance. Other published fields are not
