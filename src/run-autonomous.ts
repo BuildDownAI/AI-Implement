@@ -1151,7 +1151,7 @@ function buildConfiguredRun(
   };
 
   const provider = snapshot.stages.implementation.provider === "bedrock" ? "bedrock" : "anthropic";
-  // One OpenRouter sticky-routing id per run: every stage executor this run builds shares it, and a new run differs.
+  // One OpenRouter sticky-routing id per runner process: implementation and review share it; dispatched planning differs.
   const openrouterSessionId = randomUUID();
   const run: ConfiguredRun = {
     snapshot,

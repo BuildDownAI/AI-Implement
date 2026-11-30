@@ -60,7 +60,7 @@ const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY";
 
 /**
- * One stable, non-secret identifier for every OpenRouter call of one run. OpenRouter's sticky routing
+ * One stable, non-secret identifier for every OpenRouter call in one runner process. OpenRouter's sticky routing
  * keys on `session_id`, `x-session-id`, then `prompt_cache_key`; Codex sends a per-thread cache key and
  * no `x-session-id`, so the runner supplies this header itself. Never a credential, at most 256 chars.
  */
@@ -278,8 +278,8 @@ export interface CodexExecutorOptions {
   /** Admission seam (tests). Defaults to the real root and host Docker socket access check. */
   fullAccessAdmission?: () => FullAccessAdmissionReport;
   /**
-   * One identifier for every OpenRouter call of one run, sent as `x-session-id`. Set by `createStageExecutor`
-   * so planning, implementation and review share it; absent = no header. Ignored for every other provider.
+   * One identifier for OpenRouter calls in one runner process, sent as `x-session-id` by `createStageExecutor`.
+   * Dispatched planning has a different id from implementation and review; absent = no header. Ignored for other providers.
    */
   openrouterSessionId?: string;
 }
@@ -884,7 +884,7 @@ export class CodexExecutor implements LLMExecutor {
               'wire_api = "responses"',
               "requires_openai_auth = false",
               "supports_websockets = false",
-              // The run's sticky-routing header: one value for every OpenRouter call of the run.
+              // The runner process's sticky-routing header: shared by its OpenRouter calls.
               ...(this.options.openrouterSessionId
                 ? [`[model_providers.${OPENROUTER_PROVIDER}.http_headers]`, `${openrouterSessionHeader(this.options.openrouterSessionId)}`]
                 : []),
