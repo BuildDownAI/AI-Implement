@@ -1,3 +1,4 @@
+import { isValidBuilddownLinearIssuer } from "./linear-app-auth.js";
 import { validateKgSourcesDocument, validateKgCodeRepo, validateKgGraphLabel } from "./kg-refresh-source.js";
 import { VALID_CPUS, PERFORMANCE_MIN_MB_PER_CPU } from "./fly-machine-sizing.js";
 import { readKeyBinding } from "./key-bindings.js";
@@ -1486,7 +1487,7 @@ export function handleAdminRequest(
     if (url === "/api/admin/config-status" && method === "GET") {
       json(res, 200, {
         linear: process.env.LINEAR_TOKEN_SOURCE === "builddown"
-          ? !!(process.env.BUILDDOWN_OIDC_ISSUER && process.env.BUILDDOWN_OIDC_CLIENT_ID && process.env.BUILDDOWN_OIDC_CLIENT_SECRET)
+          ? !!(isValidBuilddownLinearIssuer(process.env.BUILDDOWN_OIDC_ISSUER) && process.env.BUILDDOWN_OIDC_CLIENT_ID && process.env.BUILDDOWN_OIDC_CLIENT_SECRET)
           : !!(process.env.LINEAR_CLIENT_ID && process.env.LINEAR_CLIENT_SECRET),
         jira: !!(
           process.env.JIRA_TOKEN &&

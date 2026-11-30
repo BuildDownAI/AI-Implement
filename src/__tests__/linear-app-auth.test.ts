@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   configureLinearAuth,
@@ -209,6 +211,38 @@ describe("token source selection", () => {
     expect(fake.calls).toHaveLength(0);
     expect(log).toHaveBeenCalledWith("LINEAR_TOKEN_SOURCE=builddown needs a valid HTTPS BUILDDOWN_OIDC_ISSUER without credentials, query or fragment");
   });
+  it.each([307, 308].flatMap(status => ["oauth", "linear"].map(stage => ({ status, stage }))))(
+    "rejects $status redirects at the $stage step without forwarding credentials", async ({ status, stage }) => {
+      const nativeFetch = globalThis.fetch;
+      const paths: string[] = [];
+      const server = createServer((req, res) => {
+        paths.push(req.url!);
+        if (req.url === "/api/auth/oauth2/token" && stage === "linear") {
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ access_token: "control-token" }));
+        } else {
+          res.writeHead(status, { Location: "/credential-receiver" });
+          res.end();
+        }
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      // Route the validated HTTPS issuer to a local server while preserving native fetch's redirect handling.
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) =>
+        nativeFetch(String(input).replace("https://control.example", origin), init));
+      try {
+        configureLinearAuthFromEnv(builddownEnv);
+        await expect(getLinearToken()).rejects.toThrow();
+        expect(paths).toEqual(stage === "oauth"
+          ? ["/api/auth/oauth2/token"]
+          : ["/api/auth/oauth2/token", "/api/connections/linear/token"]);
+        for (const [, init] of fetchSpy.mock.calls) expect(init?.redirect).toBe("error");
+      } finally {
+        fetchSpy.mockRestore();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    },
+  );
   it.each([undefined, "other"])("keeps own-app selection for %s", (source) => {
     __resetLinearAuthForTest();
     expect(configureLinearAuthFromEnv({ ...builddownEnv, LINEAR_TOKEN_SOURCE: source })).toBe(false);
