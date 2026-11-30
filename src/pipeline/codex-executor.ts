@@ -849,7 +849,6 @@ export class CodexExecutor implements LLMExecutor {
         models: matchingCatalog.models.map((entry) => ({ ...entry, apply_patch_tool_type: null })),
       };
       writeFileSync(modelCatalogPath, JSON.stringify(readOnlyCatalog), { mode: 0o400 });
-      chmodSync(modelCatalogPath, 0o400);
     }
     mkdirSync(userHome, { mode: 0o700, recursive: true });
     mkdirSync(cwd, { mode: 0o700, recursive: true });

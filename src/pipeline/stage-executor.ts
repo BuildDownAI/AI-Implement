@@ -159,8 +159,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
     console.log(`[model-fallback] stage=${stage} from=${safeModel(from)} to=${safeModel(to)} after=PROVIDER_OVERLOADED`);
   };
 
-  // One non-secret identifier for every OpenRouter call this run makes: set on each Codex executor built below, so
-  // planning, implementation and review share it while separate runs do not. Absent providers ignore it.
+  // One non-secret identifier shared by the Codex executors built below within this process.
+  // Production planning and implementation dispatches prepare separate runs and get different IDs. Other providers ignore it.
   const openrouterSessionId = options.openrouterSessionId ?? randomUUID();
   let claude: ClaudeLike | undefined;
   // Profiles held for recovery, shared by every stage (and agent) that selects them. The Claude child runs in
