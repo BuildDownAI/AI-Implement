@@ -203,18 +203,27 @@ arguments on the pinned CLI and asserts that the loopback provider receives
 
 `session/codex-model-catalog.json` supplies metadata for
 `deepseek/deepseek-v4.1-flash-1017`, using the exact model name sent to OpenRouter.
-Only matching OpenRouter `codex exec` runs receive `-c model_catalog_json="..."`.
-OpenAI, ChatGPT plan, unmatched models, and the restricted planning/review
-app-server retain their existing arguments. The catalog replaces Codex's built-in
+Matching OpenRouter runs receive `model_catalog_json` on both transports: the
+implementation stage through `codex exec`'s `-c model_catalog_json="..."`, and
+planning/review through the app-server argument. The app-server does not receive
+the source catalog directly. It receives a read-only copy written beside the
+generated `config.toml` in the trusted per-invoke view, with
+`apply_patch_tool_type` set to `null` in every entry. That keeps the read-only
+planning/review tool list unchanged while still supplying the model's reasoning
+metadata. The copy is removed with the view. OpenAI, ChatGPT plan, and unmatched
+models retain their existing arguments. The catalog replaces Codex's built-in
 list, so it must never be attached globally.
 
 The executor checks `/opt/ai-implement/codex-model-catalog.json` first, then
 `session/codex-model-catalog.json` relative to the installed module's package root
 (in both source and compiled layouts), independently of the target workspace.
 `Dockerfile.session` copies `session/` to `/opt/ai-implement/`, covering GitHub
-Actions, Fly, and local Docker. Missing or unreadable catalogs are optional: the
-run continues without the catalog argument. No setting or environment variable
-is needed; credentials remain in the existing provider environment.
+Actions, Fly, and local Docker. A missing catalog is optional: the run continues
+without the catalog argument and without a log line. A catalog that exists but
+is not valid JSON, or has no `models` array, is also optional, but the executor
+prints one `console.warn` naming the path and the fault without printing file
+content. No setting or environment variable is needed; credentials remain in the
+existing provider environment.
 
 To add a model, start with a complete entry from the pinned binary's
 `codex debug models --bundled`, then change only metadata published by the model

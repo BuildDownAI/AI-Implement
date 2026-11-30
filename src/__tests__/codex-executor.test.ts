@@ -214,8 +214,9 @@ describe("CodexExecutor result contract", () => {
     expect(args.join(" ")).not.toMatch(/openai_api_key|chatgpt_plan|openai_base_url/);
     expect(args.join(" ")).not.toContain(SYNTHETIC_KEY);
     expect(args.join(" ")).toContain("deepseek/deepseek-v4.1-flash-1017");
-    expect(args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(agentStage === "implementation");
+    expect(args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(true);
     if (agentStage !== "implementation") {
+      expect(args).toContain(`model_catalog_json=${JSON.stringify(join(log[0].env.CODEX_HOME, "codex-model-catalog.json"))}`);
       expect(config).not.toContain("model_catalog_json");
       expect(parseToml(config!)).toMatchObject({
         model: "deepseek/deepseek-v4.1-flash-1017",
@@ -1191,6 +1192,60 @@ describe("app-server trusted view (AII-1002)", () => {
     expect(log[0].args[0]).toBe("exec");
     expect(viewDirs()).toEqual([]);
   });
+
+  it.each(["planning", "review"] as const)("writes the same read-only catalog copy for %s", async (agentStage) => {
+    const source = JSON.parse(readFileSync(join(import.meta.dirname, "../../session/codex-model-catalog.json"), "utf8")) as {
+      models: Array<Record<string, unknown>>;
+    };
+    let seen: { args: string[]; config: string; copy: string; mode: number; root: string } | undefined;
+    const log: Spawned[] = [];
+    const driver: CodexProtocolDriver = {
+      policy: agentStage,
+      async run() {
+        const home = log[0].env.CODEX_HOME;
+        const copy = join(home, "codex-model-catalog.json");
+        seen = {
+          args: log[0].args,
+          config: readFileSync(join(home, "config.toml"), "utf8"),
+          copy: readFileSync(copy, "utf8"),
+          mode: statSync(copy).mode & 0o777,
+          root: dirname(home),
+        };
+        return okResult();
+      },
+    };
+    const { executor } = run([{ hang: true, dieOn: ["SIGTERM"] }], log, driver.run, {
+      auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin" } }) },
+      ...(agentStage === "review" ? { protocolDriver: driver } : {}),
+    });
+    await executor.invoke({ ...base, model: deepseekModel, agentStage });
+
+    const copyPath = join(log[0].env.CODEX_HOME, "codex-model-catalog.json");
+    expect(seen!.args).toContain(`model_catalog_json=${JSON.stringify(copyPath)}`);
+    expect(seen!.config).not.toContain("model_catalog_json");
+    expect(seen!.mode).toBe(0o400);
+    const copy = JSON.parse(seen!.copy) as typeof source;
+    expect(copy.models).toHaveLength(source.models.length);
+    for (const [index, entry] of copy.models.entries()) {
+      expect(entry).toEqual({ ...source.models[index], apply_patch_tool_type: null });
+    }
+    expect(JSON.parse(readFileSync(join(import.meta.dirname, "../../session/codex-model-catalog.json"), "utf8"))).toEqual(source);
+    expect(existsSync(seen!.root)).toBe(false);
+  });
+
+  it("does not attach a catalog on the app-server path for a non-OpenRouter provider", async () => {
+    let files: string[] = [];
+    const log: Spawned[] = [];
+    const { executor } = run([{ hang: true, dieOn: ["SIGTERM"] }], log, async () => {
+      files = readdirSync(log[0].env.CODEX_HOME).sort();
+      return okResult();
+    }, {
+      auth: { invoke: async (_id, cb) => cb({ codexProvider: "chatgpt-plan", strippedKeys: [], env: { PATH: "/usr/bin" } }) },
+    });
+    await executor.invoke({ ...base, model: deepseekModel, agentStage: "planning" });
+    expect(log[0].args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(files).toEqual(["config.toml"]);
+  });
 });
 
 describe("invocation deadline across attempts", () => {
@@ -1942,6 +1997,47 @@ describe("ephemeral full access (AII-1437)", () => {
 });
 
 const deepseekModel = "deepseek/deepseek-v4.1-flash-1017";
+
+const catalogOkResult = (): CodexTransportResult => ({
+  result: {
+    stdout: "plan",
+    stderr: "",
+    exitCode: 0,
+    tokensUsed: 0,
+    terminalStatus: { subtype: "success", isError: false },
+    signal: null,
+  },
+  sawUnsafe: false,
+  stopReason: null,
+});
+
+async function invokeOpenRouterCatalog(
+  transport: "exec" | "app-server",
+  catalogPaths: string[],
+  model = deepseekModel,
+) {
+  let files: string[] = [];
+  let copy = "";
+  let config = "";
+  const driver: CodexProtocolDriver = {
+    policy: "planning",
+    async run() {
+      const home = log[0].env.CODEX_HOME;
+      files = readdirSync(home).sort();
+      if (files.includes("codex-model-catalog.json")) copy = readFileSync(join(home, "codex-model-catalog.json"), "utf8");
+      config = readFileSync(join(home, "config.toml"), "utf8");
+      return catalogOkResult();
+    },
+  };
+  const { executor, log } = make(transport === "exec" ? [{ stdout: message("done") }] : [{ hang: true, dieOn: ["SIGTERM"] }], {
+    codexModelCatalogPaths: catalogPaths,
+    auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin" } }) },
+    ...(transport === "app-server" ? { protocolDriver: driver } : {}),
+  });
+  const result = await executor.invoke({ ...base, model, agentStage: transport === "exec" ? "implementation" : "planning" });
+  return { result, log, args: log[0]?.args ?? [], files, copy, config };
+}
+
 describe("OpenRouter model catalog", () => {
   it.each([undefined, "chatgpt-plan", "openrouter"] as const)("keeps unmatched provider/model behavior: %s", async (provider) => {
     for (const model of [deepseekModel, "unknown/model"]) {
@@ -1961,6 +2057,101 @@ describe("OpenRouter model catalog", () => {
     expect(codexModelCatalogArgs(deepseekModel, ["/missing/catalog", local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(local)}`]);
     expect(codexModelCatalogArgs(deepseekModel, ["/missing/catalog"])).toEqual([]);
     expect(readFileSync(local, "utf8")).not.toContain(SYNTHETIC_KEY);
+  });
+
+  it("continues past a valid catalog without the requested model on both transports", async () => {
+    const local = join(import.meta.dirname, "../../session/codex-model-catalog.json");
+    const unmatched = join(testDir("catalog-unmatched-prefix"), "codex-model-catalog.json");
+    writeFileSync(unmatched, JSON.stringify({ models: [{ slug: "other/model" }] }));
+
+    expect(codexModelCatalogArgs(deepseekModel, [unmatched, local])).toEqual(["-c", `model_catalog_json=${JSON.stringify(local)}`]);
+
+    const appServer = await invokeOpenRouterCatalog("app-server", [unmatched, local]);
+    expect(appServer.result.failure).toBeUndefined();
+    const catalogArg = appServer.args.find((arg) => arg.startsWith("model_catalog_json="));
+    expect(catalogArg).toBeDefined();
+    expect(JSON.parse(catalogArg!.slice("model_catalog_json=".length))).toBe(join(dirname(appServer.log[0].env.CODEX_HOME), "home", "codex-model-catalog.json"));
+    expect(appServer.files).toEqual(["codex-model-catalog.json", "config.toml"]);
+    expect(JSON.parse(appServer.copy)).toMatchObject({
+      models: [expect.objectContaining({ slug: deepseekModel, apply_patch_tool_type: null })],
+    });
+  });
+
+  it("leaves app-server argv and config unchanged for an unmatched model and writes no copy", async () => {
+    const unmatched = join(testDir("catalog-unmatched"), "codex-model-catalog.json");
+    writeFileSync(unmatched, JSON.stringify({ models: [{ slug: "other/model" }] }));
+    const missing = join(testDir("catalog-absent"), "codex-model-catalog.json");
+
+    const control = await invokeOpenRouterCatalog("app-server", [missing]);
+    const actual = await invokeOpenRouterCatalog("app-server", [unmatched]);
+
+    expect(actual.result.failure).toBeUndefined();
+    expect(actual.args).toEqual(control.args);
+    expect(actual.args).not.toEqual([]);
+    expect(actual.config).toContain('model_provider = "openrouter"');
+    expect(actual.config).toContain(`model = ${JSON.stringify(deepseekModel)}`);
+    expect(actual.config).not.toContain("model_catalog_json");
+    expect(actual.args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(actual.files).toEqual(["config.toml"]);
+    expect(control.files).toEqual(["config.toml"]);
+  });
+
+  it.each(["exec", "app-server"] as const)("is silent for a missing catalog on %s", async (transport) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const missing = join(testDir("catalog-missing-transport"), "codex-model-catalog.json");
+    const actual = await invokeOpenRouterCatalog(transport, [missing]);
+
+    expect(actual.result.failure).toBeUndefined();
+    expect(actual.log).toHaveLength(1);
+    expect(actual.args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(actual.files).toEqual(transport === "app-server" ? ["config.toml"] : []);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["exec", "invalid JSON", '{"models": [', "invalid JSON"],
+    ["exec", "absent models", '{"other":true}', "missing models array"],
+    ["exec", "non-array models", '{"models":"not-an-array"}', "missing models array"],
+    ["app-server", "invalid JSON", '{"models": [', "invalid JSON"],
+    ["app-server", "absent models", '{"other":true}', "missing models array"],
+    ["app-server", "non-array models", '{"models":"not-an-array"}', "missing models array"],
+  ] as const)("warns once for %s with %s", async (transport, _name, content, fault) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const damaged = join(testDir("catalog-damaged-transport"), "codex-model-catalog.json");
+    writeFileSync(damaged, content);
+    const actual = await invokeOpenRouterCatalog(transport, [damaged]);
+
+    expect(actual.result.failure).toBeUndefined();
+    expect(actual.log).toHaveLength(1);
+    expect(actual.args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(false);
+    expect(actual.files).toEqual(transport === "app-server" ? ["config.toml"] : []);
+    expect(warn.mock.calls).toHaveLength(1);
+    expect(String(warn.mock.calls[0][0])).toContain(damaged);
+    expect(String(warn.mock.calls[0][0])).toContain(fault);
+    expect(String(warn.mock.calls[0][0])).not.toContain(content);
+  });
+
+  it("warns once for a damaged catalog and not for a missing one", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const missing = join(testDir("catalog-missing"), "codex-model-catalog.json");
+    const invalid = join(testDir("catalog-invalid"), "codex-model-catalog.json");
+    const noModels = join(testDir("catalog-no-models"), "codex-model-catalog.json");
+    writeFileSync(invalid, '{"models": [');
+    writeFileSync(noModels, JSON.stringify({ models: { slug: deepseekModel } }));
+
+    expect(codexModelCatalogArgs(deepseekModel, [missing])).toEqual([]);
+    expect(warn).not.toHaveBeenCalled();
+
+    expect(codexModelCatalogArgs(deepseekModel, [invalid])).toEqual([]);
+    expect(warn.mock.calls).toEqual([[expect.stringContaining(invalid)]]);
+    expect(String(warn.mock.calls[0][0])).toContain("invalid JSON");
+    expect(String(warn.mock.calls[0][0])).not.toContain('{"models": [');
+
+    warn.mockClear();
+    expect(codexModelCatalogArgs(deepseekModel, [noModels])).toEqual([]);
+    expect(warn.mock.calls).toEqual([[expect.stringContaining(noModels)]]);
+    expect(String(warn.mock.calls[0][0])).toContain("missing models array");
+    expect(String(warn.mock.calls[0][0])).not.toContain(deepseekModel);
   });
 });
 
@@ -2055,7 +2246,9 @@ describe("OpenRouter sticky-routing session header (AII-2159)", () => {
     expect(headers(configs[0])).toEqual({ "x-session-id": SESSION_ID });
     expect(headers(configs[1])).toEqual({ "x-session-id": SESSION_ID });
     expect(log[0].args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
-    expect(log[1].args).toEqual(log[0].args);
+    const stableArgs = (args: string[]): string[] => args.map((arg) => arg.replace(/codex-view-[^/]+/g, "codex-view-<id>"));
+    expect(stableArgs(log[1].args)).toEqual(stableArgs(log[0].args));
+    expect(log[1].args).toContain(`model_catalog_json=${JSON.stringify(join(log[1].env.CODEX_HOME, "codex-model-catalog.json"))}`);
     expect(configs[0]).not.toContain("provider.order");
   });
 
@@ -2409,4 +2602,78 @@ describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNE
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+});
+
+describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNED_PROOF !== "required")("pinned app-server catalog proof", () => {
+  it("keeps the planning tool list and instructions while applying catalog reasoning", async () => {
+    expect(pinnedVersion).toBe("codex-cli 0.159.2");
+    const bodies: Record<string, any>[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        bodies.push(JSON.parse(body));
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end([
+          { type: "response.created", response: { id: "resp_app_server_proof" } },
+          { type: "response.output_item.done", output_index: 0, item: { type: "message", role: "assistant", id: "msg_app_server_proof", content: [{ type: "output_text", text: "plan complete" }] } },
+          { type: "response.completed", response: { id: "resp_app_server_proof", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } },
+        ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const loopback = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+      const makeExecutor = (spawnLog: Spawned[], observed: Array<{ files: string[]; copy?: string }>) => {
+        const spawnImpl = ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) =>
+          realSpawn(cmd, args.map((arg) => (arg.startsWith("model_providers.openrouter.base_url=")
+            ? `model_providers.openrouter.base_url=${JSON.stringify(loopback)}`
+            : arg)), opts)) as typeof spawn;
+        return new CodexExecutor(workspace, {
+          auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: process.env.PATH ?? "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } }) },
+          profileId: "p",
+          allowRepositoryWrites: true,
+          protocolDriver: createCodexPlanningDriver(),
+          spawnImpl: ((cmd: string, args: string[], opts: Parameters<typeof spawn>[2]) => {
+            spawnLog.push({ cmd, args, env: opts.env as Record<string, string>, cwd: opts.cwd as string | undefined, stdin: "", signals: [] });
+            const home = (opts.env as Record<string, string>).CODEX_HOME;
+            const files = readdirSync(home).sort();
+            observed.push({
+              files,
+              ...(files.includes("codex-model-catalog.json") ? { copy: readFileSync(join(home, "codex-model-catalog.json"), "utf8") } : {}),
+            });
+            return spawnImpl(cmd, args, opts);
+          }) as typeof spawn,
+        });
+      };
+
+      const observed: Array<{ files: string[]; copy?: string }> = [];
+      for (const [index, model] of ["unknown/control-model", deepseekModel].entries()) {
+        const log: Spawned[] = [];
+        const result = await makeExecutor(log, observed).invoke({ ...base, model, agentStage: "planning", invocationTimeoutMs: 90_000 });
+        expect(result.failure).toBeUndefined();
+        expect(log).toHaveLength(1);
+        expect(log[0].args.some((arg) => arg.startsWith("model_catalog_json="))).toBe(index === 1);
+      }
+      expect(observed).toHaveLength(2);
+      expect(observed[0].files).toEqual(["config.toml"]);
+      expect(observed[1].files).toEqual(["codex-model-catalog.json", "config.toml"]);
+      expect(observed[0].copy).toBeUndefined();
+      expect(JSON.parse(observed[1].copy!)).toMatchObject({ models: [expect.objectContaining({ slug: deepseekModel, apply_patch_tool_type: null })] });
+
+      expect(bodies).toHaveLength(2);
+      const [control, catalog] = bodies;
+      const toolNames = (body: Record<string, any>): string[] => body.tools.map((tool: { type: string; name: string }) => `${tool.type}:${tool.name}`).sort();
+      expect(toolNames(catalog)).toEqual(toolNames(control));
+      expect(toolNames(catalog)).not.toContain("custom:apply_patch");
+      expect(typeof control.instructions).toBe("string");
+      expect(control.instructions.length).toBeGreaterThan(0);
+      expect(catalog.instructions).toBe(control.instructions);
+      expect(catalog.reasoning.effort).toBe("high");
+      expect(control.reasoning?.effort).toBeUndefined();
+      console.info("[catalog-proof] app-server request fields", JSON.stringify({ control: { instructionsLength: control.instructions?.length, reasoning: control.reasoning, tools: toolNames(control) }, catalog: { instructionsLength: catalog.instructions?.length, reasoning: catalog.reasoning, tools: toolNames(catalog) } }));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 120_000);
 });

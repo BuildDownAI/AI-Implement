@@ -90,22 +90,56 @@ export const openrouterProviderArgs = (sessionId?: string): string[] => {
   ].flatMap((pair) => ["-c", pair]);
 };
 
-/** Trusted runner assets only: never resolve catalogs relative to the target repository. */
-export function codexModelCatalogArgs(model: string, paths = [
+const DEFAULT_CODEX_MODEL_CATALOG_PATHS = [
   "/opt/ai-implement/codex-model-catalog.json",
   fileURLToPath(new URL("../../session/codex-model-catalog.json", import.meta.url)),
-]): string[] {
+];
+
+interface CodexModelCatalog {
+  path: string;
+  document: Record<string, unknown>;
+  models: Record<string, unknown>[];
+}
+
+/**
+ * Reads the first trusted catalog containing the requested model, distinguishing a missing optional
+ * asset from a damaged one. A valid catalog without the model is not a match: later trusted paths
+ * retain the precedence they had before the app-server shared this lookup.
+ */
+function loadCodexModelCatalog(model: string, paths: string[]): CodexModelCatalog | null {
   for (const path of paths) {
+    let raw: string;
     try {
-      const catalog = JSON.parse(readFileSync(path, "utf8")) as { models?: { slug: string }[] };
-      if (catalog.models?.some((entry) => entry.slug === model)) {
-        return ["-c", `model_catalog_json=${JSON.stringify(path)}`];
-      }
+      raw = readFileSync(path, "utf8");
     } catch {
       // Older runner images can omit this optional asset; retain Codex's existing fallback.
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      console.warn(`[codex] ignoring damaged model catalog at ${path}: invalid JSON`);
+      continue;
+    }
+    const document = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    const models = document?.models;
+    if (!Array.isArray(models)) {
+      console.warn(`[codex] ignoring damaged model catalog at ${path}: missing models array`);
+      continue;
+    }
+    const entries = models.filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry));
+    if (entries.some((entry) => entry.slug === model)) {
+      return { path, document: document as Record<string, unknown>, models: entries };
     }
   }
-  return [];
+  return null;
+}
+
+/** Trusted runner assets only: never resolve catalogs relative to the target repository. */
+export function codexModelCatalogArgs(model: string, paths = DEFAULT_CODEX_MODEL_CATALOG_PATHS): string[] {
+  const catalog = loadCodexModelCatalog(model, paths);
+  return catalog ? ["-c", `model_catalog_json=${JSON.stringify(catalog.path)}`] : [];
 }
 
 /** App-server only: an OpenAI invocation with an API key needs the provider that reads it. */
@@ -205,6 +239,8 @@ export class CodexPlanningPolicyUnprovenError extends Error {
 export interface CodexExecutorOptions {
   /** Parent folder for the trusted view folder; defaults to `tmpdir()`. Lets tests isolate their views. */
   viewParentDir?: string;
+  /** Overrides the trusted catalog search paths; defaults to the runner paths above. Tests isolate its cases. */
+  codexModelCatalogPaths?: string[];
   /** Auth client whose `invoke` supplies the isolated, selected environment and checkpoints afterward. */
   auth: Pick<ModelAuthClient, "invoke">;
   /** Selected account profile; the executor never switches to another. */
@@ -304,6 +340,8 @@ interface AppServerView {
   /** Trusted empty HOME so user-level fallbacks (~/.codex, ~/.agents, skills, rules) cannot load. */
   userHome: string;
   cwd: string;
+  /** Read-only catalog copy written beside config.toml, when the provider/model matches one. */
+  modelCatalogPath?: string;
   /** True when the root belongs to the invocation (kept across resumes) rather than to one attempt. */
   shared: boolean;
 }
@@ -717,7 +755,7 @@ export class CodexExecutor implements LLMExecutor {
       "--model",
       params.model,
       ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
-      ...(provider === "openrouter" ? codexModelCatalogArgs(params.model) : []),
+      ...(provider === "openrouter" ? codexModelCatalogArgs(params.model, this.options.codexModelCatalogPaths ?? DEFAULT_CODEX_MODEL_CATALOG_PATHS) : []),
       ...shellEnvPolicyArgs(),
       ...(baseUrl && provider === undefined ? ["-c", `openai_base_url=${JSON.stringify(baseUrl)}`] : []),
       ...(resumeThreadId ? this.resumeSandboxArgs(params) : this.sandboxArgs(params)),
@@ -730,7 +768,7 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   /** Trusted app-server argv. Nothing here is model- or repository-controlled; config comes only from argv. */
-  private buildAppServerArgs(params: InvokeParams, provider?: CodexProviderKind, apiKey = false, baseUrl?: string): string[] {
+  private buildAppServerArgs(params: InvokeParams, provider?: CodexProviderKind, apiKey = false, baseUrl?: string, modelCatalogPath?: string): string[] {
     // The pinned app-server accepts only --stdio/--strict-config/-c: no --ignore-* flags. Isolation comes
     // from the executor-owned trusted CODEX_HOME and empty cwd (see createAppServerView); --strict-config
     // only rejects unknown settings, it does not ignore configuration.
@@ -746,6 +784,7 @@ export class CodexExecutor implements LLMExecutor {
           : apiKey
             ? openaiApiKeyProviderArgs(baseUrl)
             : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
+      ...(modelCatalogPath ? ["-c", `model_catalog_json=${JSON.stringify(modelCatalogPath)}`] : []),
       "-c",
       'approval_policy="never"',
       "-c",
@@ -801,6 +840,17 @@ export class CodexExecutor implements LLMExecutor {
     const plan = provider === "chatgpt-plan";
     const openrouter = provider === "openrouter";
     mkdirSync(home, { mode: 0o700, recursive: true });
+    const matchingCatalog = openrouter ? loadCodexModelCatalog(model, this.options.codexModelCatalogPaths ?? DEFAULT_CODEX_MODEL_CATALOG_PATHS) : null;
+    let modelCatalogPath: string | undefined;
+    if (matchingCatalog) {
+      modelCatalogPath = join(home, "codex-model-catalog.json");
+      const readOnlyCatalog = {
+        ...matchingCatalog.document,
+        models: matchingCatalog.models.map((entry) => ({ ...entry, apply_patch_tool_type: null })),
+      };
+      writeFileSync(modelCatalogPath, JSON.stringify(readOnlyCatalog), { mode: 0o400 });
+      chmodSync(modelCatalogPath, 0o400);
+    }
     mkdirSync(userHome, { mode: 0o700, recursive: true });
     mkdirSync(cwd, { mode: 0o700, recursive: true });
     writeFileSync(
@@ -858,7 +908,7 @@ export class CodexExecutor implements LLMExecutor {
       { mode: 0o600 },
     );
     this.copyTrustedSkills(userHome, selectedHome, root);
-    return { root, home, userHome, cwd, shared };
+    return { root, home, userHome, cwd, ...(modelCatalogPath ? { modelCatalogPath } : {}), shared };
   }
 
   /** Copies the trusted skills into the view HOME, read-only. Nothing else enters HOME; errors carry no path. */
@@ -914,7 +964,7 @@ export class CodexExecutor implements LLMExecutor {
         state.sessionsDir ??= mkdtempSync(join(tmpdir(), "codex-sessions-"));
         env = { ...selectedEnv, CODEX_HOME: state.sessionsDir };
       }
-      const args = this.options.protocolDriver ? this.buildAppServerArgs(params, provider, apiKey, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL)) : this.buildArgs(params, schemaPath, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, resumeThreadId);
+      const args = this.options.protocolDriver ? this.buildAppServerArgs(params, provider, apiKey, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), view?.modelCatalogPath) : this.buildArgs(params, schemaPath, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, resumeThreadId);
       // Auth acquisition and view setup may have consumed the budget: never spawn with an expired timeout.
       if (deadlineAt !== null && this.now() >= deadlineAt) return expiredAttempt();
       const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId);
