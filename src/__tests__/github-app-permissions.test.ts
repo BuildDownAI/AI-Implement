@@ -70,6 +70,13 @@ describe("GITHUB_APP_PERMISSIONS", () => {
     for (const grant of workflowRequests(file)) expectDeclared(grant, file);
   });
 
+  it.each(["workflows/claude-plan.yml", ".github/workflows/claude-plan.yml"])("restricts %s to read-only planning permissions", (file) => {
+    expect(workflowRequests(file)).toEqual([
+      { name: "contents", level: "read" },
+      { name: "metadata", level: "read" },
+    ]);
+  });
+
   it("reads the permission inputs of the implement workflow", () => {
     expect(workflowRequests("workflows/claude-implement.yml")).toContainEqual({ name: "metadata", level: "read" });
   });
