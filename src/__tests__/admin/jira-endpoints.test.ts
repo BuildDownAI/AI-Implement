@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as AdminModule from "../../admin.js";
 import { makeRegistry } from "../helpers/builders.js";
 import { fakeFetch, type Routes } from "../helpers/fake-fetch.js";
@@ -270,6 +270,36 @@ describe("/api/jira/field-options", () => {
 });
 
 describe("/api/admin/config-status", () => {
+  it.each([true, false])("reports selected BuildDown configuration completeness: %s", async (complete) => {
+    vi.stubEnv("LINEAR_TOKEN_SOURCE", "builddown");
+    vi.stubEnv("BUILDDOWN_OIDC_ISSUER", "https://control.example");
+    vi.stubEnv("BUILDDOWN_OIDC_CLIENT_ID", "client");
+    vi.stubEnv("BUILDDOWN_OIDC_CLIENT_SECRET", complete ? "secret" : "");
+    vi.stubEnv("LINEAR_CLIENT_ID", "own");
+    vi.stubEnv("LINEAR_CLIENT_SECRET", "secret");
+    try {
+      const token = await login("secret");
+      const res = await request("/api/admin/config-status", "GET", "secret", undefined, token);
+      expect(JSON.parse(res.body).linear).toBe(complete);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it.each([
+    "http://control.example", "not-a-url", "https://", "ftp://control.example",
+    "https://user:password@control.example", "https://control.example?query=1",
+    "https://control.example#fragment",
+  ])("reports invalid BuildDown issuer %s as unconfigured without own-app fallback", async (issuer) => {
+    vi.stubEnv("LINEAR_TOKEN_SOURCE", "builddown");
+    vi.stubEnv("BUILDDOWN_OIDC_ISSUER", issuer);
+    vi.stubEnv("BUILDDOWN_OIDC_CLIENT_ID", "client");
+    vi.stubEnv("BUILDDOWN_OIDC_CLIENT_SECRET", "secret");
+    vi.stubEnv("LINEAR_CLIENT_ID", "own");
+    vi.stubEnv("LINEAR_CLIENT_SECRET", "secret");
+    try {
+      const token = await login("secret");
+      const res = await request("/api/admin/config-status", "GET", "secret", undefined, token);
+      expect(JSON.parse(res.body).linear).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
   beforeEach(() => {
     delete process.env.LINEAR_CLIENT_ID;
     delete process.env.LINEAR_CLIENT_SECRET;

@@ -32,7 +32,7 @@ Every other gap logs a line and degrades a feature. None stops boot.
 | No `NOTIFY_WEBHOOK_URL` | `[main] NOTIFY_WEBHOOK_URL not set — notifications disabled` | No webhook notifications |
 | No `GITHUB_WEBHOOK_SECRET` | `[main] GITHUB_WEBHOOK_SECRET not set — webhook endpoint will reject all requests` | Webhook endpoint rejects every request |
 | No callback URL (set, or derived for `RUNNER_MODE=local`) or no `RUNNER_TOKEN_SECRET` | `[main] runner callback path disabled (…)` | Runner callbacks disabled; see [runner-callbacks.md](runner-callbacks.md) |
-| No `LINEAR_CLIENT_ID` or no `LINEAR_CLIENT_SECRET` | `[main] LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET not set — Linear mappings will be skipped …` | Linear auth is not configured |
+| Selected Linear token source has missing or invalid configuration | `[main] Configure LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET or LINEAR_TOKEN_SOURCE=builddown with BUILDDOWN_OIDC_ISSUER/BUILDDOWN_OIDC_CLIENT_ID/BUILDDOWN_OIDC_CLIENT_SECRET — Linear mappings will be skipped …` | Linear auth is not configured; see [Linear token source](#linear-token-source) |
 | `KG_SOURCE_REPO` set but not a valid `owner/repo` | `[deploy] invalid KG_SOURCE_REPO; self-deploy disabled` | Treated as unset (`readKgSourceRepo`, `src/deploy.ts`) |
 | `AI_IMPLEMENT_SOURCE_REPO` and `AI_IMPLEMENT_SOURCE_BRANCH` both stamped, but the repo lacks a non-empty part on each side of its first `/` | `[deploy] image stamped with a malformed AI_IMPLEMENT_SOURCE_REPO (…); self-deploy disabled` | No self-deploy target (`readStampedTarget`, `src/deploy-availability.ts`) |
 | `RUNNER_IMAGE_ALLOWED_PREFIXES` fails validation and no row exists yet | `[settings] RUNNER_IMAGE_ALLOWED_PREFIXES is invalid (…), so it was not seeded` | The row is not seeded (logged by the seed, before `loadConfig()`) |
@@ -231,3 +231,21 @@ logs one warning. Checkout `path:` values are not validated. Refresh runs read t
 stored document into the dispatch envelope as `kgSourcesYml` and apply it to the
 workspace's `sources.yml` in both customer and base modes. Without a stored
 document, refresh runs use the existing workspace file.
+
+### Linear token source
+
+By default, Linear uses the orchestrator's own app credentials,
+`LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET`. Unset or unrecognized
+`LINEAR_TOKEN_SOURCE` values keep this behavior.
+
+Set `LINEAR_TOKEN_SOURCE=builddown` to get Linear tokens from the BuildDown control
+plane instead. This requires `BUILDDOWN_OIDC_ISSUER`, `BUILDDOWN_OIDC_CLIENT_ID`
+and `BUILDDOWN_OIDC_CLIENT_SECRET`, and a connected Linear workspace on the control
+plane. The issuer must be a valid HTTPS URL without embedded credentials, a query
+or a fragment. This selection takes precedence over own-app credentials; missing
+or invalid OIDC configuration disables Linear rather than falling back. The orchestrator exchanges
+its OIDC credentials for `connections:linear` access, then requests a Linear token.
+Token caching and the single retry on 401 are shared by both sources.
+
+Restart after changing these startup settings. To roll back to the own-app source,
+unset `LINEAR_TOKEN_SOURCE` and retain the Linear app credentials.

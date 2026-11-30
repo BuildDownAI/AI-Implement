@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { describe, expect, it, vi } from "vitest";
+import { configureLinearAuthFromEnv, __resetLinearAuthForTest } from "../linear-app-auth.js";
 import { runCheckSetup, type CheckSetupDependencies } from "../check-setup.js";
 import { SETUP_CHECK_GROUP_LABELS, SETUP_CHECKS, type SetupCheck, type SetupCheckContext, type SetupCheckRestateStatus } from "../setup-checks/index.js";
 import { makeMapping } from "./helpers/builders.js";
@@ -279,6 +280,31 @@ describe("output", () => {
     await runCheckSetup([], d.deps);
 
     expect(d.stdout().trimEnd().split("\n").at(-1)).toBe(summary);
+  });
+
+  it.each([
+    { LINEAR_CLIENT_ID: "linear-client", LINEAR_CLIENT_SECRET: "linear-secret" },
+    { LINEAR_TOKEN_SOURCE: "builddown", BUILDDOWN_OIDC_ISSUER: "https://control.example", BUILDDOWN_OIDC_CLIENT_ID: "client", BUILDDOWN_OIDC_CLIENT_SECRET: "secret" },
+  ])("keeps --json stdout parseable with configured tracker credentials: %j", async (env) => {
+    let stdout = "";
+    const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      stdout += String(chunk);
+      return true;
+    });
+    // Vitest captures console.log itself; forward it as Node does in the CLI.
+    const log = vi.spyOn(console, "log").mockImplementation((...args) => { process.stdout.write(`${args.join(" ")}\n`); });
+    const d = deps({
+      configureTrackers: () => { expect(configureLinearAuthFromEnv(env)).toBe(true); },
+      writeStdout: (text) => { process.stdout.write(text); },
+    });
+    try {
+      expect(await runCheckSetup(["--json"], d.deps)).toBe(0);
+      expect(JSON.parse(stdout)).toMatchObject({ results: [{ state: "pass" }] });
+    } finally {
+      log.mockRestore();
+      write.mockRestore();
+      __resetLinearAuthForTest();
+    }
   });
 
   it("prints the run as JSON with --json", async () => {
