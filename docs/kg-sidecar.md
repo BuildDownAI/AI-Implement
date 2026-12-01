@@ -90,13 +90,13 @@ Stardog token. Import replaces the old graph first: a failed import leaves no
 good graph until a new import passes; the previous baseline remains unchanged.
 
 
-The KG page (`/admin#kg-pipelines`) is the home of the graph source and the
-Stardog values. The sidecar code comes from the public base KG repo; no customer
-KG repo is needed.
+The KG page (`/admin#kg-pipelines`) is the home of the Stardog values; the image
+decides the graph source. The sidecar code comes from the public base KG repo; no
+customer KG repo is needed.
 
 | Variable | Purpose |
 | -- | -- |
-| `KG_BACKEND` | Set to `stardog_run` to select the remote store. |
+| `KG_BACKEND` | Passed to the sidecar child as `stardog_run` on this image; it does not select the source. |
 | `KG_STARDOG_RUN_TOKEN` | Access token, passed to the sidecar without logging it. |
 | `KG_STARDOG_DB` | Database name. |
 | `KG_STARDOG_RUN_ENDPOINT` | SPARQL endpoint URL. |
@@ -105,10 +105,11 @@ KG repo is needed.
 | `KG_NAMESPACE` | Graph IRI namespace; a nonempty value takes precedence over `sources.yml`, including for the boot probe. |
 
 `src/kg-graph-source.ts` holds the stored values the sidecar reads at start. The
-environment above seeds them at first boot only. From then on, change the graph
-source and the database, endpoint, console, import-host and token values on the
-KG page. `kg_graph_source` defaults to
-`sidecar`; the non-secret Stardog rows are
+environment above seeds them at first boot only. From then on, change the
+database, endpoint, console, import-host and token values on the KG page. The graph
+source itself is the image, not a page setting; see
+[kg-architecture.md](kg-architecture.md#graph-source-types). The non-secret Stardog
+rows are
 `kg_stardog_db`, `kg_stardog_run_endpoint`, `kg_stardog_run_console`,
 `kg_stardog_run_platform`, `kg_namespace` and `kg_graph_name`. The import
 platform defaults to `https://app.stardog.run`, distinct from the console host;
@@ -147,28 +148,38 @@ or digit; namespaces and endpoint/console/platform values must be absolute
 HTTP(S) URLs without userinfo. Empty fields clear their rows, and partial updates
 preserve omitted fields.
 
-With the `/app/kg/.base-only` marker there is no local graph, so the remote store
-is the effective source whatever the row says. `isRemoteKgStore()` is the one test
-of that: true with the marker, else when the row is `stardog_run`.
+The image decides the graph source, and `isRemoteKgStore()` is the one test of it:
+true with the `/app/kg/.base-only` marker, false without it, whatever the stored
+`kg_graph_source` row or the orchestrator's `KG_BACKEND` says. A local graph image
+has no marker and serves its local graph; the Stardog image carries the marker and
+serves Stardog. See [kg-architecture.md](kg-architecture.md#graph-source-types).
 
 ### Switching the source
 
 `set_kg_graph_source` (admin, `src/restate/tools.ts`) is the only writer of
-`kg_graph_source`. Before testing `stardog_run`, it refuses with
-`no-stardog-query-code` if the image lacks `kg_query/stardog_search.py`. Older
-customer KG repos have no Stardog store and silently answer from the local graph;
-update the KG repo from the base KG repo, then deploy again. This refusal runs
-before checking values or billing a query, saves no row, and does not restart the
-sidecar. Missing Database, Namespace or token returns `stardog-values-missing`
-with “Enter Database, Namespace and the token, then save.”
+`kg_graph_source`, and the row it writes no longer selects the source. On a local
+graph image a `stardog_run` request is refused with `local-graph-image` and “This
+image has a local graph. The local graph is the only graph source on this image.”
+This refusal comes after the lock answer and before the values check, the test
+query, the save and the restart — so no query is billed and nothing changes. On the Stardog image,
+`stardog_run` first refuses with `no-stardog-query-code` if the image lacks
+`kg_query/stardog_search.py`; older customer KG repos have no Stardog store and
+silently answer from the local graph, so update the KG repo from the base KG repo
+and deploy again. That refusal also runs before checking values or billing a query.
+Missing Database, Namespace or token returns `stardog-values-missing` with “Enter
+Database, Namespace and the token, then save.” A source change is a deploy of the
+other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
 
-With query code and values present, it sends one real COUNT query with the
+On the Stardog image with query code and values present, it sends one real COUNT query with the
 stored values (`src/stardog-client.ts`: the console `POST /api/token` exchange,
 then the edge's `/edge/token`), retrying for up to 6 minutes because a sleeping
 endpoint takes 2–5 minutes to wake. Only a passing test saves the row and restarts
 the sidecar. A failing test changes nothing. `sidecar` saves and restarts with no
-test, and is refused with `no-sidecar-graph` on a base-only image. There is
-nothing to undo: switching back is another call.
+test, and is refused with `no-sidecar-graph` on the Stardog image. That refusal
+carries the message “This image has no local graph. Stardog is the only graph
+source on this image.” Changing to the other source requires deploying the other
+image. A fresh call for the image’s own source tests and restarts its sidecar on
+the Stardog image, or restarts without a test on a local graph image.
 
 The switch is a Restate handler, so a client that gives up at its own timeout must
 repeat the call with the same `Idempotency-Key`; the repeat attaches to the first
@@ -177,8 +188,9 @@ at boot and installs a probed provider, so `/mcp` lists the `kg_*` tools again
 without an orchestrator restart. A switch whose restart cannot prove a serving
 sidecar answers `{ switched: false, error: "sidecar-restart-failed", message }`
 and logs `failed`; the row was saved before the restart, so `message` says so and
-there is nothing to undo. A tested switch to `stardog_run` and a switch back to
-`sidecar` both clear a recorded Stardog error, and `GET /` reports
+there is nothing to undo. A tested `stardog_run` call on the Stardog image and a
+`sidecar` call on a local graph image both clear a recorded Stardog error, and
+`GET /` reports
 `sidecar.lastError: null`.
 
 **The switch holds the KG refresh lock for its whole test, save and restart.** It
@@ -198,9 +210,9 @@ image has no `sources.yml`. A local sidecar graph keeps the `KG_NAMESPACE`, then
 `sources.yml`, order.
 
 Values are set without a refresh rail: `GET`/`POST /api/settings` carry the
-non-secret fields (`kg_stardog_*`, `stardogTokenSet`, the effective `kgGraphSource`
-and `kgCustomerRepo`), never the token, and `POST /api/kg/stardog` stores the token
-alone (an empty token is a 400).
+non-secret fields (`kg_stardog_*`, `stardogTokenSet`, the effective `kgGraphSource`),
+never the token, and `POST /api/kg/stardog` stores the token alone (an empty token
+is a 400).
 
 The token is encrypted in `model_protected_secrets` at
 `kg-store:stardog-run-token`, with reference-bound authentication. The public
@@ -213,18 +225,19 @@ client. The dataset comes from the graph name: a stored name produces
 graph name is set does `KG_STARDOG_DATASET` apply. There is no dataset settings
 row, and the KG page sends no dataset field.
 
-| `KG_BACKEND` in the orchestrator environment | Staged overlay with `parts/` | Child `KG_BACKEND` | Overlay variables | `KG_EMBEDDINGS_DEGRADED` |
+| Image (the source) | Staged overlay with `parts/` | Child `KG_BACKEND` | Overlay variables | `KG_EMBEDDINGS_DEGRADED` |
 | -- | -- | -- | -- | -- |
-| not set | no | not set (as today) | none | as today |
-| not set | yes | `nt_parts` (as today) | `KG_DATA_DIR`, `KG_PARTS_DIR` (as today) | as today |
-| `stardog_run` | no | `stardog_run` | none | never set |
-| `stardog_run` | yes | `stardog_run` | none: the remote store wins | never set |
-| a different value | any | as today | as today | as today |
+| Local graph image | no | inherited value removed; not set (start.sh's `rdflib` default) | none | as today |
+| Local graph image | yes | inherited value removed; `nt_parts` | `KG_DATA_DIR`, `KG_PARTS_DIR` | as today |
+| Stardog image | any | `stardog_run` | none: the remote store wins | never set |
 
-Remote serving ignores local overlays, including inherited `KG_DATA_DIR` and
-`KG_PARTS_DIR`, and clears any stale embeddings-degraded flag. Database search
-needs no local embeddings. Removing `KG_BACKEND` and restarting restores the
-local selection behavior.
+The image decides the source; an inherited `KG_BACKEND` is removed on a local
+graph image, whatever its value.
+Remote serving (the Stardog image) ignores local overlays, including inherited
+`KG_DATA_DIR` and `KG_PARTS_DIR`, and clears any stale embeddings-degraded flag.
+Database search needs no local embeddings. On a local graph image the child still
+gets only the local store value: `nt_parts` for a staged `parts/` overlay,
+otherwise nothing so start.sh's `rdflib` default applies.
 
 Build a local image with the base repository:
 
@@ -278,7 +291,7 @@ Every buffered sidecar request the provider makes — the session handshake, `li
 
 ### Remote store wake-up and probes
 
-With `KG_BACKEND=stardog_run`, a sleeping endpoint is normal and each store call is billed. Boot makes one store query to wake the endpoint and detect configuration errors. After boot, recovery probes use `tools/list` only; they never query the store. Local stores retain the behavior described above.
+On the Stardog image (the child runs `KG_BACKEND=stardog_run`), a sleeping endpoint is normal and each store call is billed. Boot makes one store query to wake the endpoint and detect configuration errors. After boot, recovery probes use `tools/list` only; they never query the store. Local stores retain the behavior described above.
 
 | Event on a remote store | Result |
 | -- | -- |

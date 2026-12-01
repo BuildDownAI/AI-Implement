@@ -92,7 +92,7 @@ export const kgPipelinesHtml = `
           <div id="kg-graph-source-error" class="error" hidden></div>
         </div>
         <div class="kpi-trend text-secondary" id="kg-graph-source-billing-note">Stardog bills each query.</div>
-        <div class="kpi-trend text-secondary" id="kg-graph-customer-repo-note" hidden>Only a base-repo refresh loads Stardog. With a customer KG repo, nothing refreshes the Stardog graph.</div>
+        <div class="kpi-trend text-secondary" id="kg-graph-local-source-note" hidden>This image serves its local graph. A different graph source needs a different image.</div>
         <div class="field">
           <label for="kg-stardog-db">Database</label>
           <input class="input" id="kg-stardog-db" placeholder="e.g. builddown-kg">
@@ -592,7 +592,9 @@ export const kgPipelinesScript = `
       }
       document.getElementById('kg-stardog-token-status').textContent =
         data.stardogTokenSet ? 'Token set' : 'Token not set';
-      document.getElementById('kg-graph-customer-repo-note').hidden = !data.kgCustomerRepo;
+      // The image decides the graph source. On a local graph image the note explains why
+      // selecting Stardog is refused; the select itself stays so the refusal is visible.
+      document.getElementById('kg-graph-local-source-note').hidden = source !== 'sidecar';
       kgGraphSettingsLoaded = true;
       kgPaintStardogSave();
       if (!kgGraphSourceBusy) kgPaintGraphSource(source);

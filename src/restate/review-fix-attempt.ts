@@ -40,6 +40,19 @@ const UNKNOWN_LAUNCH_GRACE_MS = 30 * 60_000;
 const POST_DEADLINE_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const RUN_STATUS_TICK_MS = 60_000;
 
+/** Delay for one unresolved-launch wait, clipped to the current phase boundary. */
+export function reviewFixAttemptWaitDelay(
+  now: number,
+  deadlineAt: number,
+  graceBoundary: number,
+  reconcileIntervalMs: number,
+  postDeadlineReconcileIntervalMs: number,
+): number {
+  const interval = now >= deadlineAt ? postDeadlineReconcileIntervalMs : reconcileIntervalMs;
+  const boundary = now >= deadlineAt ? graceBoundary : deadlineAt;
+  return Math.max(1, Math.min(interval, boundary - now));
+}
+
 /** The adapter supplying approval facts must read the current PR head and policy,
  * including persisted result conflicts. None may be inferred from the runner result. */
 export interface ReviewFixApprovalEvidence {
@@ -218,13 +231,11 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           await ctx.run("revoke-unresolved-launch", () => store.revokeAuthority(attemptId, now));
           revoked = true;
         }
-        const interval = now >= attempt.deadlineAt
-          ? postDeadlineReconcileIntervalMs
-          : RECONCILE_INTERVAL_MS;
-        const boundary = now >= attempt.deadlineAt ? unresolvedUntil : attempt.deadlineAt;
         await restate.RestatePromise.race([
           ctx.promise<boolean>("cancel").get(),
-          ctx.sleep(Math.max(1, Math.min(interval, boundary - now))),
+          ctx.sleep(reviewFixAttemptWaitDelay(
+            now, attempt.deadlineAt, unresolvedUntil, RECONCILE_INTERVAL_MS, postDeadlineReconcileIntervalMs,
+          )),
         ]);
       }
     }
