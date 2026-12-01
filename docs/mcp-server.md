@@ -253,8 +253,9 @@ excludes `test-org/%` repos. The response has:
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
   `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match
   `byModel`. For planning entries, result measures come from the implementation
-  jobs that used the plan of the test, under three rules. **Project:** a job counts
-  only when the stored run snapshot of its dispatch has the entry's project key; a job
+  jobs that used the plan of the test, under these rules. **Project and repository:**
+  a job counts only when the stored run snapshot of its dispatch has the entry's
+  project key and its repository matches that of the group's planning dispatch; a job
   with no known project is not counted. **Time:** a job counts only when its
   `dispatched_at` is at or after the `dispatched_at` of the issue's first planning
   dispatch that has the stored A/B record of the entry, so a job that ran before the
