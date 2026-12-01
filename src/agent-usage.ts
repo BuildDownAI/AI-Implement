@@ -8,6 +8,8 @@ import {
   sanitizeAttribution,
   sanitizeInvocationRecords,
   sanitizePushedCommits,
+  sanitizeOpenRouterGenerations,
+  type OpenRouterGenerations,
   type InvocationRecordV1,
   type AttributionCostStatus,
   type AttributionLimitKind,
@@ -380,6 +382,7 @@ function recordResultInvocations(
 
 /** Allowlisted JSON projection safe to journal; never includes runner credentials or failure text. */
 export interface RecordedUsage {
+  openrouterGenerations?: OpenRouterGenerations[];
   records: InvocationRecordV1[];
   attribution: InvocationAttributionV1 | null;
   pushedCommits: string[] | null;
@@ -389,6 +392,7 @@ export interface RecordedUsage {
 
 export function toRecordedUsage(body: {
   attribution?: unknown; invocations?: unknown; invocationsDropped?: unknown;
+  openrouterGenerations?: unknown;
   pushedCommits?: unknown; failureCode?: unknown; failure?: unknown;
 }): RecordedUsage {
   const attribution = sanitizeAttribution(body.attribution);
@@ -397,9 +401,12 @@ export function toRecordedUsage(body: {
   if (dropped > 0) console.warn(`[runner-callback] Dropped ${dropped} invalid invocation record(s)`);
   const pushedCommits = sanitizePushedCommits(body.pushedCommits);
   if (body.pushedCommits !== undefined && pushedCommits === null) console.warn("[runner-callback] Dropped invalid pushed commit list");
+  const generations = sanitizeOpenRouterGenerations(body.openrouterGenerations);
+  if (generations.dropped > 0) console.warn(`[runner-callback] Dropped ${generations.dropped} invalid OpenRouter generation entry(s)`);
   const runnerDropped = typeof body.invocationsDropped === "number" && body.invocationsDropped > 0;
   return {
     records: valid, attribution, pushedCommits,
+    ...(generations.valid.length > 0 ? { openrouterGenerations: generations.valid } : {}),
     listWhole: Array.isArray(body.invocations) && dropped === 0 && !runnerDropped,
     timedOut: body.failureCode === "INVOCATION_TIMEOUT"
       || (isFailureRecord(body.failure) && body.failure.code === "INVOCATION_TIMEOUT"),
@@ -436,10 +443,29 @@ function recordUnconfiguredKgUsage(dispatchId: string, usage: RecordedUsage): vo
 }
 
 /** Writes are replay-safe. Acceptance policy comes from trusted dispatch ownership, never the payload. */
+function recordOpenRouterGenerations(dispatchId: string, usage: RecordedUsage): void {
+  const db = getDb();
+  const update = db.prepare(`UPDATE model_invocation_attribution
+    SET usage_json = json_set(usage_json, '$.openrouterGenerations', json(?))
+    WHERE invocation_id = ? AND dispatch_id = ?
+      AND json_extract(usage_json, '$.openrouterGenerations') IS NULL`);
+  const exists = db.prepare("SELECT 1 FROM model_invocation_attribution WHERE invocation_id = ? AND dispatch_id = ?");
+  let dropped = 0;
+  for (const entry of usage.openrouterGenerations ?? []) {
+    if (!exists.get(entry.invocationId, dispatchId)) { dropped++; continue; }
+    update.run(JSON.stringify(entry.generationIds), entry.invocationId, dispatchId);
+  }
+  if (dropped > 0) console.warn(`[runner-callback] Dropped ${dropped} unmatched OpenRouter generation entry(s)`);
+}
+
 export function recordUsage(dispatchId: string, usage: RecordedUsage): number {
+  return getDb().transaction(() => recordUsageInTransaction(dispatchId, usage))();
+}
+
+function recordUsageInTransaction(dispatchId: string, usage: RecordedUsage): number {
   if (usage.pushedCommits) recordPushedCommits(dispatchId, usage.pushedCommits);
   let mismatched = 0;
-  if (usage.attribution || usage.records.length > 0) {
+  if (usage.attribution || usage.records.length > 0 || usage.openrouterGenerations?.length) {
     // Managed review-fix attempts have their own durable identity, even after admission release.
     const managed = getDb().prepare("SELECT 1 FROM review_fix_attempts WHERE dispatch_id = ?").get(dispatchId) !== undefined;
     const snapshot = loadStoredSnapshot(dispatchId);
@@ -448,6 +474,7 @@ export function recordUsage(dispatchId: string, usage: RecordedUsage): number {
         AND NOT EXISTS (SELECT 1 FROM run_agent_config_snapshots WHERE dispatch_id = ?)`)
         .get(dispatchId, dispatchId)) {
       recordUnconfiguredKgUsage(dispatchId, usage);
+      recordOpenRouterGenerations(dispatchId, usage);
       if (usage.listWhole) recordInvocationsComplete(dispatchId);
       return 0;
     }
@@ -459,6 +486,7 @@ export function recordUsage(dispatchId: string, usage: RecordedUsage): number {
       timedOut: usage.timedOut,
       accepts: (row) => managed ? row.attribution === "verified" : row.attribution !== "rejected",
     });
+    recordOpenRouterGenerations(dispatchId, usage);
     if (mismatched > 0) console.warn(managed
       ? `[runner-callback] Dropped ${mismatched} managed attribution record(s) not matching accepted snapshot`
       : `[runner-callback] Dropped ${mismatched} attribution record(s) not matching the dispatch snapshot`);
