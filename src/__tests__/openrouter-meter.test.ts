@@ -127,7 +127,7 @@ describe("startOpenRouterMeter", () => {
 
     expect(reply.status).toBe(200);
     expect(reply.bytes.toString("utf8")).toBe(exact);
-    expect(meter.calls()).toEqual([{ generationId: "gen-abc-123", costUsd: "0.00012300" }]);
+    expect(meter.calls()).toEqual([{ generationId: "gen-abc-123", costUsd: "0.000123" }]);
   });
 
   it.each(["response.completed", "response.incomplete", "response.done"])(
@@ -351,7 +351,7 @@ describe("startOpenRouterMeter", () => {
     expect(reply.bytes.toString("utf8")).toBe(exact);
     expect(reply.headers["x-keep-response"]).toBe("yes");
     expect(reply.headers["x-response-hop"]).toBeUndefined();
-    expect(meter.calls()).toEqual([{ generationId: "gen-resp-hop", costUsd: "0.30" }]);
+    expect(meter.calls()).toEqual([{ generationId: "gen-resp-hop", costUsd: "0.3" }]);
   });
 
   it("forwards an upstream error status and body unchanged", async () => {
@@ -449,7 +449,7 @@ describe("startOpenRouterMeter", () => {
     const reply = await call(meter, "{}");
 
     expect(reply.bytes.toString("utf8")).toBe(stream);
-    expect(meter.calls()).toEqual([{ generationId: "gen-split", costUsd: "0.200" }]);
+    expect(meter.calls()).toEqual([{ generationId: "gen-split", costUsd: "0.2" }]);
   });
 
   it("splits a multibyte UTF-8 code point across upstream chunks", async () => {
@@ -559,7 +559,7 @@ describe("startOpenRouterMeter", () => {
       name: "JSON",
       contentType: "application/json",
       body: `{"id":"gen-gzip-json","output":"compressed ✓","usage":{"cost":"0.000700"}}`,
-      expected: { generationId: "gen-gzip-json", costUsd: "0.000700" },
+      expected: { generationId: "gen-gzip-json", costUsd: "0.0007" },
     },
     {
       encoding: "deflate",
@@ -567,7 +567,7 @@ describe("startOpenRouterMeter", () => {
       name: "JSON",
       contentType: "application/json",
       body: `{"id":"gen-deflate-json","output":"compressed ✓","usage":{"cost":"0.000750"}}`,
-      expected: { generationId: "gen-deflate-json", costUsd: "0.000750" },
+      expected: { generationId: "gen-deflate-json", costUsd: "0.00075" },
     },
     {
       encoding: "br",
@@ -585,7 +585,7 @@ describe("startOpenRouterMeter", () => {
       body:
         `event: response.created\ndata: {"type":"response.created","response":{"id":"gen-gzip-sse"}}\n\n` +
         `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":"0.000800"}}}\n\n`,
-      expected: { generationId: "gen-gzip-sse", costUsd: "0.000800" },
+      expected: { generationId: "gen-gzip-sse", costUsd: "0.0008" },
     },
   ])("reads a $encoding-compressed $name reply from a copy and forwards its exact wire bytes", async ({ encoding, compress, contentType, body, expected }) => {
     const compressed = compress(Buffer.from(body));
@@ -603,7 +603,7 @@ describe("startOpenRouterMeter", () => {
     expect(meter.calls()).toEqual([expected]);
   });
 
-  it("reads metadata from a large JSON reply without dropping observation", async () => {
+  it("reads metadata from a large JSON reply within the copy cap", async () => {
     const exact = `{"output":"${"x".repeat(8 * 1024 * 1024 + 1024)}","id":"gen-large","usage":{"cost":"0.000900"}}`;
     const upstream = await fakeUpstream((_req, res) => replyJson(res, exact));
     servers.push(upstream.server);
@@ -612,7 +612,143 @@ describe("startOpenRouterMeter", () => {
     const reply = await call(meter, "{}");
 
     expect(reply.bytes.equals(Buffer.from(exact))).toBe(true);
-    expect(meter.calls()).toEqual([{ generationId: "gen-large", costUsd: "0.000900" }]);
+    expect(meter.calls()).toEqual([{ generationId: "gen-large", costUsd: "0.0009" }]);
+  });
+
+  it("forwards a JSON reply larger than the copy cap byte for byte and records nulls", async () => {
+    const exact = `{"output":"${"x".repeat(16 * 1024 * 1024)}","id":"gen-over-cap","usage":{"cost":"0.000900"}}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, exact));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    const reply = await call(meter, "{}");
+
+    expect(reply.bytes.equals(Buffer.from(exact))).toBe(true);
+    expect(meter.calls()).toEqual([{ generationId: null, costUsd: null }]);
+  });
+
+  it("records plain non-negative decimal cost text and rejects negative costs", async () => {
+    const bodies = [
+      `{"id":"gen-exponent-small","usage":{"cost":1.5e-7}}`,
+      `{"id":"gen-exponent-large","usage":{"cost":2E+3}}`,
+      `{"id":"gen-trailing-zero","usage":{"cost":"0.000100"}}`,
+      `{"id":"gen-leading-zero","usage":{"cost":0.1e+2}}`,
+      `{"id":"gen-negative","usage":{"cost":-0.1}}`,
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, bodies[index++]));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    const replies: string[] = [];
+    for (let i = 0; i < bodies.length; i++) replies.push((await call(meter, "{}")).bytes.toString("utf8"));
+
+    expect(replies).toEqual(bodies);
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-exponent-small", costUsd: "0.00000015" },
+      { generationId: "gen-exponent-large", costUsd: "2000" },
+      { generationId: "gen-trailing-zero", costUsd: "0.0001" },
+      { generationId: "gen-leading-zero", costUsd: "10" },
+      { generationId: "gen-negative", costUsd: null },
+    ]);
+  });
+
+  it("keeps long JSON decimal precision while normalizing insignificant zeros", async () => {
+    const longFraction = "1234567890".repeat(6) + "1234567891";
+    const bodies = [
+      `{"id":"gen-json-long-zero","usage":{"cost":"0.1${"0".repeat(70)}"}}`,
+      `{"id":"gen-json-long-precision","usage":{"cost":"0.${longFraction}"}}`,
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, bodies[index++]));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    const replies: string[] = [];
+    for (let i = 0; i < bodies.length; i++) replies.push((await call(meter, "{}")).bytes.toString("utf8"));
+
+    expect(replies).toEqual(bodies);
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-json-long-zero", costUsd: "0.1" },
+      { generationId: "gen-json-long-precision", costUsd: `0.${longFraction}` },
+    ]);
+  });
+
+  it("keeps a JSON id when an oversized exponent cost is unsupported", async () => {
+    const bodies = [
+      `{"id":"gen-json-huge-positive","usage":{"cost":1e999999999}}`,
+      `{"id":"gen-json-huge-negative","usage":{"cost":1e-999999999}}`,
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, bodies[index++]));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+    const logs = captureLogs();
+
+    const replies: string[] = [];
+    for (let i = 0; i < bodies.length; i++) replies.push((await call(meter, "{}")).bytes.toString("utf8"));
+
+    expect(replies).toEqual(bodies);
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-json-huge-positive", costUsd: null },
+      { generationId: "gen-json-huge-negative", costUsd: null },
+    ]);
+    expect(logs).toEqual([]);
+  });
+
+  it("keeps long SSE decimal precision while normalizing insignificant zeros", async () => {
+    const longFraction = "1234567890".repeat(6) + "1234567891";
+    const bodies = [
+      `event: response.created\ndata: {"type":"response.created","response":{"id":"gen-sse-long-zero"}}\n\n` +
+        `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":"0.1${"0".repeat(70)}"}}}\n\n`,
+      `event: response.created\ndata: {"type":"response.created","response":{"id":"gen-sse-long-precision"}}\n\n` +
+        `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":"0.${longFraction}"}}}\n\n`,
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => {
+      const body = bodies[index++];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(body);
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    const replies: string[] = [];
+    for (let i = 0; i < bodies.length; i++) replies.push((await call(meter, "{}")).bytes.toString("utf8"));
+
+    expect(replies).toEqual(bodies);
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-sse-long-zero", costUsd: "0.1" },
+      { generationId: "gen-sse-long-precision", costUsd: `0.${longFraction}` },
+    ]);
+  });
+
+  it("keeps an SSE id when an oversized exponent cost is unsupported", async () => {
+    const bodies = [
+      `event: response.created\ndata: {"type":"response.created","response":{"id":"gen-sse-huge-positive"}}\n\n` +
+        `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":1e999999999}}}\n\n`,
+      `event: response.created\ndata: {"type":"response.created","response":{"id":"gen-sse-huge-negative"}}\n\n` +
+        `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":1e-999999999}}}\n\n`,
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => {
+      const body = bodies[index++];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(body);
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+    const logs = captureLogs();
+
+    const replies: string[] = [];
+    for (let i = 0; i < bodies.length; i++) replies.push((await call(meter, "{}")).bytes.toString("utf8"));
+
+    expect(replies).toEqual(bodies);
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-sse-huge-positive", costUsd: null },
+      { generationId: "gen-sse-huge-negative", costUsd: null },
+    ]);
+    expect(logs).toEqual([]);
   });
 
   it("records one call per request and ends open connections on close", async () => {

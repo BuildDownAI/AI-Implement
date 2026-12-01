@@ -36,11 +36,13 @@ export interface OpenRouterMeter {
 
 const DEFAULT_UPSTREAM = "https://openrouter.ai/api/v1";
 const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
-/** Keys, ids and decimal costs are short; cap a retained string or number token so a large reply cannot pin memory. */
-const MAX_RETAINED_TOKEN_CHARS = 1024;
+/** Cap the transient JSON copy so a large reply cannot pin memory; forwarding is unaffected. */
+const MAX_JSON_COPY_BYTES = 16 * 1024 * 1024;
 
 const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
-const DECIMAL_TEXT = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const DECIMAL_TEXT = /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+/** Guard only exponent-driven zero insertion; literal precision is already bounded by the reply copy. */
+const MAX_EXPONENT_ZEROS = 1_000_000;
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -78,107 +80,6 @@ type ParsedEvent = { ok: true; metadata: EventMetadata | null } | { ok: false };
 interface Observer {
   push(chunk: Buffer): void;
   end(): void | Promise<void>;
-}
-
-type JsonRole = "root" | "response" | "rootUsage" | "responseUsage" | "id" | "cost" | "other";
-
-interface JsonObjectFrame {
-  type: "object";
-  role: JsonRole;
-  state: "keyOrEnd" | "key" | "colon" | "value" | "commaOrEnd";
-  key: string | null;
-}
-
-interface JsonArrayFrame {
-  type: "array";
-  role: "other";
-  state: "valueOrEnd" | "value" | "commaOrEnd";
-}
-
-type JsonFrame = JsonObjectFrame | JsonArrayFrame;
-
-type JsonToken = { kind: "string"; value: string | null } | { kind: "atom"; raw: string | null };
-
-type AtomValidation =
-  | { kind: "literal"; target: string; index: number }
-  | { kind: "number"; state: AtomNumberState };
-
-type AtomNumberState =
-  | "minus"
-  | "zero"
-  | "integer"
-  | "dot"
-  | "fraction"
-  | "exponent"
-  | "exponentSign"
-  | "exponentDigits";
-
-function startAtom(char: string): AtomValidation | null {
-  if (char === "t") return { kind: "literal", target: "true", index: 1 };
-  if (char === "f") return { kind: "literal", target: "false", index: 1 };
-  if (char === "n") return { kind: "literal", target: "null", index: 1 };
-  if (char === "-") return { kind: "number", state: "minus" };
-  if (char === "0") return { kind: "number", state: "zero" };
-  if (char >= "1" && char <= "9") return { kind: "number", state: "integer" };
-  return null;
-}
-
-function advanceAtom(atom: AtomValidation, char: string): boolean {
-  if (atom.kind === "literal") {
-    if (char !== atom.target[atom.index]) return false;
-    atom.index++;
-    return true;
-  }
-  const digit = char >= "0" && char <= "9";
-  switch (atom.state) {
-    case "minus":
-      if (char === "0") atom.state = "zero";
-      else if (digit) atom.state = "integer";
-      else return false;
-      return true;
-    case "zero":
-      if (char === ".") atom.state = "dot";
-      else if (char === "e" || char === "E") atom.state = "exponent";
-      else return false;
-      return true;
-    case "integer":
-      if (digit) return true;
-      if (char === ".") atom.state = "dot";
-      else if (char === "e" || char === "E") atom.state = "exponent";
-      else return false;
-      return true;
-    case "dot":
-      if (!digit) return false;
-      atom.state = "fraction";
-      return true;
-    case "fraction":
-      if (digit) return true;
-      if (char === "e" || char === "E") atom.state = "exponent";
-      else return false;
-      return true;
-    case "exponent":
-      if (char === "+" || char === "-") atom.state = "exponentSign";
-      else if (digit) atom.state = "exponentDigits";
-      else return false;
-      return true;
-    case "exponentSign":
-      if (!digit) return false;
-      atom.state = "exponentDigits";
-      return true;
-    case "exponentDigits":
-      return digit;
-  }
-}
-
-function atomComplete(atom: AtomValidation): boolean {
-  if (atom.kind === "literal") return atom.index === atom.target.length;
-  return (
-    atom.state === "zero" || atom.state === "integer" || atom.state === "fraction" || atom.state === "exponentDigits"
-  );
-}
-
-function isJsonWhitespace(char: string): boolean {
-  return char === " " || char === "\t" || char === "\n" || char === "\r";
 }
 
 const asRecord = (value: unknown): JsonRecord | null =>
@@ -221,13 +122,39 @@ function requestTarget(rawUrl: string | undefined): string {
   }
 }
 
+function plainDecimalText(value: string): string | null {
+  if (!DECIMAL_TEXT.test(value)) return null;
+  const match = /^(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
+  if (!match) return null;
+  const integer = match[1];
+  const fraction = (match[2] ?? "").replace(/0+$/, "");
+  const exponentText = match[3] ?? "0";
+  // Parse and bound the exponent before using it as a repeat count.
+  const exponent = Number(exponentText);
+  if (!Number.isSafeInteger(exponent)) return null;
+  const digits = integer + fraction;
+  const decimalIndex = integer.length + exponent;
+  if (!Number.isSafeInteger(decimalIndex)) return null;
+  // Normalize insignificant zeros first. Only zeros inserted by an exponent can expand the text;
+  // a long literal fraction is already bounded by the reply copy and must keep its precision.
+  const insertedZeros = decimalIndex <= 0 ? -decimalIndex : Math.max(0, decimalIndex - digits.length);
+  if (insertedZeros > MAX_EXPONENT_ZEROS) return null;
+  let plain: string;
+  if (decimalIndex <= 0) plain = `0.${"0".repeat(-decimalIndex)}${digits}`;
+  else if (decimalIndex >= digits.length) plain = digits + "0".repeat(decimalIndex - digits.length);
+  else plain = `${digits.slice(0, decimalIndex)}.${digits.slice(decimalIndex)}`;
+  const [whole, rawFraction = ""] = plain.split(".");
+  const normalizedWhole = whole.replace(/^0+(?=\d)/, "");
+  const trimmedFraction = rawFraction.replace(/0+$/, "");
+  return trimmedFraction.length > 0 ? `${normalizedWhole}.${trimmedFraction}` : normalizedWhole;
+}
+
 function decimalSource(key: string, value: unknown, context: unknown): string | null {
   if (key !== "cost") return null;
-  if (typeof value === "string" && DECIMAL_TEXT.test(value)) return value;
-  const source = asRecord(context)?.source;
+  const source = typeof value === "string" ? value : asRecord(context)?.source;
   // Without the parser's source text a number has already been rounded through a double; record null.
-  if (typeof source === "string" && DECIMAL_TEXT.test(source)) return source;
-  return null;
+  if (typeof source !== "string") return null;
+  return plainDecimalText(source);
 }
 
 function parseEventJson(raw: string, eventName: string, allowRootId: boolean): ParsedEvent {
@@ -360,21 +287,9 @@ class SseObserver implements Observer {
 
 class JsonObserver implements Observer {
   private readonly decoder = new TextDecoder();
-  private readonly frames: JsonFrame[] = [];
-  private mode: "normal" | "string" | "escape" | "unicode" | "token" = "normal";
-  private token = "";
-  private tokenTruncated = false;
-  private atom: AtomValidation | null = null;
-  private stringValue = "";
-  private stringTruncated = false;
-  private unicodeHex = "";
-  private started = false;
-  private complete = false;
-  private failed = false;
-  private rootId: string | null = null;
-  private responseId: string | null = null;
-  private rootCost: string | null = null;
-  private responseCost: string | null = null;
+  private copy: Buffer[] = [];
+  private copyBytes = 0;
+  private capped = false;
 
   constructor(
     private readonly state: OpenRouterMeterCall,
@@ -382,326 +297,32 @@ class JsonObserver implements Observer {
   ) {}
 
   push(chunk: Buffer): void {
-    if (this.failed) return;
-    this.feed(this.decoder.decode(chunk, { stream: true }));
+    if (this.capped) return;
+    if (this.copyBytes + chunk.length > MAX_JSON_COPY_BYTES) {
+      this.capped = true;
+      this.copy = [];
+      this.copyBytes = 0;
+      return;
+    }
+    this.copy.push(chunk);
+    this.copyBytes += chunk.length;
   }
 
   end(): void {
-    if (this.failed) return;
-    this.feed(this.decoder.decode());
-    if (this.mode === "token") this.finishToken();
-    if (this.failed) return;
-    if (this.started && this.complete) return this.publish();
-    if (this.mode === "string" || this.mode === "escape" || this.mode === "unicode") return this.fail();
-    if (this.started && !this.complete) return this.fail();
-  }
-
-  private publish(): void {
-    const generationId = this.responseId ?? this.rootId;
-    if (generationId !== null && GENERATION_ID.test(generationId)) {
-      this.state.generationId = generationId;
-    }
-    const costUsd = this.responseCost ?? this.rootCost;
-    if (costUsd !== null) this.state.costUsd = costUsd;
-  }
-
-  private feed(text: string): void {
-    let index = 0;
-    while (index < text.length && !this.failed) {
-      if (this.consume(text[index])) index++;
-    }
-  }
-
-  /** Returns false when the current character starts a new token and must be consumed again. */
-  private consume(char: string): boolean {
-    if (this.mode === "string") {
-      this.consumeString(char);
-      return true;
-    }
-    if (this.mode === "escape") {
-      this.consumeEscape(char);
-      return true;
-    }
-    if (this.mode === "unicode") {
-      this.consumeUnicode(char);
-      return true;
-    }
-    if (this.mode === "token") {
-      if (isTokenDelimiter(char)) {
-        this.finishToken();
-        return false;
-      }
-      this.extendToken(char);
-      return true;
-    }
-
-    if (isJsonWhitespace(char)) return true;
-    this.started = true;
-    switch (char) {
-      case "{":
-        this.startValue("object");
-        return true;
-      case "[":
-        this.startValue("array");
-        return true;
-      case "}":
-        this.closeObject();
-        return true;
-      case "]":
-        this.closeArray();
-        return true;
-      case ":":
-        this.colon();
-        return true;
-      case ",":
-        this.comma();
-        return true;
-      case '"':
-        this.mode = "string";
-        this.stringValue = "";
-        this.stringTruncated = false;
-        return true;
-      default:
-        if (char === "-" || (char >= "0" && char <= "9") || char === "t" || char === "f" || char === "n") {
-          this.startToken(char);
-          return true;
-        }
-        this.fail();
-        return true;
-    }
-  }
-
-  private consumeString(char: string): void {
-    if (char === "\\") {
-      this.mode = "escape";
+    if (this.capped) return;
+    const text = this.decoder.decode(Buffer.concat(this.copy, this.copyBytes));
+    this.copy = [];
+    this.copyBytes = 0;
+    const parsed = parseEventJson(text, "", true);
+    if (!parsed.ok) {
+      this.onParseError();
       return;
     }
-    if (char === '"') {
-      const value = this.stringTruncated ? null : this.stringValue;
-      this.mode = "normal";
-      this.stringValue = "";
-      this.stringTruncated = false;
-      this.acceptString(value);
-      return;
-    }
-    if (char.charCodeAt(0) < 0x20) {
-      this.fail();
-      return;
-    }
-    this.appendString(char);
+    const metadata = parsed.metadata;
+    if (!metadata) return;
+    if (metadata.id !== null && GENERATION_ID.test(metadata.id)) this.state.generationId = metadata.id;
+    if (metadata.costUsd !== null) this.state.costUsd = metadata.costUsd;
   }
-
-  private consumeEscape(char: string): void {
-    const escapes: Record<string, string> = {
-      '"': '"',
-      "\\": "\\",
-      "/": "/",
-      b: "\b",
-      f: "\f",
-      n: "\n",
-      r: "\r",
-      t: "\t",
-    };
-    if (char === "u") {
-      this.mode = "unicode";
-      this.unicodeHex = "";
-      return;
-    }
-    const decoded = escapes[char];
-    if (decoded === undefined) {
-      this.fail();
-      return;
-    }
-    this.appendString(decoded);
-    this.mode = "string";
-  }
-
-  private consumeUnicode(char: string): void {
-    if (!/[0-9A-Fa-f]/.test(char)) {
-      this.fail();
-      return;
-    }
-    this.unicodeHex += char;
-    if (this.unicodeHex.length < 4) return;
-    this.appendString(String.fromCharCode(Number.parseInt(this.unicodeHex, 16)));
-    this.unicodeHex = "";
-    this.mode = "string";
-  }
-
-  private appendString(text: string): void {
-    if (this.stringTruncated) return;
-    if (this.stringValue.length + text.length > MAX_RETAINED_TOKEN_CHARS) {
-      this.stringTruncated = true;
-      this.stringValue = "";
-      return;
-    }
-    this.stringValue += text;
-  }
-
-  private appendToken(char: string): void {
-    if (this.tokenTruncated) return;
-    if (this.token.length + 1 > MAX_RETAINED_TOKEN_CHARS) {
-      this.tokenTruncated = true;
-      this.token = "";
-      return;
-    }
-    this.token += char;
-  }
-
-  private startToken(char: string): void {
-    const atom = startAtom(char);
-    if (!atom) {
-      this.fail();
-      return;
-    }
-    this.mode = "token";
-    this.token = "";
-    this.tokenTruncated = false;
-    this.atom = atom;
-    this.appendToken(char);
-  }
-
-  private extendToken(char: string): void {
-    if (!this.atom || !advanceAtom(this.atom, char)) {
-      this.fail();
-      return;
-    }
-    this.appendToken(char);
-  }
-
-  private finishToken(): void {
-    const valid = this.atom !== null && atomComplete(this.atom);
-    const raw = this.tokenTruncated ? null : this.token;
-    this.mode = "normal";
-    this.token = "";
-    this.tokenTruncated = false;
-    this.atom = null;
-    if (!valid) return this.fail();
-    this.acceptAtom(raw);
-  }
-
-  private acceptString(value: string | null): void {
-    const top = this.frames.at(-1);
-    if (top?.type === "object" && (top.state === "keyOrEnd" || top.state === "key")) {
-      top.key = value;
-      top.state = "colon";
-      return;
-    }
-    this.acceptScalar({ kind: "string", value });
-  }
-
-  private acceptAtom(raw: string | null): void {
-    this.acceptScalar({ kind: "atom", raw });
-  }
-
-  private acceptScalar(token: JsonToken): void {
-    const top = this.frames.at(-1);
-    if (!top) {
-      if (!this.started || this.complete) return this.fail();
-      this.complete = true;
-      return;
-    }
-
-    let role: JsonRole = "other";
-    if (top.type === "object") {
-      if (top.state !== "value") return this.fail();
-      role = childRole(top.role, top.key);
-      top.state = "commaOrEnd";
-    } else {
-      if (top.state !== "valueOrEnd" && top.state !== "value") return this.fail();
-      top.state = "commaOrEnd";
-    }
-
-    if (role === "id") {
-      const value = token.kind === "string" ? token.value : null;
-      if (top.type === "object" && top.role === "response") this.responseId = value;
-      else this.rootId = value;
-    } else if (role === "cost") {
-      const value = token.kind === "string" ? token.value : token.raw;
-      const costUsd = value !== null && DECIMAL_TEXT.test(value) ? value : null;
-      if (top.type === "object" && top.role === "responseUsage") this.responseCost = costUsd;
-      else this.rootCost = costUsd;
-    }
-  }
-
-  private startValue(kind: "object" | "array"): void {
-    const top = this.frames.at(-1);
-    if (!top) {
-      if (!this.started || this.complete) return this.fail();
-      this.frames.push(
-        kind === "object"
-          ? { type: "object", role: "root", state: "keyOrEnd", key: null }
-          : { type: "array", role: "other", state: "valueOrEnd" },
-      );
-      return;
-    }
-
-    let role: JsonRole = "other";
-    if (top.type === "object") {
-      if (top.state !== "value") return this.fail();
-      role = childRole(top.role, top.key);
-      top.state = "commaOrEnd";
-    } else {
-      if (top.state !== "valueOrEnd" && top.state !== "value") return this.fail();
-      top.state = "commaOrEnd";
-    }
-    this.frames.push(
-      kind === "object"
-        ? { type: "object", role, state: "keyOrEnd", key: null }
-        : { type: "array", role: "other", state: "valueOrEnd" },
-    );
-  }
-
-  private colon(): void {
-    const top = this.frames.at(-1);
-    if (top?.type !== "object" || top.state !== "colon") return this.fail();
-    top.state = "value";
-  }
-
-  private comma(): void {
-    const top = this.frames.at(-1);
-    if (top?.type === "object" && top.state === "commaOrEnd") top.state = "key";
-    else if (top?.type === "array" && top.state === "commaOrEnd") top.state = "value";
-    else this.fail();
-  }
-
-  private closeObject(): void {
-    const top = this.frames.at(-1);
-    if (top?.type !== "object" || (top.state !== "keyOrEnd" && top.state !== "commaOrEnd")) return this.fail();
-    this.frames.pop();
-    if (this.frames.length === 0) this.complete = true;
-  }
-
-  private closeArray(): void {
-    const top = this.frames.at(-1);
-    if (top?.type !== "array" || (top.state !== "valueOrEnd" && top.state !== "commaOrEnd")) return this.fail();
-    this.frames.pop();
-    if (this.frames.length === 0) this.complete = true;
-  }
-
-  private fail(): void {
-    if (this.failed) return;
-    this.failed = true;
-    this.frames.length = 0;
-    this.rootId = null;
-    this.responseId = null;
-    this.rootCost = null;
-    this.responseCost = null;
-    this.onParseError();
-  }
-}
-
-function childRole(parent: JsonRole, key: string | null): JsonRole {
-  if (parent === "root" && key === "response") return "response";
-  if (parent === "root" && key === "usage") return "rootUsage";
-  if (parent === "response" && key === "usage") return "responseUsage";
-  if ((parent === "root" || parent === "response") && key === "id") return "id";
-  if ((parent === "rootUsage" || parent === "responseUsage") && key === "cost") return "cost";
-  return "other";
-}
-
-function isTokenDelimiter(char: string): boolean {
-  return isJsonWhitespace(char) || char === "," || char === "}" || char === "]";
 }
 
 function observerForContentType(
