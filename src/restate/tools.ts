@@ -1,3 +1,5 @@
+import { checkOpenRouterCosts } from "../openrouter-costs.js";
+import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { listParked, unpark } from "../dispatch-breaker.js";
@@ -742,6 +744,29 @@ export const getFleetReportTool = tool(
     const { prices } = await ctx.objectClient(modelPrices, "builddown").current();
     const result = getFleetReport({ days }, prices);
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
+let openRouterCostCredentials: ModelCredentialDeps | null = null;
+let openRouterCostFetch: typeof fetch | undefined;
+
+export function setOpenRouterCostCredentialDeps(deps: ModelCredentialDeps | null, fetchImpl?: typeof fetch): void {
+  openRouterCostCredentials = deps;
+  openRouterCostFetch = fetchImpl;
+}
+
+export const checkOpenRouterCostsTool = tool(
+  {
+    description: "Operator-only: compare a dispatch's stored invocation costs with OpenRouter generation total_cost in USD. Checks at most 200 ids; differences are OpenRouter minus stored.",
+    input: z.object({ dispatchId: z.string().min(1).max(200) }).strict(),
+    role: "admin",
+    operation: "read",
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const result = await ctx.run("check-openrouter-costs", () => checkOpenRouterCosts(
+      input.args.dispatchId, () => openRouterCostCredentials ?? modelAdminDeps().agentConfig.credentials, openRouterCostFetch,
+    ), { maxRetryAttempts: 1 });
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
   },
 );
 
@@ -2111,6 +2136,7 @@ export const orchestratorTools = restate.service({
     get_issue_dispatch_status: getIssueDispatchStatus,
     get_issue_report_card: getIssueReportCardTool,
     get_fleet_report: getFleetReportTool,
+    check_openrouter_costs: checkOpenRouterCostsTool,
     get_reviewer_scorecard: getReviewerScorecardTool,
     get_deploy_posture: getDeployPostureTool,
     get_kg_status: getKgStatusTool,

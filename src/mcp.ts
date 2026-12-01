@@ -95,6 +95,7 @@ const RESTATE_TOOL_NAMES = new Set([
   "get_issue_dispatch_status",
   "get_issue_report_card",
   "get_fleet_report",
+  "check_openrouter_costs",
   "get_reviewer_scorecard",
   "get_deploy_posture",
   "get_kg_status",
