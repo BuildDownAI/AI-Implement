@@ -1116,9 +1116,9 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }, provider = "openai", fallbackModel?: string) {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" }, provider = "openai", fallbackModel?: string) {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
-    agent: "codex", provider, model: stage === "implementation" ? model : stage,
+    agent: "codex", provider, model: stage === (abTest?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
   }]));
   const sources = Object.fromEntries(Object.entries(stages).map(([stage, selection]) =>
@@ -1130,7 +1130,7 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
     VALUES (?, ?, 'project', ?, ?, ?, 1)`).run(dispatchId, dispatchId,
-      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { implementation: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
+      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { [abTest.stage ?? "implementation"]: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
 
@@ -1317,6 +1317,91 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("compares planning cohorts using implementation outcomes and planning usage", () => {
+    const db = dedup.getDb();
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    for (const row of ["first", "second"] as const) {
+      for (let i = 0; i < 3; i++) {
+        const issueId = `${row}-${i}`;
+        const plan = `plan-${issueId}`;
+        const id = insertDispatch({ repo: "acme/repo", dispatchId: plan, phase: "planning", issueId: "dispatch-identity" });
+        db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(id);
+        storeSnapshot(plan, "planner", false, { row, issueId, stage: "planning" });
+        call.run(plan, plan, "planning", i === 2 ? "moved" : "planner", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: i ? null : 3, costStatus: i ? "unknown" : "reported" }));
+        for (let n = 0; n < 2; n++) {
+          const dispatchId = `impl-${issueId}-${n}`;
+          const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: "unrelated", phase: n ? "review-fix" : "implementation", status: n ? "timed_out" : "completed" });
+          storeSnapshot(dispatchId, "implementer", false, { row, issueId });
+          db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 100 WHERE id = ?").run(job);
+          insertFeedbackLoopStep(job, { approved: !n, iterations: n + 1, terminationReason: "done",
+            passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: !n }] });
+          call.run(dispatchId, dispatchId, "implementation", "implementer", JSON.stringify({ tokensIn: 999, costUsd: 99, costStatus: "reported" }));
+        }
+      }
+    }
+    const entries = rc.getFleetReport({}, [{ model: "planner", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }]).abTest;
+    expect(entries.map(entry => entry.stage)).toEqual(["planning", "implementation"]);
+    for (const row of ["first", "second"] as const) {
+      expect(entries[0]![row]).toMatchObject({ issues: 3, movedIssues: 1, provider: "openai", model: "planner",
+        jobs: 4, approvedJobs: 2, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 1.5,
+        avgDurationMs: 100, stoppedJobs: 2, stageJobs: 2, stageAvgDurationMs: 50,
+        tokensIn: 20, tokensOut: 4, costUsd: 3, estimatedCostUsd: 0.14 });
+      expect(entries[1]![row].stageJobs).toBe(entries[1]![row].jobs);
+      expect(entries[1]![row].stageAvgDurationMs).toBe(entries[1]![row].avgDurationMs);
+    }
+  });
+
+  it.each(["provider", "chosen", "no-second-row"] as const)(
+    "excludes whole planning issues moved by %s, including all-moved and empty rows",
+    (movement) => {
+      const db = dedup.getDb();
+      const call = db.prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, ?, ?, 'test', 1, 'codex', ?, ?, 'test', 'succeeded', 1, ?)`);
+      const usage = JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 3, costStatus: "reported" });
+      // The moved issue has a matching retry too: movement must exclude both runs.
+      for (const name of ["moved", "retry", "stable"]) {
+        const moved = name !== "stable";
+        const issueId = moved ? "moved-identity" : "stable-identity";
+        const id = insertDispatch({ repo: "acme/repo", dispatchId: name, phase: "planning", issueId: "unrelated" });
+        db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(moved ? 900 : 50, id);
+        storeSnapshot(name, moved ? "excluded-planner" : "planner", false, {
+          row: "second", issueId, stage: "planning",
+          ...(name === "moved" && movement === "chosen" ? { chosen: 0 } : {}),
+          ...(name === "moved" && movement === "no-second-row" ? { reason: "no-second-row" as const } : {}),
+        }, "openai");
+        call.run(name, name, "planning", name === "moved" && movement === "provider" ? "anthropic" : "openai",
+          moved ? "excluded-planner" : "planner", usage);
+        if (moved) call.run(`${name}-estimated`, name, "planning", "openai", "excluded-planner",
+          JSON.stringify({ tokensIn: 100, tokensOut: 20, costStatus: "unavailable" }));
+        // Other-stage calls must not mark a stable planning issue as moved.
+        call.run(`${name}-other`, name, "implementation", "bedrock", "other-model", usage);
+        const impl = `impl-${name}`;
+        const job = insertDispatch({ repo: "acme/repo", dispatchId: impl, issueId,
+          status: moved ? "timed_out" : "completed" });
+        db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(moved ? 800 : 100, job);
+        insertFeedbackLoopStep(job, { approved: !moved, iterations: moved ? 4 : 1, terminationReason: "done",
+          passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: !moved }] });
+        call.run(impl, impl, "implementation", "bedrock", "implementer", usage);
+      }
+      const empty = { provider: null, model: null, issues: 0, movedIssues: 0,
+        jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
+        avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
+        costUsd: null, estimatedCostUsd: null, stageJobs: 0, stageAvgDurationMs: null };
+      const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+      expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
+        first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
+          jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
+          avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
+          costUsd: 3, estimatedCostUsd: null, stageJobs: 1, stageAvgDurationMs: 50 } }]);
+      db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
+      expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
+        first: empty, second: { ...empty, issues: 1, movedIssues: 1 } }]);
+    },
+  );
+
   it("moves an issue with one implementation call on the stored stage fallback model", () => {
     insertDispatch({ repo: "acme/repo", dispatchId: "stage-fallback" });
     storeSnapshot("stage-fallback", "primary", false, { row: "second", issueId: "issue" }, "openai", "stage-fallback-model");
@@ -1391,7 +1476,8 @@ describe("fleet A/B comparison", () => {
     for (const row of ["first", "second"] as const) {
       const eligible = fixtures.filter(f => f.row === row && f.issue !== 0);
       const group = baseline.abTest[0]![row];
-      expect(group).toEqual({ provider: "openai", model: row, issues: 4, movedIssues: 1,
+      expect(baseline.abTest[0]!.stage).toBe("implementation");
+      expect(group).toEqual({ stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
         jobs: eligible.length, oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
         approvedJobs: eligible.filter(f => f.approved).length,
         approvedPct: eligible.filter(f => f.approved).length / eligible.length,

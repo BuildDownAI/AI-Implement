@@ -236,21 +236,27 @@ excludes `test-org/%` repos. The response has:
   `ended_without_callback`/`workflow_cancelled`); these six are `null` for other stages.
   A stopped implementation job with no call rows is counted in `jobs` and `stoppedJobs` of the implementation model in its stored agent snapshot (`loadStoredSnapshot`), and adds no calls, tokens or cost.
   Jobs with multiple implementation models count in each entry. Empty windows return `[]`.
-* `abTest`: one entry per stored A/B project (`projectKey`), with `first` and
-  `second` groups. Each has stored implementation `provider` and `model` from runs of issues
+* `abTest`: one entry per stored A/B project (`projectKey`) and `stage` (`planning` or
+  `implementation`), with `first` and
+  `second` groups. Each has stored stage `provider` and `model` from runs of issues
   that are not moved (null for empty groups, groups with only moved issues,
   invalid snapshots, or differing eligible selections), distinct `issues`,
   and `movedIssues`. Issue identity comes from stored `abTest.issueId`, including
   review-fix jobs. The stored row always comes from ModelAbTest. A stored
   reason of `no-second-row`, a stored chosen entry index differing from the row
-  (0 for first, 1 for second), or an implementation call on another model or
+  (0 for first, 1 for second), or a call of the stage under test on another model or
   provider than the stored selection marks its issue moved within that group.
   This includes a change to the stored stage fallback model on the same account.
   A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
   `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match
-  `byModel`; usage and costs include implementation calls only. Invalid snapshots
+  `byModel`. For planning entries, result measures come from the implementation
+  jobs of the group's stored issue identities; usage and costs come only from
+  planning calls. For implementation entries, existing values are unchanged.
+  `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
+  its completed jobs' durations; these repeat `jobs` and `avgDurationMs` for
+  implementation entries. Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.
 * `oneShotPct` and `eventualPct`: first-pass approval per eligible implementation

@@ -32,4 +32,9 @@ Manual: use a disposable project and issues with fake runner transports.
 - The checkbox hint starts with “When set” whether checked or clear.
 - Group provider and model labels come only from unmoved issues, excluding all
   runs of each moved issue. A group with only moved issues has null labels.
-- Fleet report response keys remain unchanged.
+- Repeat with planning under test: give two issues per row planning calls and
+  implementation jobs with distinct usage. Result columns use implementation
+  jobs; usage uses planning calls. A mismatched planning call moves its issue.
+- Fleet report adds only `stage`, `stageJobs`, and `stageAvgDurationMs`; a project
+  with both stored stages has two entries. The Reports heading names each stage
+  and planning entries explain that result columns measure implementation results.
