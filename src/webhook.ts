@@ -143,44 +143,42 @@ function forgetKgPr(kgPrCheck: KgPrCheckConfig | undefined, repoFullName: string
 
 /**
  * Handles a `pull_request` event against the KG PR-triggered dry-run rail (AII-633).
- * Returns true when it owns the HTTP response (matched and handled, or matched and
- * explicitly ignored); false when the caller should fall through to the existing
+ * Returns a result when it owns the response (matched and handled, or matched and
+ * explicitly ignored); undefined when the caller should fall through to the existing
  * pull_request handling (repo isn't the bound KG source or base template repo, or
  * the action isn't one this check cares about).
  */
 async function handleKgPrCheckWebhook(
   payload: PullRequestPayload,
-  res: http.ServerResponse,
   kgPrCheck: KgPrCheckConfig | undefined,
   deliveryId?: string,
-): Promise<boolean> {
-  if (!kgPrCheck) return false;
+): Promise<GitHubEventResult | undefined> {
+  if (!kgPrCheck) return undefined;
   if (payload.action !== "opened" && payload.action !== "synchronize") {
-    return false;
+    return undefined;
   }
 
   const repoFullName = payload.repository?.full_name;
   const prNumber = payload.pull_request?.number;
-  if (!repoFullName || !prNumber) return false;
-  if (repoFullName !== kgPrCheck.kgSourceRepo && repoFullName !== kgPrCheck.kgBaseRepo) return false;
+  if (!repoFullName || !prNumber) return undefined;
+  if (repoFullName !== kgPrCheck.kgSourceRepo && repoFullName !== kgPrCheck.kgBaseRepo) return undefined;
 
   const sha = payload.pull_request?.head?.sha;
   const headRef = payload.pull_request?.head?.ref;
 
   // AII-639: this check owns the HTTP response only for events nothing else handles
-  // (`opened`). On `synchronize` it runs as a side effect and returns false,
+  // (`opened`). On `synchronize` it runs as a side effect and returns undefined,
   // so the existing pull_request handling (gap-fill matching via findMatchingDispatch,
   // merge reconciliation) still runs for the KG repos — they are ordinary onboarded
   // projects too. Outcomes on `synchronize` go to the log instead of the response.
   const owns = payload.action !== "synchronize";
-  const answer = (status: number, body: Record<string, unknown>, note: string): boolean => {
+  const answer = (status: number, body: Record<string, unknown>, note: string): GitHubEventResult | undefined => {
     if (owns) {
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
+      return eventResult(status, body);
     } else {
       console.log(`[webhook] kg-refresh dry-run: ${note} for ${repoFullName}#${prNumber} (falling through to pull_request handling)`);
     }
-    return owns;
+    return undefined;
   };
 
   // A base template PR's head branch exists only in the base repo, so a dry run (dispatched on the
@@ -403,30 +401,76 @@ export async function handleGitHubWebhook(
     return;
   }
 
+  const result = await dispatchGitHubEvent({ event, deliveryId, payload }, {
+    appId, privateKey, selfDeploy, kgPrCheck, onReviewFixPrClosed, reviewFixIngress, claudeReviewStart,
+  });
+  res.writeHead(result.code, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(result.body));
+}
+
+export interface GitHubEventInput {
+  event: string | undefined;
+  deliveryId?: string;
+  payload: unknown;
+}
+
+export interface GitHubEventDependencies {
+  appId?: string;
+  privateKey?: string;
+  selfDeploy?: SelfDeployTarget;
+  kgPrCheck?: KgPrCheckConfig;
+  onReviewFixPrClosed?: (repository: string, prNumber: number) => void | Promise<void>;
+  reviewFixIngress?: ReviewFixIngressClient;
+  claudeReviewStart?: ClaudeReviewStartCaller;
+}
+
+/** Response data preserves the existing route contract, including 400 and KG 502 outcomes. */
+export type GitHubEventResult = {
+  code: number;
+  body: Record<string, unknown>;
+} & (
+  | { status: "handled" }
+  | { status: "ignored"; reason: string }
+  | { status: "duplicate" }
+  | { status: "unavailable" }
+);
+
+function eventResult(code: number, body: Record<string, unknown>): GitHubEventResult {
+  if (code === 503) return { status: "unavailable", code, body };
+  if (body.duplicate === true) return { status: "duplicate", code, body };
+  if (body.ignored === true) {
+    return { status: "ignored", reason: typeof body.reason === "string" ? body.reason : "ignored", code, body };
+  }
+  return { status: "handled", code, body };
+}
+
+/** Dispatches an already authenticated GitHub event without an HTTP request or response. */
+export async function dispatchGitHubEvent(
+  input: GitHubEventInput,
+  deps: GitHubEventDependencies,
+): Promise<GitHubEventResult> {
+  const { event, deliveryId } = input;
+  const payload = input.payload as PullRequestPayload;
+  const { appId, privateKey, selfDeploy, kgPrCheck, onReviewFixPrClosed, reviewFixIngress, claudeReviewStart } = deps;
+
   if (event === "pull_request_review") {
-    await handleReviewWebhook(payload as ReviewPayload, res, deliveryId, reviewFixIngress);
-    return;
+    return handleReviewWebhook(payload as ReviewPayload, deliveryId, reviewFixIngress);
   }
 
   if (event === "pull_request_review_comment") {
-    await handleReviewCommentWebhook(payload as ReviewCommentPayload, res, deliveryId, reviewFixIngress);
-    return;
+    return handleReviewCommentWebhook(payload as ReviewCommentPayload, deliveryId, reviewFixIngress);
   }
 
   if (event === "issue_comment") {
-    await handleIssueCommentWebhook(payload as IssueCommentPayload, res, appId, privateKey, deliveryId, reviewFixIngress);
-    return;
+    return handleIssueCommentWebhook(payload as IssueCommentPayload, appId, privateKey, deliveryId, reviewFixIngress);
   }
 
   if (event === "push") {
-    await handlePushWebhook(payload as unknown as PushPayload, res, appId, privateKey, selfDeploy);
-    return;
+    return handlePushWebhook(payload as unknown as PushPayload, appId, privateKey, selfDeploy);
   }
 
   if (event !== "pull_request") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   if (payload.action === "opened" || payload.action === "synchronize") {
@@ -438,15 +482,14 @@ export async function handleGitHubWebhook(
 
   if (payload.action === "opened" || payload.action === "synchronize") {
     // The KG PR check owns the `opened` response; on `synchronize`
-    // it runs as a side effect and returns false so handlePullRequestSynchronize below
+    // it runs as a side effect and returns undefined so handlePullRequestSynchronize below
     // still runs (AII-639).
-    const handled = await handleKgPrCheckWebhook(payload, res, kgPrCheck, deliveryId);
-    if (handled) return;
+    const handled = await handleKgPrCheckWebhook(payload, kgPrCheck, deliveryId);
+    if (handled) return handled;
   }
 
   if (payload.action === "synchronize") {
-    handlePullRequestSynchronize(payload, res);
-    return;
+    return handlePullRequestSynchronize(payload);
   }
 
   if (payload.action === "closed") {
@@ -464,18 +507,14 @@ export async function handleGitHubWebhook(
       } catch (err) {
         // Authority is already revoked; the cancel forward did not land. 503 makes GitHub redeliver (AII-1178).
         console.warn(`[webhook] review-fix cancellation for ${kgRepoFullName}#${kgPrNumber} unavailable:`, err);
-        res.writeHead(503, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Review-fix cancellation unavailable" }));
-        return;
+        return eventResult(503, { error: "Review-fix cancellation unavailable" });
       }
     }
   }
 
   // Only process merged PRs
   if (payload.action !== "closed" || !payload.pull_request?.merged) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   const prNumber = payload.pull_request.number;
@@ -485,32 +524,24 @@ export async function handleGitHubWebhook(
   const repoFullName = payload.repository?.full_name;
 
   if (!prNumber || !prUrl || !branch || !mergeCommitSha || !repoFullName) {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Missing required PR fields" }));
-    return;
+    return eventResult(400, { error: "Missing required PR fields" });
   }
 
   const link = findLinkByPr(repoFullName, prNumber);
 
   if (!link) {
     // Only linked PRs belong to merge reconciliation.
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "no pull request link" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "no pull request link" });
   }
 
   setLinkOutcome(repoFullName, prNumber, "merged", Date.now());
 
   if (link.role === "roll-up") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   if (hasReconciliationForPr(repoFullName, prNumber, false)) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "already queued" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "already queued" });
   }
 
   const reconciliationId = enqueueReconciliation({
@@ -525,8 +556,7 @@ export async function handleGitHubWebhook(
     `[webhook] Queued reconciliation #${reconciliationId} for ${link.issue.identifier} (PR #${prNumber} merged in ${repoFullName})`,
   );
 
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ queued: true, reconciliationId }));
+  return eventResult(200, { queued: true, reconciliationId });
 }
 
 /** The review process and the project's extra authors for a repository; an unmapped repository gets the defaults. */
@@ -554,16 +584,12 @@ function truncateUtf8(text: string, maxBytes: number): string {
  * failed delivery for GitHub to redeliver (AII-1178) under the same id.
  */
 async function forwardReviewFixEvent(
-  res: http.ServerResponse,
   ingress: ReviewFixIngressClient | undefined,
   input: Omit<ReviewFixFeedbackEvent, "deliveryId">,
   deliveryId: string | undefined,
   installationId: number | undefined,
-): Promise<void> {
-  const send = (status: number, body: unknown) => {
-    res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body));
-  };
+): Promise<GitHubEventResult> {
+  const send = eventResult;
   if (!deliveryId) return send(400, { error: "missing_delivery_id" });
   if (!installationId) return send(400, { error: "missing_installation" });
   const event: ReviewFixFeedbackEvent = {
@@ -581,19 +607,16 @@ async function forwardReviewFixEvent(
     return send(202, { forwarded: true });
   }
   console.warn(`[webhook] restate_unavailable: review event ${deliveryId} for ${input.repo}#${input.prNumber} not forwarded`);
-  send(503, { error: "restate_unavailable" });
+  return send(503, { error: "restate_unavailable" });
 }
 
 async function handleReviewWebhook(
   payload: ReviewPayload,
-  res: http.ServerResponse,
   deliveryId: string | undefined,
   ingress?: ReviewFixIngressClient,
-): Promise<void> {
+): Promise<GitHubEventResult> {
   if (payload.action !== "submitted" || payload.review?.state?.toUpperCase() !== "CHANGES_REQUESTED") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   const prNumber = payload.pull_request?.number;
@@ -601,23 +624,17 @@ async function handleReviewWebhook(
   const branch = payload.pull_request?.head?.ref;
   const repoFullName = payload.repository?.full_name;
   if (!prNumber || !prUrl || !repoFullName) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "missing_review_fields" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "missing_review_fields" });
   }
 
   const match = findMatchingDispatch(repoFullName, branch, prUrl, prNumber);
   if (!match) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "no matching dispatch" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "no matching dispatch" });
   }
 
   const body = payload.review?.body?.trim() || "Changes requested.";
   if (isAiImplementNativeReviewBody(body)) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "self_review" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "self_review" });
   }
 
   // A bot review counts only from a trusted author of the project's review process; humans always pass (ADR 027).
@@ -626,9 +643,7 @@ async function handleReviewWebhook(
     payload.review?.user?.type === "Bot" &&
     !isTrustedReviewAuthor(payload.review.user.login ?? "", reviewProcess.process, reviewProcess.extraAuthors)
   ) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "untrusted_author" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "untrusted_author" });
   }
 
   const [reviewOwner, reviewRepo] = repoFullName.split("/");
@@ -643,9 +658,7 @@ async function handleReviewWebhook(
   });
   if (!gate.enqueue) {
     console.log(`[webhook] Ignored bot review on PR #${prNumber}: ${gate.reason}`);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: gate.reason }));
-    return;
+    return eventResult(200, { ignored: true, reason: gate.reason });
   }
 
   const finding: ReviewLedgerFinding = {
@@ -675,30 +688,25 @@ async function handleReviewWebhook(
     findings: [finding],
   };
   if (reviewProcess.restate) {
-    await forwardReviewFixEvent(res, ingress, input, deliveryId, payload.installation?.id);
-    return;
+    return forwardReviewFixEvent(ingress, input, deliveryId, payload.installation?.id);
   }
   const outcome = acceptReviewFixWebhookEvent(input);
 
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({
+  return eventResult(200, {
     queued: true,
     duplicate: outcome.status === "duplicate",
     findingId: outcome.findingIds[0],
     reviewFixId: outcome.reviewFixId,
-  }));
+  });
 }
 
 async function handleReviewCommentWebhook(
   payload: ReviewCommentPayload,
-  res: http.ServerResponse,
   deliveryId: string | undefined,
   ingress?: ReviewFixIngressClient,
-): Promise<void> {
+): Promise<GitHubEventResult> {
   if (payload.action !== "created") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   const prNumber = payload.pull_request?.number;
@@ -707,16 +715,12 @@ async function handleReviewCommentWebhook(
   const repoFullName = payload.repository?.full_name;
   const body = payload.comment?.body?.trim();
   if (!prNumber || !prUrl || !repoFullName || !body) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "missing_review_comment_fields" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "missing_review_comment_fields" });
   }
 
   const match = findMatchingDispatch(repoFullName, branch, prUrl, prNumber);
   if (!match) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "no matching dispatch" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "no matching dispatch" });
   }
 
   const [commentOwner, commentRepo] = repoFullName.split("/");
@@ -731,9 +735,7 @@ async function handleReviewCommentWebhook(
   });
   if (!gate.enqueue) {
     console.log(`[webhook] Ignored bot review on PR #${prNumber}: ${gate.reason}`);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: gate.reason }));
-    return;
+    return eventResult(200, { ignored: true, reason: gate.reason });
   }
 
   // Inline severity comes from the selected process; internal reviewers emit the ADR 020 block. Humans stay
@@ -742,16 +744,12 @@ async function handleReviewCommentWebhook(
   let severity: ReviewLedgerFinding["severity"] = "medium";
   const isBotAuthor = payload.comment?.user?.type === "Bot";
   if (isBotAuthor && !isTrustedReviewAuthor(payload.comment?.user?.login ?? "", reviewProcess.process, reviewProcess.extraAuthors)) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "untrusted_author" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "untrusted_author" });
   }
   if (reviewProcess.process.classifyInline && isBotAuthor) {
     const marker = reviewProcess.process.classifyInline(body);
     if (marker === null) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "pre_existing" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "pre_existing" });
     }
     severity = marker === "blocking" ? "blocking" : "minor";
   }
@@ -797,9 +795,7 @@ async function handleReviewCommentWebhook(
     findings: [finding],
   };
   if (reviewProcess.process.id === "codex-code-review" && severity !== "blocking") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "advisory_finding" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "advisory_finding" });
   }
   // A human's inline comment is recorded but never starts a run on its own: a reviewer
   // leaving comments one at a time would otherwise start a fix run per comment. A
@@ -811,54 +807,44 @@ async function handleReviewCommentWebhook(
     // acceptReviewFixWebhookEvent, so a redelivery must not bump the finding's revision.
     const findingId = recordReviewFinding({ repo: repoFullName, prNumber, ...finding });
     console.log(`[webhook] Recorded human inline comment on PR #${prNumber} as finding #${findingId}; awaiting a Request changes review or /ai-implement`);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ recorded: true, reason: "awaiting_changes_requested", findingId }));
-    return;
+    return eventResult(200, { recorded: true, reason: "awaiting_changes_requested", findingId });
   }
   if (reviewProcess.restate) {
-    await forwardReviewFixEvent(res, ingress, input, deliveryId, payload.installation?.id);
-    return;
+    return forwardReviewFixEvent(ingress, input, deliveryId, payload.installation?.id);
   }
   const outcome = acceptReviewFixWebhookEvent(input);
 
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({
+  return eventResult(200, {
     queued: true,
     duplicate: outcome.status === "duplicate",
     findingId: outcome.findingIds[0],
     reviewFixId: outcome.reviewFixId,
-  }));
+  });
 }
 
-function handlePullRequestSynchronize(payload: PullRequestPayload, res: http.ServerResponse): void {
+function handlePullRequestSynchronize(payload: PullRequestPayload): GitHubEventResult {
   const prNumber = payload.pull_request?.number;
   const prUrl = payload.pull_request?.html_url;
   const branch = payload.pull_request?.head?.ref;
   const repoFullName = payload.repository?.full_name;
   if (!prNumber || !prUrl || !repoFullName) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "missing_pr_fields" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "missing_pr_fields" });
   }
 
   const match = findMatchingDispatch(repoFullName, branch, prUrl, prNumber);
   if (!match) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "no matching dispatch" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "no matching dispatch" });
   }
 
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ acknowledged: true, reason: "awaiting_gap_analysis_result" }));
+  return eventResult(200, { acknowledged: true, reason: "awaiting_gap_analysis_result" });
 }
 
 async function handlePushWebhook(
   payload: PushPayload,
-  res: http.ServerResponse,
   appId: string | undefined,
   privateKey: string | undefined,
   selfDeploy: SelfDeployTarget | undefined,
-): Promise<void> {
+): Promise<GitHubEventResult> {
   const branch = payload.ref?.replace(/^refs\/heads\//, "");
   const repoFullName = payload.repository?.full_name;
   if (
@@ -868,9 +854,7 @@ async function handlePushWebhook(
     branch !== selfDeploy.branch ||
     repoFullName !== `${selfDeploy.owner}/${selfDeploy.repo}`
   ) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   let refreshed = true;
@@ -882,8 +866,7 @@ async function handlePushWebhook(
     refreshed = false;
     console.error("[deploy] webhook availability refresh failed:", err);
   }
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ refreshed }));
+  return eventResult(200, { refreshed });
 }
 
 const AI_IMPLEMENT_COMMENT_RE = /^\/ai-implement(?:\s+([\s\S]*))?$/;
@@ -957,21 +940,16 @@ async function replyWebhookFailure(
 
 async function handleIssueCommentWebhook(
   payload: IssueCommentPayload,
-  res: http.ServerResponse,
   appId?: string,
   privateKey?: string,
   deliveryId?: string,
   ingress?: ReviewFixIngressClient,
-): Promise<void> {
+): Promise<GitHubEventResult> {
   if (payload.action !== "created") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
   if (!payload.issue?.pull_request) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   // /ai-implement trigger — handled before trusted-author check
@@ -985,22 +963,16 @@ async function handleIssueCommentWebhook(
     const repo = slashIdx >= 0 ? repoFullName.slice(slashIdx + 1) : "";
 
     if (!owner || !repo) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "no_mapping" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "no_mapping" });
     }
 
     const mapping = Object.values(getMappings()).find((m) => m.owner === owner && m.repo === repo) ?? null;
     if (!mapping) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "no_mapping" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "no_mapping" });
     }
 
     if (!appId || !privateKey) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "no_app_credentials" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "no_app_credentials" });
     }
 
     let token: string;
@@ -1008,9 +980,7 @@ async function handleIssueCommentWebhook(
       token = await getInstallationToken(appId, privateKey, owner);
     } catch (err) {
       console.error(`[webhook] /ai-implement: failed to get installation token for ${owner}:`, err);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "token_error" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "token_error" });
     }
 
     const contract: WorkflowContract | null = await withOneRetry(
@@ -1030,15 +1000,11 @@ async function handleIssueCommentWebhook(
         token, owner, repo, payload.issue?.number,
         "AI-Implement could not read this repository's workflow from GitHub just now, so it did not queue your `/ai-implement` comment. Please repost it.",
       );
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "contract_probe_failed" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "contract_probe_failed" });
     }
 
     if (contract !== "envelope") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "legacy_repo" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "legacy_repo" });
     }
 
     const commenter = payload.comment?.user?.login ?? "";
@@ -1052,22 +1018,16 @@ async function handleIssueCommentWebhook(
         token, owner, repo, payload.issue?.number,
         "AI-Implement could not check your permission on this repository with GitHub just now, so it did not queue your `/ai-implement` comment. Please repost it.",
       );
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "permission_check_failed" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "permission_check_failed" });
     }
     if (permission !== "write") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "insufficient_permission" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "insufficient_permission" });
     }
 
     const commentId = payload.comment?.id;
     const prNumber = payload.issue?.number;
     if (!commentId || !prNumber) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ignored: true, reason: "missing_issue_comment_fields" }));
-      return;
+      return eventResult(200, { ignored: true, reason: "missing_issue_comment_fields" });
     }
 
     enqueueCommentGapfill({ owner, repo, prNumber, commentId, commenter, instruction });
@@ -1076,9 +1036,7 @@ async function handleIssueCommentWebhook(
       console.warn(`[webhook] /ai-implement: failed to add 👀 reaction to comment ${commentId}:`, err);
     });
 
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ queued: true }));
-    return;
+    return eventResult(200, { queued: true });
   }
 
   const classified = classifyReviewIssueComment(
@@ -1086,9 +1044,7 @@ async function handleIssueCommentWebhook(
     resolveRepoReviewProcess(payload.repository?.full_name ?? ""),
   );
   if (classified === null) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true }));
-    return;
+    return eventResult(200, { ignored: true });
   }
 
   const prNumber = payload.issue.number;
@@ -1096,9 +1052,7 @@ async function handleIssueCommentWebhook(
   const repoFullName = payload.repository?.full_name;
   const body = payload.comment?.body?.trim();
   if (!prNumber || !prUrl || !repoFullName || !body) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "missing_issue_comment_fields" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "missing_issue_comment_fields" });
   }
 
   // A broken/unclosed block flags findingsUnavailable directly; a well-formed block whose
@@ -1108,15 +1062,11 @@ async function handleIssueCommentWebhook(
     || (classified.verdict === "incomplete" && classified.findings.length === 0);
   if (findingsUnavailable) {
     console.warn(`[webhook] Review findings unavailable on PR #${prNumber}: unparseable or incomplete review-findings block`);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "findings_unavailable" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "findings_unavailable" });
   }
 
   if (classified.findings.length === 0) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(classified.verdict === "approve" ? { ignored: true, reason: "approved" } : { ignored: true }));
-    return;
+    return eventResult(200, classified.verdict === "approve" ? { ignored: true, reason: "approved" } : { ignored: true });
   }
 
   // An approve verdict whose findings are all non-gating (minor) never starts a fix run:
@@ -1127,16 +1077,12 @@ async function handleIssueCommentWebhook(
     classified.verdict === "approve" &&
     classified.findings.every((f) => f.source === "review-contract" && !reviewContractFindingGates(f, classified.verdict))
   ) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "approved" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "approved" });
   }
 
   const match = findMatchingDispatch(repoFullName, undefined, prUrl, prNumber);
   if (!match) {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: "no matching dispatch" }));
-    return;
+    return eventResult(200, { ignored: true, reason: "no matching dispatch" });
   }
 
   const [issueCommentOwner, issueCommentRepo] = repoFullName.split("/");
@@ -1151,9 +1097,7 @@ async function handleIssueCommentWebhook(
   });
   if (!gate.enqueue) {
     console.log(`[webhook] Ignored bot review on PR #${prNumber}: ${gate.reason}`);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ignored: true, reason: gate.reason }));
-    return;
+    return eventResult(200, { ignored: true, reason: gate.reason });
   }
 
   const reviewFixReason = classified.verdictSource === "review-contract" ? "review_contract" : "claude_review_summary";
@@ -1178,18 +1122,16 @@ async function handleIssueCommentWebhook(
     findings: classified.findings,
   };
   if (resolveRepoReviewProcess(repoFullName).restate) {
-    await forwardReviewFixEvent(res, ingress, input, deliveryId, payload.installation?.id);
-    return;
+    return forwardReviewFixEvent(ingress, input, deliveryId, payload.installation?.id);
   }
   const outcome = acceptReviewFixWebhookEvent(input);
 
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({
+  return eventResult(200, {
     queued: true,
     duplicate: outcome.status === "duplicate",
     findingIds: outcome.findingIds,
     reviewFixId: outcome.reviewFixId,
-  }));
+  });
 }
 
 function isAiImplementNativeReviewBody(body: string): boolean {
