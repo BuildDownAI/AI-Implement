@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { listParked, unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
-import { STAGE_NAMES } from "../agent-config.js";
+import { AB_TEST_STAGE_NAMES, STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
@@ -1738,7 +1738,7 @@ export const addModelAccountTool = tool(
 
 export const setProjectStageTool = tool(
   {
-    description: "Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks.",
+    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages, and a project may have only one stage under test.`,
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",
