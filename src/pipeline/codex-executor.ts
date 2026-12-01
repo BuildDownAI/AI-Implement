@@ -13,6 +13,7 @@ import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
 import { computeBackoffMs } from "./retry-backoff.js";
 import { suspendOriginWriteCredential } from "./executor.js";
 import { CHATGPT_PLAN_ACCESS_TOKEN_ENV, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
+import { startOpenRouterMeter, type OpenRouterMeter, type OpenRouterMeterCall } from "./openrouter-meter.js";
 
 /** Default provider; the selected invocation can choose a ChatGPT plan or OpenRouter provider. */
 export const CODEX_PROVIDER = "openai";
@@ -75,13 +76,16 @@ const openrouterSessionHeader = (sessionId: string): string => {
   return `${OPENROUTER_SESSION_ID_HEADER}=${JSON.stringify(sessionId)}`;
 };
 
-/** OpenRouter provider pairs; when a run session id is supplied, also its sticky-routing header. */
-export const openrouterProviderArgs = (sessionId?: string): string[] => {
+/**
+ * OpenRouter provider pairs; when a run session id is supplied, also its sticky-routing header.
+ * `baseUrl` points the provider at this invocation's loopback meter; absent keeps the fixed endpoint.
+ */
+export const openrouterProviderArgs = (sessionId?: string, baseUrl?: string): string[] => {
   const t = `model_providers.${OPENROUTER_PROVIDER}`;
   return [
     `model_provider="${OPENROUTER_PROVIDER}"`,
     `${t}.name="OpenRouter"`,
-    `${t}.base_url=${JSON.stringify(OPENROUTER_BASE_URL)}`,
+    `${t}.base_url=${JSON.stringify(baseUrl ?? OPENROUTER_BASE_URL)}`,
     `${t}.env_key=${JSON.stringify(OPENROUTER_API_KEY_ENV)}`,
     `${t}.wire_api="responses"`,
     `${t}.requires_openai_auth=false`,
@@ -175,6 +179,11 @@ const RESUME_PROMPT = "Continue the task from where you stopped. Your previous t
 const DEFAULT_TERM_WAIT_MS = 5_000;
 const DEFAULT_KILL_WAIT_MS = 5_000;
 const POLL_MS = 10;
+
+/** One fixed warning when the loopback meter cannot start; the run then reaches OpenRouter directly. */
+const OPENROUTER_METER_START_WARNING = "[codex] OpenRouter meter could not start; sending calls straight to OpenRouter";
+/** Added to the Codex child's proxy bypass while a meter is active, so meter traffic never reaches a proxy. */
+const METER_NO_PROXY_HOST = "127.0.0.1";
 
 /** Pinned-CLI rejections of an option or value we pass. Never retried, never falls back. */
 const CONFIG_REJECTION_RE =
@@ -282,6 +291,8 @@ export interface CodexExecutorOptions {
    * Dispatched planning has a different id from implementation and review; absent = no header. Ignored for other providers.
    */
   openrouterSessionId?: string;
+  /** Meter startup seam (tests). Defaults to the loopback meter; a rejection falls back to the fixed endpoint. */
+  startMeter?: () => Promise<OpenRouterMeter>;
 }
 
 const SKILLS_REJECTED = "The trusted skills directory is not allowed in the app-server view";
@@ -362,6 +373,18 @@ interface Attempt {
 interface InvocationState {
   sessionsDir: string | null;
   resumeThreadId: string | null;
+}
+
+/**
+ * Invocation-local meter state. The executor is cached per stage/profile and one invoke may spawn several
+ * attempts, so the meter is created once per `invoke()` and reused across every internal retry; a new
+ * `invoke()` gets a fresh object. `startAttempted` makes a failed startup warn and fall back exactly once.
+ */
+interface OpenRouterMeterState {
+  meter: OpenRouterMeter | null;
+  startAttempted: boolean;
+  /** True once any attempt selected the OpenRouter provider, so finalization only touches OpenRouter results. */
+  openrouter: boolean;
 }
 
 type SpawnFailure = Error & { codexSpawnFailure: true; sawUnsafe: boolean };
@@ -486,6 +509,65 @@ function sumNullable(a: number | null | undefined, b: number | null | undefined)
 }
 
 /**
+ * Adds `127.0.0.1` to the Codex child's `NO_PROXY`/`no_proxy` while a meter is active. `HTTP(S)_PROXY`
+ * reaches the model child, so without this the loopback meter traffic would be sent to the proxy.
+ * Existing entries are kept; the value is only rewritten when the host is missing.
+ */
+function withMeterNoProxy(env: Record<string, string>): Record<string, string> {
+  const add = (value: string | undefined): string => {
+    const tokens = (value ?? "").split(",").map((token) => token.trim()).filter(Boolean);
+    return tokens.includes(METER_NO_PROXY_HOST) ? tokens.join(",") : [...tokens, METER_NO_PROXY_HOST].join(",");
+  };
+  // Always cover both spellings so the child's proxy stack cannot pick the unpatched one.
+  return { ...env, NO_PROXY: add(env.NO_PROXY), no_proxy: add(env.no_proxy) };
+}
+
+/**
+ * Exact decimal sum of the meter's per-call costs, converted to a number only at this boundary. The
+ * meter emits plain non-negative decimal text (e.g. `0.00000015`), so no exponent handling is needed.
+ * Zero calls, or any call without a readable cost, yields null — never 0.
+ */
+function meteredCostUsd(calls: readonly OpenRouterMeterCall[]): number | null {
+  if (calls.length === 0) return null;
+  let total = 0n;
+  let scale = 0;
+  const scaled: Array<{ value: bigint; scale: number }> = [];
+  for (const call of calls) {
+    const parsed = call.costUsd === null ? null : parseDecimal(call.costUsd);
+    if (!parsed) return null;
+    scaled.push(parsed);
+    if (parsed.scale > scale) scale = parsed.scale;
+  }
+  for (const { value, scale: own } of scaled) total += value * 10n ** BigInt(scale - own);
+  // Format the exact integer sum back to plain decimal text and convert that text once. Dividing two
+  // separately converted operands (Number(total) / 10 ** scale) turns a finite cost into NaN when both
+  // overflow, and rounds intermediates for no reason.
+  return Number(formatDecimal(total, scale));
+}
+
+/** Renders a non-negative scaled integer as plain decimal text with no exponent, trailing zeros trimmed. */
+function formatDecimal(value: bigint, scale: number): string {
+  if (scale === 0) return value.toString();
+  const digits = value.toString().padStart(scale + 1, "0");
+  const whole = digits.slice(0, digits.length - scale);
+  const fraction = digits.slice(digits.length - scale).replace(/0+$/, "");
+  return fraction.length > 0 ? `${whole}.${fraction}` : whole;
+}
+
+/** Parses plain decimal text (`123`, `0.0001`) to an integer at its own scale; rejects anything else. */
+function parseDecimal(text: string): { value: bigint; scale: number } | null {
+  const match = /^(0|[1-9]\d*)(?:\.(\d+))?$/.exec(text);
+  if (!match) return null;
+  const fraction = match[2] ?? "";
+  return { value: BigInt(`${match[1]}${fraction}`), scale: fraction.length };
+}
+
+/** Complete telemetry with no observed usage; the metered cost fills `costUsd` at the call site. */
+function emptyTelemetry(outcome: RunTelemetry["outcome"]): RunTelemetry {
+  return { outcome, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
+}
+
+/**
  * Runs `codex exec` through the injected executor contract. Provider, model, sandbox and config
  * isolation are pinned on argv; credentials only ever arrive through the selected invocation
  * environment supplied by `ModelAuthClient.invoke`, which also checkpoints refreshed
@@ -530,15 +612,38 @@ export class CodexExecutor implements LLMExecutor {
     const startedAt = this.now();
     // `invocationTimeoutMs` bounds the whole invocation (every attempt and backoff), not each spawn.
     const deadlineAt = params.invocationTimeoutMs != null ? startedAt + params.invocationTimeoutMs : null;
+    const state: InvocationState = { sessionsDir: null, resumeThreadId: null };
+    // One meter per invoke, reused by every internal retry. It is started lazily once the selected
+    // provider is known to be OpenRouter, and closed on every exit so a held child cannot reconnect.
+    const meterState: OpenRouterMeterState = { meter: null, startAttempted: false, openrouter: false };
+    try {
+      const result = await this.runInvocation(params, startedAt, deadlineAt, state, meterState);
+      return this.finalizeMeteredResult(result, meterState);
+    } catch (err) {
+      throw this.finalizeMeteredError(err, meterState);
+    } finally {
+      // The sessions directory lives exactly as long as the invocation, success or failure —
+      // except while a child may still be alive: its CODEX_HOME must not be removed under it.
+      if (state.sessionsDir && !this.held) removeView(state.sessionsDir);
+      await this.closeMeter(meterState);
+    }
+  }
+
+  /** The attempt loop for one invoke; meter state spans every retry it makes. */
+  private async runInvocation(
+    params: InvokeParams,
+    startedAt: number,
+    deadlineAt: number | null,
+    state: InvocationState,
+    meterState: OpenRouterMeterState,
+  ): Promise<LLMResult> {
     const expectsStructuredOutput = params.expectsStructuredOutput ?? false;
     const stage = params.stage ?? "unknown";
     let attempt = 1;
     let totalSleptMs = 0;
     let carried: RunTelemetry | undefined;
     let resumes = 0;
-    const state: InvocationState = { sessionsDir: null, resumeThreadId: null };
-    try {
-      for (;;) {
+    for (;;) {
         let outcome: Attempt;
         // Recheck at loop entry before EVERY spawn: a backoff, scheduler delay or earlier attempt may have
         // consumed the budget. An expired budget never reaches auth acquisition or spawn.
@@ -546,7 +651,7 @@ export class CodexExecutor implements LLMExecutor {
           outcome = expiredAttempt();
         } else {
           try {
-            outcome = await this.invokeOnce(params, deadlineAt, state);
+            outcome = await this.invokeOnce(params, deadlineAt, state, meterState);
           } catch (err) {
             if (isSpawnFailure(err)) {
               const failure = classifySpawnError(err, { stage, attempt });
@@ -605,11 +710,6 @@ export class CodexExecutor implements LLMExecutor {
         state.resumeThreadId = null;
         totalSleptMs += await this.boundedSleep(decision.backoffMs, deadlineAt);
         attempt++;
-      }
-    } finally {
-      // The sessions directory lives exactly as long as the invocation, success or failure —
-      // except while a child may still be alive: its CODEX_HOME must not be removed under it.
-      if (state.sessionsDir && !this.held) removeView(state.sessionsDir);
     }
   }
 
@@ -618,6 +718,65 @@ export class CodexExecutor implements LLMExecutor {
     const ms = deadlineAt === null ? backoffMs : Math.max(0, Math.min(backoffMs, deadlineAt - this.now()));
     await this.sleepImpl(ms);
     return ms;
+  }
+
+  /**
+   * Starts the loopback meter once per invoke, the first time an attempt selects OpenRouter. A startup
+   * rejection warns once and leaves `meter` null so Codex goes straight to the fixed endpoint.
+   */
+  private async ensureMeter(meterState: OpenRouterMeterState): Promise<void> {
+    meterState.openrouter = true;
+    if (meterState.startAttempted) return;
+    meterState.startAttempted = true;
+    try {
+      meterState.meter = await (this.options.startMeter ?? startOpenRouterMeter)();
+    } catch {
+      console.warn(OPENROUTER_METER_START_WARNING);
+      meterState.meter = null;
+    }
+  }
+
+  /** Closes the meter if one started; a close fault never replaces the invocation outcome. */
+  private async closeMeter(meterState: OpenRouterMeterState): Promise<void> {
+    const meter = meterState.meter;
+    meterState.meter = null;
+    if (!meter) return;
+    try {
+      await meter.close();
+    } catch {
+      // Best-effort: the run already has its outcome.
+    }
+  }
+
+  /**
+   * Replaces the cost of an OpenRouter result with the metered sum and carries the calls for the stage
+   * executor. The meter's full `calls()` is attached once here, after every attempt merged, so retries
+   * are never lost. Non-OpenRouter results are untouched.
+   */
+  private finalizeMeteredResult(result: LLMResult, meterState: OpenRouterMeterState): LLMResult {
+    if (!meterState.openrouter) return result;
+    // The metered cost replaces any cost Codex's events carried. Without a meter (startup failed) it is
+    // null/unavailable, never the event cost and never 0.
+    const calls = meterState.meter ? meterState.meter.calls() : [];
+    const costUsd = meterState.meter ? meteredCostUsd(calls) : null;
+    const telemetry: RunTelemetry = result.telemetry ?? emptyTelemetry(result.exitCode === 0 ? "success" : "error");
+    return { ...result, telemetry: { ...telemetry, costUsd }, ...(meterState.meter ? { openrouterCalls: calls } : {}) };
+  }
+
+  /**
+   * Attaches the metered calls to a rethrown error so the stage executor can still report generation ids
+   * and a metered cost. Thrown paths usually made no call, in which case the calls list is empty.
+   */
+  private finalizeMeteredError(err: unknown, meterState: OpenRouterMeterState): unknown {
+    if (!meterState.openrouter) return err;
+    if (typeof err !== "object" || err === null) return err;
+    const calls = meterState.meter ? meterState.meter.calls() : [];
+    const carried = (err as { telemetry?: RunTelemetry }).telemetry;
+    Object.assign(err, {
+      telemetry: { ...(carried ?? emptyTelemetry("error")), costUsd: meterState.meter ? meteredCostUsd(calls) : null },
+      ...(meterState.meter ? { openrouterCalls: calls } : {}),
+    });
+    return err;
   }
 
   private classify(result: LLMResult, stage: string, attempt: number, expectsStructuredOutput: boolean): FailureRecord {
@@ -682,7 +841,7 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   /** One spawn inside one `ModelAuthClient.invoke`, so authentication is checkpointed even on failure. */
-  private async invokeOnce(params: InvokeParams, deadlineAt: number | null, state: InvocationState): Promise<Attempt> {
+  private async invokeOnce(params: InvokeParams, deadlineAt: number | null, state: InvocationState, meterState: OpenRouterMeterState): Promise<Attempt> {
     let signalRecovery: (err: CodexRecoveryRequiredError) => void = () => {};
     const recovery = new Promise<never>((_, reject) => (signalRecovery = reject));
     const requiredMs = deadlineAt !== null ? Math.max(0, deadlineAt - this.now()) : params.invocationTimeoutMs;
@@ -693,7 +852,9 @@ export class CodexExecutor implements LLMExecutor {
       // recovery-required error to the caller.
       const invocation = this.options.auth.invoke(this.options.profileId, async (selected) => {
         try {
-          return await this.runChild(params, selected.env, deadlineAt, state, selected.codexProvider);
+          // Start the meter only when this attempt actually selects OpenRouter, so other providers never touch it.
+          if (selected.codexProvider === "openrouter") await this.ensureMeter(meterState);
+          return await this.runChild(params, selected.env, deadlineAt, state, selected.codexProvider, meterState);
         } catch (err) {
           const held = this.held;
           if (held && held.reason === "child_not_terminated") {
@@ -743,7 +904,7 @@ export class CodexExecutor implements LLMExecutor {
     return ["-c", `sandbox_mode=${JSON.stringify(mode)}`];
   }
 
-  private buildArgs(params: InvokeParams, schemaPath: string | null, baseUrl?: string, provider?: CodexProviderKind, resumeThreadId?: string | null): string[] {
+  private buildArgs(params: InvokeParams, schemaPath: string | null, baseUrl?: string, provider?: CodexProviderKind, resumeThreadId?: string | null, meterBaseUrl?: string): string[] {
     // Pinned selection is placed on argv, after the ignore flags, so user or project config
     // cannot change it. No Claude-only flag is ever passed, and the bypass flag appears only for an approved implementation stage.
     const args = [
@@ -754,7 +915,7 @@ export class CodexExecutor implements LLMExecutor {
       "--ignore-rules",
       "--model",
       params.model,
-      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
+      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
       ...(provider === "openrouter" ? codexModelCatalogArgs(params.model, this.options.codexModelCatalogPaths ?? DEFAULT_CODEX_MODEL_CATALOG_PATHS) : []),
       ...shellEnvPolicyArgs(),
       ...(baseUrl && provider === undefined ? ["-c", `openai_base_url=${JSON.stringify(baseUrl)}`] : []),
@@ -768,7 +929,7 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   /** Trusted app-server argv. Nothing here is model- or repository-controlled; config comes only from argv. */
-  private buildAppServerArgs(params: InvokeParams, provider?: CodexProviderKind, apiKey = false, baseUrl?: string, modelCatalogPath?: string): string[] {
+  private buildAppServerArgs(params: InvokeParams, provider?: CodexProviderKind, apiKey = false, baseUrl?: string, modelCatalogPath?: string, meterBaseUrl?: string): string[] {
     // The pinned app-server accepts only --stdio/--strict-config/-c: no --ignore-* flags. Isolation comes
     // from the executor-owned trusted CODEX_HOME and empty cwd (see createAppServerView); --strict-config
     // only rejects unknown settings, it does not ignore configuration.
@@ -778,7 +939,7 @@ export class CodexExecutor implements LLMExecutor {
       "-c",
       `model=${JSON.stringify(params.model)}`,
       ...(provider === "openrouter"
-        ? openrouterProviderArgs(this.options.openrouterSessionId)
+        ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl)
         : provider === "chatgpt-plan"
           ? chatgptPlanProviderArgs()
           : apiKey
@@ -812,7 +973,7 @@ export class CodexExecutor implements LLMExecutor {
    * credential arrives as an env var), an empty HOME, and an empty protocol cwd. Nothing else from the selected home,
    * the user home or the repository is visible to the child's config/rules/MCP loaders.
    */
-  private createAppServerView(selectedHome: string | undefined, model: string, baseUrl?: string, provider?: CodexProviderKind, state?: InvocationState, apiKey = false): AppServerView {
+  private createAppServerView(selectedHome: string | undefined, model: string, baseUrl?: string, provider?: CodexProviderKind, state?: InvocationState, apiKey = false, meterBaseUrl?: string): AppServerView {
     // A ChatGPT plan view outlives one attempt: its CODEX_HOME holds the thread that `thread/resume` reloads.
     const shared = provider === "chatgpt-plan" && !!state;
     const root = shared && state.sessionsDir ? state.sessionsDir : mkdtempSync(join(this.options.viewParentDir ?? tmpdir(), "codex-view-"));
@@ -821,7 +982,7 @@ export class CodexExecutor implements LLMExecutor {
     const cwd = join(root, "cwd");
     const userHome = join(root, "user-home");
     try {
-      return this.populateAppServerView({ root, home, cwd, userHome, shared }, selectedHome, model, baseUrl, provider, apiKey);
+      return this.populateAppServerView({ root, home, cwd, userHome, shared }, selectedHome, model, baseUrl, provider, apiKey, meterBaseUrl);
     } catch (err) {
       // No child exists yet, so removing a half-built view cannot race a live process. A shared root is the invocation's to remove.
       if (!shared) removeView(root);
@@ -836,6 +997,7 @@ export class CodexExecutor implements LLMExecutor {
     baseUrl?: string,
     provider?: CodexProviderKind,
     apiKey = false,
+    meterBaseUrl?: string,
   ): AppServerView {
     const plan = provider === "chatgpt-plan";
     const openrouter = provider === "openrouter";
@@ -879,7 +1041,7 @@ export class CodexExecutor implements LLMExecutor {
               "",
               `[model_providers.${OPENROUTER_PROVIDER}]`,
               'name = "OpenRouter"',
-              `base_url = ${JSON.stringify(OPENROUTER_BASE_URL)}`,
+              `base_url = ${JSON.stringify(meterBaseUrl ?? OPENROUTER_BASE_URL)}`,
               `env_key = ${JSON.stringify(OPENROUTER_API_KEY_ENV)}`,
               'wire_api = "responses"',
               "requires_openai_auth = false",
@@ -931,7 +1093,7 @@ export class CodexExecutor implements LLMExecutor {
     console.log(`[codex] app-server skills copied=${count}`);
   }
 
-  private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider?: CodexProviderKind): Promise<Attempt> {
+  private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider: CodexProviderKind, meterState: OpenRouterMeterState): Promise<Attempt> {
     let env = selectedEnv;
     let view: AppServerView | null = null;
     let restoreOrigin: (() => void) | null = null;
@@ -944,6 +1106,9 @@ export class CodexExecutor implements LLMExecutor {
     }
 
     const resumeThreadId = provider === "chatgpt-plan" ? state.resumeThreadId : null;
+    // The selected provider's URL: the meter's base URL when one is active, otherwise the fixed endpoint.
+    const meterBaseUrl = provider === "openrouter" && meterState.meter ? meterState.meter.baseUrl : undefined;
+    if (meterBaseUrl) env = withMeterNoProxy(env);
     if (resumeThreadId) params = { ...params, prompt: RESUME_PROMPT };
     let schemaDir: string | null = null;
     try {
@@ -955,15 +1120,18 @@ export class CodexExecutor implements LLMExecutor {
       }
       const apiKey = !!this.options.protocolDriver && usesApiKeyProvider(provider, selectedEnv);
       if (this.options.protocolDriver) {
-        view = this.createAppServerView(selectedEnv.CODEX_HOME, params.model, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, state, apiKey);
+        view = this.createAppServerView(selectedEnv.CODEX_HOME, params.model, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, state, apiKey, meterBaseUrl);
         env = { ...selectedEnv, CODEX_HOME: view.home, HOME: view.userHome };
+        if (meterBaseUrl) env = withMeterNoProxy(env);
       } else if (provider === "chatgpt-plan") {
         // The plan token arrives as an env var, so there is no selected home: the executor owns one, and
         // `exec resume` finds the thread's session files in it for the whole invocation.
         state.sessionsDir ??= mkdtempSync(join(tmpdir(), "codex-sessions-"));
         env = { ...selectedEnv, CODEX_HOME: state.sessionsDir };
       }
-      const args = this.options.protocolDriver ? this.buildAppServerArgs(params, provider, apiKey, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), view?.modelCatalogPath) : this.buildArgs(params, schemaPath, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, resumeThreadId);
+      const args = this.options.protocolDriver
+        ? this.buildAppServerArgs(params, provider, apiKey, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), view?.modelCatalogPath, meterBaseUrl)
+        : this.buildArgs(params, schemaPath, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, resumeThreadId, meterBaseUrl);
       // Auth acquisition and view setup may have consumed the budget: never spawn with an expired timeout.
       if (deadlineAt !== null && this.now() >= deadlineAt) return expiredAttempt();
       const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId);
