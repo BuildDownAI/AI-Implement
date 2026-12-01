@@ -29,7 +29,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\"status\":\"ignored\"}"
+        "text": "{\"status\":\"ignored\",\"reason\":\"no_mapping\"}"
       }
     ]
   }

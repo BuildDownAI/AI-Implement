@@ -4470,7 +4470,7 @@ export function startServer(
     reviewFixIngress: reviewFixIngressClient,
     claudeReviewStart: { send: claudeReviewClient.send },
   });
-  setGithubWebhookToolDeps(githubWebhookDeps());
+  setGithubWebhookToolDeps(githubWebhookDeps);
   const modelAuthRoutes = createModelAuthRoutes({
     runtime: getModelAuthRuntime(config),
     onFly: config.flyOrchestratorApp !== null,

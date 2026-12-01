@@ -69,7 +69,7 @@ function textOf(recorded: Exchange): string {
 
 it("records handled (a forwarded review event)", async () => {
   seedMappedRepo();
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: ingress("accepted") });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: ingress("accepted") }));
   const recorded = await recordExchange("deliver_github_webhook", { args: ARGS }, { scope: "orchestrator:webhooks" });
   expect(recorded.request).toEqual({ method: "POST", path: "/api/tools/deliver_github_webhook", body: { args: ARGS } });
   expect(recorded.response.body.isError).toBeFalsy();
@@ -78,7 +78,7 @@ it("records handled (a forwarded review event)", async () => {
 });
 
 it("records ignored-unmapped-repo (an /ai-implement comment on a repo with no mapping)", async () => {
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const args = {
     event: "issue_comment",
     deliveryId: "cp-delivery-unmapped",
@@ -91,13 +91,13 @@ it("records ignored-unmapped-repo (an /ai-implement comment on a repo with no ma
   };
   const recorded = await recordExchange("deliver_github_webhook", { args }, { scope: "orchestrator:webhooks" });
   expect(recorded.response.body.isError).toBeFalsy();
-  expect(JSON.parse(textOf(recorded))).toEqual({ status: "ignored" });
+  expect(JSON.parse(textOf(recorded))).toEqual({ status: "ignored", reason: "no_mapping" });
   checkExchange("deliver_github_webhook", "ignored-unmapped-repo", recorded);
 });
 
 it("records duplicate (the review-fix ingress already recorded the event)", async () => {
   seedMappedRepo();
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: ingress("duplicate") });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: ingress("duplicate") }));
   const recorded = await recordExchange("deliver_github_webhook", { args: ARGS }, { scope: "orchestrator:webhooks" });
   expect(recorded.response.body.isError).toBeFalsy();
   expect(JSON.parse(textOf(recorded))).toEqual({ status: "duplicate" });
@@ -106,7 +106,7 @@ it("records duplicate (the review-fix ingress already recorded the event)", asyn
 
 it("records unavailable (the review-fix ingress is unreachable, 503)", async () => {
   seedMappedRepo();
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const recorded = await recordExchange("deliver_github_webhook", { args: ARGS }, { scope: "orchestrator:webhooks" });
   expect(recorded.response.body.isError).toBeFalsy();
   expect(JSON.parse(textOf(recorded))).toEqual({ status: "unavailable" });
@@ -114,7 +114,7 @@ it("records unavailable (the review-fix ingress is unreachable, 503)", async () 
 });
 
 it("records unavailable-502 (a KG PR-check enqueue failure is a retryable 5xx, not handled)", async () => {
-  tools.setGithubWebhookToolDeps({
+  tools.setGithubWebhookToolDeps(() => ({
     kgPrCheck: {
       kgSourceRepo: "acme/kg",
       kgBaseRepo: null,
@@ -122,7 +122,7 @@ it("records unavailable-502 (a KG PR-check enqueue failure is a retryable 5xx, n
       githubAppPrivateKey: "key",
       enqueueDryRun: vi.fn(async () => ({ status: "unavailable" as const })),
     },
-  });
+  }));
   const args = {
     event: "pull_request",
     deliveryId: "cp-delivery-kg",
@@ -142,7 +142,7 @@ it("records unavailable-502 (a KG PR-check enqueue failure is a retryable 5xx, n
 it("records not-builddown-mode (nothing is handled without GITHUB_TOKEN_SOURCE=builddown)", async () => {
   vi.stubEnv("GITHUB_TOKEN_SOURCE", "");
   seedMappedRepo();
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: ingress("accepted") });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: ingress("accepted") }));
   const recorded = await recordExchange("deliver_github_webhook", { args: ARGS }, { scope: "orchestrator:webhooks" });
   expect(recorded.response.body.isError).toBeFalsy();
   expect(JSON.parse(textOf(recorded))).toEqual({ status: "not in builddown mode" });
@@ -150,7 +150,7 @@ it("records not-builddown-mode (nothing is handled without GITHUB_TOKEN_SOURCE=b
 });
 
 it("records too-large (serialized args over 1 MiB are refused with a typed error)", async () => {
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const args = { event: "push", deliveryId: "cp-delivery-large", payload: { blob: "x".repeat(DELIVER_GITHUB_WEBHOOK_MAX_BYTES) } };
   expect(Buffer.byteLength(JSON.stringify(args), "utf8")).toBeGreaterThan(DELIVER_GITHUB_WEBHOOK_MAX_BYTES);
   const recorded = await recordExchange("deliver_github_webhook", { args }, { scope: "orchestrator:webhooks" });
@@ -160,7 +160,7 @@ it("records too-large (serialized args over 1 MiB are refused with a typed error
 });
 
 it("records forbidden (a read-scoped service token has no webhooks grant)", async () => {
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const recorded = await recordExchange("deliver_github_webhook", { args: ARGS }, { scope: "orchestrator:read" });
   expect(recorded.response.body.isError).toBe(true);
   expect(textOf(recorded)).toBe("forbidden: deliver_github_webhook requires the webhooks grant");
@@ -189,7 +189,7 @@ const ARGS_BASE = { event: "push", deliveryId: "boundary", payload: { blob: "" }
 
 it("refuses a human admin and a human user without the webhooks grant, before dispatch", async () => {
   vi.stubEnv("GITHUB_TOKEN_SOURCE", "");
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   for (const caller of [
     { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
     { kind: "human", email: "user@example.com", role: "user", grants: [] },
@@ -202,7 +202,7 @@ it("refuses a human admin and a human user without the webhooks grant, before di
 
 it("accepts serialized args at exactly 1 MiB and refuses one byte over", async () => {
   vi.stubEnv("GITHUB_TOKEN_SOURCE", "");
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const overhead = Buffer.byteLength(JSON.stringify(ARGS_BASE), "utf8");
   const atLimit = { ...ARGS_BASE, payload: { blob: "x".repeat(DELIVER_GITHUB_WEBHOOK_MAX_BYTES - overhead) } };
   const overLimit = { ...ARGS_BASE, payload: { blob: "x".repeat(DELIVER_GITHUB_WEBHOOK_MAX_BYTES - overhead + 1) } };
@@ -242,7 +242,7 @@ it("passes the event, delivery id, payload, and bound dependencies to dispatch u
   const dispatch = await spyDispatch();
   dispatch.mockResolvedValue({ code: 200, body: {}, status: "handled" });
   const deps = { appId: "app", privateKey: "key" };
-  tools.setGithubWebhookToolDeps(deps);
+  tools.setGithubWebhookToolDeps(() => deps);
 
   const result = await invoke(ARGS);
 
@@ -254,9 +254,35 @@ it("passes the event, delivery id, payload, and bound dependencies to dispatch u
   expect(JSON.parse(result.content[0].text)).toEqual({ status: "handled" });
 });
 
+it("resolves the bound dependencies freshly for every call, so live settings changes apply", async () => {
+  const dispatch = await spyDispatch();
+  dispatch.mockResolvedValue({ code: 200, body: {}, status: "handled" });
+  const deps = vi.fn()
+    .mockReturnValueOnce({ kgPrCheck: { kgBaseRepo: "org/old" } })
+    .mockReturnValueOnce({ kgPrCheck: { kgBaseRepo: "org/new" } });
+  tools.setGithubWebhookToolDeps(deps);
+
+  await invoke(ARGS);
+  await invoke(ARGS);
+
+  expect(deps).toHaveBeenCalledTimes(2);
+  expect(dispatch.mock.calls[0]?.[1]).toMatchObject({ kgPrCheck: { kgBaseRepo: "org/old" } });
+  expect(dispatch.mock.calls[1]?.[1]).toMatchObject({ kgPrCheck: { kgBaseRepo: "org/new" } });
+});
+
+it("forwards the dispatcher's ignored reason", async () => {
+  const dispatch = await spyDispatch();
+  dispatch.mockResolvedValue({ code: 200, body: { ignored: true, reason: "no pull request link" }, status: "ignored", reason: "no pull request link" });
+  tools.setGithubWebhookToolDeps(() => ({}));
+
+  const result = await invoke(ARGS);
+
+  expect(JSON.parse(result.content[0].text)).toEqual({ status: "ignored", reason: "no pull request link" });
+});
+
 it("turns a dispatcher 4xx into a typed error, not a handled answer", async () => {
   const dispatch = await spyDispatch();
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const args = {
     event: "pull_request",
     deliveryId: "cp-delivery-4xx",
@@ -277,7 +303,7 @@ it.each([
   ["an array", [1, 2, 3]],
 ])("rejects %s payload at the registered handler's serde, before dispatch", async (_label, payload) => {
   const dispatch = await spyDispatch();
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const recorded = await recordExchange("deliver_github_webhook", {
     args: { event: "push", deliveryId: "cp-delivery-malformed", payload },
   }, { scope: "orchestrator:webhooks" });
@@ -289,7 +315,7 @@ it.each([
 
 it("sizes the 1 MiB cap in UTF-8 bytes, not characters", async () => {
   vi.stubEnv("GITHUB_TOKEN_SOURCE", "");
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const withBlob = (blob: string) => ({ event: "push", deliveryId: "multibyte", payload: { blob } });
   const remaining = DELIVER_GITHUB_WEBHOOK_MAX_BYTES - Buffer.byteLength(JSON.stringify(withBlob("")), "utf8");
   const atLimit = "é".repeat(Math.floor(remaining / 2)) + (remaining % 2 === 1 ? "x" : "");
@@ -312,7 +338,7 @@ it("sizes the 1 MiB cap in UTF-8 bytes, not characters", async () => {
 it("does not de-duplicate: a repeated delivery reaches the review-fix ingress again", async () => {
   seedMappedRepo();
   const forwarded = ingress("accepted");
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: forwarded });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: forwarded }));
 
   const first = await invoke(ARGS);
   const second = await invoke(ARGS);
@@ -330,7 +356,7 @@ it("does not de-duplicate: a repeated delivery reaches the review-fix ingress ag
 it("passes a duplicate through without adding a second de-duplication", async () => {
   seedMappedRepo();
   const forwarded = ingress("duplicate");
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: forwarded });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: forwarded }));
 
   const first = await invoke(ARGS);
   const second = await invoke(ARGS);
@@ -344,7 +370,7 @@ it("leaves the review-fix ingress untouched outside builddown mode", async () =>
   vi.stubEnv("GITHUB_TOKEN_SOURCE", "");
   seedMappedRepo();
   const forwarded = ingress("accepted");
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: forwarded });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: forwarded }));
   const dispatch = await spyDispatch();
 
   const result = await invoke(ARGS);
@@ -355,9 +381,9 @@ it("leaves the review-fix ingress untouched outside builddown mode", async () =>
 });
 
 it("refuses a human admin/user without the grant before dispatch or ingress", async () => {
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const forwarded = ingress("accepted");
-  tools.setGithubWebhookToolDeps({ reviewFixIngress: forwarded });
+  tools.setGithubWebhookToolDeps(() => ({ reviewFixIngress: forwarded }));
   const dispatch = await spyDispatch();
   for (const caller of [
     { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
@@ -372,7 +398,7 @@ it("refuses a human admin/user without the grant before dispatch or ingress", as
 });
 
 it("refuses an oversized call before dispatch", async () => {
-  tools.setGithubWebhookToolDeps({});
+  tools.setGithubWebhookToolDeps(() => ({}));
   const dispatch = await spyDispatch();
   const result = await invoke({
     event: "push",

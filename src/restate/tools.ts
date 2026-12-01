@@ -766,13 +766,13 @@ export const getReviewerScorecardTool = tool(
 );
 
 /**
- * Dependencies for `deliver_github_webhook`, bound once in src/index.ts with exactly the values
- * the HTTP route passes to `handleGitHubWebhook`, so a forwarded event and a direct webhook run
- * through the same code path.
+ * Resolves the dependencies for `deliver_github_webhook`. src/index.ts binds the same closure the
+ * HTTP route evaluates per request, so a forwarded event and a direct webhook see the same live
+ * settings (for example a `kgBaseRepo` changed through /admin without a restart).
  */
-let githubWebhookToolDeps: GitHubEventDependencies | null = null;
+let githubWebhookToolDeps: (() => GitHubEventDependencies) | null = null;
 
-export function setGithubWebhookToolDeps(deps: GitHubEventDependencies | null): void {
+export function setGithubWebhookToolDeps(deps: (() => GitHubEventDependencies) | null): void {
   githubWebhookToolDeps = deps;
 }
 
@@ -812,7 +812,7 @@ export const deliverGithubWebhookTool = tool(
     // One journaled step with no re-delivery: the dispatch writes SQLite and forwards to Restate,
     // so a crash must not run it twice (the control plane retries the tool instead).
     const result = await ctx.run("dispatch-github-event",
-      () => dispatchGitHubEvent({ event, deliveryId, payload }, githubWebhookToolDeps ?? {}),
+      () => dispatchGitHubEvent({ event, deliveryId, payload }, githubWebhookToolDeps?.() ?? {}),
       { maxRetryAttempts: 1 });
     // The dispatcher's status is derived from the HTTP answer and treats a KG 502 as handled.
     // The control plane retries on any 5xx, so classify by code: 5xx -> unavailable, 4xx -> typed error.
@@ -822,7 +822,10 @@ export const deliverGithubWebhookTool = tool(
     if (result.code >= 400) {
       return toolError(`webhook-dispatch-failed: ${result.code} ${JSON.stringify(result.body)}`);
     }
-    return { content: [{ type: "text", text: JSON.stringify({ status: result.status }) }] };
+    const answer = result.status === "ignored"
+      ? { status: result.status, reason: result.reason }
+      : { status: result.status };
+    return { content: [{ type: "text", text: JSON.stringify(answer) }] };
   },
 );
 
