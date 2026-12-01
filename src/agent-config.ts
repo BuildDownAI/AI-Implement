@@ -73,6 +73,11 @@ export function isAbTestStage(stage: string): stage is AbTestStageName {
   return (AB_TEST_STAGE_NAMES as readonly string[]).includes(stage);
 }
 
+/** The one reader of the project's stored stage-under-test toggle. */
+export function abTestStage(config: StageAgentConfigurationV1 | null | undefined): AbTestStageName | undefined {
+  return AB_TEST_STAGE_NAMES.find(stage => config?.stages?.[stage]?.abTest === true);
+}
+
 export function validateAccounts(value: unknown, stage: string): asserts value is AccountEntry[] {
   if (!Array.isArray(value) || !value.length) throw new Error(`${stage}.accounts[0] must be a non-empty account list`);
   value.forEach((entry, index) => {
@@ -139,6 +144,8 @@ export type StageConfigResolution = LegacyStageResolution | ConfiguredStageResol
 
 export interface ResolveStageAgentConfigInput {
   abTestRow?: "first" | "second";
+  /** The stage carrying the A/B row; defaults to the stored project toggle. */
+  abTestStage?: AbTestStageName;
   orchestratorDefaults: StageAgentConfigurationV1;
   projectConfig?: StageAgentConfigurationV1 | null;
   accountProfiles: readonly AccountProfile[];
@@ -214,22 +221,19 @@ export function validateProjectFallbackAccount(
       checkAccount,
       requireFallbackAccount: true,
     };
-    // Planning stores the row for a later issue; only implementation uses it at runtime today.
-    const { entries, check } = stageAccountCandidates(input, stage, profileById);
+    // Validation forms the named entry as row 2 would, before any issue has a row.
+    const { entries, check } = stageAccountCandidates({ ...input, abTestRow: "second", abTestStage: stage }, stage, profileById);
     const primary = entries[0];
     if (primary.accountProfileId === fallbackAccountProfileId) {
       throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
     }
-    const fallbackEntry = stage === "implementation"
-      ? entries[1]
-      : { ...primary, accountProfileId: profile.id, profileRevision: profile.revision,
-          agent: profile.agent, provider: profile.provider, authMode: profile.authMode, model: patch.fallbackModel };
+    const fallbackEntry = entries[1];
     const reason = fallbackEntry ? check(fallbackEntry, 1) : "resolution_failed";
     if (reason) throw new StageAccountError(stage, reason);
   }
 }
 
-/** Project toggle of the A/B test; `prepareManagedDispatch` reads it. */
+/** Project toggle of the A/B test; read it through `abTestStage`. */
 export function validateAbTest(patch: object, stage: string, project: boolean): void {
   if (!Object.prototype.hasOwnProperty.call(patch, "abTest")) return;
   if (!project || !isAbTestStage(stage)) {
@@ -394,6 +398,16 @@ function resolveStage(
 }
 
 /** Shared effective merge and checks for preparation and current diagnostics. */
+function fallbackAbTestStage(input: ResolveStageAgentConfigInput): AbTestStageName | undefined {
+  // An explicit row with no stage is the pre-planning caller: it meant implementation.
+  return input.abTestStage ?? abTestStage(input.projectConfig) ?? (input.abTestRow ? "implementation" : undefined);
+}
+
+/** Implementation always honors a named fallback; another A/B stage only while that stage is under test. */
+function usesNamedFallbackAccount(input: ResolveStageAgentConfigInput, stage: StageName): boolean {
+  return stage === "implementation" || fallbackAbTestStage(input) === stage;
+}
+
 function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: StageName, profileById: Map<string, AccountProfile>) {
   const defaults = input.orchestratorDefaults.stages?.[stage];
   const override = input.projectConfig?.stages?.[stage];
@@ -402,7 +416,10 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
   const base = first ? { ...defaults, ...first, agent: firstProfile?.agent ?? defaults?.agent ?? "claude", provider: firstProfile?.provider ?? defaults?.provider ?? "anthropic" } : defaults;
   const resolved = resolveStage(stage, base, override, input.remainingJobMs);
   const projectAccount = override?.accountProfileId != null;
-  const fallbackAccountProfileId = stage === "implementation" ? override?.fallbackAccountProfileId ?? undefined : undefined;
+  // Implementation keeps its named fallback account with the test off. Planning
+  // applies its named entry only while planning is the stage under test.
+  const fallbackAccountProfileId = isAbTestStage(stage) && usesNamedFallbackAccount(input, stage)
+    ? override?.fallbackAccountProfileId ?? undefined : undefined;
   const defaultEntries = defaults?.accounts ?? (defaults?.accountProfileId && defaults.model
     ? [{ accountProfileId: defaults.accountProfileId, model: defaults.model }] : []);
   const raw: AccountEntry[] = defaults?.accounts && !projectAccount && fallbackAccountProfileId == null
@@ -476,9 +493,9 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     const { resolved, entries, check } = stageAccountCandidates(input, stage, profileById);
     const projectFallback = input.projectConfig.stages?.[stage]?.fallbackModel;
     const namedFallbackAccountProfileId = input.projectConfig.stages?.[stage]?.fallbackAccountProfileId;
-    const fallbackAccountProfileId = stage === "implementation" ? namedFallbackAccountProfileId ?? undefined : undefined;
-    // Planning stores the named pair for a later issue; until then it must not
-    // reach runtime fallback resolution, including the paired fallback model.
+    const fallbackAccountProfileId = isAbTestStage(stage) && usesNamedFallbackAccount(input, stage)
+      ? namedFallbackAccountProfileId ?? undefined : undefined;
+    // A stored named pair outside the utility stage is inert, including its paired fallback model.
     const storesUnappliedNamedFallback = namedFallbackAccountProfileId != null && fallbackAccountProfileId == null;
     const inheritsFallback = resolved.sources.provider !== "project" && resolved.sources.accountProfileId !== "project";
     const appliedProjectFallback = storesUnappliedNamedFallback ? undefined : projectFallback;
@@ -487,7 +504,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
       fallbackModels[stage] = fallback;
       fallbackModelSources[stage] = appliedProjectFallback != null ? "project" : "orchestrator-default";
     }
-    const secondRow = stage === "implementation" && input.abTestRow === "second";
+    const secondRow = fallbackAbTestStage(input) === stage && input.abTestRow === "second";
     const candidates = secondRow
       ? entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model })).slice(1)
       : entries;

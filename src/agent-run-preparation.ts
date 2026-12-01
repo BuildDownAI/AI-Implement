@@ -42,6 +42,8 @@ import { getDb } from "./dedup.js";
 import {
   STAGE_NAMES,
   StageAccountError,
+  isAbTestStage,
+  type AbTestStageName,
   type AccountAuthMode,
   type ConfiguredStageResolution,
   type StageAgentConfigurationV1,
@@ -124,7 +126,7 @@ export interface AgentRunPreparationDeps extends AgentReadinessDeps {
 
 export interface AgentRunRequest {
   issueModels?: IssueModels | null;
-  abTest?: { row: "first" | "second"; issueId: string };
+  abTest?: { stage: AbTestStageName; row: "first" | "second"; issueId: string };
   /** Stable identity of this attempt. A replacement attempt must use a new one. */
   dispatchId: string;
   projectKey: string;
@@ -263,16 +265,18 @@ export function loadStoredFallbackModels(dispatchId: string): Partial<Record<Sta
   return row ? fallbackModelsFromRow(row) : {};
 }
 
-interface StoredAbTest { stage: "implementation"; row: "first" | "second"; issueId: string; reason?: "no-second-row" }
+interface StoredAbTest { stage: AbTestStageName; row: "first" | "second"; issueId: string; reason?: "no-second-row" }
 
-export function loadStoredAbTest(dispatchId: string): (Omit<StoredAbTest, "stage"> & { projectKey: string; chosen: number }) | undefined {
+export function loadStoredAbTest(dispatchId: string): (StoredAbTest & { projectKey: string; chosen: number }) | undefined {
   const row = readSnapshotRow(dispatchId);
   if (!row) return undefined;
   try {
     const parsed = JSON.parse(row.resolved_config_json);
     const abTest = parsed.abTest;
-    if (abTest?.stage !== "implementation" || !["first", "second"].includes(abTest.row) || typeof abTest.issueId !== "string") return undefined;
-    return { row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key, chosen: parsed.selection?.implementation?.chosen ?? 0 };
+    // Records written before the stage became a value carry `implementation`.
+    const stage: AbTestStageName = isAbTestStage(abTest?.stage) ? abTest.stage : "implementation";
+    if (!["first", "second"].includes(abTest?.row) || typeof abTest.issueId !== "string") return undefined;
+    return { stage, row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key, chosen: parsed.selection?.[stage]?.chosen ?? 0 };
   } catch { return undefined; }
 }
 
@@ -303,22 +307,25 @@ function resolutionFailure(err: unknown): ConfigurationErrorCode {
 }
 
 function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, candidate?: StageAgentConfigurationV1): Resolved {
-  let abTest: StoredAbTest | undefined = request.abTest
-    ? { stage: "implementation", ...request.abTest } : undefined;
+  // An issue model set for the stage under test means no row, even if a caller passes one.
+  let abTest: StoredAbTest | undefined = request.abTest && request.issueModels?.[request.abTest.stage] === undefined
+    ? { ...request.abTest } : undefined;
   let projection;
   try {
     if (abTest?.row === "second" && !candidate) {
       let usable = false;
       try {
+        const stage = abTest.stage;
         projection = resolveProjectStageConfig(request.projectKey, request.remainingJobMs,
-          entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null, "second");
+          entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null,
+          "second", stage);
         if (projection.resolution.mode === "configured") {
           const resolution = projection.resolution;
-          const chosen = resolution.stages.implementation;
-          const first = resolution.accountEntries?.implementation?.[0];
-          const profile = resolution.profiles.implementation;
+          const chosen = resolution.stages[stage];
+          const first = resolution.accountEntries?.[stage]?.[0];
+          const profile = resolution.profiles[stage];
           // Managed dispatch cannot launch profiles that require an account reservation.
-          if (resolution.selection.implementation?.chosen === 1 && !reservesModelAccount(profile.authMode) && first && (chosen.model !== first.model || chosen.provider !== getAccountProfile(first.accountProfileId)?.provider)) {
+          if (resolution.selection[stage]?.chosen === 1 && !reservesModelAccount(profile.authMode) && first && (chosen.model !== first.model || chosen.provider !== getAccountProfile(first.accountProfileId)?.provider)) {
             const credential = { profileId: profile.id, revision: profile.revision, provider: profile.provider, authMode: profile.authMode };
             const result = resolveModelCredential(credential, deps.credentials);
             usable = result.ok;
@@ -333,8 +340,8 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
       }
     }
     projection ??= candidate
-      ? resolveCandidateProjectStageConfig(request.projectKey, candidate, request.remainingJobMs, entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null)
-      : resolveProjectStageConfig(request.projectKey, request.remainingJobMs, entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null);
+      ? resolveCandidateProjectStageConfig(request.projectKey, candidate, request.remainingJobMs, entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null, abTest?.stage)
+      : resolveProjectStageConfig(request.projectKey, request.remainingJobMs, entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null, undefined, abTest?.stage);
   } catch (err) {
     return { kind: "error", code: resolutionFailure(err) };
   }

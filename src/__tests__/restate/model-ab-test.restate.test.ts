@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { assignModelAbTestRow, modelAbTest, type ModelAbTestRow } from "../../restate/model-ab-test.js";
+import { getDb } from "../../dedup.js";
+import { initMappingsTable } from "../../config.js";
+import { initKeyBindingsTable } from "../../key-bindings.js";
+import * as profiles from "../../agent-config-store.js";
+import { acquire, releaseByDispatchId } from "../../dispatch-admission.js";
+import { prepareManagedDispatch } from "../../managed-dispatch-auth.js";
+import { getModelAuthRuntime, __resetModelAuthRuntimeForTests } from "../../model-auth-runtime.js";
 import { VARIANTS, callObject, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
 
 describe("ModelAbTest project assignments", () => {
@@ -58,5 +65,86 @@ describe("ModelAbTest project assignments", () => {
       expect(requests).toHaveLength(2);
       expect(requests.every(url => url.startsWith(`${deps.baseUrl}/ModelAbTest/`))).toBe(true);
     });
+  });
+});
+
+describe("dispatch assigns the stage under test through the real ModelAbTest", () => {
+  let environment: RestateEnvironment;
+  beforeAll(async () => { environment = (await startVariants([modelAbTest])).get("strict")!; }, 60_000);
+  afterAll(async () => { await environment?.stop(); });
+
+  function stored(dispatchId: string) {
+    const row = getDb().prepare("SELECT resolved_config_json FROM run_agent_config_snapshots WHERE dispatch_id = ?")
+      .get(dispatchId) as { resolved_config_json: string } | undefined;
+    if (!row) throw new Error(`no stored record for ${dispatchId}`);
+    return JSON.parse(row.resolved_config_json);
+  }
+
+  /** A real managed dispatch with only the external transport seams replaced. */
+  async function dispatch(project: string, dispatchId: string, kind: "planning" | "implementation", issueId = `issue-${dispatchId}`) {
+    expect(acquire({
+      dispatchId, mappingKey: project, backend: "github-actions", cap: 10,
+      lifecycleOwner: { kind: "legacy" }, kind,
+      scope: { kind: "issue", issueScope: project, issueId },
+    }).ok).toBe(true);
+    __resetModelAuthRuntimeForTests();
+    const runtime = getModelAuthRuntime({ githubAppId: "1", githubAppPrivateKey: "synthetic", sessionImage: "synthetic" });
+    runtime.assignModelAbTestRow = (projectKey, issueId) => assignModelAbTestRow(projectKey, issueId, { baseUrl: environment.baseUrl() });
+    runtime.preparationDeps = () => ({
+      ownership: runtime.ownership,
+      credentials: { ...runtime.credentials, resolveProtectedSecret: ref => ref.startsWith("model-account:ab-p") ? "synthetic-ab-key" : null },
+      readDefaultBranchWorkflows: async (_repository, paths) => Object.fromEntries(paths.map(path =>
+        [path, path === ".github/workflows/claude-implement.yml" ? [
+          "# ai-implement-capability: stage-agent-config-v1",
+          "# ai-implement-capability: stage-agent-launch-context-v1",
+        ].join("\n") : null])),
+      checkRunnerCapability: async () => true,
+    });
+    return prepareManagedDispatch({ dispatchId, projectKey: project, backend: "local-docker", owner: "acme", repo: "app",
+      workflowFile: "claude-implement.yml" }, runtime);
+  }
+
+  it("gives two planning issues rows first and second, then leaves implementation alone", async () => {
+    const store = profiles;
+    getDb();
+    initMappingsTable();
+    initKeyBindingsTable();
+    store.saveAccountProfileRevision({ profileId: "ab-p1", identity: "P1", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:ab-p1" } });
+    store.saveAccountProfileRevision({ profileId: "ab-p2", identity: "P2", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:ab-p2" } });
+    const planning = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "ab-p1", model: "first-model" }, { accountProfileId: "ab-p2", model: "second-model" },
+    ] };
+    store.setOrchestratorDefaults({ version: 1, mode: "configured", stages: {
+      planning,
+      implementation: { ...planning, accounts: [{ accountProfileId: "ab-p1", model: "impl-first" }, { accountProfileId: "ab-p2", model: "impl-second" }] },
+      review: planning,
+    } });
+    const project = `ab-${randomUUID()}`;
+    store.setProjectConfigured(project, true);
+    store.setProjectStageConfig(project, { version: 1, mode: "configured", stages: { planning: { abTest: true } } });
+
+    const first = await dispatch(project, "plan-1", "planning");
+    const second = await dispatch(project, "plan-2", "planning");
+    if (first.kind !== "launch" || second.kind !== "launch") throw new Error("expected managed planning launches");
+    expect(stored("plan-1").abTest).toMatchObject({ stage: "planning", row: "first" });
+    expect(stored("plan-2").abTest).toMatchObject({ stage: "planning", row: "second" });
+    expect(second.snapshot.stages.planning).toMatchObject({ accountProfileId: "ab-p2", model: "second-model" });
+    expect(stored("plan-2").selection.planning.chosen).toBe(1);
+    expect(second.snapshot.stages.planning.agent).toBe(first.snapshot.stages.planning.agent);
+    expect(second.snapshot.stages.planning.invocationTimeoutMs).toBe(first.snapshot.stages.planning.invocationTimeoutMs);
+    expect(second.snapshot.sources.planning).toEqual(first.snapshot.sources.planning);
+
+    // The same tracker issues now dispatch implementation, which must not ask for a row.
+    expect(releaseByDispatchId("plan-1", "finalized").status).toBe("released");
+    expect(releaseByDispatchId("plan-2", "finalized").status).toBe("released");
+    const impl1 = await dispatch(project, "impl-1", "implementation", "issue-plan-1");
+    const impl2 = await dispatch(project, "impl-2", "implementation", "issue-plan-2");
+    if (impl1.kind !== "launch" || impl2.kind !== "launch") throw new Error("expected managed implementation launches");
+    expect(stored("impl-1")).not.toHaveProperty("abTest");
+    expect(stored("impl-2")).not.toHaveProperty("abTest");
+    expect(impl1.snapshot.stages.implementation).toMatchObject({ accountProfileId: "ab-p1", model: "impl-first" });
+    expect(impl2.snapshot.stages.implementation).toMatchObject({ accountProfileId: "ab-p1", model: "impl-first" });
+    expect(stored("impl-1").selection.implementation ?? { chosen: 0 }).toMatchObject({ chosen: 0 });
+    expect(stored("impl-2").selection.implementation ?? { chosen: 0 }).toMatchObject({ chosen: 0 });
   });
 });

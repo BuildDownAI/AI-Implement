@@ -903,3 +903,46 @@ it("rebases second-row indexes and bypasses mandatory project accounts only in i
   expect(resolveStageAgentConfig({ ...input, abTestRow: "first" })).toEqual(baseline);
   expect(resolveStageAgentConfig({ ...input, abTestRow: undefined })).toEqual(baseline);
 });
+
+describe("stage-under-test resolution", () => {
+  const configWith = (stage: "planning" | "implementation"): StageAgentConfigurationV1 => ({
+    version: 1, mode: "configured", stages: { [stage]: { abTest: true } },
+  });
+  const secondAccounts = (stage: "planning" | "implementation") => {
+    const defaults = structuredClone(orchestratorDefaults);
+    defaults.stages![stage] = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: stage === "planning" ? "claude-api" : "openai-api", model: "first" },
+      { accountProfileId: stage === "planning" ? "claude-bedrock" : "openai-subscription", model: "second" },
+      { accountProfileId: "claude-subscription", model: "third" },
+    ] };
+    return defaults;
+  };
+
+  it.each(["planning", "implementation"] as const)("applies row 2 and its indexes only to %s", stage => {
+    const input = { orchestratorDefaults: secondAccounts(stage), accountProfiles, projectConfig: configWith(stage) };
+    const baseline = resolveStageAgentConfig(input);
+    const result = resolveStageAgentConfig({ ...input, abTestRow: "second" });
+    if (result.mode !== "configured" || baseline.mode !== "configured") throw new Error("expected configured");
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    const others = (["planning", "implementation"] as const).filter(s => s !== stage);
+    for (const other of others) expect(result.stages[other]).toEqual(baseline.stages[other]);
+    expect(result.stages.review).toEqual(baseline.stages.review);
+    expect(resolveStageAgentConfig({ ...input, abTestRow: "first" })).toEqual(baseline);
+    expect(resolveStageAgentConfig({ ...input, abTestRow: undefined })).toEqual(baseline);
+  });
+
+  it("applies a planning named fallback account only while planning is under test", () => {
+    const defaults = secondAccounts("planning");
+    defaults.stages!.planning = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "claude-api", model: "first" },
+      { accountProfileId: "claude-subscription", model: "third" },
+    ] };
+    const project = { version: 1 as const, mode: "configured" as const, stages: {
+      planning: { fallbackAccountProfileId: "claude-bedrock", fallbackModel: "named" },
+    } };
+    const notUnderTest = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig: project, accountProfiles });
+    if (notUnderTest.mode !== "configured") throw new Error("expected configured");
+    expect(notUnderTest.accountEntries!.planning!.map(entry => entry.accountProfileId)).toEqual(["claude-api", "claude-subscription"]);
+    expect(notUnderTest.fallbackModels).toEqual({});
+  });
+});

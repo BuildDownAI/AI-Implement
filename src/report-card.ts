@@ -723,7 +723,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   for (const job of dispatches) {
     if (!job.dispatch_id) continue;
     const stored = loadStoredAbTest(job.dispatch_id);
-    if (!stored) continue;
+    if (!stored || stored.stage !== "implementation") continue;
     let project = projects.get(stored.projectKey);
     if (!project) { project = { first: [], second: [] }; projects.set(stored.projectKey, project); }
     const selection = loadStoredSnapshot(job.dispatch_id)?.stages.implementation ?? null;
