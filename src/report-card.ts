@@ -3,6 +3,7 @@ import { estimateCallCostUsd, type ModelPriceRates } from "./model-price-estimat
 import { cut, toInvocation } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
+import { findLinkByPr } from "./pr-links.js";
 
 // ---- Types ----
 
@@ -731,6 +732,17 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     const selection = loadStoredSnapshot(job.dispatch_id)?.stages[stored.stage] ?? null;
     project.rows[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
   }
+  // Review-fix dispatches use synthetic issue IDs. Their admission scope retains
+  // the PR identity even after completion, so resolve it through the tracker link.
+  const issueIdForJob = (job: FleetDispatchRow): string => {
+    if (!job.dispatch_id) return job.issue_id;
+    const stored = loadStoredAbTest(job.dispatch_id);
+    if (stored) return stored.issueId;
+    const scope = readAdmission(job.dispatch_id)?.scope;
+    return (scope?.kind === "pr"
+      ? findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId
+      : undefined) ?? job.issue_id;
+  };
   const abTest = Array.from(projects.values(), ({ projectKey, stage, rows: project }) => {
     const stageCalls = (id: string) => (callsByDispatch.get(id) ?? []).filter(call => call.stage === stage);
     const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
@@ -741,7 +753,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       const stageJobs = eligibleRows.map(row => row.job);
       const issueIds = new Set(eligibleRows.map(row => row.issueId));
       const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job =>
-        job.phase !== "planning" && issueIds.has((job.dispatch_id && loadStoredAbTest(job.dispatch_id)?.issueId) || job.issue_id));
+        job.phase !== "planning" && issueIds.has(issueIdForJob(job)));
       const completed = stageJobs.filter(job => job.completed_at !== null);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
       const ids = new Set(stageJobs.map(job => job.dispatch_id));

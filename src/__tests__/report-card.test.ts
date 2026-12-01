@@ -1317,6 +1317,36 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("includes PR-scoped review-fix outcomes without implementation A/B metadata", async () => {
+    const admission = await import("../dispatch-admission.js");
+    const links = await import("../pr-links.js");
+    const db = dedup.getDb();
+    const plan = insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "tracker-id" });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "tracker-id", stage: "planning" });
+    db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(plan);
+    for (const [n, linked] of [[1, true], [2, true], [3, false]] as const) {
+      const dispatchId = `attempt-${n}`;
+      links.linkPullRequest({ repository: "acme/repo", number: n, url: `https://github.com/acme/repo/pull/${n}`,
+        role: "implementation", source: "result", issue: { trackerKind: "linear", mappingKey: "project",
+          trackerIssueId: linked ? "tracker-id" : "other-issue", identifier: null, title: null, url: null } });
+      expect(admission.acquire({ dispatchId, mappingKey: "project", kind: "gap-fill", backend: "local-docker",
+        scope: { kind: "pr", issueId: `pr-${n}`, installationId: "1", repository: "acme/repo", prNumber: n },
+        lifecycleOwner: { kind: "restate", attemptId: dispatchId }, cap: 5 }).ok).toBe(true);
+      const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: `review-fix:${dispatchId}`,
+        phase: "gap-analysis", status: n === 1 ? "completed" : "timed_out" });
+      storeSnapshot(dispatchId, "implementer");
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(n * 100, job);
+      insertFeedbackLoopStep(job, { approved: n === 1, iterations: n, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: n === 1 }] });
+      admission.releaseByDispatchId(dispatchId, "finalized");
+    }
+    expect(rc.getFleetReport().abTest[0]).toMatchObject({ stage: "planning", first: {
+      issues: 1, movedIssues: 0, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
+      oneShotPct: 0.5, avgPasses: 1.5, avgDurationMs: 150, stoppedJobs: 1,
+      stageJobs: 1, stageAvgDurationMs: 50, tokensIn: null, costUsd: null,
+    } });
+  });
+
   it("compares planning cohorts using implementation outcomes and planning usage", () => {
     const db = dedup.getDb();
     const call = db.prepare(`INSERT INTO model_invocation_attribution
