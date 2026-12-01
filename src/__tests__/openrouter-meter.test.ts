@@ -237,7 +237,7 @@ describe("startOpenRouterMeter", () => {
     expect(logs).toEqual([]);
   });
 
-  it("rejects malformed oversized atoms and non-JSON whitespace without altering bytes", async () => {
+  it("rejects malformed JSON and non-JSON whitespace without altering bytes", async () => {
     const bodies = [
       `{"id":"gen-oversized","output":1${"2".repeat(2048)}x,"usage":{"cost":"0.99"}}`,
       `{"id":"gen-nbsp",\u00a0"usage":{"cost":"0.55"}}`,
