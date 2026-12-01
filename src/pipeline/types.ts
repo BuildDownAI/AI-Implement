@@ -469,6 +469,31 @@ export function sanitizeInvocationRecords(value: unknown): { valid: InvocationRe
   return { valid, dropped };
 }
 
+/** OpenRouter call identities for one invocation, in runner order. */
+export interface OpenRouterGenerations {
+  invocationId: string;
+  generationIds: string[];
+}
+
+/** Strict, bounded result projection. Rejected entries are counted, never echoed. */
+export function sanitizeOpenRouterGenerations(value: unknown): { valid: OpenRouterGenerations[]; dropped: number } {
+  if (!Array.isArray(value)) return { valid: [], dropped: value === undefined || value === null ? 0 : 1 };
+  const valid: OpenRouterGenerations[] = [];
+  let dropped = 0;
+  for (const entry of value) {
+    if (valid.length >= 200 || !attrRecord(entry)
+      || !onlyKeys(entry, ["invocationId", "generationIds"]) || !attrId(entry.invocationId)
+      || !Array.isArray(entry.generationIds) || entry.generationIds.length === 0
+      || entry.generationIds.length > 1000
+      || !entry.generationIds.every((id: unknown) => typeof id === "string" && /^gen-[0-9A-Za-z-]+$/.test(id))) {
+      dropped++;
+      continue;
+    }
+    valid.push({ invocationId: entry.invocationId, generationIds: [...entry.generationIds] });
+  }
+  return { valid, dropped };
+}
+
 const COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**
