@@ -36,6 +36,7 @@ beforeEach(async () => {
 // ---- Helpers ----
 
 function insertDispatch(opts: {
+  teamKey?: string;
   issueId?: string;
   issueIdentifier?: string;
   repo?: string;
@@ -51,10 +52,11 @@ function insertDispatch(opts: {
   const result = db
     .prepare(
       `INSERT INTO dispatch_log
-         (issue_id, issue_identifier, repo, dispatched_at, phase, status, conclusion, pr_url, dispatch_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (team_key, issue_id, issue_identifier, repo, dispatched_at, phase, status, conclusion, pr_url, dispatch_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
+      opts.teamKey ?? "project",
       opts.issueId ?? "issue-default",
       opts.issueIdentifier ?? null,
       opts.repo ?? null,
@@ -1372,6 +1374,31 @@ describe("fleet A/B comparison", () => {
       oneShotPct: 0.5, avgPasses: 1.5, avgDurationMs: 150, stoppedJobs: 1,
       stageJobs: 1, stageAvgDurationMs: 50, tokensIn: null, costUsd: null,
     } });
+  });
+
+  it("counts only outcomes at or after a qualifying plan in the same mapping and repo", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    for (const [name, offset, teamKey, repo] of [
+      ["before", -1, "project", "acme/repo"],
+      ["boundary", 0, "project", "acme/repo"],
+      ["after", 1, "project", "acme/repo"],
+      ["other-mapping", 2, "other", "acme/repo"],
+      ["other-repo", 3, "project", "other/repo"],
+    ] as const) {
+      const included = name === "boundary" || name === "after";
+      const job = insertDispatch({ repo, teamKey, dispatchId: name, issueId: "shared", dispatchedAt: at + offset,
+        phase: name === "after" ? "review-fix" : "implementation" });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(included ? 100 : 900, job);
+      insertFeedbackLoopStep(job, { approved: included, iterations: included ? 1 : 4, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: included }] });
+    }
+    expect(db.prepare("SELECT dispatched_at FROM dispatch_log ORDER BY id").all()).toEqual(
+      [at, at - 1, at, at + 1, at + 2, at + 3].map(dispatched_at => ({ dispatched_at })));
+    expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ jobs: 2, approvedJobs: 2,
+      approvedPct: 1, oneShotPct: 1, avgPasses: 1, avgDurationMs: 100 });
   });
 
   it("compares planning cohorts using implementation outcomes and planning usage", () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { projectsHtml, projectsScript } from "../pages/projects.js";
-import { AB_TEST_STAGE_NAMES } from "../stage-config.js";
+import { AB_TEST_STAGE_NAMES } from "../../agent-config.js";
 import { componentsCss } from "../components.js";
 import type { RepoMapping } from "../../config.js";
 import { makeMapping } from "../../__tests__/helpers/builders.js";
@@ -686,10 +686,6 @@ describe("projects page review process and trusted review authors", () => {
 });
 
 describe("projects page agents tab", () => {
-  it("serializes the shared eligible-stage list into the page script", () => {
-    expect(projectsScript).toContain(`var AG_AB_TEST_STAGES = ${JSON.stringify(AB_TEST_STAGE_NAMES)};`);
-  });
-
   const defaults = {
     configured: true,
     mode: "configured",
@@ -720,7 +716,7 @@ describe("projects page agents tab", () => {
       const method = init?.method ?? "GET";
       calls.push({ url, method, body: init?.body ? JSON.parse(init.body) : undefined });
       if (url === "/api/mappings/AII/agent-config" && method === "GET") {
-        return { ok: true, status: 200, json: async () => ({ projectKey: "AII", enabled: false, mode: "legacy", stages: {}, ...opts.stored }) };
+        return { ok: true, status: 200, json: async () => ({ projectKey: "AII", enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES, ...opts.stored }) };
       }
       if (url === "/api/agent-defaults") return { ok: true, status: 200, json: async () => opts.defaults ?? defaults };
       if (url === "/api/model-accounts") return { ok: true, status: 200, json: async () => ({ accounts: opts.accounts ?? [account()] }) };

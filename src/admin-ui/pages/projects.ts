@@ -1,5 +1,4 @@
 import { stepperHtml } from "../stepper.js";
-import { AB_TEST_STAGE_NAMES } from "../stage-config.js";
 
 export const projectsHtml = `
 <section data-page="projects" hidden>
@@ -883,7 +882,6 @@ export const projectsScript = `
 
   // ---- Agents tab: mode and inherited stage settings (AII-968) ----
   var AG_STAGES = ['planning', 'implementation', 'review'];
-  var AG_AB_TEST_STAGES = ${JSON.stringify(AB_TEST_STAGE_NAMES)};
   var AG_FIELDS = ['agent', 'provider', 'model', 'fallbackModel', 'fallbackAccountProfileId', 'accountProfileId', 'invocationTimeoutMs'];
   var AG_LABELS = { agent: 'Agent', provider: 'Provider', model: 'Model', fallbackModel: 'Fallback model', fallbackAccountProfileId: 'Fallback account profile', accountProfileId: 'Account profile', invocationTimeoutMs: 'Invocation timeout (ms)' };
   function agFields(stage) {
@@ -917,7 +915,7 @@ export const projectsScript = `
   function agDraft(stage, field) { return agentState.draft[stage][field]; }
 
   function agAbTestStages() {
-    return agentState && Array.isArray(agentState.abTestStages) ? agentState.abTestStages : AG_AB_TEST_STAGES;
+    return agentState && Array.isArray(agentState.abTestStages) ? agentState.abTestStages : [];
   }
 
   function agAbTestStage() {
@@ -1043,7 +1041,7 @@ export const projectsScript = `
   function agBuildState(key, cfg, defaults, accounts) {
     var stored = (cfg && cfg.stages && typeof cfg.stages === 'object') ? cfg.stages : {};
     var defs = (defaults && defaults.stages && typeof defaults.stages === 'object') ? defaults.stages : {};
-    agentState = { key: key, mode: cfg && cfg.mode === 'configured' ? 'configured' : 'legacy', stored: stored, defaults: defs, accounts: Array.isArray(accounts) ? accounts : [], draft: {}, abTest: {}, abTestStages: cfg && Array.isArray(cfg.abTestStages) ? cfg.abTestStages : AG_AB_TEST_STAGES };
+    agentState = { key: key, mode: cfg && cfg.mode === 'configured' ? 'configured' : 'legacy', stored: stored, defaults: defs, accounts: Array.isArray(accounts) ? accounts : [], draft: {}, abTest: {}, abTestStages: cfg && Array.isArray(cfg.abTestStages) ? cfg.abTestStages : [] };
     agAbTestStages().forEach(function (stage) {
       agentState.abTest[stage] = !!(stored[stage] && stored[stage].abTest);
     });

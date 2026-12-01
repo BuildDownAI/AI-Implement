@@ -462,6 +462,7 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
 // ---- getFleetReport helpers ----
 
 interface FleetDispatchRow {
+  team_key: string | null;
   dispatch_id: string | null;
   completed_at: number | null;
   conclusion: string | null;
@@ -657,7 +658,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
 
   const dispatches = db
     .prepare(
-      `SELECT id, issue_id, issue_identifier, repo, dispatched_at, phase, status, dispatch_id, completed_at, conclusion
+      `SELECT id, issue_id, issue_identifier, team_key, repo, dispatched_at, phase, status, dispatch_id, completed_at, conclusion
        FROM dispatch_log
        WHERE dispatched_at >= ?
          AND repo IS NOT NULL
@@ -759,9 +760,18 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         .map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));
       const stageJobs = eligibleRows.map(row => row.job);
-      const issueIds = new Set(eligibleRows.map(row => row.issueId));
-      const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job =>
-        job.phase !== "planning" && issueIds.has(issueIdForJob(job)));
+      // Retained assignments may have planning retries; the first qualifying
+      // dispatch is the earliest plan that can explain a downstream outcome.
+      const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job => {
+        if (job.phase === "planning") return false;
+        const stored = job.dispatch_id ? loadStoredAbTest(job.dispatch_id) : null;
+        const admission = job.dispatch_id ? readAdmission(job.dispatch_id) : null;
+        const owner = stored?.projectKey ?? admission?.mappingKey ?? job.team_key;
+        if (owner !== projectKey) return false;
+        const issueId = issueIdForJob(job);
+        return eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo &&
+          job.dispatched_at >= row.job.dispatched_at);
+      });
       const completed = stageJobs.filter(job => job.completed_at !== null);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
       const ids = new Set(stageJobs.map(job => job.dispatch_id));

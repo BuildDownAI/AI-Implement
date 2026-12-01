@@ -253,7 +253,8 @@ excludes `test-org/%` repos. The response has:
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
   `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match
   `byModel`. For planning entries, result measures come from the implementation
-  jobs of the group's stored issue identities; usage and costs come only from
+  jobs of the group's stored issue identities in the same project mapping and repository,
+  dispatched at or after a qualifying planning dispatch in the report window; usage and costs come only from
   planning calls. For implementation entries, existing values are unchanged.
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; these repeat `jobs` and `avgDurationMs` for

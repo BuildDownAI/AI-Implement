@@ -280,7 +280,7 @@ describe("reports page render", () => {
 
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
   const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
-    stageJobs: 3, stageAvgDurationMs: 100, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
+    stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
     avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null, tokensIn: 10, tokensOut: 2 };
   const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", stage: "planning", first: group, second: group }] };
   const { win, doc } = mountPage(report);
@@ -290,12 +290,15 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toBe("<project> — planning");
   expect(doc.querySelector("#reports-ab-test-body p")!.textContent).toContain("implementation results of the issues of each group");
   const headers = doc.querySelectorAll('#reports-ab-test thead th');
-  expect(headers).toHaveLength(16);
+  expect(headers).toHaveLength(18);
+  expect(Array.from(headers).slice(0, 2).map(cell => cell.textContent)).toEqual(['Stage jobs', 'Stage avg duration (ms)']);
+  expect(doc.querySelector('#reports-ab-test-body th')!.getAttribute('colspan')).toBe('18');
   expect(Array.from(headers, cell => cell.textContent)).not.toContain('Estimated cost (USD)');
   for (const row of rows) {
     const cells = row.querySelectorAll('td');
-    expect(cells).toHaveLength(16);
-    expect(Array.from(cells).slice(13).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
+    expect(cells).toHaveLength(18);
+    expect(Array.from(cells).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '42']);
+    expect(Array.from(cells).slice(15).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
   }
   expect(rows[0]!.textContent).toContain('<project>first<provider><model>41');
   expect(rows[1]!.textContent).toContain('<project>second');
