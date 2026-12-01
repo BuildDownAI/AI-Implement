@@ -50,8 +50,17 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     };
     case "set_project_stage": return { teamKey: "BDS", stage: "implementation" };
     case "set_kg_graph_source": return { source: "sidecar" };
+    case "deliver_github_webhook": return { event: "pull_request", deliveryId: "grant-test-delivery", payload: {} };
     default: return fallback;
   }
+}
+
+// The refusal a caller without authority gets for `name`. Most admin tools require the
+// admin role; `deliver_github_webhook` is grant-only, so its message names the grant.
+function forbiddenText(name: string): string {
+  return name === "deliver_github_webhook"
+    ? "forbidden: deliver_github_webhook requires the webhooks grant"
+    : `forbidden: ${name} requires the admin role`;
 }
 
 // A second service, built with tool(), whose only handler throws — proves the wrapper's
@@ -408,7 +417,7 @@ describe("orchestratorTools (Restate)", () => {
         caller: serviceCaller({ grants: ["deploy"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
-      expect(result.content?.[0]?.text).toBe(`forbidden: ${name} requires the admin role`);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
     }
   });
 
@@ -432,7 +441,36 @@ describe("orchestratorTools (Restate)", () => {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
-      expect(result.content?.[0]?.text).toBe(`forbidden: ${name} requires the admin role`);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("the webhooks grant reaches only deliver_github_webhook (%s)", async (label) => {
+    const env = environments.get(label)!;
+    // Bootstrap discovery with a harmless read, then select from the actual registry.
+    await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", { caller: SYSTEM, args: {} });
+    const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
+    expect(response.ok).toBe(true);
+    const { handlers } = await response.json() as { handlers: Array<{ name: string; metadata?: Record<string, string> }> };
+    const admins = handlers.filter((handler) => handler.metadata?.["mcp.role"] === "admin");
+    expect(admins.length).toBeGreaterThan(0);
+    const args = { action: "cancel", attemptId: "test-attempt", pipeline: "kg-refresh",
+      backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
+      paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
+    // The one admin tool the webhooks grant reaches; assert it reached the handler body
+    // (GITHUB_TOKEN_SOURCE is unset here, so the handler answers its terminal status).
+    const delivered = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", {
+      caller: serviceCaller({ grants: ["webhooks"] }), args: adminToolArgs("deliver_github_webhook", args),
+    });
+    expect(delivered.isError, "deliver_github_webhook").not.toBe(true);
+    expect(JSON.parse(delivered.content?.[0]?.text as string)).toEqual({ status: "not in builddown mode" });
+    // Every other admin tool refuses the webhooks grant with its normal refusal text.
+    for (const { name } of admins.filter((handler) => handler.name !== "deliver_github_webhook")) {
+      const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
+        caller: serviceCaller({ grants: ["webhooks"] }), args: adminToolArgs(name, args),
+      });
+      expect(result.isError, name).toBe(true);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
     }
   });
 
