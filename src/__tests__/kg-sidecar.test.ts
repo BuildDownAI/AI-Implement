@@ -922,6 +922,37 @@ describe("stored graph configuration", () => {
     expect(module.isRemoteKgStore(kgDir)).toBe(true);
   });
 
+  it.each([undefined, "sidecar"] as const)(
+    "the marker image sets KG_BACKEND=stardog_run when the stored-value read throws (inherited backend %s)",
+    async (inheritedBackend) => {
+      const { modules: { kg, sidecar: module } } = await storedFixture();
+      const kgDir = makeKgDir();
+      touch(join(kgDir, ".base-only"));
+      kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token-sentinel" });
+      vi.stubEnv("KG_BACKEND", inheritedBackend);
+      vi.stubEnv("KG_STARDOG_DB", "inherited-db");
+      vi.stubEnv("KG_STARDOG_RUN_TOKEN", "inherited-token");
+      writeScript(join(kgDir, "start.sh"), "sleep 60");
+      // The pre-spawn stored-value check in start() succeeds; only the child-env read faults.
+      vi.spyOn(kg, "stardogChildEnv").mockImplementation(() => { throw new Error("stored values unreadable"); });
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      let env: NodeJS.ProcessEnv | undefined;
+      const sidecar = new module.KgSidecar({ kgDir }, {
+        httpGet: async () => true,
+        spawn: (cmd, args, opts) => {
+          env = (opts as { env: NodeJS.ProcessEnv }).env;
+          return testSpawn(cmd, args, opts);
+        },
+      });
+      try {
+        await sidecar.start();
+        expect(env?.KG_BACKEND).toBe("stardog_run");
+        expect(env?.KG_STARDOG_DB).toBe("inherited-db");
+        expect(env?.KG_STARDOG_RUN_TOKEN).toBe("inherited-token");
+      } finally { await sidecar.stop(); }
+    },
+  );
+
   it("a stored stardog_run row does not select the remote store without the marker", async () => {
     const { modules: { kg, sidecar: module } } = await storedFixture();
     const kgDir = makeKgDir();

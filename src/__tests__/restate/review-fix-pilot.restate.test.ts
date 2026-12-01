@@ -1085,8 +1085,8 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       .get(attemptId) as { released_at: number | null };
     expect(active.released_at).toBeNull();
     expect(fixture.dispatchCalls).toBe(1);
-    // The last unnamed run before each sleep is ctx.date.now(). Its recorded
-    // value selects the phase; appended_at can lag across either boundary.
+    // The last unnamed run before each sleep is ctx.date.now(); its recorded
+    // value selects the phase for the SDK-clock lower bound.
     const journal = entries.map((entry) => ({
       entry,
       value: JSON.parse(String(entry.entry_json)) as any,
@@ -1101,14 +1101,19 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       }
       if (entry.entry_type !== "Command: Sleep") continue;
       expect(typeof now).toBe("number");
-      const boundary = now! >= prepared.deadlineAt ? graceBoundary : prepared.deadlineAt;
       const delay = reviewFixAttemptWaitDelay(
         now!, prepared.deadlineAt, graceBoundary, 1_000, SHORT_POST_DEADLINE_RECONCILE_MS,
       );
-      // Scheduling/append may be late without changing the requested delay.
-      const scheduledAt = Date.parse(String(entry.appended_at));
       expect(value.Command.Sleep.wake_up_time).toBeGreaterThanOrEqual(now! + delay);
-      expect(value.Command.Sleep.wake_up_time).toBeLessThanOrEqual(Math.max(boundary, scheduledAt) + delay);
+    }
+    // Structure, not a clock: each consecutive pair of reconcile runs is separated
+    // by exactly one sleep, so a fault that drops the loop's wait fails here.
+    const reconcileAt = journal.flatMap(({ value }, index) =>
+      typeof value.Command?.Run?.name === "string" && /^reconcile-\d+$/.test(value.Command.Run.name) ? [index] : []);
+    for (let i = 1; i < reconcileAt.length; i++) {
+      const sleeps = journal.slice(reconcileAt[i - 1] + 1, reconcileAt[i])
+        .filter(({ entry }) => entry.entry_type === "Command: Sleep");
+      expect(sleeps).toHaveLength(1);
     }
     const lookups = fixture.lookupTimes.length;
     await settle(SHORT_POST_DEADLINE_RECONCILE_MS + 200);
