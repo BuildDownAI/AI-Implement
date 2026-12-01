@@ -348,9 +348,10 @@ Every fake that a workflow test adds for a projection (`recordDispatchRow`, `rec
 
 ## Timing rules
 
-Four flakes cost gap-fill rounds (a base URL captured before a restart, a scenario that outran a shortened
+Five flakes cost gap-fill rounds (a base URL captured before a restart, a scenario that outran a shortened
 wall-clock window, a `sys_invocation` read before a scheduled send was visible, a scenario that raced a deadline it
-did not test). Scenarios follow five rules, and
+did not test, and the uncertain launch with an empty reconcile search that counted timer ticks inside its grace
+window). Scenarios follow five rules, and
 `src/__tests__/restate-test-hygiene.test.ts` (default suite) fails on the patterns that break them in every
 `*.restate.test.ts` file.
 
@@ -378,7 +379,8 @@ did not test). Scenarios follow five rules, and
 
 2. **A scenario never depends on wall-clock speed.** A shortened window is passed through the deps and asserted on the
    recorded delay, and a loop inside a window must be O(1) calls or concurrent (`Promise.all`), as Q5 in
-   `kg-repo.restate.test.ts` does for its enqueues.
+   `kg-repo.restate.test.ts` does for its enqueues. A count of timer ticks inside a real window is a dependence on
+   speed; prove the cadence with a unit test of the delay arithmetic.
 
    ```ts
    await Promise.all(Array.from({ length: MAX_TRACKED_PRS }, (_, i) => enqueue(env.baseUrl(), slug, i + 2, `br${i + 2}`)));
