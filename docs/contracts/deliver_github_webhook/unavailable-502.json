@@ -1,0 +1,30 @@
+{
+  "request": {
+    "args": {
+      "event": "pull_request",
+      "deliveryId": "cp-delivery-kg",
+      "payload": {
+        "action": "opened",
+        "repository": {
+          "full_name": "acme/kg"
+        },
+        "pull_request": {
+          "number": 7,
+          "head": {
+            "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "ref": "kg-upstream/merge"
+          }
+        }
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"status\":\"unavailable\"}"
+      }
+    ]
+  }
+}

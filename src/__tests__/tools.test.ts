@@ -2963,10 +2963,10 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('role: "admin"') && !options.includes('operation: "read"')).length;
-    expect(writes).toBe(21);
-    expect(RESTATE_WRITE_TOOL_NAMES.size).toBe(20);
-    expect(docs).toContain("twenty-one declared write handlers");
-    expect(docs).toContain("twenty are in `RESTATE_WRITE_TOOL_NAMES`");
+    expect(writes).toBe(22);
+    expect(RESTATE_WRITE_TOOL_NAMES.size).toBe(21);
+    expect(docs).toContain("twenty-two declared write handlers");
+    expect(docs).toContain("twenty-one are in `RESTATE_WRITE_TOOL_NAMES`");
   });
 });
 

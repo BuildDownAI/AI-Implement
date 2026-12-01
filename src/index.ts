@@ -106,7 +106,7 @@ import { getMachine, listMachines, updateMachine, generateSessionToken, generate
 import { reconcileRestateMachine, reconcileRestateLocalContainers, isDurableRunnerMachine, safeDestroyMachine, sweepOrphanedMachines } from "./reaper.js";
 import type { ReaperHelpers } from "./reaper.js";
 import { getRunnerMode, initSettingsTable, resolveExecutionBackend, resolveRunnerCallbackBaseUrl, checkForcedPathEligibility, type ExecutionBackend } from "./runner-mode.js";
-import { handleGitHubWebhook, type KgPrCheckConfig } from "./webhook.js";
+import { handleGitHubWebhook, type GitHubEventDependencies, type KgPrCheckConfig } from "./webhook.js";
 import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
@@ -183,6 +183,7 @@ import { createImplementationAdmissionTerminationHook, createImplementationRunIn
 import { createProductionPlanningRunServices, PLANNING_CONTEXT_BRANCH_KEY, PLANNING_CONTEXT_FIELD_VALUE_KEY } from "./restate/planning-run-production.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "./restate/planning-run-client.js";
 import { setKgRefreshToolDeps, setKgGraphSourceToolDeps, STARDOG_TEST_PAUSE_MS, type KgGraphSourceToolDeps } from "./restate/tools.js";
+import { setGithubWebhookToolDeps } from "./restate/tools.js";
 import { createStardogClient } from "./stardog-client.js";
 import { isRemoteKgStore, KG_DIR } from "./kg-sidecar.js";
 import { setKgGraphSource, type KgGraphSource } from "./kg-graph-source.js";
@@ -4449,6 +4450,27 @@ export function startServer(
     dryRunOutcomes: kgRefreshIngressClient,
   });
   migrateLegacyDryRunOutcomes();
+  // One source for the HTTP webhook route and the control-plane `deliver_github_webhook` tool:
+  // a forwarded event and a direct webhook must reach `dispatchGitHubEvent` with the same values.
+  const githubWebhookDeps = (): GitHubEventDependencies => ({
+    appId: config.githubAppId,
+    privateKey: config.githubAppPrivateKey,
+    selfDeploy: config.selfDeployTarget ?? undefined,
+    kgPrCheck: getBootKgRefreshSource()?.mode === "base" ? undefined : {
+      kgSourceRepo: config.kgSourceRepo,
+      kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+      githubAppId: config.githubAppId,
+      githubAppPrivateKey: config.githubAppPrivateKey,
+      enqueueDryRun: makeKgDryRunEnqueue(config.kgSourceRepo, kgRefreshIngressClient, restateCanServe),
+      forgetKgPr: (repo, prNumber) => kgRefresh.forgetPr(repo, prNumber),
+    },
+    onReviewFixPrClosed: async (repository, prNumber) => {
+      await queueReviewFixCancellationForClosedPr(repository, prNumber, reviewFixIngressClient);
+    },
+    reviewFixIngress: reviewFixIngressClient,
+    claudeReviewStart: { send: claudeReviewClient.send },
+  });
+  setGithubWebhookToolDeps(githubWebhookDeps());
   const modelAuthRoutes = createModelAuthRoutes({
     runtime: getModelAuthRuntime(config),
     onFly: config.flyOrchestratorApp !== null,
@@ -4703,14 +4725,8 @@ export function startServer(
         res.end(JSON.stringify({ error: "Webhook endpoint not configured: GITHUB_WEBHOOK_SECRET is not set" }));
         return;
       }
-      handleGitHubWebhook(req, res, config.githubWebhookSecret, config.githubAppId, config.githubAppPrivateKey, config.selfDeployTarget ?? undefined, getBootKgRefreshSource()?.mode === "base" ? undefined : {
-        kgSourceRepo: config.kgSourceRepo,
-        kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
-        githubAppId: config.githubAppId,
-        githubAppPrivateKey: config.githubAppPrivateKey,
-        enqueueDryRun: makeKgDryRunEnqueue(config.kgSourceRepo, kgRefreshIngressClient, restateCanServe),
-        forgetKgPr: (repo, prNumber) => kgRefresh.forgetPr(repo, prNumber),
-      }, async (repository, prNumber) => { await queueReviewFixCancellationForClosedPr(repository, prNumber, reviewFixIngressClient); }, reviewFixIngressClient, { send: claudeReviewClient.send }).catch((err) => {
+      const deps = githubWebhookDeps();
+      handleGitHubWebhook(req, res, config.githubWebhookSecret, deps.appId, deps.privateKey, deps.selfDeploy, deps.kgPrCheck, deps.onReviewFixPrClosed, deps.reviewFixIngress, deps.claudeReviewStart).catch((err) => {
         console.error("[webhook] Unhandled error:", err);
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "application/json" });
