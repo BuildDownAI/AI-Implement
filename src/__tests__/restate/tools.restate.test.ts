@@ -1209,7 +1209,7 @@ describe("orchestratorTools (Restate)", () => {
     expect(replayOutsideCounter).toBeGreaterThan(1);
   });
 
-  it.each(VARIANTS.map(([label]) => label))("checks OpenRouter costs with a secret-free journal and admin discovery (%s)", async label => {
+  it.each(VARIANTS.map(([label]) => label))("checks a slow multi-invocation OpenRouter batch with a secret-free journal and admin discovery (%s)", async label => {
     const env = environments.get(label)!;
     const key = "SENTINEL-RESTATE-OPENROUTER-KEY";
     const body = "SENTINEL-RESTATE-OPENROUTER-BODY";
@@ -1220,9 +1220,16 @@ describe("orchestratorTools (Restate)", () => {
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', ?, 1, 'claude', 'openrouter', 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`)
       .run(dispatchId, dispatchId, dispatchId, JSON.stringify({ costUsd: 0.3, openrouterGenerations: ["gen-1", "gen-2"] }));
+    for (let i = 0; i < 6; i++) {
+      dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, ?, 'implementation', ?, 1, 'claude', 'openrouter', 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`)
+        .run(`${dispatchId}-${i}`, dispatchId, dispatchId, JSON.stringify({ costUsd: 0.1, openrouterGenerations: ["gen-1"] }));
+    }
     const credentials = createModelAuthRuntime({ config: { githubAppId: "", githubAppPrivateKey: "", sessionImage: "" } }).credentials;
     credentials.resolveProtectedSecret = () => key;
-    const fake = fakeFetch({ "GET /api/v1/generation": ({ url, headers }) => {
+    const fake = fakeFetch({ "GET /api/v1/generation": async ({ url, headers }) => {
+      await new Promise(resolve => setTimeout(resolve, 9_000)); // restate-test-allow: slow HTTP dependency exceeds default invoker timeout across seven invocations
       expect(headers.get("authorization")).toBe(`Bearer ${key}`);
       return { json: { data: { total_cost: url.searchParams.get("id") === "gen-1" ? 0.1 : 0.2 }, extra: body } };
     } });
@@ -1233,7 +1240,10 @@ describe("orchestratorTools (Restate)", () => {
       expect(fake.calls).toHaveLength(0);
       const result = await invoke(systemCaller());
       expect(JSON.parse(result.content[0]!.text).invocations[0]).toMatchObject({ status: "match", differenceUsd: "0" });
-      expect(fake.calls).toHaveLength(2);
+      expect(fake.calls).toHaveLength(8);
+      const comparisons = JSON.parse(result.content[0]!.text).invocations;
+      expect(comparisons).toHaveLength(7);
+      expect(comparisons.every((comparison: { status: string }) => comparison.status === "match")).toBe(true);
       const catalog = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
       expect(catalog.find(t => t.name === "check_openrouter_costs")).toMatchObject({ role: "admin" });
       const invocations = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'orchestratorTools' AND target_handler_name = 'check_openrouter_costs'");
@@ -1249,7 +1259,7 @@ describe("orchestratorTools (Restate)", () => {
       expect(journals.join("\n")).toContain("check-openrouter-costs");
       expect(journals.join("\n")).toContain("match");
     } finally { setOpenRouterCostCredentialDeps(null); }
-  });
+  }, 90_000);
 
   it("imports an environment account through one secret-free journal step", async () => {
     const env = environments.get("strict")!;

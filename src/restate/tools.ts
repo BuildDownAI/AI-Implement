@@ -1,3 +1,4 @@
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import { checkOpenRouterCosts } from "../openrouter-costs.js";
 import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
@@ -122,6 +123,9 @@ interface ToolOptions<I extends z.ZodType> {
    * § "Every side effect in a handler goes inside `ctx.run`, and a tool handler never retries").
    */
   retryPolicy?: restate.RetryPolicy;
+  /** Invoker budgets for tools whose single journal step performs a long batch. */
+  inactivityTimeout?: number;
+  abortTimeout?: number;
   /** Extra `key=value` text appended to this tool's write-audit line, for a write whose audit must name its target. */
   auditDetail?: (input: WireInput<I>, response?: ToolResponse) => string;
 }
@@ -177,6 +181,8 @@ export function tool<I extends z.ZodType>(
       output: serde.zod(ToolResponse),
       metadata: { "mcp.type": "tool", "mcp.role": opts.role },
       retryPolicy: opts.retryPolicy,
+      inactivityTimeout: opts.inactivityTimeout,
+      abortTimeout: opts.abortTimeout,
     },
     async (ctx: restate.Context, input: WireInput<I>): Promise<ToolResponse> => {
       const name = ctx.request().target.handler;
@@ -761,6 +767,9 @@ export const checkOpenRouterCostsTool = tool(
     input: z.object({ dispatchId: z.string().min(1).max(200) }).strict(),
     role: "admin",
     operation: "read",
+    // Keep the secret-bearing HTTP batch in one step without default invoker interruption.
+    inactivityTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS,
+    abortTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("check-openrouter-costs", () => checkOpenRouterCosts(
