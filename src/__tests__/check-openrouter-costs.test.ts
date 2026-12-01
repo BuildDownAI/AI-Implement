@@ -1,3 +1,5 @@
+import { callTool } from "../restate/tools-client.js";
+import { systemCaller } from "../mcp-identity.js";
 import { getDb } from "../dedup.js";
 import type * as restate from "@restatedev/restate-sdk";
 import { afterEach, expect, it, vi } from "vitest";
@@ -147,4 +149,42 @@ it("bounds response body consumption and sanitizes credential resolver exception
   expect(failedCredentials.invocations[0]?.status).toBe("error");
   expect(JSON.stringify([result, failedCredentials])).not.toContain(KEY);
   expect(JSON.stringify([result, failedCredentials])).not.toContain(BODY);
+});
+
+it("returns slow multi-invocation comparisons through the tool transport after 60 seconds", async () => {
+  const { row, credentials } = await fixture();
+  for (let i = 0; i < 7; i++) row(`slow-${i}`, 0, [`gen-${i}`]);
+  vi.useFakeTimers();
+  // Native AbortSignal.timeout does not use Vitest's clock.
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+    return controller.signal;
+  });
+  const endpoint = fakeFetch({ "GET /api/v1/generation": hangUntilAborted });
+  const ingress = fakeFetch({ "POST /orchestratorTools/check_openrouter_costs": async ({ signal }) => {
+    const comparison = checkOpenRouterCosts("dispatch", () => credentials, endpoint.fetch);
+    const aborted = new Promise<never>((_resolve, reject) => {
+      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+    });
+    const result = await Promise.race([comparison, aborted]);
+    return { json: { content: [{ type: "text", text: JSON.stringify(result) }] } };
+  } });
+  try {
+    const pending = callTool("check_openrouter_costs", { dispatchId: "dispatch" }, systemCaller(), {
+      fetchImpl: ingress.fetch, permitsExternalCall: () => true, restateReady: () => true,
+    });
+    await vi.advanceTimersByTimeAsync(70_000);
+    const response = await pending;
+    expect(endpoint.calls).toHaveLength(7);
+    expect(response.status).toBe("ok");
+    if (response.status !== "ok") throw new Error("Missing comparisons");
+    const result = JSON.parse(response.content[0]!.text);
+    expect(result.invocations).toHaveLength(7);
+    expect(result.invocations.every((r: { status: string }) => r.status === "error")).toBe(true);
+    expect(result.totals.complete).toBe(false);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
 });

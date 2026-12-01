@@ -1,3 +1,4 @@
+import { OPENROUTER_COST_MAX_IDS, OPENROUTER_COST_REQUEST_TIMEOUT_MS } from "./openrouter-cost-limits.js";
 import { getDb } from "./dedup.js";
 import { resolveModelCredential, type ModelCredentialDeps, type CredentialRequest } from "./model-credentials.js";
 
@@ -53,7 +54,7 @@ export async function checkOpenRouterCosts(
 ) {
   const rows = getDb().prepare(`SELECT invocation_id, profile_id, profile_revision, provider, auth_mode, model, usage_json
     FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY invocation_id`).all(dispatchId) as AttributionRow[];
-  let remaining = 200;
+  let remaining = OPENROUTER_COST_MAX_IDS;
   let idsNotChecked = 0;
   const invocations: Comparison[] = [];
   // Process invocations in stored-id order; each invocation has at most four requests in flight.
@@ -96,7 +97,7 @@ export async function checkOpenRouterCosts(
           const id = selected[cursor++]!;
           try {
             const response = await fetchImpl(`https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(id)}`, {
-              headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000), redirect: "error",
+              headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(OPENROUTER_COST_REQUEST_TIMEOUT_MS), redirect: "error",
             });
             if (!response.ok) {
               if (response.status === 404) missing = true;
