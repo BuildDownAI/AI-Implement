@@ -7,6 +7,13 @@ import { KG_TOOL_CAPABILITY, SidecarMemoryProvider, setKgMemoryProvider, isKgUna
 import { checkKgSidecarHealth, probeKgSidecarIfUnavailable } from "../restate/kg-sidecar-health.js";
 import { resetRestateStatus, setRestateStatus } from "../restate/status.js";
 
+// The image decides the graph source now; these tests drive that identity directly.
+const kgImage = vi.hoisted(() => ({ remote: false }));
+vi.mock("../kg-sidecar.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../kg-sidecar.js")>(),
+  isRemoteKgStore: () => kgImage.remote,
+}));
+
 describe("checkKgSidecarHealth", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -89,7 +96,7 @@ describe("probeKgSidecarIfUnavailable", () => {
   });
 
   it("makes zero store calls during ten remote unavailable poll cycles and preserves the boot error", async () => {
-    vi.stubEnv("KG_BACKEND", "stardog_run");
+    kgImage.remote = true;
     const methods: string[] = [];
     let boot = true;
     vi.spyOn(http, "request").mockImplementation(((_options: unknown, cb: (res: unknown) => void) => {
@@ -128,7 +135,7 @@ describe("probeKgSidecarIfUnavailable", () => {
       expect(methods.filter((method) => method === "tools/call")).toHaveLength(0);
       expect(methods).toHaveLength(10);
     } finally {
-      vi.unstubAllEnvs();
+      kgImage.remote = false;
     }
   });
 

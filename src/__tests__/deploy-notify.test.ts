@@ -7,6 +7,13 @@ import type * as NotifyModule from "../notify.js";
 import type * as KgProviderModule from "../kg-provider.js";
 import { testDb } from "./helpers/test-db.js";
 
+// The image now decides the graph source; the warm-up tests below set this identity directly.
+const kgImage = vi.hoisted(() => ({ remote: false }));
+vi.mock("../kg-sidecar.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../kg-sidecar.js")>(),
+  isRemoteKgStore: () => kgImage.remote,
+}));
+
 // The formatters are covered by notify.test.ts; here we only care that the right
 // payload reaches them, so the whole notify module is replaced by a spy.
 vi.mock("../notify.js", () => ({ notifyDeploy: vi.fn(), notifyKgRecovery: vi.fn() }));
@@ -39,6 +46,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  kgImage.remote = false;
   vi.unstubAllEnvs();
   vi.clearAllMocks();
 });
@@ -538,7 +546,7 @@ describe("boot KG warm-up", () => {
   const health = (lastError: string | null) => ({ reachable: !lastError, toolsListed: !lastError, lastError, checkedAt: Date.now() });
 
   it.each(["Error executing tool kg_neighbors: bad token", ""])("runs remote warm-up to its deadline without any store calls for %j", async (message) => {
-    writeKey("kg_graph_source", "stardog_run");
+    kgImage.remote = true;
     const { probeKgSidecarAfterBoot } = await import("../restate/kg-sidecar-health.js");
     const methods: string[] = [];
     const request = vi.spyOn(http, "request").mockImplementation(((_options: unknown, cb: (res: unknown) => void) => {
@@ -574,7 +582,7 @@ describe("boot KG warm-up", () => {
   });
 
   it("uses a full post-boot probe for a local store", async () => {
-    vi.stubEnv("KG_BACKEND", "local");
+    kgImage.remote = false;
     const { probeKgSidecarAfterBoot } = await import("../restate/kg-sidecar-health.js");
     const provider = new kgProvider.SidecarMemoryProvider(SIDECAR);
     const probe = vi.spyOn(provider, "probe").mockResolvedValue(health(null));

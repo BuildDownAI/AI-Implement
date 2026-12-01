@@ -828,17 +828,17 @@ let kgRefreshToolDeps: KgRefreshToolDeps | null = null;
 
 /**
  * Dependencies for `set_kg_graph_source` (AII-1974), bound in src/index.ts. Unlike the
- * refresh handlers above these are present even when no KG source repo is configured: a
- * base-only image still switches between its (absent) sidecar graph and Stardog.
+ * refresh handlers above these are present even when no KG source repo is configured: the
+ * Stardog image starts its sidecar through the switch.
  */
 export interface KgGraphSourceToolDeps {
   /** The Stardog client's one real query. Each try is billed; the Restate step repeats it. */
   countTriples(): Promise<number>;
-  /** Writes the `kg_graph_source` row. Called inside a journaled step. */
+  /** Writes the `kg_graph_source` row. Called inside a journaled step; the row no longer selects serving behavior. */
   saveGraphSource(source: KgGraphSource): void;
   /** Restarts the sidecar (starting it if it did not start at boot) and ensures a probed provider exists. */
   restartSidecar(): Promise<void>;
-  /** False when the image carries the `/app/kg/.base-only` marker, so there is no sidecar graph. */
+  /** True unless the image carries the `/app/kg/.base-only` marker. The image is the only source selector. */
   sidecarGraphPresent(): boolean;
   /** True when the image includes query code with a Stardog store. */
   stardogQueryCodePresent(): boolean;
@@ -1990,11 +1990,11 @@ export const STARDOG_TEST_MAX_RETRY_DURATION_MS = 6 * 60_000;
 export const STARDOG_TEST_PAUSE_MS = 15_000;
 
 export const SET_KG_GRAPH_SOURCE_DESCRIPTION =
-  "Switch which graph answers the kg_* tools (admin role). The switch holds the KG refresh lock for its whole test, save and restart: a refresh or another switch already holding it answers refresh-in-flight or switch-in-flight without waiting. `stardog_run` first sends one real COUNT query with the stored Stardog values, retrying for up to 6 minutes so a sleeping endpoint can wake; only when it passes are the source saved and the sidecar restarted. A failed test changes nothing and returns { switched: false, error }. `sidecar` saves and restarts with no test. There is nothing to undo.";
+  "Switch which graph answers the kg_* tools (admin role). The image decides the graph source: `stardog_run` on an image with a local graph is refused with `local-graph-image` after the lock answer and before any values check, query, save or restart, and `sidecar` on the Stardog image is refused with `no-sidecar-graph`. The switch holds the KG refresh lock for its whole test, save and restart: a refresh or another switch already holding it answers refresh-in-flight or switch-in-flight without waiting. On the Stardog image `stardog_run` first sends one real COUNT query with the stored Stardog values, retrying for up to 6 minutes so a sleeping endpoint can wake; only when it passes are the source saved and the sidecar restarted. A failed test changes nothing and returns { switched: false, error }. `sidecar` saves and restarts with no test. There is nothing to undo.";
 
 /**
- * The source answering `kg_*` right now: `isRemoteKgStore()`, so a base-only image with an
- * unset row logs Stardog as the previous source. The raw row would say sidecar there.
+ * The source answering `kg_*` right now: `isRemoteKgStore()`, the image marker. The stored
+ * row does not select it and is only kept as a record of the last write.
  */
 function effectiveKgGraphSource(deps: KgGraphSourceToolDeps): KgGraphSource {
   return (deps.effectiveSource ?? (() => (isRemoteKgStore() ? "stardog_run" : "sidecar")))();
@@ -2072,7 +2072,10 @@ export const setKgGraphSourceTool = tool(
 
     let suspended = false;
     try {
-      if (to === "sidecar" && !deps.sidecarGraphPresent()) return await failLogged("no-sidecar-graph");
+      // The image decides the source. A local graph is the only source there, so refuse Stardog
+      // before the values check or the billed test query: no query, save or restart happens.
+      if (to === "stardog_run" && deps.sidecarGraphPresent()) return await failLogged("local-graph-image", "This image has a local graph. The local graph is the only graph source on this image.");
+      if (to === "sidecar" && !deps.sidecarGraphPresent()) return await failLogged("no-sidecar-graph", "This image has no local graph. Stardog is the only graph source on this image.");
 
       let triples: number | undefined;
       if (to === "stardog_run") {
