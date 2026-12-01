@@ -7,6 +7,7 @@ import type { FindingDisposition } from "../pipeline/finding-dispositions.js";
 import { makeReviewFixResult } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDir } from "./helpers/test-dir.js";
+import { collectedOpenRouterGenerations, recordOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
 
 describe("collectRunnerComments", () => {
   it("sorts the dependency-install comment ahead of reviewer feedback and run autopsy/stats files", () => {
@@ -153,6 +154,46 @@ describe("postRunnerResult", () => {
       const body = await post(Array.from({ length: 5 }, (_, i) => rec(i)));
       expect(body.invocations).toHaveLength(5);
       expect("invocationsDropped" in body).toBe(false);
+    });
+  });
+
+  describe("openrouterGenerations", () => {
+    const post = async (params: Record<string, unknown>) => {
+      const endpoint = resultEndpoint();
+      await postRunnerResult({ workspaceDir, phase: "implementation", outcome: "success", callbackUrl: "https://cb", fetchImpl: endpoint.fetch, ...params });
+      return sentBody(endpoint);
+    };
+
+    afterEach(() => resetJobAccounting());
+
+    it("sends the runner-collected entries in order", async () => {
+      resetJobAccounting();
+      recordOpenRouterGenerations({ invocationId: "implementation-1", generationIds: ["gen-a", "gen-b"] });
+      recordOpenRouterGenerations({ invocationId: "review-1", generationIds: ["gen-c"] });
+      const body = await post({});
+      expect(body.openrouterGenerations).toEqual([
+        { invocationId: "implementation-1", generationIds: ["gen-a", "gen-b"] },
+        { invocationId: "review-1", generationIds: ["gen-c"] },
+      ]);
+    });
+
+    it("prefers an explicit list and sanitizes malformed entries", async () => {
+      const body = await post({
+        openrouterGenerations: [
+          { invocationId: "inv-1", generationIds: ["gen-a"] },
+          { invocationId: "inv-2", generationIds: [] },
+          { invocationId: "inv-3", generationIds: ["not-a-generation-id"] },
+          { invocationId: "inv-4", generationIds: ["gen-d"], extra: true },
+        ],
+      });
+      expect(body.openrouterGenerations).toEqual([{ invocationId: "inv-1", generationIds: ["gen-a"] }]);
+    });
+
+    it("omits the key entirely when no entries survive", async () => {
+      resetJobAccounting();
+      expect("openrouterGenerations" in (await post({}))).toBe(false);
+      expect("openrouterGenerations" in (await post({ openrouterGenerations: [{ invocationId: "inv-1", generationIds: [] }] }))).toBe(false);
+      expect(collectedOpenRouterGenerations()).toEqual([]);
     });
   });
 

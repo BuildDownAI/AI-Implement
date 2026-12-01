@@ -1,18 +1,19 @@
 import { parse as parseToml } from "smol-toml";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { spawn as realSpawn, execFileSync, type spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { codexModelCatalogArgs, CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, openrouterProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
+import { codexModelCatalogArgs, CHATGPT_PLAN_PROVIDER, CODEX_SHELL_ENV_EXCLUDE, CodexExecutor, chatgptPlanProviderArgs, meteredCostUsd, openrouterProviderArgs, CodexPlanningPolicyUnprovenError, CodexRecoveryRequiredError, matchesSchema, type CodexExecutorOptions } from "../pipeline/codex-executor.js";
 import { buildModelInvocationEnv, ModelAuthClientError, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { READ_ONLY_TOOL_PARAMS } from "../pipeline/steps/read-only-tools.js";
 import { createCodexPlanningDriver, type CodexProtocolDriver, type CodexTransportResult, type CodexTransportRunInput } from "../pipeline/codex-planning-adapter.js";
-import type { InvokeParams } from "../pipeline/types.js";
+import { startOpenRouterMeter, type OpenRouterMeter, type OpenRouterMeterCall } from "../pipeline/openrouter-meter.js";
+import type { InvokeParams, LLMResult } from "../pipeline/types.js";
 import { testDir, testTempRoot } from "./helpers/test-dir.js";
 
 const SYNTHETIC_KEY = "synthetic-codex-api-key-0000";
@@ -165,6 +166,19 @@ function make(scripts: Script[], extra: Partial<CodexExecutorOptions> = {}, auth
   return { executor, log, sleeps, auth };
 }
 
+/** One deterministic meter per invocation, in call order; the last spec repeats if more are started. */
+function meters(specs: Array<{ baseUrl?: string; calls?: OpenRouterMeterCall[] }> = [{}]) {
+  const started: Array<{ baseUrl: string; close: ReturnType<typeof vi.fn>; calls: OpenRouterMeterCall[] }> = [];
+  const startMeter = vi.fn(async (): Promise<OpenRouterMeter> => {
+    const spec = specs[Math.min(started.length, specs.length - 1)];
+    const close = vi.fn(async () => {});
+    const entry = { baseUrl: spec.baseUrl ?? "http://127.0.0.1:59999/api/v1", close, calls: spec.calls ?? [] };
+    started.push(entry);
+    return { baseUrl: entry.baseUrl, calls: () => entry.calls.map((call) => ({ ...call })), close };
+  });
+  return { startMeter, started };
+}
+
 const base = { prompt: "do the thing", model: "gpt-synthetic", stage: "implement" };
 const retry = { retry: { policy: { ...DEFAULT_RETRY_POLICY, requestRetries: 2, backoffInitialMs: 1, backoffMaxMs: 5 }, toolUseIsSafe: false } };
 
@@ -186,11 +200,14 @@ describe("CodexExecutor result contract", () => {
         sawUnsafe: false, stopReason: null,
       };
     });
+    const meter = meters();
     const { executor, log } = make([agentStage === "implementation" ? { stdout: message("done") } : { hang: true, dieOn: ["SIGTERM"] }], {
       auth: { invoke: async (_id, cb) => cb({ ...selected, codexProvider: "openrouter", env: { ...selected.env, CODEX_API_KEY: "synthetic-collision", OPENAI_BASE_URL: "http://127.0.0.1:8080/v1" } }) },
+      startMeter: meter.startMeter,
       ...(agentStage !== "implementation" ? { protocolDriver: { policy: agentStage, run } } : {}),
     });
     const result = await executor.invoke({ ...base, model: "deepseek/deepseek-v4.1-flash-1017", agentStage });
+    const meterUrl = meter.started[0]!.baseUrl;
     expect(result.terminalStatus?.isError).toBe(false);
     const args = log[0].args;
     const policyArg = args.find((arg) => arg.startsWith("shell_environment_policy.exclude="));
@@ -205,7 +222,7 @@ describe("CodexExecutor result contract", () => {
     for (const pair of [
       'model_provider="openrouter"',
       'model_providers.openrouter.name="OpenRouter"',
-      'model_providers.openrouter.base_url="https://openrouter.ai/api/v1"',
+      `model_providers.openrouter.base_url=${JSON.stringify(meterUrl)}`,
       'model_providers.openrouter.env_key="OPENROUTER_API_KEY"',
       'model_providers.openrouter.wire_api="responses"',
       'model_providers.openrouter.requires_openai_auth=false',
@@ -222,7 +239,7 @@ describe("CodexExecutor result contract", () => {
         model: "deepseek/deepseek-v4.1-flash-1017",
         model_provider: "openrouter",
         model_providers: { openrouter: {
-          name: "OpenRouter", base_url: "https://openrouter.ai/api/v1",
+          name: "OpenRouter", base_url: meterUrl,
           env_key: "OPENROUTER_API_KEY", wire_api: "responses",
           requires_openai_auth: false, supports_websockets: false,
         } },
@@ -2086,7 +2103,10 @@ describe("OpenRouter model catalog", () => {
     const actual = await invokeOpenRouterCatalog("app-server", [unmatched]);
 
     expect(actual.result.failure).toBeUndefined();
-    expect(actual.args).toEqual(control.args);
+    // Each invoke meters on its own loopback port; the port is the only difference between the two.
+    const withoutMeter = (args: string[]): string[] => args.map((arg) => arg.replace(/base_url="http:\/\/127\.0\.0\.1:\d+\/api\/v1"/, 'base_url="http://127.0.0.1:<port>/api/v1"'));
+    expect(withoutMeter(actual.args)).toEqual(withoutMeter(control.args));
+    expect(actual.args.some((arg) => /base_url="http:\/\/127\.0\.0\.1:\d+\/api\/v1"/.test(arg))).toBe(true);
     expect(actual.args).not.toEqual([]);
     expect(actual.config).toContain('model_provider = "openrouter"');
     expect(actual.config).toContain(`model = ${JSON.stringify(deepseekModel)}`);
@@ -2171,6 +2191,7 @@ describe("OpenRouter sticky-routing session header (AII-2159)", () => {
     const parsed = parseToml(config) as { model_providers?: Record<string, { http_headers?: Record<string, string> }> };
     return parsed.model_providers?.openrouter?.http_headers ?? {};
   };
+  const stableMeter = (args: string[]): string[] => args.map((arg) => arg.replace(/http:\/\/127\.0\.0\.1:\d+\/api\/v1/g, "http://127.0.0.1:<port>/api/v1"));
   const selectedFor = (provider: "openrouter" | "chatgpt-plan" | undefined) => ({
     invoke: async <T>(_id: string, cb: (i: ModelInvocation) => Promise<T>): Promise<T> =>
       cb({
@@ -2199,8 +2220,10 @@ describe("OpenRouter sticky-routing session header (AII-2159)", () => {
       expect(spawned.args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
       expect(spawned.args.join(" ")).not.toContain("provider.order");
       expect(spawned.args.join(" ")).not.toMatch(/provider_order|model_providers\.openrouter\.order/);
+      expect(spawned.args.some((arg) => /^model_providers\.openrouter\.base_url="http:\/\/127\.0\.0\.1:\d+\/api\/v1"$/.test(arg))).toBe(true);
     }
-    expect(log[1].args).toEqual(log[0].args);
+    // Two invokes of one run get different meter ports; every other argument is identical.
+    expect(stableMeter(log[1].args)).toEqual(stableMeter(log[0].args));
   });
 
   it("a transient retry of one invocation carries the same header", async () => {
@@ -2246,10 +2269,11 @@ describe("OpenRouter sticky-routing session header (AII-2159)", () => {
     expect(headers(configs[0])).toEqual({ "x-session-id": SESSION_ID });
     expect(headers(configs[1])).toEqual({ "x-session-id": SESSION_ID });
     expect(log[0].args).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
-    const stableArgs = (args: string[]): string[] => args.map((arg) => arg.replace(/codex-view-[^/]+/g, "codex-view-<id>"));
+    const stableArgs = (args: string[]): string[] => stableMeter(args.map((arg) => arg.replace(/codex-view-[^/]+/g, "codex-view-<id>")));
     expect(stableArgs(log[1].args)).toEqual(stableArgs(log[0].args));
     expect(log[1].args).toContain(`model_catalog_json=${JSON.stringify(join(log[1].env.CODEX_HOME, "codex-model-catalog.json"))}`);
     expect(configs[0]).not.toContain("provider.order");
+    expect(parseToml(configs[0])).toMatchObject({ model_providers: { openrouter: { base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/api\/v1$/) } } });
   });
 
   it.each([undefined, "chatgpt-plan"] as const)("adds no header for provider %s", async (provider) => {
@@ -2274,6 +2298,243 @@ describe("OpenRouter sticky-routing session header (AII-2159)", () => {
     expect(() => openrouterProviderArgs("x".repeat(257))).toThrow(/1-256/);
     expect(openrouterProviderArgs(SESSION_ID)).toContain(`model_providers.openrouter.http_headers.x-session-id=${JSON.stringify(SESSION_ID)}`);
     expect(openrouterProviderArgs(SESSION_ID).join(" ")).not.toContain("provider.order");
+  });
+});
+
+describe("OpenRouter metering (AII-2189)", () => {
+  const openrouter = { invoke: async <T>(_id: string, cb: (i: ModelInvocation) => Promise<T>): Promise<T> =>
+    cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } }) };
+  const call = { ...base, model: deepseekModel, agentStage: "implementation" as const };
+  const costOf = (returned: LLMResult) => returned.telemetry?.costUsd;
+
+  it("sums plain decimal cost text exactly, converting to a number only at the boundary", () => {
+    expect(meteredCostUsd([{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }])).toBe(0.00012);
+    expect(meteredCostUsd([{ generationId: "gen-a", costUsd: "0.1" }, { generationId: "gen-b", costUsd: "0.2" }])).toBe(0.3);
+    expect(meteredCostUsd([{ generationId: "gen-a", costUsd: "0" }])).toBe(0);
+    expect(meteredCostUsd([])).toBeNull();
+    expect(meteredCostUsd([{ generationId: null, costUsd: null }])).toBeNull();
+  });
+
+  it("sums every metered call exactly and reports the metered cost as reported", async () => {
+    const meter = meters([{ calls: [{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }] }]);
+    const { executor } = make([{ stdout: message("done") }], { auth: openrouter, startMeter: meter.startMeter });
+    const result = await executor.invoke(call);
+    expect(result.telemetry?.costUsd).toBe(0.00012);
+    expect(result.openrouterCalls).toEqual([{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }]);
+    expect(meter.started).toHaveLength(1);
+  });
+
+  it.each([
+    ["zero calls", []],
+    ["a call without a cost", [{ generationId: "gen-a", costUsd: null }]],
+    ["one costed and one uncosted call", [{ generationId: "gen-a", costUsd: "0.1" }, { generationId: "gen-b", costUsd: null }]],
+  ])("reports unavailable cost for %s", async (_name, calls) => {
+    const meter = meters([{ calls: [...calls] as OpenRouterMeterCall[] }]);
+    const { executor } = make([{ stdout: message("done") }], { auth: openrouter, startMeter: meter.startMeter });
+    const result = await executor.invoke(call);
+    expect(costOf(result)).toBeNull();
+    expect(result.openrouterCalls).toHaveLength(calls.length);
+  });
+
+  it("keeps a legitimate reported zero-cost call distinct from unavailable", async () => {
+    const meter = meters([{ calls: [{ generationId: "gen-a", costUsd: "0" }] }]);
+    const { executor } = make([{ stdout: message("done") }], { auth: openrouter, startMeter: meter.startMeter });
+    expect(costOf(await executor.invoke(call))).toBe(0);
+  });
+
+  it("replaces a cost Codex's own events carried", async () => {
+    const script = [...message("done"), ev({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1, cost_usd: 9 } })];
+    const meter = meters([{ calls: [{ generationId: "gen-a", costUsd: "0.0003" }] }]);
+    const { executor } = make([{ stdout: script }], { auth: openrouter, startMeter: meter.startMeter });
+    expect(costOf(await executor.invoke(call))).toBe(0.0003);
+  });
+
+  it("counts every internal retry's calls in one meter and closes it once", async () => {
+    const spec = { calls: [] as OpenRouterMeterCall[] };
+    const meter = meters([spec]);
+    const retrying = {
+      invoke: async <T>(_id: string, cb: (i: ModelInvocation) => Promise<T>): Promise<T> => {
+        // Each attempt reaches auth once; record its call so the meter has both when the invoke returns.
+        spec.calls.push({ generationId: `gen-${spec.calls.length + 1}`, costUsd: "0.0001" });
+        return cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } });
+      },
+    };
+    const { executor, log } = make(
+      [{ exitCode: 1, stderr: "stream error: 503 service unavailable", stdout: [ev({ type: "turn.started" })] }, { stdout: message("done") }],
+      { auth: retrying, startMeter: meter.startMeter, sleepImpl: async () => {} },
+    );
+    const result = await executor.invoke({ ...call, ...retry });
+    expect(result.attempts).toBe(2);
+    expect(log).toHaveLength(2);
+    expect(meter.started).toHaveLength(1);
+    expect(result.openrouterCalls).toEqual([{ generationId: "gen-1", costUsd: "0.0001" }, { generationId: "gen-2", costUsd: "0.0001" }]);
+    expect(costOf(result)).toBe(0.0002);
+    expect(meter.started[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mix calls across two invocations of one cached executor", async () => {
+    const meter = meters([
+      { calls: [{ generationId: "gen-1", costUsd: "0.0001" }] },
+      { calls: [{ generationId: "gen-2", costUsd: "0.0002" }] },
+    ]);
+    const { executor } = make([{ stdout: message("done") }, { stdout: message("done") }], { auth: openrouter, startMeter: meter.startMeter });
+    const first = await executor.invoke(call);
+    const second = await executor.invoke(call);
+    expect(meter.started).toHaveLength(2);
+    expect(first.openrouterCalls).toEqual([{ generationId: "gen-1", costUsd: "0.0001" }]);
+    expect(second.openrouterCalls).toEqual([{ generationId: "gen-2", costUsd: "0.0002" }]);
+    expect(costOf(first)).toBe(0.0001);
+    expect(costOf(second)).toBe(0.0002);
+  });
+
+  it("adds 127.0.0.1 to both proxy bypass variables while metering and keeps existing entries", async () => {
+    const meter = meters();
+    const { executor, log } = make([{ stdout: message("done") }], {
+      auth: { invoke: async (_id, cb) => cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY, NO_PROXY: "example.com", no_proxy: "localhost,corp" } }) },
+      startMeter: meter.startMeter,
+    });
+    await executor.invoke(call);
+    expect(log[0].env.NO_PROXY).toBe("example.com,127.0.0.1");
+    expect(log[0].env.no_proxy).toBe("localhost,corp,127.0.0.1");
+  });
+
+  it("leaves other providers' environment and argv unchanged", async () => {
+    const startMeter = vi.fn();
+    const { executor, log } = make([{ stdout: message("done") }], {
+      auth: { invoke: async (_id, cb) => cb({ strippedKeys: [], env: { PATH: "/usr/bin", CODEX_API_KEY: SYNTHETIC_KEY, NO_PROXY: "example.com" } }) },
+      startMeter,
+    });
+    await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(startMeter).not.toHaveBeenCalled();
+    expect(log[0].env.NO_PROXY).toBe("example.com");
+    expect(log[0].args.join(" ")).not.toContain("127.0.0.1:");
+  });
+
+  it("falls back to the fixed OpenRouter URL with one warning when the meter cannot start", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const startMeter = vi.fn(async () => { throw new Error("listen EADDRINUSE"); });
+    const { executor, log } = make([{ stdout: message("done") }], { auth: openrouter, startMeter });
+    const result = await executor.invoke(call);
+    expect(result.failure).toBeUndefined();
+    expect(log[0].args).toContain('model_providers.openrouter.base_url="https://openrouter.ai/api/v1"');
+    expect(result.telemetry?.costUsd).toBeNull();
+    expect(startMeter).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.filter(([line]) => String(line).includes("[openrouter-meter] could not start"))).toHaveLength(1);
+  });
+
+  it("carries the metered cost when the attempt result has no telemetry of its own", async () => {
+    const meter = meters([{ calls: [{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }] }]);
+    const run: CodexProtocolDriver["run"] = async (input) => {
+      input.io.stdin.end();
+      return {
+        result: { stdout: "done", stderr: "", exitCode: 0, tokensUsed: 0, terminalStatus: { subtype: "success", isError: false }, signal: null },
+        sawUnsafe: false,
+        stopReason: null,
+      };
+    };
+    const { executor } = make([{ stdout: message("done") }], {
+      auth: openrouter,
+      startMeter: meter.startMeter,
+      protocolDriver: { policy: "planning", run },
+    });
+    const result = await executor.invoke({ ...call, agentStage: "planning" });
+    expect(result.failure).toBeUndefined();
+    expect(result.telemetry).toMatchObject({ outcome: "success", costUsd: 0.00012, tokensIn: null, tokensOut: null });
+    expect(result.openrouterCalls).toEqual([{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }]);
+  });
+
+  it("reports the full call list on a failed model result", async () => {
+    const calls = [{ generationId: "gen-failed", costUsd: "0.0002" }, { generationId: "gen-uncosted", costUsd: null }];
+    const meter = meters([{ calls }]);
+    const { executor } = make([{ exitCode: 1, stderr: "unexpected argument '--synthetic'" }], { auth: openrouter, startMeter: meter.startMeter });
+    const result = await executor.invoke(call);
+    expect(result.failure?.category).toBe("config");
+    expect(result.openrouterCalls).toEqual(calls);
+    expect(result.telemetry?.costUsd).toBeNull();
+    expect(meter.started[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an earlier attempt's usage and every call when a later retry throws", async () => {
+    const spec = { calls: [] as OpenRouterMeterCall[] };
+    const meter = meters([spec]);
+    const retrying = {
+      invoke: async <T>(_id: string, cb: (i: ModelInvocation) => Promise<T>): Promise<T> => {
+        spec.calls.push({ generationId: `gen-${spec.calls.length + 1}`, costUsd: "0.0001" });
+        return cb({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/usr/bin", OPENROUTER_API_KEY: SYNTHETIC_KEY } });
+      },
+    };
+    const { executor } = make(
+      [
+        { exitCode: 1, stderr: "stream error: 503 service unavailable", stdout: [ev({ type: "turn.started" }), ev({ type: "turn.completed", usage: { input_tokens: 4, output_tokens: 2 } })] },
+        { error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) },
+      ],
+      { auth: retrying, startMeter: meter.startMeter, sleepImpl: async () => {} },
+    );
+    const err = await executor.invoke({ ...call, ...retry }).catch((e) => e);
+    expect(err).toMatchObject({ codexSpawnFailure: true, failure: { category: "config" } });
+    expect(err.telemetry).toMatchObject({ tokensIn: 4, tokensOut: 2, costUsd: 0.0002 });
+    expect(err.openrouterCalls).toEqual([{ generationId: "gen-1", costUsd: "0.0001" }, { generationId: "gen-2", costUsd: "0.0001" }]);
+    expect(meter.started[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the meter after success, timeout and cancel", async () => {
+    const success = meters();
+    await make([{ stdout: message("done") }], { auth: openrouter, startMeter: success.startMeter }).executor.invoke(call);
+    expect(success.started[0]!.close).toHaveBeenCalledTimes(1);
+
+    const timeout = meters();
+    const timedOut = await make([{ hang: true, dieOn: ["SIGTERM"] }], { auth: openrouter, startMeter: timeout.startMeter }).executor.invoke({ ...call, invocationTimeoutMs: 20 });
+    expect(timedOut.failure?.code).toBe("INVOCATION_TIMEOUT");
+    expect(timeout.started[0]!.close).toHaveBeenCalledTimes(1);
+
+    const ac = new AbortController();
+    const cancel = meters([{ calls: [{ generationId: "gen-cancel", costUsd: "0.0005" }] }]);
+    const pending = make([{ hang: true, dieOn: ["SIGTERM"] }], { auth: openrouter, startMeter: cancel.startMeter, cancelSignal: ac.signal }).executor.invoke(call);
+    setTimeout(() => ac.abort(), 20);
+    const cancelled = await pending;
+    expect(cancelled.failure?.category).toBe("cancelled");
+    expect(cancelled.openrouterCalls).toEqual([{ generationId: "gen-cancel", costUsd: "0.0005" }]);
+    expect(cancelled.telemetry?.costUsd).toBe(0.0005);
+    expect(cancel.started[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the full call list on a timeout and still closes the meter", async () => {
+    const meter = meters([{ calls: [{ generationId: "gen-timeout", costUsd: "0.0004" }] }]);
+    const { executor } = make([{ hang: true, dieOn: ["SIGTERM"] }], { auth: openrouter, startMeter: meter.startMeter });
+    const result = await executor.invoke({ ...call, invocationTimeoutMs: 20 });
+    expect(result.failure?.code).toBe("INVOCATION_TIMEOUT");
+    expect(result.openrouterCalls).toEqual([{ generationId: "gen-timeout", costUsd: "0.0004" }]);
+    expect(meter.started[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not require a live meter for a held child to settle the invocation", async () => {
+    const meter = meters();
+    const { executor } = make([{ hang: true, dieOn: [] }], { auth: openrouter, startMeter: meter.startMeter });
+    const err = await executor.invoke({ ...call, invocationTimeoutMs: 10 }).catch((e) => e);
+    expect(err).toBeInstanceOf(CodexRecoveryRequiredError);
+    expect(meter.started[0]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes a real meter so a held child cannot reconnect after completion", async () => {
+    // A real loopback meter: the held child is a fake process, so this proves the listener itself is gone
+    // once the invocation settles, not merely that a fake close() method was called.
+    let meter: OpenRouterMeter | undefined;
+    const startMeter = vi.fn(async () => (meter = await startOpenRouterMeter()));
+    const { executor } = make([{ hang: true, dieOn: [] }], { auth: openrouter, startMeter });
+    const started = Date.now();
+    const err = await executor.invoke({ ...call, invocationTimeoutMs: 10 }).catch((e) => e);
+    expect(err).toBeInstanceOf(CodexRecoveryRequiredError);
+    // The invocation settled despite the child that outlived it, so the runner is not blocked.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(meter).toBeDefined();
+    const { port } = new URL(meter!.baseUrl);
+    const connectError = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+      const req = request({ hostname: "127.0.0.1", port, path: "/api/v1/responses", method: "POST", timeout: 1_000 }, () => resolve(null));
+      req.on("error", (e) => resolve(e as NodeJS.ErrnoException));
+      req.on("timeout", () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })));
+      req.end("{}");
+    });
+    expect(connectError?.code).toBe("ECONNREFUSED");
   });
 });
 

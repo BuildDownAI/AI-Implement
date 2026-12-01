@@ -13,7 +13,7 @@ import { CodexExecutor, CodexRecoveryRequiredError, type CodexExecutorOptions } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { recordInvocation } from "./job-accounting.js";
+import { recordInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
 import { createCodexPlanningDriver, createCodexReviewDriver } from "./codex-planning-adapter.js";
 import {
   sanitizeAttribution,
@@ -22,6 +22,7 @@ import {
   type LLMExecutor,
   type LLMResult,
   type LogLevel,
+  type OpenRouterGenerations,
   type RunTelemetry,
 } from "./types.js";
 
@@ -296,6 +297,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", result.telemetry);
         recordInvocationOf(attribution, result.telemetry, result.attempts);
+        recordGenerationsOf(attribution, result);
         return withAttribution(result, attribution);
       } catch (err) {
         // A Codex executor that holds (child not terminated, auth sync or checkpoint uncertain) holds the
@@ -320,11 +322,25 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
           if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts);
+          if (reachedExecutor) recordGenerationsOf(attribution, err as { openrouterCalls?: LLMResult["openrouterCalls"] });
         }
         throw err;
       }
     },
   };
+}
+
+/**
+ * Appends this invocation's non-null OpenRouter generation ids, tagged with its invocation id.
+ * A result or thrown error without calls contributes nothing, so no empty entry is recorded.
+ */
+function recordGenerationsOf(attribution: InvocationAttributionV1, source: { openrouterCalls?: LLMResult["openrouterCalls"] }): void {
+  const ids = (source.openrouterCalls ?? [])
+    .map((call) => call.generationId)
+    .filter((id): id is string => typeof id === "string");
+  if (ids.length === 0) return;
+  const entry: OpenRouterGenerations = { invocationId: attribution.invocationId, generationIds: ids };
+  recordOpenRouterGenerations(entry);
 }
 
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */

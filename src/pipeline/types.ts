@@ -5,6 +5,7 @@ import type { ReviewerSelection } from "../config.js";
 import type { RetryPolicy } from "./retry-backoff.js";
 import type { ReviewerDefinition } from "./reviewers/registry.js";
 import type { FailureRecord } from "./failure-classification.js";
+import type { OpenRouterMeterCall } from "./openrouter-meter.js";
 import { STAGE_NAMES, type AccountAuthMode, type StageName } from "../agent-config.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 
@@ -547,6 +548,11 @@ export interface LLMResult {
   failure?: FailureRecord;
   /** Optional diagnostic attribution (AII-946); mirrors `telemetry.attribution` for results without telemetry. */
   attribution?: InvocationAttributionV1;
+  /**
+   * Every OpenRouter call one invocation's meter forwarded, in request order. Present only when the
+   * invocation selected the OpenRouter provider; the stage executor reads the generation ids from it.
+   */
+  openrouterCalls?: OpenRouterMeterCall[];
 }
 
 export interface InvokeParams {

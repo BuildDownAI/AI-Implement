@@ -13,8 +13,8 @@ import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { FailureRecord } from "./pipeline/failure-classification.js";
 import type { FindingDisposition } from "./pipeline/finding-dispositions.js";
-import { sanitizeAttribution, sanitizeInvocationRecords, sanitizePushedCommits, type InvocationAttributionV1, type InvocationRecordV1 } from "./pipeline/types.js";
-import { collectedInvocations, collectedPushedCommits } from "./pipeline/job-accounting.js";
+import { sanitizeAttribution, sanitizeInvocationRecords, sanitizeOpenRouterGenerations, sanitizePushedCommits, type InvocationAttributionV1, type InvocationRecordV1, type OpenRouterGenerations } from "./pipeline/types.js";
+import { collectedInvocations, collectedOpenRouterGenerations, collectedPushedCommits } from "./pipeline/job-accounting.js";
 import type { CycleSummary } from "./pipeline/cycle-summary.js";
 import type { ReferenceRepoResult } from "./reference-repos.js";
 import type { ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
@@ -212,6 +212,8 @@ export async function postRunnerResult(params: {
   warnings?: string[];
   /** Per-source results of a kg-refresh (tracker teams, repos, docs sites). */
   sources?: SourceResult[];
+  /** Per-invocation OpenRouter generation ids; defaults to what this runner process collected. */
+  openrouterGenerations?: OpenRouterGenerations[];
   /**
    * Optional pilot marker (AII-769 Restate review-fix pilot; AII-770 contract).
    * Present only when this result comes from a Restate-owned review-fix
@@ -355,6 +357,11 @@ export function buildRunnerResultBody(params: Parameters<typeof postRunnerResult
   if (invocations.dropped > 0) body.invocationsDropped = invocations.dropped;
   const pushedCommits = sanitizePushedCommits(params.pushedCommits ?? collectedPushedCommits());
   if (pushedCommits) body.pushedCommits = pushedCommits;
+  // The runner sends each OpenRouter invocation's generation ids so the orchestrator can read the
+  // provider-reported cost later. Sanitized here too, and omitted entirely when none survive.
+  const generations = sanitizeOpenRouterGenerations(params.openrouterGenerations ?? collectedOpenRouterGenerations());
+  if (generations.dropped > 0) console.warn(`[runner-callback] dropping ${generations.dropped} invalid OpenRouter generation entr${generations.dropped === 1 ? "y" : "ies"} before delivery`);
+  if (generations.valid.length > 0) body.openrouterGenerations = generations.valid;
   if (params.externalReviewPending) body.externalReviewPending = params.externalReviewPending;
   if (params.snapshotCommit) body.snapshotCommit = params.snapshotCommit;
   if (params.snapshotPr) body.snapshotPr = params.snapshotPr;

@@ -28,7 +28,7 @@ import {
   setLateReviewHeadSha,
 } from "./log.js";
 import { redactStepCredentials } from "./pipeline/step-redaction.js";
-import type { Step } from "./pipeline/types.js";
+import type { OpenRouterGenerations, Step } from "./pipeline/types.js";
 import type { KgRefreshIngressClient } from "./restate/kg-refresh-production.js";
 import { describeReferenceRepoCause, type ReferenceRepoResult } from "./reference-repos.js";
 import type { TicketingProvider } from "./providers/types.js";
@@ -222,6 +222,11 @@ export interface RunnerResultBody {
    * did not report, which is distinct from empty. Dropped with a warning when malformed.
    */
   pushedCommits?: string[];
+  /**
+   * OpenRouter call identities per invocation: `{ invocationId, generationIds }`, sanitized by the
+   * orchestrator before storage; malformed entries are dropped and never fail the callback.
+   */
+  openrouterGenerations?: OpenRouterGenerations[];
   /**
    * Optional pilot marker (AII-769 Restate review-fix pilot; shape defined by
    * AII-770's review-fix-contract.ts). Present only on a result reported by a

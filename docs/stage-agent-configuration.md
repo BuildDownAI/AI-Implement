@@ -203,6 +203,43 @@ test `pinned acceptance of the OpenRouter session header` re-runs the generated
 arguments on the pinned CLI and asserts that the loopback provider receives
 `x-session-id` on both the exec and app-server (`--strict-config`) paths.
 
+### Codex OpenRouter metering and cost (AII-2185, AII-2189)
+
+Codex's own events carry no OpenRouter cost, so every `CodexExecutor.invoke()`
+that selects OpenRouter starts one loopback meter for that invocation. The
+executor points all three `base_url` places at the meter's
+`http://127.0.0.1:<port>/api/v1` — the `exec` argv, the `app-server` argv, and the
+app-server's generated `config.toml` — through the same optional-base-URL
+`openrouterProviderArgs()`. The rest of the provider configuration is unchanged:
+`env_key`, `wire_api`, `requires_openai_auth`, `supports_websockets`, the
+`x-session-id` header and the model catalog keep their existing values. Other
+providers are byte-for-byte unaffected.
+
+One meter spans every internal retry of one `invoke()`, because the executor
+object is cached per stage/profile and `x-session-id` is shared by implementation
+and review; a separate `invoke()` starts its own meter, so calls from two
+invocations are never mixed. The meter is closed in the invocation's `finally`,
+after the result is finalized — a child that outlives the meter then simply fails
+to connect, which does not stop the runner.
+
+Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
+to both `NO_PROXY` and `no_proxy` of the Codex child while a meter is active,
+keeping any existing entries.
+
+Cost rule: when the meter saw at least one call and every call has a non-null
+`costUsd`, the invocation's `RunTelemetry.costUsd` is the exact decimal sum of the
+calls (converted to a Number only at that boundary), and the stage executor
+records `costStatus: "reported"`. Zero calls, or any call without a cost, gives
+`null` and `costStatus: "unavailable"` — never `0`. The metered cost replaces any
+cost Codex's events carried. The invocation's full call list is attached once, at
+every return point and on every rethrow, so a timed-out or failed invocation
+still contributes its calls and generation ids.
+
+If the meter cannot start, the invocation uses the fixed
+`https://openrouter.ai/api/v1`, logs one fixed
+`[openrouter-meter] could not start` warning, and reports cost `unavailable`; a
+metering fault never stops a run.
+
 ### Codex model catalog for OpenRouter
 
 `session/codex-model-catalog.json` supplies metadata for
