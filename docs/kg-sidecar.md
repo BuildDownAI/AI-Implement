@@ -177,7 +177,9 @@ endpoint takes 2–5 minutes to wake. Only a passing test saves the row and rest
 the sidecar. A failing test changes nothing. `sidecar` saves and restarts with no
 test, and is refused with `no-sidecar-graph` on the Stardog image. That refusal
 carries the message “This image has no local graph. Stardog is the only graph
-source on this image.” There is nothing to undo: switching back is another call.
+source on this image.” Changing to the other source requires deploying the other
+image. A fresh call for the image’s own source tests and restarts its sidecar on
+the Stardog image, or restarts without a test on a local graph image.
 
 The switch is a Restate handler, so a client that gives up at its own timeout must
 repeat the call with the same `Idempotency-Key`; the repeat attaches to the first
@@ -186,8 +188,9 @@ at boot and installs a probed provider, so `/mcp` lists the `kg_*` tools again
 without an orchestrator restart. A switch whose restart cannot prove a serving
 sidecar answers `{ switched: false, error: "sidecar-restart-failed", message }`
 and logs `failed`; the row was saved before the restart, so `message` says so and
-there is nothing to undo. A tested switch to `stardog_run` and a switch back to
-`sidecar` both clear a recorded Stardog error, and `GET /` reports
+there is nothing to undo. A tested `stardog_run` call on the Stardog image and a
+`sidecar` call on a local graph image both clear a recorded Stardog error, and
+`GET /` reports
 `sidecar.lastError: null`.
 
 **The switch holds the KG refresh lock for its whole test, save and restart.** It
@@ -207,9 +210,9 @@ image has no `sources.yml`. A local sidecar graph keeps the `KG_NAMESPACE`, then
 `sources.yml`, order.
 
 Values are set without a refresh rail: `GET`/`POST /api/settings` carry the
-non-secret fields (`kg_stardog_*`, `stardogTokenSet`, the effective `kgGraphSource`
-and `kgCustomerRepo`), never the token, and `POST /api/kg/stardog` stores the token
-alone (an empty token is a 400).
+non-secret fields (`kg_stardog_*`, `stardogTokenSet`, the effective `kgGraphSource`),
+never the token, and `POST /api/kg/stardog` stores the token alone (an empty token
+is a 400).
 
 The token is encrypted in `model_protected_secrets` at
 `kg-store:stardog-run-token`, with reference-bound authentication. The public

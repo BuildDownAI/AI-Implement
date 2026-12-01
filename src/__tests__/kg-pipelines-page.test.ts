@@ -19,7 +19,6 @@ const SETTINGS = {
   kg_stardog_run_console: "https://console.stardog.run",
   kg_stardog_run_platform: "https://import.stardog.run",
   stardogTokenSet: true,
-  kgCustomerRepo: false,
 };
 
 function response(status: number, body: unknown): {
@@ -150,7 +149,6 @@ describe("KG page — Graph source card", () => {
       kg_stardog_run_console: "' onfocus='alert(1)",
       kg_stardog_run_platform: '"><iframe srcdoc="<script>alert(1)</script>">',
       stardogTokenSet: false,
-      kgCustomerRepo: true,
     };
     const { win } = mount(async (url) => {
       if (url === "/api/settings") return response(200, hostile);

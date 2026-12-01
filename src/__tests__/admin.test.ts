@@ -2855,20 +2855,6 @@ describe("admin settings", () => {
       expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
     });
 
-    it("GET /api/settings reports kgCustomerRepo from KG_SOURCE_REPO", async () => {
-      const saved = process.env.KG_SOURCE_REPO;
-      try {
-        delete process.env.KG_SOURCE_REPO;
-        const token = await login("secret");
-        expect((await getSettings(token)).kgCustomerRepo).toBe(false);
-        process.env.KG_SOURCE_REPO = "owner/kg";
-        expect((await getSettings(token)).kgCustomerRepo).toBe(true);
-      } finally {
-        if (saved === undefined) delete process.env.KG_SOURCE_REPO;
-        else process.env.KG_SOURCE_REPO = saved;
-      }
-    });
-
     it("GET /api/settings reports the Stardog image as stardog_run", async () => {
       const token = await login("secret");
       const res = await requestWithDeps("/api/settings", "GET", token, { isRemoteKgStore: () => true });
