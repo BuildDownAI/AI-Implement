@@ -1,0 +1,36 @@
+{
+  "request": {
+    "args": {
+      "event": "issue_comment",
+      "deliveryId": "cp-delivery-unmapped",
+      "payload": {
+        "action": "created",
+        "repository": {
+          "full_name": "other/repo"
+        },
+        "issue": {
+          "number": 9,
+          "html_url": "https://github.com/other/repo/pull/9",
+          "pull_request": {}
+        },
+        "comment": {
+          "id": 1,
+          "body": "/ai-implement",
+          "user": {
+            "login": "human",
+            "type": "User"
+          }
+        }
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"status\":\"ignored\",\"reason\":\"no_mapping\"}"
+      }
+    ]
+  }
+}

@@ -13,7 +13,14 @@ import type { ReviewFixAttemptDefinition } from "./review-fix-attempt-types.js";
 import { reviewFixPRKey, type ReviewFixFeedbackEvent, type ReviewFixPRDefinition } from "./review-fix-pr.js";
 import { RESTATE_INGRESS_BASE_URL } from "./server.js";
 
-export type ReviewFixFacadeOutcome = { readonly status: "accepted" } | { readonly status: "unavailable" };
+/**
+ * The transport outcome of one `ReviewFixPR.feedback` forward. `accepted` means Restate took the
+ * event; `duplicate` means the ingress reported it was already recorded (a repeat delivery);
+ * `unavailable` means Restate could not be reached. The real ingress client only produces
+ * `accepted`/`unavailable` today; `duplicate` is part of the seam so a caller can surface the
+ * review-fix rail's own de-duplication rather than adding a second one.
+ */
+export type ReviewFixFacadeOutcome = { readonly status: "accepted" } | { readonly status: "duplicate" } | { readonly status: "unavailable" };
 
 const DEFAULT_FACADE_TIMEOUT_MS = 10_000;
 

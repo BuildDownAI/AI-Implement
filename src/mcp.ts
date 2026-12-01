@@ -121,6 +121,7 @@ const RESTATE_TOOL_NAMES = new Set([
   "set_run_profile",
   "pause_project",
   "start_deploy",
+  "deliver_github_webhook",
   "add_project",
   "add_model_account",
   "set_project_stage",
@@ -139,6 +140,7 @@ const RESTATE_TOOL_NAMES = new Set([
 // key (below): attaching one to a read would make a client's identical retry of a genuine
 // re-poll return a stale cached answer instead of running again, which reads never wanted.
 export const RESTATE_WRITE_TOOL_NAMES = new Set([
+  "deliver_github_webhook",
   "trigger_kg_refresh",
   "decide_kg_refresh",
   "set_kg_base_settings",

@@ -606,6 +606,11 @@ async function forwardReviewFixEvent(
     console.log(`[webhook] review event ${deliveryId} forwarded to ReviewFixPR ${JSON.stringify([installationId, input.repo, input.prNumber])}`);
     return send(202, { forwarded: true });
   }
+  if (outcome.status === "duplicate") {
+    // The review-fix rail already recorded this event; report it without adding a second dedup.
+    console.log(`[webhook] review event ${deliveryId} already recorded by ReviewFixPR`);
+    return send(200, { duplicate: true });
+  }
   console.warn(`[webhook] restate_unavailable: review event ${deliveryId} for ${input.repo}#${input.prNumber} not forwarded`);
   return send(503, { error: "restate_unavailable" });
 }

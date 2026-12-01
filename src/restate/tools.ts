@@ -83,12 +83,13 @@ import {
   type UpsertMappingBody,
 } from "../admin.js";
 import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
+import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
 
 const CallerSchema = z.object({
   kind: z.enum(["human", "system", "service"]),
   email: z.string().nullable(),
   role: z.enum(["user", "admin"]).nullable(),
-  grants: z.array(z.enum(["deploy", "projects", "secrets"])).readonly().default([]),
+  grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks"])).readonly().default([]),
 });
 
 const ToolResponse = z.object({
@@ -109,7 +110,13 @@ interface ToolOptions<I extends z.ZodType> {
   input: I;
   role: AccessRole;
   /** Alternate authority, accepted only by tools that explicitly request it. */
-  grant?: "deploy" | "projects" | "secrets";
+  grant?: "deploy" | "projects" | "secrets" | "webhooks";
+  /**
+   * When true, the grant is the *only* authority: a role (including `admin`) never admits the
+   * caller. `deliver_github_webhook` uses this because it forwards an event with no HMAC check,
+   * so a signed-in admin must not be able to inject one.
+   */
+  grantOnly?: boolean;
   /** Declares mutability for wrapper write-audit logging. Defaults preserve the original rule: admin-role tools are writes. */
   operation?: "read" | "write";
   /**
@@ -192,11 +199,13 @@ export function tool<I extends z.ZodType>(
           `[mcp] write tool=${name} actor=${actor} role=${input.caller.role ?? "null"} result=${result} kind=${input.caller.kind}${detail}`,
         );
       };
-      if (!roleAllows(input.caller.role, opts.role) && !(opts.grant && input.caller.grants.includes(opts.grant))) {
+      const granted = opts.grant !== undefined && input.caller.grants.includes(opts.grant);
+      if (opts.grantOnly ? !granted : !roleAllows(input.caller.role, opts.role) && !granted) {
         audit("forbidden");
+        const requirement = opts.grantOnly ? `the ${opts.grant} grant` : `the ${opts.role} role`;
         return {
           isError: true,
-          content: [{ type: "text", text: `forbidden: ${name} requires the ${opts.role} role` }],
+          content: [{ type: "text", text: `forbidden: ${name} requires ${requirement}` }],
         };
       }
       try {
@@ -754,6 +763,70 @@ export const getReviewerScorecardTool = tool(
   async (_ctx, input): Promise<ToolResponse> => ({
     content: [{ type: "text", text: JSON.stringify(getReviewerScorecard(input.args), null, 2) }],
   }),
+);
+
+/**
+ * Resolves the dependencies for `deliver_github_webhook`. src/index.ts binds the same closure the
+ * HTTP route evaluates per request, so a forwarded event and a direct webhook see the same live
+ * settings (for example a `kgBaseRepo` changed through /admin without a restart).
+ */
+let githubWebhookToolDeps: (() => GitHubEventDependencies) | null = null;
+
+export function setGithubWebhookToolDeps(deps: (() => GitHubEventDependencies) | null): void {
+  githubWebhookToolDeps = deps;
+}
+
+/** The serialized `args` cap for `deliver_github_webhook`: 1 MiB of UTF-8. */
+export const DELIVER_GITHUB_WEBHOOK_MAX_BYTES = 1024 * 1024;
+
+export const DeliverGithubWebhookArgsSchema = z.object({
+  event: z.string().min(1),
+  deliveryId: z.string().min(1),
+  payload: z.looseObject({}),
+}).strict();
+
+export const DELIVER_GITHUB_WEBHOOK_DESCRIPTION =
+  "Hands one GitHub webhook event forwarded by the BuildDown control plane to the orchestrator's existing webhook handler. Arguments: event (the x-github-event name), deliveryId (x-github-delivery), payload (the parsed JSON body). No HMAC check: the caller is the authenticated control plane, so this tool is allowed only for the webhooks grant (never a user or admin session). Answers a JSON object: { status: \"handled\" } when handled, { status: \"ignored\", reason } when ignored, { status: \"duplicate\" } when the event was already recorded, { status: \"not in builddown mode\" } when GITHUB_TOKEN_SOURCE is not builddown (nothing is handled), or { status: \"unavailable\" } when the event cannot be handled now and the control plane should retry. A dispatch 4xx is a typed isError; a serialized args over 1 MiB (UTF-8) is a typed isError (payload-too-large).";
+
+export const deliverGithubWebhookTool = tool(
+  {
+    description: DELIVER_GITHUB_WEBHOOK_DESCRIPTION,
+    input: DeliverGithubWebhookArgsSchema,
+    // The grant is the only authority: a signed-in user or admin must not be able to inject an event.
+    role: "admin",
+    grant: "webhooks",
+    grantOnly: true,
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+    auditDetail: (input) => `event=${input.args.event} delivery=${input.args.deliveryId}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { event, deliveryId, payload } = input.args;
+    const argsBytes = Buffer.byteLength(JSON.stringify(input.args), "utf8");
+    if (argsBytes > DELIVER_GITHUB_WEBHOOK_MAX_BYTES) return toolError("payload-too-large");
+    // A non-builddown orchestrator still runs its own App's webhook, so forwarding here would
+    // handle each event twice during a migration. Answer terminally and handle nothing.
+    if (process.env.GITHUB_TOKEN_SOURCE !== "builddown") {
+      return { content: [{ type: "text", text: JSON.stringify({ status: "not in builddown mode" }) }] };
+    }
+    // One journaled step with no re-delivery: the dispatch writes SQLite and forwards to Restate,
+    // so a crash must not run it twice (the control plane retries the tool instead).
+    const result = await ctx.run("dispatch-github-event",
+      () => dispatchGitHubEvent({ event, deliveryId, payload }, githubWebhookToolDeps?.() ?? {}),
+      { maxRetryAttempts: 1 });
+    // The dispatcher's status is derived from the HTTP answer and treats a KG 502 as handled.
+    // The control plane retries on any 5xx, so classify by code: 5xx -> unavailable, 4xx -> typed error.
+    if (result.code >= 500) {
+      return { content: [{ type: "text", text: JSON.stringify({ status: "unavailable" }) }] };
+    }
+    if (result.code >= 400) {
+      return toolError(`webhook-dispatch-failed: ${result.code} ${JSON.stringify(result.body)}`);
+    }
+    const answer = result.status === "ignored"
+      ? { status: result.status, reason: result.reason }
+      : { status: result.status };
+    return { content: [{ type: "text", text: JSON.stringify(answer) }] };
+  },
 );
 
 /** What `get_deploy_posture` serves: the posture plus the SelfDeploy record (null when none or unreadable). */
@@ -2108,6 +2181,7 @@ export const orchestratorTools = restate.service({
     get_session_machine: getSessionMachine,
     list_session_machines: listSessionMachines,
     get_fly_setup: getFlySetup,
+    deliver_github_webhook: deliverGithubWebhookTool,
     get_issue_dispatch_status: getIssueDispatchStatus,
     get_issue_report_card: getIssueReportCardTool,
     get_fleet_report: getFleetReportTool,
