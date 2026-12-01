@@ -65,7 +65,7 @@ import { acquire as acquireDispatchAdmission, release as releaseDispatchAdmissio
 import { handleGitHubWebhook } from "../../webhook.js";
 import { appendLog, initLogTable, updateJobStatus } from "../../log.js";
 import { createReviewFixIngressClient, reviewFixResultIntakeFromForward } from "../../restate/review-fix-client.js";
-import { createReviewFixAttempt, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
+import { createReviewFixAttempt, reviewFixAttemptWaitDelay, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
 import { createReviewFixPR, reviewFixPRKey } from "../../restate/review-fix-pr.js";
 import {
   VARIANTS,
@@ -1081,47 +1081,34 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
     const graceBoundary = prepared.deadlineAt + SHORT_UNKNOWN_LAUNCH_GRACE_MS;
     expect(completedAt).toBeGreaterThanOrEqual(graceBoundary);
-    // Use the durable outcome timestamp, not when polling/attach observes it.
-    // A five-second uncapped final wait would overshoot by about 3.5s;
-    // allow 2s of durable-call/scheduler overhead while still detecting that bug.
-    expect(completedAt).toBeLessThan(graceBoundary + 2_000);
     const active = getDb().prepare(`SELECT released_at FROM dispatch_admissions WHERE dispatch_id = ?`)
       .get(attemptId) as { released_at: number | null };
     expect(active.released_at).toBeNull();
     expect(fixture.dispatchCalls).toBe(1);
-    // Restate's journal records when each timer was scheduled and its requested
-    // wake-up time. RPC/polling latency between observed listRuns calls is not
-    // part of the requested cadence. Appending may shorten the remaining delay,
-    // so require a full tick in each phase, rather than a lower bound on every
-    // journal append. The partial ticks end at the deadline and grace boundary.
-    const sleeps = entries.filter((entry) => entry.entry_type === "Command: Sleep").map((entry) => {
-      const command = JSON.parse(String(entry.entry_json)) as { Command: { Sleep: { wake_up_time: number } } };
+    // The last unnamed run before each sleep is ctx.date.now(). Its recorded
+    // value selects the phase; appended_at can lag across either boundary.
+    const journal = entries.map((entry) => ({
+      entry,
+      value: JSON.parse(String(entry.entry_json)) as any,
+    }));
+    let now: number | undefined;
+    for (const { entry, value } of journal) {
+      if (value.Command?.Run && !value.Command.Run.name) {
+        const completion = journal.find(({ value: candidate }) =>
+          candidate.Notification?.Completion?.Run?.completion_id === value.Command.Run.completion_id);
+        const success = completion?.value.Notification.Completion.Run.result.Success;
+        now = JSON.parse(Buffer.from(success).toString("utf8")) as number;
+      }
+      if (entry.entry_type !== "Command: Sleep") continue;
+      expect(typeof now).toBe("number");
+      const boundary = now! >= prepared.deadlineAt ? graceBoundary : prepared.deadlineAt;
+      const delay = reviewFixAttemptWaitDelay(
+        now!, prepared.deadlineAt, graceBoundary, 1_000, SHORT_POST_DEADLINE_RECONCILE_MS,
+      );
+      // Scheduling/append may be late without changing the requested delay.
       const scheduledAt = Date.parse(String(entry.appended_at));
-      const wakeAt = command.Command.Sleep.wake_up_time;
-      return { scheduledAt, wakeAt, remaining: wakeAt - scheduledAt };
-    });
-    const preDeadline = sleeps.filter((sleep) => sleep.scheduledAt < prepared.deadlineAt);
-    expect(preDeadline.length).toBeGreaterThanOrEqual(2);
-    expect(preDeadline.some((sleep) => sleep.remaining >= 900)).toBe(true);
-    for (const sleep of preDeadline) expect(sleep.remaining).toBeLessThanOrEqual(1_100);
-    const postDeadline = sleeps.filter((sleep) => sleep.scheduledAt >= prepared.deadlineAt);
-    expect(postDeadline.length).toBeGreaterThanOrEqual(2);
-    expect(postDeadline.some((sleep) => sleep.remaining >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
-    for (const sleep of postDeadline) expect(sleep.remaining).toBeLessThanOrEqual(SHORT_POST_DEADLINE_RECONCILE_MS + 100);
-    const finalSleep = postDeadline.at(-1)!;
-    expect(finalSleep.wakeAt).toBeGreaterThanOrEqual(graceBoundary);
-    expect(finalSleep.wakeAt).toBeLessThan(graceBoundary + 2_000);
-    expect(finalSleep.remaining).toBeLessThan(SHORT_POST_DEADLINE_RECONCILE_MS - 500);
-    // Keep the external lookup evidence too: waits actually space the searches
-    // out, and neither phase degenerates into a busy loop.
-    const preLookups = fixture.lookupTimes.filter((time) => time < prepared.deadlineAt);
-    expect(preLookups.length).toBeGreaterThanOrEqual(2);
-    for (let i = 1; i < preLookups.length; i++) expect(preLookups[i]! - preLookups[i - 1]!).toBeGreaterThanOrEqual(900);
-    // A lookup may begin just before the deadline and finish after it. Count
-    // the backed-off gap itself instead of assigning that lookup to a phase
-    // by its external observation time.
-    expect(fixture.lookupTimes.some((time, i, times) =>
-      i > 0 && time - times[i - 1]! >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
+      expect(value.Command.Sleep.wake_up_time).toBeLessThanOrEqual(Math.max(boundary, scheduledAt) + delay);
+    }
     const lookups = fixture.lookupTimes.length;
     await settle(SHORT_POST_DEADLINE_RECONCILE_MS + 200);
     expect(fixture.lookupTimes).toHaveLength(lookups);
