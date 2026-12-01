@@ -246,8 +246,10 @@ export class KgSidecar {
     const env: NodeJS.ProcessEnv = { ...process.env };
 
     if (isRemoteKgStore(this._kgDir)) {
-      try { Object.assign(env, stardogChildEnv(), { KG_BACKEND: "stardog_run" }); }
-      catch { /* Database unavailable: retain the legacy environment fallback. */ }
+      // The image decides the source; the stored-value read only supplies its settings.
+      env.KG_BACKEND = "stardog_run";
+      try { Object.assign(env, stardogChildEnv()); }
+      catch { /* Database unavailable: retain the inherited KG_STARDOG_* values. */ }
       delete env.KG_DATA_DIR;
       delete env.KG_PARTS_DIR;
       console.error("[kg] serving remote store stardog_run");

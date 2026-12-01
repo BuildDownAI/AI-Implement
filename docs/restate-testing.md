@@ -353,7 +353,8 @@ wall-clock window, a `sys_invocation` read before a scheduled send was visible, 
 did not test, and the uncertain launch with an empty reconcile search that counted timer ticks inside its grace
 window). Scenarios follow five rules, and
 `src/__tests__/restate-test-hygiene.test.ts` (default suite) fails on the patterns that break them in every
-`*.restate.test.ts` file.
+`*.restate.test.ts` file. Do not compare a time from the SDK process with a time from the server process to the
+millisecond; compare two values from one clock, or assert the structure of the journal.
 
 1. **State produced by a one-way send, a schedule, or a resolve is read with `eventually`.** The harness exports
    `eventually(read, accept, { timeoutMs, intervalMs, label })`; on timeout it throws naming `label` and the last value
