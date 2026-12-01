@@ -14,7 +14,6 @@ import { validateKgSourcesDocument, validateKgCodeRepo, validateKgGraphLabel } f
  */
 
 import {
-  KG_GRAPH_SOURCE_SETTING_KEY,
   KG_NAMESPACE_SETTING_KEY,
   KG_STARDOG_RUN_TOKEN_HANDLED_SETTING_KEY,
   setStardogValues,
@@ -54,7 +53,6 @@ const validated = (validate: (raw: unknown) => string | null): SeedOnceSetting["
 export const SEED_ONCE_SETTINGS: readonly SeedOnceSetting[] = [
   { variable: "KG_CODE_REPO", key: "kg_code_repo", page: "/admin#kg-pipelines", seedValue: validated(validateKgCodeRepo) },
   { variable: "KG_GRAPH_LABEL", key: "kg_graph_label", page: "/admin#kg-pipelines", seedValue: validated(validateKgGraphLabel) },
-  { variable: "KG_BACKEND", key: KG_GRAPH_SOURCE_SETTING_KEY, page: "/admin#kg-pipelines", seedValue: (raw) => raw === "stardog_run" ? raw : null },
   ...[
     ["KG_STARDOG_DB", "kg_stardog_db"],
     ["KG_STARDOG_RUN_ENDPOINT", "kg_stardog_run_endpoint"],

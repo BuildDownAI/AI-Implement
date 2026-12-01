@@ -201,12 +201,12 @@ export async function awaitSentInvocations(
   return rows.length;
 }
 
-/** The full `sys_journal` rows of one invocation. A test that must prove a value is absent from the journal searches these. */
+/** The full `sys_journal` rows of one invocation, in journal index order. A test that must prove a value is absent from the journal searches these. */
 export async function journalEntries(adminBaseUrl: string, invocationId: string): Promise<Array<Record<string, unknown>>> {
   const response = await fetch(`${adminBaseUrl}/query`, { // restate-test-allow: sys_journal read, not an invocation lookup
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ query: `SELECT * FROM sys_journal WHERE id = '${invocationId}'` }),
+    body: JSON.stringify({ query: `SELECT * FROM sys_journal WHERE id = '${invocationId}' ORDER BY index` }),
   });
   if (!response.ok) throw new Error(`POST /query failed: HTTP ${response.status}`);
   return ((await response.json()) as { rows: Array<Record<string, unknown>> }).rows;
@@ -251,7 +251,7 @@ export async function journalEntryNames(adminBaseUrl: string, invocationId: stri
   const response = await fetch(`${adminBaseUrl}/query`, { // restate-test-allow: sys_journal read, not an invocation lookup
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ query: `SELECT name FROM sys_journal WHERE id = '${invocationId}'` }),
+    body: JSON.stringify({ query: `SELECT name FROM sys_journal WHERE id = '${invocationId}' ORDER BY index` }),
   });
   if (!response.ok) throw new Error(`POST /query failed: HTTP ${response.status}`);
   const rows = ((await response.json()) as { rows: Array<{ name?: string | null }> }).rows;
