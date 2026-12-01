@@ -8,6 +8,8 @@ import { findLinkByPr } from "./pr-links.js";
 // ---- Types ----
 
 export interface RunEntry {
+  abTest: { stage: string; row: "first" | "second"; reason?: string } | null;
+  invocations: Array<{ stage: string; provider: string; model: string }>;
   dispatchedAt: number;
   phase: string;
   status: string;
@@ -346,6 +348,12 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
   const repo = dispatches.find((d) => d.repo != null)?.repo ?? null;
 
   const runs: RunEntry[] = dispatches.map((d) => ({
+    abTest: (() => {
+      const stored = d.dispatch_id ? loadStoredAbTest(d.dispatch_id) : undefined;
+      return stored ? { stage: stored.stage, row: stored.row, ...(stored.reason === undefined ? {} : { reason: stored.reason }) } : null;
+    })(),
+    invocations: calls.filter(call => call.dispatch_id === d.dispatch_id)
+      .map(({ stage, provider, model }) => ({ stage, provider, model })),
     dispatchedAt: d.dispatched_at,
     phase: d.phase,
     status: d.status,
