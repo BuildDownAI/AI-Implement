@@ -42,9 +42,6 @@ function write(key: string, value: string): void {
   getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key, value);
 }
 
-export function getKgGraphSource(): KgGraphSource {
-  return read(KG_GRAPH_SOURCE_SETTING_KEY) === "stardog_run" ? "stardog_run" : "sidecar";
-}
 export function setKgGraphSource(source: KgGraphSource): void {
   if (source !== "sidecar" && source !== "stardog_run") throw new Error("Invalid KG graph source");
   write(KG_GRAPH_SOURCE_SETTING_KEY, source);
@@ -126,7 +123,9 @@ export function stardogChildEnv(): NodeJS.ProcessEnv {
   const values = getStardogValues();
   const runToken = token();
   return {
-    KG_BACKEND: getKgGraphSource(),
+    // The child is only given this environment on the Stardog image, where the image
+    // (the `.base-only` marker) has already decided the source.
+    KG_BACKEND: "stardog_run",
     KG_STARDOG_DB: values.db,
     KG_STARDOG_RUN_ENDPOINT: values.runEndpoint,
     KG_STARDOG_RUN_CONSOLE: values.runConsole,

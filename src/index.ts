@@ -4276,9 +4276,9 @@ export function makeKgRefreshAdminDeps(
 /**
  * The `set_kg_graph_source` dependencies (AII-1974), extracted from `main()` so the switch's
  * restart step is testable without booting the orchestrator. Bound even when no KG source
- * repo is configured: a base-only image switches between its absent sidecar graph and Stardog.
+ * repo is configured: the Stardog image starts its sidecar through the switch.
  *
- * The restart step starts a sidecar that did not start at boot (for example a base-only image
+ * The restart step starts a sidecar that did not start at boot (for example the Stardog image
  * whose Stardog values arrived later), then installs a probed provider so `/mcp`'s `tools/list`
  * advertises `kg_*` with no orchestrator restart. It keeps a provider that already exists.
  */
@@ -5611,8 +5611,8 @@ async function main(): Promise<void> {
     })
     : null;
   setKgRefreshToolDeps(kgComposition?.toolDeps ?? null);
-  // set_kg_graph_source (AII-1974): bound even without KG_SOURCE_REPO, because a base-only
-  // image switches between its absent sidecar graph and Stardog.
+  // set_kg_graph_source (AII-1974): bound even without KG_SOURCE_REPO, because the Stardog
+  // image starts its sidecar through the switch.
   setKgGraphSourceToolDeps(createKgGraphSourceToolDeps({ sidecar, memoryProviderId: config.memoryProviderId }));
   kgScheduleBound = kgComposition !== null;
   const kgServices = kgComposition?.services ?? [];

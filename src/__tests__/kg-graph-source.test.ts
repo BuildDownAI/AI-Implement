@@ -13,11 +13,13 @@ beforeEach(() => vi.stubEnv("RUNNER_TOKEN_SECRET", "kg-test-encryption-key"));
 afterEach(() => vi.unstubAllEnvs());
 
 describe("KG graph source", () => {
-  it("defaults to sidecar, validates writes, and persists across reopen", async () => {
+  it("validates and persists the source row across reopen", async () => {
     const f = await fixture();
-    expect(f.modules.kg.getKgGraphSource()).toBe("sidecar");
+    expect(f.modules.dedup.getDb().prepare("SELECT 1 FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
     f.modules.kg.setKgGraphSource("stardog_run");
-    expect((await f.reopen()).kg.getKgGraphSource()).toBe("stardog_run");
+    const restarted = await f.reopen();
+    expect(restarted.dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get())
+      .toEqual({ value: "stardog_run" });
     expect(() => f.modules.kg.setKgGraphSource("other" as never)).toThrow("Invalid KG graph source");
   });
 
@@ -35,7 +37,6 @@ describe("KG graph source", () => {
       db: "stored-db", runEndpoint: "https://query.example/sparql", runConsole: "https://console.example/",
       runPlatform: "https://import.example/", namespace: "https://kg.example/", graphName: "builddown-kg",
     };
-    kg.setKgGraphSource("stardog_run");
     kg.setStardogValues({ ...fields, token });
     expect(kg.getStardogValues()).toEqual({ ...fields, tokenSet: true });
     const settings = dedup.getDb().prepare("SELECT * FROM settings").all();
@@ -108,7 +109,7 @@ it("seeds values and encrypted token once, preserving even an unreadable token r
     KG_STARDOG_RUN_TOKEN: "seed-token", KG_STARDOG_DATASET: "dataset",
   };
   seed.seedSettingsFromEnv(env);
-  expect(kg.getKgGraphSource()).toBe("stardog_run");
+  expect(dedup.getDb().prepare("SELECT 1 FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
   expect(kg.stardogChildEnv()).toMatchObject({
     KG_STARDOG_DB: env.KG_STARDOG_DB, KG_NAMESPACE: env.KG_NAMESPACE,
     KG_STARDOG_RUN_ENDPOINT: env.KG_STARDOG_RUN_ENDPOINT, KG_STARDOG_RUN_CONSOLE: env.KG_STARDOG_RUN_CONSOLE,
@@ -160,14 +161,15 @@ it("keeps a cleared token cleared after reboot and reseed", async () => {
   expect(restarted.dedup.getDb().prepare("SELECT * FROM model_protected_secrets").all()).toEqual([]);
 });
 
-it("keeps a sidecar switch after reboot and reseed with KG_BACKEND=stardog_run", async () => {
+it("does not seed a source row and does not overwrite one, with KG_BACKEND=stardog_run", async () => {
   const f = await fixture();
   f.modules.seed.seedSettingsFromEnv(STARDOG_SEED_ENV);
-  expect(f.modules.kg.getKgGraphSource()).toBe("stardog_run");
-  f.modules.kg.setKgGraphSource("sidecar");
+  expect(f.modules.dedup.getDb().prepare("SELECT 1 FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
+  f.modules.kg.setKgGraphSource("stardog_run");
   const restarted = await f.reopen();
   restarted.seed.seedSettingsFromEnv(STARDOG_SEED_ENV);
-  expect(restarted.kg.getKgGraphSource()).toBe("sidecar");
+  expect(restarted.dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get())
+    .toEqual({ value: "stardog_run" });
 });
 
 it("keeps pre-seed saves, clears, and a sidecar choice through reboot and seeds only untouched values", async () => {
@@ -176,7 +178,8 @@ it("keeps pre-seed saves, clears, and a sidecar choice through reboot and seeds 
   f.modules.kg.setStardogValues({ db: "saved-db", runConsole: "", token: "saved-token" });
   const restarted = await f.reopen();
   restarted.seed.seedSettingsFromEnv(STARDOG_SEED_ENV);
-  expect(restarted.kg.getKgGraphSource()).toBe("sidecar");
+  expect(restarted.dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get())
+    .toEqual({ value: "sidecar" });
   expect(restarted.kg.getStardogValues()).toMatchObject({
     db: "saved-db", runConsole: "", runEndpoint: STARDOG_SEED_ENV.KG_STARDOG_RUN_ENDPOINT,
     namespace: STARDOG_SEED_ENV.KG_NAMESPACE, tokenSet: true,
@@ -210,7 +213,7 @@ it("still seeds a value that was never seeded or saved on a later boot", async (
   expect(restarted.kg.getStardogRunToken()).toBe("seed-token");
 });
 
-it.each([undefined, "sidecar", "STARDOG_RUN", "stardog_run "])("does not seed source from %s", async (backend) => {
+it.each([undefined, "sidecar", "STARDOG_RUN", "stardog_run ", "stardog_run"])("does not seed source from %s", async (backend) => {
   const { modules: { seed, dedup } } = await fixture();
   seed.seedSettingsFromEnv({ KG_BACKEND: backend });
   expect(dedup.getDb().prepare("SELECT 1 FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();

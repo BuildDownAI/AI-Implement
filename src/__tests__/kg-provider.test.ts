@@ -15,6 +15,15 @@ import {
 } from "../kg-provider.js";
 import type { KgToolResult, MemoryProvider, MemoryProviderCapabilities, SidecarHealth } from "../kg-provider.js";
 
+// The image, not an environment variable, now decides the graph source. These tests drive
+// that identity directly: `true` is the Stardog image (the `.base-only` marker), `false` a
+// local graph. The kg-sidecar module's real behavior is exercised in kg-sidecar.test.ts.
+const kgImage = vi.hoisted(() => ({ remote: false }));
+vi.mock("../kg-sidecar.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../kg-sidecar.js")>(),
+  isRemoteKgStore: () => kgImage.remote,
+}));
+
 // ---- parseSidecarRpcResponse ----
 
 describe("parseSidecarRpcResponse", () => {
@@ -517,7 +526,7 @@ describe("SidecarMemoryProvider probe", () => {
   }
 
   it("keeps local isError results healthy and passes them through", async () => {
-    vi.stubEnv("KG_BACKEND", "local");
+    kgImage.remote = false;
     try {
       const p = makeProvider();
       const result = { isError: true, content: [{ type: "text", text: "bad token" }] };
@@ -530,8 +539,8 @@ describe("SidecarMemoryProvider probe", () => {
   });
 
   describe("remote store", () => {
-    beforeEach(() => vi.stubEnv("KG_BACKEND", "stardog_run"));
-    afterEach(() => vi.unstubAllEnvs());
+    beforeEach(() => { kgImage.remote = true; });
+    afterEach(() => { kgImage.remote = false; });
 
     it("keeps a failed tools/list unavailable", async () => {
       queueConnectionError("ECONNREFUSED");
@@ -561,7 +570,7 @@ describe("SidecarMemoryProvider probe", () => {
       expect(sidecarHealthFields().sidecar.lastError).toBe("bad token");
       // Switching back to sidecar makes isRemoteKgStore() false; the next probe must not
       // carry the old Stardog error onto GET /.
-      vi.stubEnv("KG_BACKEND", "sidecar");
+      kgImage.remote = false;
       queueResponse(200, toolsListResult(ALL_SIX_TOOLS));
       expect(await provider.probe("list-only")).toMatchObject({ reachable: true, toolsListed: true, lastError: null });
       expect(sidecarHealthFields().sidecar.lastError).toBeNull();

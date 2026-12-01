@@ -1,0 +1,20 @@
+{
+  "request": {
+    "caller": {
+      "kind": "system",
+      "email": null,
+      "role": "admin"
+    },
+    "args": {
+      "teamKey": "STAGEREAD"
+    }
+  },
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"teamKey\":\"STAGEREAD\",\"agentMode\":\"legacy\",\"revision\":1,\"stages\":{\"implementation\":{\"agent\":\"claude\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-6\",\"fallbackModel\":\"claude-sonnet-4-6\",\"fallbackAccountProfileId\":\"stage-read\",\"accountProfileId\":\"stage-primary\",\"invocationTimeoutMs\":60000,\"abTest\":true}},\"accounts\":[{\"profileId\":\"stage-primary\",\"agent\":\"claude\",\"provider\":\"anthropic\",\"authMode\":\"anthropic-api-key\",\"status\":\"active\"},{\"profileId\":\"stage-read\",\"agent\":\"claude\",\"provider\":\"anthropic\",\"authMode\":\"anthropic-api-key\",\"status\":\"active\"}]}"
+      }
+    ]
+  }
+}

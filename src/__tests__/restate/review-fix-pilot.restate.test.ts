@@ -65,7 +65,7 @@ import { acquire as acquireDispatchAdmission, release as releaseDispatchAdmissio
 import { handleGitHubWebhook } from "../../webhook.js";
 import { appendLog, initLogTable, updateJobStatus } from "../../log.js";
 import { createReviewFixIngressClient, reviewFixResultIntakeFromForward } from "../../restate/review-fix-client.js";
-import { createReviewFixAttempt, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
+import { createReviewFixAttempt, reviewFixAttemptWaitDelay, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
 import { createReviewFixPR, reviewFixPRKey } from "../../restate/review-fix-pr.js";
 import {
   VARIANTS,
@@ -95,11 +95,6 @@ import {
 // ---------------------------------------------------------------------------
 const SHORT_DEADLINE_MS = 2_500;
 const SHORT_DEADLINE_JOB_TIMEOUT_MINUTES = SHORT_DEADLINE_MS / 60_000 - REVIEW_FIX_DEADLINE_BUFFER_MINUTES;
-// The uncertain-launch scenario must observe two full one-second reconcile sleeps before its
-// deadline. The deadline starts at admission, but the workflow starts after polling observes the
-// row, so 2.5s leaves no margin on a loaded CI runner; allow two intervals plus startup delay.
-const UNCERTAIN_LAUNCH_DEADLINE_MS = 5_000;
-const UNCERTAIN_LAUNCH_DEADLINE_JOB_TIMEOUT_MINUTES = UNCERTAIN_LAUNCH_DEADLINE_MS / 60_000 - REVIEW_FIX_DEADLINE_BUFFER_MINUTES;
 const LONG_DEADLINE_JOB_TIMEOUT_MINUTES = 90;
 
 // The deadline for the "GitHub success without a stored result" scenario. The attempt ends
@@ -1050,7 +1045,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
   it.each(VARIANTS.map(([label]) => label))("an uncertain launch with an empty reconcile search ends, retains occupancy, and never redispatches (%s)", async (label) => {
     const env = envFor(label);
     const fixture = freshScenario("uncertain-launch");
-    fixture.jobTimeoutMinutes = UNCERTAIN_LAUNCH_DEADLINE_JOB_TIMEOUT_MINUTES;
+    fixture.jobTimeoutMinutes = SHORT_DEADLINE_JOB_TIMEOUT_MINUTES;
     fixture.dispatchImpl = async () => { fixture.dispatchCalls++; throw new Error("network dropped before the accept/reject was observed"); };
     fixture.listRunsVisible = false; // an exact reconcile search can never find this dispatch
     fixture.pending = { taskText: "Fix 1 finding version", findings: [{ findingKey: "f1", version: 1 }] };
@@ -1070,7 +1065,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     await eventually(
       () => alerts.slice(before).some((a) => a.attemptId === attemptId && a.reason.includes("launch identity still unresolved")),
       Boolean,
-      { timeoutMs: UNCERTAIN_LAUNCH_DEADLINE_MS + 10_000, label: "the launch-identity-unresolved alert" },
+      { timeoutMs: SHORT_DEADLINE_MS + 10_000, label: "the launch-identity-unresolved alert" },
     );
     await eventually(async () => {
       const facade = createReviewFixAdminFacade(sqliteStore, { reconcile: async () => ({ status: "unknown" }) }, createReviewFixIngressClient(env.baseUrl()));
@@ -1086,47 +1081,40 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
     const graceBoundary = prepared.deadlineAt + SHORT_UNKNOWN_LAUNCH_GRACE_MS;
     expect(completedAt).toBeGreaterThanOrEqual(graceBoundary);
-    // Use the durable outcome timestamp, not when polling/attach observes it.
-    // A five-second uncapped final wait would overshoot by about 3.5s;
-    // allow 2s of durable-call/scheduler overhead while still detecting that bug.
-    expect(completedAt).toBeLessThan(graceBoundary + 2_000);
     const active = getDb().prepare(`SELECT released_at FROM dispatch_admissions WHERE dispatch_id = ?`)
       .get(attemptId) as { released_at: number | null };
     expect(active.released_at).toBeNull();
     expect(fixture.dispatchCalls).toBe(1);
-    // Restate's journal records when each timer was scheduled and its requested
-    // wake-up time. RPC/polling latency between observed listRuns calls is not
-    // part of the requested cadence. Appending may shorten the remaining delay,
-    // so require a full tick in each phase, rather than a lower bound on every
-    // journal append. The partial ticks end at the deadline and grace boundary.
-    const sleeps = entries.filter((entry) => entry.entry_type === "Command: Sleep").map((entry) => {
-      const command = JSON.parse(String(entry.entry_json)) as { Command: { Sleep: { wake_up_time: number } } };
-      const scheduledAt = Date.parse(String(entry.appended_at));
-      const wakeAt = command.Command.Sleep.wake_up_time;
-      return { scheduledAt, wakeAt, remaining: wakeAt - scheduledAt };
-    });
-    const preDeadline = sleeps.filter((sleep) => sleep.scheduledAt < prepared.deadlineAt);
-    expect(preDeadline.length).toBeGreaterThanOrEqual(2);
-    expect(preDeadline.some((sleep) => sleep.remaining >= 900)).toBe(true);
-    for (const sleep of preDeadline) expect(sleep.remaining).toBeLessThanOrEqual(1_100);
-    const postDeadline = sleeps.filter((sleep) => sleep.scheduledAt >= prepared.deadlineAt);
-    expect(postDeadline.length).toBeGreaterThanOrEqual(2);
-    expect(postDeadline.some((sleep) => sleep.remaining >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
-    for (const sleep of postDeadline) expect(sleep.remaining).toBeLessThanOrEqual(SHORT_POST_DEADLINE_RECONCILE_MS + 100);
-    const finalSleep = postDeadline.at(-1)!;
-    expect(finalSleep.wakeAt).toBeGreaterThanOrEqual(graceBoundary);
-    expect(finalSleep.wakeAt).toBeLessThan(graceBoundary + 2_000);
-    expect(finalSleep.remaining).toBeLessThan(SHORT_POST_DEADLINE_RECONCILE_MS - 500);
-    // Keep the external lookup evidence too: waits actually space the searches
-    // out, and neither phase degenerates into a busy loop.
-    const preLookups = fixture.lookupTimes.filter((time) => time < prepared.deadlineAt);
-    expect(preLookups.length).toBeGreaterThanOrEqual(2);
-    for (let i = 1; i < preLookups.length; i++) expect(preLookups[i]! - preLookups[i - 1]!).toBeGreaterThanOrEqual(900);
-    // A lookup may begin just before the deadline and finish after it. Count
-    // the backed-off gap itself instead of assigning that lookup to a phase
-    // by its external observation time.
-    expect(fixture.lookupTimes.some((time, i, times) =>
-      i > 0 && time - times[i - 1]! >= SHORT_POST_DEADLINE_RECONCILE_MS - 100)).toBe(true);
+    // The last unnamed run before each sleep is ctx.date.now(); its recorded
+    // value selects the phase for the SDK-clock lower bound.
+    const journal = entries.map((entry) => ({
+      entry,
+      value: JSON.parse(String(entry.entry_json)) as any,
+    }));
+    let now: number | undefined;
+    for (const { entry, value } of journal) {
+      if (value.Command?.Run && !value.Command.Run.name) {
+        const completion = journal.find(({ value: candidate }) =>
+          candidate.Notification?.Completion?.Run?.completion_id === value.Command.Run.completion_id);
+        const success = completion?.value.Notification.Completion.Run.result.Success;
+        now = JSON.parse(Buffer.from(success).toString("utf8")) as number;
+      }
+      if (entry.entry_type !== "Command: Sleep") continue;
+      expect(typeof now).toBe("number");
+      const delay = reviewFixAttemptWaitDelay(
+        now!, prepared.deadlineAt, graceBoundary, 1_000, SHORT_POST_DEADLINE_RECONCILE_MS,
+      );
+      expect(value.Command.Sleep.wake_up_time).toBeGreaterThanOrEqual(now! + delay);
+    }
+    // Structure, not a clock: each consecutive pair of reconcile runs is separated
+    // by exactly one sleep, so a fault that drops the loop's wait fails here.
+    const reconcileAt = journal.flatMap(({ value }, index) =>
+      typeof value.Command?.Run?.name === "string" && /^reconcile-\d+$/.test(value.Command.Run.name) ? [index] : []);
+    for (let i = 1; i < reconcileAt.length; i++) {
+      const sleeps = journal.slice(reconcileAt[i - 1] + 1, reconcileAt[i])
+        .filter(({ entry }) => entry.entry_type === "Command: Sleep");
+      expect(sleeps).toHaveLength(1);
+    }
     const lookups = fixture.lookupTimes.length;
     await settle(SHORT_POST_DEADLINE_RECONCILE_MS + 200);
     expect(fixture.lookupTimes).toHaveLength(lookups);

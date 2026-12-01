@@ -990,7 +990,7 @@ describe("ordered account preparation", () => {
     try {
       const result = ready(await prep.prepareAgentRun(request(), deps));
       const stored = JSON.parse(rows("run_agent_config_snapshots")[0].resolved_config_json as string);
-      expect(prep.loadStoredAbTest("d1")).toEqual({ row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
+      expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
       expect(stored.selection).toEqual(winnerSelection);
       expect(stored.accountFallbacks).toEqual(winnerFallbacks);
       expect(result.selection).toEqual(stored.selection);
@@ -1051,6 +1051,7 @@ describe("explicit A/B rows", () => {
     }), deps));
     expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
     expect(prep.loadStoredAbTest("d1")).toEqual({
+      stage: "implementation",
       row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0,
     });
   });
@@ -1068,7 +1069,7 @@ describe("explicit A/B rows", () => {
     const frozen = payload("d1");
     ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "other" } }), deps));
     expect(payload("d1")).toEqual(frozen);
-    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
     expect(prep.loadStoredAbTest("base")).toBeUndefined();
     const legacy = payload("d1");
     delete legacy.selection;
@@ -1101,7 +1102,7 @@ describe("explicit A/B rows", () => {
       accountProfileId: "fallback", provider: "anthropic", model: "project-fallback",
     });
     expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
   });
 
   it("puts the project fallback account first among the first row's stored fallbacks", async () => {
