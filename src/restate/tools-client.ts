@@ -4,6 +4,7 @@
 //
 // The credential never enters the request to the ingress: only the already-verified Caller
 // does, because the ingress journals request bodies (the trust boundary named in AII-710).
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import type { AccessRole } from "../access-entries.js";
 import type { Caller } from "../mcp-identity.js";
 import { systemCaller } from "../mcp-identity.js";
@@ -181,7 +182,7 @@ export async function callTool(
         ...(deps.idempotencyKey ? { "idempotency-key": deps.idempotencyKey } : {}),
       },
       body: JSON.stringify({ caller, args }),
-      signal: AbortSignal.timeout(CALL_TOOL_TIMEOUT_MS),
+      signal: AbortSignal.timeout(name === "check_openrouter_costs" ? OPENROUTER_COST_TOOL_TIMEOUT_MS : CALL_TOOL_TIMEOUT_MS),
     });
   } catch {
     return { status: "unavailable" };
