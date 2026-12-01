@@ -3144,7 +3144,6 @@ function handleGetSettings(
     kg_code_repo: dbSettings.kgCodeRepo,
     kg_graph_label: dbSettings.kgGraphLabel,
     stardogTokenSet: stardog.tokenSet,
-    kgCustomerRepo: Boolean(process.env.KG_SOURCE_REPO),
     linearPickupLabel: {
       value: dbSettings.linearPickupLabel,
       effective: getLinearPickupLabel(),
@@ -3371,7 +3370,6 @@ async function handlePostSettings(
     kg_code_repo: dbSettings.kgCodeRepo,
     kg_graph_label: dbSettings.kgGraphLabel,
     stardogTokenSet: stardog.tokenSet,
-    kgCustomerRepo: Boolean(process.env.KG_SOURCE_REPO),
     linearPickupLabel: {
       value: dbSettings.linearPickupLabel,
       effective: getLinearPickupLabel(),

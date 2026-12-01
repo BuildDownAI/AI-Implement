@@ -783,7 +783,6 @@ describe("kg graph source settings (AII-2077)", () => {
     kg_code_repo: "BuildDownAI/bd-knowledge-graph",
     kg_graph_label: "Builddown KG",
     stardogTokenSet: false,
-    kgCustomerRepo: false,
   };
 
   function mount(opts: { settings?: Record<string, unknown>; save?: { status: number; body: unknown } } = {}) {
