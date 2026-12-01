@@ -218,6 +218,11 @@ export interface RunnerResultBody {
   /** How many invocation records the runner dropped (malformed or past the cap) before sending; absent when none. */
   invocationsDropped?: number;
   /**
+   * Per-invocation OpenRouter generation ids (AII-2189): `{ invocationId, generationIds }` entries, sanitized
+   * on intake; absent when none survive. Older orchestrators ignore the unknown key.
+   */
+  openrouterGenerations?: import("./pipeline/types.js").OpenRouterGenerations[];
+  /**
    * SHAs the job pushed, oldest first (AII-1562); `[]` when nothing was pushed. Absent when the runner
    * did not report, which is distinct from empty. Dropped with a warning when malformed.
    */
