@@ -257,7 +257,7 @@ export class KgSidecar {
     for (const key of Object.keys(env)) {
       if (key.startsWith("KG_STARDOG_")) delete env[key];
     }
-    if (env.KG_BACKEND === "stardog_run") delete env.KG_BACKEND;
+    delete env.KG_BACKEND;
 
     if (existsSync(this._runtimeDataDir)) {
       const markerPath = join(this._runtimeDataDir, COMPLETION_MARKER);
