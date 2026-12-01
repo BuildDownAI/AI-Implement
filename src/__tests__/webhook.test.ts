@@ -3351,3 +3351,114 @@ describe("orchestrator Claude review starts", () => {
     } finally { release(); }
   });
 });
+
+// The forwarded-event caller uses this contract without constructing HTTP objects.
+describe("dispatchGitHubEvent", () => {
+  const pr = {
+    number: 42,
+    html_url: "https://github.com/org/repo/pull/42",
+    head: { ref: "ai-implement/aii-1-fix", sha: "current" },
+  };
+  const repository = { full_name: "org/repo" };
+
+  function seed() {
+    const id = appendDispatch({ issueId: "issue-1", issueIdentifier: "AII-1", repo: "org/repo" });
+    log.updateJobStatus(id, "completed", "success", pr.html_url);
+  }
+
+  function reviewInput() {
+    return {
+      event: "pull_request_review", deliveryId: "direct-review",
+      payload: {
+        action: "submitted", repository, pull_request: pr, installation: { id: 123 },
+        review: { id: 7, state: "changes_requested", body: "Fix the race.", user: { login: "human", type: "User" } },
+      },
+    };
+  }
+
+  it("handles pull_request synchronize with the existing acknowledgement", async () => {
+    seed();
+    expect(await webhook.dispatchGitHubEvent({
+      event: "pull_request", payload: { action: "synchronize", repository, pull_request: pr },
+    }, {})).toEqual({ status: "handled", code: 200, body: { acknowledged: true, reason: "awaiting_gap_analysis_result" } });
+  });
+
+  it("handles reviews and reports only the existing review-fix duplicate", async () => {
+    seed();
+    const first = await webhook.dispatchGitHubEvent(reviewInput(), {});
+    const second = await webhook.dispatchGitHubEvent(reviewInput(), {});
+    expect(first).toMatchObject({ status: "handled", code: 200, body: { queued: true, duplicate: false } });
+    expect(second).toEqual({ status: "duplicate", code: 200, body: { ...first.body, duplicate: true } });
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toHaveLength(1);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(1);
+  });
+
+  it("records human inline comments without starting a fix", async () => {
+    seed();
+    const result = await webhook.dispatchGitHubEvent({
+      event: "pull_request_review_comment", deliveryId: "inline",
+      payload: { action: "created", repository, pull_request: pr,
+        comment: { body: "Check this guard.", path: "src/x.ts", line: 3, user: { login: "human", type: "User" } } },
+    }, {});
+    expect(result).toMatchObject({ status: "handled", code: 200, body: { recorded: true, reason: "awaiting_changes_requested" } });
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toMatchObject([{ body: "Check this guard.", path: "src/x.ts", line: 3 }]);
+    expect(reviewFixQueue.getPendingReviewFixes()).toEqual([]);
+  });
+
+  it("handles issue comments through the existing review classifier", async () => {
+    seed();
+    const result = await webhook.dispatchGitHubEvent({
+      event: "issue_comment", deliveryId: "issue-comment",
+      payload: { action: "created", repository,
+        issue: { number: 42, html_url: pr.html_url, pull_request: {} },
+        comment: { created_at: new Date().toISOString(), user: { login: "claude[bot]", type: "Bot" },
+          body: '## Review\n\n```json review-findings\n{"schema":"review-findings/v1","verdict":"changes_requested","findings":[{"severity":"blocking","body":"Fix the race."}]}\n```' } },
+    }, {});
+    expect(result).toMatchObject({ status: "handled", code: 200, body: { queued: true, duplicate: false } });
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toHaveLength(1);
+  });
+
+  it("handles push availability refresh", async () => {
+    const availability = await import("../deploy-availability.js");
+    const refresh = vi.spyOn(availability, "refreshAvailability").mockResolvedValue({
+      available: false, runningCommit: "current", headCommit: "current", checkedAt: 1, isDowngrade: false,
+    });
+    const selfDeploy = { owner: "org", repo: "repo", branch: "main", runningCommit: "current" };
+    const result = await webhook.dispatchGitHubEvent({ event: "push", payload: { ref: "refs/heads/main", repository } }, {
+      appId: "app", privateKey: "key", selfDeploy,
+    });
+    expect(result).toEqual({ status: "handled", code: 200, body: { refreshed: true } });
+    expect(refresh).toHaveBeenCalledWith({ appId: "app", privateKey: "key", ...selfDeploy });
+    refresh.mockRestore();
+  });
+
+  it("gives ignored results a reason without adding it to the response body", async () => {
+    const result = await webhook.dispatchGitHubEvent({ event: "unknown", payload: {} }, {});
+    expect(result).toEqual({ status: "ignored", reason: "ignored", code: 200, body: { ignored: true } });
+  });
+
+  it("reports unavailable ingress and forwards redeliveries without local deduplication", async () => {
+    seed();
+    hoisted.getMappings.mockReturnValue({ AII: makeMapping({ owner: "org", repo: "repo" }) });
+    expect(await webhook.dispatchGitHubEvent(reviewInput(), {})).toEqual({ status: "unavailable", code: 503, body: { error: "restate_unavailable" } });
+    const ingress = {
+      feedback: vi.fn<import("../restate/review-fix-client.js").ReviewFixIngressClient["feedback"]>().mockResolvedValue({ status: "accepted" }),
+      result: vi.fn().mockResolvedValue({ status: "unavailable" as const }),
+      cancel: vi.fn().mockResolvedValue({ status: "accepted" as const }),
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await webhook.dispatchGitHubEvent(reviewInput(), { reviewFixIngress: ingress })).toEqual({ status: "handled", code: 202, body: { forwarded: true } });
+    }
+    expect(ingress.feedback).toHaveBeenCalledTimes(2);
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toEqual([]);
+  });
+
+  it("cancels closed PRs before merge filtering and reports cancellation unavailability", async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error("unavailable"));
+    const result = await webhook.dispatchGitHubEvent({ event: "pull_request", payload: {
+      action: "closed", repository, pull_request: { ...pr, merged: false },
+    } }, { onReviewFixPrClosed: cancel });
+    expect(cancel).toHaveBeenCalledWith("org/repo", 42);
+    expect(result).toEqual({ status: "unavailable", code: 503, body: { error: "Review-fix cancellation unavailable" } });
+  });
+});
