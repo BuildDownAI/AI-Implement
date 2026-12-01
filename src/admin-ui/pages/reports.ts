@@ -44,7 +44,6 @@ export const reportsHtml = `
       <div class="card-header"><h2 class="card-title">A/B test</h2>
         <div class="card-subtitle">Moved issues stay in their group and are excluded from comparison figures.</div></div>
       <div class="card-body tight"><table class="tbl">
-        <thead><tr><th>Stage jobs</th><th>Stage avg duration (ms)</th><th>Project</th><th>Group</th><th>Provider</th><th>Model</th><th>Issues</th><th>Moved issues</th><th>Jobs</th><th>One-shot</th><th>Approved jobs</th><th>Approved</th><th>Avg passes</th><th>Avg duration (ms)</th><th>Stopped jobs</th><th>Cost (USD)</th><th>Tokens in</th><th>Tokens out</th></tr></thead>
         <tbody id="reports-ab-test-body"></tbody>
       </table></div>
     </div>
@@ -124,6 +123,9 @@ export const reportsHtml = `
 
 export const reportsScript = `
 (function () {
+  const AB_COLUMN_LABELS = ['Project', 'Group', 'Provider', 'Model', 'Issues', 'Moved issues', 'Jobs',
+    'One-shot', 'Approved jobs', 'Approved', 'Avg passes', 'Avg duration (ms)', 'Stopped jobs', 'Cost (USD)',
+    'Tokens in', 'Tokens out'];
   function pct(v) {
     return v == null ? '\u2014' : (v * 100).toFixed(1) + '%';
   }
@@ -252,10 +254,19 @@ export const reportsScript = `
       const abTest = data.abTest || [];
       document.getElementById('reports-ab-test').classList.toggle('hidden', abTest.length === 0);
       for (const project of abTest) {
+        const stageName = String(project.stage);
+        const stageLabel = stageName.charAt(0).toUpperCase() + stageName.slice(1);
+        // The stage under test is named in the columns so a planning entry shows
+        // its planning run values; implementation keeps its previous labels.
+        const stageColumns = stageName === 'implementation'
+          ? ['Stage jobs', 'Stage avg duration (ms)'] : [stageLabel + ' jobs', stageLabel + ' avg time'];
         const heading = document.createElement('tr');
-        heading.innerHTML = '<th colspan="18" title="' + window.escAttr(project.stage) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(project.stage) + '</h4>' +
-          (project.stage === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : '') + '</th>';
+        heading.innerHTML = '<th colspan="18" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
+          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : '') + '</th>';
         abBody.appendChild(heading);
+        const columns = document.createElement('tr');
+        columns.innerHTML = stageColumns.concat(AB_COLUMN_LABELS).map(cell => '<th scope="col">' + window.esc(cell) + '</th>').join('');
+        abBody.appendChild(columns);
         for (const group of ['first', 'second']) {
           const m = project[group];
           const values = [m.stageJobs, m.stageAvgDurationMs, project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,

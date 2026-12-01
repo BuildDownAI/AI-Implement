@@ -752,6 +752,23 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       ? findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId
       : undefined) ?? job.issue_id;
   };
+  const snapshotProjectKeyStmt = db.prepare("SELECT project_key FROM run_agent_config_snapshots WHERE dispatch_id = ?");
+  const storedProjectKey = (job: FleetDispatchRow): string | null => {
+    if (!job.dispatch_id) return null;
+    return (snapshotProjectKeyStmt.get(job.dispatch_id) as { project_key: string } | undefined)?.project_key ?? null;
+  };
+  // A retained issue identity may have planning retries; the earliest stored plan
+  // in the entry is the first one that can explain a downstream outcome.
+  const planStartsByProject = new Map<string, Map<string, number>>();
+  for (const entry of projects.values()) {
+    if (entry.stage !== "planning") continue;
+    const byIssue = planStartsByProject.get(entry.projectKey) ?? new Map<string, number>();
+    for (const row of [...entry.rows.first, ...entry.rows.second]) {
+      if (row.job.phase !== "planning") continue;
+      byIssue.set(row.issueId, Math.min(row.job.dispatched_at, byIssue.get(row.issueId) ?? Infinity));
+    }
+    planStartsByProject.set(entry.projectKey, byIssue);
+  }
   const abTest = Array.from(projects.values(), ({ projectKey, stage, rows: project }) => {
     const stageCalls = (id: string) => (callsByDispatch.get(id) ?? []).filter(call => call.stage === stage);
     const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
@@ -760,17 +777,17 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         .map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));
       const stageJobs = eligibleRows.map(row => row.job);
-      // Retained assignments may have planning retries; the first qualifying
-      // dispatch is the earliest plan that can explain a downstream outcome.
+      // A planning result counts only implementation jobs in the same stored
+      // project, dispatched no earlier than the issue's first plan for this entry,
+      // and never a row that failed before it started.
+      const planStarts = planStartsByProject.get(projectKey);
       const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job => {
-        if (job.phase === "planning") return false;
-        const stored = job.dispatch_id ? loadStoredAbTest(job.dispatch_id) : null;
-        const admission = job.dispatch_id ? readAdmission(job.dispatch_id) : null;
-        const owner = stored?.projectKey ?? admission?.mappingKey ?? job.team_key;
-        if (owner !== projectKey) return false;
+        if (job.phase === "planning" || job.status === "dispatch-failed") return false;
+        if (storedProjectKey(job) !== projectKey) return false;
         const issueId = issueIdForJob(job);
-        return eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo &&
-          job.dispatched_at >= row.job.dispatched_at);
+        const start = planStarts?.get(issueId);
+        return start !== undefined && eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo) &&
+          job.dispatched_at >= start;
       });
       const completed = stageJobs.filter(job => job.completed_at !== null);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };

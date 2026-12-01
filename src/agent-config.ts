@@ -396,7 +396,7 @@ function resolveStage(
   return { selection, sources };
 }
 
-/** Shared effective merge and checks for preparation and current diagnostics. */
+/** The stage under test, from an explicit request or the stored project toggle. */
 function fallbackAbTestStage(input: ResolveStageAgentConfigInput): AbTestStageName | undefined {
   // An explicit row with no stage is the pre-planning caller: it meant implementation.
   return input.abTestStage ?? abTestStage(input.projectConfig) ?? (input.abTestRow ? "implementation" : undefined);
@@ -407,6 +407,7 @@ function usesNamedFallbackAccount(input: ResolveStageAgentConfigInput, stage: St
   return stage === "implementation" || fallbackAbTestStage(input) === stage;
 }
 
+/** Shared effective merge and checks for preparation and current diagnostics. */
 function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: StageName, profileById: Map<string, AccountProfile>) {
   const defaults = input.orchestratorDefaults.stages?.[stage];
   const override = input.projectConfig?.stages?.[stage];
