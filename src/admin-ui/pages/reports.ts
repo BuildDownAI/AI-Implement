@@ -252,6 +252,10 @@ export const reportsScript = `
       const abTest = data.abTest || [];
       document.getElementById('reports-ab-test').classList.toggle('hidden', abTest.length === 0);
       for (const project of abTest) {
+        const heading = document.createElement('tr');
+        heading.innerHTML = '<th colspan="16" title="' + window.escAttr(project.stage) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(project.stage) + '</h4>' +
+          (project.stage === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : '') + '</th>';
+        abBody.appendChild(heading);
         for (const group of ['first', 'second']) {
           const m = project[group];
           const values = [project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,

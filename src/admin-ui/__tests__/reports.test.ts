@@ -88,6 +88,7 @@ function mountPage(report: FleetReport, jobs: unknown[] = []): { win: Record<str
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const win = dom.window as any as Record<string, unknown> & { loadReports: () => Promise<void> };
   win["api"] = async (url: string) => ({ ok: true, status: 200, json: async () => (url.startsWith("/api/log") ? jobs : report) });
+  win["escAttr"] = (s: string) => (win["esc"] as (value: string) => string)(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   win["esc"] = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   win["registerPage"] = () => {};
   const script = dom.window.document.createElement("script");
@@ -279,13 +280,15 @@ describe("reports page render", () => {
 
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
   const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
-    jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
+    stageJobs: 3, stageAvgDurationMs: 100, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
     avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null, tokensIn: 10, tokensOut: 2 };
-  const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", first: group, second: group }] };
+  const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", stage: "planning", first: group, second: group }] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
-  const rows = doc.querySelectorAll('#reports-ab-test-body tr');
+  const rows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
   expect(rows).toHaveLength(2);
+  expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toBe("<project> — planning");
+  expect(doc.querySelector("#reports-ab-test-body p")!.textContent).toContain("implementation results of the issues of each group");
   const headers = doc.querySelectorAll('#reports-ab-test thead th');
   expect(headers).toHaveLength(16);
   expect(Array.from(headers, cell => cell.textContent)).not.toContain('Estimated cost (USD)');
@@ -298,6 +301,10 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   expect(rows[1]!.textContent).toContain('<project>second');
   expect(rows[0]!.querySelector('provider')).toBeNull();
   expect(doc.getElementById('reports-ab-test')!.classList.contains('hidden')).toBe(false);
+  report.abTest[0]!.stage = "implementation";
+  await win.loadReports();
+  expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toContain("implementation");
+  expect(doc.querySelector("#reports-ab-test-body p")).toBeNull();
   report.abTest = [];
   await win.loadReports();
   expect(doc.querySelectorAll('#reports-ab-test-body tr')).toHaveLength(0);
