@@ -102,6 +102,33 @@ function insertSubStep(
 // ---- getIssueReportCard tests ----
 
 describe("getIssueReportCard", () => {
+  it("reads each dispatch's A/B row and actual stage invocations", () => {
+    const db = dedup.getDb();
+    for (const [i, dispatchId] of ["ab", "fallback", "missing", undefined].entries()) {
+      insertDispatch({ issueIdentifier: "AII-AB", dispatchId, dispatchedAt: 100 + i });
+    }
+    storeSnapshot("ab", "frozen", false, { row: "second", issueId: "issue" });
+    storeSnapshot("fallback", "frozen", false, { row: "first", issueId: "issue", reason: "no-second-row" });
+    const insert = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at)
+      VALUES (?, ?, ?, 'test', 1, 'codex', ?, ?, 'test', 'succeeded', 1)`);
+    insert.run("planning", "ab", "planning", "openai", "planner");
+    insert.run("primary", "ab", "implementation", "openai", "primary");
+    insert.run("fallback", "ab", "implementation", "openrouter", "fallback");
+    insert.run("other", "fallback", "review", "openai", "reviewer");
+    const runs = rc.getIssueReportCard("AII-AB")!.runs;
+    expect(runs.map(run => run.abTest)).toEqual([
+      { stage: "implementation", row: "second" },
+      { stage: "implementation", row: "first", reason: "no-second-row" }, null, null,
+    ]);
+    expect(runs.map(run => run.invocations)).toEqual([
+      [{ stage: "planning", provider: "openai", model: "planner" },
+        { stage: "implementation", provider: "openai", model: "primary" },
+        { stage: "implementation", provider: "openrouter", model: "fallback" }],
+      [{ stage: "review", provider: "openai", model: "reviewer" }], [], [],
+    ]);
+  });
+
   it("keeps reported totals separate from estimates across dispatches without storing estimates", () => {
     const prices: ModelPrice[] = JSON.parse(readFileSync(new URL("./fixtures/contracts/model-prices/several-models.json", import.meta.url), "utf8")).response.body.prices;
     const first = insertDispatch({ issueIdentifier: "AII-EST", dispatchId: "estimate-first" });
