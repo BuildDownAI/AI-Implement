@@ -265,14 +265,14 @@ export function loadStoredFallbackModels(dispatchId: string): Partial<Record<Sta
 
 interface StoredAbTest { stage: "implementation"; row: "first" | "second"; issueId: string; reason?: "no-second-row" }
 
-export function loadStoredAbTest(dispatchId: string): (Omit<StoredAbTest, "stage"> & { projectKey: string; chosen: number }) | undefined {
+export function loadStoredAbTest(dispatchId: string): (StoredAbTest & { projectKey: string; chosen: number }) | undefined {
   const row = readSnapshotRow(dispatchId);
   if (!row) return undefined;
   try {
     const parsed = JSON.parse(row.resolved_config_json);
     const abTest = parsed.abTest;
     if (abTest?.stage !== "implementation" || !["first", "second"].includes(abTest.row) || typeof abTest.issueId !== "string") return undefined;
-    return { row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key, chosen: parsed.selection?.implementation?.chosen ?? 0 };
+    return { stage: abTest.stage, row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key, chosen: parsed.selection?.implementation?.chosen ?? 0 };
   } catch { return undefined; }
 }
 

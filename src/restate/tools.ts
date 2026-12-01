@@ -34,7 +34,7 @@ import {
   type Machine,
 } from "../fly-machines.js";
 import { getDb } from "../dedup.js";
-import { getOrchestratorDefaults, isProjectConfigured } from "../agent-config-store.js";
+import { getOrchestratorDefaults, getProjectStageConfig, listAccountProfiles, isProjectConfigured } from "../agent-config-store.js";
 import { summarizeSetupChecks } from "../setup-checks/index.js";
 import { rowNeedsAttention } from "../setup-checks/recheck.js";
 import { breakersForIssue } from "../dispatch-breaker.js";
@@ -705,7 +705,7 @@ export const getIssueDispatchStatus = tool(
 );
 
 export const GET_ISSUE_REPORT_CARD_DESCRIPTION =
-  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Use this to understand the full history and outcome of an issue.";
+  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Each run adds `abTest: { stage, row, reason? } | null` from its stored dispatch record (null with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
 
 export const getIssueReportCardTool = tool(
   {
@@ -1736,6 +1736,32 @@ export const addModelAccountTool = tool(
   },
 );
 
+export const getProjectStageSettingsTool = tool(
+  {
+    description: "Read stored project stage settings and safe model account profiles, without resolving defaults.",
+    input: z.object({ teamKey: z.string() }).strict(),
+    role: "admin",
+    operation: "read",
+  },
+  async (_ctx, input): Promise<ToolResponse> => {
+    const result = (() => {
+      const { teamKey } = input.args;
+      if (!Object.hasOwn(getMappings(), teamKey)) return null;
+      const stored = getProjectStageConfig(teamKey);
+      return {
+        teamKey,
+        agentMode: stored?.config.mode ?? "legacy",
+        revision: stored?.revision ?? null,
+        ...(stored?.config.stages === undefined ? {} : { stages: stored.config.stages }),
+        accounts: listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) =>
+          ({ profileId, agent, provider, authMode, status })),
+      };
+    })();
+    if (!result) return toolError("mapping-not-found");
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  },
+);
+
 export const setProjectStageTool = tool(
   {
     description: "Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks.",
@@ -2145,6 +2171,7 @@ export const orchestratorTools = restate.service({
     start_deploy: startDeployTool,
     add_project: addProjectTool,
     add_model_account: addModelAccountTool,
+    get_project_stage_settings: getProjectStageSettingsTool,
     set_project_stage: setProjectStageTool,
     set_project_agent_mode: setProjectAgentModeTool,
     set_project_execution_mode: setProjectExecutionModeTool,

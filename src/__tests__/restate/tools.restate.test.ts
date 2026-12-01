@@ -1,11 +1,11 @@
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
 import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
-import { getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
+import { getProjectStageConfig, listAccountProfiles, getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
 import { createSession } from "../../admin-session.js";
 import { handleAdminRequest } from "../../admin.js";
 import { initReconciliationTable } from "../../reconciliation.js";
-import { readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { createModelPrices, type ModelPrice } from "../../restate/model-prices.js";
 import { setObjectState } from "./harness.js";
 // Binary-backed round-trip coverage for the orchestratorTools service (src/restate/tools.ts,
@@ -40,6 +40,7 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
   switch (name) {
     case "get_fly_setup": return {};
+    case "get_project_stage_settings": return { teamKey: "BDS" };
     case "unpark_issue": return { identifier: "CON-146" };
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
     case "set_project_execution_mode": return { teamKey: "BDS", mode: "github-actions" };
@@ -230,6 +231,62 @@ describe("orchestratorTools (Restate)", () => {
 
   afterAll(async () => {
     await stopAll(environments);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("reads stored stage settings with safe accounts (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const teamKey = "STAGEREAD";
+    upsertMapping(teamKey, makeMapping());
+    const request = { caller: SYSTEM, args: { teamKey } };
+    const invoke = (key = teamKey) => callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "get_project_stage_settings", { ...request, args: { teamKey: key } });
+    try {
+      const accounts = () => listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) => ({ profileId, agent, provider, authMode, status }));
+      expect(JSON.parse((await invoke()).content[0].text)).toEqual({ teamKey, agentMode: "legacy", revision: null, accounts: accounts() });
+      saveAccountProfileRevision({ profileId: "stage-read", revision: 1, identity: "PRIVATE IDENTITY", agent: "claude",
+        provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:stage-read" } });
+      saveAccountProfileRevision({ profileId: "stage-primary", revision: 1, identity: "PRIVATE PRIMARY", agent: "claude",
+        provider: "anthropic", authMode: "anthropic-api-key" });
+      const secrets = createModelProtectedSecrets({ env: { RUNNER_TOKEN_SECRET: "stage-read-encryption" } });
+      expect(secrets.write("model-account:stage-read", "PRIVATE-STORED-API-KEY").ok).toBe(true);
+      const written = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "set_project_stage", {
+        caller: SYSTEM, args: { teamKey, stage: "implementation", agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", accountProfileId: "stage-primary", invocationTimeoutMs: 60000, abTest: true, fallbackModel: "claude-sonnet-4-6", fallbackAccountProfileId: "stage-read" },
+      });
+      expect(written.isError, written.content[0].text).toBeFalsy();
+      const response = await invoke();
+      const answer = JSON.parse(response.content[0].text);
+      const stored = getProjectStageConfig(teamKey)!;
+      expect(answer).toEqual({ teamKey, agentMode: stored.config.mode, revision: stored.revision, stages: stored.config.stages, accounts: accounts() });
+      expect(Object.keys(answer).sort()).toEqual(["accounts", "agentMode", "revision", "stages", "teamKey"]);
+      expect(answer.stages).toEqual({ implementation: { agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", accountProfileId: "stage-primary", invocationTimeoutMs: 60000, abTest: true, fallbackModel: "claude-sonnet-4-6", fallbackAccountProfileId: "stage-read" } });
+      for (const account of answer.accounts) expect(Object.keys(account).sort()).toEqual(["agent", "authMode", "profileId", "provider", "status"]);
+      for (const secret of ["PRIVATE-STORED-API-KEY", "PRIVATE IDENTITY", "model-account:stage-read"]) expect(response.content[0].text).not.toContain(secret);
+      const file = new URL("../../../docs/contracts/get_project_stage_settings/stored.json", import.meta.url);
+      const exchange = { request, response };
+      if (process.env.UPDATE_CONTRACT_FIXTURES === "1") {
+        mkdirSync(new URL(".", file), { recursive: true });
+        writeFileSync(file, JSON.stringify(exchange, null, 2) + "\n");
+      }
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(exchange);
+      expect(await invoke("UNKNOWN-STAGE-READ")).toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+      const denied = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "get_project_stage_settings", {
+        caller: { kind: "human", email: "user@example.com", role: "user" }, args: { teamKey },
+      });
+      expect(denied).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: get_project_stage_settings requires the admin role" }] });
+      const invalid = await fetch(env.baseUrl() + "/orchestratorTools/get_project_stage_settings", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...request, args: { teamKey, extra: true } }),
+      });
+      expect(invalid.ok).toBe(false);
+    } finally {
+      const db = dedup.getDb();
+      db.prepare("DELETE FROM stage_agent_config_revisions WHERE scope_kind = 'project' AND scope_key = ?").run(teamKey);
+      db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+      db.prepare("DELETE FROM model_protected_secrets WHERE secret_ref = ?").run("model-account:stage-read");
+      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-read");
+      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-read");
+      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-primary");
+      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-primary");
+
+    }
   });
 
   it.each(VARIANTS.map(([label]) => label))("returns reviewer scores to a user with nested args (%s)", async (label) => {
