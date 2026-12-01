@@ -596,11 +596,6 @@ describe("orchestratorTools (Restate)", () => {
       }
     } finally {
       db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
-      db.prepare("DELETE FROM model_protected_secrets WHERE secret_ref = ?").run("model-account:stage-read");
-      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-read");
-      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-read");
-      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-primary");
-      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-primary");
       resetRunnerBackendCache();
       setRunnerMode("default");
     }
@@ -642,11 +637,6 @@ describe("orchestratorTools (Restate)", () => {
       expect(row()).toEqual(beforeFullAccess);
     } finally {
       db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
-      db.prepare("DELETE FROM model_protected_secrets WHERE secret_ref = ?").run("model-account:stage-read");
-      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-read");
-      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-read");
-      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-primary");
-      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-primary");
       resetRunnerBackendCache();
       setRunnerMode("default");
     }

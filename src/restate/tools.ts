@@ -705,7 +705,7 @@ export const getIssueDispatchStatus = tool(
 );
 
 export const GET_ISSUE_REPORT_CARD_DESCRIPTION =
-  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Use this to understand the full history and outcome of an issue.";
+  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Each run adds `abTest: { stage, row, reason? } | null` from its stored dispatch record (null with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
 
 export const getIssueReportCardTool = tool(
   {
