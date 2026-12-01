@@ -253,12 +253,19 @@ excludes `test-org/%` repos. The response has:
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
   `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match
   `byModel`. For planning entries, result measures come from the implementation
-  jobs of the group's stored issue identities in the same project mapping and repository,
-  dispatched at or after a qualifying planning dispatch in the report window; usage and costs come only from
-  planning calls. For implementation entries, existing values are unchanged.
+  jobs that used the plan of the test, under these rules. **Project and repository:**
+  a job counts only when the stored run snapshot of its dispatch has the entry's
+  project key and its repository matches that of the group's planning dispatch; a job
+  with no known project is not counted. **Time:** a job counts only when its
+  `dispatched_at` is at or after the `dispatched_at` of the issue's first planning
+  dispatch that has the stored A/B record of the entry, so a job that ran before the
+  test's plan is not counted. **Failed dispatch:** a `dispatch-failed` row is not counted.
+  Usage and costs come only from planning calls. For implementation entries, existing
+  values are unchanged.
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
-  its completed jobs' durations; these repeat `jobs` and `avgDurationMs` for
-  implementation entries. Invalid snapshots
+  its completed jobs' durations; for a planning entry they are the planning run's
+  values, while for implementation entries they repeat `jobs` and `avgDurationMs`.
+  Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.
 * `oneShotPct` and `eventualPct`: first-pass approval per eligible implementation

@@ -1145,7 +1145,7 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" }, provider = "openai", fallbackModel?: string) {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" }, provider = "openai", fallbackModel?: string, projectKey = "project") {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
     agent: "codex", provider, model: stage === (abTest?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
@@ -1158,7 +1158,7 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
   const revision = { configRevisionId: "revision", revision: 1 };
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
-    VALUES (?, ?, 'project', ?, ?, ?, 1)`).run(dispatchId, dispatchId,
+    VALUES (?, ?, ?, ?, ?, ?, 1)`).run(dispatchId, dispatchId, projectKey,
       malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { [abTest.stage ?? "implementation"]: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
@@ -1381,7 +1381,7 @@ describe("fleet A/B comparison", () => {
     const at = Date.now() - 10000;
     insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
     storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
-    for (const [name, offset, teamKey, repo] of [
+    for (const [name, offset, projectKey, repo] of [
       ["before", -1, "project", "acme/repo"],
       ["boundary", 0, "project", "acme/repo"],
       ["after", 1, "project", "acme/repo"],
@@ -1389,8 +1389,10 @@ describe("fleet A/B comparison", () => {
       ["other-repo", 3, "project", "other/repo"],
     ] as const) {
       const included = name === "boundary" || name === "after";
-      const job = insertDispatch({ repo, teamKey, dispatchId: name, issueId: "shared", dispatchedAt: at + offset,
+      const job = insertDispatch({ repo, teamKey: projectKey, dispatchId: name, issueId: "shared", dispatchedAt: at + offset,
         phase: name === "after" ? "review-fix" : "implementation" });
+      // Stored project ownership is what scopes a planning result, not the row's team key.
+      storeSnapshot(name, "implementer", false, undefined, "openai", undefined, projectKey);
       db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(included ? 100 : 900, job);
       insertFeedbackLoopStep(job, { approved: included, iterations: included ? 1 : 4, terminationReason: "done",
         passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: included }] });
@@ -1399,6 +1401,50 @@ describe("fleet A/B comparison", () => {
       [at, at - 1, at, at + 1, at + 2, at + 3].map(dispatched_at => ({ dispatched_at })));
     expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ jobs: 2, approvedJobs: 2,
       approvedPct: 1, oneShotPct: 1, avgPasses: 1, avgDurationMs: 100 });
+  });
+
+  it("keeps a planning comparison inside the stored project of the entry", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10000;
+    for (const projectKey of ["project-a", "project-b"]) {
+      const plan = insertDispatch({ repo: "acme/repo", dispatchId: `plan-${projectKey}`, phase: "planning",
+        issueId: `${projectKey}-dispatch`, dispatchedAt: at });
+      // Both projects share one tracker issue identity.
+      storeSnapshot(`plan-${projectKey}`, "planner", false, { row: "first", issueId: "shared", stage: "planning" },
+        "openai", undefined, projectKey);
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 10 WHERE id = ?").run(plan);
+      const job = insertDispatch({ repo: "acme/repo", dispatchId: `impl-${projectKey}`, issueId: "shared",
+        dispatchedAt: at + 100, status: "completed" });
+      // A snapshot without A/B metadata still establishes project ownership.
+      storeSnapshot(`impl-${projectKey}`, "implementer", false, undefined, "openai", undefined, projectKey);
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    }
+    const entries = rc.getFleetReport().abTest;
+    expect(entries.map(entry => entry.projectKey)).toEqual(["project-a", "project-b"]);
+    for (const entry of entries) expect(entry.first).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1 });
+  });
+
+  it("does not count a job whose stored project is unknown", () => {
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    // Same issue identity and a qualifying timestamp, but no snapshot record.
+    insertDispatch({ repo: "acme/repo", dispatchId: "no-snapshot", issueId: "shared", dispatchedAt: at + 1 });
+    // A stored project_key still establishes ownership even when the config is malformed.
+    insertDispatch({ repo: "acme/repo", dispatchId: "malformed", issueId: "shared", dispatchedAt: at + 2 });
+    storeSnapshot("malformed", "implementer", true);
+    expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ issues: 1, jobs: 1 });
+  });
+
+  it("does not count a dispatch-failed row in a planning group", () => {
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    insertDispatch({ repo: "acme/repo", dispatchId: "failed", issueId: "shared", dispatchedAt: at + 1,
+      status: "dispatch-failed" });
+    storeSnapshot("failed", "implementer");
+    expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ issues: 1, jobs: 0 });
   });
 
   it("compares planning cohorts using implementation outcomes and planning usage", () => {
@@ -1465,6 +1511,8 @@ describe("fleet A/B comparison", () => {
         const impl = `impl-${name}`;
         const job = insertDispatch({ repo: "acme/repo", dispatchId: impl, issueId,
           status: moved ? "timed_out" : "completed" });
+        // Implementation jobs carry the entry's stored project key so the plan scopes them.
+        storeSnapshot(impl, "implementer");
         db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(moved ? 800 : 100, job);
         insertFeedbackLoopStep(job, { approved: !moved, iterations: moved ? 4 : 1, terminationReason: "done",
           passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: !moved }] });

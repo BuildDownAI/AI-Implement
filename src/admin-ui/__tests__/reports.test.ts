@@ -289,11 +289,12 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   expect(rows).toHaveLength(2);
   expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toBe("<project> — planning");
   expect(doc.querySelector("#reports-ab-test-body p")!.textContent).toContain("implementation results of the issues of each group");
-  const headers = doc.querySelectorAll('#reports-ab-test thead th');
-  expect(headers).toHaveLength(18);
-  expect(Array.from(headers).slice(0, 2).map(cell => cell.textContent)).toEqual(['Stage jobs', 'Stage avg duration (ms)']);
-  expect(doc.querySelector('#reports-ab-test-body th')!.getAttribute('colspan')).toBe('18');
-  expect(Array.from(headers, cell => cell.textContent)).not.toContain('Estimated cost (USD)');
+  const heading = doc.querySelector('#reports-ab-test-body th')!;
+  expect(heading.getAttribute('colspan')).toBe('18');
+  const columns = Array.from(doc.querySelectorAll('#reports-ab-test-body th[scope="col"]'), cell => cell.textContent);
+  expect(columns).toHaveLength(18);
+  expect(columns.slice(0, 2)).toEqual(['Planning jobs', 'Planning avg time']);
+  expect(columns).not.toContain('Estimated cost (USD)');
   for (const row of rows) {
     const cells = row.querySelectorAll('td');
     expect(cells).toHaveLength(18);
@@ -308,8 +309,40 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   await win.loadReports();
   expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toContain("implementation");
   expect(doc.querySelector("#reports-ab-test-body p")).toBeNull();
+  const implColumns = Array.from(doc.querySelectorAll('#reports-ab-test-body th[scope="col"]'), cell => cell.textContent);
+  expect(implColumns.slice(0, 2)).toEqual(['Stage jobs', 'Stage avg duration (ms)']);
+  const implRow = doc.querySelector('#reports-ab-test-body tr:has(td)')!;
+  // An implementation entry keeps its earlier presentation: no stage-named cells.
+  expect(Array.from(implRow.querySelectorAll('td')).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '42']);
   report.abTest = [];
   await win.loadReports();
   expect(doc.querySelectorAll('#reports-ab-test-body tr')).toHaveLength(0);
   expect(doc.getElementById('reports-ab-test')!.classList.contains('hidden')).toBe(true);
+});
+
+it("names the stage in planning values, shows absent ones as em dashes, and escapes stage text", async () => {
+  const group = { provider: null, model: null, issues: 0, movedIssues: 0,
+    stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
+    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
+  const odd = { projectKey: "p", stage: "<plan>ning" as FleetReport["abTest"][number]["stage"],
+    first: { ...group, stageJobs: 3, stageAvgDurationMs: 0 },
+    // An older or partial report may omit the values; the page shows its absent marker.
+    second: { ...group, stageJobs: null as unknown as number } };
+  const impl = { projectKey: "p", stage: "implementation" as const, first: { ...group, stageJobs: 1 }, second: group };
+  const report: FleetReport = { ...baseReport, abTest: [odd, impl] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const columnRows = doc.querySelectorAll('#reports-ab-test-body tr:has(th[scope="col"])');
+  expect(columnRows).toHaveLength(2);
+  const oddColumns = Array.from(columnRows[0]!.querySelectorAll("th"), cell => cell.textContent);
+  expect(oddColumns.slice(0, 2)).toEqual(["<plan>ning jobs", "<plan>ning avg time"]);
+  expect(columnRows[0]!.querySelector("plan")).toBeNull();
+  const oddRows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
+  expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0"]);
+  expect(Array.from(oddRows[1]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["\u2014", "\u2014"]);
+  // The implementation entry keeps its earlier labels, and its rows stay aligned with them.
+  const implColumns = Array.from(columnRows[1]!.querySelectorAll("th"), cell => cell.textContent);
+  expect(implColumns.slice(0, 2)).toEqual(["Stage jobs", "Stage avg duration (ms)"]);
+  expect(Array.from(oddRows[2]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["1", "\u2014"]);
+  for (const row of Array.from(oddRows)) expect(row.querySelectorAll("td")).toHaveLength(columnRows[0]!.querySelectorAll("th").length);
 });

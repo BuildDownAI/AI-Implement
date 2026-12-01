@@ -727,7 +727,7 @@ export const getIssueReportCardTool = tool(
 );
 
 export const GET_FLEET_REPORT_DESCRIPTION =
-  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project with issue counts and moved issues excluded from implementation outcome and cost comparisons, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. Optional `days` parameter (default 30) controls the look-back window.";
+  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning or implementation) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. Optional `days` parameter (default 30) controls the look-back window.";
 
 export const GetFleetReportArgsSchema = z.object({ days: z.number().optional() });
 
