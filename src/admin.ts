@@ -51,8 +51,10 @@ import {
 import {
   STAGE_AGENT_CONFIG_VERSION,
   STAGE_NAMES,
+  AB_TEST_STAGE_NAMES,
   STORED_STAGE_SELECTION_FIELDS,
   validateAccounts,
+  isAbTestStage,
   type StageAgentConfigurationV1,
   type StageName,
   type ResolveStageAgentConfigInput,
@@ -4654,6 +4656,7 @@ function storedConfigView(stored: { configRevisionId: string; revision: number; 
     enabled: stored.config.mode === "configured",
     mode: stored.config.mode,
     stages: stored.config.stages ?? {},
+    abTestStages: AB_TEST_STAGE_NAMES,
     revision: stored.revision,
     configRevisionId: stored.configRevisionId,
     updatedAt: stored.createdAt,
@@ -4674,11 +4677,11 @@ function validateStagesBody(stages: unknown, defaults = false): string | null {
         continue;
       }
       if (field === "abTest") {
-        if (defaults || stage !== "implementation" || typeof value !== "boolean") return "abTest must be a boolean in project implementation settings";
+        if (defaults || !isAbTestStage(stage) || typeof value !== "boolean") return `abTest must be a boolean in project ${AB_TEST_STAGE_NAMES.join(" and ")} settings`;
         continue;
       }
       if (field === "fallbackAccountProfileId") {
-        if (defaults || stage !== "implementation") return "fallbackAccountProfileId is only supported in project implementation settings";
+        if (defaults || !isAbTestStage(stage)) return `fallbackAccountProfileId is only supported in project ${AB_TEST_STAGE_NAMES.join(" and ")} settings`;
         if (value === null) continue;
         if (typeof value !== "string" || value.trim() === "") return `stages.${stage}.${field} is malformed`;
         continue;
@@ -4734,7 +4737,7 @@ function handleGetProjectAgentConfig(res: http.ServerResponse, projectKey: strin
     return;
   }
   const stored = getProjectStageConfig(projectKey);
-  json(res, 200, { projectKey, ...(stored ? storedConfigView(stored) : { enabled: false, mode: "legacy", stages: {} }) });
+  json(res, 200, { projectKey, ...(stored ? storedConfigView(stored) : { enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES }) });
 }
 
 /** Per-field overlay: a supplied field replaces the stored one (null clears it back to inheritance); the rest stay. */
