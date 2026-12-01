@@ -58,35 +58,44 @@ in each eligible stage block, and saves it with **Save agent settings**, includi
 legacy projects. Checking one stage disables the other's checkbox and names the stage
 under test until it is turned off.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed runs participate when the stored project toggle is true, an admission record
-exists and is not planning, a tracker issue is found, no implementation model override
-is set on the issue, and the runtime provides the ModelAbTest ingress client.
+Managed runs participate when the stored project toggle is true, the dispatch runs that
+stage, a tracker issue is found, no issue model override is set for that stage, and the
+runtime provides the ModelAbTest ingress client. A planning dispatch participates only
+when planning is under test; an implementation or review-fix dispatch participates only
+when implementation is under test. Every other dispatch gets no row and stores no A/B
+record.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
 ModelAbTest alone assigns the row for the project and issue. If the object does not
 answer, preparation holds with `preparation_failed`; it never guesses a row.
 An issue that started before the toggle was on gets its row at its next run.
-Preparation receives the assigned row and tracker issue id.
-Row `first` uses ordinary resolution. Row `second` starts implementation at entry 2,
+Preparation receives the assigned row, its stage and the tracker issue id. The stage is
+a value on both the request and the stored record, so the same code serves planning and
+implementation. A record written before the stage became a value is read as
+`implementation`.
+Row `first` uses ordinary resolution. Row `second` starts the stage under test at entry 2,
 with blank models inherited from entry 1 before selection; entry 1 is excluded from
 selection and fallbacks, and a project account override is not mandatory for this row.
 With a project fallback account, that named entry and its fallback model are row 2.
-Planning and review are unchanged. The second row is usable only when the chosen
-implementation entry is entry 2 (stored chosen index 1). If resolution selects any
-other entry, fails, chooses the same provider and model as entry 1
+The other stages resolve as they do with no test. A planning run on row 2 keeps its
+planning tool list and read-only policy; the row changes only its account and model.
+The second row is usable only when the chosen entry for the stage under test is entry 2
+(stored chosen index 1). If resolution selects any other entry, fails, chooses the same
+provider and model as entry 1
 (including an inherited blank model), or its credential is
 not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
 reason `no-second-row`. This is a moved run in group `second`, never a refusal.
 Operational database failures still fail preparation.
 
-The immutable `resolved_config_json` stores `abTest: { stage: "implementation", row,
-issueId }`, always retaining the row from ModelAbTest, plus `reason: "no-second-row"`
+The immutable `resolved_config_json` stores `abTest: { stage, row, issueId }`, always
+retaining the row from ModelAbTest, plus `reason: "no-second-row"`
 when ordinary resolution is used instead. Retries reuse that record;
-`loadStoredAbTest` reads it with the project key and stored implementation selection
+`loadStoredAbTest` reads it with the stage, project key and stored selection for that stage
 `chosen` index (defaulting to 0 without a stored selection). A run is moved if that
 index differs from its row (0 for first, 1 for second), or an implementation call
 differs from its stored model or provider. Without an explicit row there is no
-new key. Managed dispatch omits A/B assignment for implementation issue-model overrides.
+new key. Managed dispatch omits A/B assignment for an issue-model override on the stage
+under test.
 Historical `preferOpenModel` metadata is discarded on read and omitted on the next save.
 
 Before rolling back this feature, remove the `abTest` key entirely from every

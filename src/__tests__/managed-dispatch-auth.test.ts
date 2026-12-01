@@ -12,6 +12,8 @@ import type * as SessionModule from "../model-session-store.js";
 import type * as PrepModule from "../agent-run-preparation.js";
 import type { ModelAuthRuntime } from "../model-auth-runtime.js";
 import { createModelSessionKeyProvider } from "../model-session-keys.js";
+import { AB_TEST_STAGE_NAMES, type AbTestStageName } from "../agent-config.js";
+import type { DispatchAdmissionKind } from "../dispatch-admission.js";
 import { makeChatGptPlanRecord } from "./helpers/builders.js";
 import { testDb } from "./helpers/test-db.js";
 
@@ -499,15 +501,22 @@ it("carries preparation fallbacks and pairs managed envelope fields", async () =
 });
 
 describe("managed A/B assignment", () => {
-  async function admit(dispatchId = "d1", pr = false, planning = false) {
+  /** Which dispatch kinds run each stage under test; review fixes and gap-fills run implementation. */
+  const DISPATCH_KINDS: Record<AbTestStageName, DispatchAdmissionKind[]> = {
+    implementation: ["implementation", "gap-fill"],
+    planning: ["planning"],
+  };
+  const ALL_DISPATCH_KINDS: DispatchAdmissionKind[] = ["planning", "implementation", "gap-fill"];
+
+  async function admit(dispatchId = "d1", kind: DispatchAdmissionKind = "implementation", pr = false, issueId = "tracker-id") {
     const { acquire } = await import("../dispatch-admission.js");
     expect(acquire({
       dispatchId, mappingKey: "AII", backend: "fly-machines", cap: 10,
       lifecycleOwner: { kind: "legacy" },
-      kind: planning ? "planning" : pr ? "gap-fill" : "implementation",
+      kind,
       scope: pr
         ? { kind: "pr", issueId: "not-the-tracker-id", installationId: "1", repository: "acme/app", prNumber: 42 }
-        : { kind: "issue", issueScope: "AII", issueId: "tracker-id" },
+        : { kind: "issue", issueScope: "AII", issueId },
     }).ok).toBe(true);
   }
 
@@ -580,7 +589,7 @@ describe("managed A/B assignment", () => {
     const prepare = vi.spyOn(prepMod, "prepareAgentRun");
     await admit();
     launchOf(await adapter.prepareManagedDispatch(req(), runtime));
-    expect(prepare.mock.calls[0][0].abTest).toEqual({ row: "second", issueId: "tracker-id" });
+    expect(prepare.mock.calls[0][0].abTest).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id" });
     expect(payload().abTest).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id" });
     const frozen = payload();
     expect(await adapter.prepareManagedDispatch(req(), runtime)).toEqual({ kind: "hold", code: "bootstrap_consumed" });
@@ -591,16 +600,59 @@ describe("managed A/B assignment", () => {
       role: "implementation", source: "result",
       issue: { trackerKind: "linear", mappingKey: "AII", trackerIssueId: "tracker-id", identifier: null, title: null, url: null },
     });
-    await admit("later", true);
+    await admit("later", "gap-fill", true);
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "later" }), runtime));
     expect(assign.mock.calls).toEqual(Array(2).fill(["AII", "tracker-id"]));
     expect(payload("later").abTest).toEqual(frozen.abTest);
   });
 
+  it.each(AB_TEST_STAGE_NAMES)("assigns a %s row to every dispatch that runs that stage", async stage => {
+    toggle(false);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true } } });
+    for (const kind of DISPATCH_KINDS[stage]) {
+      const assign = vi.fn(async () => "second" as const);
+      runtime.assignModelAbTestRow = assign;
+      const dispatchId = `${stage}-${kind}`;
+      await admit(dispatchId, kind, false, `tracker-${dispatchId}`);
+      launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
+      expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`);
+      expect(payload(dispatchId).abTest).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
+    }
+  });
+
+  // Every (stage under test, dispatch kind that does not run it) pair, so no stage is named in the matrix.
+  const NON_MATCHING = AB_TEST_STAGE_NAMES.flatMap(stage => ALL_DISPATCH_KINDS
+    .filter(kind => !DISPATCH_KINDS[stage].includes(kind))
+    .map(kind => ({ stage, kind })));
+
+  it.each(NON_MATCHING)("stores nothing when $stage is under test but the dispatch is $kind", async ({ stage, kind }) => {
+    toggle(false);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true } } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("d1", kind);
+    launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(assign).not.toHaveBeenCalled();
+    expect(payload()).not.toHaveProperty("abTest");
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("skips a %s issue-model override for the stage under test", async stage => {
+    toggle(false);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true } } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("d1", DISPATCH_KINDS[stage][0]!);
+    launchOf(await adapter.prepareManagedDispatch(req({ issueModels: { [stage]: "m" } }), runtime));
+    expect(assign).not.toHaveBeenCalled();
+    expect(payload()).not.toHaveProperty("abTest");
+  });
+
   it.each(["no admission", "unlinked PR", "planning", "toggle off", "override", "no function"])(
     "skips assignment and metadata for %s", async (reason) => {
       toggle(reason !== "toggle off");
-      if (reason !== "no admission") await admit("d1", reason === "unlinked PR", reason === "planning");
+      if (reason !== "no admission") {
+        await admit("d1", reason === "planning" ? "planning" : reason === "unlinked PR" ? "gap-fill" : "implementation", reason === "unlinked PR");
+      }
       const assign = vi.fn(async () => "second" as const);
       if (reason !== "no function") runtime.assignModelAbTestRow = assign;
       const decision = await adapter.prepareManagedDispatch(req(reason === "override" ? { issueModels: { implementation: "m" } } : {}), runtime);

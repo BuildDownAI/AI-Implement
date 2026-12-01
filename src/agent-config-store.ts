@@ -27,6 +27,7 @@ import {
   type StageAgent,
   type StageAgentConfigurationV1,
   type StageConfigResolution,
+  type AbTestStageName,
   type StageName,
   type StoredStageSelectionField,
 } from "./agent-config.js";
@@ -521,6 +522,7 @@ export function resolveCandidateProjectStageConfig(
   candidate: StageAgentConfigurationV1,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+  abTestStage?: AbTestStageName,
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
@@ -534,6 +536,7 @@ export function resolveCandidateProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
+      abTestStage,
       requireFallbackAccount: true,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
@@ -633,7 +636,13 @@ export function setProjectConfigured(projectKey: string, configured: boolean, cr
  * Resolves a project's stage configuration from current heads. Legacy (no row or mode=legacy) resolves as such;
  * a disabled, archived, or unknown profile throws.
  */
-export function resolveProjectStageConfig(projectKey: string, remainingJobMs?: number, checkAccount?: ResolveStageAgentConfigInput["checkAccount"], abTestRow?: ResolveStageAgentConfigInput["abTestRow"]): ProjectStageResolution {
+export function resolveProjectStageConfig(
+  projectKey: string,
+  remainingJobMs?: number,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+  abTestRow?: ResolveStageAgentConfigInput["abTestRow"],
+  abTestStage?: AbTestStageName,
+): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
   return db.transaction(() => {
@@ -646,6 +655,7 @@ export function resolveProjectStageConfig(projectKey: string, remainingJobMs?: n
       remainingJobMs,
       checkAccount,
       abTestRow,
+      abTestStage,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
     if (!defaultsRow || !projectRow) throw new Error("configured resolution requires orchestrator and project config rows");
