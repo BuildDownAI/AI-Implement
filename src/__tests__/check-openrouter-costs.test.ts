@@ -153,7 +153,7 @@ it("bounds response body consumption and sanitizes credential resolver exception
 
 it("returns slow multi-invocation comparisons through the tool transport after 60 seconds", async () => {
   const { row, credentials } = await fixture();
-  for (let i = 0; i < 7; i++) row(`slow-${i}`, 0, [`gen-${i}`]);
+  for (let i = 0; i < 25; i++) row(`slow-${i}`, 0, [`gen-${i}`]);
   vi.useFakeTimers();
   // Native AbortSignal.timeout does not use Vitest's clock.
   vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
@@ -176,15 +176,34 @@ it("returns slow multi-invocation comparisons through the tool transport after 6
     });
     await vi.advanceTimersByTimeAsync(70_000);
     const response = await pending;
-    expect(endpoint.calls).toHaveLength(7);
+    expect(endpoint.calls).toHaveLength(25);
     expect(response.status).toBe("ok");
     if (response.status !== "ok") throw new Error("Missing comparisons");
     const result = JSON.parse(response.content[0]!.text);
-    expect(result.invocations).toHaveLength(7);
+    expect(result.invocations).toHaveLength(25);
     expect(result.invocations.every((r: { status: string }) => r.status === "error")).toBe(true);
     expect(result.totals.complete).toBe(false);
   } finally {
     vi.clearAllTimers();
     vi.useRealTimers();
   }
+});
+
+
+it("shares four lookup workers across 200 single-id invocations", async () => {
+  const { row, credentials } = await fixture();
+  for (let i = 0; i < 200; i++) row(`invocation-${i}`, 0, [`gen-${i}`]);
+  let active = 0, peak = 0;
+  const fake = fakeFetch({ "GET /api/v1/generation": async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await Promise.resolve();
+    active--;
+    return { json: { data: { total_cost: 0 } } };
+  } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(fake.calls).toHaveLength(200);
+  expect(peak).toBe(4);
+  expect(result.invocations).toHaveLength(200);
+  expect(result.invocations.every(r => r.status === "match")).toBe(true);
 });

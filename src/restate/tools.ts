@@ -769,7 +769,7 @@ export const checkOpenRouterCostsTool = tool(
     operation: "read",
     // Keep the secret-bearing HTTP batch in one step without default invoker interruption.
     inactivityTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS,
-    abortTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS,
+    abortTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS + 5 * 60_000,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("check-openrouter-costs", () => checkOpenRouterCosts(

@@ -1,4 +1,4 @@
-import { OPENROUTER_COST_MAX_IDS, OPENROUTER_COST_REQUEST_TIMEOUT_MS } from "./openrouter-cost-limits.js";
+import { OPENROUTER_COST_MAX_IDS, OPENROUTER_COST_POOL_SIZE, OPENROUTER_COST_REQUEST_TIMEOUT_MS } from "./openrouter-cost-limits.js";
 import { getDb } from "./dedup.js";
 import { resolveModelCredential, type ModelCredentialDeps, type CredentialRequest } from "./model-credentials.js";
 
@@ -57,7 +57,9 @@ export async function checkOpenRouterCosts(
   let remaining = OPENROUTER_COST_MAX_IDS;
   let idsNotChecked = 0;
   const invocations: Comparison[] = [];
-  // Process invocations in stored-id order; each invocation has at most four requests in flight.
+  const lookups: Array<() => Promise<void>> = [];
+  const finalize: Array<() => void> = [];
+  // Resolve every account before starting the dispatch-wide lookup pool.
   for (const row of rows) {
     let usage;
     try { usage = JSON.parse(row.usage_json); } catch { continue; }
@@ -88,13 +90,11 @@ export async function checkOpenRouterCosts(
         result.reason = "account unavailable"; continue;
       }
       const key = account.secret.apiKey;
-      let cursor = 0;
       let sum = zero();
       let missing = false;
       let failed = false;
-      await Promise.all(Array.from({ length: Math.min(4, selected.length) }, async () => {
-        while (cursor < selected.length) {
-          const id = selected[cursor++]!;
+      for (const id of selected) {
+        lookups.push(async () => {
           try {
             const response = await fetchImpl(`https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(id)}`, {
               headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(OPENROUTER_COST_REQUEST_TIMEOUT_MS), redirect: "error",
@@ -103,7 +103,7 @@ export async function checkOpenRouterCosts(
               if (response.status === 404) missing = true;
               else failed = true;
               await response.body?.cancel();
-              continue;
+              return;
             }
             // Node 24 exposes the JSON numeric source, avoiding a float round-trip for total_cost.
             const body = JSON.parse(await response.text(), (name: string, value: unknown, context?: { source?: string }) =>
@@ -113,21 +113,28 @@ export async function checkOpenRouterCosts(
             if (!cost) failed = true;
             else sum = add(sum, cost);
           } catch { failed = true; }
-        }
-      }));
-      result.openrouterCostUsd = format(sum);
-      if (failed || !stored || validIds.length !== ids.length) {
-        result.reason = "cost check failed";
-      } else if (missing || skipped > 0) {
-        result.status = "incomplete";
-        result.reason = missing ? "generation not found" : "id cap exceeded";
-      } else {
-        const difference = add(sum, { ...stored, units: -stored.units });
-        result.differenceUsd = format(difference);
-        result.status = difference.units === 0n ? "match" : "differs";
+        });
       }
+      finalize.push(() => {
+        result.openrouterCostUsd = format(sum);
+        if (failed || !stored || validIds.length !== ids.length) {
+          result.reason = "cost check failed";
+        } else if (missing || skipped > 0) {
+          result.status = "incomplete";
+          result.reason = missing ? "generation not found" : "id cap exceeded";
+        } else {
+          const difference = add(sum, { ...stored, units: -stored.units });
+          result.differenceUsd = format(difference);
+          result.status = difference.units === 0n ? "match" : "differs";
+        }
+      });
     } catch { result.reason = "cost check failed"; }
   }
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(OPENROUTER_COST_POOL_SIZE, lookups.length) }, async () => {
+    while (cursor < lookups.length) await lookups[cursor++]!();
+  }));
+  for (const finish of finalize) finish();
   let storedTotal = zero();
   let openrouterTotal = zero();
   for (const result of invocations) {

@@ -1,3 +1,5 @@
+import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js";
 import { initKeyBindingsTable } from "../../key-bindings.js";
 import { fakeFetch } from "../helpers/fake-fetch.js";
 import { createModelAuthRuntime } from "../../model-auth-runtime.js";
@@ -1229,7 +1231,7 @@ describe("orchestratorTools (Restate)", () => {
     const credentials = createModelAuthRuntime({ config: { githubAppId: "", githubAppPrivateKey: "", sessionImage: "" } }).credentials;
     credentials.resolveProtectedSecret = () => key;
     const fake = fakeFetch({ "GET /api/v1/generation": async ({ url, headers }) => {
-      await new Promise(resolve => setTimeout(resolve, 9_000)); // restate-test-allow: slow HTTP dependency exceeds default invoker timeout across seven invocations
+      await new Promise(resolve => setTimeout(resolve, 9_000)); // restate-test-allow: slow HTTP dependency exercises the dispatch-wide pool
       expect(headers.get("authorization")).toBe(`Bearer ${key}`);
       return { json: { data: { total_cost: url.searchParams.get("id") === "gen-1" ? 0.1 : 0.2 }, extra: body } };
     } });
@@ -1244,6 +1246,11 @@ describe("orchestratorTools (Restate)", () => {
       const comparisons = JSON.parse(result.content[0]!.text).invocations;
       expect(comparisons).toHaveLength(7);
       expect(comparisons.every((comparison: { status: string }) => comparison.status === "match")).toBe(true);
+      const metadata = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/check_openrouter_costs`).then(r => r.json());
+      expect(OPENROUTER_COST_TOOL_TIMEOUT_MS).toBe(560_000);
+      expectDurationMs(metadata.inactivity_timeout, OPENROUTER_COST_TOOL_TIMEOUT_MS, "inactivity_timeout");
+      expectDurationMs(metadata.abort_timeout, OPENROUTER_COST_TOOL_TIMEOUT_MS + 300_000, "abort_timeout");
+      expect(metadata.abort_timeout).not.toEqual(metadata.inactivity_timeout);
       const catalog = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
       expect(catalog.find(t => t.name === "check_openrouter_costs")).toMatchObject({ role: "admin" });
       const invocations = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'orchestratorTools' AND target_handler_name = 'check_openrouter_costs'");
