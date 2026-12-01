@@ -95,6 +95,11 @@ import {
 // ---------------------------------------------------------------------------
 const SHORT_DEADLINE_MS = 2_500;
 const SHORT_DEADLINE_JOB_TIMEOUT_MINUTES = SHORT_DEADLINE_MS / 60_000 - REVIEW_FIX_DEADLINE_BUFFER_MINUTES;
+// The uncertain-launch scenario must observe two full one-second reconcile sleeps before its
+// deadline. The deadline starts at admission, but the workflow starts after polling observes the
+// row, so 2.5s leaves no margin on a loaded CI runner; allow two intervals plus startup delay.
+const UNCERTAIN_LAUNCH_DEADLINE_MS = 5_000;
+const UNCERTAIN_LAUNCH_DEADLINE_JOB_TIMEOUT_MINUTES = UNCERTAIN_LAUNCH_DEADLINE_MS / 60_000 - REVIEW_FIX_DEADLINE_BUFFER_MINUTES;
 const LONG_DEADLINE_JOB_TIMEOUT_MINUTES = 90;
 
 // The deadline for the "GitHub success without a stored result" scenario. The attempt ends
@@ -1045,7 +1050,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
   it.each(VARIANTS.map(([label]) => label))("an uncertain launch with an empty reconcile search ends, retains occupancy, and never redispatches (%s)", async (label) => {
     const env = envFor(label);
     const fixture = freshScenario("uncertain-launch");
-    fixture.jobTimeoutMinutes = SHORT_DEADLINE_JOB_TIMEOUT_MINUTES;
+    fixture.jobTimeoutMinutes = UNCERTAIN_LAUNCH_DEADLINE_JOB_TIMEOUT_MINUTES;
     fixture.dispatchImpl = async () => { fixture.dispatchCalls++; throw new Error("network dropped before the accept/reject was observed"); };
     fixture.listRunsVisible = false; // an exact reconcile search can never find this dispatch
     fixture.pending = { taskText: "Fix 1 finding version", findings: [{ findingKey: "f1", version: 1 }] };
@@ -1065,7 +1070,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     await eventually(
       () => alerts.slice(before).some((a) => a.attemptId === attemptId && a.reason.includes("launch identity still unresolved")),
       Boolean,
-      { timeoutMs: SHORT_DEADLINE_MS + 10_000, label: "the launch-identity-unresolved alert" },
+      { timeoutMs: UNCERTAIN_LAUNCH_DEADLINE_MS + 10_000, label: "the launch-identity-unresolved alert" },
     );
     await eventually(async () => {
       const facade = createReviewFixAdminFacade(sqliteStore, { reconcile: async () => ({ status: "unknown" }) }, createReviewFixIngressClient(env.baseUrl()));
