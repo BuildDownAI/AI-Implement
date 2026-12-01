@@ -806,10 +806,14 @@ describe("remote store selection", () => {
     expect(isRemoteKgStore(kgDir)).toBe(marker);
   });
 
-  it.each([false, true])("staged parts %s", async (parts) => {
-    // A stardog_run value in the environment no longer selects the store: the child either
-    // keeps the local overlay or falls back to start.sh's rdflib default.
-    vi.stubEnv("KG_BACKEND", "stardog_run");
+  it.each(
+    (["stardog", "stardog_run", "nt_parts"] as const).flatMap((backend) =>
+      [false, true].map((parts) => ({ backend, parts })),
+    ),
+  )("ignores inherited KG_BACKEND=$backend on a local graph image (staged parts: $parts)", async ({ backend, parts }) => {
+    // The image alone selects the source: an inherited value never reaches the child, whether
+    // or not a completed parts/ overlay is staged.
+    vi.stubEnv("KG_BACKEND", backend);
     vi.stubEnv("KG_DATA_DIR", undefined);
     vi.stubEnv("KG_PARTS_DIR", undefined);
     vi.stubEnv("KG_EMBEDDINGS_DEGRADED", "1");
@@ -888,6 +892,7 @@ describe("stored graph configuration", () => {
     const kgDir = makeKgDir();
     touch(join(kgDir, ".base-only"));
     writeFileSync(join(kgDir, ".base-commit"), "a".repeat(40));
+    vi.stubEnv("KG_BACKEND", "stardog");
     kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "stored-token-sentinel" });
     writeScript(join(kgDir, "start.sh"), "sleep 60");
     expect(module.isRemoteKgStore(kgDir)).toBe(true);

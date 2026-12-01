@@ -1107,6 +1107,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       );
       // Scheduling/append may be late without changing the requested delay.
       const scheduledAt = Date.parse(String(entry.appended_at));
+      expect(value.Command.Sleep.wake_up_time).toBeGreaterThanOrEqual(now! + delay);
       expect(value.Command.Sleep.wake_up_time).toBeLessThanOrEqual(Math.max(boundary, scheduledAt) + delay);
     }
     const lookups = fixture.lookupTimes.length;

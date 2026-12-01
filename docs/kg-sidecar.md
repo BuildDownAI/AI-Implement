@@ -90,9 +90,9 @@ Stardog token. Import replaces the old graph first: a failed import leaves no
 good graph until a new import passes; the previous baseline remains unchanged.
 
 
-The KG page (`/admin#kg-pipelines`) is the home of the graph source and the
-Stardog values. The sidecar code comes from the public base KG repo; no customer
-KG repo is needed.
+The KG page (`/admin#kg-pipelines`) is the home of the Stardog values; the image
+decides the graph source. The sidecar code comes from the public base KG repo; no
+customer KG repo is needed.
 
 | Variable | Purpose |
 | -- | -- |
@@ -160,8 +160,8 @@ serves Stardog. See [kg-architecture.md](kg-architecture.md#graph-source-types).
 `kg_graph_source`, and the row it writes no longer selects the source. On a local
 graph image a `stardog_run` request is refused with `local-graph-image` and “This
 image has a local graph. The local graph is the only graph source on this image.”
-This refusal runs first — before the values check, the test query, the save and the
-restart — so no query is billed and nothing changes. On the Stardog image,
+This refusal comes after the lock answer and before the values check, the test
+query, the save and the restart — so no query is billed and nothing changes. On the Stardog image,
 `stardog_run` first refuses with `no-stardog-query-code` if the image lacks
 `kg_query/stardog_search.py`; older customer KG repos have no Stardog store and
 silently answer from the local graph, so update the KG repo from the base KG repo
@@ -227,16 +227,17 @@ row, and the KG page sends no dataset field.
 
 | Image (the source) | Staged overlay with `parts/` | Child `KG_BACKEND` | Overlay variables | `KG_EMBEDDINGS_DEGRADED` |
 | -- | -- | -- | -- | -- |
-| Local graph image | no | not set (start.sh's `rdflib` default) | none | as today |
-| Local graph image | yes | `nt_parts` | `KG_DATA_DIR`, `KG_PARTS_DIR` | as today |
+| Local graph image | no | inherited value removed; not set (start.sh's `rdflib` default) | none | as today |
+| Local graph image | yes | inherited value removed; `nt_parts` | `KG_DATA_DIR`, `KG_PARTS_DIR` | as today |
 | Stardog image | any | `stardog_run` | none: the remote store wins | never set |
 
-The image decides the source; the orchestrator's own `KG_BACKEND` value does not.
+The image decides the source; an inherited `KG_BACKEND` is removed on a local
+graph image, whatever its value.
 Remote serving (the Stardog image) ignores local overlays, including inherited
 `KG_DATA_DIR` and `KG_PARTS_DIR`, and clears any stale embeddings-degraded flag.
 Database search needs no local embeddings. On a local graph image the child still
-gets the local store value: `nt_parts` for a staged `parts/` overlay, otherwise
-nothing so start.sh's `rdflib` default applies.
+gets only the local store value: `nt_parts` for a staged `parts/` overlay,
+otherwise nothing so start.sh's `rdflib` default applies.
 
 Build a local image with the base repository:
 
