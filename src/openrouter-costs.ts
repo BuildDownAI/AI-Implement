@@ -65,7 +65,7 @@ export async function checkOpenRouterCosts(
     try { usage = JSON.parse(row.usage_json); } catch { continue; }
     if (!Array.isArray(usage?.openrouterGenerations) || usage.openrouterGenerations.length === 0) continue;
     const ids = usage.openrouterGenerations as unknown[];
-    const validIds = ids.filter((id): id is string => typeof id === "string" && /^gen-[0-9A-Za-z-]+$/.test(id) && id.length <= 128);
+    const validIds = ids.filter((id): id is string => typeof id === "string" && /^gen-[0-9A-Za-z-]+$/.test(id));
     const selected = validIds.slice(0, remaining);
     remaining -= selected.length;
     const skipped = validIds.length - selected.length;

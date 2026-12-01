@@ -151,7 +151,12 @@ other providers keep today's arguments exactly.
 
 Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
 to the child's `NO_PROXY` and `no_proxy` while a meter is active, so meter
-traffic never goes to the proxy. Existing entries are kept.
+loopback traffic never goes to the proxy. Existing entries are kept. The meter’s
+outbound agent honors the runner’s `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
+settings (including lowercase variants) through Node 24’s built-in proxy support.
+SSE observation bounds the pending event and undelimited tail to 16 MiB; on
+overflow it releases its copy and stops observing that reply, leaving cost
+unavailable and forwarding unchanged.
 
 Cost rule: when the meter saw at least one call and every call reported a
 non-null `usage.cost`, the invocation's `RunTelemetry.costUsd` is the exact

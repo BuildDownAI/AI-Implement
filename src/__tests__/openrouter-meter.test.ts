@@ -603,6 +603,39 @@ describe("startOpenRouterMeter", () => {
     expect(meter.calls()).toEqual([expected]);
   });
 
+  it.each(["undelimited", "multiline", "terminal"])("bounds oversized %s SSE observation without changing forwarding", async mode => {
+    const payload = "x".repeat(16 * 1024 * 1024);
+    const exact = mode === "undelimited" ? payload
+      : mode === "multiline" ? `data: ${payload.match(/.{1,1024}/g)!.join("\ndata: ")}\n\n`
+      : `data: {"type":"response.completed","response":{"id":"gen-large","output":"${payload}","usage":{"cost":1}}}\n\n`;
+    const upstream = await fakeUpstream((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(exact);
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+    const logs = captureLogs();
+    expect((await call(meter, "{}")).bytes.equals(Buffer.from(exact))).toBe(true);
+    expect(meter.calls()).toEqual([{ generationId: null, costUsd: null }]);
+    expect(logs).toEqual([]);
+  });
+
+  it.each([false, true])("honors HTTP_PROXY and NO_PROXY on the outbound hop (bypass=%s)", async bypass => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, '{"id":"gen-direct","usage":{"cost":1}}'));
+    const proxy = await fakeUpstream((_req, res) => replyJson(res, '{"id":"gen-proxy","usage":{"cost":2}}'));
+    servers.push(upstream.server, proxy.server);
+    vi.stubEnv("HTTP_PROXY", proxy.url);
+    vi.stubEnv("NO_PROXY", bypass ? "127.0.0.1" : "");
+    try {
+      const meter = await start(upstream.url);
+      await rawCall(meter, "{}");
+      expect(proxy.hits).toHaveLength(bypass ? 0 : 1);
+      expect(upstream.hits).toHaveLength(bypass ? 1 : 0);
+      if (!bypass) expect(proxy.hits[0].url).toBe(`${upstream.url}/api/v1/responses`);
+      expect(meter.calls()).toEqual([{ generationId: bypass ? "gen-direct" : "gen-proxy", costUsd: bypass ? "1" : "2" }]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("reads metadata from a large JSON reply within the copy cap", async () => {
     const exact = `{"output":"${"x".repeat(8 * 1024 * 1024 + 1024)}","id":"gen-large","usage":{"cost":"0.000900"}}`;
     const upstream = await fakeUpstream((_req, res) => replyJson(res, exact));

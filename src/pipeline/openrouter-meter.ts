@@ -198,7 +198,10 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
 class SseObserver implements Observer {
   private readonly decoder = new TextDecoder();
   private buffer = "";
+  private scanOffset = 0;
   private dataLines: string[] = [];
+  private dataBytes = 0;
+  private capped = false;
   private eventName = "";
   private idSeen = false;
 
@@ -208,17 +211,30 @@ class SseObserver implements Observer {
   ) {}
 
   push(chunk: Buffer): void {
+    if (this.capped) return;
     this.feed(this.decoder.decode(chunk, { stream: true }), false);
   }
 
   end(): void {
+    if (this.capped) return;
     this.feed(this.decoder.decode(), true);
   }
 
   private feed(text: string, final: boolean): void {
+    // Bound both the undelimited tail and the current event's accumulated data. Stop
+    // observing this reply on overflow; the original response continues forwarding.
+    if (this.dataBytes + Buffer.byteLength(this.buffer) + Buffer.byteLength(text) > MAX_JSON_COPY_BYTES) {
+      this.capped = true;
+      this.buffer = "";
+      this.dataLines = [];
+      this.dataBytes = 0;
+      this.eventName = "";
+      this.state.costUsd = null;
+      return;
+    }
     this.buffer += text;
     let start = 0;
-    for (let i = 0; i < this.buffer.length; i++) {
+    for (let i = this.scanOffset; i < this.buffer.length; i++) {
       const char = this.buffer[i];
       if (char === "\n") {
         this.line(this.buffer.slice(start, i));
@@ -237,6 +253,8 @@ class SseObserver implements Observer {
       }
     }
     this.buffer = this.buffer.slice(start);
+    // Only a trailing CR needs another look when the next chunk arrives.
+    this.scanOffset = this.buffer.length - (this.buffer.endsWith("\r") ? 1 : 0);
     if (final && this.buffer.length > 0) {
       this.line(this.buffer);
       this.buffer = "";
@@ -254,7 +272,10 @@ class SseObserver implements Observer {
     const field = colon === -1 ? line : line.slice(0, colon);
     let value = colon === -1 ? "" : line.slice(colon + 1);
     if (value.startsWith(" ")) value = value.slice(1);
-    if (field === "data") this.dataLines.push(value);
+    if (field === "data") {
+      this.dataLines.push(value);
+      this.dataBytes += Buffer.byteLength(value) + 1;
+    }
     else if (field === "event") this.eventName = value;
   }
 
@@ -262,6 +283,7 @@ class SseObserver implements Observer {
     const name = this.eventName;
     const data = this.dataLines.join("\n");
     this.dataLines = [];
+    this.dataBytes = 0;
     this.eventName = "";
     if (data.length === 0 || data.trim() === "[DONE]") return;
 
@@ -443,6 +465,11 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     throw new Error("OpenRouter meter upstream must be http or https");
   }
   const transport = upstream.protocol === "https:" ? https : http;
+  // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
+  // This is separate from the model child's loopback NO_PROXY exemption.
+  const agent = upstream.protocol === "https:"
+    ? new https.Agent({ proxyEnv: process.env })
+    : new http.Agent({ proxyEnv: process.env });
   const calls: OpenRouterMeterCall[] = [];
   const sockets = new Set<Socket>();
   const activeRequests = new Set<ClientRequest>();
@@ -465,6 +492,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           method: req.method ?? "GET",
           path: requestTarget(req.url),
           headers,
+          agent,
         },
         (proxyRes) => {
           let clientGone = false;
@@ -597,6 +625,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       if (closing) return closing;
       closing = new Promise<void>((resolve) => {
         closed = true;
+        agent.destroy();
         for (const request of activeRequests) request.destroy();
         server.close(() => resolve());
         server.closeIdleConnections();

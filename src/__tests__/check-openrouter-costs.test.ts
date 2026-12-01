@@ -207,3 +207,17 @@ it("shares four lookup workers across 200 single-id invocations", async () => {
   expect(result.invocations).toHaveLength(200);
   expect(result.invocations.every(r => r.status === "match")).toBe(true);
 });
+
+it("checks generation ids longer than 128 characters accepted by the writer contract", async () => {
+  const { row, credentials } = await fixture();
+  const id = `gen-${"a".repeat(129)}`;
+  row("long-id", 1, [id]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => {
+    expect(url.searchParams.get("id")).toBe(id);
+    return { json: { data: { total_cost: 1 } } };
+  } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(fake.calls).toHaveLength(1);
+  expect(result.invocations[0]).toMatchObject({ status: "match", ids: [id] });
+  expect(result.idsNotChecked).toBe(0);
+});
