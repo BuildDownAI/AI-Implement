@@ -2948,6 +2948,16 @@ describe("model administration acceptance through shared actions", () => {
     expect(store.getProjectStageConfig("AII")).toEqual(before);
   });
 
+  it("routes every orchestratorTools handler through the MCP door", async () => {
+    const { tools } = await setup();
+    const source = readFileSync("src/mcp.ts", "utf8");
+    const routing = source.slice(source.indexOf("const RESTATE_TOOL_NAMES"), source.indexOf("export const RESTATE_WRITE_TOOL_NAMES"));
+    const routedNames = new Set([...routing.matchAll(/"([a-z_]+)"/g)].map(([, name]) => name));
+    const handlers = Object.keys((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service);
+    expect(handlers.length).toBeGreaterThan(0);
+    expect(handlers.filter((name) => !routedNames.has(name))).toEqual([]);
+  });
+
   it("registers and routes both writes and keeps documented counts accurate", async () => {
     const { tools } = await setup();
     const { RESTATE_WRITE_TOOL_NAMES } = await import("../mcp.js");
