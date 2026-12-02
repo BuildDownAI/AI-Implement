@@ -256,12 +256,13 @@ export const reportsScript = `
       for (const project of abTest) {
         const stageName = String(project.stage);
         const stageLabel = stageName.charAt(0).toUpperCase() + stageName.slice(1);
-        // The stage under test is named in the columns so a planning entry shows
-        // its planning run values; implementation keeps its previous labels.
-        const stageColumns = stageName === 'implementation'
-          ? ['Stage jobs', 'Stage avg duration (ms)'] : [stageLabel + ' jobs', stageLabel + ' avg time'];
+        // A planning entry adds the stage's own run count and duration; an
+        // implementation entry keeps its earlier columns exactly.
+        const hasStageColumns = stageName !== 'implementation';
+        const stageColumns = hasStageColumns ? [stageLabel + ' jobs', stageLabel + ' avg time'] : [];
+        const colspan = 16 + stageColumns.length;
         const heading = document.createElement('tr');
-        heading.innerHTML = '<th colspan="18" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
+        heading.innerHTML = '<th colspan="' + colspan + '" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
           (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : '') + '</th>';
         abBody.appendChild(heading);
         const columns = document.createElement('tr');
@@ -269,9 +270,10 @@ export const reportsScript = `
         abBody.appendChild(columns);
         for (const group of ['first', 'second']) {
           const m = project[group];
-          const values = [m.stageJobs, m.stageAvgDurationMs, project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,
+          const stageValues = hasStageColumns ? [m.stageJobs, m.stageAvgDurationMs] : [];
+          const values = stageValues.concat([project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,
             m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
-            m.avgDurationMs, m.stoppedJobs, fmtCost(m.costUsd), m.tokensIn, m.tokensOut];
+            m.avgDurationMs, m.stoppedJobs, fmtCost(m.costUsd), m.tokensIn, m.tokensOut]);
           const tr = document.createElement('tr');
           tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
           abBody.appendChild(tr);

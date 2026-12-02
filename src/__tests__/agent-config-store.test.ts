@@ -586,7 +586,10 @@ describe("stored project fallback account", () => {
     expect(resolved.fallbackModels).toEqual({});
 
     const cleared = store.clearProjectStageField("AII", "implementation", "fallbackAccountProfileId");
-    expect(cleared.config.stages!.implementation).toEqual({ fallbackAccountProfileId: null, fallbackModel: "fallback-model" });
+    expect(cleared.config.stages!.implementation).not.toHaveProperty("fallbackAccountProfileId");
+    expect(cleared.config.stages!.implementation).toEqual({ fallbackModel: "fallback-model" });
+    // The cleared key is absent in the stored config too, not stored as null.
+    expect(store.getProjectStageConfig("AII")!.config.stages!.implementation).not.toHaveProperty("fallbackAccountProfileId");
     const after = store.resolveProjectStageConfig("AII").resolution;
     if (after.mode !== "configured") throw new Error("expected configured");
     expect(after.fallbackModels).toEqual({ implementation: "fallback-model" });
@@ -631,6 +634,19 @@ describe("stored project fallback account", () => {
     expect(resolved.accountEntries!.planning).toEqual(baseline.accountEntries!.planning);
     expect(resolved.fallbackModels).toEqual({ planning: "default-planning-fallback" });
     expect(resolved.fallbackModels).not.toHaveProperty("planning", "paired-model");
+  });
+
+  it("clears the planning fallback account so the key is absent", () => {
+    seed();
+    store.saveAccountProfileRevision(claudeProfile({ profileId: "claude-fallback" }));
+    store.setProjectConfigured("AII", true);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      planning: { abTest: true, fallbackAccountProfileId: "claude-fallback", fallbackModel: "paired-model" },
+    } });
+    const cleared = store.clearProjectStageField("AII", "planning", "fallbackAccountProfileId");
+    expect(cleared.config.stages!.planning).not.toHaveProperty("fallbackAccountProfileId");
+    expect(cleared.config.stages!.planning).toEqual({ abTest: true, fallbackModel: "paired-model" });
+    expect(store.getProjectStageConfig("AII")!.config.stages!.planning).not.toHaveProperty("fallbackAccountProfileId");
   });
 
   it("refuses an unknown profile in legacy mode", () => {

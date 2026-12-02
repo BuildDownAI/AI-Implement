@@ -86,7 +86,13 @@ provider and model as entry 1
 (including an inherited blank model), or its credential is
 not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
 reason `no-second-row`. This is a moved run in group `second`, never a refusal.
-Operational database failures still fail preparation.
+The same fallback applies when the chosen row-2 account fails the runner capability check
+(`checkSelection`): for example an OpenRouter account on a GitHub Actions project whose
+synced workflow lacks the `openrouter-accounts-v1` marker. The check runs on the fresh
+snapshot before it is stored, so the run prepares on row 1 and records `no-second-row`;
+the rejected account is not retained as a row-1 fallback. A stored snapshot is never
+rechecked or rewritten. A row 1 that fails the capability check remains a configuration
+error. Operational database failures still fail preparation.
 
 The immutable `resolved_config_json` stores `abTest: { stage, row, issueId }`, always
 retaining the row from ModelAbTest, plus `reason: "no-second-row"`

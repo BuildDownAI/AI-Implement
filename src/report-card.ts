@@ -462,7 +462,6 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
 // ---- getFleetReport helpers ----
 
 interface FleetDispatchRow {
-  team_key: string | null;
   dispatch_id: string | null;
   completed_at: number | null;
   conclusion: string | null;
@@ -658,7 +657,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
 
   const dispatches = db
     .prepare(
-      `SELECT id, issue_id, issue_identifier, team_key, repo, dispatched_at, phase, status, dispatch_id, completed_at, conclusion
+      `SELECT id, issue_id, issue_identifier, repo, dispatched_at, phase, status, dispatch_id, completed_at, conclusion
        FROM dispatch_log
        WHERE dispatched_at >= ?
          AND repo IS NOT NULL

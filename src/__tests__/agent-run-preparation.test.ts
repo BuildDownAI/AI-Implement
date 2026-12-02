@@ -1276,6 +1276,94 @@ describe("A/B stage selection", () => {
     expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
   });
 
+  it.each(AB_TEST_STAGE_NAMES)("falls back to row 1 on %s when the runner cannot run the OpenRouter row 2", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:router", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "router", model: "openai/gpt-oss-120b" },
+    ]);
+    // The workflow cannot deliver an OpenRouter account, but row 1 can run.
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(result.selection[stage]).toEqual({ chosen: 0, skipped: [] });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+    // The unusable row-2 account is not carried as a fallback that would refuse the row-1 launch.
+    expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
+    const stored = payload("d1");
+    expect(stored.abTest).toEqual({ stage, row: "second", issueId: "issue", reason: "no-second-row" });
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("uses row 2 on %s when the runner supports OpenRouter, and never re-resolves a frozen snapshot", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:router", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "router", model: "openai/gpt-oss-120b" },
+    ]);
+    files = { ...(files as Record<string, string | null>),
+      ".github/workflows/claude-implement.yml": WORKFLOW + "# ai-implement-capability: openrouter-accounts-v1\n",
+    };
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "router", model: "openai/gpt-oss-120b" });
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    // The stored dispatch is frozen: a retry does not re-resolve or rewrite it.
+    const frozen = payload("d1");
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true, model: "changed" } } });
+    const again = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(again.snapshot).toEqual(result.snapshot);
+    expect(payload("d1")).toEqual(frozen);
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("uses row 2 on %s when a later fallback has no credential but cannot run anyway", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+      metadata: { credentialRef: "model-account:api2" } });
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:api2", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "api2", model: "second" },
+      { accountProfileId: "router", model: "third" },
+    ]);
+    // The workflow cannot deliver OpenRouter, but persistence drops the uncredentialed
+    // row-3 fallback before capability checking, so the runnable row 2 must still run.
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api2", model: "second" });
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(payload("d1").droppedAccountFallbacks).toEqual([
+      { stage, profileId: "router", reason: expect.any(String) },
+    ]);
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("keeps a row 1 that fails the capability check on %s a configuration error", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:router", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "router", model: "openai/gpt-oss-120b" },
+      { accountProfileId: "api", model: "second" },
+    ]);
+    // Row 1 itself is the OpenRouter account, so this is not a row-2 fallback.
+    expect(await prep.prepareAgentRun(request({ abTest: { stage, row: "first", issueId: "issue" } }), deps)).toEqual({
+      status: "configuration-error", code: "runner_incompatible",
+    });
+  });
+
   it("uses the project fallback account for planning's second row", async () => {
     useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
     store.saveAccountProfileRevision({ profileId: "fallback", identity: "Fallback", revision: 1,
