@@ -1322,6 +1322,32 @@ describe("A/B stage selection", () => {
     expect(payload("d1")).toEqual(frozen);
   });
 
+  it.each(AB_TEST_STAGE_NAMES)("uses row 2 on %s when a later fallback has no credential but cannot run anyway", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+      metadata: { credentialRef: "model-account:api2" } });
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:api2", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "api2", model: "second" },
+      { accountProfileId: "router", model: "third" },
+    ]);
+    // The workflow cannot deliver OpenRouter, but persistence drops the uncredentialed
+    // row-3 fallback before capability checking, so the runnable row 2 must still run.
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api2", model: "second" });
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(payload("d1").droppedAccountFallbacks).toEqual([
+      { stage, profileId: "router", reason: expect.any(String) },
+    ]);
+  });
+
   it.each(AB_TEST_STAGE_NAMES)("keeps a row 1 that fails the capability check on %s a configuration error", async stage => {
     useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
     store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,

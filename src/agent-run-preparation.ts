@@ -391,16 +391,18 @@ function resolveForRequest(request: AgentRunRequest, deps: AgentReadinessDeps): 
   return resolveCurrent(request, deps);
 }
 
-/** Persists the snapshot keyed by dispatch id; a concurrent writer's row wins and is what is returned. */
-function persistSnapshot(request: AgentRunRequest, snapshot: ResolvedAgentSnapshotV1, fallbackModels: FallbackModels, metadata: SelectionMetadata, deps: AgentRunPreparationDeps): Resolved {
-  // Preserve each stage's chosen account and fallback prefix within the wire budget.
-  const accountFallbacks = { ...metadata.accountFallbacks };
+/** Keeps only fallbacks whose credentials are usable and that fit the grant's binding budget. */
+function pruneAccountFallbacks(accountFallbacks: AccountFallbacks, deps: AgentReadinessDeps): {
+  accountFallbacks: AccountFallbacks;
+  dropped: { stage: StageName; profileId: string; reason?: string }[];
+} {
+  const pruned: AccountFallbacks = { ...accountFallbacks };
   for (const stage of STAGE_NAMES) {
-    if (accountFallbacks[stage]) accountFallbacks[stage] = [...accountFallbacks[stage]!];
+    if (pruned[stage]) pruned[stage] = [...pruned[stage]!];
   }
   const dropped: { stage: StageName; profileId: string; reason?: string }[] = [];
   for (const stage of STAGE_NAMES) {
-    accountFallbacks[stage] = accountFallbacks[stage]?.filter(entry => {
+    pruned[stage] = pruned[stage]?.filter(entry => {
       const request = { profileId: entry.accountProfileId, revision: entry.profileRevision,
         provider: entry.provider, authMode: entry.authMode };
       // Reserved subscriptions prove session readiness at checkout under their owner generation.
@@ -417,17 +419,23 @@ function persistSnapshot(request: AgentRunRequest, snapshot: ResolvedAgentSnapsh
       return !reason;
     });
   }
-  let count = STAGE_NAMES.length + Object.values(accountFallbacks).reduce((sum, entries) => sum + (entries?.length ?? 0), 0);
+  let count = STAGE_NAMES.length + Object.values(pruned).reduce((sum, entries) => sum + (entries?.length ?? 0), 0);
   while (count > MAX_MODEL_AUTH_BINDINGS) {
     for (const stage of STAGE_NAMES) {
       if (count <= MAX_MODEL_AUTH_BINDINGS) break;
-      const entry = accountFallbacks[stage]?.pop();
+      const entry = pruned[stage]?.pop();
       if (entry) {
         dropped.push({ stage, profileId: entry.accountProfileId });
         count--;
       }
     }
   }
+  return { accountFallbacks: pruned, dropped };
+}
+
+/** Persists the snapshot keyed by dispatch id; a concurrent writer's row wins and is what is returned. */
+function persistSnapshot(request: AgentRunRequest, snapshot: ResolvedAgentSnapshotV1, fallbackModels: FallbackModels, metadata: SelectionMetadata, deps: AgentRunPreparationDeps): Resolved {
+  const { accountFallbacks, dropped } = pruneAccountFallbacks(metadata.accountFallbacks, deps);
   metadata = { ...metadata, accountFallbacks };
   const db = getDb();
   const inserted = db.prepare(
@@ -720,7 +728,8 @@ async function resolveFreshSecondRow(request: AgentRunRequest, deps: AgentRunPre
   // A snapshot that selected no second-row account (ordinary resolution already
   // recorded `no-second-row` in resolution) has nothing new to preflight.
   if (resolved.metadata.selection[abTest.stage]?.chosen !== 1) return resolved;
-  const failure = await checkSelection(resolved.snapshot, request, deps, resolved.metadata.accountFallbacks);
+  const { accountFallbacks: storedFallbacks } = pruneAccountFallbacks(resolved.metadata.accountFallbacks, deps);
+  const failure = await checkSelection(resolved.snapshot, request, deps, storedFallbacks);
   if (!failure) return resolved;
   const unavailableProfileId = resolved.snapshot.profiles[abTest.stage].id;
   const rowOne = resolveCurrent({ ...request, abTest: { ...request.abTest!, row: "first" } }, deps);
