@@ -2812,8 +2812,8 @@ describe("handleMcpRequest", () => {
     });
   });
 
-  it("routes get_project_stage_settings through tools/call as a user read", async () => {
-    mockRole("user");
+  it("routes get_project_stage_settings through tools/call as an admin read", async () => {
+    mockRole("admin");
     const args = { teamKey: "AII" };
     const content = [{ type: "text" as const, text: JSON.stringify({ teamKey: "AII", stages: {} }) }];
     vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({ status: "ok", content });
@@ -2830,7 +2830,7 @@ describe("handleMcpRequest", () => {
     expect(parsed.result).toEqual({ content });
     expect(toolsClientMock.callTool).toHaveBeenCalledExactlyOnceWith(
       "get_project_stage_settings", args,
-      { kind: "human", email: "user@example.com", role: "user", grants: [] }, undefined,
+      { kind: "human", email: "user@example.com", role: "admin", grants: [] }, undefined,
     );
     expect(RESTATE_WRITE_TOOL_NAMES.has("get_project_stage_settings")).toBe(false);
   });

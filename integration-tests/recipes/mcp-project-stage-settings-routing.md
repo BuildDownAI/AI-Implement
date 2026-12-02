@@ -1,6 +1,6 @@
 ---
 target: orchestrator
-auth: none
+auth: admin
 timeout_minutes: 5
 ---
 
