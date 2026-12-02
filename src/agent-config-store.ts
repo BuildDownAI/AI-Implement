@@ -602,7 +602,7 @@ export function clearProjectStageField(
         ...current,
         stages: { ...current.stages, [stage]: { ...current.stages?.[stage], [field]: null } },
       };
-      if (field === "abTest") delete next.stages![stage]!.abTest;
+      if (field === "abTest" || field === "fallbackAccountProfileId") delete next.stages![stage]![field];
       assertConfigShape(next, "projectConfig", projectKey, db);
       if (next.mode === "configured") assertProjectResolves(db, next);
       return appendConfig(db, "project", projectKey, next, createdBy);

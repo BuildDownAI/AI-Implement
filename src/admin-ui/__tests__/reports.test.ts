@@ -310,10 +310,13 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toContain("implementation");
   expect(doc.querySelector("#reports-ab-test-body p")).toBeNull();
   const implColumns = Array.from(doc.querySelectorAll('#reports-ab-test-body th[scope="col"]'), cell => cell.textContent);
-  expect(implColumns.slice(0, 2)).toEqual(['Stage jobs', 'Stage avg duration (ms)']);
+  expect(implColumns).toHaveLength(16);
+  expect(implColumns).not.toContain('Stage jobs');
+  expect(implColumns).not.toContain('Stage avg duration (ms)');
+  expect(implColumns.slice(0, 2)).toEqual(['Project', 'Group']);
   const implRow = doc.querySelector('#reports-ab-test-body tr:has(td)')!;
   // An implementation entry keeps its earlier presentation: no stage-named cells.
-  expect(Array.from(implRow.querySelectorAll('td')).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '42']);
+  expect(implRow.querySelectorAll('td')).toHaveLength(16);
   report.abTest = [];
   await win.loadReports();
   expect(doc.querySelectorAll('#reports-ab-test-body tr')).toHaveLength(0);
@@ -342,7 +345,14 @@ it("names the stage in planning values, shows absent ones as em dashes, and esca
   expect(Array.from(oddRows[1]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["\u2014", "\u2014"]);
   // The implementation entry keeps its earlier labels, and its rows stay aligned with them.
   const implColumns = Array.from(columnRows[1]!.querySelectorAll("th"), cell => cell.textContent);
-  expect(implColumns.slice(0, 2)).toEqual(["Stage jobs", "Stage avg duration (ms)"]);
-  expect(Array.from(oddRows[2]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["1", "\u2014"]);
-  for (const row of Array.from(oddRows)) expect(row.querySelectorAll("td")).toHaveLength(columnRows[0]!.querySelectorAll("th").length);
+  expect(implColumns).toHaveLength(16);
+  expect(implColumns.slice(0, 2)).toEqual(["Project", "Group"]);
+  expect(Array.from(oddRows[2]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["p", "first"]);
+  // Each entry's rows align with its own header: planning has 18 columns, implementation 16.
+  for (const row of Array.from(oddRows).slice(0, 2)) expect(row.querySelectorAll("td")).toHaveLength(18);
+  for (const row of Array.from(oddRows).slice(2)) expect(row.querySelectorAll("td")).toHaveLength(16);
+  expect(columnRows[0]!.querySelectorAll("th")).toHaveLength(18);
+  expect(columnRows[1]!.querySelectorAll("th")).toHaveLength(16);
+  // The implementation heading spans its 16 columns.
+  expect(columnRows[1]!.previousElementSibling!.querySelector("th")!.getAttribute("colspan")).toBe("16");
 });
