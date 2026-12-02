@@ -88,6 +88,7 @@ function mountPage(report: FleetReport, jobs: unknown[] = []): { win: Record<str
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const win = dom.window as any as Record<string, unknown> & { loadReports: () => Promise<void> };
   win["api"] = async (url: string) => ({ ok: true, status: 200, json: async () => (url.startsWith("/api/log") ? jobs : report) });
+  win["escAttr"] = (s: string) => (win["esc"] as (value: string) => string)(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   win["esc"] = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   win["registerPage"] = () => {};
   const script = dom.window.document.createElement("script");
@@ -279,27 +280,79 @@ describe("reports page render", () => {
 
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
   const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
-    jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
+    stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
     avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null, tokensIn: 10, tokensOut: 2 };
-  const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", first: group, second: group }] };
+  const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", stage: "planning", first: group, second: group }] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
-  const rows = doc.querySelectorAll('#reports-ab-test-body tr');
+  const rows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
   expect(rows).toHaveLength(2);
-  const headers = doc.querySelectorAll('#reports-ab-test thead th');
-  expect(headers).toHaveLength(16);
-  expect(Array.from(headers, cell => cell.textContent)).not.toContain('Estimated cost (USD)');
+  expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toBe("<project> — planning");
+  expect(doc.querySelector("#reports-ab-test-body p")!.textContent).toContain("implementation results of the issues of each group");
+  const heading = doc.querySelector('#reports-ab-test-body th')!;
+  expect(heading.getAttribute('colspan')).toBe('18');
+  const columns = Array.from(doc.querySelectorAll('#reports-ab-test-body th[scope="col"]'), cell => cell.textContent);
+  expect(columns).toHaveLength(18);
+  expect(columns.slice(0, 2)).toEqual(['Planning jobs', 'Planning avg time']);
+  expect(columns).not.toContain('Estimated cost (USD)');
   for (const row of rows) {
     const cells = row.querySelectorAll('td');
-    expect(cells).toHaveLength(16);
-    expect(Array.from(cells).slice(13).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
+    expect(cells).toHaveLength(18);
+    expect(Array.from(cells).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '42']);
+    expect(Array.from(cells).slice(15).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
   }
   expect(rows[0]!.textContent).toContain('<project>first<provider><model>41');
   expect(rows[1]!.textContent).toContain('<project>second');
   expect(rows[0]!.querySelector('provider')).toBeNull();
   expect(doc.getElementById('reports-ab-test')!.classList.contains('hidden')).toBe(false);
+  report.abTest[0]!.stage = "implementation";
+  await win.loadReports();
+  expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toContain("implementation");
+  expect(doc.querySelector("#reports-ab-test-body p")).toBeNull();
+  const implColumns = Array.from(doc.querySelectorAll('#reports-ab-test-body th[scope="col"]'), cell => cell.textContent);
+  expect(implColumns).toHaveLength(16);
+  expect(implColumns).not.toContain('Stage jobs');
+  expect(implColumns).not.toContain('Stage avg duration (ms)');
+  expect(implColumns.slice(0, 2)).toEqual(['Project', 'Group']);
+  const implRow = doc.querySelector('#reports-ab-test-body tr:has(td)')!;
+  // An implementation entry keeps its earlier presentation: no stage-named cells.
+  expect(implRow.querySelectorAll('td')).toHaveLength(16);
   report.abTest = [];
   await win.loadReports();
   expect(doc.querySelectorAll('#reports-ab-test-body tr')).toHaveLength(0);
   expect(doc.getElementById('reports-ab-test')!.classList.contains('hidden')).toBe(true);
+});
+
+it("names the stage in planning values, shows absent ones as em dashes, and escapes stage text", async () => {
+  const group = { provider: null, model: null, issues: 0, movedIssues: 0,
+    stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
+    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
+  const odd = { projectKey: "p", stage: "<plan>ning" as FleetReport["abTest"][number]["stage"],
+    first: { ...group, stageJobs: 3, stageAvgDurationMs: 0 },
+    // An older or partial report may omit the values; the page shows its absent marker.
+    second: { ...group, stageJobs: null as unknown as number } };
+  const impl = { projectKey: "p", stage: "implementation" as const, first: { ...group, stageJobs: 1 }, second: group };
+  const report: FleetReport = { ...baseReport, abTest: [odd, impl] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const columnRows = doc.querySelectorAll('#reports-ab-test-body tr:has(th[scope="col"])');
+  expect(columnRows).toHaveLength(2);
+  const oddColumns = Array.from(columnRows[0]!.querySelectorAll("th"), cell => cell.textContent);
+  expect(oddColumns.slice(0, 2)).toEqual(["<plan>ning jobs", "<plan>ning avg time"]);
+  expect(columnRows[0]!.querySelector("plan")).toBeNull();
+  const oddRows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
+  expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0"]);
+  expect(Array.from(oddRows[1]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["\u2014", "\u2014"]);
+  // The implementation entry keeps its earlier labels, and its rows stay aligned with them.
+  const implColumns = Array.from(columnRows[1]!.querySelectorAll("th"), cell => cell.textContent);
+  expect(implColumns).toHaveLength(16);
+  expect(implColumns.slice(0, 2)).toEqual(["Project", "Group"]);
+  expect(Array.from(oddRows[2]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["p", "first"]);
+  // Each entry's rows align with its own header: planning has 18 columns, implementation 16.
+  for (const row of Array.from(oddRows).slice(0, 2)) expect(row.querySelectorAll("td")).toHaveLength(18);
+  for (const row of Array.from(oddRows).slice(2)) expect(row.querySelectorAll("td")).toHaveLength(16);
+  expect(columnRows[0]!.querySelectorAll("th")).toHaveLength(18);
+  expect(columnRows[1]!.querySelectorAll("th")).toHaveLength(16);
+  // The implementation heading spans its 16 columns.
+  expect(columnRows[1]!.previousElementSibling!.querySelector("th")!.getAttribute("colspan")).toBe("16");
 });

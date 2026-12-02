@@ -24,7 +24,7 @@ Cancellation and deadlines revoke approval authority but retain the occupied slo
 
 `src/restate/review-fix-pr.ts` defines the `ReviewFixPR` Virtual Object keyed by installation, repository, and PR. The caller persists accepted feedback before signaling `feedback`; the object journals only a wakeup, not the feedback body. The first signal reads the effective collection window from its injected configuration provider (default five seconds) and schedules one check; later signals do not extend that timer, and a setting change applies only to later windows. An exclusive, short `check` handler reads current pending work from the injected store and atomically asks the attempt store to admit it. Deferred work gets a durable recheck without an attempt deadline or budget entry. A prepared attempt is sent to `ReviewFixAttempt.run` asynchronously, so the PR object never holds its exclusive handler while a runner waits. The attempt workflow sends `completed` after finalization; this wakes persisted pending feedback, and a stale completion cannot clear a replacement attempt. The `capacityAvailable` handler also supports a wake on release, but production does not call it yet; deferred checks supply the current retry path.
 
-`ModelAbTest` (`src/restate/model-ab-test.ts`) owns each project's alternating A/B test turn and each issue's permanent `first` or `second` row.
+`ModelAbTest` (`src/restate/model-ab-test.ts`) owns each project's alternating A/B test turn and each issue's permanent `first` or `second` row. It holds no stage: the project's stored stage under test decides which dispatch asks for the row, and the dispatch passes that stage through run preparation into the stored record.
 
 ## Testing
 

@@ -14,6 +14,7 @@ import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
 import type { IssueModels } from "./issue-config.js";
 import type { StageName } from "./agent-config.js";
+import { abTestStage } from "./agent-config.js";
 import { getProjectStageConfig, isProjectConfigured, resolveProjectStageConfig } from "./agent-config-store.js";
 import {
   loadStoredSnapshot,
@@ -35,6 +36,13 @@ export interface ManagedDispatchRequest {
   owner: string;
   repo: string;
   workflowFile: string;
+}
+
+/** Which stage an admission runs for the A/B test. Review fixes run implementation. */
+function dispatchAbTestStage(admissionKind: "planning" | "implementation" | "gap-fill" | "kg-refresh"): StageName | undefined {
+  if (admissionKind === "planning") return "planning";
+  if (admissionKind === "implementation" || admissionKind === "gap-fill") return "implementation";
+  return undefined;
 }
 
 export type ManagedDispatchDecision =
@@ -95,18 +103,19 @@ export async function prepareManagedDispatch(
   try {
     let abTest;
     // A frozen dispatch needs no new assignment, including while the assignment service is unavailable.
+    const stageUnderTest = abTestStage(getProjectStageConfig(req.projectKey)?.config);
     if (loadStoredSnapshot(req.dispatchId) === null
-      && runtime.assignModelAbTestRow && req.issueModels?.implementation === undefined
-      && getProjectStageConfig(req.projectKey)?.config.stages?.implementation?.abTest === true) {
+      && runtime.assignModelAbTestRow && stageUnderTest !== undefined) {
       const admission = readAdmission(req.dispatchId);
-      if (admission && admission.kind !== "planning") {
+      if (admission && dispatchAbTestStage(admission.kind) === stageUnderTest
+        && req.issueModels?.[stageUnderTest] === undefined) {
         const scope = admission.scope;
         const issueId = scope.kind === "issue"
           ? scope.issueId
           : findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId;
         if (issueId) {
           const row = await runtime.assignModelAbTestRow(req.projectKey, issueId);
-          abTest = { row, issueId };
+          abTest = { stage: stageUnderTest, row, issueId };
         }
       }
     }

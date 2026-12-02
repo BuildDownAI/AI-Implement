@@ -710,10 +710,14 @@ describe("A/B test stored toggle", () => {
   it.each([null, "true", 1, {}, []])("rejects nonboolean %s", (value) => {
     expect(() => resolve({ abTest: value })).toThrow("must be a boolean");
   });
-  it.each(["planning", "review"] as const)("rejects project %s presence", (stage) => {
+  it("accepts project planning presence and rejects review", () => {
     expect(() => resolveStageAgentConfig({
       orchestratorDefaults, accountProfiles,
-      projectConfig: { version: 1, mode: "configured", stages: { [stage]: { abTest: false } } },
+      projectConfig: { version: 1, mode: "configured", stages: { planning: { abTest: false } } },
+    })).not.toThrow();
+    expect(() => resolveStageAgentConfig({
+      orchestratorDefaults, accountProfiles,
+      projectConfig: { version: 1, mode: "configured", stages: { review: { abTest: false } } },
     })).toThrow("only supported");
   });
   it.each(["planning", "implementation", "review"] as const)("rejects defaults %s presence", (stage) => {
@@ -817,7 +821,6 @@ describe("project fallback account", () => {
 
   it.each([
     { name: "orchestrator defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, implementation: { ...defaults.stages!.implementation!, fallbackAccountProfileId: "claude-api" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
-    { name: "planning stage", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ planning: { fallbackAccountProfileId: "claude-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
     { name: "review stage", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ review: { fallbackAccountProfileId: "claude-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
     { name: "missing fallback model", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "claude-api" }), accountProfiles, requireFallbackAccount: true }) },
     { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
@@ -825,6 +828,54 @@ describe("project fallback account", () => {
     { name: "unknown profile", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "missing", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
   ])("refuses $name", ({ build }) => {
     expect(() => resolveStageAgentConfig(build() as Parameters<typeof resolveStageAgentConfig>[0])).toThrow();
+  });
+
+  it("accepts a planning fallback account without applying it to the planning run", () => {
+    const defaultsWithPlanningFallback = structuredClone(defaults);
+    defaultsWithPlanningFallback.stages!.planning!.fallbackModel = "default-planning-fallback";
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaultsWithPlanningFallback,
+      projectConfig: configuredProject({ planning: { fallbackAccountProfileId: "claude-api", fallbackModel: "paired-model" } }),
+      accountProfiles,
+      requireFallbackAccount: true,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    const baseline = resolveStageAgentConfig({
+      orchestratorDefaults: defaultsWithPlanningFallback,
+      projectConfig: configuredProject(),
+      accountProfiles,
+    });
+    if (baseline.mode !== "configured") throw new Error("expected configured");
+    expect(result.stages.planning).toEqual(baseline.stages.planning);
+    expect(result.sources.planning).toEqual(baseline.sources.planning);
+    expect(result.fallbackModels).toEqual(baseline.fallbackModels);
+    expect(result.fallbackModelSources).toEqual(baseline.fallbackModelSources);
+    expect(result.selection.planning).toEqual(baseline.selection.planning);
+    expect(result.accountFallbacks.planning).toEqual(baseline.accountFallbacks.planning);
+    expect(result.accountEntries!.planning).toEqual(baseline.accountEntries!.planning);
+    expect(result.fallbackModels).toEqual({ planning: "default-planning-fallback" });
+    expect(result.fallbackModels).not.toHaveProperty("planning", "paired-model");
+  });
+});
+
+describe("one stage under test", () => {
+  const config = (stages: StageAgentConfigurationV1["stages"]): StageAgentConfigurationV1 => ({ version: 1, mode: "configured", stages });
+
+  it("names the stage already under test when two stages are true", async () => {
+    const { validateAbTestStage } = await import("../agent-config.js");
+    expect(() => validateAbTestStage(config({ implementation: { abTest: true }, planning: { abTest: true } }), config({ implementation: { abTest: true } })))
+      .toThrow("implementation is already under test");
+    expect(() => validateAbTestStage(config({ implementation: { abTest: true }, planning: { abTest: true } }), config({ planning: { abTest: true } })))
+      .toThrow("planning is already under test");
+  });
+
+  it("accepts one stage and an atomic switch", async () => {
+    const { validateAbTestStage } = await import("../agent-config.js");
+    expect(() => validateAbTestStage(config({ planning: { abTest: true }, implementation: { abTest: false } }))).not.toThrow();
+    expect(() => validateAbTestStage(
+      config({ planning: { abTest: true }, implementation: { abTest: false } }),
+      config({ implementation: { abTest: true } }),
+    )).not.toThrow();
   });
 });
 
@@ -851,4 +902,47 @@ it("rebases second-row indexes and bypasses mandatory project accounts only in i
   expect(skipped.selection.implementation).toEqual({ chosen: 2, skipped: [{ index: 1, accountProfileId: "openai-api", reason: "unsupported_combination" }] });
   expect(resolveStageAgentConfig({ ...input, abTestRow: "first" })).toEqual(baseline);
   expect(resolveStageAgentConfig({ ...input, abTestRow: undefined })).toEqual(baseline);
+});
+
+describe("stage-under-test resolution", () => {
+  const configWith = (stage: "planning" | "implementation"): StageAgentConfigurationV1 => ({
+    version: 1, mode: "configured", stages: { [stage]: { abTest: true } },
+  });
+  const secondAccounts = (stage: "planning" | "implementation") => {
+    const defaults = structuredClone(orchestratorDefaults);
+    defaults.stages![stage] = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: stage === "planning" ? "claude-api" : "openai-api", model: "first" },
+      { accountProfileId: stage === "planning" ? "claude-bedrock" : "openai-subscription", model: "second" },
+      { accountProfileId: "claude-subscription", model: "third" },
+    ] };
+    return defaults;
+  };
+
+  it.each(["planning", "implementation"] as const)("applies row 2 and its indexes only to %s", stage => {
+    const input = { orchestratorDefaults: secondAccounts(stage), accountProfiles, projectConfig: configWith(stage) };
+    const baseline = resolveStageAgentConfig(input);
+    const result = resolveStageAgentConfig({ ...input, abTestRow: "second" });
+    if (result.mode !== "configured" || baseline.mode !== "configured") throw new Error("expected configured");
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    const others = (["planning", "implementation"] as const).filter(s => s !== stage);
+    for (const other of others) expect(result.stages[other]).toEqual(baseline.stages[other]);
+    expect(result.stages.review).toEqual(baseline.stages.review);
+    expect(resolveStageAgentConfig({ ...input, abTestRow: "first" })).toEqual(baseline);
+    expect(resolveStageAgentConfig({ ...input, abTestRow: undefined })).toEqual(baseline);
+  });
+
+  it("applies a planning named fallback account only while planning is under test", () => {
+    const defaults = secondAccounts("planning");
+    defaults.stages!.planning = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "claude-api", model: "first" },
+      { accountProfileId: "claude-subscription", model: "third" },
+    ] };
+    const project = { version: 1 as const, mode: "configured" as const, stages: {
+      planning: { fallbackAccountProfileId: "claude-bedrock", fallbackModel: "named" },
+    } };
+    const notUnderTest = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig: project, accountProfiles });
+    if (notUnderTest.mode !== "configured") throw new Error("expected configured");
+    expect(notUnderTest.accountEntries!.planning!.map(entry => entry.accountProfileId)).toEqual(["claude-api", "claude-subscription"]);
+    expect(notUnderTest.fallbackModels).toEqual({});
+  });
 });
