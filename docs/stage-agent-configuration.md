@@ -47,6 +47,8 @@ The Projects Agents tab has no mode control. It shows the project mode and names
 
 ### A/B test toggle
 
+For the manual live procedure on TEST, see the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md), parameterized by the stage under test.
+
 Project settings may store an optional boolean `abTest` on `implementation` and
 `planning` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null),
 `review`, and orchestrator defaults reject this field. A project may have only one
