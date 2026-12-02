@@ -143,10 +143,8 @@ describe("SelfDeploy durable phase machine", () => {
     expect(open.every(r => r.target_handler_name === "checkDrain")).toBe(true);
     expect(f.deps.drainProbes).toHaveBeenCalledWith(expect.any(String));
     f.state.work = false;
-    await phase(env, "verifying");
-    expect(await start(env)).toEqual({ ...first, alreadyActive: true });
-    expect(await call(env, "cancel", { requestedBy: "owner" })).toEqual({ cancelled: false, reason: "too-late" });
     await terminal(env, f, "succeeded");
+    expect(f.state.reads).toBeGreaterThanOrEqual(1);
     expect(f.state.held).toBe(false);
     expect(f.state.outcomes).toHaveLength(1);
     expect(f.deps.fly.updateMachine).toHaveBeenCalledExactlyOnceWith("secret-fly", "test-app", "m1", { ...before, image: (first as { image: string }).image });
@@ -600,12 +598,12 @@ describe("SelfDeploy durable phase machine", () => {
       f.machine.config.image = record.target.image;
       throw new Error("release stopped this process");
     });
-    await start(env); await phase(env, "verifying");
+    await start(env);
+    await terminal(env, f, "succeeded");
     expect(f.deps.flyctl).toHaveBeenCalledOnce();
     expect(f.deps.fly.listMachines).toHaveBeenCalledTimes(2);
     expect(f.deps.fly.getMachine).toHaveBeenCalledTimes(2);
     expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
-    await terminal(env, f, "succeeded");
   });
   it.each(VARIANTS)("fails after one built deploy attempt and releases the hold (%s)", async label => {
     f = deployFixture(); const env = envs.get(label)!;
@@ -691,9 +689,9 @@ describe("SelfDeploy durable phase machine", () => {
     await start(env); await terminal(env, f, "succeeded");
     expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
   });
-  it.each(VARIANTS)("applying is deduplicated and cannot be cancelled (%s)", async label => {
+  it.each(VARIANTS.flatMap(([variant]) => (["applying", "verifying"] as const).map(phase => [variant, phase] as const)))("applying and verifying are deduplicated and cannot be cancelled (%s, %s)", async (label, current) => {
     f = deployFixture(); const env = envs.get(label)!;
-    const record: SelfDeployRecord = { deployId: "seed-applying", phase: "applying", target: { repo: "owner/repo", branch: "testing", commit: COMMIT, image: "image", source: "published" }, requestedBy: "owner", startedAt: 1, finishedAt: null, reason: null };
+    const record: SelfDeployRecord = { deployId: `seed-${current}`, phase: current, target: { repo: "owner/repo", branch: "testing", commit: COMMIT, image: "image", source: "published" }, requestedBy: "owner", startedAt: 1, finishedAt: null, reason: null };
     await setObjectState(env.adminAPIBaseUrl(), "SelfDeploy", "test-app", "deploy", record);
     expect(await start(env)).toEqual({ deployId: record.deployId, commit: COMMIT, image: "image", alreadyActive: true });
     expect(await call(env, "cancel", { requestedBy: "owner" })).toEqual({ cancelled: false, reason: "too-late" });
