@@ -256,7 +256,7 @@ export const kgPipelinesScript = `
         sidecarEl.hidden = true;
       }
       renderKgLastSteps(data.currentRun ? null : last);
-      renderKgLastSources(last);
+      renderKgLastSources(last, !!data.currentRun);
       renderKgCurrentRun(data.currentRun, stage);
       const busy = !!data.running || !!data.deployHeld;
       document.getElementById('kg-refresh-btn').disabled = busy;
@@ -280,7 +280,7 @@ export const kgPipelinesScript = `
 
   // The read-only list of what the last refresh actually read. Rows are set with textContent,
   // never innerHTML, so a source name cannot become markup.
-  function renderKgLastSources(last) {
+  function renderKgLastSources(last, running) {
     const el = document.getElementById('kg-last-sources');
     el.textContent = '';
     el.hidden = false;
@@ -292,6 +292,11 @@ export const kgPipelinesScript = `
     if (sources.length === 0) {
       el.textContent = 'The last refresh recorded no sources.';
       return;
+    }
+    if (running) {
+      const row = document.createElement('div');
+      row.textContent = 'A refresh is running. These are the sources of the last finished refresh.';
+      el.appendChild(row);
     }
     sources.forEach(function (source) {
       const row = document.createElement('div');

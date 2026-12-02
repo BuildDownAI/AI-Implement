@@ -727,6 +727,43 @@ describe("kg current run card (AII-1260)", () => {
       ]);
     });
 
+    it("labels the last finished sources during a refresh and removes the note after it finishes (AII-2206)", async () => {
+      const opts: Parameters<typeof mount>[0] = {
+        currentRun: { triggerId: "t", step: "ingest", decisions: [], held: null },
+        lastRefresh: { ok: true, at: 1, detail: "refreshed", sources },
+      };
+      const m = mount(opts);
+      await m.win.loadKgStatus();
+      const expectedSources = [
+        "BuildDownAI/bd-knowledge-graph (repo) — success",
+        "ACME (tracker) — skipped — no tracker token",
+        "docs.builddown.dev (docs) — failed — timeout",
+      ];
+      expect(rows(m)).toEqual([
+        "A refresh is running. These are the sources of the last finished refresh.",
+        ...expectedSources,
+      ]);
+      const list = m.doc.getElementById("kg-last-sources") as HTMLElement;
+      expect(Array.from(list.children).map((row) => row.tagName)).toEqual(["DIV", "DIV", "DIV", "DIV"]);
+      await m.win.loadKgStatus();
+      expect(list.children).toHaveLength(4);
+      opts.currentRun = null;
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual(expectedSources);
+    });
+
+    it.each([
+      [null, "No refresh has run since boot."],
+      [{ ok: true, at: 1, detail: "refreshed" }, "The last refresh recorded no sources."],
+      [{ ok: true, at: 1, detail: "refreshed", sources: [] }, "The last refresh recorded no sources."],
+    ])("keeps the empty message during a refresh for %j (AII-2206)", async (lastRefresh, message) => {
+      const m = mount({ currentRun: { triggerId: "t", step: "ingest", decisions: [], held: null }, lastRefresh });
+      await m.win.loadKgStatus();
+      const list = m.doc.getElementById("kg-last-sources") as HTMLElement;
+      expect(list.textContent).toBe(message);
+      expect(list.children).toHaveLength(0);
+    });
+
     it("shows the no-refresh wording when there is no last refresh", async () => {
       const m = mount({ currentRun: null, lastRefresh: null });
       await m.win.loadKgStatus();

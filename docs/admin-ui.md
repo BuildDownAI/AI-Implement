@@ -275,4 +275,5 @@ in both customer and base modes. The repository `sources.yml` is a generated cop
 replaced on each refresh, so hand edits there are lost. Edit the Sources document
 here to change refresh behavior. Without a saved document, refreshes use the
 repository file. Under the text area, a read-only **Sources of the last refresh**
-list shows the sources the last refresh recorded.
+list shows the sources the last refresh recorded. While a refresh runs, a note above
+the source rows says they are from the last finished refresh.
