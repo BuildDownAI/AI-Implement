@@ -5,7 +5,7 @@ import { recordAuthEvent, type AuthEventCause } from "./mcp-auth-events.js";
 import { recheckIdentity, type AccessRole } from "./access-entries.js";
 import { type MemoryProvider, KG_TOOL_CAPABILITY, getKgMemoryProvider } from "./kg-provider.js";
 import type { Caller } from "./mcp-identity.js";
-import { discoverTools, callTool } from "./restate/tools-client.js";
+import { discoverTools, toolOperation, callTool } from "./restate/tools-client.js";
 import { refreshRunnerBackendCache } from "./orchestrator-settings.js";
 
 interface JsonRpcRequest {
@@ -41,32 +41,39 @@ const GET_SESSION_IDENTITY_TOOL = {
   inputSchema: { type: "object", properties: {} },
 };
 
-// Tool names bound to the orchestratorTools Restate service (src/restate/tools.ts).
-// tools/call routes a name in this set through callTool(); tools/list sources every
-// discoverable tool's description/schema live from discoverTools() rather than duplicating
-// it here — get_session_identity above is the sole read tool that isn't in this set (AII-711).
-// The six writes joined this set in AII-713: their role ("admin"), schema, and run body now
-// live on the handler itself (src/restate/tools.ts), not in this file — see
-// docs/adr/015-mcp-reads-open-writes-declared.md.
+// tools/call sends every well-formed name to the orchestratorTools Restate service
+// (src/restate/tools.ts) through callTool(); the door keeps no tool list. Whether the
+// handler exists, its role, and its operation all come from Restate — tools/list sources
+// descriptions and schemas from discoverTools(), and idempotency handling asks
+// toolOperation() what the handler published. get_session_identity above is the one read
+// that stays here because it reports the door's own state (AII-711).
 // `params._meta.idempotencyKey` (AII-719, corrected 2026-09-17 on the AII-687 gate) is
 // checked against IDEMPOTENCY_KEY_SHAPE (below, shared with src/admin.ts so the two doors
 // cannot drift), scoped by the caller's identity with scopeIdempotencyKey (below), and then
-// forwarded to callTool. `/mcp` is stateless — it has no session id and MCP clients restart
-// their JSON-RPC ids on every connection — so nothing in a request names "one connection's
-// attempt at this call" except what the caller states explicitly. A key derived from the
-// access token's issue time and the JSON-RPC id (the prior design) let a second connection's
-// write inside the same token lifetime collide with the first: proven live with
-// `set_runner_mode` (a later connection's `id: 7` answered the first connection's cached
-// result and changed nothing). A derived key protects the wrong thing — a client retry of one
-// call whose response was lost — when MCP clients don't retry `tools/call` on their own; a
-// repeat is a human or script expressing a new intent unless they say otherwise via this field.
+// forwarded to callTool — but only when the discovered handler declares `operation: "write"`.
+// `/mcp` is stateless — it has no session id and MCP clients restart their JSON-RPC ids on
+// every connection — so nothing in a request names "one connection's attempt at this call"
+// except what the caller states explicitly. A key derived from the access token's issue time
+// and the JSON-RPC id (the prior design) let a second connection's write inside the same token
+// lifetime collide with the first: proven live with `set_runner_mode` (a later connection's
+// `id: 7` answered the first connection's cached result and changed nothing). A derived key
+// protects the wrong thing — a client retry of one call whose response was lost — when MCP
+// clients don't retry `tools/call` on their own; a repeat is a human or script expressing a
+// new intent unless they say otherwise via this field.
+
+/**
+ * Every tool name is snake_case ASCII (src/restate/tools.ts's `tool()` registrations).
+ * Shared with src/admin.ts so the two doors reject the same names before callTool() builds
+ * an ingress URL; the shape is a traversal guard, not a tool list.
+ */
+export const TOOL_NAME_SHAPE = /^[a-z][a-z0-9_]{0,63}$/;
 
 /**
  * Shape for a caller-supplied idempotency key (AII-719): the same check on both doors —
  * `/mcp`'s `tools/call` (`params._meta.idempotencyKey`) and `POST /api/tools/<name>`'s
  * `Idempotency-Key` header. It lives here, not in src/restate/tools-client.ts, because
  * src/admin.ts may import Restate modules as types only (src/__tests__/restate-boundary.test.ts)
- * and already imports RESTATE_WRITE_TOOL_NAMES from this file.
+ * and already imports TOOL_NAME_SHAPE from this file.
  */
 export const IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -80,89 +87,6 @@ export const IDEMPOTENCY_KEY_SHAPE = /^[A-Za-z0-9._:-]{1,128}$/;
 export function scopeIdempotencyKey(callerId: string, supplied: string): string {
   return `${callerId}:${supplied}`;
 }
-
-const RESTATE_TOOL_NAMES = new Set([
-  "get_tenant_health",
-  "get_runner_mode",
-  "get_runner_backend",
-  "get_pipeline_schedule",
-  "list_projects",
-  "get_project_binding",
-  "get_project_stage_settings",
-  "list_in_flight_jobs",
-  "get_session_machine",
-  "list_session_machines",
-  "get_fly_setup",
-  "get_issue_dispatch_status",
-  "get_issue_report_card",
-  "get_fleet_report",
-  "check_openrouter_costs",
-  "get_reviewer_scorecard",
-  "get_deploy_posture",
-  "get_kg_status",
-  "get_review_fix_attempt",
-  "get_review_fix_activity",
-  "list_job_accounting",
-  "list_open_pulls",
-  "list_issue_statuses",
-  "kg_hybrid_search",
-  "kg_search",
-  "kg_semantic_search",
-  "kg_neighbors",
-  "kg_provenance",
-  "kg_path",
-  "kg_repo_history",
-  "trigger_kg_refresh",
-  "decide_kg_refresh",
-  "set_kg_base_settings",
-  "set_kg_graph_source",
-  "set_runner_mode",
-  "set_fly_machine_profile",
-  "set_runner_backend",
-  "set_pipeline_schedule",
-  "set_run_profile",
-  "import_environment_credential",
-  "pause_project",
-  "start_deploy",
-  "add_project",
-  "add_model_account",
-  "set_project_stage",
-  "set_project_agent_mode",
-  "set_project_execution_mode",
-  "trigger_workflow_sync",
-  "clear_dispatch_dedup",
-  "list_dispatch_reservations",
-  "release_dispatch_reservation",
-  "unpark_issue",
-]);
-
-// The subset of RESTATE_TOOL_NAMES that mutates state. Not a role declaration — that lives on
-// each handler's own `mcp.role` metadata and is asserted inside the tool() wrapper regardless
-// of how a call reaches it. This list exists only to decide which calls carry an idempotency
-// key (below): attaching one to a read would make a client's identical retry of a genuine
-// re-poll return a stale cached answer instead of running again, which reads never wanted.
-export const RESTATE_WRITE_TOOL_NAMES = new Set([
-  "trigger_kg_refresh",
-  "decide_kg_refresh",
-  "set_kg_base_settings",
-  "set_kg_graph_source",
-  "set_runner_mode",
-  "set_fly_machine_profile",
-  "set_runner_backend",
-  "set_pipeline_schedule",
-  "set_run_profile",
-  "pause_project",
-  "start_deploy",
-  "add_project",
-  "add_model_account",
-  "set_project_stage",
-  "set_project_agent_mode",
-  "set_project_execution_mode",
-  "trigger_workflow_sync",
-  "clear_dispatch_dedup",
-  "release_dispatch_reservation",
-  "unpark_issue",
-]);
 
 // admin is a strict superset of user (docs/access-model.md § Roles): an entry's role satisfies
 // a requirement when it matches exactly or is admin. Used only for the tools/list courtesy
@@ -309,7 +233,8 @@ export async function handleMcpRequest(
   }
 
   if (rpc?.method === "tools/call") {
-    const toolName = (rpc.params?.name as string) ?? "";
+    const rawName = rpc.params?.name;
+    const toolName = typeof rawName === "string" ? rawName : "";
     const toolArgs = (rpc.params?.arguments as Record<string, unknown>) ?? {};
 
     if (toolName === "get_session_identity") {
@@ -330,29 +255,32 @@ export async function handleMcpRequest(
       return;
     }
 
-    if (RESTATE_TOOL_NAMES.has(toolName)) {
+    // Every well-formed name is sent to Restate; only the shape is checked here, before
+    // callTool() builds an ingress URL. A name the service does not have comes back from the
+    // ingress as a 4xx, which callTool() returns as a tool error (`404 ...`), the same answer
+    // as POST /api/tools/<name>. A non-string or malformed name is still a JSON-RPC unknown tool.
+    if (typeof rawName === "string" && TOOL_NAME_SHAPE.test(rawName)) {
       const caller: Caller = { kind: identity.kind, email: identity.email, role, grants: [] };
       // A write carries an idempotency key only when the caller states one explicitly via
       // the MCP `_meta` extension point (see IDEMPOTENCY_KEY_SHAPE above) — the server never
       // derives one, but it does scope the caller's key by the caller's identity
-      // (scopeIdempotencyKey above) so two callers cannot collide on one literal key. Reads
-      // ignore the field entirely: ignoring rather than validating it keeps a read tolerant of
-      // a client that sends `_meta.idempotencyKey` on every call regardless of tool kind.
+      // (scopeIdempotencyKey above) so two callers cannot collide on one literal key. Only a
+      // handler that publishes `operation: "write"` accepts the key; a read or an unknown /
+      // undiscoverable handler ignores the field entirely, so the call is still sent with no key.
       let idempotencyKey: string | undefined;
-      if (RESTATE_WRITE_TOOL_NAMES.has(toolName)) {
-        const meta = rpc.params?._meta;
-        const supplied = meta && typeof meta === "object" ? (meta as Record<string, unknown>).idempotencyKey : undefined;
-        if (supplied !== undefined) {
-          if (typeof supplied !== "string" || !IDEMPOTENCY_KEY_SHAPE.test(supplied)) {
-            json(res, 200, {
-              jsonrpc: "2.0",
-              id: rpc.id ?? null,
-              error: { code: -32602, message: "params._meta.idempotencyKey must match ^[A-Za-z0-9._:-]{1,128}$" },
-            });
-            return;
-          }
-          idempotencyKey = scopeIdempotencyKey(identity.email ?? identity.clientId ?? "anonymous", supplied);
+      const meta = rpc.params?._meta;
+      const supplied = meta && typeof meta === "object" ? (meta as Record<string, unknown>).idempotencyKey : undefined;
+      // No key means no discovery: the operation only decides whether a supplied key applies.
+      if (supplied !== undefined && (await toolOperation(toolName)) === "write") {
+        if (typeof supplied !== "string" || !IDEMPOTENCY_KEY_SHAPE.test(supplied)) {
+          json(res, 200, {
+            jsonrpc: "2.0",
+            id: rpc.id ?? null,
+            error: { code: -32602, message: "params._meta.idempotencyKey must match ^[A-Za-z0-9._:-]{1,128}$" },
+          });
+          return;
         }
+        idempotencyKey = scopeIdempotencyKey(identity.email ?? identity.clientId ?? "anonymous", supplied);
       }
       const callResult = await callTool(toolName, toolArgs, caller, idempotencyKey ? { idempotencyKey } : undefined);
       if (callResult.status === "deploy-held") {
@@ -376,13 +304,12 @@ export async function handleMcpRequest(
       return;
     }
 
-    // A tool name that is neither the door's own tool nor a discovered handler is unknown:
-    // since AII-711 every read (the kg_* tools included) is a handler, and the six writes
-    // joined them in AII-713 — nothing is proxied to the sidecar, and nothing runs inline here.
+    // A non-string or malformed name never reaches Restate: it cannot name a handler, and a
+    // `../`-bearing segment could otherwise resolve outside the orchestratorTools service.
     json(res, 200, {
       jsonrpc: "2.0",
       id: rpc.id ?? null,
-      error: { code: -32602, message: `Unknown tool: ${toolName}` },
+      error: { code: -32602, message: `Unknown tool: ${String(rawName ?? "")}` },
     });
     return;
   }

@@ -108,7 +108,7 @@ import type { ProviderRegistry } from "./providers/registry.js";
 import { resolveInFlightSiblings, selectBlockers, fetchProviderSnapshots, selectForeignTrackerBlockers, type ForeignTrackerIssue, selectFileOverlapDeferrals, getOrFetchPlanningContexts } from "./poll-selection.js";
 import { count as countReservedCapacity } from "./dispatch-admission.js";
 import { listHeldReservations } from "./dispatch-admission.js";
-import { RESTATE_WRITE_TOOL_NAMES, IDEMPOTENCY_KEY_SHAPE, scopeIdempotencyKey } from "./mcp.js";
+import { TOOL_NAME_SHAPE, IDEMPOTENCY_KEY_SHAPE, scopeIdempotencyKey } from "./mcp.js";
 import { adminHtml } from "./admin-html.js";
 import {
   getOrchestratorSettings,
@@ -141,6 +141,7 @@ import { isBareWorkflowFileName, workflowFileNamesCollide } from "./workflow-syn
 import { normalizeBranchPrefix } from "./pipeline/branch-name.js";
 import { normalizeGitHubRepo, normalizeReferenceRepos, type ReferenceRepo } from "./reference-repos.js";
 import type { callTool } from "./restate/tools-client.js";
+import type { toolOperation } from "./restate/tools-client.js";
 import type { TrackerExportIngressClient } from "./restate/tracker-export.js";
 import type { SetupChecksIngressResult, SetupChecksStart } from "./restate/setup-checks.js";
 import { SETUP_CHECK_GROUP_LABELS, setupCommandFor, type SetupCheckProgress, type SetupCheckRun } from "./setup-checks/index.js";
@@ -587,6 +588,12 @@ export interface AdminDeps {
   };
   /** The tools-service ingress caller (src/restate/tools-client.ts, AII-710). Absent only in tests that don't exercise POST /api/tools/<name>. */
   callTool?: typeof callTool;
+  /**
+   * Reads the operation a handler publishes (`src/restate/tools-client.ts`, AII-2210). Used only
+   * to decide whether a supplied `Idempotency-Key` applies; absent means no key, so other
+   * builders of the admin deps need no change.
+   */
+  toolOperation?: typeof toolOperation;
   /** The `TrackerExport` ingress client (AII-1463), bound in src/index.ts. Absent only in tests that don't exercise GET /api/kg/tracker-data; the route answers 503 `unavailable` then. */
   trackerExport?: TrackerExportIngressClient;
   /** Re-reads `RunnerBackend/fly-machines` into the cache after a Settings write. Defaults to `refreshRunnerBackendCache`; a test seam. */
@@ -2497,17 +2504,15 @@ async function handleDeploymentStatus(
   });
 }
 
-/** Every tool name is snake_case ASCII (src/restate/tools.ts's `tool()` registrations). */
-const TOOL_NAME_SHAPE = /^[a-z][a-z0-9_]{0,63}$/;
-
 // `IDEMPOTENCY_KEY_SHAPE` and `scopeIdempotencyKey` (imported above from src/mcp.ts — this
 // file may import src/restate/* as types only, per src/__tests__/restate-boundary.test.ts)
 // are the same contract `/mcp`'s `tools/call` applies to `params._meta.idempotencyKey`
 // (AII-719). Neither surface derives a key: a CI script that wants a retry deduped states the
-// key itself. Only checked when the target tool is in `RESTATE_WRITE_TOOL_NAMES` — a read
-// tool ignores the header entirely, same as `/mcp` ignores `_meta.idempotencyKey` on a read.
-// The header is scoped by the session's identity before it reaches `deps.idempotencyKey`, so
-// two sessions that reuse one literal key cannot attach to each other's cached result.
+// key itself. Checked and attached only when `deps.toolOperation` reports the handler's
+// published `operation: "write"` — a read, an unknown tool, or a discovery failure ignores the
+// header entirely, same as `/mcp` ignores `_meta.idempotencyKey`. The header is scoped by the
+// session's identity before it reaches `deps.idempotencyKey`, so two sessions that reuse one
+// literal key cannot attach to each other's cached result.
 
 /**
  * POST /api/tools/<name> — the REST entry point to the tools service (AII-712), for a
@@ -2518,7 +2523,7 @@ const TOOL_NAME_SHAPE = /^[a-z][a-z0-9_]{0,63}$/;
  * never hardcoded to "admin", or a `user`-role operator with a page grant would gain
  * every write tool the wrapper would otherwise refuse them.
  *
- * The name is validated against `TOOL_NAME_SHAPE` before anything else — including before
+ * The name is validated against `TOOL_NAME_SHAPE` (shared with src/mcp.ts) before anything else — including before
  * `deps.callTool` is even checked — because a decoded name outside that shape (e.g. a
  * `../`-containing segment) would otherwise reach `callTool()`'s ingress URL construction
  * and could resolve outside `ORCHESTRATOR_TOOLS_SERVICE` entirely. Deliberately not a
@@ -2542,7 +2547,8 @@ async function handleToolCall(
     return;
   }
   let idempotencyKey: string | undefined;
-  if (RESTATE_WRITE_TOOL_NAMES.has(toolName)) {
+  // No discovery without a key; only a handler that publishes `operation: "write"` takes one.
+  if (req.headers["idempotency-key"] !== undefined && (await deps.toolOperation?.(toolName)) === "write") {
     const idempotencyKeyHeader = req.headers["idempotency-key"];
     if (Array.isArray(idempotencyKeyHeader)) {
       json(res, 400, { error: "Idempotency-Key must be sent once" });

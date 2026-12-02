@@ -4769,24 +4769,47 @@ describe("POST /api/tools/<name>", () => {
   it("forwards an Idempotency-Key header to callTool's deps, scoped by the session identity with the caller's key as the suffix", async () => {
     const token = await login("secret");
     let capturedDeps: { idempotencyKey?: string } | undefined;
+    const toolOperation = vi.fn(async () => "write" as const);
     await toolRequest(
       token,
       { args: {} },
       {
+        toolOperation,
         callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
       },
       "set_runner_mode",
       { "idempotency-key": "abc" },
     );
+    expect(toolOperation).toHaveBeenCalledWith("set_runner_mode");
     expect(capturedDeps).toEqual({ idempotencyKey: "session:abc" });
   });
 
   it("forwards no idempotency key when the header is absent", async () => {
     const token = await login("secret");
     let capturedDeps: { idempotencyKey?: string } | undefined;
+    const toolOperation = vi.fn(async () => "write" as const);
     await toolRequest(token, { args: {} }, {
+      toolOperation,
       callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
     });
+    // No key means no discovery: the operation only decides whether a supplied key applies.
+    expect(toolOperation).not.toHaveBeenCalled();
+    expect(capturedDeps).toBeUndefined();
+  });
+
+  it("ignores a supplied header and forwards no key when the optional toolOperation dep is absent", async () => {
+    const token = await login("secret");
+    let capturedDeps: { idempotencyKey?: string } | undefined;
+    const called = vi.fn();
+    const res = await toolRequest(
+      token,
+      { args: {} },
+      { callTool: async (_name, _args, _caller, deps) => { called(); capturedDeps = deps; return { status: "ok", content: [] }; } },
+      "set_runner_mode",
+      { "idempotency-key": "abc" },
+    );
+    expect(res.statusCode).toBe(200);
+    expect(called).toHaveBeenCalledTimes(1);
     expect(capturedDeps).toBeUndefined();
   });
 
@@ -4796,7 +4819,7 @@ describe("POST /api/tools/<name>", () => {
     const res = await toolRequest(
       token,
       { args: {} },
-      { callTool: async () => { called(); return { status: "ok", content: [] }; } },
+      { toolOperation: async () => "write", callTool: async () => { called(); return { status: "ok", content: [] }; } },
       "set_runner_mode",
       { "idempotency-key": "has a space" },
     );
@@ -4820,6 +4843,7 @@ describe("POST /api/tools/<name>", () => {
     (req.headers as Record<string, string | string[]>)["idempotency-key"] = ["abc", "def"];
     const res = new MockResponse();
     admin.handleAdminRequest(req as never, res as never, adminConfig("secret"), makeFakeRegistry(provider), {
+      toolOperation: async () => "write",
       callTool: async () => { called(); return { status: "ok", content: [] }; },
     });
     await res.done;
@@ -4828,9 +4852,44 @@ describe("POST /api/tools/<name>", () => {
     expect(called).not.toHaveBeenCalled();
   });
 
-  // Mirrors /mcp's read-tool gate on RESTATE_WRITE_TOOL_NAMES: a read tool ignores a
-  // supplied Idempotency-Key silently rather than either erroring or forwarding it, since
-  // forwarding it would let a repeat of the same read return a stale cached answer.
+  it("attaches the key to import_environment_credential, a write outside any old list", async () => {
+    const token = await login("secret");
+    let capturedDeps: { idempotencyKey?: string } | undefined;
+    await toolRequest(
+      token,
+      { args: {} },
+      {
+        toolOperation: async () => "write",
+        callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
+      },
+      "import_environment_credential",
+      { "idempotency-key": "abc" },
+    );
+    expect(capturedDeps).toEqual({ idempotencyKey: "session:abc" });
+  });
+
+  it("skips validation and sends the call with no key when the supplied key is invalid but toolOperation answers undefined", async () => {
+    const token = await login("secret");
+    let capturedDeps: { idempotencyKey?: string } | undefined;
+    const called = vi.fn();
+    const res = await toolRequest(
+      token,
+      { args: {} },
+      {
+        toolOperation: async () => undefined,
+        callTool: async (_name, _args, _caller, deps) => { called(); capturedDeps = deps; return { status: "ok", content: [] }; },
+      },
+      "set_runner_mode",
+      { "idempotency-key": "has a space" },
+    );
+    expect(res.statusCode).toBe(200);
+    expect(called).toHaveBeenCalledTimes(1);
+    expect(capturedDeps).toBeUndefined();
+  });
+
+  // Mirrors /mcp's operation gate: a read tool ignores a supplied Idempotency-Key silently
+  // rather than either erroring or forwarding it, since forwarding it would let a repeat of
+  // the same read return a stale cached answer.
   it("ignores an Idempotency-Key header on a read tool, forwarding no idempotency key at all", async () => {
     const token = await login("secret");
     let capturedDeps: { idempotencyKey?: string } | undefined;
@@ -4838,6 +4897,7 @@ describe("POST /api/tools/<name>", () => {
       token,
       { args: {} },
       {
+        toolOperation: async () => "read",
         callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
       },
       "get_tenant_health",
