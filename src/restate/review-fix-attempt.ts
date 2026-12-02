@@ -80,7 +80,7 @@ export interface ReviewFixAttemptDependencies {
    * deterministically (rather than waiting two real minutes) supplies a short
    * value here, the same way a short `jobTimeoutMinutes` on an admission request
    * shrinks `deadlineAt` without touching the production buffer constant. */
-  unknownLaunchAlertMs?: number;
+  unknownLaunchAlertMs?: number | ((scope: PreparedReviewFixAttempt["scope"]) => number);
   /** Test timing overrides; production uses a fixed 30-minute grace and five-minute backoff.
    * Scope callbacks must be pure: they are evaluated again on workflow replay. */
   unknownLaunchGraceMs?: number | ((scope: PreparedReviewFixAttempt["scope"]) => number);
@@ -119,7 +119,11 @@ function sameScope(a: PreparedReviewFixAttempt, b: ReviewFixResultMetadataV1): b
 export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
   const { store, worker, finalizer } = deps;
   const retentionMs = deps.retentionMs ?? restateRetentionMs();
-  const unknownLaunchAlertMs = deps.unknownLaunchAlertMs ?? REVIEW_FIX_UNKNOWN_LAUNCH_ALERT_MINUTES * 60_000;
+  const alertThreshold = deps.unknownLaunchAlertMs;
+  const unknownLaunchAlertMs: (scope: PreparedReviewFixAttempt["scope"]) => number =
+    typeof alertThreshold === "function"
+      ? alertThreshold
+      : () => alertThreshold ?? REVIEW_FIX_UNKNOWN_LAUNCH_ALERT_MINUTES * 60_000;
 
   async function alert(ctx: WorkflowSharedContext, attemptId: AttemptId, reason: string, step: string): Promise<void> {
     await ctx.run(step, async () => {
@@ -223,7 +227,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         // Even an empty exact search cannot prove the dispatch never started.
         // A deadline or cancellation revokes authority, not occupancy.
         const now = await ctx.date.now();
-        if (!warned && now - unknownSince >= unknownLaunchAlertMs) {
+        if (!warned && now - unknownSince >= unknownLaunchAlertMs(attempt.scope)) {
           await alert(ctx, attemptId, "launch identity still unresolved; occupancy retained", "alert-unknown-launch");
           warned = true;
         }
