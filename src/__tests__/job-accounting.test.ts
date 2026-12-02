@@ -5,7 +5,9 @@ import type * as LogModule from "../log.js";
 import type * as AccountingModule from "../job-accounting.js";
 import {
   collectedInvocations,
+  collectedOpenRouterGenerations,
   recordInvocation,
+  recordOpenRouterGenerations,
   resetJobAccounting,
   setInvocationListener,
 } from "../pipeline/job-accounting.js";
@@ -329,6 +331,17 @@ describe("invocation listener", () => {
     recordInvocation(record("after-removal"));
     expect(seen).toEqual(["first:before-reset", "after-reset", "after-stale-detach"]);
     expect(collectedInvocations().map((r) => r.attribution.invocationId)).toEqual(["after-reset", "after-stale-detach", "after-removal"]);
+  });
+
+  it("collects OpenRouter generations in order and clears them on reset", () => {
+    recordOpenRouterGenerations({ invocationId: "inv-1", generationIds: ["gen-a"] });
+    recordOpenRouterGenerations({ invocationId: "inv-2", generationIds: ["gen-b", "gen-c"] });
+    expect(collectedOpenRouterGenerations()).toEqual([
+      { invocationId: "inv-1", generationIds: ["gen-a"] },
+      { invocationId: "inv-2", generationIds: ["gen-b", "gen-c"] },
+    ]);
+    resetJobAccounting();
+    expect(collectedOpenRouterGenerations()).toEqual([]);
   });
 });
 

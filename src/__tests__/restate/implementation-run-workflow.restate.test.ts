@@ -1176,8 +1176,15 @@ describe("ImplementationRun durable workflow", () => {
       await callWorkflow(baseUrl(slow, label), "ImplementationRun", w.dispatchId, "recordInvocation", record);
     }
     expect(getInvocationAttribution(w.dispatchId)?.stage).toBe("review");
-    await callWorkflow(baseUrl(slow, label), "ImplementationRun", w.dispatchId, "report",
-      { usage: { ...usage, attribution } });
+    const reportBody = { usage: { ...usage, attribution, openrouterGenerations: [
+      { invocationId: attribution.invocationId, generationIds: ["gen-serve-b", "gen-serve-a"] },
+    ] } };
+    await callWorkflow(baseUrl(slow, label), "ImplementationRun", w.dispatchId, "report", reportBody);
+    expect(await callWorkflow(baseUrl(slow, label), "ImplementationRun", w.dispatchId, "report", reportBody))
+      .toMatchObject({ status: "duplicate" });
+    const stored = storedRows(w.dispatchId) as { invocation_id: string; usage_json: string }[];
+    expect(JSON.parse(stored.find(row => row.invocation_id === attribution.invocationId)!.usage_json).openrouterGenerations)
+      .toEqual(["gen-serve-b", "gen-serve-a"]);
     expect(getInvocationAttribution(w.dispatchId)?.invocationId).toBe(attribution.invocationId);
     expect(getJobByDispatchId(w.dispatchId)?.attribution?.invocationId).toBe(attribution.invocationId);
     w.sc.status = "ended";

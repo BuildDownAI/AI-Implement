@@ -136,7 +136,41 @@ Repeated refusals count as dispatch failures and park the issue at the limit.
 Recover by setting the project to legacy, or by merging the workflow sync pull request
 and removing the park.
 
-OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider at `https://openrouter.ai/api/v1`, using the selected key in `OPENROUTER_API_KEY`.
+OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider, normally at this invocation's loopback meter (see below), using the selected key in `OPENROUTER_API_KEY`.
+
+### Codex metering and cost for OpenRouter
+
+Each `CodexExecutor.invoke()` that selects OpenRouter starts one loopback meter
+(`startOpenRouterMeter` in `src/pipeline/openrouter-meter.ts`) and closes it in a
+`finally`, so every internal retry of that invoke shares one meter and a later
+invoke gets its own. The executor points all three `base_url` places at the
+meter's `http://127.0.0.1:<port>/api/v1`: the `codex exec` `-c` pairs, the
+app-server `-c` pairs, and the app-server's generated `config.toml`. `env_key`,
+`wire_api`, the `x-session-id` header and the model catalog are unchanged, and
+other providers keep today's arguments exactly.
+
+Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
+to the child's `NO_PROXY` and `no_proxy` while a meter is active, so meter
+loopback traffic never goes to the proxy. Existing entries are kept. The meter’s
+outbound agent honors the runner’s `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
+settings (including lowercase variants) through Node 24’s built-in proxy support.
+SSE observation bounds the pending event and undelimited tail to 16 MiB; on
+overflow it releases its copy and stops observing that reply, leaving cost
+unavailable and forwarding unchanged.
+
+Cost rule: when the meter saw at least one call and every call reported a
+non-null `usage.cost`, the invocation's `RunTelemetry.costUsd` is the exact
+decimal sum of those calls (converted to a number only at that boundary), and
+the cost status is `reported`. Zero calls, or any call without a cost, gives
+`null` / `unavailable`, never `0`. The metered cost replaces any cost Codex's
+own events carried for an OpenRouter invocation. A call without a generation id
+contributes no id, but the invocation still reports the ids it did see.
+
+If the meter cannot start, the executor logs one fixed warning, points Codex at
+`https://openrouter.ai/api/v1` as before, and reports cost `unavailable`. A
+metering fault never stops a run. The meter closes after success, error, timeout
+and cancel; a child that outlives the meter fails to connect rather than
+blocking the runner.
 
 ### Codex sticky routing for OpenRouter
 

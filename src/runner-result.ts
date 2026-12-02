@@ -13,8 +13,8 @@ import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { FailureRecord } from "./pipeline/failure-classification.js";
 import type { FindingDisposition } from "./pipeline/finding-dispositions.js";
-import { sanitizeAttribution, sanitizeInvocationRecords, sanitizePushedCommits, type InvocationAttributionV1, type InvocationRecordV1 } from "./pipeline/types.js";
-import { collectedInvocations, collectedPushedCommits } from "./pipeline/job-accounting.js";
+import { sanitizeAttribution, sanitizeInvocationRecords, sanitizeOpenRouterGenerations, sanitizePushedCommits, type InvocationAttributionV1, type InvocationRecordV1 } from "./pipeline/types.js";
+import { collectedInvocations, collectedOpenRouterGenerations, collectedPushedCommits } from "./pipeline/job-accounting.js";
 import type { CycleSummary } from "./pipeline/cycle-summary.js";
 import type { ReferenceRepoResult } from "./reference-repos.js";
 import type { ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
@@ -355,6 +355,10 @@ export function buildRunnerResultBody(params: Parameters<typeof postRunnerResult
   if (invocations.dropped > 0) body.invocationsDropped = invocations.dropped;
   const pushedCommits = sanitizePushedCommits(params.pushedCommits ?? collectedPushedCommits());
   if (pushedCommits) body.pushedCommits = pushedCommits;
+  // Per-invocation OpenRouter generation ids (AII-2189); present only when valid entries remain.
+  const generations = sanitizeOpenRouterGenerations(collectedOpenRouterGenerations());
+  if (generations.dropped > 0) console.warn(`[runner-callback] dropping ${generations.dropped} invalid OpenRouter generation entry(s) before delivery`);
+  if (generations.valid.length > 0) body.openrouterGenerations = generations.valid;
   if (params.externalReviewPending) body.externalReviewPending = params.externalReviewPending;
   if (params.snapshotCommit) body.snapshotCommit = params.snapshotCommit;
   if (params.snapshotPr) body.snapshotPr = params.snapshotPr;

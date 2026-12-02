@@ -148,6 +148,8 @@ An `openai-api-key` profile works for every Codex stage, including review and pl
 
 An `openrouter-api-key` profile selects the `openrouter` provider (`name = "OpenRouter"`) for both `codex exec` and `codex app-server` (planning and review), including the generated `config.toml` and thread request. Its fixed code endpoint is `https://openrouter.ai/api/v1`, with `env_key = "OPENROUTER_API_KEY"`, `wire_api = "responses"`, `requires_openai_auth = false` and `supports_websockets = false`. The model ID passes unchanged, for example `openai/<model>` or an open model ID. The URL never travels through `OPENAI_BASE_URL`; that variable still permits only the existing local test endpoints. `OPENROUTER_API_KEY` and the shared invocation environment’s `ANTHROPIC_AUTH_TOKEN` alias are excluded from model-run shell commands. Live compatibility with the pinned Codex requires an operator test; the unknown-model metadata warning for non-OpenAI models is accepted.
 
+`CodexExecutor.invoke()` routes OpenRouter calls through one loopback meter per invocation, shared across internal retries and closed in `finally`. The meter reads usage from Codex's OpenRouter replies; see [pipeline architecture](pipeline-architecture.md#openrouter-usage-meter) for the meter and [Codex metering and cost for OpenRouter](stage-agent-configuration.md#codex-metering-and-cost-for-openrouter) for routing, cost reporting and startup fallback.
+
 ## Check which profile a run used
 
 Open the run's GitHub Actions log (the `implement` or `plan` job, step `Run pipeline` or `Run planning`) and search for `[model-auth]`. `src/run-autonomous.ts` prints one line per credential checkout, checkpoint and finish:
