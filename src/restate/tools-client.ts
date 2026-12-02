@@ -24,6 +24,7 @@ export interface DiscoveredTool {
   description: string;
   inputSchema: Record<string, unknown>;
   role: AccessRole;
+  operation?: "read" | "write";
 }
 
 /** Shape of the fields this module reads from the admin API's GET /services/<name> response. */
@@ -47,7 +48,10 @@ export interface DiscoverToolsDeps {
 /**
  * Reads the admin API for the orchestratorTools service and returns one entry per handler
  * carrying the "mcp.type" metadata key — the discovery contract src/restate/tools.ts's
- * tool() wrapper writes. `inputSchema` is projected back to the handler's own `args` shape:
+ * tool() wrapper writes. `operation` comes from "mcp.operation" and stays undefined when the
+ * key is missing or outside `read`/`write`: while a new deployment waits for registration,
+ * Restate serves the old deployment's metadata, so dropping such a handler would empty
+ * `tools/list`. `inputSchema` is projected back to the handler's own `args` shape:
  * the wire schema is `{ caller, args }` (tools.ts), but a caller of tools/list should see
  * only the tool's own arguments, matching what the pre-migration DIAG_TOOLS literal showed.
  * A connection failure, a non-2xx response, or an unparsable body all degrade to an empty
@@ -80,6 +84,8 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
     if (handler.metadata?.["mcp.type"] !== "tool") continue;
     const role = handler.metadata["mcp.role"];
     if (role !== "user" && role !== "admin") continue;
+    const rawOperation = handler.metadata["mcp.operation"];
+    const operation = rawOperation === "read" || rawOperation === "write" ? rawOperation : undefined;
     const args = handler.input_json_schema?.properties?.args;
     const inputSchema =
       typeof args === "object" && args !== null
@@ -90,6 +96,7 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
       description: handler.documentation ?? "",
       inputSchema,
       role,
+      operation,
     });
   }
   return tools;
