@@ -2812,6 +2812,29 @@ describe("handleMcpRequest", () => {
     });
   });
 
+  it("routes get_project_stage_settings through tools/call as a user read", async () => {
+    mockRole("user");
+    const args = { teamKey: "AII" };
+    const content = [{ type: "text" as const, text: JSON.stringify({ teamKey: "AII", stages: {} }) }];
+    vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({ status: "ok", content });
+    const response = await callMcp(
+      { authorization: "Bearer tok" }, true, null, BASE_URL, "POST",
+      JSON.stringify({
+        jsonrpc: "2.0", id: 61, method: "tools/call",
+        params: { name: "get_project_stage_settings", arguments: args, _meta: { idempotencyKey: "invalid key!" } },
+      }),
+    );
+    expect(response.statusCode).toBe(200);
+    const parsed = JSON.parse(response.body);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.result).toEqual({ content });
+    expect(toolsClientMock.callTool).toHaveBeenCalledExactlyOnceWith(
+      "get_project_stage_settings", args,
+      { kind: "human", email: "user@example.com", role: "user", grants: [] }, undefined,
+    );
+    expect(RESTATE_WRITE_TOOL_NAMES.has("get_project_stage_settings")).toBe(false);
+  });
+
   describe("list_open_pulls through /mcp (AII-1964)", () => {
     it("stays discoverable for users after failure and routes empty arguments as a read", async () => {
       mockRole("user");
