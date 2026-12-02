@@ -348,10 +348,10 @@ Every fake that a workflow test adds for a projection (`recordDispatchRow`, `rec
 
 ## Timing rules
 
-Five flakes cost gap-fill rounds (a base URL captured before a restart, a scenario that outran a shortened
+Six flakes cost gap-fill rounds (a base URL captured before a restart, a scenario that outran a shortened
 wall-clock window, a `sys_invocation` read before a scheduled send was visible, a scenario that raced a deadline it
 did not test, and the uncertain launch with an empty reconcile search that counted timer ticks inside its grace
-window). Scenarios follow five rules, and
+window, and self-deploy verification finishing before the dedup/cancel assertions). Scenarios follow five rules, and
 `src/__tests__/restate-test-hygiene.test.ts` (default suite) fails on the patterns that break them in every
 `*.restate.test.ts` file. Do not compare a time from the SDK process with a time from the server process to the
 millisecond; compare two values from one clock, or assert the structure of the journal.
