@@ -183,7 +183,7 @@ describe("set_kg_graph_source (Restate)", () => {
     expect(result.isError).not.toBe(true);
     expect(resultBody(result)).toEqual({
       switched: false, error: "no-stardog-query-code",
-      message: "The query code in this image has no Stardog store. Update the KG repo from the base KG repo, then deploy again.",
+      message: "The query code in this image has no Stardog store. Deploy an orchestrator image built from a newer base KG repository.",
     });
     expect(fixture.calls).toBe(0);
     expect(fixture.saves).toEqual([]);
