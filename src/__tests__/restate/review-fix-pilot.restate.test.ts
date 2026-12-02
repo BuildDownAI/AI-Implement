@@ -1167,9 +1167,15 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     expect(commands.filter((name) => name === "alert-unknown-launch-at-end")).toHaveLength(1);
     // The fallback runs after the completion send, and no command follows it but output.
     const endAlertAt = commands.indexOf("alert-unknown-launch-at-end");
-    const completionSendAt = commandEntries.findIndex((entry) => entry.entry_type === "Command: OneWayCall");
-    expect(completionSendAt).toBeGreaterThan(-1);
-    expect(completionSendAt).toBeLessThan(endAlertAt);
+    const completionSendIndices = commandEntries.flatMap((entry, index) => {
+      if (entry.entry_type !== "Command: OneWayCall") return [];
+      const target = (JSON.parse(String(entry.entry_json)) as {
+        Command: { OneWayCall: { request: { invocation_target?: { VirtualObject?: { name?: string; handler?: string } } } } };
+      }).Command.OneWayCall.request.invocation_target?.VirtualObject;
+      return target?.name === "ReviewFixPR" && target.handler === "completed" ? [index] : [];
+    });
+    expect(completionSendIndices).toHaveLength(1);
+    expect(completionSendIndices[0]).toBeLessThan(endAlertAt);
     expect(commandEntries.slice(endAlertAt + 1).map((entry) => entry.entry_type)).toEqual(["Command: Output"]);
   }, 30_000);
 
