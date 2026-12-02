@@ -187,9 +187,18 @@ const HUMAN_USER: Caller = { kind: "human", email: "user@example.com", role: "us
 const NO_ROLE: Caller = { kind: "human", email: "user@example.com", role: null, grants: [] };
 
 describe("tool()", () => {
+  it("requires operation at the type level — a declaration without one does not typecheck", async () => {
+    const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+    // @ts-expect-error operation is required: there is no role-derived default.
+    const missingOperation = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+
+    await missingOperation(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
+    expect(handlerBody).toHaveBeenCalledOnce();
+  });
+
   it("refuses a caller with role: null against a role: \"user\" tool without invoking the handler", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: NO_ROLE, args: {} });
 
@@ -202,7 +211,7 @@ describe("tool()", () => {
 
   it("runs the handler for a caller whose role matches exactly", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -212,7 +221,7 @@ describe("tool()", () => {
 
   it("admin satisfies a tool declared role: \"user\" (admin-superset rule)", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: SYSTEM_ADMIN, args: {} });
 
@@ -224,7 +233,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw new Error("boom");
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -242,7 +251,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw suspended;
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     await expect(myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} })).rejects.toBe(suspended);
   });
@@ -251,7 +260,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw "boom";
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -274,7 +283,7 @@ describe("tool()", () => {
     it("logs one line for a role: \"admin\" tool call that succeeds", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: ADMIN, args: {} });
 
@@ -286,7 +295,7 @@ describe("tool()", () => {
     it("logs a forbidden line without invoking the handler", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: HUMAN_USER, args: {} });
 
@@ -301,7 +310,7 @@ describe("tool()", () => {
       const handlerBody = vi.fn(async () => {
         throw new Error("boom");
       });
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: SYSTEM_ADMIN, args: {} });
 
@@ -313,7 +322,7 @@ describe("tool()", () => {
     it("refuses a service caller on a write tool and audits actor=control-plane", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       const res = await myWrite(fakeContext("my_write"), { caller: serviceCaller(), args: {} });
 
@@ -333,7 +342,7 @@ describe("tool()", () => {
 
     it("lets a service caller call a read tool", async () => {
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myRead = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+      const myRead = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
       const res = await myRead(fakeContext("my_read"), { caller: serviceCaller(), args: {} });
 
@@ -344,7 +353,7 @@ describe("tool()", () => {
     it("never logs for a role: \"user\" tool, success or refusal", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myRead = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+      const myRead = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
       await myRead(fakeContext("my_read"), { caller: HUMAN_USER, args: {} });
       await myRead(fakeContext("my_read"), { caller: NO_ROLE, args: {} });
@@ -482,7 +491,7 @@ describe("discoverTools", () => {
             {
               name: "get_widget",
               documentation: "Gets a widget",
-              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
               input_json_schema: {
                 properties: {
                   caller: { type: "object" },
@@ -508,6 +517,36 @@ describe("discoverTools", () => {
         description: "Gets a widget",
         inputSchema: { type: "object", properties: { id: { type: "string" } } },
         role: "user",
+        operation: "read",
+      },
+    ]);
+  });
+
+  it("still returns a handler whose mcp.operation is missing, with operation undefined", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [{
+        json: {
+          handlers: [
+            {
+              name: "old_deployment_tool",
+              documentation: "From the deployment Restate still serves before registration",
+              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+            },
+          ],
+        },
+      }],
+    });
+
+    const tools = await discoverTools({ adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch });
+
+    expect(tools).toEqual([
+      {
+        name: "old_deployment_tool",
+        description: "From the deployment Restate still serves before registration",
+        inputSchema: { type: "object", properties: {} },
+        role: "user",
+        operation: undefined,
       },
     ]);
   });
@@ -762,7 +801,7 @@ describe("toolCatalog", () => {
             {
               name: "get_tenant_health",
               documentation: "Health summary",
-              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
               input_json_schema: { properties: { args: { type: "object", properties: {} } } },
             },
           ],
@@ -778,6 +817,7 @@ describe("toolCatalog", () => {
         description: "Health summary",
         inputSchema: { type: "object", properties: {} },
         role: "user",
+        operation: "read",
       },
     ]);
   });
@@ -2989,7 +3029,7 @@ describe("model administration acceptance through shared actions", () => {
     }
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
-      .filter(([, options]) => options.includes('role: "admin"') && !options.includes('operation: "read"')).length;
+      .filter(([, options]) => options.includes('operation: "write"')).length;
     expect(writes).toBe(21);
     expect(RESTATE_WRITE_TOOL_NAMES.size).toBe(20);
     expect(docs).toContain("twenty-one declared write handlers");

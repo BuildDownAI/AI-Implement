@@ -3,7 +3,7 @@ import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js
 import { initKeyBindingsTable } from "../../key-bindings.js";
 import { fakeFetch } from "../helpers/fake-fetch.js";
 import { createModelAuthRuntime } from "../../model-auth-runtime.js";
-import { discoverTools } from "../../restate/tools-client.js";
+import { discoverTools, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
 import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
@@ -66,7 +66,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
 // try/catch (not just get_tenant_health's own well-behaved body) turns a thrown error into
 // an isError result instead of letting Restate retry a hung handler forever.
 const alwaysThrows = tool(
-  { description: "always throws, for the isError-not-retried regression test", input: z.object({}), role: "user" },
+  { description: "always throws, for the isError-not-retried regression test", input: z.object({}), role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     throw new Error("boom");
   },
@@ -87,6 +87,7 @@ const sleepThenSucceed = tool(
     description: "sleeps via ctx.sleep, then succeeds — regression test for the wrapper not swallowing suspension",
     input: z.object({}),
     role: "user",
+    operation: "read",
   },
   async (ctx): Promise<ToolResponse> => {
     await ctx.sleep(50);
@@ -133,6 +134,7 @@ const replayCounterTool = tool(
     description: "increments a counter inside ctx.run and one outside, for the alwaysReplay regression test",
     input: z.object({}),
     role: "user",
+    operation: "read",
   },
   async (ctx): Promise<ToolResponse> => {
     replayOutsideCounter += 1;
@@ -159,11 +161,11 @@ const authorizationHandler = async (_ctx: restate.Context, input: { caller: Call
 const authorizationTools = restate.service({
   name: "authorizationTools",
   handlers: {
-    read: tool({ description: "test read", input: z.object({}), role: "user" }, authorizationHandler),
-    admin: tool({ description: "test admin", input: z.object({}), role: "admin" }, authorizationHandler),
-    projects: tool({ description: "test projects", input: z.object({}), role: "admin", grant: "projects" }, authorizationHandler),
-    secrets: tool({ description: "test secrets", input: z.object({}), role: "admin", grant: "secrets" }, authorizationHandler),
-    deploy: tool({ description: "test deploy", input: z.object({}), role: "admin", grant: "deploy" }, authorizationHandler),
+    read: tool({ description: "test read", input: z.object({}), role: "user", operation: "read" }, authorizationHandler),
+    admin: tool({ description: "test admin", input: z.object({}), role: "admin", operation: "write" }, authorizationHandler),
+    projects: tool({ description: "test projects", input: z.object({}), role: "admin", grant: "projects", operation: "write" }, authorizationHandler),
+    secrets: tool({ description: "test secrets", input: z.object({}), role: "admin", grant: "secrets", operation: "write" }, authorizationHandler),
+    deploy: tool({ description: "test deploy", input: z.object({}), role: "admin", grant: "deploy", operation: "write" }, authorizationHandler),
   },
 });
 
@@ -710,6 +712,43 @@ describe("orchestratorTools (Restate)", () => {
       const handler = metadata.handlers.find((h) => h.name === "get_tenant_health");
       expect(handler?.metadata?.["mcp.type"]).toBe("tool");
       expect(handler?.metadata?.["mcp.role"]).toBe("user");
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "every handler publishes mcp.type/mcp.role/mcp.operation and discovery returns the same role and operation (%s)",
+    async (label) => {
+      const env = environments.get(label);
+      if (!env) throw new Error(`environment "${label}" did not start`);
+
+      // One harmless read refreshes the deployment record, which then carries every handler's metadata.
+      await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", {
+        caller: SYSTEM,
+        args: {},
+      });
+
+      const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
+      expect(response.ok).toBe(true);
+      const metadata = (await response.json()) as {
+        handlers: Array<{ name: string; metadata?: Record<string, string> }>;
+      };
+      const handlerNames = Object.keys((orchestratorTools as unknown as { service: Record<string, unknown> }).service);
+      expect(metadata.handlers.map((handler) => handler.name).sort()).toEqual([...handlerNames].sort());
+
+      for (const handler of metadata.handlers) {
+        expect(handler.metadata?.["mcp.type"], handler.name).toBe("tool");
+        expect(["user", "admin"], handler.name).toContain(handler.metadata?.["mcp.role"]);
+        expect(["read", "write"], handler.name).toContain(handler.metadata?.["mcp.operation"]);
+      }
+
+      const deps: DiscoverToolsDeps = { adminBaseUrl: env.adminAPIBaseUrl() };
+      const discovered = await discoverTools(deps);
+      expect(discovered.map((tool) => tool.name).sort()).toEqual([...handlerNames].sort());
+      for (const handler of metadata.handlers) {
+        const entry = discovered.find((tool) => tool.name === handler.name);
+        expect(entry?.role, handler.name).toBe(handler.metadata?.["mcp.role"]);
+        expect(entry?.operation, handler.name).toBe(handler.metadata?.["mcp.operation"]);
+      }
     },
   );
 
