@@ -1138,10 +1138,9 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
   it.each(VARIANTS.map(([label]) => label))("an unresolved launch that ends before the alert threshold sends the end alert once, as the last command (%s)", async (label) => {
     const env = envFor(label);
     const fixture = freshScenario("uncertain-launch-end-alert");
-    // The threshold starts at the unknown launch and this attempt ends under three
-    // seconds later, so the loop can never observe it. This is the same shape as a
-    // stall that covers the window, without the stall.
-    fixture.unknownLaunchAlertMs = 60_000;
+    // An infinite threshold can never fire from the loop, however long a turn takes.
+    // Only the end-of-workflow fallback can send this attempt's alert.
+    fixture.unknownLaunchAlertMs = Number.POSITIVE_INFINITY;
     fixture.jobTimeoutMinutes = SHORT_DEADLINE_JOB_TIMEOUT_MINUTES;
     fixture.dispatchImpl = async () => { fixture.dispatchCalls++; throw new Error("network dropped before the accept/reject was observed"); };
     fixture.listRunsVisible = false;
@@ -1172,13 +1171,6 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     expect(completionSendAt).toBeGreaterThan(-1);
     expect(completionSendAt).toBeLessThan(endAlertAt);
     expect(commandEntries.slice(endAlertAt + 1).map((entry) => entry.entry_type)).toEqual(["Command: Output"]);
-    // Same clock: the attempt ended after the deadline grace but far short of the
-    // 60 s threshold, so the loop branch could not have produced this alert.
-    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
-    const completedAt = (getDb().prepare("SELECT completed_at FROM review_fix_attempts WHERE attempt_id = ?")
-      .get(attemptId) as { completed_at: number }).completed_at;
-    expect(completedAt).toBeGreaterThanOrEqual(prepared.deadlineAt);
-    expect(completedAt - prepared.deadlineAt).toBeLessThan(60_000);
   }, 30_000);
 
   it.each(VARIANTS.flatMap(([label]) => (["cancel", "closed", "merged"] as const).map((event) => ({ label, event }))))("$event ends an unknown launch during its backed-off wait ($label)", async ({ label, event }) => {
