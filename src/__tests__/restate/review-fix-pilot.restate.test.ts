@@ -105,9 +105,8 @@ const SUCCESS_NO_RESULT_JOB_TIMEOUT_MINUTES = SUCCESS_NO_RESULT_DEADLINE_MS / 60
 // The uncertain-launch alert threshold defaults to a real two minutes
 // (REVIEW_FIX_UNKNOWN_LAUNCH_ALERT_MINUTES) — this suite's shared attemptWorkflow
 // overrides it via the same `unknownLaunchAlertMs` seam production leaves unset,
-// so the alert fires deterministically inside the short waits used below instead
-// of requiring a real two-minute test. Only one scenario (the uncertain-launch
-// one) ever leaves the reconcile-empty-search loop running long enough to matter.
+// so tests can observe the threshold alert without requiring a real two-minute
+// test. Attempts that finish before observing the threshold send the end alert.
 const SHORT_UNKNOWN_LAUNCH_ALERT_MS = 500;
 // Leave a partial final backoff so the completion bound detects an uncapped sleep.
 const SHORT_UNKNOWN_LAUNCH_GRACE_MS = 3_000;
@@ -153,6 +152,7 @@ interface GithubFixture {
   incompleteLoads: Array<{ category: string; reason: string }>;
   windowMs: number;
   unknownLaunchGraceMs: number;
+  unknownLaunchAlertMs?: number;
   postDeadlineReconcileIntervalMs: number;
   jobTimeoutMinutes: number;
   reviewProcess: string | null;
@@ -497,7 +497,7 @@ const pr = createReviewFixPR({
 
 const attemptWorkflow = createReviewFixAttempt({
   store: attemptStore, worker, finalizer, notifyPrOnCompletion: true,
-  unknownLaunchAlertMs: SHORT_UNKNOWN_LAUNCH_ALERT_MS,
+  unknownLaunchAlertMs: (scope) => findFixture(scope.repository).unknownLaunchAlertMs ?? SHORT_UNKNOWN_LAUNCH_ALERT_MS,
   unknownLaunchGraceMs: (scope) => findFixture(scope.repository).unknownLaunchGraceMs,
   postDeadlineReconcileIntervalMs: (scope) => findFixture(scope.repository).postDeadlineReconcileIntervalMs,
   alert: async (attemptId, reason) => { alerts.push({ attemptId, reason }); },
@@ -1057,11 +1057,8 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     fixtureByAttempt.set(attemptId, fixture);
     // The PR coordinator's own check() handler already sent "run" via genericSend the
     // moment admission was recorded — no separate invocation needed here.
-    // The suite's shared attemptWorkflow overrides the alert threshold to
-    // SHORT_UNKNOWN_LAUNCH_ALERT_MS (see its definition above), so this same wait
-    // — already long enough to clear the admission deadline — also clears the
-    // (shortened) alert threshold, proving both halves of the "uncertain launch"
-    // row: no blind redispatch, and the two-minute-equivalent alert actually fires.
+    // The 500 ms threshold sends the alert in the loop when observed; if a
+    // stall skips that window, completion sends it as the workflow's last command.
     await eventually(
       () => alerts.slice(before).some((a) => a.attemptId === attemptId && a.reason.includes("launch identity still unresolved")),
       Boolean,
@@ -1073,6 +1070,9 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       return view.status === "ok" ? view.attempt.state : null;
     }, (state) => state === "launch_unresolved", { timeoutMs: 12_000, label: "unknown launch completes" });
     expect((await attachWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", attemptId)).status).toBe("launch_unresolved");
+    expect(alerts.filter((alert) => alert.attemptId === attemptId)).toEqual([
+      { attemptId, reason: "launch identity still unresolved; occupancy retained" },
+    ]);
     const rows = await queryInvocations(env.adminAPIBaseUrl(),
       `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}' AND target_handler_name = 'run'`);
     const entries = await journalEntries(env.adminAPIBaseUrl(), rows[0].id as string);
@@ -1133,6 +1133,50 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     expect(fixture.commentPosts).toBe(0);
     expect(alerts.slice(before).some((a) =>
       a.attemptId === attemptId && a.reason.includes("launch identity still unresolved"))).toBe(true);
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("an unresolved launch that ends before the alert threshold sends the end alert once, as the last command (%s)", async (label) => {
+    const env = envFor(label);
+    const fixture = freshScenario("uncertain-launch-end-alert");
+    // An infinite threshold can never fire from the loop, however long a turn takes.
+    // Only the end-of-workflow fallback can send this attempt's alert.
+    fixture.unknownLaunchAlertMs = Number.POSITIVE_INFINITY;
+    fixture.jobTimeoutMinutes = SHORT_DEADLINE_JOB_TIMEOUT_MINUTES;
+    fixture.dispatchImpl = async () => { fixture.dispatchCalls++; throw new Error("network dropped before the accept/reject was observed"); };
+    fixture.listRunsVisible = false;
+    fixture.pending = { taskText: "Fix 1 finding version", findings: [{ findingKey: "f1", version: 1 }] };
+    const before = alerts.length;
+    await triggerFeedback(env, fixture.scope);
+    await eventually(() => latestAttemptRow(fixture.scope) !== undefined, Boolean, { timeoutMs: 5_000, label: "latestAttemptRow(fixture.scope) !== undefined" });
+    const attemptId = latestAttemptRow(fixture.scope)!.attemptId;
+    fixture.attemptId = attemptId;
+    fixtureByAttempt.set(attemptId, fixture);
+    await eventually(() => alerts.slice(before).some((a) => a.attemptId === attemptId && a.reason.includes("launch identity still unresolved")),
+      Boolean, { timeoutMs: SHORT_DEADLINE_MS + 10_000, label: "the launch-identity-unresolved end alert" });
+    expect(await attachWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", attemptId).then((w) => w.status)).toBe("launch_unresolved");
+    expect(alerts.filter((alert) => alert.attemptId === attemptId)).toEqual([
+      { attemptId, reason: "launch identity still unresolved; occupancy retained" },
+    ]);
+    const rows = await queryInvocations(env.adminAPIBaseUrl(),
+      `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}' AND target_handler_name = 'run'`);
+    const commandEntries = (await journalEntries(env.adminAPIBaseUrl(), rows[0].id as string))
+      .filter((entry) => String(entry.entry_type).startsWith("Command: "));
+    const commands = commandEntries.map((entry) => String(entry.name ?? ""));
+    // The loop's threshold alert never ran, and the end alert is the workflow's last command.
+    expect(commands.filter((name) => name === "alert-unknown-launch")).toHaveLength(0);
+    expect(commands.filter((name) => name === "alert-unknown-launch-at-end")).toHaveLength(1);
+    // The fallback runs after the completion send, and no command follows it but output.
+    const endAlertAt = commands.indexOf("alert-unknown-launch-at-end");
+    const completionSendIndices = commandEntries.flatMap((entry, index) => {
+      if (entry.entry_type !== "Command: OneWayCall") return [];
+      const target = (JSON.parse(String(entry.entry_json)) as {
+        Command: { OneWayCall: { request: { invocation_target?: { VirtualObject?: { name?: string; handler?: string } } } } };
+      }).Command.OneWayCall.request.invocation_target?.VirtualObject;
+      return target?.name === "ReviewFixPR" && target.handler === "completed" ? [index] : [];
+    });
+    expect(completionSendIndices).toHaveLength(1);
+    expect(completionSendIndices[0]).toBeLessThan(endAlertAt);
+    expect(commandEntries.slice(endAlertAt + 1).map((entry) => entry.entry_type)).toEqual(["Command: Output"]);
   }, 30_000);
 
   it.each(VARIANTS.flatMap(([label]) => (["cancel", "closed", "merged"] as const).map((event) => ({ label, event }))))("$event ends an unknown launch during its backed-off wait ($label)", async ({ label, event }) => {

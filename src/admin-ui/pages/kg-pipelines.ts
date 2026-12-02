@@ -126,6 +126,10 @@ export const kgPipelinesHtml = `
           <span id="kg-sources-status"></span>
         </div>
         <div class="field">
+          <div class="field-label">Sources of the last refresh</div>
+          <div class="kpi-trend text-secondary" id="kg-last-sources" hidden></div>
+        </div>
+        <div class="field">
           <label for="kg-code-repo">KG code repo</label>
           <input class="input" id="kg-code-repo" placeholder="owner/name">
         </div>
@@ -252,6 +256,7 @@ export const kgPipelinesScript = `
         sidecarEl.hidden = true;
       }
       renderKgLastSteps(data.currentRun ? null : last);
+      renderKgLastSources(last, !!data.currentRun);
       renderKgCurrentRun(data.currentRun, stage);
       const busy = !!data.running || !!data.deployHeld;
       document.getElementById('kg-refresh-btn').disabled = busy;
@@ -269,6 +274,39 @@ export const kgPipelinesScript = `
     steps.forEach(function (st) {
       const row = document.createElement('div');
       row.textContent = st.id + ': ' + st.status;
+      el.appendChild(row);
+    });
+  }
+
+  // The read-only list of what the last refresh actually read. Rows are set with textContent,
+  // never innerHTML, so a source name cannot become markup.
+  function renderKgLastSources(last, running) {
+    const el = document.getElementById('kg-last-sources');
+    el.textContent = '';
+    el.hidden = false;
+    if (!last) {
+      el.textContent = 'No refresh has run since boot.';
+      return;
+    }
+    const sources = Array.isArray(last.sources) ? last.sources : [];
+    if (sources.length === 0) {
+      el.textContent = 'The last refresh recorded no sources.';
+      return;
+    }
+    if (running) {
+      const row = document.createElement('div');
+      row.textContent = 'A refresh is running. These are the sources of the last finished refresh.';
+      el.appendChild(row);
+    }
+    sources.forEach(function (source) {
+      const row = document.createElement('div');
+      let text = String(source.source);
+      if (source.kind) text += ' (' + source.kind + ')';
+      text += ' \u2014 ' + String(source.status);
+      if ((source.status === 'skipped' || source.status === 'failed') && source.reason) {
+        text += ' \u2014 ' + String(source.reason);
+      }
+      row.textContent = text;
       el.appendChild(row);
     });
   }

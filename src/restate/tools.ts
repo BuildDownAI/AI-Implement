@@ -2113,7 +2113,7 @@ export const setKgGraphSourceTool = tool(
 
       let triples: number | undefined;
       if (to === "stardog_run") {
-        if (!deps.stardogQueryCodePresent()) return await failLogged("no-stardog-query-code", "The query code in this image has no Stardog store. Update the KG repo from the base KG repo, then deploy again.");
+        if (!deps.stardogQueryCodePresent()) return await failLogged("no-stardog-query-code", "The query code in this image has no Stardog store. Deploy an orchestrator image built from a newer base KG repository.");
         const values = getStardogValues();
         if (!values.db || !values.namespace || !values.tokenSet) return await failLogged("stardog-values-missing", "Enter Database, Namespace and the token, then save.");
         try {

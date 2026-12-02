@@ -489,13 +489,14 @@ describe("kg current run card (AII-1260)", () => {
     partTable: [{ part: "<img src=x onerror=alert(1)>", prev: "100", new: "40" }],
   };
 
-  function mount(opts: { currentRun: Run | null; stage?: string; statusOk?: boolean; decideReply?: unknown; confirm?: boolean; deployPolls?: number; lastRefresh?: unknown; deployHeld?: boolean }) {
+  function mount(opts: { currentRun: Run | null; stage?: string; statusOk?: boolean; statusError?: number; statusRejects?: boolean; decideReply?: unknown; confirm?: boolean; deployPolls?: number; lastRefresh?: unknown; deployHeld?: boolean }) {
     const calls: { url: string; body: unknown }[] = [];
     const api = async (url: string, init?: { body?: string }) => {
       calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined });
       if (url === "/api/kg/status") {
+        if (opts.statusRejects) throw new Error("network down");
         if (opts.deployPolls && opts.deployPolls-- > 0) return { ok: false, status: 409, json: async () => ({ error: "deploy-in-progress" }) };
-        if (opts.statusOk === false) return { ok: false, status: 500, json: async () => ({}) };
+        if (opts.statusOk === false) return { ok: false, status: opts.statusError ?? 500, json: async () => ({}) };
         const stage = opts.stage ?? (opts.currentRun ? "ingest-running" : "serving");
         return { ok: true, status: 200, json: async () => ({ stage, servedStamp: "abc", lastRefresh: opts.lastRefresh ?? null, currentRun: opts.currentRun, ...(opts.deployHeld !== undefined ? { deployHeld: opts.deployHeld } : {}) }) };
       }
@@ -705,6 +706,107 @@ describe("kg current run card (AII-1260)", () => {
       const m = mount({ currentRun: null, stage: "failed", lastRefresh: { ...failed, held, steps } });
       await m.win.loadKgStatus();
       expect(m.doc.getElementById("kg-last-steps")?.textContent).toBe("kg-snapshot-push: " + status);
+    });
+  });
+
+  describe("AII-2203: sources of the last refresh", () => {
+    const sources = [
+      { source: "BuildDownAI/bd-knowledge-graph", kind: "repo", status: "success", reason: "", counts: { nodes: 10 } },
+      { source: "ACME", kind: "tracker", status: "skipped", reason: "no tracker token", counts: {} },
+      { source: "docs.builddown.dev", kind: "docs", status: "failed", reason: "timeout", counts: {} },
+    ];
+    const rows = (m: ReturnType<typeof mount>) => Array.from(m.doc.getElementById("kg-last-sources")?.children ?? []).map((r) => r.textContent);
+
+    it("lists one row per source with name, kind, status, and a skipped or failed reason", async () => {
+      const m = mount({ currentRun: null, lastRefresh: { ok: true, at: 1, detail: "refreshed", sources } });
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual([
+        "BuildDownAI/bd-knowledge-graph (repo) — success",
+        "ACME (tracker) — skipped — no tracker token",
+        "docs.builddown.dev (docs) — failed — timeout",
+      ]);
+    });
+
+    it("labels the last finished sources during a refresh and removes the note after it finishes (AII-2206)", async () => {
+      const opts: Parameters<typeof mount>[0] = {
+        currentRun: { triggerId: "t", step: "ingest", decisions: [], held: null },
+        lastRefresh: { ok: true, at: 1, detail: "refreshed", sources },
+      };
+      const m = mount(opts);
+      await m.win.loadKgStatus();
+      const expectedSources = [
+        "BuildDownAI/bd-knowledge-graph (repo) — success",
+        "ACME (tracker) — skipped — no tracker token",
+        "docs.builddown.dev (docs) — failed — timeout",
+      ];
+      expect(rows(m)).toEqual([
+        "A refresh is running. These are the sources of the last finished refresh.",
+        ...expectedSources,
+      ]);
+      const list = m.doc.getElementById("kg-last-sources") as HTMLElement;
+      expect(Array.from(list.children).map((row) => row.tagName)).toEqual(["DIV", "DIV", "DIV", "DIV"]);
+      await m.win.loadKgStatus();
+      expect(list.children).toHaveLength(4);
+      opts.currentRun = null;
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual(expectedSources);
+    });
+
+    it.each([
+      [null, "No refresh has run since boot."],
+      [{ ok: true, at: 1, detail: "refreshed" }, "The last refresh recorded no sources."],
+      [{ ok: true, at: 1, detail: "refreshed", sources: [] }, "The last refresh recorded no sources."],
+    ])("keeps the empty message during a refresh for %j (AII-2206)", async (lastRefresh, message) => {
+      const m = mount({ currentRun: { triggerId: "t", step: "ingest", decisions: [], held: null }, lastRefresh });
+      await m.win.loadKgStatus();
+      const list = m.doc.getElementById("kg-last-sources") as HTMLElement;
+      expect(list.textContent).toBe(message);
+      expect(list.children).toHaveLength(0);
+    });
+
+    it("shows the no-refresh wording when there is no last refresh", async () => {
+      const m = mount({ currentRun: null, lastRefresh: null });
+      await m.win.loadKgStatus();
+      expect(m.doc.getElementById("kg-last-sources")?.textContent).toBe("No refresh has run since boot.");
+    });
+
+    it("shows the no-sources wording when the record omits or has an empty sources list", async () => {
+      const omitted = mount({ currentRun: null, lastRefresh: { ok: true, at: 1, detail: "refreshed" } });
+      await omitted.win.loadKgStatus();
+      expect(omitted.doc.getElementById("kg-last-sources")?.textContent).toBe("The last refresh recorded no sources.");
+      const empty = mount({ currentRun: null, lastRefresh: { ok: true, at: 1, detail: "refreshed", sources: [] } });
+      await empty.win.loadKgStatus();
+      expect(empty.doc.getElementById("kg-last-sources")?.textContent).toBe("The last refresh recorded no sources.");
+    });
+
+    it("keeps the shown list when a later status answer is a 409, 501, another failure, or a rejection", async () => {
+      const opts: Parameters<typeof mount>[0] = { currentRun: null, lastRefresh: { ok: true, at: 1, detail: "refreshed", sources } };
+      const m = mount(opts);
+      await m.win.loadKgStatus();
+      const shown = rows(m);
+      expect(shown).toHaveLength(3);
+      opts.deployPolls = 1;
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual(shown);
+      opts.statusOk = false;
+      opts.statusError = 501;
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual(shown);
+      opts.statusError = 500;
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual(shown);
+      opts.statusRejects = true;
+      await m.win.loadKgStatus();
+      expect(rows(m)).toEqual(shown);
+    });
+
+    it("renders a source name holding < as text, creating no element", async () => {
+      const m = mount({ currentRun: null, lastRefresh: { ok: true, at: 1, detail: "refreshed", sources: [{ source: "<img src=x onerror=alert(1)>", kind: "repo", status: "success", reason: "", counts: {} }] } });
+      await m.win.loadKgStatus();
+      const list = m.doc.getElementById("kg-last-sources") as HTMLElement;
+      expect(list.textContent).toBe("<img src=x onerror=alert(1)> (repo) — success");
+      expect(list.querySelector("img")).toBeNull();
+      expect(list.children[0]?.querySelector("img")).toBeNull();
     });
   });
 

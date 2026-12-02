@@ -163,9 +163,8 @@ image has a local graph. The local graph is the only graph source on this image.
 This refusal comes after the lock answer and before the values check, the test
 query, the save and the restart — so no query is billed and nothing changes. On the Stardog image,
 `stardog_run` first refuses with `no-stardog-query-code` if the image lacks
-`kg_query/stardog_search.py`; older customer KG repos have no Stardog store and
-silently answer from the local graph, so update the KG repo from the base KG repo
-and deploy again. That refusal also runs before checking values or billing a query.
+`kg_query/stardog_search.py`. Deploy an orchestrator image built from a newer base
+KG repository. That refusal also runs before checking values or billing a query.
 Missing Database, Namespace or token returns `stardog-values-missing` with “Enter
 Database, Namespace and the token, then save.” A source change is a deploy of the
 other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
