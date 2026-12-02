@@ -79,7 +79,8 @@ export interface ReviewFixAttemptDependencies {
    * so the real two-minute threshold applies; a test exercising the alert
    * deterministically (rather than waiting two real minutes) supplies a short
    * value here, the same way a short `jobTimeoutMinutes` on an admission request
-   * shrinks `deadlineAt` without touching the production buffer constant. */
+   * shrinks `deadlineAt` without touching the production buffer constant.
+   * Scope callbacks must be pure: they are evaluated again on workflow replay. */
   unknownLaunchAlertMs?: number | ((scope: PreparedReviewFixAttempt["scope"]) => number);
   /** Test timing overrides; production uses a fixed 30-minute grace and five-minute backoff.
    * Scope callbacks must be pure: they are evaluated again on workflow replay. */
