@@ -3,6 +3,7 @@ import { estimateCallCostUsd, type ModelPriceRates } from "./model-price-estimat
 import { cut, toInvocation } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
+import { findLinkByPr } from "./pr-links.js";
 
 // ---- Types ----
 
@@ -86,10 +87,12 @@ export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" 
   model: string | null;
   issues: number;
   movedIssues: number;
+  stageJobs: number;
+  stageAvgDurationMs: number | null;
 }
 
 export interface FleetReport {
-  abTest: Array<{ projectKey: string; first: AbTestGroup; second: AbTestGroup }>;
+  abTest: Array<{ projectKey: string; stage: "planning" | "implementation"; first: AbTestGroup; second: AbTestGroup }>;
   byRepo: RepoAggregate[];
   byModel: ModelAggregate[];
   oneShotPct: number | null;
@@ -718,12 +721,11 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     return entry;
   });
 
-  const projects = new Map<string, Record<"first" | "second", Array<{
+  const projects = new Map<string, { projectKey: string; stage: "planning" | "implementation"; rows: Record<"first" | "second", Array<{
     job: FleetDispatchRow; issueId: string; chosen: number; reason?: string; selection: { provider: string; model: string } | null;
-  }>>>();
-  const implementationCalls = calls.filter(call => call.stage === "implementation");
+  }>> }>();
   const callsByDispatch = new Map<string, typeof calls>();
-  for (const call of implementationCalls) {
+  for (const call of calls) {
     const rows = callsByDispatch.get(call.dispatch_id) ?? [];
     rows.push(call);
     callsByDispatch.set(call.dispatch_id, rows);
@@ -732,30 +734,74 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     if (!job.dispatch_id) continue;
     const stored = loadStoredAbTest(job.dispatch_id);
     if (!stored) continue;
-    let project = projects.get(stored.projectKey);
-    if (!project) { project = { first: [], second: [] }; projects.set(stored.projectKey, project); }
-    const selection = loadStoredSnapshot(job.dispatch_id)?.stages.implementation ?? null;
-    project[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
+    const key = JSON.stringify([stored.projectKey, stored.stage]);
+    let project = projects.get(key);
+    if (!project) { project = { projectKey: stored.projectKey, stage: stored.stage, rows: { first: [], second: [] } }; projects.set(key, project); }
+    const selection = loadStoredSnapshot(job.dispatch_id)?.stages[stored.stage] ?? null;
+    project.rows[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
   }
-  const abTest = Array.from(projects, ([projectKey, project]) => {
+  // Review-fix dispatches use synthetic issue IDs. Their admission scope retains
+  // the PR identity even after completion, so resolve it through the tracker link.
+  const issueIdForJob = (job: FleetDispatchRow): string => {
+    if (!job.dispatch_id) return job.issue_id;
+    const stored = loadStoredAbTest(job.dispatch_id);
+    if (stored) return stored.issueId;
+    const scope = readAdmission(job.dispatch_id)?.scope;
+    return (scope?.kind === "pr"
+      ? findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId
+      : undefined) ?? job.issue_id;
+  };
+  const snapshotProjectKeyStmt = db.prepare("SELECT project_key FROM run_agent_config_snapshots WHERE dispatch_id = ?");
+  const storedProjectKey = (job: FleetDispatchRow): string | null => {
+    if (!job.dispatch_id) return null;
+    return (snapshotProjectKeyStmt.get(job.dispatch_id) as { project_key: string } | undefined)?.project_key ?? null;
+  };
+  // A retained issue identity may have planning retries; the earliest stored plan
+  // in the entry is the first one that can explain a downstream outcome.
+  const planStartsByProject = new Map<string, Map<string, number>>();
+  for (const entry of projects.values()) {
+    if (entry.stage !== "planning") continue;
+    const byIssue = planStartsByProject.get(entry.projectKey) ?? new Map<string, number>();
+    for (const row of [...entry.rows.first, ...entry.rows.second]) {
+      if (row.job.phase !== "planning") continue;
+      byIssue.set(row.issueId, Math.min(row.job.dispatched_at, byIssue.get(row.issueId) ?? Infinity));
+    }
+    planStartsByProject.set(entry.projectKey, byIssue);
+  }
+  const abTest = Array.from(projects.values(), ({ projectKey, stage, rows: project }) => {
+    const stageCalls = (id: string) => (callsByDispatch.get(id) ?? []).filter(call => call.stage === stage);
     const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
       const moved = new Set(rows.filter(({ job, selection, chosen, reason }) => reason === "no-second-row" || chosen !== expectedChosen || (selection &&
-        (callsByDispatch.get(job.dispatch_id!) ?? []).some(call => call.model !== selection.model || call.provider !== selection.provider)))
+        stageCalls(job.dispatch_id!).some(call => call.model !== selection.model || call.provider !== selection.provider)))
         .map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));
-      const jobs = eligibleRows.map(row => row.job);
+      const stageJobs = eligibleRows.map(row => row.job);
+      // A planning result counts only implementation jobs in the same stored
+      // project, dispatched no earlier than the issue's first plan for this entry,
+      // and never a row that failed before it started.
+      const planStarts = planStartsByProject.get(projectKey);
+      const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job => {
+        if (job.phase === "planning" || job.status === "dispatch-failed") return false;
+        if (storedProjectKey(job) !== projectKey) return false;
+        const issueId = issueIdForJob(job);
+        const start = planStarts?.get(issueId);
+        return start !== undefined && eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo) &&
+          job.dispatched_at >= start;
+      });
+      const completed = stageJobs.filter(job => job.completed_at !== null);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
-      const ids = new Set(jobs.map(job => job.dispatch_id));
-      for (const id of ids) for (const call of callsByDispatch.get(id!) ?? []) addCallTotals(totals, call, prices);
+      const ids = new Set(stageJobs.map(job => job.dispatch_id));
+      for (const id of ids) for (const call of stageCalls(id!)) addCallTotals(totals, call, prices);
       const labels = (field: "provider" | "model") => {
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
       return { provider: labels("provider"), model: labels("model"),
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
-        ...implementationMetrics(db, jobs), ...totals };
+        ...implementationMetrics(db, jobs), ...totals, stageJobs: stageJobs.length,
+        stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
     };
-    return { projectKey, first: aggregate(project.first, 0), second: aggregate(project.second, 1) };
+    return { projectKey, stage, first: aggregate(project.first, 0), second: aggregate(project.second, 1) };
   });
 
   // --- Per-repo aggregates ---

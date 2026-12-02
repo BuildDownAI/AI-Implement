@@ -885,7 +885,7 @@ export const projectsScript = `
   var AG_FIELDS = ['agent', 'provider', 'model', 'fallbackModel', 'fallbackAccountProfileId', 'accountProfileId', 'invocationTimeoutMs'];
   var AG_LABELS = { agent: 'Agent', provider: 'Provider', model: 'Model', fallbackModel: 'Fallback model', fallbackAccountProfileId: 'Fallback account profile', accountProfileId: 'Account profile', invocationTimeoutMs: 'Invocation timeout (ms)' };
   function agFields(stage) {
-    return stage === 'implementation' ? AG_FIELDS : AG_FIELDS.filter(function (field) { return field !== 'fallbackAccountProfileId'; });
+    return agAbTestStages().indexOf(stage) === -1 ? AG_FIELDS.filter(function (field) { return field !== 'fallbackAccountProfileId'; }) : AG_FIELDS;
   }
   var AG_ERRORS = {
     resolution_failed: 'These settings do not resolve to a usable configuration. Check that every stage has an agent, provider, model, profile and timeout.',
@@ -913,6 +913,18 @@ export const projectsScript = `
   }
 
   function agDraft(stage, field) { return agentState.draft[stage][field]; }
+
+  function agAbTestStages() {
+    return agentState && Array.isArray(agentState.abTestStages) ? agentState.abTestStages : [];
+  }
+
+  function agAbTestStage() {
+    var stages = agAbTestStages();
+    for (var i = 0; i < stages.length; i++) {
+      if (agentState.abTest[stages[i]]) return stages[i];
+    }
+    return '';
+  }
 
   function agEffective(stage, field) {
     var d = agDraft(stage, field);
@@ -1002,7 +1014,14 @@ export const projectsScript = `
           + '<label class="field-label" style="margin:0">' + window.esc(AG_LABELS[field]) + '</label>' + sel
           + '<div>' + agValueControl(stage, field) + (field === 'fallbackModel' ? '<div class="field-hint">Without a fallback account: used for the rest of the run after this stage&#39;s model reports it is at capacity. With a fallback account: runs on that account, as the first fallback and as row 2 of the A/B test.</div>' : '') + '<div class="field-hint" data-ag-preview="' + window.escAttr(stage + '.' + field) + '">' + window.esc(agPreviewText(stage, field)) + '</div></div></div>';
       }).join('');
-      if (stage === 'implementation') rows += '<label><input type="checkbox" id="md-agents-ab-test"' + (agentState.abTest ? ' checked' : '') + '> A/B test: divide issues between row 1 and row 2 of the account list</label><div class="field-hint">When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.</div>';
+      if (agAbTestStages().indexOf(stage) !== -1) {
+        var underTest = agAbTestStage();
+        var checked = !!agentState.abTest[stage];
+        var disabled = underTest && underTest !== stage;
+        var checkboxId = stage === 'implementation' ? 'md-agents-ab-test' : 'md-agents-ab-test-' + stage;
+        rows += '<label><input type="checkbox" id="' + window.escAttr(checkboxId) + '" data-ag-ab-test data-stage="' + window.escAttr(stage) + '"' + (checked ? ' checked' : '') + (disabled ? ' disabled' : '') + '> A/B test: divide issues between row 1 and row 2 of the account list</label><div class="field-hint">When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.</div>';
+        if (disabled) rows += '<div class="field-hint" data-ag-ab-test-hint="' + window.escAttr(stage) + '">' + window.esc(underTest) + ' is under test; turn it off there before enabling this stage.</div>';
+      }
       var problem = agStageProblem(stage);
       return '<div style="margin-bottom:14px"><div style="font-size:12px;font-weight:500;color:var(--fg-secondary);margin-bottom:8px">' + window.esc(stage) + '</div>' + rows
         + (problem ? '<div class="field-hint" data-ag-problem="' + window.escAttr(stage) + '">' + window.esc(problem) + '</div>' : '') + '</div>';
@@ -1022,8 +1041,10 @@ export const projectsScript = `
   function agBuildState(key, cfg, defaults, accounts) {
     var stored = (cfg && cfg.stages && typeof cfg.stages === 'object') ? cfg.stages : {};
     var defs = (defaults && defaults.stages && typeof defaults.stages === 'object') ? defaults.stages : {};
-    agentState = { key: key, mode: cfg && cfg.mode === 'configured' ? 'configured' : 'legacy', stored: stored, defaults: defs, accounts: Array.isArray(accounts) ? accounts : [], draft: {} };
-    agentState.abTest = !!(stored.implementation && stored.implementation.abTest);
+    agentState = { key: key, mode: cfg && cfg.mode === 'configured' ? 'configured' : 'legacy', stored: stored, defaults: defs, accounts: Array.isArray(accounts) ? accounts : [], draft: {}, abTest: {}, abTestStages: cfg && Array.isArray(cfg.abTestStages) ? cfg.abTestStages : [] };
+    agAbTestStages().forEach(function (stage) {
+      agentState.abTest[stage] = !!(stored[stage] && stored[stage].abTest);
+    });
     AG_STAGES.forEach(function (stage) {
       agentState.draft[stage] = {};
       agFields(stage).forEach(function (field) {
@@ -1091,10 +1112,12 @@ export const projectsScript = `
         stages[stage][field] = next;
       });
     });
-    if (agentState.abTest !== !!agStoredValue('implementation', 'abTest')) {
-      stages.implementation = stages.implementation || {};
-      stages.implementation.abTest = agentState.abTest;
-    }
+    agAbTestStages().forEach(function (stage) {
+      if (agentState.abTest[stage] !== !!agStoredValue(stage, 'abTest')) {
+        stages[stage] = stages[stage] || {};
+        stages[stage].abTest = agentState.abTest[stage];
+      }
+    });
     if (Object.keys(stages).length) body.stages = stages;
     return body;
   }
@@ -1178,8 +1201,14 @@ export const projectsScript = `
     panel.addEventListener('change', function (ev) {
       if (!agentState) return;
       var t = ev.target;
-      if (t.id === 'md-agents-ab-test') {
-        agentState.abTest = t.checked;
+      if (t.hasAttribute && t.hasAttribute('data-ag-ab-test')) {
+        agentState.abTest[t.dataset.stage] = t.checked;
+        if (t.checked) {
+          agAbTestStages().forEach(function (stage) {
+            if (stage !== t.dataset.stage) agentState.abTest[stage] = false;
+          });
+        }
+        agRender();
         return;
       }
       var stage = t.dataset.stage, field = t.dataset.field;
