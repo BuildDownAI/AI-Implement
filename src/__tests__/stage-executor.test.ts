@@ -8,7 +8,7 @@ import { CODEX_SKILLS_SUBDIR } from "../pipeline/steps/install-skills.js";
 import { AgentRecoveryRequiredError, AgentStageError, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel } from "../pipeline/stage-executor.js";
 import { ClaudeCliExecutor } from "../pipeline/executor.js";
 import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
-import { collectedInvocations, resetJobAccounting } from "../pipeline/job-accounting.js";
+import { collectedInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { normalizeInvocation } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
@@ -148,6 +148,71 @@ describe("createStageExecutor", () => {
     expect(recorded[0]).toMatchObject({ cacheReadTokens: 12, cacheCreationTokens: 6, attempts: 2, attribution: { usage: { costUsd: 0.25, tokensIn: 20 } } });
     expect(recorded[2]).toMatchObject({ cacheReadTokens: null, attempts: 1, attribution: { usage: null } });
     expect(recorded[3]).toMatchObject({ attempts: 3, attribution: { outcome: "error" } });
+    resetJobAccounting();
+  });
+
+  it("collects non-null OpenRouter generation ids tagged with each invocation id, on success and failure", async () => {
+    resetJobAccounting();
+    const okCalls = { stdout: "ok", exitCode: 0, tokensUsed: 3, telemetry: ok.telemetry, openrouterCalls: [
+      { generationId: "gen-a", costUsd: "0.1" }, { generationId: null, costUsd: "0.2" },
+    ] };
+    const claude = { invoke: vi.fn(async () => okCalls) };
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), createClaude: () => claude as never });
+    const result = await ex.invoke({ ...base, agentStage: "implementation" });
+    const invocationId = result.attribution!.invocationId;
+    expect(collectedOpenRouterGenerations()).toEqual([{ invocationId, generationIds: ["gen-a"] }]);
+
+    // A thrown invocation still reports the calls attached to the error.
+    claude.invoke.mockRejectedValueOnce(Object.assign(new Error("boom"), {
+      openrouterCalls: [{ generationId: "gen-b", costUsd: "0.1" }, { generationId: "gen-c", costUsd: null }],
+      telemetry: { ...ok.telemetry },
+    }));
+    const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+    const failedId = err.attribution.invocationId;
+    expect(collectedOpenRouterGenerations()).toEqual([
+      { invocationId, generationIds: ["gen-a"] },
+      { invocationId: failedId, generationIds: ["gen-b", "gen-c"] },
+    ]);
+    expect(failedId).not.toBe(invocationId);
+    resetJobAccounting();
+  });
+
+  it("records reported costStatus for a metered OpenRouter invocation", async () => {
+    resetJobAccounting();
+    const metered: LLMResult = {
+      ...ok,
+      telemetry: { ...ok.telemetry!, costUsd: 0.00012 },
+      openrouterCalls: [{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }],
+    };
+    const claude = { invoke: vi.fn(async () => metered) };
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), createClaude: () => claude as never });
+    const result = await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(result.attribution?.usage).toMatchObject({ costUsd: 0.00012, costStatus: "reported" });
+    expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: 0.00012, costStatus: "reported" });
+    resetJobAccounting();
+  });
+
+  it("records unavailable costStatus when a metered invocation has no cost", async () => {
+    resetJobAccounting();
+    const unavailable: LLMResult = {
+      ...ok,
+      telemetry: { ...ok.telemetry!, costUsd: null },
+      openrouterCalls: [{ generationId: "gen-a", costUsd: null }],
+    };
+    const claude = { invoke: vi.fn(async () => unavailable) };
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), createClaude: () => claude as never });
+    const result = await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(result.attribution?.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+    expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+    resetJobAccounting();
+  });
+
+  it("adds no generation entry when an invocation made no OpenRouter calls", async () => {
+    resetJobAccounting();
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), createClaude: () => fakeExec() as never });
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(collectedInvocations()).toHaveLength(1);
+    expect(collectedOpenRouterGenerations()).toEqual([]);
     resetJobAccounting();
   });
 
@@ -455,6 +520,77 @@ describe("real CodexExecutor behind the selector", () => {
     expect(planArgs).not.toContain("workspace-write");
     expect(planArgs).not.toEqual(reviewArgs);
     expect(planArgs).not.toEqual(implArgs);
+  });
+});
+
+describe("OpenRouter metered cost through attribution", () => {
+  let workspaceDir: string;
+  beforeEach(() => {
+    workspaceDir = codexWorld();
+  });
+
+  const ev = (o: unknown) => JSON.stringify(o);
+  const okLines = [
+    ev({ type: "thread.started", thread_id: "t" }),
+    ev({ type: "item.completed", item: { id: "m", type: "agent_message", text: "fine" } }),
+    ev({ type: "turn.completed", usage: { input_tokens: 4, output_tokens: 2 } }),
+  ];
+  const completingSpawn = (() => {
+    const impl = vi.fn(() => {
+      const proc = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: new PassThrough(),
+        pid: undefined,
+        kill: () => true,
+      });
+      setImmediate(() => {
+        proc.stdout.end(okLines.join("\n") + "\n");
+        proc.stderr.end();
+        setImmediate(() => proc.emit("close", 0, null));
+      });
+      return proc as unknown as ChildProcessWithoutNullStreams;
+    });
+    return impl as unknown as typeof spawn;
+  })();
+  const openrouterSnapshot: ResolvedAgentSnapshotV1 = {
+    ...snapshot,
+    stages: { ...snapshot.stages, implementation: { ...snapshot.stages.implementation, agent: "codex", provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017" } },
+    profiles: { ...snapshot.profiles, implementation: { ...snapshot.profiles.implementation, agent: "codex", provider: "openrouter", authMode: "openrouter-api-key" } },
+  };
+  const openrouterAuth = () => {
+    const invoke = vi.fn(async <T>(_id: string, run: (i: ModelInvocation) => Promise<T>): Promise<T> =>
+      run({ codexProvider: "openrouter", strippedKeys: [], env: { PATH: "/bin", OPENROUTER_API_KEY: "synthetic-key-0000" } }));
+    return { invoke } as unknown as Pick<ModelAuthClient, "invoke"> & { invoke: typeof invoke };
+  };
+
+  it("keeps a finite high-precision metered sum in attribution as reported", async () => {
+    resetJobAccounting();
+    const highPrecision = `1.${"0".repeat(320)}1`;
+    const ex = createStageExecutor({
+      workspaceDir,
+      legacy: fakeExec(),
+      snapshot: openrouterSnapshot,
+      auth: openrouterAuth(),
+      allowRepositoryWrites: true,
+      codexOptions: {
+        spawnImpl: completingSpawn,
+        sleepImpl: async () => {},
+        termWaitMs: 20,
+        killWaitMs: 20,
+        startMeter: async () => ({
+          baseUrl: "http://127.0.0.1:39999/api/v1",
+          calls: () => [{ generationId: "gen-a", costUsd: highPrecision }, { generationId: "gen-b", costUsd: highPrecision }],
+          close: async () => {},
+        }),
+      },
+    });
+    const result = await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(Number.isFinite(result.attribution?.usage?.costUsd)).toBe(true);
+    expect(result.attribution?.usage).toMatchObject({ costUsd: 2, costStatus: "reported" });
+    expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: 2, costStatus: "reported" });
+    expect(collectedOpenRouterGenerations()).toEqual([{ invocationId: result.attribution!.invocationId, generationIds: ["gen-a", "gen-b"] }]);
+    resetJobAccounting();
   });
 });
 

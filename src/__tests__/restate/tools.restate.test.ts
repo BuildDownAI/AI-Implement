@@ -1,3 +1,9 @@
+import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js";
+import { initKeyBindingsTable } from "../../key-bindings.js";
+import { fakeFetch } from "../helpers/fake-fetch.js";
+import { createModelAuthRuntime } from "../../model-auth-runtime.js";
+import { discoverTools } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
 import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
@@ -19,7 +25,7 @@ import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { orchestratorTools, tool, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
+import { orchestratorTools, tool, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
@@ -40,6 +46,7 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
   switch (name) {
     case "get_fly_setup": return {};
+    case "check_openrouter_costs": return { dispatchId: "cost-check" };
     case "get_project_stage_settings": return { teamKey: "BDS" };
     case "unpark_issue": return { identifier: "CON-146" };
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
@@ -214,6 +221,7 @@ describe("orchestratorTools (Restate)", () => {
     dedup.getDb();
     // getInFlightJobs (src/log.ts) reads dispatch_log, which getDb() does not create.
     initLogTable();
+    initKeyBindingsTable();
     initReconciliationTable();
     // get_tenant_health also reads `mappings` (getMappings) and `settings` (getRunnerMode).
     initMappingsTable();
@@ -1259,6 +1267,63 @@ describe("orchestratorTools (Restate)", () => {
     expect(replayInsideCounter).toBe(1);
     expect(replayOutsideCounter).toBeGreaterThan(1);
   });
+
+  it.each(VARIANTS.map(([label]) => label))("checks a slow multi-invocation OpenRouter batch with a secret-free journal and admin discovery (%s)", async label => {
+    const env = environments.get(label)!;
+    const key = "SENTINEL-RESTATE-OPENROUTER-KEY";
+    const body = "SENTINEL-RESTATE-OPENROUTER-BODY";
+    const dispatchId = `cost-check-${label}`;
+    saveAccountProfileRevision({ ...makeStageAgentProfile(), profileId: dispatchId, provider: "openrouter",
+      authMode: "openrouter-api-key", metadata: { credentialRef: `model-account:${dispatchId}` } });
+    dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'implementation', ?, 1, 'claude', 'openrouter', 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`)
+      .run(dispatchId, dispatchId, dispatchId, JSON.stringify({ costUsd: 0.3, openrouterGenerations: ["gen-1", "gen-2"] }));
+    for (let i = 0; i < 6; i++) {
+      dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, ?, 'implementation', ?, 1, 'claude', 'openrouter', 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`)
+        .run(`${dispatchId}-${i}`, dispatchId, dispatchId, JSON.stringify({ costUsd: 0.1, openrouterGenerations: ["gen-1"] }));
+    }
+    const credentials = createModelAuthRuntime({ config: { githubAppId: "", githubAppPrivateKey: "", sessionImage: "" } }).credentials;
+    credentials.resolveProtectedSecret = () => key;
+    const fake = fakeFetch({ "GET /api/v1/generation": async ({ url, headers }) => {
+      await new Promise(resolve => setTimeout(resolve, 9_000)); // restate-test-allow: slow HTTP dependency exercises the dispatch-wide pool
+      expect(headers.get("authorization")).toBe(`Bearer ${key}`);
+      return { json: { data: { total_cost: url.searchParams.get("id") === "gen-1" ? 0.1 : 0.2 }, extra: body } };
+    } });
+    setOpenRouterCostCredentialDeps(credentials, fake.fetch);
+    try {
+      const invoke = (caller: Caller) => callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "check_openrouter_costs", { caller, args: { dispatchId } });
+      expect((await invoke(serviceCaller())).isError).toBe(true);
+      expect(fake.calls).toHaveLength(0);
+      const result = await invoke(systemCaller());
+      expect(JSON.parse(result.content[0]!.text).invocations[0]).toMatchObject({ status: "match", differenceUsd: "0" });
+      expect(fake.calls).toHaveLength(8);
+      const comparisons = JSON.parse(result.content[0]!.text).invocations;
+      expect(comparisons).toHaveLength(7);
+      expect(comparisons.every((comparison: { status: string }) => comparison.status === "match")).toBe(true);
+      const metadata = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/check_openrouter_costs`).then(r => r.json());
+      expect(OPENROUTER_COST_TOOL_TIMEOUT_MS).toBe(560_000);
+      expectDurationMs(metadata.inactivity_timeout, OPENROUTER_COST_TOOL_TIMEOUT_MS, "inactivity_timeout");
+      expectDurationMs(metadata.abort_timeout, OPENROUTER_COST_TOOL_TIMEOUT_MS + 300_000, "abort_timeout");
+      expect(metadata.abort_timeout).not.toEqual(metadata.inactivity_timeout);
+      const catalog = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+      expect(catalog.find(t => t.name === "check_openrouter_costs")).toMatchObject({ role: "admin" });
+      const invocations = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'orchestratorTools' AND target_handler_name = 'check_openrouter_costs'");
+      const journals: string[] = [];
+      for (const invocation of invocations) {
+        const entries = await journalEntries(env.adminAPIBaseUrl(), String(invocation.id));
+        expect(entries.length).toBeGreaterThan(0);
+        const text = journalText(entries);
+        journals.push(text);
+        expect(text).not.toContain(key);
+        expect(text).not.toContain(body);
+      }
+      expect(journals.join("\n")).toContain("check-openrouter-costs");
+      expect(journals.join("\n")).toContain("match");
+    } finally { setOpenRouterCostCredentialDeps(null); }
+  }, 90_000);
 
   it("imports an environment account through one secret-free journal step", async () => {
     const env = environments.get("strict")!;

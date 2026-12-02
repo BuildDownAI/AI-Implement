@@ -276,3 +276,7 @@ can reopen a resolved finding and clear stale fixed credit.
 | `last_refusal_dispatch_id` | TEXT nullable | NULL | Deduplicates reservation step retries |
 
 `comment_gapfill_refusals` stores durable reservation decisions with `queue_item_id INTEGER NOT NULL`, `dispatch_id TEXT NOT NULL`, and `reason TEXT NOT NULL`; the composite primary key is `(queue_item_id, dispatch_id)`. Boot uses additive `CREATE TABLE IF NOT EXISTS` and seeds the previously recorded last refusal with `INSERT OR IGNORE`. Decisions remain available after terminal queue transitions.
+
+## OpenRouter generation ids
+
+`model_invocation_attribution.usage_json.openrouterGenerations` optionally holds the invocation's ordered OpenRouter generation-id array. Dispatch-scoped updates add it only when absent, in the same transaction as invocation inserts; replays preserve the first array and all other usage keys. This requires no migration or backfill. Accounting readers ignore the key. These updates do not move `changed_at`: attribution triggers cover INSERT and UPDATE OF status only.
