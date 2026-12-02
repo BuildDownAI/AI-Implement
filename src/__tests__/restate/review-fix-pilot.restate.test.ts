@@ -105,9 +105,8 @@ const SUCCESS_NO_RESULT_JOB_TIMEOUT_MINUTES = SUCCESS_NO_RESULT_DEADLINE_MS / 60
 // The uncertain-launch alert threshold defaults to a real two minutes
 // (REVIEW_FIX_UNKNOWN_LAUNCH_ALERT_MINUTES) — this suite's shared attemptWorkflow
 // overrides it via the same `unknownLaunchAlertMs` seam production leaves unset,
-// so the alert fires deterministically inside the short waits used below instead
-// of requiring a real two-minute test. Only one scenario (the uncertain-launch
-// one) ever leaves the reconcile-empty-search loop running long enough to matter.
+// so tests can observe the threshold alert without requiring a real two-minute
+// test. Attempts that finish before observing the threshold send the end alert.
 const SHORT_UNKNOWN_LAUNCH_ALERT_MS = 500;
 // Leave a partial final backoff so the completion bound detects an uncapped sleep.
 const SHORT_UNKNOWN_LAUNCH_GRACE_MS = 3_000;
@@ -1057,11 +1056,8 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     fixtureByAttempt.set(attemptId, fixture);
     // The PR coordinator's own check() handler already sent "run" via genericSend the
     // moment admission was recorded — no separate invocation needed here.
-    // The suite's shared attemptWorkflow overrides the alert threshold to
-    // SHORT_UNKNOWN_LAUNCH_ALERT_MS (see its definition above), so this same wait
-    // — already long enough to clear the admission deadline — also clears the
-    // (shortened) alert threshold, proving both halves of the "uncertain launch"
-    // row: no blind redispatch, and the two-minute-equivalent alert actually fires.
+    // The 500 ms threshold sends the alert in the loop when observed; if a
+    // stall skips that window, completion sends it as the workflow's last command.
     await eventually(
       () => alerts.slice(before).some((a) => a.attemptId === attemptId && a.reason.includes("launch identity still unresolved")),
       Boolean,
@@ -1073,6 +1069,9 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       return view.status === "ok" ? view.attempt.state : null;
     }, (state) => state === "launch_unresolved", { timeoutMs: 12_000, label: "unknown launch completes" });
     expect((await attachWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", attemptId)).status).toBe("launch_unresolved");
+    expect(alerts.filter((alert) => alert.attemptId === attemptId)).toEqual([
+      { attemptId, reason: "launch identity still unresolved; occupancy retained" },
+    ]);
     const rows = await queryInvocations(env.adminAPIBaseUrl(),
       `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}' AND target_handler_name = 'run'`);
     const entries = await journalEntries(env.adminAPIBaseUrl(), rows[0].id as string);
