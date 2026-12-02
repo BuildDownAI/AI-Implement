@@ -88,6 +88,21 @@ export function scopeIdempotencyKey(callerId: string, supplied: string): string 
   return `${callerId}:${supplied}`;
 }
 
+/**
+ * Renders a non-string `params.name` for the unknown-tool error without coercing it.
+ * `String(value)` calls an attacker-controlled `toString`/`valueOf`; a parsed JSON name such
+ * as `{"toString": null}` makes that throw. JSON.stringify does not invoke those methods.
+ */
+function formatUnknownToolName(rawName: unknown): string {
+  if (typeof rawName === "string") return rawName;
+  if (rawName === null || rawName === undefined) return "";
+  try {
+    return JSON.stringify(rawName) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 // admin is a strict superset of user (docs/access-model.md § Roles): an entry's role satisfies
 // a requirement when it matches exactly or is admin. Used only for the tools/list courtesy
 // filter below — the boundary itself is the tool() wrapper's own copy (src/restate/tools.ts).
@@ -309,7 +324,7 @@ export async function handleMcpRequest(
     json(res, 200, {
       jsonrpc: "2.0",
       id: rpc.id ?? null,
-      error: { code: -32602, message: `Unknown tool: ${String(rawName ?? "")}` },
+      error: { code: -32602, message: `Unknown tool: ${formatUnknownToolName(rawName)}` },
     });
     return;
   }

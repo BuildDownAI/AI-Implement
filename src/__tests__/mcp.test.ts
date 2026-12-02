@@ -3085,14 +3085,22 @@ describe("write idempotency key names one request, not one JSON-RPC id (AII-719,
   });
 
   it("a non-string or malformed tool name answers -32602 and never reaches callTool", async () => {
-    for (const name of [42, null, "Not_A_Tool", "../operator"]) {
+    const cases = [
+      { name: 42, message: "Unknown tool: 42" },
+      { name: null, message: "Unknown tool: " },
+      { name: "Not_A_Tool", message: "Unknown tool: Not_A_Tool" },
+      { name: "../operator", message: "Unknown tool: ../operator" },
+      { name: { toString: null }, message: 'Unknown tool: {"toString":null}' },
+      { name: [{ toString: null }], message: 'Unknown tool: [{"toString":null}]' },
+    ];
+    for (const { name, message } of cases) {
       const result = await callMcp(
         { authorization: "Bearer tok" }, true, null, BASE_URL, "POST",
         JSON.stringify({ jsonrpc: "2.0", id: 72, method: "tools/call", params: { name, arguments: {} } }),
       );
       const parsed = JSON.parse(result.body);
       expect(parsed.error.code).toBe(-32602);
-      expect(parsed.error.message).toBe(`Unknown tool: ${String(name ?? "")}`);
+      expect(parsed.error.message).toBe(message);
     }
     expect(toolsClientMock.callTool).not.toHaveBeenCalled();
     expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
