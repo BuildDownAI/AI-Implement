@@ -128,7 +128,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
     });
   }
 
-  async function runAttempt(ctx: WorkflowContext, input: { attemptId: string }): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"] }> {
+  async function runAttempt(ctx: WorkflowContext, input: { attemptId: string }): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"]; endAlertDue: boolean }> {
     const attemptId = validKey(ctx.key, input?.attemptId);
     const attempt = await ctx.run("load-prepared-attempt", () => store.getPreparedAttempt(attemptId));
     if (!attempt || attempt.attemptId !== attemptId || attempt.owner !== attemptId) {
@@ -144,7 +144,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         attemptId, scope: attempt.scope, terminal: { status: "cancelled" },
       }, recordedAt));
       await ctx.run("release-expired-before-launch", () => store.releaseOwner(attempt.owner, "deadline_exceeded"));
-      return { completion: { status: "deadline_before_launch" }, scope: attempt.scope };
+      return { completion: { status: "deadline_before_launch" }, scope: attempt.scope, endAlertDue: false };
     }
 
     // A cancellation or conflicting early result can revoke authority before run starts.
@@ -154,7 +154,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         attemptId, scope: attempt.scope, terminal: { status: "cancelled" },
       }, recordedAt));
       await ctx.run("release-before-launch", () => store.releaseOwner(attempt.owner, "cancelled"));
-      return { completion: { status: "not_owner" }, scope: attempt.scope };
+      return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
     }
 
     const plan = await worker.prepare(attempt); // pure, deterministic adapter obligation
@@ -186,7 +186,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         attemptId, scope: attempt.scope, terminal: { status: "failed", reason: launch.reason },
       }, recordedAt));
       await ctx.run("release-rejected-launch", () => store.releaseOwner(attempt.owner, "launch_rejected"));
-      return { completion: { status: "launch_rejected" }, scope: attempt.scope };
+      return { completion: { status: "launch_rejected" }, scope: attempt.scope, endAlertDue: false };
     }
 
     let execution: WorkerExecutionIdentity;
@@ -213,7 +213,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           }, checkedAt));
           // No execution identity means no proof of termination. Only an operator
           // may release this reservation after checking GitHub.
-          return { completion: { status: "launch_unresolved" }, scope: attempt.scope };
+          return { completion: { status: "launch_unresolved" }, scope: attempt.scope, endAlertDue: !warned };
         }
         const lookup = await ctx.run(`reconcile-${lookupIndex++}`, () => worker.reconcile(attemptId, attempt.scope));
         if (lookup.status === "found") {
@@ -242,7 +242,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
 
     const boundAt = await ctx.date.now();
     const bound = await ctx.run("bind-exact-execution", () => store.bindExecution(attemptId, execution, boundAt));
-    if (bound.status === "not_owner") return { completion: { status: "not_owner" }, scope: attempt.scope };
+    if (bound.status === "not_owner") return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
     if (bound.status === "already_bound" && !sameExecution(normalizeExecutionIdentity(bound.execution), execution)) {
       const revokedAt = await ctx.date.now();
       await ctx.run("revoke-conflicting-execution", () => store.revokeAuthority(attemptId, revokedAt));
@@ -354,11 +354,11 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
     await ctx.run("release-confirmed-terminal", () => store.releaseOwner(
       attempt.owner, cancelled ? "cancelled" : "finalized",
     ));
-    return { completion: { status: "finalized", terminal, approval, ...(approvalReason ? { approvalReason } : {}) }, scope: attempt.scope };
+    return { completion: { status: "finalized", terminal, approval, ...(approvalReason ? { approvalReason } : {}) }, scope: attempt.scope, endAlertDue: false };
   }
 
   async function run(ctx: WorkflowContext, input: { attemptId: string }): Promise<ReviewFixAttemptCompletion> {
-    const { completion, scope } = await runAttempt(ctx, input);
+    const { completion, scope, endAlertDue } = await runAttempt(ctx, input);
     if (deps.notifyPrOnCompletion) {
       // The durable send is recorded after the terminal business state. A
       // replay cannot clear a successor: ReviewFixPR.completed compares IDs.
@@ -366,6 +366,12 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         service: "ReviewFixPR", method: "completed", key: reviewFixPRKey(scope),
         parameter: { attemptId: input.attemptId }, inputSerde: restate.serde.json,
       });
+    }
+    // Append after every existing command, including the completion send, so
+    // in-flight journals replay without inserting a step before recorded work.
+    // Journaled loop values rebuild warned, excluding the threshold alert.
+    if (endAlertDue) {
+      await alert(ctx, input.attemptId, "launch identity still unresolved; occupancy retained", "alert-unknown-launch-at-end");
     }
     return completion;
   }
