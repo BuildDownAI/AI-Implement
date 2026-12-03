@@ -3,7 +3,7 @@ import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js
 import { initKeyBindingsTable } from "../../key-bindings.js";
 import { fakeFetch } from "../helpers/fake-fetch.js";
 import { createModelAuthRuntime } from "../../model-auth-runtime.js";
-import { discoverTools, type DiscoverToolsDeps } from "../../restate/tools-client.js";
+import { discoverTools, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
 import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
@@ -749,6 +749,40 @@ describe("orchestratorTools (Restate)", () => {
         expect(entry?.role, handler.name).toBe(handler.metadata?.["mcp.role"]);
         expect(entry?.operation, handler.name).toBe(handler.metadata?.["mcp.operation"]);
       }
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "toolOperation reads each handler's published operation from the variant's admin API (%s)",
+    async (label) => {
+      const env = environments.get(label);
+      if (!env) throw new Error(`environment "${label}" did not start`);
+
+      // One harmless read refreshes the deployment record, which then carries every handler's metadata.
+      await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", { caller: SYSTEM, args: {} });
+      resetToolOperationCache();
+      const deps = { adminBaseUrl: env.adminAPIBaseUrl() };
+      expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+      expect(await toolOperation("get_runner_mode", deps)).toBe("read");
+      expect(await toolOperation("no_such_handler", deps)).toBeUndefined();
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "callTool against the real ingress answers a missing well-formed handler with a 404 tool error (%s)",
+    async (label) => {
+      const env = environments.get(label);
+      if (!env) throw new Error(`environment "${label}" did not start`);
+
+      const result = await callTool("no_such_handler", {}, { ...SYSTEM, grants: [] }, {
+        ingressBaseUrl: env.baseUrl(),
+        permitsExternalCall: () => true,
+        restateReady: () => true,
+      });
+      expect(result.status).toBe("ok");
+      if (result.status !== "ok") throw new Error("unreachable");
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toMatch(/^404/);
     },
   );
 

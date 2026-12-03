@@ -19,6 +19,9 @@ const DISCOVER_TOOLS_TIMEOUT_MS = 5_000;
 /** Tool ingress bound (AII-728): a hung ingress must not hang a tools/call caller forever. */
 export const CALL_TOOL_TIMEOUT_MS = 60_000;
 
+/** How long a non-empty discovery result answers `toolOperation` before it is read again. */
+const TOOL_OPERATION_CACHE_MS = 60_000;
+
 export interface DiscoveredTool {
   name: string;
   description: string;
@@ -109,6 +112,46 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
  */
 export async function toolCatalog(deps: DiscoverToolsDeps = {}): Promise<DiscoveredTool[]> {
   return discoverTools(deps);
+}
+
+interface ToolOperationCacheEntry {
+  expiresAt: number;
+  tools: DiscoveredTool[];
+}
+
+// Keyed by admin base URL: the sidecar is a fixed constant in production, but tests and a
+// future second deployment must not share one URL's discovery with another's.
+const toolOperationCache = new Map<string, ToolOperationCacheEntry>();
+
+/** Clears the `toolOperation` cache; tests use it so one scenario's URL/clock never leaks into the next. */
+export function resetToolOperationCache(): void {
+  toolOperationCache.clear();
+}
+
+/**
+ * Returns the operation a handler publishes via `mcp.operation`, or `undefined` when the
+ * handler is not known, publishes no operation, or discovery fails. Both doors decide whether
+ * a caller-supplied idempotency key applies from this answer, so neither keeps a tool list.
+ * Only a non-empty discovery result is cached, for `TOOL_OPERATION_CACHE_MS`, keyed by the
+ * admin base URL; an empty or failed result is retried on the next call. `now` is injectable so
+ * tests exercise the window without a real clock.
+ */
+export async function toolOperation(
+  name: string,
+  deps: DiscoverToolsDeps & { now?: () => number } = {},
+): Promise<"read" | "write" | undefined> {
+  const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
+  const now = deps.now ?? Date.now;
+  const cached = toolOperationCache.get(adminBaseUrl);
+  let tools: DiscoveredTool[];
+  if (cached && now() < cached.expiresAt) {
+    tools = cached.tools;
+  } else {
+    tools = await discoverTools(deps);
+    if (tools.length === 0) return undefined;
+    toolOperationCache.set(adminBaseUrl, { tools, expiresAt: now() + TOOL_OPERATION_CACHE_MS });
+  }
+  return tools.find((tool) => tool.name === name)?.operation;
 }
 
 /**
