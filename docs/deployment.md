@@ -7,22 +7,23 @@ Reference for `src/deploy.ts`, `src/provision-client.ts`, `clients/`, `.github/w
 ## GitHub App permissions (install prerequisite)
 
 The orchestrator authenticates to GitHub as a GitHub App and mints short-lived installation
-tokens scoped to exactly the permission a feature needs. The App must therefore **hold** every
-permission below, and its installation must cover every repository the orchestrator serves
+tokens with the grants a feature requests, or the App’s full grants for per-run tokens.
+Required permissions below support dispatch and PR publication; optional permissions support
+the named features. Its installation must cover every repository the orchestrator serves
 (the KG source repo, the base template repo, and each onboarded project). A missing grant does
 not fail boot; it fails the feature that needs it, late and quietly (a 4xx inside a run, or a
 `hint` on a `get_tenant_health` preflight row).
 
 | Repository permission | Level | Needed by |
 |---|---|---|
-| Contents | Read and write | cloning repos and dependency tokens (read); pushing `kg-refresh/<stamp>` snapshot branches and the publication token (write) |
-| Pull requests | Read and write | reading PRs for gap-fill matching and dependency tokens (read); opening the refresh PR, roll-up PRs and posting PR comments (write) |
-| Workflows | Read and write | the publication token used to push workflow-carrying commits from a run |
-| Commit statuses | Read and write | the `kg-refresh/dry-run` commit status set by the PR-triggered KG dry-run check (AII-633); without it the check is comment-only |
-| Actions | Read and write | `workflow_dispatch` of the planning/implementation/kg-refresh workflows on the GitHub Actions runner path, and reading run status |
-| Checks | Read-only | reading check runs on a PR head (`…/commits/{sha}/check-runs`) for the post-push review's external-review wait gate and the roll-up gate |
-| Issues | Read and write | PR comments go through GitHub's issue-comment endpoints: `postPrComment` / `updatePrComment` / `postOrUpdateStickyComment` (gap analysis, refresh PR, review verdicts, KG dry-run comment) and `addCommentReaction` on the `/ai-implement` comment rail — for every provider, on every envelope repo |
-| Metadata | Read-only | granted to every App automatically |
+| Contents | Read and write | **Required.** Cloning target, reference and dependency repos; reading repo configuration, KG sources, deploy source and watched branch heads; workflow sync; creating, pushing and cleaning up implementation, grouping, KG snapshot and publication branches |
+| Pull requests | Read and write | **Required.** Reading PRs, reviews and inline findings for gap-fill matching, review, merge reconciliation, readiness and dependency/KG reads; opening and updating implementation, workflow-sync, KG refresh and roll-up PRs; merging approved child and roll-up PRs |
+| Workflows | Read and write | **Required.** Workflow sync and publication of run commits that change `.github/workflows/` |
+| Commit statuses | Read and write | **Optional.** Posting the `kg-refresh/dry-run` status (without it the check is comment-only); self-deploy reading `orchestrator-image/public` and `orchestrator-image/published` publication statuses; late external review reading combined commit status alongside check runs |
+| Actions | Read and write | **Required.** Dispatching planning, implementation, KG refresh and Claude review workflows, reading workflow runs, jobs and logs, and cancelling runs; needed even on Fly/local projects when outage fallback forces GitHub Actions |
+| Checks | Read-only | **Optional.** Reading PR-head check runs for post-push review's external-review wait and CI gate, and late external review's combined-check gate that produces the approval mark child auto-merge needs. Child readiness itself reads `mergeable_state`, not check runs |
+| Issues | Read and write | **Required.** Reading and posting/updating PR issue comments for gap analysis, review summaries/verdicts, KG refresh and dry-run results; reactions on the `/ai-implement` comment rail |
+| Metadata | Read-only | **Required.** Repository and installation metadata reads, including installation-account lookup; granted to every App automatically |
 
 Plus whatever the runner's own GitHub Actions workflows need on each project repo (those are declared in the workflow files, not here). The table is declared once, as `GITHUB_APP_PERMISSIONS` in `src/github-app-permissions.ts`: the set of `permissions: {…}` scopes requested in `src/`, the `permission-*` inputs the synced `claude-implement.yml` and `claude-plan.yml` pass to `create-github-app-token`, and the grants the per-run installation token relies on (it carries the App's full permission set scoped to one repository). `src/__tests__/github-app-permissions.test.ts` fails when a token request in `src/` or a synced workflow names a permission the declaration lacks, or a level above it, and when the table above stops matching it. So a change that mints a token for a new permission adds it to the declaration and this table, and grants it on the App before the feature is switched on. The `github.permissions` setup check compares each project owner's installation with the declaration, failing on a missing required permission and warning on a missing optional one.
 
@@ -51,15 +52,7 @@ change:
    **Accept new permissions**.
 3. Verify: the setup checks' `github.permissions` row passes for each project's owner. By hand, `gh api orgs/<org>/installations --jq '.installations[] | select(.app_slug=="<app-slug>") | .permissions'` lists the new level, and for the knowledge graph's repositories `get_tenant_health` shows the matching preflight row with `status: 200` and no `hint`.
 
-The App is created once per orchestrator (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` secrets);
-its webhook must point at the orchestrator's `/api/github/webhook` with the
-`GITHUB_WEBHOOK_SECRET`, and the App must subscribe to the events the orchestrator handles,
-declared beside the permissions as `GITHUB_APP_EVENTS`: `pull_request_review`,
-`pull_request_review_comment` and `issue_comment`, without which review findings and
-`/ai-implement` comments start nothing, and `pull_request` and `push`, whose absence leaves merges
-and self-deploy's new commits to the poll. A scan test pins the declaration to the events
-`handleGitHubWebhook` (`src/webhook.ts`) routes, and the `github.webhook-events` setup check
-compares the App's own subscriptions with it.
+For webhook setup and subscriptions, see [GitHub App webhook events](#github-app-webhook-events).
 
 ### The host clock
 
@@ -68,6 +61,27 @@ The orchestrator authenticates as the App with a JSON Web Token it signs with `G
 ### The App's secrets in target repositories
 
 On GitHub Actions a run mints its own installation token: the synced `claude-implement.yml` and `claude-plan.yml` run `actions/create-github-app-token` in their "Generate GitHub App token" step with the `AI_IMPLEMENT_APP_ID` and `AI_IMPLEMENT_PRIVATE_KEY` Actions secrets, set on the repository or its organization. The App has no permission that reads Actions secrets, so the `github.target-secrets` setup check can never pass: for each project on GitHub Actions it reports *cannot verify*, naming both secrets to check by hand. A run whose token step fails names the check when it closes (the setup checks' runtime-failure table in `docs/setup-checks.md`).
+
+## GitHub App webhook events
+
+The App is created once per orchestrator (`GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` secrets).
+Point its webhook at the orchestrator's `/api/github/webhook` and set the same
+`GITHUB_WEBHOOK_SECRET` on both sides. GitHub shows an event under **Subscribe to events**
+only when the App holds the permission it needs; each row names that prerequisite.
+
+| Event | GitHub label | Required | Starts | Without it |
+|---|---|---|---|---|
+| `pull_request_review` | Pull request review | Required | Review-fix intake for submitted changes-requested reviews. Needs **Pull requests** permission | No poll intake: changes-requested reviews never start a fix run |
+| `pull_request_review_comment` | Pull request review comment | Required | Inline finding intake: bot findings start review-fix runs; human findings are recorded for a later request. Needs **Pull requests** permission | No poll intake: inline findings never start a fix run |
+| `issue_comment` | Issue comment | Required | `/ai-implement` comment gap-fill and trusted review-summary finding intake. Needs **Issues** permission | No poll intake: commands are ignored and review-summary comments never start a fix run |
+| `pull_request` | Pull request | Optional | Merge/close reconciliation; Claude review on `opened`, `synchronize` and `ready_for_review`; KG PR dry-run check on `opened` and `synchronize`; PR-head synchronization handling. Needs **Pull requests** permission | Merged/closed PRs wait for the poll detector; Claude review starts only at the poll repair for non-draft PRs; the KG PR check has no poll fallback |
+| `push` | Push | Optional | Self-deploy detection of a new commit on the watched branch. Needs **Contents** permission | Self-deploy detects the new commit at its next poll |
+
+These subscriptions are declared in `GITHUB_APP_EVENTS` in `src/github-app-permissions.ts`.
+A scan test pins the declaration to the events `handleGitHubWebhook` (`src/webhook.ts`)
+routes; the `github.webhook-events` setup check compares the App's subscriptions with it.
+Required means a feature has no poll intake without the event; optional does not mean every
+handler has a fallback (the KG PR check requires `pull_request`).
 
 ## Deploy paths
 

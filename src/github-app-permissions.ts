@@ -51,6 +51,6 @@ export const GITHUB_APP_EVENTS = [
   { name: "pull_request_review", title: "Pull request review", required: true, whenMissing: "A review that requests changes never starts a fix run." },
   { name: "pull_request_review_comment", title: "Pull request review comment", required: true, whenMissing: "A review bot's inline finding never starts a fix run." },
   { name: "issue_comment", title: "Issue comment", required: true, whenMissing: "/ai-implement comments are ignored, and review summary comments never start a fix run." },
-  { name: "pull_request", title: "Pull request", required: false, whenMissing: "A merged or closed pull request is handled only at the next poll, and the knowledge graph's pull request check never runs." },
+  { name: "pull_request", title: "Pull request", required: false, whenMissing: "A merged or closed pull request is handled only at the next poll, Claude review starts only at the poll repair, and the knowledge graph's pull request check never runs." },
   { name: "push", title: "Push", required: false, whenMissing: "Self-deploy notices a new commit only at its next poll." },
 ] as const satisfies readonly GitHubAppEvent[];
