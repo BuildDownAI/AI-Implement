@@ -103,4 +103,64 @@ describe("GITHUB_APP_EVENTS", () => {
   it("declares exactly the events the webhook acts on", () => {
     expect(GITHUB_APP_EVENTS.map((event) => event.name).sort()).toEqual(routedEvents());
   });
+
+  it("matches the table in docs/deployment.md § GitHub App webhook events", () => {
+    const doc = readFileSync("docs/deployment.md", "utf8");
+    const heading = "## GitHub App webhook events";
+    const start = doc.indexOf(heading);
+    expect(start, `docs/deployment.md does not contain the "${heading}" heading`).toBeGreaterThanOrEqual(0);
+    const nextHeading = doc.indexOf("\n## ", start + heading.length);
+    const section = doc.slice(start, nextHeading === -1 ? doc.length : nextHeading);
+    const rows = section
+      .split("\n")
+      .filter((line) => line.startsWith("|") && !line.startsWith("| Event ") && !line.startsWith("|---"))
+      .map((line) => line.split("|").map((cell) => cell.trim()))
+      .map(([, event, title, requiredCell]) => {
+        const name = event.replace(/`/g, "");
+        expect(
+          ["Required", "Optional"],
+          `docs/deployment.md's webhook events row for ${name} has Required cell "${requiredCell}"; expected "Required" or "Optional"`,
+        ).toContain(requiredCell);
+        return { name, title, required: requiredCell === "Required" };
+      });
+    const expected = GITHUB_APP_EVENTS.map(({ name, title, required }) => ({ name, title, required }));
+    const rowNames = rows.map((row) => row.name);
+    for (const event of expected) {
+      expect(rowNames, `the webhook events table is missing the ${event.name} row`).toContain(event.name);
+    }
+    const expectedNames = new Set<string>(expected.map((event) => event.name));
+    const unexpected = rowNames.filter((name) => !expectedNames.has(name));
+    expect(unexpected, `the webhook events table has rows GITHUB_APP_EVENTS does not declare: ${unexpected.join(", ")}`).toEqual([]);
+    for (const event of expected) {
+      const matching = rows.filter((candidate) => candidate.name === event.name);
+      expect(matching, `the webhook events table has more than one row for ${event.name}`).toHaveLength(1);
+      expect(matching[0].title, `the webhook events table's GitHub label for ${event.name} differs from GITHUB_APP_EVENTS`).toBe(event.title);
+      expect(matching[0].required, `the webhook events table's Required cell for ${event.name} differs from GITHUB_APP_EVENTS`).toBe(event.required);
+    }
+  });
+
+  it("names every event in the .env.example comment above GITHUB_WEBHOOK_SECRET", () => {
+    const lines = readFileSync(".env.example", "utf8").split("\n");
+    const assignment = lines.findIndex((line) => line.startsWith("GITHUB_WEBHOOK_SECRET="));
+    expect(assignment, ".env.example does not contain a GITHUB_WEBHOOK_SECRET= assignment").toBeGreaterThanOrEqual(0);
+
+    let blockStart = 0;
+    for (let index = assignment - 1; index >= 0; index -= 1) {
+      if (lines[index].trim() === "") {
+        blockStart = index + 1;
+        break;
+      }
+    }
+    const commentBlock = lines
+      .slice(blockStart, assignment)
+      .filter((line) => line.trimStart().startsWith("#"))
+      .join("\n");
+    const backtickedWords = new Set([...commentBlock.matchAll(/`([^`]+)`/g)].map(([, word]) => word));
+    for (const { name } of GITHUB_APP_EVENTS) {
+      expect(
+        backtickedWords.has(name),
+        `.env.example's comment block above GITHUB_WEBHOOK_SECRET= does not name ${name} as a backticked word`,
+      ).toBe(true);
+    }
+  });
 });
