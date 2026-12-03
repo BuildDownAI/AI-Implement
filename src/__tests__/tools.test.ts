@@ -52,7 +52,7 @@ import {
   STARDOG_TEST_PAUSE_MS,
 } from "../restate/tools.js";
 import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
-import { discoverTools, callTool, callToolAsSystem, toolCatalog } from "../restate/tools-client.js";
+import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache } from "../restate/tools-client.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
 import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
@@ -83,7 +83,7 @@ import type * as ToolsModule from "../restate/tools.js";
 import { makeAppendLogEntry, makeMapping, makeProvider, makeRegistry, makeStageAgentDefaults, makeStageAgentProfile } from "./helpers/builders.js";
 import type { SetupCheckId, SetupCheckResult } from "../setup-checks/contract.js";
 import type { SetupCheckRun } from "../setup-checks/index.js";
-import { fakeFetch, hangUntilAborted } from "./helpers/fake-fetch.js";
+import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
 vi.mock("../report-card.js", () => ({
@@ -187,9 +187,18 @@ const HUMAN_USER: Caller = { kind: "human", email: "user@example.com", role: "us
 const NO_ROLE: Caller = { kind: "human", email: "user@example.com", role: null, grants: [] };
 
 describe("tool()", () => {
+  it("requires operation at the type level — a declaration without one does not typecheck", async () => {
+    const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+    // @ts-expect-error operation is required: there is no role-derived default.
+    const missingOperation = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+
+    await missingOperation(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
+    expect(handlerBody).toHaveBeenCalledOnce();
+  });
+
   it("refuses a caller with role: null against a role: \"user\" tool without invoking the handler", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: NO_ROLE, args: {} });
 
@@ -202,7 +211,7 @@ describe("tool()", () => {
 
   it("runs the handler for a caller whose role matches exactly", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -212,7 +221,7 @@ describe("tool()", () => {
 
   it("admin satisfies a tool declared role: \"user\" (admin-superset rule)", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: SYSTEM_ADMIN, args: {} });
 
@@ -224,7 +233,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw new Error("boom");
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -242,7 +251,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw suspended;
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     await expect(myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} })).rejects.toBe(suspended);
   });
@@ -251,7 +260,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw "boom";
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -274,7 +283,7 @@ describe("tool()", () => {
     it("logs one line for a role: \"admin\" tool call that succeeds", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: ADMIN, args: {} });
 
@@ -286,7 +295,7 @@ describe("tool()", () => {
     it("logs a forbidden line without invoking the handler", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: HUMAN_USER, args: {} });
 
@@ -301,7 +310,7 @@ describe("tool()", () => {
       const handlerBody = vi.fn(async () => {
         throw new Error("boom");
       });
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: SYSTEM_ADMIN, args: {} });
 
@@ -313,7 +322,7 @@ describe("tool()", () => {
     it("refuses a service caller on a write tool and audits actor=control-plane", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       const res = await myWrite(fakeContext("my_write"), { caller: serviceCaller(), args: {} });
 
@@ -333,7 +342,7 @@ describe("tool()", () => {
 
     it("lets a service caller call a read tool", async () => {
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myRead = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+      const myRead = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
       const res = await myRead(fakeContext("my_read"), { caller: serviceCaller(), args: {} });
 
@@ -344,7 +353,7 @@ describe("tool()", () => {
     it("never logs for a role: \"user\" tool, success or refusal", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myRead = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+      const myRead = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
       await myRead(fakeContext("my_read"), { caller: HUMAN_USER, args: {} });
       await myRead(fakeContext("my_read"), { caller: NO_ROLE, args: {} });
@@ -482,7 +491,7 @@ describe("discoverTools", () => {
             {
               name: "get_widget",
               documentation: "Gets a widget",
-              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
               input_json_schema: {
                 properties: {
                   caller: { type: "object" },
@@ -508,6 +517,36 @@ describe("discoverTools", () => {
         description: "Gets a widget",
         inputSchema: { type: "object", properties: { id: { type: "string" } } },
         role: "user",
+        operation: "read",
+      },
+    ]);
+  });
+
+  it("still returns a handler whose mcp.operation is missing, with operation undefined", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [{
+        json: {
+          handlers: [
+            {
+              name: "old_deployment_tool",
+              documentation: "From the deployment Restate still serves before registration",
+              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+            },
+          ],
+        },
+      }],
+    });
+
+    const tools = await discoverTools({ adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch });
+
+    expect(tools).toEqual([
+      {
+        name: "old_deployment_tool",
+        description: "From the deployment Restate still serves before registration",
+        inputSchema: { type: "object", properties: {} },
+        role: "user",
+        operation: undefined,
       },
     ]);
   });
@@ -753,6 +792,103 @@ describe("callToolAsSystem", () => {
   });
 });
 
+describe("toolOperation", () => {
+  beforeEach(() => resetToolOperationCache());
+
+  const discovery = (handlers: Array<{ name: string; operation?: string }>): Reply => ({
+    json: {
+      handlers: handlers.map((handler) => ({
+        name: handler.name,
+        metadata: {
+          "mcp.type": "tool",
+          "mcp.role": "user",
+          ...(handler.operation ? { "mcp.operation": handler.operation } : {}),
+        },
+        input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+      })),
+    },
+  });
+
+  it("returns a published operation, and undefined for an unknown handler or one with no operation", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [discovery([
+        { name: "set_runner_mode", operation: "write" },
+        { name: "get_runner_mode", operation: "read" },
+        { name: "old_deployment_tool" },
+      ])],
+    });
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(await toolOperation("get_runner_mode", deps)).toBe("read");
+    expect(await toolOperation("old_deployment_tool", deps)).toBeUndefined();
+    expect(await toolOperation("no_such_tool", deps)).toBeUndefined();
+    // All four answers came from one cached discovery: one admin-API request.
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("keeps a non-empty result for 60 seconds, then reads it again", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        discovery([{ name: "set_runner_mode", operation: "read" }]),
+      ],
+    });
+    let clock = 1_000;
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => clock };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    clock += 59_999;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(1);
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("read");
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("keys the cache by admin base URL", async () => {
+    const fakeA = fakeFetch({ [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "write" }])] });
+    const fakeB = fakeFetch({ [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "read" }])] });
+    let clock = 0;
+    const now = () => clock;
+    expect(await toolOperation("set_runner_mode", { adminBaseUrl: "http://a.example", fetchImpl: fakeA.fetch, now })).toBe("write");
+    expect(await toolOperation("set_runner_mode", { adminBaseUrl: "http://b.example", fetchImpl: fakeB.fetch, now })).toBe("read");
+    expect(fakeA.calls).toHaveLength(1);
+    expect(fakeB.calls).toHaveLength(1);
+  });
+
+  it("does not keep a failed or empty discovery, and retries on the next call", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        () => { throw new Error("ECONNREFUSED"); },
+        { json: { handlers: [] } },
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+      ],
+    });
+    let clock = 0;
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => clock };
+    expect(await toolOperation("set_runner_mode", deps)).toBeUndefined();
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBeUndefined();
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(3);
+    // The successful result is now cached.
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(3);
+  });
+
+  it("resetToolOperationCache forces the next call to discover again", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "write" }]), discovery([{ name: "set_runner_mode", operation: "read" }])],
+    });
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => 0 };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    resetToolOperationCache();
+    expect(await toolOperation("set_runner_mode", deps)).toBe("read");
+    expect(fake.calls).toHaveLength(2);
+  });
+});
+
 describe("toolCatalog", () => {
   it("returns the same discovered names and schemas as discoverTools, sourced from the registry", async () => {
     const fake = fakeFetch({
@@ -762,7 +898,7 @@ describe("toolCatalog", () => {
             {
               name: "get_tenant_health",
               documentation: "Health summary",
-              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
               input_json_schema: { properties: { args: { type: "object", properties: {} } } },
             },
           ],
@@ -778,6 +914,7 @@ describe("toolCatalog", () => {
         description: "Health summary",
         inputSchema: { type: "object", properties: {} },
         role: "user",
+        operation: "read",
       },
     ]);
   });
@@ -2968,32 +3105,32 @@ describe("model administration acceptance through shared actions", () => {
   it("routes every orchestratorTools handler through the MCP door", async () => {
     const { tools } = await setup();
     const source = readFileSync("src/mcp.ts", "utf8");
-    const routing = source.slice(source.indexOf("const RESTATE_TOOL_NAMES"), source.indexOf("export const RESTATE_WRITE_TOOL_NAMES"));
-    const routedNames = new Set([...routing.matchAll(/"([a-z_]+)"/g)].map(([, name]) => name));
+    // The door keeps no tool list: every well-formed name is sent to Restate, so there is
+    // nothing to keep in sync with the registry. The only inline tool is the door's own identity.
+    expect(source).not.toMatch(/RESTATE_(TOOL|WRITE_TOOL)_NAMES/);
+    expect(source).toContain("TOOL_NAME_SHAPE");
+    expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service).toBeTruthy();
+    // Every registered handler's name is a well-formed name the door will forward.
     const handlers = Object.keys((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service);
     expect(handlers.length).toBeGreaterThan(0);
-    expect(handlers.filter((name) => !routedNames.has(name))).toEqual([]);
+    const shape = /^[a-z][a-z0-9_]{0,63}$/;
+    expect(handlers.filter((name) => !shape.test(name))).toEqual([]);
   });
 
-  it("registers and routes both writes and keeps documented counts accurate", async () => {
+  it("routes every orchestratorTools handler through the MCP door and keeps documented counts accurate", async () => {
     const { tools } = await setup();
-    const { RESTATE_WRITE_TOOL_NAMES } = await import("../mcp.js");
-    const source = readFileSync("src/mcp.ts", "utf8");
-    const routing = source.slice(source.indexOf("const RESTATE_TOOL_NAMES"), source.indexOf("export const RESTATE_WRITE_TOOL_NAMES"));
     const docs = readFileSync("docs/mcp-server.md", "utf8");
     for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
       expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service[name]).toBe(handler);
-      expect(RESTATE_WRITE_TOOL_NAMES.has(name)).toBe(true);
-      expect(routing).toContain(`"${name}"`);
       expect(docs).toContain(`| \`${name}\` | admin |`);
     }
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
-      .filter(([, options]) => options.includes('role: "admin"') && !options.includes('operation: "read"')).length;
+      .filter(([, options]) => options.includes('operation: "write"')).length;
     expect(writes).toBe(21);
-    expect(RESTATE_WRITE_TOOL_NAMES.size).toBe(20);
     expect(docs).toContain("twenty-one declared write handlers");
-    expect(docs).toContain("twenty are in `RESTATE_WRITE_TOOL_NAMES`");
+    // The operation comes from the published metadata, never from a list in the door.
+    expect(docs).toContain("the door keeps no tool list");
   });
 });
 

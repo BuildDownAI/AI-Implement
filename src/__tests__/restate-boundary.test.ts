@@ -220,11 +220,19 @@ describe("every declared write handler wraps its side effect in ctx.run under a 
   const handlerEntries = extractHandlerEntries(TOOLS_SOURCE);
   const writeEntries = handlerEntries.filter(({ identifier }) => {
     const block = definitionBlockFor(identifier, TOOLS_SOURCE);
-    return /role:\s*"admin"/.test(block) && !/operation:\s*"read"/.test(block);
+    return /operation:\s*"write"/.test(block);
   });
   const adminReadEntries = handlerEntries.filter(({ identifier }) => {
     const block = definitionBlockFor(identifier, TOOLS_SOURCE);
     return /role:\s*"admin"/.test(block) && /operation:\s*"read"/.test(block);
+  });
+
+  it("no role: \"user\" declaration states operation: \"write\"", () => {
+    const userWrites = handlerEntries.filter(({ identifier }) => {
+      const block = definitionBlockFor(identifier, TOOLS_SOURCE);
+      return /role:\s*"user"/.test(block) && /operation:\s*"write"/.test(block);
+    });
+    expect(userWrites).toEqual([]);
   });
 
   it("found the twenty-one documented write handlers as role: \"admin\" (not zero, not accidentally all of them)", () => {
