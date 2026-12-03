@@ -760,10 +760,26 @@ while waiting.
 listed files and posts `kit.yaml` followed by each `data` entry's `file`, in list
 order. The `kit.yaml` `data` list contains objects with a string `file` field:
 `ontology.ttl` or `data/[A-Za-z0-9._-]+\.nt`, with no `..`. Plain string entries
-are rejected. The step leaves `graph` fields for Stardog to read from `kit.yaml`.
+are rejected. Before any request, the client reads each `data` entry's `graph`:
+`data: []` sends no clear, and a missing or non-array `data` list, or an invalid
+graph, fails the step before any request. After sign-in and before the import
+POST, it sends one SPARQL update to the same endpoint and database as the count
+query, `CLEAR SILENT GRAPH <iri>` for each distinct `.nt` graph, joined with `;`.
+`ontology.ttl` is never cleared: its graph, `tag:stardog:api:context:schema`, is
+a Stardog system graph and no test proves a clear of it is safe. Every cleared
+graph must match `/^https?:\/\/[^\x00-\x20<>"{}|\\^`]+$/u`, which blocks a SPARQL
+injection and any `tag:stardog:` graph; set `namespace:` in `sources.yml` to an
+`http://` or `https://` IRI that matches, or every import fails before any
+request. Sign-in, the clear and the import POST each get
+their own 30-second deadline, and the import deadline starts after the clear.
+Only `response.ok` is read and the clear's body is cancelled unparsed.
 Import identifiers must be nonempty strings of at most 256 characters, contain no control or whitespace characters, and contain neither the API token nor the bearer; all other values are accepted.
 Its saved result contains `{ kitId, publishId, expectedTriples, target }`. A lost acknowledgement
-across a restart can repeat the POST; `replace=true` replaces the earlier import.
+across a restart can repeat the POST; `replace=true` does not replace the earlier
+import, which is why the clear is explicit, and a repeated `stardog-import` step
+clears and imports again. The repeat can clear while the first import still runs;
+the result stays correct because both imports load the same package, and
+`stardog-verify` checks the count after.
 `stardog-wait` reads at most four minutes per attempt and throws when no terminal
 event arrives. Its options are `maxRetryDuration: 1200000`,
 `initialRetryInterval: 30000`, `maxRetryInterval: 30000`, `retryIntervalFactor: 1`.
@@ -772,8 +788,11 @@ retries and restart recovery; the workflow has no polling loop or clock deadline
 `stardog-verify` uses `maxRetryAttempts: 3` and compares a billed COUNT query with
 `expectedTriples`. Only then does `baseline` record the report's part counts.
 Failures end `stardog-import-failed` without changing the baseline. Only failures
-after `stardog-import` returns (wait or verify) include the warning that Stardog
-has no good graph until a new import passes.
+after `stardog-import` returns (wait or verify), and a failure after an accepted
+clear, include the warning that Stardog has no good graph until a new import
+passes. A clear refused with an HTTP status means nothing changed; a clear that
+times out or fails in transport may have been applied, because Stardog can apply
+a clear whose answer is lost.
 
 The import wait budget is twenty minutes. Deploy drain counts all open
 invocations and waits at most 75 minutes, including runner time; import attempts

@@ -31,6 +31,7 @@ function routes(overrides: Parameters<typeof fakeFetch>[0] = {}) {
     [`GET /api/cli/endpoints`]: { json: [{ name: "kg", target: "tenant/kg", address: RUN_ENDPOINT }] },
     [`POST /api/token`]: { json: { pass: PASS, edgeUrl: EDGE } },
     [`POST /edge/token`]: { json: { token: BEARER, endpoint: ENDPOINT } },
+    [`POST /builddown-kg/update`]: { status: 204 },
     [`POST /builddown-kg/query`]: {
       json: { results: { bindings: [{ count: { type: "literal", value: "1234" } }] } },
     },
@@ -237,7 +238,8 @@ describe("Stardog import client", () => {
     modules.kg.setStardogValues({ runPlatform: "https://import.stardog.run" });
     const dir = join(testDir("stardog"), "dispatch-123");
     mkdirSync(join(dir, "data"), { recursive: true });
-    for (const file of ["kit.yaml", "package.json", "data/issues.nt", "data/old.nt"]) writeFileSync(join(dir, file), file);
+    writeFileSync(join(dir, "kit.yaml"), "data:\n  - file: ontology.ttl\n    graph: tag:stardog:api:context:schema\n  - file: data/issues.nt\n    graph: https://kg.example/issues\n");
+    for (const file of ["package.json", "data/issues.nt", "data/old.nt"]) writeFileSync(join(dir, file), file);
     const fake = routes({ "POST /voicebox/kits/import": { json: { kit_id: "kit-1", publish_id: "pub-1", database: "builddown-kg" } } });
     expect(await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
       .toEqual({ kitId: "kit-1", publishId: "pub-1" });
@@ -250,6 +252,252 @@ describe("Stardog import client", () => {
     expect(call.body).toContain('filename="dispatch-123/data/issues.nt"');
     expect(call.body).not.toContain("package.json");
     expect(call.body).not.toContain("old.nt");
+  });
+
+  it("clears each listed .nt graph once before the import POST and never the schema graph", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), [
+      "data:",
+      "  - file: ontology.ttl",
+      "    graph: tag:stardog:api:context:schema",
+      "  - file: data/issues.nt",
+      "    graph: https://kg.example/issues",
+      "  - file: data/projects.nt",
+      "    graph: https://kg.example/projects",
+      "  - file: data/again.nt",
+      "    graph: https://kg.example/issues",
+      "",
+    ].join("\n"));
+    for (const file of ["package.json", "data/issues.nt", "data/projects.nt", "data/again.nt"]) writeFileSync(join(dir, file), file);
+    const fake = routes({
+      "POST /builddown-kg/update": { status: 204 },
+      "POST /voicebox/kits/import": { json: { kit_id: "kit-1", publish_id: "pub-1" } },
+    }).install();
+    await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(
+      dir, ["kit.yaml", "data/issues.nt", "data/projects.nt", "data/again.nt"], { db: "builddown-kg", graphName: "builddown-kg" },
+    );
+    expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+      "GET /api/cli/endpoints", "POST /api/token", "POST /edge/token",
+      "POST /builddown-kg/update",
+      "POST /voicebox/kits/import",
+    ]);
+    const update = new URLSearchParams(fake.calls[3].body);
+    expect(update.get("update")).toBe("CLEAR SILENT GRAPH <https://kg.example/issues>;CLEAR SILENT GRAPH <https://kg.example/projects>");
+    expect(fake.calls[3].headers.get("content-type")).toBe("application/x-www-form-urlencoded");
+    expect(fake.calls[3].headers.get("authorization")).toBe(`Bearer ${BEARER}`);
+  });
+
+  it("sends no clear when the kit lists no data files", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), "data:\n  - file: ontology.ttl\n    graph: tag:stardog:api:context:schema\n");
+    const fake = routes({ "POST /voicebox/kits/import": { json: { kit_id: "kit-1", publish_id: "pub-1" } } }).install();
+    await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" });
+    expect(fake.calls.map(c => c.path)).not.toContain("/builddown-kg/update");
+  });
+
+  it("refuses a kit.yaml with no data list before any request", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(dir, { recursive: true });
+    for (const contents of ["other: []\n", "data: nope\n"]) {
+      writeFileSync(join(dir, "kit.yaml"), contents);
+      const fake = routes().install();
+      await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+        .rejects.toThrow("Stardog Run import kit.yaml has no data list");
+      expect(fake.calls).toHaveLength(0);
+    }
+  });
+
+  it.each([
+    ["tag:stardog: graph", "tag:stardog:api:context:schema"],
+    ["greater-than", "https://kg.example/a>b"],
+    ["space", "https://kg.example/a b"],
+    ["control", "https://kg.example/a\u0000b"],
+  ])("refuses an invalid %s before any request", async (_label, graph) => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow("Stardog Run import kit.yaml has an invalid data graph");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("uses one deadline each for sign-in, the clear and the import, and starts the import deadline after the clear", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const order: string[] = [];
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      order.push("timeout");
+      return original(ms);
+    });
+    const fake = routes({
+      "POST /builddown-kg/update": () => { order.push("clear"); return { status: 204 }; },
+      "POST /voicebox/kits/import": () => { order.push("import"); return { json: { kit_id: "kit-1", publish_id: "pub-1" } }; },
+    }).install();
+    await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" });
+    expect(deadline).toHaveBeenCalledTimes(3);
+    for (const call of deadline.mock.calls) expect(call).toEqual([30_000]);
+    const clear = fake.calls.find(c => c.path === "/builddown-kg/update")!;
+    const upload = fake.calls.find(c => c.path === "/voicebox/kits/import")!;
+    expect(upload.signal).not.toBe(clear.signal);
+    expect(order).toEqual(["timeout", "timeout", "clear", "timeout", "import"]);
+  });
+
+  it("refuses a clear answered with HTTP 500 without sending the import POST", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes({ "POST /builddown-kg/update": { status: 500, text: "no" } }).install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow("Stardog Run clear answered HTTP 500");
+    expect(fake.calls.map(c => c.path)).not.toContain("/voicebox/kits/import");
+  });
+
+  it("accepts a clear answered with HTTP 204 and cancels its body unparsed", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const cancelled = vi.fn();
+    const json = vi.fn(() => Promise.reject(new Error("the clear body must not be parsed")));
+    const fake = routes({
+      "POST /builddown-kg/update": () => {
+        const response = new Response(new ReadableStream({ cancel: cancelled }), { status: 200 });
+        Object.defineProperty(response, "json", { value: json });
+        return response;
+      },
+      "POST /voicebox/kits/import": { json: { kit_id: "kit-1", publish_id: "pub-1" } },
+    }).install();
+    expect(await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .toEqual({ kitId: "kit-1", publishId: "pub-1" });
+    expect(json).not.toHaveBeenCalled();
+    expect(cancelled).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a missing upload file before any request", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    const fake = routes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow(/ENOENT/);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("carries the may-be-cleared warning when the clear hits a transport error", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes({ "POST /builddown-kg/update": () => { throw new Error("reset"); } }).install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow("Stardog Run clear request failed: transport error; the KG graphs may be cleared");
+    expect(fake.calls.map(c => c.path)).not.toContain("/voicebox/kits/import");
+  });
+
+  it("carries the may-be-cleared warning when the clear times out", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    let calls = 0;
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      if (ms !== 30_000) throw new Error(`unexpected deadline ${ms}`);
+      // Only the clear's signal aborts; sign-in and the never-sent import keep a real 30 s deadline.
+      if (++calls !== 2) return original(ms);
+      const controller = new AbortController();
+      queueMicrotask(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
+      return controller.signal;
+    });
+    const fake = routes({ "POST /builddown-kg/update": hangUntilAborted }).install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow("Stardog Run clear timed out after 30000 ms; the KG graphs may be cleared");
+    // The import deadline is never created after a timed-out clear.
+    expect(deadline).toHaveBeenCalledTimes(2);
+    expect(fake.calls.map(c => c.path)).not.toContain("/voicebox/kits/import");
+  });
+
+  it("warns that the graphs were cleared when the import fails after an accepted clear", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes({
+      "POST /builddown-kg/update": { status: 204 },
+      "POST /voicebox/kits/import": { status: 500, text: `Authorization: Bearer ${TOKEN}` },
+    }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message.endsWith("; the KG graphs were cleared and Stardog has no good graph until a new import passes")).toBe(true);
+    for (const secret of [TOKEN, BEARER]) expect(message).not.toContain(secret);
+  });
+
+  it("keeps the original message when an empty-data import fails before any clear", async () => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), "data: []");
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes({ "POST /voicebox/kits/import": { status: 500, text: `Authorization: Bearer ${TOKEN}` } }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toBe("Stardog Run import answered HTTP 500");
+    expect(message).not.toContain("the KG graphs were cleared");
+  });
+
+  it.each(["kit_id", "publish_id"] as const)("keeps the original invalid %s message when no clear ran", async field => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), "data: []");
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes({ "POST /voicebox/kits/import": { json: { kit_id: "kit-1", publish_id: "pub-1", [field]: "bad id" } } }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toBe(`Stardog Run import returned an invalid ${field}: control or whitespace character`);
+    expect(message).not.toContain("the KG graphs were cleared");
+  });
+
+  it.each(["kit_id", "publish_id"] as const)("warns that the graphs were cleared when the %s check fails after an accepted clear", async field => {
+    const { modules } = await fixture();
+    const dir = join(testDir("stardog"), "dispatch-123");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    const fake = routes({
+      "POST /builddown-kg/update": { status: 204 },
+      "POST /voicebox/kits/import": { json: { kit_id: "kit-1", publish_id: "pub-1", [field]: "bad id" } },
+    }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message.endsWith("; the KG graphs were cleared and Stardog has no good graph until a new import passes")).toBe(true);
   });
 
   it("accepts Stardog identifiers and percent-encodes each events path segment", async () => {
