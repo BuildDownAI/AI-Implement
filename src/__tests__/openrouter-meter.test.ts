@@ -605,7 +605,7 @@ describe("startOpenRouterMeter", () => {
 
   it.each(["undelimited", "multiline", "terminal"])("bounds oversized %s SSE observation without changing forwarding", async mode => {
     const payload = "x".repeat(16 * 1024 * 1024);
-    const exact = mode === "undelimited" ? payload
+    const exact = mode === "undelimited" ? `${payload}x\nevent: response.completed\ndata: {"type":"response.completed","response":{"id":"gen-after-cap","usage":{"cost":1}}}\n\n`
       : mode === "multiline" ? `data: ${payload.match(/.{1,1024}/g)!.join("\ndata: ")}\n\n`
       : `data: {"type":"response.completed","response":{"id":"gen-large","output":"${payload}","usage":{"cost":1}}}\n\n`;
     const upstream = await fakeUpstream((_req, res) => {
