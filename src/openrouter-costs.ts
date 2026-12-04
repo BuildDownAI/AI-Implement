@@ -42,6 +42,7 @@ interface Comparison {
   openrouterCostUsd: string;
   differenceUsd: string | null;
   ids: string[];
+  fields: { usageUsd: string | null; byok: number };
   status: "match" | "differs" | "incomplete" | "error";
   reason?: string;
 }
@@ -73,7 +74,7 @@ export async function checkOpenRouterCosts(
     const stored = decimal(usage.costUsd);
     const result: Comparison = {
       invocationId: row.invocation_id, model: row.model, storedCostUsd: stored ? format(stored) : null,
-      openrouterCostUsd: "0", differenceUsd: null, ids: validIds, status: "error",
+      openrouterCostUsd: "0", differenceUsd: null, ids: validIds, fields: { usageUsd: "0", byok: 0 }, status: "error",
     };
     invocations.push(result);
     // Catch credential-store and HTTP/parser exceptions here, before Restate sees them.
@@ -91,6 +92,9 @@ export async function checkOpenRouterCosts(
       }
       const key = account.secret.apiKey;
       let sum = zero();
+      let usageSum = zero();
+      let usageMissing = false;
+      let byok = 0;
       let missing = false;
       let failed = false;
       for (const id of selected) {
@@ -105,18 +109,30 @@ export async function checkOpenRouterCosts(
               await response.body?.cancel();
               return;
             }
-            // Node 24 exposes the JSON numeric source, avoiding a float round-trip for total_cost.
-            const body = JSON.parse(await response.text(), (name: string, value: unknown, context?: { source?: string }) =>
-              name === "total_cost" && typeof value === "number" ? context?.source ?? value : value,
-            ) as { data?: { total_cost?: unknown } };
+            let body: { data?: { total_cost?: unknown; usage?: unknown; is_byok?: unknown } };
+            try {
+              // Node 24 exposes the JSON numeric source, avoiding a float round-trip for both cost fields.
+              body = JSON.parse(await response.text(), (name: string, value: unknown, context?: { source?: string }) =>
+                (name === "total_cost" || name === "usage") && typeof value === "number" ? context?.source ?? value : value,
+              );
+            } catch {
+              failed = true;
+              usageMissing = true;
+              return;
+            }
             const cost = decimal(body?.data?.total_cost);
             if (!cost) failed = true;
             else sum = add(sum, cost);
+            const usage = decimal(body?.data?.usage);
+            if (!usage) usageMissing = true;
+            else usageSum = add(usageSum, usage);
+            if (body?.data?.is_byok === true) byok += 1;
           } catch { failed = true; }
         });
       }
       finalize.push(() => {
         result.openrouterCostUsd = format(sum);
+        result.fields = { usageUsd: usageMissing ? null : format(usageSum), byok };
         if (failed || !stored || validIds.length !== ids.length) {
           result.reason = "cost check failed";
         } else if (missing || skipped > 0) {
