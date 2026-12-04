@@ -10,8 +10,8 @@ import { AI_IMPLEMENT_NATIVE_REVIEW_MARKER, classifyReviewIssueComment, isAiImpl
 import { getMappings } from "./config.js";
 import type { ReviewFixIngressClient } from "./restate/review-fix-client.js";
 import { REVIEW_FIX_EVENT_BODY_MAX_BYTES, type ReviewFixFeedbackEvent } from "./restate/review-fix-pr.js";
-import { isTrustedReviewAuthor, resolveReviewProcess } from "./review-process.js";
-import { getInstallationToken } from "./github-app-auth.js";
+import { isTrustedReviewAuthor, resolveReviewProcess, reviewAuthorsWithOrchestrator } from "./review-process.js";
+import { getAppSlug, getInstallationToken, isBuilddownGithubTokenSource } from "./github-app-auth.js";
 import { resolveWorkflowContract, type WorkflowContract } from "./workflow-probe.js";
 import { enqueueCommentGapfill } from "./comment-gapfill-queue.js";
 import { addCommentReaction, listPullRequestFiles, postPrComment } from "./github.js";
@@ -22,6 +22,23 @@ import { KG_SNAPSHOT_BRANCH_PREFIX } from "./pipeline/steps/kg-snapshot-push.js"
 
 /** The old prefix stays: comments already on open PRs still start with it. */
 const AI_IMPLEMENT_NATIVE_REVIEW_PREFIXES = ["AI-Implement post-push review", "AI-Implement second review"];
+
+/** The own App's bot login. BuildDown mode uses `<slug>[bot]` from getAppSlug instead. */
+const OWN_APP_BOT_LOGIN = "ai-implement-orchestrator-bot[bot]";
+
+/**
+ * The orchestrator's own GitHub login, resolved only in builddown mode. Own-App mode keeps the
+ * hardcoded login so its webhook behaviour and requests are unchanged. A failed read is ignored:
+ * an unknown identity must not reject an otherwise valid event.
+ */
+async function builddownOrchestratorBotLogin(appId?: string, privateKey?: string): Promise<string | undefined> {
+  if (!isBuilddownGithubTokenSource()) return undefined;
+  try {
+    return `${await getAppSlug(appId ?? "", privateKey ?? "")}[bot]`;
+  } catch {
+    return undefined;
+  }
+}
 
 function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -71,21 +88,25 @@ async function startClaudeReview(
   selfDeploy?: SelfDeployTarget,
   caller?: ClaudeReviewStartCaller,
   deliveryId?: string,
+  builddownBotLogin?: string,
 ): Promise<void> {
-  if (!appId || !privateKey) return;
+  // BuildDown mode holds no App credentials of its own; the slug login still gates a draft push.
+  if (!isBuilddownGithubTokenSource() && (!appId || !privateKey)) return;
   const prNumber = payload.pull_request?.number;
   const fullName = payload.repository?.full_name;
   if (!prNumber || !fullName) return;
   if (payload.pull_request?.head?.repo?.full_name !== fullName) return;
-  if (payload.pull_request?.draft && !(payload.action === "synchronize" &&
-      payload.sender?.login === "ai-implement-orchestrator-bot[bot]")) return;
+  const botLogin = isBuilddownGithubTokenSource()
+    ? (builddownBotLogin ?? await builddownOrchestratorBotLogin(appId, privateKey))
+    : OWN_APP_BOT_LOGIN;
+  const botPush = payload.action === "synchronize" && botLogin !== undefined && payload.sender?.login === botLogin;
+  if (payload.pull_request?.draft && !botPush) return;
 
   if (!caller) return;
   try {
     const target = claudeReviewRepositories(selfDeploy).find(t => `${t.owner}/${t.repo}` === fullName);
     if (!target) return;
-    const allowDraft = payload.action === "synchronize" && payload.sender?.login === "ai-implement-orchestrator-bot[bot]";
-    void caller.send(`${target.owner}/${target.repo}#${prNumber}`, { ref: target.ref, allowDraft },
+    void caller.send(`${target.owner}/${target.repo}#${prNumber}`, { ref: target.ref, allowDraft: botPush },
       deliveryId ? { idempotencyKey: deliveryId } : undefined)
       .catch(() => console.warn(`[webhook] Claude review send failed for ${fullName}#${prNumber}`));
   } catch {
@@ -453,16 +474,23 @@ export async function dispatchGitHubEvent(
   const payload = input.payload as PullRequestPayload;
   const { appId, privateKey, selfDeploy, kgPrCheck, onReviewFixPrClosed, reviewFixIngress, claudeReviewStart } = deps;
 
+  // The native review is posted with the orchestrator's installation token, so in builddown mode
+  // its author is the BuildDown App's slug bot. Resolve it once for the review handlers; own-App
+  // mode passes none and keeps its built-in authors exactly as before.
+  const orchestratorBotLogin = event?.startsWith("pull_request_review") || event === "issue_comment"
+    ? await builddownOrchestratorBotLogin(appId, privateKey)
+    : undefined;
+
   if (event === "pull_request_review") {
-    return handleReviewWebhook(payload as ReviewPayload, deliveryId, reviewFixIngress);
+    return handleReviewWebhook(payload as ReviewPayload, deliveryId, reviewFixIngress, orchestratorBotLogin);
   }
 
   if (event === "pull_request_review_comment") {
-    return handleReviewCommentWebhook(payload as ReviewCommentPayload, deliveryId, reviewFixIngress);
+    return handleReviewCommentWebhook(payload as ReviewCommentPayload, deliveryId, reviewFixIngress, orchestratorBotLogin);
   }
 
   if (event === "issue_comment") {
-    return handleIssueCommentWebhook(payload as IssueCommentPayload, appId, privateKey, deliveryId, reviewFixIngress);
+    return handleIssueCommentWebhook(payload as IssueCommentPayload, appId, privateKey, deliveryId, reviewFixIngress, orchestratorBotLogin);
   }
 
   if (event === "push") {
@@ -560,12 +588,13 @@ export async function dispatchGitHubEvent(
 }
 
 /** The review process and the project's extra authors for a repository; an unmapped repository gets the defaults. */
-function resolveRepoReviewProcess(repoFullName: string) {
+function resolveRepoReviewProcess(repoFullName: string, orchestratorBotLogin?: string) {
   const mapping = Object.values(getMappings()).find((m) => `${m.owner}/${m.repo}` === repoFullName);
+  const process = resolveReviewProcess(mapping?.reviewProcess);
   return {
     restate: mapping !== undefined,
-    process: resolveReviewProcess(mapping?.reviewProcess),
-    extraAuthors: mapping?.trustedReviewAuthors ?? [],
+    process,
+    extraAuthors: reviewAuthorsWithOrchestrator(process, mapping?.trustedReviewAuthors ?? [], orchestratorBotLogin),
   };
 }
 
@@ -619,6 +648,7 @@ async function handleReviewWebhook(
   payload: ReviewPayload,
   deliveryId: string | undefined,
   ingress?: ReviewFixIngressClient,
+  orchestratorBotLogin?: string,
 ): Promise<GitHubEventResult> {
   if (payload.action !== "submitted" || payload.review?.state?.toUpperCase() !== "CHANGES_REQUESTED") {
     return eventResult(200, { ignored: true });
@@ -643,7 +673,7 @@ async function handleReviewWebhook(
   }
 
   // A bot review counts only from a trusted author of the project's review process; humans always pass (ADR 027).
-  const reviewProcess = resolveRepoReviewProcess(repoFullName);
+  const reviewProcess = resolveRepoReviewProcess(repoFullName, orchestratorBotLogin);
   if (
     payload.review?.user?.type === "Bot" &&
     !isTrustedReviewAuthor(payload.review.user.login ?? "", reviewProcess.process, reviewProcess.extraAuthors)
@@ -709,6 +739,7 @@ async function handleReviewCommentWebhook(
   payload: ReviewCommentPayload,
   deliveryId: string | undefined,
   ingress?: ReviewFixIngressClient,
+  orchestratorBotLogin?: string,
 ): Promise<GitHubEventResult> {
   if (payload.action !== "created") {
     return eventResult(200, { ignored: true });
@@ -745,7 +776,7 @@ async function handleReviewCommentWebhook(
 
   // Inline severity comes from the selected process; internal reviewers emit the ADR 020 block. Humans stay
   // `medium`; an unlisted bot is ignored under every process.
-  const reviewProcess = resolveRepoReviewProcess(repoFullName);
+  const reviewProcess = resolveRepoReviewProcess(repoFullName, orchestratorBotLogin);
   let severity: ReviewLedgerFinding["severity"] = "medium";
   const isBotAuthor = payload.comment?.user?.type === "Bot";
   if (isBotAuthor && !isTrustedReviewAuthor(payload.comment?.user?.login ?? "", reviewProcess.process, reviewProcess.extraAuthors)) {
@@ -949,6 +980,7 @@ async function handleIssueCommentWebhook(
   privateKey?: string,
   deliveryId?: string,
   ingress?: ReviewFixIngressClient,
+  orchestratorBotLogin?: string,
 ): Promise<GitHubEventResult> {
   if (payload.action !== "created") {
     return eventResult(200, { ignored: true });
@@ -1046,7 +1078,7 @@ async function handleIssueCommentWebhook(
 
   const classified = classifyReviewIssueComment(
     (payload.comment ?? {}) as Record<string, unknown>,
-    resolveRepoReviewProcess(payload.repository?.full_name ?? ""),
+    resolveRepoReviewProcess(payload.repository?.full_name ?? "", orchestratorBotLogin),
   );
   if (classified === null) {
     return eventResult(200, { ignored: true });
@@ -1126,7 +1158,7 @@ async function handleIssueCommentWebhook(
     actor: payload.comment?.user?.login,
     findings: classified.findings,
   };
-  if (resolveRepoReviewProcess(repoFullName).restate) {
+  if (resolveRepoReviewProcess(repoFullName, orchestratorBotLogin).restate) {
     return forwardReviewFixEvent(ingress, input, deliveryId, payload.installation?.id);
   }
   const outcome = acceptReviewFixWebhookEvent(input);

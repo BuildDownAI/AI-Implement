@@ -132,6 +132,22 @@ export function isTrustedReviewAuthor(login: string, process: ReviewProcessDefin
   return process.trustedAuthors.includes(normalized) || extra.some((e) => e.trim().toLowerCase() === normalized);
 }
 
+/**
+ * The extra authors a project trusts, widened with the orchestrator's own bot login for the native
+ * review it posts itself. Only the `ai-implement` process reads the orchestrator's review, so no other
+ * process's trust expands; the caller supplies the login resolved in builddown mode (`<slug>[bot]`)
+ * and keeps this module free of I/O. Own-App mode passes none, leaving its authors exactly as before.
+ */
+export function reviewAuthorsWithOrchestrator(
+  process: ReviewProcessDefinition,
+  extra: readonly string[],
+  orchestratorBotLogin: string | null | undefined,
+): readonly string[] {
+  const login = orchestratorBotLogin?.trim().toLowerCase();
+  if (!login || process.id !== "ai-implement") return extra;
+  return [...extra, login];
+}
+
 function readBlock(blocks: ReviewFindingsBlockResult[]): ReviewVerdictResult | null {
   const block = blocks[0];
   if (!block) return null;

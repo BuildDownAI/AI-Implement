@@ -1,7 +1,7 @@
 /** Checks of the GitHub App and the repositories each project's runs read: the `github` group. */
 
 import type { RepoMapping } from "../config.js";
-import { appCredentialsProblem, appCredentialsRefused, appInstallUrl, CLOCK_SKEW_TOLERANCE_S, type AppIdentityRead } from "../github-app-auth.js";
+import { appCredentialsProblem, appCredentialsRefused, appInstallUrl, CLOCK_SKEW_TOLERANCE_S, isBuilddownGithubTokenSource, type AppIdentityRead } from "../github-app-auth.js";
 import { GITHUB_APP_EVENTS, GITHUB_APP_PERMISSIONS, permissionLevelCovers } from "../github-app-permissions.js";
 import { GitHubApiError } from "../github-errors.js";
 import type { RepositoryFacts, RepositoryFactsRequest } from "../github.js";
@@ -61,9 +61,16 @@ const unreachable = (err: unknown): SetupCheckOutcome => ({
 
 /** Why GitHub cannot be asked as the App, in env.github-app's own words, or null when it can. */
 function credentialsGate(ctx: Pick<SetupCheckContext, "env">): SetupCheckOutcome | null {
+  if (isBuilddownGithubTokenSource(ctx.env)) return builddownOutcome();
   const problem = appCredentialsProblem(ctx.env);
   return problem ? { state: "cannot-verify", detail: `${problem}, so GitHub cannot be asked as the App`, ...waitOnCheck("env.github-app") } : null;
 }
+
+/** Checks that read the orchestrator's own App say so in builddown mode, where the control plane owns that App. */
+const builddownOutcome = (): SetupCheckOutcome => ({
+  state: "not-applicable",
+  detail: "not used with the BuildDown GitHub App",
+});
 
 /** GitHub's answer to the App's credentials, or the outcome that says why it could not be asked. */
 async function readApp(ctx: AppReads): Promise<{ app: AppIdentityRead } | { outcome: SetupCheckOutcome }> {
@@ -131,7 +138,8 @@ async function judgeProjects(
 const levelLabel = (level: string) => (level === "write" ? "read and write" : "read-only");
 
 /** Why a project's GitHub Actions checks do not apply, or null when its runs dispatch a workflow. */
-function notOnGitHubActions(ctx: Pick<SetupCheckContext, "runnerMode">, { owner, repo, executionMode }: RepoMapping, needs: string): SetupCheckOutcome | null {
+function notOnGitHubActions(ctx: Pick<SetupCheckContext, "runnerMode" | "env">, { owner, repo, executionMode }: RepoMapping, needs: string): SetupCheckOutcome | null {
+  if (isBuilddownGithubTokenSource(ctx.env)) return builddownOutcome();
   const path = resolveExecutionPath(ctx.runnerMode().mode, executionMode);
   if (path === "github-actions" || path === "both") return null;
   return { state: "not-applicable", detail: `${owner}/${repo} runs on ${EXECUTION_PATH_LABEL[path] ?? path}, not GitHub Actions, so it needs no ${needs}` };
@@ -211,6 +219,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["app"],
     waitsOnChecks: ["env.github-app"],
     run: async (ctx) => {
+      if (isBuilddownGithubTokenSource(ctx.env)) return [builddownOutcome()];
       const read = await readApp(ctx);
       if ("outcome" in read) return [read.outcome];
       const { app } = read;
@@ -239,6 +248,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["app"],
     waitsOnChecks: ["env.github-app"],
     run: async (ctx) => {
+      if (isBuilddownGithubTokenSource(ctx.env)) return [builddownOutcome()];
       const read = await readApp(ctx);
       if ("outcome" in read) return [read.outcome];
       const skew = clockSkewSeconds(read.app);
@@ -265,6 +275,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["app", "installation", "installationRepositories"],
     waitsOnChecks: ["env.github-app", "github.app-identity"],
     run: (ctx) => judgeProjects(ctx, "the App's installations", async (app, { owner, repo }) => {
+      if (isBuilddownGithubTokenSource(ctx.env)) return builddownOutcome();
       const facts = ctx.githubSetupFacts();
       const installation = await facts.installation(owner);
       if (!installation) {
@@ -301,6 +312,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     waitsOnChecks: ["env.github-app", "github.app-identity", "github.installation"],
     // No fixUrl: GitHub documents the App's permissions page only as navigation, and only an owner or App manager can open it.
     run: (ctx) => judgeProjects(ctx, "the App's permissions", async (_app, { owner }) => {
+      if (isBuilddownGithubTokenSource(ctx.env)) return builddownOutcome();
       const installation = await ctx.githubSetupFacts().installation(owner);
       if (!installation) return { state: "cannot-verify", detail: `The App is not installed on ${owner}, so its permissions there cannot be read`, ...waitOnCheck("github.installation") };
       const gaps = GITHUB_APP_PERMISSIONS.filter((p) => !permissionLevelCovers(installation.permissions[p.name], p.level));
@@ -321,7 +333,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     onAdminPath: false,
     perProject: true,
     verifiable: false,
-    contextReaders: ["mappings", "runnerMode"],
+    contextReaders: ["env", "mappings", "runnerMode"],
     run: (ctx) => {
       // With no project there is nothing to answer, as in judgeProjects.
       return Object.entries(ctx.mappings()).map(([key, mapping]): SetupCheckOutcome => {
@@ -349,6 +361,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["deliveries"],
     waitsOnChecks: ["env.github-app", "github.app-identity"],
     run: async (ctx) => {
+      if (isBuilddownGithubTokenSource(ctx.env)) return [builddownOutcome()];
       if (!ctx.env.GITHUB_WEBHOOK_SECRET) return [{ state: "not-applicable", detail: "GITHUB_WEBHOOK_SECRET is not set, so there is no webhook signature to check" }];
       const gate = credentialsGate(ctx);
       if (gate) return [gate];
@@ -388,6 +401,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     waitsOnChecks: ["env.github-app", "github.app-identity"],
     // An installation whose owner has not accepted the permission an event needs shows on github.permissions, per project.
     run: async (ctx) => {
+      if (isBuilddownGithubTokenSource(ctx.env)) return [builddownOutcome()];
       // Without the secret every delivery is refused, which github.webhook-signature reports, so no event is received to judge.
       if (!ctx.env.GITHUB_WEBHOOK_SECRET) return [];
       const read = await readApp(ctx);
@@ -456,7 +470,9 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     contextReaders: ["env", "mappings", "runnerMode"],
     githubReaders: ["app", "installation", "repositories", "workflowSync"],
     waitsOnChecks: ["env.github-app", "github.app-identity", "github.installation", "github.permissions"],
-    run: (ctx) => judgeProjects(ctx, "the projects' workflow files", async (_app, mapping, key) => {
+    run: (ctx) => isBuilddownGithubTokenSource(ctx.env)
+      ? Object.keys(ctx.mappings()).map((project) => ({ ...builddownOutcome(), project }))
+      : judgeProjects(ctx, "the projects' workflow files", async (_app, mapping, key) => {
       const { owner, repo } = mapping;
       const read = await projectRepository(ctx, mapping);
       if ("outcome" in read) return read.outcome;
@@ -506,7 +522,9 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     contextReaders: ["env", "mappings", "runnerMode"],
     githubReaders: ["app", "installation", "repositories"],
     waitsOnChecks: ["env.github-app", "github.app-identity", "github.installation", "github.permissions"],
-    run: (ctx) => judgeProjects(ctx, "the projects' branches", async (_app, mapping) => {
+    run: (ctx) => isBuilddownGithubTokenSource(ctx.env)
+      ? Object.keys(ctx.mappings()).map((project) => ({ ...builddownOutcome(), project }))
+      : judgeProjects(ctx, "the projects' branches", async (_app, mapping) => {
       const { owner, repo, defaultBranch: branch } = mapping;
       const read = await projectRepository(ctx, mapping);
       if ("outcome" in read) return read.outcome;

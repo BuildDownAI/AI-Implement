@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RepoMapping } from "./config.js";
-import { getInstallationToken } from "./github-app-auth.js";
+import { getInstallationToken, isBuilddownGithubTokenSource } from "./github-app-auth.js";
 import { classifyGitHubAppError, GitHubApiError, type GitHubAppErrorCategory } from "./github-errors.js";
 
 const GH_HEADERS = {
@@ -80,14 +80,19 @@ export interface WorkflowSyncOptions {
 }
 
 export interface WorkflowSyncResult {
-  status: "up-to-date" | "pr-opened" | "pr-updated" | "pr-existing";
+  status: "up-to-date" | "pr-opened" | "pr-updated" | "pr-existing" | "not-used";
   targetRepo: string;
   baseBranch: string;
   syncBranch: string;
   changedFiles: string[];
   prNumber: number | null;
   prUrl: string | null;
+  /** Set only for `not-used`: the sentence shown where the result is displayed. */
+  message?: string;
 }
+
+/** The result shown in builddown mode, where GitHub Actions runs are not used. */
+export const WORKFLOW_SYNC_NOT_USED_MESSAGE = "not used with the BuildDown GitHub App";
 
 // ── Error classification ──────────────────────────────────────────────────
 // Sync can fail at several points, each throwing a differently-shaped Error.
@@ -394,6 +399,20 @@ export async function syncWorkflowTemplates(
   const mapping = options.mapping;
   const targetRepo = repoPath(mapping);
   const syncBranch = options.syncBranch ?? buildSyncBranchName(mapping.branchPrefix);
+  // Workflow sync serves GitHub Actions runs, which a BuildDown-App orchestrator does not use.
+  // Answer before picking a token or reading GitHub, so no request is made.
+  if (isBuilddownGithubTokenSource()) {
+    return {
+      status: "not-used",
+      targetRepo,
+      baseBranch: options.targetBase || mapping.defaultBranch,
+      syncBranch,
+      changedFiles: [],
+      prNumber: null,
+      prUrl: null,
+      message: WORKFLOW_SYNC_NOT_USED_MESSAGE,
+    };
+  }
   const templatesRoot = options.templatesRoot ?? packageRoot();
   const getToken = options.getInstallationTokenImpl ?? getInstallationToken;
   const token = await getToken(options.githubAppId, options.githubAppPrivateKey, mapping.owner);

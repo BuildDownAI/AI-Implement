@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { syncWorkflowTemplates, classifySyncError, isBareWorkflowFileName, workflowFileNamesCollide } from "../workflow-sync.js";
+import { describe, expect, it, vi } from "vitest";
+import { syncWorkflowTemplates, classifySyncError, isBareWorkflowFileName, workflowFileNamesCollide, WORKFLOW_SYNC_NOT_USED_MESSAGE } from "../workflow-sync.js";
 import { GitHubApiError } from "../github-errors.js";
 import { makeMapping } from "./helpers/builders.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -156,6 +156,36 @@ function makeGithubFetch(opts?: {
 }
 
 describe("syncWorkflowTemplates", () => {
+  it("makes no GitHub request and reports the BuildDown App as not used", async () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      const getInstallationTokenImpl = vi.fn(async () => { throw new Error("must not mint"); });
+      const fake = makeGithubFetch();
+
+      const result = await syncWorkflowTemplates({
+        mapping,
+        githubAppId: "",
+        githubAppPrivateKey: "",
+        templatesRoot: makeTemplatesRoot(),
+        fetchImpl: fake.fetchImpl,
+        getInstallationTokenImpl,
+      });
+
+      expect(result).toMatchObject({
+        status: "not-used",
+        targetRepo: "acme/app",
+        message: WORKFLOW_SYNC_NOT_USED_MESSAGE,
+        changedFiles: [],
+        prNumber: null,
+        prUrl: null,
+      });
+      expect(getInstallationTokenImpl).not.toHaveBeenCalled();
+      expect(fake.calls).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("opens a sync PR with workflow files and seed templates", async () => {
     const templatesRoot = makeTemplatesRoot();
     const fake = makeGithubFetch();

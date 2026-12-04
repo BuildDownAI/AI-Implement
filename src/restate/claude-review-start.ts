@@ -3,7 +3,7 @@ import * as restate from "@restatedev/restate-sdk";
 import * as clients from "@restatedev/restate-sdk-clients";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
-import { getInstallationToken } from "../github-app-auth.js";
+import { getInstallationToken, isBuilddownGithubTokenSource } from "../github-app-auth.js";
 import { getClaudeReviewPullRequest, postWorkflowDispatch } from "../github.js";
 import type { ClaudeReviewStartInput, ClaudeReviewStartResult } from "../claude-review-start.js";
 import { RESTATE_INGRESS_BASE_URL } from "./server.js";
@@ -21,6 +21,8 @@ export function createClaudeReviewStart(deps: ClaudeReviewStartDeps) {
   return restate.object({ name: "ClaudeReviewStart", handlers: {
     start: restate.handlers.object.exclusive({ input: serde.zod(z.object({ ref: z.string(), allowDraft: z.boolean() }).strict()) },
       async (ctx: restate.ObjectContext, input: ClaudeReviewStartInput): Promise<ClaudeReviewStartResult> => {
+        // GitHub Actions runs are not used with the BuildDown App, so answer before minting a token or reading the PR.
+        if (isBuilddownGithubTokenSource()) return "skipped";
         const match = /^([^/]+)\/([^/#]+)#(\d+)$/.exec(ctx.key);
         if (!match) return "failed";
         const [, owner, repo, number] = match;
