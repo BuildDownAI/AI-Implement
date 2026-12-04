@@ -121,28 +121,6 @@ describe("the App's credentials, before any GitHub read", () => {
   });
 });
 
-describe("builddown mode", () => {
-  const BDD_ENV = { ...APP_ENV, GITHUB_TOKEN_SOURCE: "builddown", GITHUB_WEBHOOK_SECRET: "s", KG_SOURCE_REPO: "acme/kg" };
-  const builddown = (github: Partial<GitHubSetupFacts> = {}) => context(github, { env: BDD_ENV });
-
-  it.each(["github.app-identity", "github.clock", "github.installation", "github.permissions", "github.webhook-signature", "github.webhook-events"])(
-    "%s answers not used with the BuildDown GitHub App without reading the App",
-    async (id) => {
-      const app = vi.fn(async () => appRead());
-      const rows = await run(id, builddown({ app }));
-      expect(rows.every((row) => row.state === "not-applicable" && row.detail === "not used with the BuildDown GitHub App")).toBe(true);
-      expect(app).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["github.workflow-default-branch", "github.workflow-mapping-branch"])("%s reports not used per project without reading repositories", async (id) => {
-    const repositories = vi.fn(async () => new Map<string, RepositoryFacts>());
-    const rows = await run(id, builddown({ repositories }));
-    expect(rows).toEqual([{ state: "not-applicable", project: "ENG", detail: "not used with the BuildDown GitHub App" }]);
-    expect(repositories).not.toHaveBeenCalled();
-  });
-});
-
 describe("github.app-identity", () => {
   it("passes when GitHub accepts the credentials, naming the App", async () => {
     expect(await run("github.app-identity", context({}))).toEqual([{ state: "pass", detail: "GitHub accepts the credentials of the App ai-implement" }]);
@@ -677,5 +655,23 @@ describe("github.review-process", () => {
       mappings: () => ({ ENG: makeMapping({ owner: "acme", repo: "app" }), OPS: makeMapping({ owner: "acme", repo: "ops", reviewProcess: "codex-code-review" }) }),
     });
     expect((await run("github.review-process", ctx)).map((row) => [row.project, row.state])).toEqual([["ENG", "not-applicable"], ["OPS", "cannot-verify"]]);
+  });
+});
+
+describe("BuildDown managed App", () => {
+  it("passes App-key checks without reading identity or deliveries and retains installation checks", async () => {
+    const app = vi.fn(async () => { throw new Error("App key unavailable"); });
+    const deliveries = vi.fn(async () => { throw new Error("App key unavailable"); });
+    const installed = vi.fn(async () => installation());
+    const ctx = context({ app, deliveries, installation: installed }, { env: { GITHUB_TOKEN_SOURCE: "builddown", GITHUB_WEBHOOK_SECRET: "secret" } });
+    for (const id of ["github.app-identity", "github.clock", "github.webhook-signature", "github.webhook-events"]) {
+      expect(await run(id, ctx)).toEqual([{ state: "pass", detail: "managed by BuildDown" }]);
+    }
+    expect(await run("github.installation", ctx)).toMatchObject([{ state: "pass" }]);
+    expect(await run("github.permissions", ctx)).toMatchObject([{ state: "pass" }]);
+    expect(installed).toHaveBeenCalled();
+    expect(app).not.toHaveBeenCalled();
+    expect(deliveries).not.toHaveBeenCalled();
+    expect(await run("github.permissions", context({ installation: async () => installation({ permissions: {} }) }, { env: { GITHUB_TOKEN_SOURCE: "builddown" } }))).toMatchObject([{ state: "fail" }]);
   });
 });

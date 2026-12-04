@@ -266,12 +266,18 @@ five minutes before the reported expiry. A `not_connected` response clears both
 caches and the cached account identity. Upstream errors omit response bodies to
 avoid exposing credentials. Unset `GITHUB_TOKEN_SOURCE` to restore own-App minting.
 
-This source applies to the installation auth helpers and `getAppSlug`. In
+This source applies to the installation auth helpers, `getAppSlug` and the
+source-repository reads used by self-deploy availability checks. When the
+BuildDown App does not cover a public source repository's owner, those reads use
+no token rather than calling the JWT-only `GET /app/installations`, because a
+builddown-mode orchestrator holds no App key. In
 builddown mode `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are not boot
 requirements; boot requires `BUILDDOWN_OIDC_ISSUER`,
 `BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` instead. The
-setup checks that call JWT-only GitHub endpoints (`GET /app`) still report on
-their own ([AII-2186](https://linear.app/eudoxus/issue/AII-2186)).
+setup checks that call JWT-only GitHub endpoints (`GET /app`) pass as managed by
+BuildDown, while installation and permission checks keep running with
+control-plane installation tokens
+([AII-2186](https://linear.app/eudoxus/issue/AII-2186)).
 
 The operator refresh-token HMAC key comes from `OPERATOR_REFRESH_TOKEN_KEY`
 when set, else `GITHUB_APP_PRIVATE_KEY`; the fallback keeps an existing

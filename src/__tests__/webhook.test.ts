@@ -156,6 +156,8 @@ beforeEach(async () => {
   // Reset hoisted mocks to safe defaults for each test
   hoisted.getMappings.mockReturnValue({});
   hoisted.getInstallationToken.mockResolvedValue("fake-token");
+  hoisted.getAppSlug.mockReset();
+  hoisted.getAppSlug.mockResolvedValue("builddown");
   hoisted.resolveWorkflowContract.mockResolvedValue("envelope");
 
   unrouted = fakeFetch({}).install();
@@ -3332,6 +3334,24 @@ describe("orchestrator Claude review starts", () => {
       vi.unstubAllEnvs();
     }
   });
+  it("retries a BuildDown draft synchronize after the slug lookup is rejected", async () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      hoisted.getAppSlug.mockRejectedValueOnce(new Error("control plane unavailable"));
+      const first = makeRequest(SECRET, "pull_request", payload("synchronize", true, "org/repo", "acme-builddown[bot]"));
+      await webhook.handleGitHubWebhook(first.req as never, first.res as never, SECRET, undefined, undefined, stamped,
+        undefined, undefined, undefined, { send });
+      expect(first.res.statusCode).toBe(503);
+      expect(JSON.parse(first.res.body)).toEqual({ error: "orchestrator_identity_unavailable" });
+      expect(send).not.toHaveBeenCalled();
+
+      hoisted.getAppSlug.mockResolvedValueOnce("acme-builddown");
+      await deliver(payload("synchronize", true, "org/repo", "acme-builddown[bot]"));
+      expect(send).toHaveBeenCalledWith("org/repo#42", { ref: "testing", allowDraft: true }, expect.anything());
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it("sends while Restate cannot start work", async () => {
     const { setRestateStatus } = await import("../restate/status.js");
     setRestateStatus({ sidecar: { state: "starting" } });
@@ -3433,6 +3453,35 @@ describe("dispatchGitHubEvent", () => {
       expect(ingress.events).toHaveLength(1);
       expect((await webhook.dispatchGitHubEvent(review("ai-implement-orchestrator-bot[bot]", 8), {})).body)
         .toMatchObject({ ignored: true, reason: "untrusted_author" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("retries a BuildDown review after the slug lookup is rejected", async () => {
+    seed();
+    hoisted.getMappings.mockReturnValue(orgRepoMapping());
+    const { setRestateStatus } = await import("../restate/status.js");
+    setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "registered" } });
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    const review = {
+      event: "pull_request_review", deliveryId: "direct-retry",
+      payload: {
+        action: "submitted", repository, pull_request: pr, installation: { id: 123 },
+        review: { id: 9, state: "changes_requested", body: "Fix the race.", commit_id: "current", user: { login: "acme-builddown[bot]", type: "Bot" } },
+      },
+    };
+    try {
+      hoisted.getAppSlug.mockRejectedValueOnce(new Error("control plane unavailable"));
+      expect(await webhook.dispatchGitHubEvent(review, { reviewFixIngress: recordingReviewIngress() as never })).toEqual({
+        status: "unavailable", code: 503, body: { error: "orchestrator_identity_unavailable" },
+      });
+      expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toEqual([]);
+
+      hoisted.getAppSlug.mockResolvedValueOnce("acme-builddown");
+      const ingress = recordingReviewIngress();
+      expect((await webhook.dispatchGitHubEvent(review, { reviewFixIngress: ingress as never })).body).toMatchObject({ forwarded: true });
+      expect(ingress.events).toHaveLength(1);
     } finally {
       vi.unstubAllEnvs();
     }
