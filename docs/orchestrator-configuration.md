@@ -14,7 +14,9 @@ The group's checks are listed in [setup-checks.md § orchestrator](setup-checks.
 
 ### What `loadConfig` requires
 
-`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are the only values `loadConfig()` requires. Its `required` helper throws `Missing required env var: <name>` when the variable is unset or empty. The two `required` calls sit in the returned object, after every `[main]` warning below, so a boot missing the pair prints those first. The two `[deploy]` warnings are evaluated later in the same object, so they do not print. `main()` is called with a `catch` that logs `[main] Fatal startup error:` and exits with code 1. By then the tables, seeds and both sidecars have already run.
+In own-App mode (`GITHUB_TOKEN_SOURCE` unset or any value other than `builddown`), `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are the only values `loadConfig()` requires. In builddown mode the orchestrator holds no App of its own, so it requires `BUILDDOWN_OIDC_ISSUER`, `BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` instead, and does not require the App pair. Either mode also requires an operator refresh-token key: `OPERATOR_REFRESH_TOKEN_KEY`, falling back to `GITHUB_APP_PRIVATE_KEY`, so builddown mode requires one of the two (see [GitHub installation token source](#github-installation-token-source)).
+
+Its `required` helper throws `Missing required env var: <name>` when the variable is unset or empty; the message names the variable and never its value. The requirement checks sit in the returned object, after every `[main]` warning below, so a boot missing a required value prints those first. The two `[deploy]` warnings are evaluated later in the same object, so they do not print. `main()` is called with a `catch` that logs `[main] Fatal startup error:` and exits with code 1. By then the tables, seeds and both sidecars have already run.
 
 ### What boot warns about
 
@@ -264,6 +266,16 @@ five minutes before the reported expiry. A `not_connected` response clears both
 caches and the cached account identity. Upstream errors omit response bodies to
 avoid exposing credentials. Unset `GITHUB_TOKEN_SOURCE` to restore own-App minting.
 
-This source applies to the installation auth helpers and `getAppSlug`. JWT-only
-GitHub operations and startup credential requirements are handled separately;
-this setting alone does not remove those requirements.
+This source applies to the installation auth helpers and `getAppSlug`. In
+builddown mode `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are not boot
+requirements; boot requires `BUILDDOWN_OIDC_ISSUER`,
+`BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` instead. The
+setup checks that call JWT-only GitHub endpoints (`GET /app`) still report on
+their own ([AII-2186](https://linear.app/eudoxus/issue/AII-2186)).
+
+The operator refresh-token HMAC key comes from `OPERATOR_REFRESH_TOKEN_KEY`
+when set, else `GITHUB_APP_PRIVATE_KEY`; the fallback keeps an existing
+orchestrator's operator sessions valid when the dedicated key is introduced.
+Changing the key changes every derived successor token and can disrupt a
+rotation retry inside its grace window. Builddown mode with neither variable
+fails at boot.

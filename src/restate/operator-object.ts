@@ -11,7 +11,8 @@
  * handler inputs/outputs never contain a raw refresh token (AII-1287): the admin-only Restate
  * UI proxy (ADR 040) can read state and journals, so a raw token there would be readable.
  * The orchestrator derives the next token outside Restate (`deriveNextRefreshToken`: an HMAC of
- * the presented token under a key from HKDF over `GITHUB_APP_PRIVATE_KEY`, which never reaches
+ * the presented token under a key from HKDF over `OPERATOR_REFRESH_TOKEN_KEY` (else the App private key),
+ * which never reaches
  * the sidecar) and sends only `{ presentedHash, nextHash }`. Two concurrent callers presenting
  * the same token therefore compute the same next token independently; the exclusive handler
  * only has to agree on its hash. `ctx.rand` is not used — it is seeded from the invocation id,
@@ -29,6 +30,7 @@ import { recordAuthEvent, resolveClientPath, type AuthEventCause } from "../mcp-
 import type { DescribeOutcome, IssueInput, IssueOutcome, RefreshAuthority, RefreshInput, RefreshOutcome } from "../mcp-identity.js";
 import { RESTATE_INGRESS_BIND_ADDRESS } from "./server.js";
 import { isDeployHeld } from "../deploy-hold.js";
+import { operatorRefreshTokenKey } from "../github-app-auth.js";
 
 /** One tick past this and a presentation of the previous (just-rotated-away) hash is treated as replay. */
 export const GRACE_MS = 30_000;
@@ -277,7 +279,10 @@ export interface RestateRefreshAuthorityOptions {
   fetchImpl?: typeof fetch;
   /** Shared deploy drain admission check; injectable for deterministic tests. */
   permitsExternalCall?: () => boolean;
-  /** Secret the next-refresh-token key derives from. Defaults to `GITHUB_APP_PRIVATE_KEY`; overridable for tests. */
+  /**
+   * Secret the next-refresh-token key derives from. Defaults to `OPERATOR_REFRESH_TOKEN_KEY`, falling back to
+   * `GITHUB_APP_PRIVATE_KEY` so existing operator sessions survive the dedicated key (AII-2184); overridable for tests.
+   */
   refreshKeySecret?: string;
   /** The access token's TTL, minted here in SQLite alongside a successful rotation. */
   accessTokenTtlMs: number;
@@ -429,7 +434,7 @@ export class RestateRefreshAuthority implements RefreshAuthority {
     // fallible step after it, and a SQLITE_BUSY there is covered by the GRACE_MS window (a
     // client retry inside it presents the pre-rotation hash and gets the same pair back,
     // via decideRefresh's "concurrent" branch, rather than being treated as replay).
-    const secret = this.refreshKeySecret ?? process.env.GITHUB_APP_PRIVATE_KEY;
+    const secret = this.refreshKeySecret ?? operatorRefreshTokenKey();
     if (!secret) {
       console.error("[mcp-oauth] refresh unavailable: no secret to derive the next refresh token from");
       emit("unavailable");

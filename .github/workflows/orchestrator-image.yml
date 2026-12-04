@@ -125,10 +125,72 @@ jobs:
           }
           echo "PASS: sidecar-less mode reported (sidecar.reachable=false, never probed)"
 
-      - name: Container log
-        if: always()
-        run: docker logs orchestrator-ci 2>&1 || true
+      # A BuildDown-App orchestrator holds no App of its own (AII-2184): with
+      # GITHUB_TOKEN_SOURCE=builddown it must boot on the OIDC client and an
+      # operator refresh key alone. Dummy OIDC values are enough to boot; the
+      # smoke gate does not mint a live token.
+      - name: Boot the image in builddown mode with no App credentials
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          docker run -d --name orchestrator-ci-builddown \
+            -p 8081:8080 \
+            -e GITHUB_TOKEN_SOURCE=builddown \
+            -e BUILDDOWN_OIDC_ISSUER=https://control.example \
+            -e BUILDDOWN_OIDC_CLIENT_ID=ci-client \
+            -e BUILDDOWN_OIDC_CLIENT_SECRET=ci-client-secret \
+            -e OPERATOR_REFRESH_TOKEN_KEY=ci-operator-refresh-key \
+            -e RUNNER_MODE=fly \
+            -e DEDUP_DB_PATH=/tmp/dedup.sqlite \
+            orchestrator-ci:test
 
-      - name: Stop container
+          ok=0
+          body=""
+          for _i in $(seq 1 60); do
+            if [ "$(docker inspect -f '{{.State.Running}}' orchestrator-ci-builddown)" != "true" ]; then
+              echo "FAIL: builddown container exited during boot"
+              echo "--- Container log ---"
+              docker logs orchestrator-ci-builddown 2>&1 || true
+              exit 1
+            fi
+            if body=$(curl -sf http://localhost:8081/ 2>/dev/null) \
+              && printf '%s' "$body" | jq -e --arg commit "$EXPECTED_COMMIT" '
+                .sourceCommit == $commit
+                and .status == "ok"
+                and .restate.sidecar.state == "ready"
+                and .restate.registration.state == "registered"' >/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+
+          echo "--- Builddown health body ---"
+          printf '%s\n' "$body" | jq . || printf '%s\n' "$body"
+
+          if [ "$ok" != "1" ]; then
+            echo "FAIL: builddown health check did not report the expected commit + ok + restate ready + registered within 120 s"
+            echo "--- Container log ---"
+            docker logs orchestrator-ci-builddown 2>&1 || true
+            exit 1
+          fi
+
+          if [ "$(docker inspect -f '{{.State.Running}}' orchestrator-ci-builddown)" != "true" ]; then
+            echo "FAIL: builddown container is not running after a healthy response"
+            docker logs orchestrator-ci-builddown 2>&1 || true
+            exit 1
+          fi
+          echo "PASS: builddown mode boots with no App id or key, source commit matches, restate ready/registered, container running"
+
+      - name: Container logs
         if: always()
-        run: docker rm -f orchestrator-ci || true
+        run: |
+          docker logs orchestrator-ci 2>&1 || true
+          docker logs orchestrator-ci-builddown 2>&1 || true
+
+      - name: Stop containers
+        if: always()
+        run: |
+          docker rm -f orchestrator-ci || true
+          docker rm -f orchestrator-ci-builddown || true

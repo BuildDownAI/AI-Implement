@@ -27,7 +27,8 @@ export function clearOpenPullsCache(): void { cache.clear(); }
 const defaults: OpenPullsDeps = {
   now: Date.now,
   async listRepoPulls(owner, repo) {
-    const token = await getInstallationToken(process.env.GITHUB_APP_ID!, process.env.GITHUB_APP_PRIVATE_KEY!, owner);
+    // Empty App values in builddown mode: the token comes from the BuildDown control plane, not the App key.
+    const token = await getInstallationToken(process.env.GITHUB_APP_ID ?? "", process.env.GITHUB_APP_PRIVATE_KEY ?? "", owner);
     return listAllOpenPullRequests(token, owner, repo);
   },
 };
