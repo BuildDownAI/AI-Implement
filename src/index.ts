@@ -4294,6 +4294,7 @@ export function createKgGraphSourceToolDeps(opts: {
   const stardogClient = createStardogClient(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {});
   return {
     countTriples: () => stardogClient.countTriples(),
+    countTriplesPerGraph: () => stardogClient.countTriplesPerGraph(),
     saveGraphSource: (source: KgGraphSource) => setKgGraphSource(source),
     restartSidecar: async () => {
       await opts.sidecar.restart();

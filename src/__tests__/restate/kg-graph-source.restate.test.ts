@@ -48,6 +48,7 @@ interface Fixture {
   /** Each call consumes one entry; the last repeats. `"pass"` returns the count, `"fail"` throws. */
   tries: Array<"pass" | "fail">;
   calls: number;
+  graphCountCalls: number;
   restarts: number;
   saves: string[];
   logs: string[];
@@ -65,6 +66,10 @@ function kgGraphSourceDeps(overrides: Partial<KgGraphSourceToolDeps> = {}): KgGr
       fixture.calls += 1;
       if (outcome === "fail") throw new Error("Stardog Run count query answered HTTP 503");
       return 42;
+    },
+    countTriplesPerGraph: async () => {
+      fixture.graphCountCalls += 1;
+      return { db: "builddown-kg", graphs: [{ graph: "urn:a", triples: 3 }, { graph: "urn:b", triples: 4 }] };
     },
     saveGraphSource: (source: KgGraphSource) => {
       fixture.saves.push(source);
@@ -104,7 +109,7 @@ function bindRefreshDeps(): void {
 }
 
 function newFixture(overrides: Partial<Fixture> = {}): Fixture {
-  return { source: "sidecar", tries: ["pass"], calls: 0, restarts: 0, saves: [], logs: [], sidecarPresent: true, localGraph: false, ...overrides };
+  return { source: "sidecar", tries: ["pass"], calls: 0, graphCountCalls: 0, restarts: 0, saves: [], logs: [], sidecarPresent: true, localGraph: false, ...overrides };
 }
 
 function resetStoredValues(source: KgGraphSource = "sidecar"): void {
@@ -590,5 +595,114 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it("the production test budget covers a Stardog wake", () => {
     expect(STARDOG_TEST_MAX_RETRY_DURATION_MS).toBe(6 * 60_000);
+  });
+});
+
+describe("get_kg_graph_counts (Restate)", () => {
+  let env: RestateEnvironment;
+  const originalSecret = process.env.RUNNER_TOKEN_SECRET;
+
+  beforeAll(async () => {
+    getDb();
+    initSettingsTable();
+    process.env.RUNNER_TOKEN_SECRET = "kg-graph-counts-restate-test-key";
+    bindRefreshDeps();
+    bindFixture();
+    env = (await startVariants([orchestratorTools])).values().next().value!;
+  }, 60_000);
+
+  beforeEach(() => {
+    fixture = newFixture();
+    resetStoredValues();
+  });
+
+  afterEach(() => {
+    bindFixture();
+  });
+
+  afterAll(async () => {
+    setKgGraphSourceToolDeps(null);
+    if (originalSecret === undefined) delete process.env.RUNNER_TOKEN_SECRET;
+    else process.env.RUNNER_TOKEN_SECRET = originalSecret;
+    await stopAll(new Map([["counts", env]]));
+  });
+
+  async function callCounts(caller: unknown = USER): Promise<ToolResult> {
+    return callService<ToolResult>(env.baseUrl(), "orchestratorTools", "get_kg_graph_counts", { caller, args: {} });
+  }
+
+  it("answers kg-graph-source-not-configured with no deps and no query", async () => {
+    setKgGraphSourceToolDeps(null);
+    const result = await callCounts();
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({ error: "kg-graph-source-not-configured" });
+    expect(fixture.calls).toBe(0);
+    expect(fixture.graphCountCalls).toBe(0);
+  });
+
+  it("answers not-stardog on a local-graph image with no query", async () => {
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({ sidecarGraphPresent: () => true }));
+    const result = await callCounts();
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({ error: "not-stardog" });
+    expect(fixture.calls).toBe(0);
+    expect(fixture.graphCountCalls).toBe(0);
+  });
+
+  it.each([
+    ["no database", { db: "" }],
+    ["no namespace", { namespace: "" }],
+    ["no token", { token: "" }],
+  ])("answers stardog-values-missing with %s and no query", async (_label, values) => {
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({ sidecarGraphPresent: () => false }));
+    setStardogValues(values);
+    const result = await callCounts();
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({ error: "stardog-values-missing" });
+    expect(fixture.calls).toBe(0);
+    expect(fixture.graphCountCalls).toBe(0);
+  });
+
+  it("answers both rows and their total, with USER allowed through", async () => {
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({
+      sidecarGraphPresent: () => false,
+      countTriplesPerGraph: async () => {
+      fixture.graphCountCalls += 1;
+      return { db: "builddown-kg", graphs: [{ graph: "urn:a", triples: 3 }, { graph: "urn:b", triples: 4 }] };
+    },
+    }));
+    const result = await callCounts();
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({
+      db: "builddown-kg",
+      graphs: [{ graph: "urn:a", triples: 3 }, { graph: "urn:b", triples: 4 }],
+      totalTriples: 7,
+    });
+  });
+
+  it("answers zero for no named graphs", async () => {
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({
+      sidecarGraphPresent: () => false,
+      countTriplesPerGraph: async () => ({ db: "builddown-kg", graphs: [] }),
+    }));
+    const result = await callCounts();
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({ db: "builddown-kg", graphs: [], totalTriples: 0 });
+  });
+
+  it("answers stardog-query-failed with the exact detail and calls the fake once", async () => {
+    const detail = "Stardog Run count query answered HTTP 500";
+    let calls = 0;
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({
+      sidecarGraphPresent: () => false,
+      countTriplesPerGraph: async () => {
+        calls += 1;
+        throw new Error(detail);
+      },
+    }));
+    const result = await callCounts();
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({ error: "stardog-query-failed", detail });
+    expect(calls).toBe(1);
   });
 });

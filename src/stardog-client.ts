@@ -24,6 +24,9 @@ export const DEFAULT_STARDOG_RUN_CONSOLE = "https://console.stardog.run";
 /** One real query; each try is billed, so a switch sends as few as it can. */
 export const STARDOG_COUNT_TRIPLES_QUERY = "SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }";
 
+/** One fixed grouped query; names every named graph, so no default dataset is sent. */
+export const STARDOG_COUNT_TRIPLES_PER_GRAPH_QUERY = "SELECT ?g (COUNT(*) AS ?count) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ORDER BY ?g";
+
 /** Only `.nt` entries name data graphs; the ontology entry names a Stardog system graph. */
 const STARDOG_DATA_FILE = /^data\/[A-Za-z0-9._-]+\.nt$/;
 
@@ -44,6 +47,8 @@ export interface StardogClient {
   readEvents(kitId: string, publishId: string, options: { maxMs: number }): Promise<StardogImportEvent>;
   /** Signs in and runs one COUNT query. An explicit target freezes identity; credentials are read on every call. */
   countTriples(target?: StardogTarget): Promise<number>;
+  /** Signs in and counts triples in every named graph; no default dataset, so Stardog's own graphs are included. */
+  countTriplesPerGraph(target?: StardogTarget): Promise<{ db: string; graphs: { graph: string; triples: number }[] }>;
 }
 
 export interface StardogClientDeps {
@@ -275,6 +280,51 @@ async function countTriples(fetchImpl: typeof fetch, target?: StardogTarget): Pr
   return count;
 }
 
+async function countTriplesPerGraph(
+  fetchImpl: typeof fetch,
+  target?: StardogTarget,
+): Promise<{ db: string; graphs: { graph: string; triples: number }[] }> {
+  // One deadline for the whole attempt, exactly as `countTriples`.
+  const deadline = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
+  const values = getStardogValues();
+  const { bearer, endpoint } = await signIn(fetchImpl, deadline);
+  // No `default-graph-uri`: the fixed query names every graph itself.
+  const form = new URLSearchParams({ query: STARDOG_COUNT_TRIPLES_PER_GRAPH_QUERY });
+  const db = target ? target.db : values.db;
+
+  const body = await fetchJson(
+    fetchImpl,
+    `${endpoint}/${encodeURIComponent(db)}/query`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        Accept: "application/sparql-results+json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: form.toString(),
+    },
+    "count query",
+    deadline,
+  );
+
+  const results = body.results;
+  const bindings = results && typeof results === "object" ? (results as { bindings?: unknown }).bindings : undefined;
+  const rows = Array.isArray(bindings) ? bindings : [];
+  const graphs: { graph: string; triples: number }[] = [];
+  for (const row of rows) {
+    const binding = row && typeof row === "object" ? (row as Record<string, unknown>) : {};
+    const graphValue = binding.g && typeof binding.g === "object" ? (binding.g as { value?: unknown }).value : undefined;
+    const countValue = binding.count && typeof binding.count === "object" ? (binding.count as { value?: unknown }).value : undefined;
+    const count = typeof countValue === "string" ? Number(countValue) : NaN;
+    if (typeof graphValue !== "string" || !Number.isSafeInteger(count) || count < 0) {
+      throw new Error("Stardog Run count query returned an invalid count");
+    }
+    graphs.push({ graph: graphValue, triples: count });
+  }
+  return { db, graphs };
+}
+
 /** Import credentials exist only within a call, never in the returned import handle. */
 async function importAuth(fetchImpl: typeof fetch, signal: AbortSignal) {
   const apiToken = getStardogRunToken();
@@ -423,6 +473,7 @@ export function createStardogClient(deps: StardogClientDeps = {}): StardogClient
       await signIn(fetchImpl, AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS));
     },
     countTriples: (target) => countTriples(fetchImpl, target),
+    countTriplesPerGraph: (target) => countTriplesPerGraph(fetchImpl, target),
     startImport: (dir, files, target) => startImport(fetchImpl, dir, files, target),
     readEvents: (kit, publish, options) => readEvents(fetchImpl, kit, publish, options),
   };
