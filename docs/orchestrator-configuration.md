@@ -249,3 +249,21 @@ Token caching and the single retry on 401 are shared by both sources.
 
 Restart after changing these startup settings. To roll back to the own-app source,
 unset `LINEAR_TOKEN_SOURCE` and retain the Linear app credentials.
+
+### GitHub installation token source
+
+Set `GITHUB_TOKEN_SOURCE=builddown` to obtain installation tokens and metadata
+from `POST <BUILDDOWN_OIDC_ISSUER>/api/connections/github/token`. The client uses
+`BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` to request
+`connections:github` access for the issuer's `/api/connections` resource. The
+issuer must use HTTPS; both requests refuse redirects. The connected GitHub
+account must match the requested owner, case-insensitively.
+
+Broad and scoped tokens retain their separate caches and expire from the cache
+five minutes before the reported expiry. A `not_connected` response clears both
+caches and the cached account identity. Upstream errors omit response bodies to
+avoid exposing credentials. Unset `GITHUB_TOKEN_SOURCE` to restore own-App minting.
+
+This source applies to the installation auth helpers and `getAppSlug`. JWT-only
+GitHub operations and startup credential requirements are handled separately;
+this setting alone does not remove those requirements.
