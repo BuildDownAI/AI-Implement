@@ -43,15 +43,51 @@ no snapshot, `sources.yml`, or Git checkout is included. The tar's pax comment
 records the commit in `/app/kg/.base-commit`, and `.base-only` marks this mode.
 The tar is removed, and the common start script and venv steps apply.
 
-The marker selects the remote store. Startup logs the base commit and starts the
-sidecar only with a stored database, namespace, and decryptable token. Without
-those values, no sidecar starts or gets probed, and `/mcp` has no KG tools.
-First boot seeds graph source (only exact `KG_BACKEND=stardog_run`), database,
-endpoint, console, namespace, and encrypted token from the environment. Stored
-values govern subsequent starts; the dataset remains an environment fallback
-when there is no stored graph name. Token encryption requires `RUNNER_TOKEN_SECRET`;
-if storage fails, boot continues with a warning and no token row, and the next boot
-retries the seed.
+The marker names the image's graph source: it *is* the remote store. Startup logs
+the base commit and starts the sidecar only with a stored database, namespace, and
+decryptable token. Without those values, no sidecar starts or gets probed, and
+`/mcp` has no KG tools. First boot seeds the database, endpoint, console,
+namespace, and encrypted token from the environment; no variable or stored row
+selects the source, only the image. Stored values govern subsequent starts; the
+dataset remains an environment fallback when there is no stored graph name. Token
+encryption requires `RUNNER_TOKEN_SECRET`; if storage fails, boot continues with a
+warning and no token row, and the next boot retries the seed.
+
+### Graph source types
+
+One image serves one graph source, and search never reads two. The image alone
+decides which source it is — a variable and a stored row do not select it — so a
+running orchestrator cannot switch between the local graph and Stardog.
+
+Two image types exist. A **local graph image** has a graph baked into the image
+(a customer `KG_SOURCE_REPO` clone, or a staged `/data/kg/current` overlay) and no
+`/app/kg/.base-only` marker. A **Stardog image** carries `/app/kg/.base-only` and
+no local graph, and takes its sidecar code from the base KG repo.
+
+| | Local graph image | Stardog image |
+|---|---|---|
+| How to tell it apart | No `/app/kg/.base-only` marker | `/app/kg/.base-only` present |
+| Local graph in the image | Yes (baked and/or staged overlay) | No |
+| What search reads | The local sidecar graph | Stardog, through the sidecar's `stardog_run` store |
+| What a refresh updates | The local graph: the staged overlay, and the image on the next deploy | Stardog: the base-mode refresh imports through `kg_stardog_run_platform` |
+
+`isRemoteKgStore()` is the one test of the image type: it answers from the marker
+alone. `KG_BACKEND` and the stored `kg_graph_source` row do not select the source.
+`KG_BACKEND` stays only as the value the orchestrator passes to the sidecar child
+process (`stardog_run` on the Stardog image; the local store value on a local
+graph image).
+
+**Changing the source is a deploy of the other image.** There is no in-place
+switch: `set_kg_graph_source` refuses `stardog_run` on a local graph image
+(`local-graph-image`) and `sidecar` on the Stardog image (`no-sidecar-graph`).
+Each store keeps its data while the other image runs: building and deploying the
+other image replaces the machine, but the local graph's snapshot in the KG repo
+and the Stardog graph it imports into are both retained and neither is deleted by
+the deploy.
+
+A later source type (the Databricks ontology) is not built. When it is, it joins
+at the same rule: the image decides the source, and changing to or from it is a
+deploy of the other image.
 
 ### A code deploy is a data refresh
 
@@ -185,7 +221,7 @@ Liveness is a second, independent signal: the boot-time probe's result is surfac
 | `rdflib` | The database. Parses `graph.trig` into a `Dataset`, flattens quads into one union `Graph`, runs SPARQL SELECT in process. |
 | `numpy` | Cosine similarity as one normalized matrix-vector product. No ANN index at this scale. |
 | `fastembed` | Embeds the **query** at request time — `BAAI/bge-small-en-v1.5`, 384 dimensions, ONNX, no torch. |
-| `requests` | Only under a remote store (`KG_BACKEND=stardog` or `stardog_run`). The store seam is committed: see ADR 050. |
+| `requests` | Only on the Stardog image (`/app/kg/.base-only`), where the sidecar child gets `KG_BACKEND=stardog_run`. The store seam is committed: see ADR 050. |
 
 **Node orchestrator**, same container:
 

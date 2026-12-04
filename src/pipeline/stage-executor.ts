@@ -13,7 +13,7 @@ import { CodexExecutor, CodexRecoveryRequiredError, type CodexExecutorOptions } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { recordInvocation } from "./job-accounting.js";
+import { recordInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
 import { createCodexPlanningDriver, createCodexReviewDriver } from "./codex-planning-adapter.js";
 import {
   sanitizeAttribution,
@@ -24,6 +24,7 @@ import {
   type LogLevel,
   type RunTelemetry,
 } from "./types.js";
+import type { OpenRouterMeterCall } from "./openrouter-meter.js";
 
 /**
  * Stage map (AII-959). Callers pass the explicit `agentStage`; the diagnostic `stage` label
@@ -296,6 +297,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", result.telemetry);
         recordInvocationOf(attribution, result.telemetry, result.attempts);
+        recordGenerationsOf(invocationId, result.openrouterCalls);
         return withAttribution(result, attribution);
       } catch (err) {
         // A Codex executor that holds (child not terminated, auth sync or checkpoint uncertain) holds the
@@ -320,6 +322,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
           if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts);
+          recordGenerationsOf(invocationId, (err as { openrouterCalls?: OpenRouterMeterCall[] }).openrouterCalls);
         }
         throw err;
       }
@@ -336,6 +339,18 @@ function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: Run
     cacheCreationTokens: count(telemetry?.cacheCreationTokens),
     attempts: Number.isSafeInteger(attempts) && (attempts as number) >= 1 ? (attempts as number) : 1,
   });
+}
+
+/**
+ * Appends this invocation's non-null OpenRouter generation ids to the run-scoped collector, tagged with
+ * the invocation id. Calls without an id (a reply that never reported one) are skipped; no ids means no
+ * entry, so the result field stays absent when nothing was metered.
+ */
+function recordGenerationsOf(invocationId: string, calls: readonly OpenRouterMeterCall[] | undefined): void {
+  const generationIds = (calls ?? [])
+    .map((call) => call.generationId)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (generationIds.length > 0) recordOpenRouterGenerations({ invocationId, generationIds });
 }
 
 function requireStage(value: unknown): StageName {

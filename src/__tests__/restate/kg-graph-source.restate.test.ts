@@ -52,6 +52,8 @@ interface Fixture {
   saves: string[];
   logs: string[];
   sidecarPresent: boolean;
+  /** Whether the image carries a local graph. The image decides the source; `sidecarPresent` still decides a restart. */
+  localGraph: boolean;
 }
 
 let fixture: Fixture;
@@ -74,7 +76,7 @@ function kgGraphSourceDeps(overrides: Partial<KgGraphSourceToolDeps> = {}): KgGr
       if (!fixture.sidecarPresent) throw new Error("sidecar did not start");
     },
     stardogQueryCodePresent: () => true,
-    sidecarGraphPresent: () => fixture.sidecarPresent,
+    sidecarGraphPresent: () => fixture.localGraph,
     effectiveSource: () => fixture.source,
     testPauseMs: 50,
     testMaxRetryDurationMs: 400,
@@ -102,7 +104,7 @@ function bindRefreshDeps(): void {
 }
 
 function newFixture(overrides: Partial<Fixture> = {}): Fixture {
-  return { source: "sidecar", tries: ["pass"], calls: 0, restarts: 0, saves: [], logs: [], sidecarPresent: true, ...overrides };
+  return { source: "sidecar", tries: ["pass"], calls: 0, restarts: 0, saves: [], logs: [], sidecarPresent: true, localGraph: false, ...overrides };
 }
 
 function resetStoredValues(source: KgGraphSource = "sidecar"): void {
@@ -181,7 +183,7 @@ describe("set_kg_graph_source (Restate)", () => {
     expect(result.isError).not.toBe(true);
     expect(resultBody(result)).toEqual({
       switched: false, error: "no-stardog-query-code",
-      message: "The query code in this image has no Stardog store. Update the KG repo from the base KG repo, then deploy again.",
+      message: "The query code in this image has no Stardog store. Deploy an orchestrator image built from a newer base KG repository.",
     });
     expect(fixture.calls).toBe(0);
     expect(fixture.saves).toEqual([]);
@@ -204,7 +206,7 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it("a fake that fails twice, then passes, switches (retry-enabled)", async () => {
     const env = retryEnv;
-    fixture = newFixture({ tries: ["fail", "fail", "pass"] });
+    fixture = newFixture({ tries: ["fail", "fail", "pass"], localGraph: false });
     const result = await switchSource(env, "stardog_run");
     expect(result.isError).not.toBe(true);
     expect(resultBody(result)).toEqual({ switched: true, source: "stardog_run", triples: 42 });
@@ -245,7 +247,7 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("a fake that never passes returns switched:false and runs no effect (%s)", async (label) => {
     const env = environments.get(label)!;
-    fixture = newFixture({ tries: ["fail"] });
+    fixture = newFixture({ tries: ["fail"], localGraph: false });
     const result = await switchSource(env, "stardog_run");
     expect(result.isError).not.toBe(true);
     const body = resultBody(result);
@@ -325,7 +327,7 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("a new refresh is admitted after a failed Stardog test (%s)", async (label) => {
     const env = environments.get(label)!;
-    fixture = newFixture({ tries: ["fail"] });
+    fixture = newFixture({ tries: ["fail"], localGraph: false });
     const result = await switchSource(env, "stardog_run");
     expect(resultBody(result).switched).toBe(false);
     expect(fixture.saves).toEqual([]);
@@ -335,7 +337,7 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("a new refresh is admitted after a failed restart (%s)", async (label) => {
     const env = environments.get(label)!;
-    fixture = newFixture({ sidecarPresent: false });
+    fixture = newFixture({ sidecarPresent: false, localGraph: false });
     const result = await switchSource(env, "stardog_run");
     expect(resultBody(result)).toMatchObject({ switched: false, error: "sidecar-restart-failed" });
     expect(fixture.saves).toEqual(["stardog_run"]);
@@ -406,7 +408,8 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("a sidecar switch saves and restarts with no test (%s)", async (label) => {
     const env = environments.get(label)!;
-    fixture = newFixture({ source: "stardog_run" });
+    // The local graph image is the only image where a sidecar switch is allowed.
+    fixture = newFixture({ source: "stardog_run", localGraph: true });
     resetStoredValues("stardog_run");
     setKgGraphSourceToolDeps(kgGraphSourceDeps({ stardogQueryCodePresent: () => { throw new Error("sidecar must not read Stardog capability"); } }));
     const result = await switchSource(env, "sidecar");
@@ -429,15 +432,43 @@ describe("set_kg_graph_source (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("refuses a sidecar switch on a base-only image and changes nothing (%s)", async (label) => {
     const env = environments.get(label)!;
-    fixture = newFixture({ source: "stardog_run", sidecarPresent: false });
+    fixture = newFixture({ source: "stardog_run", sidecarPresent: false, localGraph: false });
     resetStoredValues("stardog_run");
     setKgGraphSourceToolDeps(kgGraphSourceDeps({ stardogQueryCodePresent: () => { throw new Error("sidecar must not read Stardog capability"); } }));
     const result = await switchSource(env, "sidecar");
     expect(result.isError).not.toBe(true);
-    expect(resultBody(result)).toEqual({ switched: false, error: "no-sidecar-graph" });
+    expect(resultBody(result)).toEqual({
+      switched: false,
+      error: "no-sidecar-graph",
+      message: "This image has no local graph. Stardog is the only graph source on this image.",
+    });
     expect(fixture.calls).toBe(0);
     expect(fixture.saves).toEqual([]);
     expect(fixture.restarts).toBe(0);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("refuses a Stardog switch on a local graph image with no query, save or restart (%s)", async (label) => {
+    const env = environments.get(label)!;
+    fixture = newFixture({ localGraph: true, sidecarPresent: true });
+    // No stored values either: the image refusal precedes the values check.
+    setStardogValues({ db: "", namespace: "", token: "" });
+    const before = getDb().prepare("SELECT value FROM settings WHERE key = ?").get(KG_GRAPH_SOURCE_SETTING_KEY);
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({
+      stardogQueryCodePresent: () => { throw new Error("the capability check must not run"); },
+    }));
+    const result = await switchSource(env, "stardog_run");
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({
+      switched: false,
+      error: "local-graph-image",
+      message: "This image has a local graph. The local graph is the only graph source on this image.",
+    });
+    expect(fixture.calls).toBe(0);
+    expect(fixture.saves).toEqual([]);
+    expect(fixture.restarts).toBe(0);
+    expect(getDb().prepare("SELECT value FROM settings WHERE key = ?").get(KG_GRAPH_SOURCE_SETTING_KEY)).toEqual(before);
+    // The lock is released on the refusal, so a refresh is admitted right after.
+    expectRefreshAdmitted(await triggerRefresh(env));
   });
 
   it.each(VARIANTS.map(([label]) => label))("refuses while a refresh is in flight, with no hold, and does not restart (%s)", async (label) => {

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { collectRunnerComments, fetchPlanningContextFromOrchestrator, postRunnerCycleSummary, postRunnerResult } from "../runner-result.js";
 import type { ReferenceRepoResult } from "../reference-repos.js";
 import type { FindingDisposition } from "../pipeline/finding-dispositions.js";
+import { recordOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { makeReviewFixResult } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -718,5 +719,41 @@ describe("postRunnerResult attribution", () => {
     expect(body).not.toHaveProperty("attribution");
     expect(JSON.stringify(body)).not.toContain("SYNTHETICSECRET");
     expect(body.outcome).toBe("success");
+  });
+});
+
+describe("postRunnerResult openrouterGenerations", () => {
+  beforeEach(() => { vi.stubEnv("RUN_TOKEN", "run-token"); resetJobAccounting(); });
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); resetJobAccounting(); });
+
+  const post = async () => {
+    const endpoint = resultEndpoint();
+    await postRunnerResult({ workspaceDir: testDir("runner-result"), phase: "implementation", outcome: "success", callbackUrl: "https://cb", fetchImpl: endpoint.fetch });
+    return sentBody(endpoint) as Record<string, unknown>;
+  };
+
+  it("carries the collector's sanitized ordered entries", async () => {
+    recordOpenRouterGenerations({ invocationId: "impl-1", generationIds: ["gen-a", "gen-b"] });
+    recordOpenRouterGenerations({ invocationId: "review-1", generationIds: ["gen-c"] });
+    const body = await post();
+    expect(body.openrouterGenerations).toEqual([
+      { invocationId: "impl-1", generationIds: ["gen-a", "gen-b"] },
+      { invocationId: "review-1", generationIds: ["gen-c"] },
+    ]);
+  });
+
+  it("omits the key when the collector holds nothing", async () => {
+    const body = await post();
+    expect(body).not.toHaveProperty("openrouterGenerations");
+  });
+
+  it("drops malformed entries rather than failing the callback", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    recordOpenRouterGenerations({ invocationId: "impl-1", generationIds: ["gen-a"] });
+    // A malformed id is rejected whole; the valid entry still ships.
+    recordOpenRouterGenerations({ invocationId: "bad", generationIds: ["not-a-generation"] });
+    const body = await post();
+    expect(body.openrouterGenerations).toEqual([{ invocationId: "impl-1", generationIds: ["gen-a"] }]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("invalid OpenRouter generation"));
   });
 });

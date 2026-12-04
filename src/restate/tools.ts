@@ -1,14 +1,17 @@
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
+import { checkOpenRouterCosts } from "../openrouter-costs.js";
+import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { listParked, unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
-import { STAGE_NAMES } from "../agent-config.js";
+import { AB_TEST_STAGE_NAMES, STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
 import { modelPrices } from "./model-prices.js";
 // The tools service skeleton (AII-710): a tool() wrapper that attaches a zod input
-// schema, the fixed ToolResponse output shape, and the "mcp.type"/"mcp.role" metadata
+// schema, the fixed ToolResponse output shape, and the "mcp.type"/"mcp.role"/"mcp.operation" metadata
 // Restate's admin API surfaces to src/restate/tools-client.ts's discoverTools(). The
 // wrapper is the trust boundary — the role assertion runs inside it, before the handler
 // body, so a caller that reaches a tool any other way (a raw ingress POST, not just
@@ -34,7 +37,7 @@ import {
   type Machine,
 } from "../fly-machines.js";
 import { getDb } from "../dedup.js";
-import { getOrchestratorDefaults, isProjectConfigured } from "../agent-config-store.js";
+import { getOrchestratorDefaults, getProjectStageConfig, listAccountProfiles, isProjectConfigured } from "../agent-config-store.js";
 import { summarizeSetupChecks } from "../setup-checks/index.js";
 import { rowNeedsAttention } from "../setup-checks/recheck.js";
 import { breakersForIssue } from "../dispatch-breaker.js";
@@ -117,8 +120,8 @@ interface ToolOptions<I extends z.ZodType> {
    * so a signed-in admin must not be able to inject one.
    */
   grantOnly?: boolean;
-  /** Declares mutability for wrapper write-audit logging. Defaults preserve the original rule: admin-role tools are writes. */
-  operation?: "read" | "write";
+  /** Declares mutability for wrapper write-audit logging and the published `mcp.operation` metadata. */
+  operation: "read" | "write";
   /**
    * Only a declared write handler sets this — `{ maxAttempts: 1, onMaxAttempts: "kill" }`
    * (AII-717, ADR 025 amendment). An attempt that dies with the orchestrator process is killed
@@ -127,6 +130,9 @@ interface ToolOptions<I extends z.ZodType> {
    * § "Every side effect in a handler goes inside `ctx.run`, and a tool handler never retries").
    */
   retryPolicy?: restate.RetryPolicy;
+  /** Invoker budgets for tools whose single journal step performs a long batch. */
+  inactivityTimeout?: number;
+  abortTimeout?: number;
   /** Extra `key=value` text appended to this tool's write-audit line, for a write whose audit must name its target. */
   auditDetail?: (input: WireInput<I>, response?: ToolResponse) => string;
 }
@@ -151,7 +157,7 @@ export function auditActor(caller: { email: string | null; kind: string }, fallb
 
 /**
  * Wraps `restate.handlers.handler` with a zod input/output serde and the discovery
- * metadata (`mcp.type`, `mcp.role`) tools-client.ts's discoverTools() reads back. The
+ * metadata (`mcp.type`, `mcp.role`, `mcp.operation`) tools-client.ts's discoverTools() reads back. The
  * wire input is `{ caller, args }` — the credential never travels with the request
  * (the ingress journals bodies), only the already-verified `Caller`. A caller must satisfy
  * `role` (equal, or admin) or hold the explicitly requested grant before `handler` runs. A handler
@@ -166,9 +172,8 @@ export function auditActor(caller: { email: string | null; kind: string }, fallb
  * A declared write is audited here — inside the wrapper, not the `/mcp` adapter — so a call
  * that reaches a handler through `POST /api/tools/<name>` or `callToolAsSystem` (AII-712),
  * which never passes through the adapter, is still audited. `WRITE_TOOLS` in `src/mcp.ts`
- * used to be the only place this line was written (AII-713 retired it). Existing
- * `role: "admin"` handlers default to writes for compatibility; privileged reads set
- * `operation: "read"` explicitly.
+ * used to be the only place this line was written (AII-713 retired it). Every handler
+ * states its own `operation`; there is no role-derived default.
  */
 export function tool<I extends z.ZodType>(
   opts: ToolOptions<I>,
@@ -180,12 +185,18 @@ export function tool<I extends z.ZodType>(
       description: opts.description,
       input: serde.zod(wireInput),
       output: serde.zod(ToolResponse),
-      metadata: { "mcp.type": "tool", "mcp.role": opts.role },
+      metadata: {
+        "mcp.type": "tool", "mcp.role": opts.role, "mcp.operation": opts.operation,
+        ...(opts.grant ? { "mcp.grant": opts.grant } : {}),
+        ...(opts.grantOnly ? { "mcp.grantOnly": "true" } : {}),
+      },
       retryPolicy: opts.retryPolicy,
+      inactivityTimeout: opts.inactivityTimeout,
+      abortTimeout: opts.abortTimeout,
     },
     async (ctx: restate.Context, input: WireInput<I>): Promise<ToolResponse> => {
       const name = ctx.request().target.handler;
-      const operation = opts.operation ?? (opts.role === "admin" ? "write" : "read");
+      const operation = opts.operation;
       const audit = (result: "forbidden" | "ok" | "error", response?: ToolResponse): void => {
         if (operation !== "write") return;
         const actor = auditActor(input.caller, "system");
@@ -237,6 +248,7 @@ export const getTenantHealth = tool(
     description: GET_TENANT_HEALTH_DESCRIPTION,
     input: GetTenantHealthArgsSchema,
     role: "user",
+    operation: "read",
   },
   async (ctx): Promise<ToolResponse> => {
     const { mode, source } = getRunnerMode();
@@ -293,7 +305,7 @@ export const GET_RUNNER_MODE_DESCRIPTION =
   "Returns the current global runner mode (default/gha/fly/local/shadow) and whether it came from an env var, database setting, or built-in default.";
 
 export const getRunnerModeTool = tool(
-  { description: GET_RUNNER_MODE_DESCRIPTION, input: z.object({}), role: "user" },
+  { description: GET_RUNNER_MODE_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     const { mode, source } = getRunnerMode();
     return { content: [{ type: "text", text: JSON.stringify({ mode, source }, null, 2) }] };
@@ -304,7 +316,7 @@ export const LIST_PROJECTS_DESCRIPTION =
   "Lists all configured project mappings: team key, repo, execution mode, provider, paused state, and per-project capacity cap.";
 
 export const listProjects = tool(
-  { description: LIST_PROJECTS_DESCRIPTION, input: z.object({}), role: "user" },
+  { description: LIST_PROJECTS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     const mappings = getMappings();
     // Named fields only, deliberately excluding extraEnv — a mapping row carries runner
@@ -357,6 +369,7 @@ export const getProjectBinding = tool(
       team: z.string().optional().describe("Team key of the mapping"),
     }),
     role: "user",
+    operation: "read",
   },
   async (_ctx, input): Promise<ToolResponse> => {
     const mappings = getMappings();
@@ -411,7 +424,7 @@ export const LIST_IN_FLIGHT_JOBS_DESCRIPTION =
   "Lists all currently dispatching or running jobs with their issue identifier, repo, phase, and elapsed seconds since dispatch. A kg-refresh held for a decision is not in flight; it appears in `get_kg_status`.";
 
 export const listInFlightJobs = tool(
-  { description: LIST_IN_FLIGHT_JOBS_DESCRIPTION, input: z.object({}), role: "user" },
+  { description: LIST_IN_FLIGHT_JOBS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     const now = Date.now();
     const result = getInFlightJobs().map((j) => ({
@@ -474,6 +487,7 @@ export const getSessionMachine = tool(
       logLines: z.number().int().min(0).max(MAX_MACHINE_LOG_LINES).optional(),
     }),
     role: "user",
+    operation: "read",
   },
   async (_ctx, input): Promise<ToolResponse> => {
     const { issueIdentifier, machineId: machineIdArg } = input.args;
@@ -595,6 +609,7 @@ export const listSessionMachines = tool(
     description: LIST_SESSION_MACHINES_DESCRIPTION,
     input: z.object({ limit: z.number().int().min(1).max(50).optional() }),
     role: "user",
+    operation: "read",
   },
   async (_ctx, input): Promise<ToolResponse> => {
     const limit = input.args.limit ?? 10;
@@ -635,6 +650,7 @@ export const getIssueDispatchStatus = tool(
     description: GET_ISSUE_DISPATCH_STATUS_DESCRIPTION,
     input: z.object({ identifier: z.string().optional() }),
     role: "user",
+    operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const identifier = input.args.identifier;
@@ -714,13 +730,14 @@ export const getIssueDispatchStatus = tool(
 );
 
 export const GET_ISSUE_REPORT_CARD_DESCRIPTION =
-  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Use this to understand the full history and outcome of an issue.";
+  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Each run adds `abTest: { stage, row, reason? } | null` from its stored dispatch record (null with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
 
 export const getIssueReportCardTool = tool(
   {
     description: GET_ISSUE_REPORT_CARD_DESCRIPTION,
     input: z.object({ issue: z.string().optional() }),
     role: "user",
+    operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const issue = input.args.issue;
@@ -736,7 +753,7 @@ export const getIssueReportCardTool = tool(
 );
 
 export const GET_FLEET_REPORT_DESCRIPTION =
-  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project with issue counts and moved issues excluded from implementation outcome and cost comparisons, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. Optional `days` parameter (default 30) controls the look-back window.";
+  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning or implementation) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. Optional `days` parameter (default 30) controls the look-back window.";
 
 export const GetFleetReportArgsSchema = z.object({ days: z.number().optional() });
 
@@ -745,6 +762,7 @@ export const getFleetReportTool = tool(
     description: GET_FLEET_REPORT_DESCRIPTION,
     input: GetFleetReportArgsSchema,
     role: "user",
+    operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const days = typeof input.args.days === "number" ? input.args.days : undefined;
@@ -754,11 +772,38 @@ export const getFleetReportTool = tool(
   },
 );
 
+let openRouterCostCredentials: ModelCredentialDeps | null = null;
+let openRouterCostFetch: typeof fetch | undefined;
+
+export function setOpenRouterCostCredentialDeps(deps: ModelCredentialDeps | null, fetchImpl?: typeof fetch): void {
+  openRouterCostCredentials = deps;
+  openRouterCostFetch = fetchImpl;
+}
+
+export const checkOpenRouterCostsTool = tool(
+  {
+    description: "Operator-only: compare a dispatch's stored invocation costs with OpenRouter generation total_cost in USD. Checks at most 200 ids; differences are OpenRouter minus stored.",
+    input: z.object({ dispatchId: z.string().min(1).max(200) }).strict(),
+    role: "admin",
+    operation: "read",
+    // Keep the secret-bearing HTTP batch in one step without default invoker interruption.
+    inactivityTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS,
+    abortTimeout: OPENROUTER_COST_TOOL_TIMEOUT_MS + 5 * 60_000,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const result = await ctx.run("check-openrouter-costs", () => checkOpenRouterCosts(
+      input.args.dispatchId, () => openRouterCostCredentials ?? modelAdminDeps().agentConfig.credentials, openRouterCostFetch,
+    ), { maxRetryAttempts: 1 });
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  },
+);
+
 export const getReviewerScorecardTool = tool(
   {
     description: "Counts findings per source over a first-seen look-back window (days default 30), optionally filtered by repo. Returns total, fixed (explicit disposition), rejected, deferred, ignored (open on a merged PR or resolved without fixed evidence), and rejectedRate (rejected / total). Active open findings count only in total. No paging.",
     input: z.object({ days: z.number().finite().nonnegative().optional(), repo: z.string().optional() }),
     role: "user",
+    operation: "read",
   },
   async (_ctx, input): Promise<ToolResponse> => ({
     content: [{ type: "text", text: JSON.stringify(getReviewerScorecard(input.args), null, 2) }],
@@ -838,7 +883,7 @@ export const GET_DEPLOY_POSTURE_DESCRIPTION =
 export const GetDeployPostureArgsSchema = z.object({});
 
 export const getDeployPostureTool = tool(
-  { description: GET_DEPLOY_POSTURE_DESCRIPTION, input: GetDeployPostureArgsSchema, role: "user" },
+  { description: GET_DEPLOY_POSTURE_DESCRIPTION, input: GetDeployPostureArgsSchema, role: "user", operation: "read" },
   async (ctx): Promise<ToolResponse> => {
     // No defaultImage passed: getDeployPosture's own fallback re-derives it from
     // process.env the same way config.sessionImage was computed at boot (AII-711) — a
@@ -901,17 +946,17 @@ let kgRefreshToolDeps: KgRefreshToolDeps | null = null;
 
 /**
  * Dependencies for `set_kg_graph_source` (AII-1974), bound in src/index.ts. Unlike the
- * refresh handlers above these are present even when no KG source repo is configured: a
- * base-only image still switches between its (absent) sidecar graph and Stardog.
+ * refresh handlers above these are present even when no KG source repo is configured: the
+ * Stardog image starts its sidecar through the switch.
  */
 export interface KgGraphSourceToolDeps {
   /** The Stardog client's one real query. Each try is billed; the Restate step repeats it. */
   countTriples(): Promise<number>;
-  /** Writes the `kg_graph_source` row. Called inside a journaled step. */
+  /** Writes the `kg_graph_source` row. Called inside a journaled step; the row no longer selects serving behavior. */
   saveGraphSource(source: KgGraphSource): void;
   /** Restarts the sidecar (starting it if it did not start at boot) and ensures a probed provider exists. */
   restartSidecar(): Promise<void>;
-  /** False when the image carries the `/app/kg/.base-only` marker, so there is no sidecar graph. */
+  /** True unless the image carries the `/app/kg/.base-only` marker. The image is the only source selector. */
   sidecarGraphPresent(): boolean;
   /** True when the image includes query code with a Stardog store. */
   stardogQueryCodePresent(): boolean;
@@ -991,6 +1036,7 @@ export const decideKgRefreshTool = tool(
       triggerId: z.string().min(1).optional().describe("The trigger id of the hold being decided, as get_kg_status shows it. Omit to decide the current hold."),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1069,7 +1115,7 @@ function kgStageFromLastRefresh(last: KgRefreshStatus["lastRefresh"]): KgRefresh
 }
 
 export const getKgStatusTool = tool(
-  { description: GET_KG_STATUS_DESCRIPTION, input: z.object({}), role: "user" },
+  { description: GET_KG_STATUS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
   async (ctx): Promise<ToolResponse> => {
     const toolDeps = kgRefreshToolDeps;
     if (!toolDeps) {
@@ -1325,7 +1371,7 @@ const KG_TOOL_DESCRIPTIONS: Record<string, string> = {
  */
 function kgTool(name: string) {
   return tool(
-    { description: KG_TOOL_DESCRIPTIONS[name] ?? name, input: z.record(z.string(), z.unknown()), role: "user" },
+    { description: KG_TOOL_DESCRIPTIONS[name] ?? name, input: z.record(z.string(), z.unknown()), role: "user", operation: "read" },
     async (_ctx, input): Promise<ToolResponse> => {
       const provider = getKgMemoryProvider();
       if (!provider) {
@@ -1415,6 +1461,7 @@ export const triggerKgRefreshTool = tool(
       ),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1493,6 +1540,7 @@ export const setRunnerModeTool = tool(
       ),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1522,6 +1570,7 @@ export const setFlyMachineProfileTool = tool(
       idleTimeoutMs: z.number().optional().describe("Idle timeout in ms: at least 60000"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1559,6 +1608,7 @@ export const setRunProfileTool = tool(
       patch: z.record(z.string(), z.unknown()).describe("Fields to merge, e.g. { jobTimeoutMinutes } for github-actions"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1579,6 +1629,7 @@ export const setRunnerBackendTool = tool(
       patch: z.record(z.string(), z.unknown()).describe("Fields to merge, e.g. { app, region } for fly-machines"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1601,6 +1652,7 @@ export const getRunnerBackendTool = tool(
     description: GET_RUNNER_BACKEND_DESCRIPTION,
     input: z.object({ backend: z.string().describe("The backend to read: fly-machines or github-actions") }),
     role: "user",
+    operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -1624,6 +1676,7 @@ export const setPipelineScheduleTool = tool(
       patch: z.record(z.string(), z.unknown()).describe("Fields to merge: { enabled?: boolean, time?: \"HH:MM\", zone?: IANA zone }"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1648,6 +1701,7 @@ export const getPipelineScheduleTool = tool(
     description: GET_PIPELINE_SCHEDULE_DESCRIPTION,
     input: z.object({ pipeline: z.string().describe("The scheduled pipeline, e.g. kg-refresh") }),
     role: "user",
+    operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { pipeline } = input.args;
@@ -1667,6 +1721,7 @@ export const importEnvironmentCredentialTool = tool(
     description: "Import the orchestrator environment credential into an account profile without changing stage defaults (admin role).",
     input: z.object({}),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx): Promise<ToolResponse> => {
@@ -1694,6 +1749,7 @@ export const pauseProjectTool = tool(
       paused: z.boolean().optional().describe("Whether dispatch for this project should be paused"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1809,9 +1865,35 @@ export const addModelAccountTool = tool(
   },
 );
 
+export const getProjectStageSettingsTool = tool(
+  {
+    description: "Read stored project stage settings and safe model account profiles, without resolving defaults.",
+    input: z.object({ teamKey: z.string() }).strict(),
+    role: "admin",
+    operation: "read",
+  },
+  async (_ctx, input): Promise<ToolResponse> => {
+    const result = (() => {
+      const { teamKey } = input.args;
+      if (!Object.hasOwn(getMappings(), teamKey)) return null;
+      const stored = getProjectStageConfig(teamKey);
+      return {
+        teamKey,
+        agentMode: stored?.config.mode ?? "legacy",
+        revision: stored?.revision ?? null,
+        ...(stored?.config.stages === undefined ? {} : { stages: stored.config.stages }),
+        accounts: listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) =>
+          ({ profileId, agent, provider, authMode, status })),
+      };
+    })();
+    if (!result) return toolError("mapping-not-found");
+    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  },
+);
+
 export const setProjectStageTool = tool(
   {
-    description: "Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks.",
+    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages, and a project may have only one stage under test.`,
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",
@@ -1883,6 +1965,7 @@ export const addProjectTool = tool(
     description: ADD_PROJECT_DESCRIPTION,
     input: addProjectArgsSchema,
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1907,6 +1990,7 @@ export const triggerWorkflowSyncTool = tool(
       teamKey: z.string().optional().describe("Team key of the mapping"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1930,6 +2014,7 @@ export const clearDispatchDedupTool = tool(
       issueId: z.string().optional().describe("The tracker issue id (not the human identifier) of the dedup entry"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1956,7 +2041,7 @@ export const LIST_DISPATCH_RESERVATIONS_DESCRIPTION =
   "Lists every held (unreleased) dispatch reservation: dispatch id, team, issue identifier, phase, backend, lifecycle owner, age in seconds, and the status and conclusion of its job row (null when none). These are the rows a self-deploy drain waits on. Pair with release_dispatch_reservation to free a stuck one.";
 
 export const listDispatchReservationsTool = tool(
-  { description: LIST_DISPATCH_RESERVATIONS_DESCRIPTION, input: z.object({}), role: "user" },
+  { description: LIST_DISPATCH_RESERVATIONS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     const result = listHeldReservations().map(({ ageMs, ...rest }) => ({ ...rest, ageSeconds: Math.round(ageMs / 1000) }));
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
@@ -1974,6 +2059,7 @@ export const releaseDispatchReservationTool = tool(
       force: z.boolean().optional().describe("Release without confirming the run ended"),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => {
       const id = typeof input.args.dispatchId === "string" ? input.args.dispatchId : "";
@@ -2009,6 +2095,7 @@ export const unparkIssueTool = tool(
       phase: z.string().optional(),
     }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input, response) => {
       const issueId = response && !response.isError ? JSON.parse(response.content[0].text).issueId : "none";
@@ -2037,11 +2124,11 @@ export const STARDOG_TEST_MAX_RETRY_DURATION_MS = 6 * 60_000;
 export const STARDOG_TEST_PAUSE_MS = 15_000;
 
 export const SET_KG_GRAPH_SOURCE_DESCRIPTION =
-  "Switch which graph answers the kg_* tools (admin role). The switch holds the KG refresh lock for its whole test, save and restart: a refresh or another switch already holding it answers refresh-in-flight or switch-in-flight without waiting. `stardog_run` first sends one real COUNT query with the stored Stardog values, retrying for up to 6 minutes so a sleeping endpoint can wake; only when it passes are the source saved and the sidecar restarted. A failed test changes nothing and returns { switched: false, error }. `sidecar` saves and restarts with no test. There is nothing to undo.";
+  "Switch which graph answers the kg_* tools (admin role). The image decides the graph source: `stardog_run` on an image with a local graph is refused with `local-graph-image` after the lock answer and before any values check, query, save or restart, and `sidecar` on the Stardog image is refused with `no-sidecar-graph`. The switch holds the KG refresh lock for its whole test, save and restart: a refresh or another switch already holding it answers refresh-in-flight or switch-in-flight without waiting. On the Stardog image `stardog_run` first sends one real COUNT query with the stored Stardog values, retrying for up to 6 minutes so a sleeping endpoint can wake; only when it passes are the source saved and the sidecar restarted. A failed test changes nothing and returns { switched: false, error }. `sidecar` saves and restarts with no test. There is nothing to undo.";
 
 /**
- * The source answering `kg_*` right now: `isRemoteKgStore()`, so a base-only image with an
- * unset row logs Stardog as the previous source. The raw row would say sidecar there.
+ * The source answering `kg_*` right now: `isRemoteKgStore()`, the image marker. The stored
+ * row does not select it and is only kept as a record of the last write.
  */
 function effectiveKgGraphSource(deps: KgGraphSourceToolDeps): KgGraphSource {
   return (deps.effectiveSource ?? (() => (isRemoteKgStore() ? "stardog_run" : "sidecar")))();
@@ -2062,6 +2149,7 @@ export const setKgBaseSettingsTool = tool(
     description: "Store the base-mode KG code repository and graph label. Null or empty clears a value; omitted fields stay unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.",
     input: z.object({ codeRepo: z.string().nullable().optional(), graphLabel: z.string().nullable().optional() }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -2093,6 +2181,7 @@ export const setKgGraphSourceTool = tool(
     description: SET_KG_GRAPH_SOURCE_DESCRIPTION,
     input: z.object({ source: z.enum(["sidecar", "stardog_run"]) }),
     role: "admin",
+    operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `source=${input.args.source}`,
   },
@@ -2119,11 +2208,14 @@ export const setKgGraphSourceTool = tool(
 
     let suspended = false;
     try {
-      if (to === "sidecar" && !deps.sidecarGraphPresent()) return await failLogged("no-sidecar-graph");
+      // The image decides the source. A local graph is the only source there, so refuse Stardog
+      // before the values check or the billed test query: no query, save or restart happens.
+      if (to === "stardog_run" && deps.sidecarGraphPresent()) return await failLogged("local-graph-image", "This image has a local graph. The local graph is the only graph source on this image.");
+      if (to === "sidecar" && !deps.sidecarGraphPresent()) return await failLogged("no-sidecar-graph", "This image has no local graph. Stardog is the only graph source on this image.");
 
       let triples: number | undefined;
       if (to === "stardog_run") {
-        if (!deps.stardogQueryCodePresent()) return await failLogged("no-stardog-query-code", "The query code in this image has no Stardog store. Update the KG repo from the base KG repo, then deploy again.");
+        if (!deps.stardogQueryCodePresent()) return await failLogged("no-stardog-query-code", "The query code in this image has no Stardog store. Deploy an orchestrator image built from a newer base KG repository.");
         const values = getStardogValues();
         if (!values.db || !values.namespace || !values.tokenSet) return await failLogged("stardog-values-missing", "Enter Database, Namespace and the token, then save.");
         try {
@@ -2185,6 +2277,7 @@ export const orchestratorTools = restate.service({
     get_issue_dispatch_status: getIssueDispatchStatus,
     get_issue_report_card: getIssueReportCardTool,
     get_fleet_report: getFleetReportTool,
+    check_openrouter_costs: checkOpenRouterCostsTool,
     get_reviewer_scorecard: getReviewerScorecardTool,
     get_deploy_posture: getDeployPostureTool,
     get_kg_status: getKgStatusTool,
@@ -2216,6 +2309,7 @@ export const orchestratorTools = restate.service({
     start_deploy: startDeployTool,
     add_project: addProjectTool,
     add_model_account: addModelAccountTool,
+    get_project_stage_settings: getProjectStageSettingsTool,
     set_project_stage: setProjectStageTool,
     set_project_agent_mode: setProjectAgentModeTool,
     set_project_execution_mode: setProjectExecutionModeTool,

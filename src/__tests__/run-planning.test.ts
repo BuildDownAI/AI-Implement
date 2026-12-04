@@ -3,7 +3,7 @@ import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { collectedInvocations, collectedPushedCommits, recordInvocation, recordPushedCommits } from "../pipeline/job-accounting.js";
+import { collectedInvocations, collectedOpenRouterGenerations, collectedPushedCommits, recordInvocation, recordOpenRouterGenerations, recordPushedCommits } from "../pipeline/job-accounting.js";
 import { runPlanning, runPlanningLocally } from "../run-planning.js";
 import { encodeRunConfig, encodeTrustedRunConfig, type ResolvedAgentSnapshotV1, type RunConfigV1 } from "../run-config.js";
 import type { ReferenceRepo, ReferenceRepoResult } from "../reference-repos.js";
@@ -136,15 +136,16 @@ describe("runPlanning", () => {
   it("starts with no invocations or pushed SHAs left by an earlier run in the process (AII-1566)", async () => {
     recordInvocation({ attribution: { invocationId: "stale" } as never, cacheReadTokens: null, cacheCreationTokens: null, attempts: 1 });
     recordPushedCommits(["a".repeat(40)]);
-    let seen: { invocations: number; shas: readonly string[] | null } | null = null;
+    recordOpenRouterGenerations({ invocationId: "stale", generationIds: ["gen-stale"] });
+    let seen: { invocations: number; shas: readonly string[] | null; generations: number } | null = null;
     await runPlanning({
       workspaceDir: ws,
       executor: () => {
-        seen = { invocations: collectedInvocations().length, shas: collectedPushedCommits() };
+        seen = { invocations: collectedInvocations().length, shas: collectedPushedCommits(), generations: collectedOpenRouterGenerations().length };
         return { status: 0, stdout: "", stderr: "" };
       },
     });
-    expect(seen).toEqual({ invocations: 0, shas: null });
+    expect(seen).toEqual({ invocations: 0, shas: null, generations: 0 });
   });
 
   it("uses built-in prompt when PLANNING.md is absent", async () => {

@@ -220,11 +220,19 @@ describe("every declared write handler wraps its side effect in ctx.run under a 
   const handlerEntries = extractHandlerEntries(TOOLS_SOURCE);
   const writeEntries = handlerEntries.filter(({ identifier }) => {
     const block = definitionBlockFor(identifier, TOOLS_SOURCE);
-    return /role:\s*"admin"/.test(block) && !/operation:\s*"read"/.test(block);
+    return /operation:\s*"write"/.test(block);
   });
   const adminReadEntries = handlerEntries.filter(({ identifier }) => {
     const block = definitionBlockFor(identifier, TOOLS_SOURCE);
     return /role:\s*"admin"/.test(block) && /operation:\s*"read"/.test(block);
+  });
+
+  it("no role: \"user\" declaration states operation: \"write\"", () => {
+    const userWrites = handlerEntries.filter(({ identifier }) => {
+      const block = definitionBlockFor(identifier, TOOLS_SOURCE);
+      return /role:\s*"user"/.test(block) && /operation:\s*"write"/.test(block);
+    });
+    expect(userWrites).toEqual([]);
   });
 
   it("found the twenty-two documented write handlers as role: \"admin\" (not zero, not accidentally all of them)", () => {
@@ -243,11 +251,12 @@ describe("every declared write handler wraps its side effect in ctx.run under a 
   );
 
   it("the admin reads are explicitly marked read-only and declare no retryPolicy", () => {
-    expect(adminReadEntries.map((e) => e.toolName).sort()).toEqual(["get_fly_setup", "get_review_fix_activity", "get_review_fix_attempt"]);
+    expect(adminReadEntries.map((e) => e.toolName).sort()).toEqual(["check_openrouter_costs", "get_fly_setup", "get_project_stage_settings", "get_review_fix_activity", "get_review_fix_attempt"]);
     for (const { identifier } of adminReadEntries) {
       const block = definitionBlockFor(identifier, TOOLS_SOURCE);
       expect(block).toContain('operation: "read"');
-      expect(block).not.toContain("ctx.run(");
+      if (identifier === "checkOpenRouterCostsTool") expect(block).toContain("ctx.run(");
+      else expect(block).not.toContain("ctx.run(");
       expect(block).not.toMatch(/retryPolicy\s*:/);
     }
   });

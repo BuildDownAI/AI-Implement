@@ -4,6 +4,7 @@
 //
 // The credential never enters the request to the ingress: only the already-verified Caller
 // does, because the ingress journals request bodies (the trust boundary named in AII-710).
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import type { AccessRole } from "../access-entries.js";
 import type { Caller } from "../mcp-identity.js";
 import { systemCaller } from "../mcp-identity.js";
@@ -18,11 +19,17 @@ const DISCOVER_TOOLS_TIMEOUT_MS = 5_000;
 /** Tool ingress bound (AII-728): a hung ingress must not hang a tools/call caller forever. */
 export const CALL_TOOL_TIMEOUT_MS = 60_000;
 
+/** How long a non-empty discovery result answers `toolOperation` before it is read again. */
+const TOOL_OPERATION_CACHE_MS = 60_000;
+
 export interface DiscoveredTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
   role: AccessRole;
+  operation?: "read" | "write";
+  grant?: Caller["grants"][number];
+  grantOnly?: boolean;
 }
 
 /** Shape of the fields this module reads from the admin API's GET /services/<name> response. */
@@ -46,7 +53,10 @@ export interface DiscoverToolsDeps {
 /**
  * Reads the admin API for the orchestratorTools service and returns one entry per handler
  * carrying the "mcp.type" metadata key — the discovery contract src/restate/tools.ts's
- * tool() wrapper writes. `inputSchema` is projected back to the handler's own `args` shape:
+ * tool() wrapper writes. `operation` comes from "mcp.operation" and stays undefined when the
+ * key is missing or outside `read`/`write`: while a new deployment waits for registration,
+ * Restate serves the old deployment's metadata, so dropping such a handler would empty
+ * `tools/list`. `inputSchema` is projected back to the handler's own `args` shape:
  * the wire schema is `{ caller, args }` (tools.ts), but a caller of tools/list should see
  * only the tool's own arguments, matching what the pre-migration DIAG_TOOLS literal showed.
  * A connection failure, a non-2xx response, or an unparsable body all degrade to an empty
@@ -79,6 +89,8 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
     if (handler.metadata?.["mcp.type"] !== "tool") continue;
     const role = handler.metadata["mcp.role"];
     if (role !== "user" && role !== "admin") continue;
+    const rawOperation = handler.metadata["mcp.operation"];
+    const operation = rawOperation === "read" || rawOperation === "write" ? rawOperation : undefined;
     const args = handler.input_json_schema?.properties?.args;
     const inputSchema =
       typeof args === "object" && args !== null
@@ -89,6 +101,9 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
       description: handler.documentation ?? "",
       inputSchema,
       role,
+      operation,
+      ...(handler.metadata["mcp.grant"] ? { grant: handler.metadata["mcp.grant"] as Caller["grants"][number] } : {}),
+      ...(handler.metadata["mcp.grantOnly"] === "true" ? { grantOnly: true } : {}),
     });
   }
   return tools;
@@ -101,6 +116,46 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
  */
 export async function toolCatalog(deps: DiscoverToolsDeps = {}): Promise<DiscoveredTool[]> {
   return discoverTools(deps);
+}
+
+interface ToolOperationCacheEntry {
+  expiresAt: number;
+  tools: DiscoveredTool[];
+}
+
+// Keyed by admin base URL: the sidecar is a fixed constant in production, but tests and a
+// future second deployment must not share one URL's discovery with another's.
+const toolOperationCache = new Map<string, ToolOperationCacheEntry>();
+
+/** Clears the `toolOperation` cache; tests use it so one scenario's URL/clock never leaks into the next. */
+export function resetToolOperationCache(): void {
+  toolOperationCache.clear();
+}
+
+/**
+ * Returns the operation a handler publishes via `mcp.operation`, or `undefined` when the
+ * handler is not known, publishes no operation, or discovery fails. Both doors decide whether
+ * a caller-supplied idempotency key applies from this answer, so neither keeps a tool list.
+ * Only a non-empty discovery result is cached, for `TOOL_OPERATION_CACHE_MS`, keyed by the
+ * admin base URL; an empty or failed result is retried on the next call. `now` is injectable so
+ * tests exercise the window without a real clock.
+ */
+export async function toolOperation(
+  name: string,
+  deps: DiscoverToolsDeps & { now?: () => number } = {},
+): Promise<"read" | "write" | undefined> {
+  const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
+  const now = deps.now ?? Date.now;
+  const cached = toolOperationCache.get(adminBaseUrl);
+  let tools: DiscoveredTool[];
+  if (cached && now() < cached.expiresAt) {
+    tools = cached.tools;
+  } else {
+    tools = await discoverTools(deps);
+    if (tools.length === 0) return undefined;
+    toolOperationCache.set(adminBaseUrl, { tools, expiresAt: now() + TOOL_OPERATION_CACHE_MS });
+  }
+  return tools.find((tool) => tool.name === name)?.operation;
 }
 
 /**
@@ -181,7 +236,7 @@ export async function callTool(
         ...(deps.idempotencyKey ? { "idempotency-key": deps.idempotencyKey } : {}),
       },
       body: JSON.stringify({ caller, args }),
-      signal: AbortSignal.timeout(CALL_TOOL_TIMEOUT_MS),
+      signal: AbortSignal.timeout(name === "check_openrouter_costs" ? OPENROUTER_COST_TOOL_TIMEOUT_MS : CALL_TOOL_TIMEOUT_MS),
     });
   } catch {
     return { status: "unavailable" };
@@ -215,4 +270,10 @@ export async function callToolAsSystem(
   deps: CallToolDeps = {},
 ): Promise<CallToolResult> {
   return callTool(name, args, systemCaller(), deps);
+}
+
+/** Discovery mirrors the handler wrapper; the handler still enforces admission. */
+export function toolAllowsCaller(tool: DiscoveredTool, caller: Caller): boolean {
+  const granted = tool.grant !== undefined && caller.grants.includes(tool.grant);
+  return tool.grantOnly ? granted : granted || caller.role === "admin" || caller.role === tool.role;
 }

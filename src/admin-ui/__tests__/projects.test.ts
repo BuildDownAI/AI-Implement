@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { projectsHtml, projectsScript } from "../pages/projects.js";
+import { AB_TEST_STAGE_NAMES } from "../../agent-config.js";
 import { componentsCss } from "../components.js";
 import type { RepoMapping } from "../../config.js";
 import { makeMapping } from "../../__tests__/helpers/builders.js";
@@ -738,7 +739,7 @@ describe("projects page agents tab", () => {
       const method = init?.method ?? "GET";
       calls.push({ url, method, body: init?.body ? JSON.parse(init.body) : undefined });
       if (url === "/api/mappings/AII/agent-config" && method === "GET") {
-        return { ok: true, status: 200, json: async () => ({ projectKey: "AII", enabled: false, mode: "legacy", stages: {}, ...opts.stored }) };
+        return { ok: true, status: 200, json: async () => ({ projectKey: "AII", enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES, ...opts.stored }) };
       }
       if (url === "/api/agent-defaults") return { ok: true, status: 200, json: async () => opts.defaults ?? defaults };
       if (url === "/api/model-accounts") return { ok: true, status: 200, json: async () => ({ accounts: opts.accounts ?? [account()] }) };
@@ -781,24 +782,36 @@ describe("projects page agents tab", () => {
     const stored: Mapping = { mode, stages: {} };
     const m = mountAgents({ stored });
     await open(m);
-    const checkbox = () => m.doc.querySelector<HTMLInputElement>("#md-agents-ab-test")!;
-    expect(m.doc.querySelectorAll("#md-agents-ab-test")).toHaveLength(1);
-    expect(checkbox().closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
-    expect(checkbox().parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.");
-    expect(checkbox().checked).toBe(false);
+    const checkbox = (stage: string) => m.doc.querySelector<HTMLInputElement>(`[data-ag-ab-test][data-stage="${stage}"]`)!;
+    expect(m.doc.querySelectorAll("[data-ag-ab-test]")).toHaveLength(2);
+    expect(checkbox("implementation").closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
+    expect(checkbox("planning").closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
+    expect(checkbox("implementation").parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.");
+    expect(checkbox("implementation").checked).toBe(false);
+    expect(checkbox("planning").checked).toBe(false);
     expect(m.doc.getElementById("md-agents-save")!.textContent).toBe("Save agent settings");
-    for (const value of [true, false]) {
-      checkbox().checked = value;
-      fire(m.doc, checkbox());
-      // A normal stage rerender must retain the checkbox draft.
-      fire(m.doc, field(m.doc, "mode", "review", "model"));
-      expect(checkbox().checked).toBe(value);
-      stored.stages = { implementation: { abTest: value } };
-      await m.win.saveAgentConfig();
-      expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: value } } });
-      await open(m);
-      expect(checkbox().checked).toBe(value);
-    }
+    checkbox("implementation").checked = true;
+    fire(m.doc, checkbox("implementation"));
+    expect(checkbox("planning").disabled).toBe(true);
+    expect(m.doc.querySelector('[data-ag-ab-test-hint="planning"]')!.textContent).toContain("implementation");
+    stored.stages = { implementation: { abTest: true } };
+    await m.win.saveAgentConfig();
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: true } } });
+    await open(m);
+    expect(checkbox("implementation").checked).toBe(true);
+    expect(checkbox("planning").disabled).toBe(true);
+    checkbox("implementation").checked = false;
+    fire(m.doc, checkbox("implementation"));
+    expect(checkbox("planning").disabled).toBe(false);
+    checkbox("planning").checked = true;
+    fire(m.doc, checkbox("planning"));
+    expect(checkbox("implementation").disabled).toBe(true);
+    stored.stages = { implementation: { abTest: false }, planning: { abTest: true } };
+    await m.win.saveAgentConfig();
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: false }, planning: { abTest: true } } });
+    await open(m);
+    expect(checkbox("planning").checked).toBe(true);
+    expect(checkbox("implementation").disabled).toBe(true);
   });
 
   const claudeAccount = (overrides: Mapping = {}) => account({
@@ -933,13 +946,14 @@ describe("projects page agents tab", () => {
     expect(puts(m)[0].body).toEqual({ stages: { review: { fallbackModel: null } } });
   });
 
-  it("shows the fallback account row only on implementation, below fallback model", async () => {
+  it("shows the fallback account row on implementation and planning, below fallback model", async () => {
     const fallback = account({ profileId: "acct-fallback", identity: "Fallback <img src=x onerror=alert(1)>" });
     const m = mountAgents({ accounts: [account(), fallback] });
     await open(m);
-    for (const stage of ["planning", "review"]) {
+    for (const stage of ["review"]) {
       expect(field(m.doc, "mode", stage, "fallbackAccountProfileId")).toBeNull();
     }
+    expect(field(m.doc, "mode", "planning", "fallbackAccountProfileId")).not.toBeNull();
     const implementation = m.doc.querySelector<HTMLElement>('[data-ag-mode][data-stage="implementation"][data-field="fallbackAccountProfileId"]')!;
     const fallbackModel = m.doc.querySelector<HTMLElement>('[data-ag-mode][data-stage="implementation"][data-field="fallbackModel"]')!;
     expect(implementation.closest("div")!.previousElementSibling).toBe(fallbackModel.closest("div"));
@@ -993,6 +1007,29 @@ describe("projects page agents tab", () => {
     fire(m.doc, mode);
     await m.win.saveAgentConfig();
     expect(puts(m)[0].body).toEqual({ stages: { implementation: { fallbackAccountProfileId: null } } });
+  });
+
+  it("stores a planning fallback account and A/B test with Save agent settings", async () => {
+    const fallback = account({ profileId: "claude-fallback", identity: "Claude fallback", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" });
+    const m = mountAgents({ accounts: [account(), fallback], stored: { stages: { planning: { abTest: true } } } });
+    await open(m);
+    expect(m.doc.querySelector<HTMLInputElement>("#md-agents-ab-test-planning")!.checked).toBe(true);
+    const mode = field(m.doc, "mode", "planning", "fallbackAccountProfileId");
+    mode.value = "override";
+    fire(m.doc, mode);
+    const select = field(m.doc, "value", "planning", "fallbackAccountProfileId");
+    select.value = "claude-fallback";
+    fire(m.doc, select);
+    const fallbackMode = field(m.doc, "mode", "planning", "fallbackModel");
+    fallbackMode.value = "override";
+    fire(m.doc, fallbackMode);
+    const fallbackModel = field(m.doc, "value", "planning", "fallbackModel");
+    fallbackModel.value = "planning-fallback-model";
+    fallbackModel.dispatchEvent(new m.doc.defaultView!.Event("input", { bubbles: true }));
+    await m.win.saveAgentConfig();
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { planning: {
+      fallbackModel: "planning-fallback-model", fallbackAccountProfileId: "claude-fallback",
+    } } });
   });
 
   it("saves only the trimmed fallback override and retains refused drafts safely", async () => {

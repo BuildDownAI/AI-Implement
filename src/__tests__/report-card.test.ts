@@ -36,6 +36,7 @@ beforeEach(async () => {
 // ---- Helpers ----
 
 function insertDispatch(opts: {
+  teamKey?: string;
   issueId?: string;
   issueIdentifier?: string;
   repo?: string;
@@ -51,10 +52,11 @@ function insertDispatch(opts: {
   const result = db
     .prepare(
       `INSERT INTO dispatch_log
-         (issue_id, issue_identifier, repo, dispatched_at, phase, status, conclusion, pr_url, dispatch_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (team_key, issue_id, issue_identifier, repo, dispatched_at, phase, status, conclusion, pr_url, dispatch_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
+      opts.teamKey ?? "project",
       opts.issueId ?? "issue-default",
       opts.issueIdentifier ?? null,
       opts.repo ?? null,
@@ -102,6 +104,33 @@ function insertSubStep(
 // ---- getIssueReportCard tests ----
 
 describe("getIssueReportCard", () => {
+  it("reads each dispatch's A/B row and actual stage invocations", () => {
+    const db = dedup.getDb();
+    for (const [i, dispatchId] of ["ab", "fallback", "missing", undefined].entries()) {
+      insertDispatch({ issueIdentifier: "AII-AB", dispatchId, dispatchedAt: 100 + i });
+    }
+    storeSnapshot("ab", "frozen", false, { row: "second", issueId: "issue" });
+    storeSnapshot("fallback", "frozen", false, { row: "first", issueId: "issue", reason: "no-second-row" });
+    const insert = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at)
+      VALUES (?, ?, ?, 'test', 1, 'codex', ?, ?, 'test', 'succeeded', 1)`);
+    insert.run("planning", "ab", "planning", "openai", "planner");
+    insert.run("primary", "ab", "implementation", "openai", "primary");
+    insert.run("fallback", "ab", "implementation", "openrouter", "fallback");
+    insert.run("other", "fallback", "review", "openai", "reviewer");
+    const runs = rc.getIssueReportCard("AII-AB")!.runs;
+    expect(runs.map(run => run.abTest)).toEqual([
+      { stage: "implementation", row: "second" },
+      { stage: "implementation", row: "first", reason: "no-second-row" }, null, null,
+    ]);
+    expect(runs.map(run => run.invocations)).toEqual([
+      [{ stage: "planning", provider: "openai", model: "planner" },
+        { stage: "implementation", provider: "openai", model: "primary" },
+        { stage: "implementation", provider: "openrouter", model: "fallback" }],
+      [{ stage: "review", provider: "openai", model: "reviewer" }], [], [],
+    ]);
+  });
+
   it("keeps reported totals separate from estimates across dispatches without storing estimates", () => {
     const prices: ModelPrice[] = JSON.parse(readFileSync(new URL("./fixtures/contracts/model-prices/several-models.json", import.meta.url), "utf8")).response.body.prices;
     const first = insertDispatch({ issueIdentifier: "AII-EST", dispatchId: "estimate-first" });
@@ -1116,9 +1145,9 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number }, provider = "openai", fallbackModel?: string) {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" }, provider = "openai", fallbackModel?: string, projectKey = "project") {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
-    agent: "codex", provider, model: stage === "implementation" ? model : stage,
+    agent: "codex", provider, model: stage === (abTest?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
   }]));
   const sources = Object.fromEntries(Object.entries(stages).map(([stage, selection]) =>
@@ -1129,8 +1158,8 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
   const revision = { configRevisionId: "revision", revision: 1 };
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
-    VALUES (?, ?, 'project', ?, ?, ?, 1)`).run(dispatchId, dispatchId,
-      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { implementation: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
+    VALUES (?, ?, ?, ?, ?, ?, 1)`).run(dispatchId, dispatchId, projectKey,
+      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { [abTest.stage ?? "implementation"]: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
 
@@ -1317,6 +1346,194 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("includes PR-scoped review-fix outcomes without implementation A/B metadata", async () => {
+    const admission = await import("../dispatch-admission.js");
+    const links = await import("../pr-links.js");
+    const db = dedup.getDb();
+    const plan = insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "tracker-id" });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "tracker-id", stage: "planning" });
+    db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(plan);
+    for (const [n, linked] of [[1, true], [2, true], [3, false]] as const) {
+      const dispatchId = `attempt-${n}`;
+      links.linkPullRequest({ repository: "acme/repo", number: n, url: `https://github.com/acme/repo/pull/${n}`,
+        role: "implementation", source: "result", issue: { trackerKind: "linear", mappingKey: "project",
+          trackerIssueId: linked ? "tracker-id" : "other-issue", identifier: null, title: null, url: null } });
+      expect(admission.acquire({ dispatchId, mappingKey: "project", kind: "gap-fill", backend: "local-docker",
+        scope: { kind: "pr", issueId: `pr-${n}`, installationId: "1", repository: "acme/repo", prNumber: n },
+        lifecycleOwner: { kind: "restate", attemptId: dispatchId }, cap: 5 }).ok).toBe(true);
+      const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: `review-fix:${dispatchId}`,
+        phase: "gap-analysis", status: n === 1 ? "completed" : "timed_out" });
+      storeSnapshot(dispatchId, "implementer");
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(n * 100, job);
+      insertFeedbackLoopStep(job, { approved: n === 1, iterations: n, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: n === 1 }] });
+      admission.releaseByDispatchId(dispatchId, "finalized");
+    }
+    expect(rc.getFleetReport().abTest[0]).toMatchObject({ stage: "planning", first: {
+      issues: 1, movedIssues: 0, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
+      oneShotPct: 0.5, avgPasses: 1.5, avgDurationMs: 150, stoppedJobs: 1,
+      stageJobs: 1, stageAvgDurationMs: 50, tokensIn: null, costUsd: null,
+    } });
+  });
+
+  it("counts only outcomes at or after a qualifying plan in the same mapping and repo", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    for (const [name, offset, projectKey, repo] of [
+      ["before", -1, "project", "acme/repo"],
+      ["boundary", 0, "project", "acme/repo"],
+      ["after", 1, "project", "acme/repo"],
+      ["other-mapping", 2, "other", "acme/repo"],
+      ["other-repo", 3, "project", "other/repo"],
+    ] as const) {
+      const included = name === "boundary" || name === "after";
+      const job = insertDispatch({ repo, teamKey: projectKey, dispatchId: name, issueId: "shared", dispatchedAt: at + offset,
+        phase: name === "after" ? "review-fix" : "implementation" });
+      // Stored project ownership is what scopes a planning result, not the row's team key.
+      storeSnapshot(name, "implementer", false, undefined, "openai", undefined, projectKey);
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(included ? 100 : 900, job);
+      insertFeedbackLoopStep(job, { approved: included, iterations: included ? 1 : 4, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: included }] });
+    }
+    expect(db.prepare("SELECT dispatched_at FROM dispatch_log ORDER BY id").all()).toEqual(
+      [at, at - 1, at, at + 1, at + 2, at + 3].map(dispatched_at => ({ dispatched_at })));
+    expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ jobs: 2, approvedJobs: 2,
+      approvedPct: 1, oneShotPct: 1, avgPasses: 1, avgDurationMs: 100 });
+  });
+
+  it("keeps a planning comparison inside the stored project of the entry", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10000;
+    for (const projectKey of ["project-a", "project-b"]) {
+      const plan = insertDispatch({ repo: "acme/repo", dispatchId: `plan-${projectKey}`, phase: "planning",
+        issueId: `${projectKey}-dispatch`, dispatchedAt: at });
+      // Both projects share one tracker issue identity.
+      storeSnapshot(`plan-${projectKey}`, "planner", false, { row: "first", issueId: "shared", stage: "planning" },
+        "openai", undefined, projectKey);
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 10 WHERE id = ?").run(plan);
+      const job = insertDispatch({ repo: "acme/repo", dispatchId: `impl-${projectKey}`, issueId: "shared",
+        dispatchedAt: at + 100, status: "completed" });
+      // A snapshot without A/B metadata still establishes project ownership.
+      storeSnapshot(`impl-${projectKey}`, "implementer", false, undefined, "openai", undefined, projectKey);
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    }
+    const entries = rc.getFleetReport().abTest;
+    expect(entries.map(entry => entry.projectKey)).toEqual(["project-a", "project-b"]);
+    for (const entry of entries) expect(entry.first).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1 });
+  });
+
+  it("does not count a job whose stored project is unknown", () => {
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    // Same issue identity and a qualifying timestamp, but no snapshot record.
+    insertDispatch({ repo: "acme/repo", dispatchId: "no-snapshot", issueId: "shared", dispatchedAt: at + 1 });
+    // A stored project_key still establishes ownership even when the config is malformed.
+    insertDispatch({ repo: "acme/repo", dispatchId: "malformed", issueId: "shared", dispatchedAt: at + 2 });
+    storeSnapshot("malformed", "implementer", true);
+    expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ issues: 1, jobs: 1 });
+  });
+
+  it("does not count a dispatch-failed row in a planning group", () => {
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
+    storeSnapshot("plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    insertDispatch({ repo: "acme/repo", dispatchId: "failed", issueId: "shared", dispatchedAt: at + 1,
+      status: "dispatch-failed" });
+    storeSnapshot("failed", "implementer");
+    expect(rc.getFleetReport().abTest[0]!.first).toMatchObject({ issues: 1, jobs: 0 });
+  });
+
+  it("compares planning cohorts using implementation outcomes and planning usage", () => {
+    const db = dedup.getDb();
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    for (const row of ["first", "second"] as const) {
+      for (let i = 0; i < 3; i++) {
+        const issueId = `${row}-${i}`;
+        const plan = `plan-${issueId}`;
+        const id = insertDispatch({ repo: "acme/repo", dispatchId: plan, phase: "planning", issueId: "dispatch-identity" });
+        db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(id);
+        storeSnapshot(plan, "planner", false, { row, issueId, stage: "planning" });
+        call.run(plan, plan, "planning", i === 2 ? "moved" : "planner", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: i ? null : 3, costStatus: i ? "unknown" : "reported" }));
+        for (let n = 0; n < 2; n++) {
+          const dispatchId = `impl-${issueId}-${n}`;
+          const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: "unrelated", phase: n ? "review-fix" : "implementation", status: n ? "timed_out" : "completed" });
+          storeSnapshot(dispatchId, "implementer", false, { row, issueId });
+          db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 100 WHERE id = ?").run(job);
+          insertFeedbackLoopStep(job, { approved: !n, iterations: n + 1, terminationReason: "done",
+            passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: !n }] });
+          call.run(dispatchId, dispatchId, "implementation", "implementer", JSON.stringify({ tokensIn: 999, costUsd: 99, costStatus: "reported" }));
+        }
+      }
+    }
+    const entries = rc.getFleetReport({}, [{ model: "planner", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }]).abTest;
+    expect(entries.map(entry => entry.stage)).toEqual(["planning", "implementation"]);
+    for (const row of ["first", "second"] as const) {
+      expect(entries[0]![row]).toMatchObject({ issues: 3, movedIssues: 1, provider: "openai", model: "planner",
+        jobs: 4, approvedJobs: 2, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 1.5,
+        avgDurationMs: 100, stoppedJobs: 2, stageJobs: 2, stageAvgDurationMs: 50,
+        tokensIn: 20, tokensOut: 4, costUsd: 3, estimatedCostUsd: 0.14 });
+      expect(entries[1]![row].stageJobs).toBe(entries[1]![row].jobs);
+      expect(entries[1]![row].stageAvgDurationMs).toBe(entries[1]![row].avgDurationMs);
+    }
+  });
+
+  it.each(["provider", "chosen", "no-second-row"] as const)(
+    "excludes whole planning issues moved by %s, including all-moved and empty rows",
+    (movement) => {
+      const db = dedup.getDb();
+      const call = db.prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, ?, ?, 'test', 1, 'codex', ?, ?, 'test', 'succeeded', 1, ?)`);
+      const usage = JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 3, costStatus: "reported" });
+      // The moved issue has a matching retry too: movement must exclude both runs.
+      for (const name of ["moved", "retry", "stable"]) {
+        const moved = name !== "stable";
+        const issueId = moved ? "moved-identity" : "stable-identity";
+        const id = insertDispatch({ repo: "acme/repo", dispatchId: name, phase: "planning", issueId: "unrelated" });
+        db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(moved ? 900 : 50, id);
+        storeSnapshot(name, moved ? "excluded-planner" : "planner", false, {
+          row: "second", issueId, stage: "planning",
+          ...(name === "moved" && movement === "chosen" ? { chosen: 0 } : {}),
+          ...(name === "moved" && movement === "no-second-row" ? { reason: "no-second-row" as const } : {}),
+        }, "openai");
+        call.run(name, name, "planning", name === "moved" && movement === "provider" ? "anthropic" : "openai",
+          moved ? "excluded-planner" : "planner", usage);
+        if (moved) call.run(`${name}-estimated`, name, "planning", "openai", "excluded-planner",
+          JSON.stringify({ tokensIn: 100, tokensOut: 20, costStatus: "unavailable" }));
+        // Other-stage calls must not mark a stable planning issue as moved.
+        call.run(`${name}-other`, name, "implementation", "bedrock", "other-model", usage);
+        const impl = `impl-${name}`;
+        const job = insertDispatch({ repo: "acme/repo", dispatchId: impl, issueId,
+          status: moved ? "timed_out" : "completed" });
+        // Implementation jobs carry the entry's stored project key so the plan scopes them.
+        storeSnapshot(impl, "implementer");
+        db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(moved ? 800 : 100, job);
+        insertFeedbackLoopStep(job, { approved: !moved, iterations: moved ? 4 : 1, terminationReason: "done",
+          passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: !moved }] });
+        call.run(impl, impl, "implementation", "bedrock", "implementer", usage);
+      }
+      const empty = { provider: null, model: null, issues: 0, movedIssues: 0,
+        jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
+        avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
+        costUsd: null, estimatedCostUsd: null, stageJobs: 0, stageAvgDurationMs: null };
+      const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+      expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
+        first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
+          jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
+          avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
+          costUsd: 3, estimatedCostUsd: null, stageJobs: 1, stageAvgDurationMs: 50 } }]);
+      db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
+      expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
+        first: empty, second: { ...empty, issues: 1, movedIssues: 1 } }]);
+    },
+  );
+
   it("moves an issue with one implementation call on the stored stage fallback model", () => {
     insertDispatch({ repo: "acme/repo", dispatchId: "stage-fallback" });
     storeSnapshot("stage-fallback", "primary", false, { row: "second", issueId: "issue" }, "openai", "stage-fallback-model");
@@ -1391,7 +1608,8 @@ describe("fleet A/B comparison", () => {
     for (const row of ["first", "second"] as const) {
       const eligible = fixtures.filter(f => f.row === row && f.issue !== 0);
       const group = baseline.abTest[0]![row];
-      expect(group).toEqual({ provider: "openai", model: row, issues: 4, movedIssues: 1,
+      expect(baseline.abTest[0]!.stage).toBe("implementation");
+      expect(group).toEqual({ stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
         jobs: eligible.length, oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
         approvedJobs: eligible.filter(f => f.approved).length,
         approvedPct: eligible.filter(f => f.approved).length / eligible.length,

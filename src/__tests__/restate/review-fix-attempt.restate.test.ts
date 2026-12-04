@@ -97,7 +97,9 @@ describe("ReviewFixAttempt durable workflow", () => {
     return fake;
   };
 
+  const alerts: Array<{ attemptId: string; reason: string }> = [];
   const workflow = createReviewFixAttempt({
+    alert: async (attemptId, reason) => { alerts.push({ attemptId, reason }); },
     store: {
       admit: async () => { throw new Error("admission belongs to the PR coordinator"); },
       getPreparedAttempt: async (id) => {
@@ -451,6 +453,22 @@ describe("ReviewFixAttempt durable workflow", () => {
     await eventually(() => !fake.authority, Boolean, { timeoutMs: 5_000, label: "!fake.authority" });
     expect([fake.launchEffects, fake.occupied, fake.releaseEffects]).toEqual([1, true, 0]);
     // Keep the invocation suspended; this fixture has no exact execution to bind.
+  }, 10_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a cancelled unresolved launch alerts exactly once and retains occupancy (%s)", async (label) => {
+    const fake = newFake("unresolved");
+    const attemptId = fake.prepared.attemptId;
+    attempts.set(attemptId, fake);
+    const env = envFor(label);
+    const done = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", attemptId,
+      "run", { attemptId });
+    await eventually(() => fake.launchEffects === 1, Boolean, { label: "unknown launch dispatched" });
+    await callWorkflow(env.baseUrl(), "ReviewFixAttempt", attemptId, "cancel", { attemptId });
+    expect((await done).status).toBe("launch_unresolved");
+    expect([fake.authority, fake.occupied, fake.releaseEffects]).toEqual([false, true, 0]);
+    expect(alerts.filter((alert) => alert.attemptId === attemptId)).toEqual([
+      { attemptId, reason: "launch identity still unresolved; occupancy retained" },
+    ]);
   }, 10_000);
 
   it.each(VARIANTS.map(([label]) => label))("an expired prepared attempt never launches (%s)", async (label) => {

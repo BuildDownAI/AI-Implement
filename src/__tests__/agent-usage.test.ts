@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { aggregateUsage, normalizeInvocation, summarizeInvocations, toRecordedUsage } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
-import { INVOCATION_RECORDS_MAX, type InvocationAttributionV1, type RunTelemetry } from "../pipeline/types.js";
+import { sanitizeOpenRouterGenerations, INVOCATION_RECORDS_MAX, type InvocationAttributionV1, type RunTelemetry } from "../pipeline/types.js";
 
 const mk = (stage: string, agent: "claude" | "codex", provider: "anthropic" | "openai", authMode: string) => ({
   sel: { agent, provider, model: `m-${stage}`, accountProfileId: `p-${stage}`, invocationTimeoutMs: 60_000 },
@@ -49,6 +49,46 @@ function claim(stage: "planning" | "implementation" | "review", over: Partial<In
 
 const tel = (over: Partial<RunTelemetry> = {}): RunTelemetry => ({
   outcome: "success", numTurns: 1, durationMs: 1, costUsd: null, tokensIn: null, tokensOut: null, ...over,
+});
+
+describe("OpenRouter generation projection", () => {
+  it("omits absent, empty and malformed fields from the journal value", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (const value of [undefined, null, [], [{ invocationId: "bad id", generationIds: ["gen-a"] }]]) {
+      const result = toRecordedUsage({ openrouterGenerations: value });
+      expect(Object.hasOwn(result, "openrouterGenerations")).toBe(false);
+      expect(JSON.stringify(result)).toBe(JSON.stringify(toRecordedUsage({})));
+    }
+    warn.mockRestore();
+  });
+
+  it("warns once with only the malformed entry count", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = toRecordedUsage({ openrouterGenerations: [
+        { invocationId: "private invocation", generationIds: ["gen-private"] },
+        { invocationId: "inv-private", generationIds: ["private-generation"] },
+      ] });
+      expect(Object.hasOwn(result, "openrouterGenerations")).toBe(false);
+      expect(warn.mock.calls).toEqual([["[runner-callback] Dropped 2 invalid OpenRouter generation entry(s)"]]);
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|gen-private|inv-private/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("strictly validates whole entries, counts drops and preserves order and duplicates", () => {
+    const entry = { invocationId: "inv-1", generationIds: ["gen-z", "gen-a", "gen-z"] };
+    const bad = [null, { ...entry, extra: true }, { ...entry, invocationId: "bad id" },
+      { ...entry, invocationId: "sk-abcdefghijklmnop" }, { ...entry, generationIds: [] },
+      { ...entry, generationIds: ["gen-a", "invalid"] },
+      { ...entry, generationIds: Array(1001).fill("gen-a") }];
+    expect(sanitizeOpenRouterGenerations([...bad, entry])).toEqual({ valid: [entry], dropped: bad.length });
+    expect(sanitizeOpenRouterGenerations(Array(201).fill(entry))).toEqual({ valid: Array(200).fill(entry), dropped: 1 });
+    expect(sanitizeOpenRouterGenerations([{ ...entry, generationIds: Array(1000).fill("gen-a") }]).valid).toHaveLength(1);
+    expect(toRecordedUsage({ openrouterGenerations: [entry, { ...entry, invocationId: "inv-2" }] }).openrouterGenerations)
+      .toEqual([entry, { ...entry, invocationId: "inv-2" }]);
+  });
 });
 
 describe("normalizeInvocation", () => {
@@ -288,7 +328,7 @@ describe("summarizeInvocations", () => {
 describe("recorded usage", () => {
   it("projects only sanitized JSON, preserving zero usage, cache counts and attempts", () => {
     const attribution = claim("implementation", { usage: { availability: "complete", tokensIn: 0, tokensOut: 0, costUsd: 0, costStatus: "reported" } });
-    const usage = toRecordedUsage({ attribution, invocations: [{ attribution, cacheReadTokens: 0, cacheCreationTokens: 4, attempts: 2 }], pushedCommits: [], failureCode: "INVOCATION_TIMEOUT" });
+    const usage = toRecordedUsage({ attribution, invocations: [{ attribution, cacheReadTokens: 0, cacheCreationTokens: 4, attempts: 2 }], pushedCommits: [], openrouterGenerations: [{ invocationId: "inv-implementation", generationIds: ["gen-kg"] }], failureCode: "INVOCATION_TIMEOUT" });
     expect(JSON.parse(JSON.stringify(usage))).toEqual(usage);
     expect(usage).toMatchObject({ attribution, pushedCommits: [], listWhole: true, timedOut: true, records: [{ cacheReadTokens: 0, cacheCreationTokens: 4, attempts: 2 }] });
     expect(toRecordedUsage({})).toEqual({ records: [], attribution: null, pushedCommits: null, listWhole: false, timedOut: false });
@@ -326,10 +366,48 @@ describe("recorded usage", () => {
     const report = () => db.prepare("SELECT * FROM dispatch_job_report WHERE dispatch_id = ?").get("usage-dispatch");
     const reportBefore = report();
     expect(reportBefore).toMatchObject({ pushed_shas_json: JSON.stringify(["a".repeat(40)]), invocations_complete: 1 });
+    db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, 'ENG', ?, ?, ?, 1)`).run("snap-other", "other-dispatch",
+      JSON.stringify({ stages: snap.stages, profiles: snap.profiles }), JSON.stringify(snap.sources), JSON.stringify(snap.configRevisions));
+    usage.recordUsage("other-dispatch", usage.toRecordedUsage({ attribution:
+      claim("review", { invocationId: "inv-other-dispatch", snapshotId: "snap-other" }),
+    }));
+    const otherRow = () => db.prepare("SELECT * FROM model_invocation_attribution WHERE invocation_id = 'inv-other-dispatch'").get();
+    const otherBefore = otherRow();
+    expect(otherBefore).toMatchObject({ invocation_id: "inv-other-dispatch", dispatch_id: "other-dispatch" });
+    expect(db.prepare("SELECT 1 FROM model_invocation_attribution WHERE invocation_id = ?").get("unknown")).toBeUndefined();
+    const rawBefore = rows() as Parameters<typeof import("../job-accounting.js").toInvocation>[0][];
+    const { toInvocation } = await import("../job-accounting.js");
+    const accountingBefore = rawBefore.map(toInvocation);
+    const timestampBefore = db.prepare("SELECT changed_at FROM dispatch_log WHERE dispatch_id = 'usage-dispatch'").get();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    usage.recordUsage("usage-dispatch", usage.toRecordedUsage({ openrouterGenerations: [
+      { invocationId: "inv-review", generationIds: ["gen-z", "gen-a"] },
+      { invocationId: "unknown", generationIds: ["gen-unknown"] },
+      { invocationId: "inv-other-dispatch", generationIds: ["gen-other"] },
+    ] }));
+    expect(warn.mock.calls).toEqual([["[runner-callback] Dropped 2 unmatched OpenRouter generation entry(s)"]]);
+    expect(otherRow()).toEqual(otherBefore);
+    warn.mockClear();
+    const updated = rows() as typeof rawBefore;
+    expect(updated.map(toInvocation)).toEqual(accountingBefore);
+    expect(JSON.parse(updated[0].usage_json)).toEqual({ ...JSON.parse(rawBefore[0].usage_json), openrouterGenerations: ["gen-z", "gen-a"] });
+    expect(updated[1]).toEqual(rawBefore[1]);
+    expect(db.prepare("SELECT changed_at FROM dispatch_log WHERE dispatch_id = 'usage-dispatch'").get()).toEqual(timestampBefore);
+    for (const generationIds of [["gen-z", "gen-a"], ["gen-different"]]) {
+      usage.recordUsage("usage-dispatch", usage.toRecordedUsage({ openrouterGenerations: [
+        { invocationId: "inv-review", generationIds },
+      ] }));
+      expect(rows()).toEqual(updated);
+      expect(otherRow()).toEqual(otherBefore);
+      expect(warn).not.toHaveBeenCalled();
+    }
+    warn.mockRestore();
     const before = rows();
     const changedAt = db.prepare("SELECT changed_at FROM dispatch_log WHERE dispatch_id = 'usage-dispatch'").get();
     expect(before).toHaveLength(2);
-    const stored = db.prepare("SELECT usage_json FROM model_invocation_attribution ORDER BY rowid").all() as { usage_json: string }[];
+    const stored = db.prepare("SELECT usage_json FROM model_invocation_attribution WHERE dispatch_id = 'usage-dispatch' ORDER BY rowid").all() as { usage_json: string }[];
     expect(stored.map((r) => JSON.parse(r.usage_json))).toMatchObject([
       { availability: "unavailable", tokensIn: null, tokensOut: null, costUsd: null, costStatus: "unavailable" },
       { availability: "complete", tokensIn: 0, tokensOut: 0, costUsd: 0, costStatus: "reported" },
@@ -581,7 +659,7 @@ describe("recorded usage", () => {
     const input = usage.toRecordedUsage({ attribution: claim("implementation"), invocations: [
       { attribution: claim("implementation"), cacheReadTokens: 0, attempts: 2 },
       { attribution: claim("review", { usage: null }) },
-    ], failureCode: "INVOCATION_TIMEOUT" });
+    ], openrouterGenerations: [{ invocationId: "inv-implementation", generationIds: ["gen-kg"] }], failureCode: "INVOCATION_TIMEOUT" });
     expect(usage.recordUsage("kg-legacy", input)).toBe(0);
     const rows = dedup.getDb().prepare("SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY rowid");
     const before = rows.all("kg-legacy");
@@ -589,7 +667,7 @@ describe("recorded usage", () => {
       { invocation_id: "inv-review", snapshot_id: null, config_revision_id: null, profile_id: "unconfigured", auth_mode: "unknown" },
       { invocation_id: "inv-implementation", status: "timed_out", snapshot_id: null },
     ]);
-    expect(JSON.parse((before[1] as { usage_json: string }).usage_json)).toMatchObject({ attempts: 2, cacheReadTokens: 0, attribution: "absent" });
+    expect(JSON.parse((before[1] as { usage_json: string }).usage_json)).toMatchObject({ attempts: 2, cacheReadTokens: 0, attribution: "absent", openrouterGenerations: ["gen-kg"] });
     expect(usage.recordUsage("kg-legacy", JSON.parse(JSON.stringify(input)))).toBe(0);
     expect(rows.all("kg-legacy")).toEqual(before);
     expect(usage.recordUsage("other-legacy", input)).toBe(1);

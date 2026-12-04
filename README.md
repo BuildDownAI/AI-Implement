@@ -378,7 +378,7 @@ The orchestrator creates a missing lifecycle label in the team at first dispatch
 
 ### Step 2 — GitHub App
 
-Install your GitHub App on the target repo. It needs **Contents** and **Workflows** permissions. Also enable **"Allow GitHub Actions to create and approve pull requests"** in the target repo's Settings → Actions → General.
+Install your GitHub App on the target repo with the permissions and webhook subscriptions in the [GitHub App setup reference](docs/deployment.md#github-app-permissions-install-prerequisite).
 
 The synced workflows allow the GitHub App bot that minted the workflow token by default. To allow a different bot or a comma-separated allow-list, set the `AI_IMPLEMENT_ALLOWED_BOTS` Actions variable on the target repo or org.
 

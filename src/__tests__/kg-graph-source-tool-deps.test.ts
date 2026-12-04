@@ -18,6 +18,14 @@ import { initSettingsTable } from "../runner-mode.js";
 import { setKgGraphSource, setStardogValues } from "../kg-graph-source.js";
 import { testDir } from "./helpers/test-dir.js";
 
+// The image marker is authoritative for the serving source; these fixtures point it at a temp
+// directory for `sidecarGraphPresent`, so the provider's source check is driven here too.
+const kgImage = vi.hoisted(() => ({ remote: true }));
+vi.mock("../kg-sidecar.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../kg-sidecar.js")>(),
+  isRemoteKgStore: () => kgImage.remote,
+}));
+
 const SIDECAR_URL = "http://127.0.0.1:8765/mcp";
 const TOOLS = [
   { name: "kg_search" }, { name: "kg_neighbors" }, { name: "kg_hybrid_search" },
@@ -51,6 +59,7 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
     vi.unstubAllEnvs();
     setKgMemoryProvider(null);
     setKgGraphSourceToolDeps(null);
+    kgImage.remote = true;
     delete process.env.KG_SIDECAR_URL;
     delete process.env.RUNNER_TOKEN_SECRET;
     resetHealth();
@@ -59,6 +68,11 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
   function seedQueryCode(kgDir: string): void {
     mkdirSync(join(kgDir, "kg_query"), { recursive: true });
     writeFileSync(join(kgDir, "kg_query", "stardog_search.py"), "");
+  }
+
+  /** Marks the directory as the Stardog image, where the switch may test and start the sidecar. */
+  function markStardogImage(kgDir: string): void {
+    writeFileSync(join(kgDir, ".base-only"), "");
   }
 
   it("detects Stardog query code in the configured KG folder", () => {
@@ -116,6 +130,8 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
 
   it("starts the sidecar, installs a probed provider, and a kg_* call reaches it", async () => {
     const kgDir = testDir("kg-tool-deps");
+    seedQueryCode(kgDir);
+    markStardogImage(kgDir);
     let starts = 0;
     const deps = createKgGraphSourceToolDeps({
       sidecar: {
@@ -145,6 +161,8 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
 
   it("keeps an existing provider rather than negotiating a second session", async () => {
     const kgDir = testDir("kg-tool-deps");
+    seedQueryCode(kgDir);
+    markStardogImage(kgDir);
     const existing = new SidecarMemoryProvider(SIDECAR_URL);
     setKgMemoryProvider(existing);
     process.env.KG_SIDECAR_URL = SIDECAR_URL;
@@ -161,6 +179,7 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
   it("fails the switch when the restart leaves no sidecar URL", async () => {
     const kgDir = testDir("kg-tool-deps");
     seedQueryCode(kgDir);
+    markStardogImage(kgDir);
     // The fake restart resolves without setting KG_SIDECAR_URL, as a failed start does.
     const deps = createKgGraphSourceToolDeps({ sidecar: { restart: async () => {} }, kgDir });
     const logs: string[] = [];
@@ -169,13 +188,14 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
     const body = JSON.parse(result.content[0].text);
     expect(body).toMatchObject({ switched: false, error: "sidecar-restart-failed" });
     expect(body.message).toContain("source row was already saved");
-    expect(logs).toEqual(["[kg] graph source sidecar -> stardog_run: failed"]);
+    expect(logs).toEqual(["[kg] graph source stardog_run -> stardog_run: failed"]);
     expect(getKgMemoryProvider()).toBeNull();
   });
 
   it("fails the switch when the restarted sidecar is unreachable", async () => {
     const kgDir = testDir("kg-tool-deps");
     seedQueryCode(kgDir);
+    markStardogImage(kgDir);
     const deps = createKgGraphSourceToolDeps({
       sidecar: { restart: async () => { process.env.KG_SIDECAR_URL = SIDECAR_URL; } },
       kgDir,
@@ -187,12 +207,14 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
     const body = JSON.parse(result.content[0].text);
     expect(body).toMatchObject({ switched: false, error: "sidecar-restart-failed" });
     expect(body.message).toContain("source row was already saved");
-    expect(logs).toEqual(["[kg] graph source sidecar -> stardog_run: failed"]);
+    expect(logs).toEqual(["[kg] graph source stardog_run -> stardog_run: failed"]);
     expect(sidecarHealth.reachable).toBe(false);
   });
 
   it("clears an existing provider's cached Stardog error after a tested switch", async () => {
     const kgDir = testDir("kg-tool-deps");
+    seedQueryCode(kgDir);
+    markStardogImage(kgDir);
     // The served namespace is injected so the full probe reaches its kg_neighbors call.
     const existing = new SidecarMemoryProvider(SIDECAR_URL, async () => "https://kg.example/");
     setKgMemoryProvider(existing);
@@ -217,5 +239,30 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
     expect(sidecarHealthFields().kgUnavailable).toBe(false);
     expect(sidecarHealthFields().sidecar.lastError).toBeNull();
     expect(mockHttpRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses stardog_run on a local graph image with no store call, save or restart", async () => {
+    kgImage.remote = false;
+    const kgDir = testDir("kg-tool-deps");
+    // No `.base-only` marker: the image serves its local graph, so the switch must refuse.
+    let starts = 0;
+    const deps = createKgGraphSourceToolDeps({
+      sidecar: { restart: async () => { starts += 1; process.env.KG_SIDECAR_URL = SIDECAR_URL; } },
+      kgDir,
+    });
+    const logs: string[] = [];
+    const countTriples = vi.fn(async () => 7);
+    setKgGraphSourceToolDeps({ ...deps, countTriples, log: logTo(logs) });
+    const result = await setKgGraphSourceTool(toolContext(), { caller: ADMIN, args: { source: "stardog_run" } });
+    expect(JSON.parse(result.content[0].text)).toEqual({
+      switched: false,
+      error: "local-graph-image",
+      message: "This image has a local graph. The local graph is the only graph source on this image.",
+    });
+    expect(countTriples).not.toHaveBeenCalled();
+    expect(starts).toBe(0);
+    expect(logs).toEqual(["[kg] graph source sidecar -> stardog_run: failed"]);
+    expect(getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
+    expect(mockHttpRequest).not.toHaveBeenCalled();
   });
 });

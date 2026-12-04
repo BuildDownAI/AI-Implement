@@ -2,7 +2,7 @@ import { PassThrough, Writable } from "node:stream";
 import http from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
-import { RESTATE_WRITE_TOOL_NAMES, handleMcpRequest } from "../mcp.js";
+import { handleMcpRequest } from "../mcp.js";
 import { SidecarMemoryProvider, sidecarHealth, sidecarHealthFields, setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider, KgToolResult } from "../kg-provider.js";
 import { setKgRefreshToolDeps } from "../restate/tools.js";
@@ -159,6 +159,7 @@ const DISCOVERED_TOOLS = Object.keys(TOOL_HANDLERS).map((name) => ({
   description: name === "get_tenant_health" ? GET_TENANT_HEALTH_DESCRIPTION : name,
   inputSchema: { type: "object", properties: {} },
   role: (WRITE_TOOL_NAMES.has(name) || ADMIN_READ_TOOL_NAMES.has(name) ? "admin" : "user") as "admin" | "user",
+  operation: (WRITE_TOOL_NAMES.has(name) ? "write" : "read") as "read" | "write",
 }));
 
 // AII-717: every write handler now runs its side effect through ctx.run — this fake just
@@ -249,6 +250,7 @@ vi.mock("../orchestrator-settings.js", async (importOriginal) => ({
 vi.mock("../restate/tools-client.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../restate/tools-client.js")>()),
   discoverTools: vi.fn(),
+  toolOperation: vi.fn(),
   callTool: vi.fn(),
 }));
 
@@ -406,6 +408,9 @@ beforeEach(async () => {
   // dispatches to the real handler bodies (TOOL_HANDLERS above) so a test still exercises
   // production logic end to end.
   (toolsClientMock.discoverTools as ReturnType<typeof vi.fn>).mockResolvedValue(DISCOVERED_TOOLS);
+  (toolsClientMock.toolOperation as ReturnType<typeof vi.fn>).mockImplementation(
+    async (name: string) => DISCOVERED_TOOLS.find((tool) => tool.name === name)?.operation,
+  );
   (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockImplementation(
     async (name: string, args: Record<string, unknown>, caller: Caller) => {
       const handler = TOOL_HANDLERS[name];
@@ -714,6 +719,18 @@ describe("handleMcpRequest", () => {
   });
 
   describe("tools/list", () => {
+    it("omits a grant-only webhook from an admin session without the grant", async () => {
+      mockRole("admin");
+      vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([{
+        name: "deliver_github_webhook", description: "webhook", inputSchema: {},
+        role: "admin", operation: "write", grant: "webhooks", grantOnly: true,
+      }]);
+      const result = await callMcp({ authorization: "Bearer tok" }, true, null, BASE_URL,
+        "POST", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}');
+      expect(JSON.parse(result.body).result.tools.map((t: { name: string }) => t.name))
+        .not.toContain("deliver_github_webhook");
+    });
+
     it("returns every discovered read tool when sidecar is not configured", async () => {
       const result = await callMcp(
         { authorization: "Bearer tok" },
@@ -2812,6 +2829,30 @@ describe("handleMcpRequest", () => {
     });
   });
 
+  it("routes get_project_stage_settings through tools/call as an admin read", async () => {
+    mockRole("admin");
+    const args = { teamKey: "AII" };
+    const content = [{ type: "text" as const, text: JSON.stringify({ teamKey: "AII", stages: {} }) }];
+    vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({ status: "ok", content });
+    const response = await callMcp(
+      { authorization: "Bearer tok" }, true, null, BASE_URL, "POST",
+      JSON.stringify({
+        jsonrpc: "2.0", id: 61, method: "tools/call",
+        params: { name: "get_project_stage_settings", arguments: args, _meta: { idempotencyKey: "invalid key!" } },
+      }),
+    );
+    expect(response.statusCode).toBe(200);
+    const parsed = JSON.parse(response.body);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.result).toEqual({ content });
+    expect(toolsClientMock.callTool).toHaveBeenCalledExactlyOnceWith(
+      "get_project_stage_settings", args,
+      { kind: "human", email: "user@example.com", role: "admin", grants: [] }, undefined,
+    );
+    // The key is supplied, so the door asks for the operation; a "read" answer leaves the key off.
+    expect(toolsClientMock.toolOperation).toHaveBeenCalledWith("get_project_stage_settings");
+  });
+
   describe("list_open_pulls through /mcp (AII-1964)", () => {
     it("stays discoverable for users after failure and routes empty arguments as a read", async () => {
       mockRole("user");
@@ -2841,7 +2882,7 @@ describe("handleMcpRequest", () => {
       expect(toolsClientMock.callTool).toHaveBeenLastCalledWith(
         "list_open_pulls", {}, expect.objectContaining({ role: "user" }), undefined,
       );
-      expect(RESTATE_WRITE_TOOL_NAMES.has("list_open_pulls")).toBe(false);
+      expect(toolsClientMock.toolOperation).toHaveBeenCalledWith("list_open_pulls");
     });
   });
 
@@ -2874,7 +2915,7 @@ describe("handleMcpRequest", () => {
       expect(toolsClientMock.callTool).toHaveBeenLastCalledWith(
         "list_issue_statuses", {}, expect.objectContaining({ role: "user" }), undefined,
       );
-      expect(RESTATE_WRITE_TOOL_NAMES.has("list_issue_statuses")).toBe(false);
+      expect(toolsClientMock.toolOperation).toHaveBeenCalledWith("list_issue_statuses");
     });
   });
 
@@ -2958,7 +2999,12 @@ describe("handleMcpRequest", () => {
       expect(mockHttpRequest).not.toHaveBeenCalled();
     });
 
-    it("answers -32602 to an unknown tool name instead of proxying it", async () => {
+    it("sends a well-formed name in no list to callTool and returns its 404 as a tool error", async () => {
+      (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        status: "ok",
+        isError: true,
+        content: [{ type: "text", text: "404 handler not found" }],
+      });
       const result = await callMcp(
         { authorization: "Bearer tok" },
         true,
@@ -2969,9 +3015,12 @@ describe("handleMcpRequest", () => {
       );
       expect(result.statusCode).toBe(200);
       const parsed = JSON.parse(result.body);
-      expect(parsed.error.code).toBe(-32602);
-      expect(parsed.error.message).toBe("Unknown tool: no_such_tool");
-      expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+      expect(parsed.error).toBeUndefined();
+      expect(parsed.result.isError).toBe(true);
+      expect(parsed.result.content[0].text).toMatch(/^404/);
+      expect(toolsClientMock.callTool).toHaveBeenCalledWith(
+        "no_such_tool", {}, expect.objectContaining({ kind: "human" }), undefined,
+      );
       expect(mockHttpRequest).not.toHaveBeenCalled();
     });
   });
@@ -3016,6 +3065,57 @@ describe("write idempotency key names one request, not one JSON-RPC id (AII-719,
     await setRunnerModeCall(7, "fly");
     expect(toolsClientMock.callTool).toHaveBeenCalledTimes(2);
     expect(idempotencyKeys()).toEqual([undefined, undefined]);
+    // A call with no key does no operation discovery at all.
+    expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
+  });
+
+  it("an unknown name with an invalid key is still sent, with no key and no validation, because toolOperation answers undefined", async () => {
+    (toolsClientMock.toolOperation as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
+    (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ status: "ok", content: [{ type: "text", text: "{}" }] });
+    const result = await callMcp(
+      { authorization: "Bearer tok" }, true, null, BASE_URL, "POST",
+      JSON.stringify({ jsonrpc: "2.0", id: 70, method: "tools/call", params: { name: "no_such_tool", arguments: {}, _meta: { idempotencyKey: "has a space" } } }),
+    );
+    const parsed = JSON.parse(result.body);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.result.content).toEqual([{ type: "text", text: "{}" }]);
+    expect(toolsClientMock.toolOperation).toHaveBeenCalledWith("no_such_tool");
+    expect(toolsClientMock.callTool).toHaveBeenCalledWith(
+      "no_such_tool", {}, expect.objectContaining({ kind: "human" }), undefined,
+    );
+  });
+
+  it("a write through toolOperation = \"write\" attaches the scoped key even for a name outside any old list", async () => {
+    (toolsClientMock.toolOperation as ReturnType<typeof vi.fn>).mockResolvedValueOnce("write");
+    await callMcp(
+      { authorization: "Bearer tok" }, true, null, BASE_URL, "POST",
+      JSON.stringify({ jsonrpc: "2.0", id: 71, method: "tools/call", params: { name: "import_environment_credential", arguments: {}, _meta: { idempotencyKey: "retry-abc" } } }),
+    );
+    expect(toolsClientMock.callTool).toHaveBeenCalledWith(
+      "import_environment_credential", {}, expect.objectContaining({ kind: "human" }), { idempotencyKey: "user@example.com:retry-abc" },
+    );
+  });
+
+  it("a non-string or malformed tool name answers -32602 and never reaches callTool", async () => {
+    const cases = [
+      { name: 42, message: "Unknown tool: 42" },
+      { name: null, message: "Unknown tool: " },
+      { name: "Not_A_Tool", message: "Unknown tool: Not_A_Tool" },
+      { name: "../operator", message: "Unknown tool: ../operator" },
+      { name: { toString: null }, message: 'Unknown tool: {"toString":null}' },
+      { name: [{ toString: null }], message: 'Unknown tool: [{"toString":null}]' },
+    ];
+    for (const { name, message } of cases) {
+      const result = await callMcp(
+        { authorization: "Bearer tok" }, true, null, BASE_URL, "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 72, method: "tools/call", params: { name, arguments: {} } }),
+      );
+      const parsed = JSON.parse(result.body);
+      expect(parsed.error.code).toBe(-32602);
+      expect(parsed.error.message).toBe(message);
+    }
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+    expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
   });
 
   // The forwarded key is the caller's identity, then the caller's own key (scopeIdempotencyKey):

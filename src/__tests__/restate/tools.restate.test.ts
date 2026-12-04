@@ -1,11 +1,17 @@
+import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
+import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js";
+import { initKeyBindingsTable } from "../../key-bindings.js";
+import { fakeFetch } from "../helpers/fake-fetch.js";
+import { createModelAuthRuntime } from "../../model-auth-runtime.js";
+import { discoverTools, toolAllowsCaller, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
 import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
-import { getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
+import { getProjectStageConfig, listAccountProfiles, getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
 import { createSession } from "../../admin-session.js";
 import { handleAdminRequest } from "../../admin.js";
 import { initReconciliationTable } from "../../reconciliation.js";
-import { readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { createModelPrices, type ModelPrice } from "../../restate/model-prices.js";
 import { setObjectState } from "./harness.js";
 // Binary-backed round-trip coverage for the orchestratorTools service (src/restate/tools.ts,
@@ -19,7 +25,7 @@ import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { orchestratorTools, tool, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
+import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
@@ -40,6 +46,8 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
   switch (name) {
     case "get_fly_setup": return {};
+    case "check_openrouter_costs": return { dispatchId: "cost-check" };
+    case "get_project_stage_settings": return { teamKey: "BDS" };
     case "unpark_issue": return { identifier: "CON-146" };
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
     case "set_project_execution_mode": return { teamKey: "BDS", mode: "github-actions" };
@@ -67,7 +75,7 @@ function forbiddenText(name: string): string {
 // try/catch (not just get_tenant_health's own well-behaved body) turns a thrown error into
 // an isError result instead of letting Restate retry a hung handler forever.
 const alwaysThrows = tool(
-  { description: "always throws, for the isError-not-retried regression test", input: z.object({}), role: "user" },
+  { description: "always throws, for the isError-not-retried regression test", input: z.object({}), role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     throw new Error("boom");
   },
@@ -88,6 +96,7 @@ const sleepThenSucceed = tool(
     description: "sleeps via ctx.sleep, then succeeds — regression test for the wrapper not swallowing suspension",
     input: z.object({}),
     role: "user",
+    operation: "read",
   },
   async (ctx): Promise<ToolResponse> => {
     await ctx.sleep(50);
@@ -134,6 +143,7 @@ const replayCounterTool = tool(
     description: "increments a counter inside ctx.run and one outside, for the alwaysReplay regression test",
     input: z.object({}),
     role: "user",
+    operation: "read",
   },
   async (ctx): Promise<ToolResponse> => {
     replayOutsideCounter += 1;
@@ -160,11 +170,11 @@ const authorizationHandler = async (_ctx: restate.Context, input: { caller: Call
 const authorizationTools = restate.service({
   name: "authorizationTools",
   handlers: {
-    read: tool({ description: "test read", input: z.object({}), role: "user" }, authorizationHandler),
-    admin: tool({ description: "test admin", input: z.object({}), role: "admin" }, authorizationHandler),
-    projects: tool({ description: "test projects", input: z.object({}), role: "admin", grant: "projects" }, authorizationHandler),
-    secrets: tool({ description: "test secrets", input: z.object({}), role: "admin", grant: "secrets" }, authorizationHandler),
-    deploy: tool({ description: "test deploy", input: z.object({}), role: "admin", grant: "deploy" }, authorizationHandler),
+    read: tool({ description: "test read", input: z.object({}), role: "user", operation: "read" }, authorizationHandler),
+    admin: tool({ description: "test admin", input: z.object({}), role: "admin", operation: "write" }, authorizationHandler),
+    projects: tool({ description: "test projects", input: z.object({}), role: "admin", grant: "projects", operation: "write" }, authorizationHandler),
+    secrets: tool({ description: "test secrets", input: z.object({}), role: "admin", grant: "secrets", operation: "write" }, authorizationHandler),
+    deploy: tool({ description: "test deploy", input: z.object({}), role: "admin", grant: "deploy", operation: "write" }, authorizationHandler),
   },
 });
 
@@ -222,6 +232,7 @@ describe("orchestratorTools (Restate)", () => {
     dedup.getDb();
     // getInFlightJobs (src/log.ts) reads dispatch_log, which getDb() does not create.
     initLogTable();
+    initKeyBindingsTable();
     initReconciliationTable();
     // get_tenant_health also reads `mappings` (getMappings) and `settings` (getRunnerMode).
     initMappingsTable();
@@ -239,6 +250,62 @@ describe("orchestratorTools (Restate)", () => {
 
   afterAll(async () => {
     await stopAll(environments);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("reads stored stage settings with safe accounts (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const teamKey = "STAGEREAD";
+    upsertMapping(teamKey, makeMapping());
+    const request = { caller: SYSTEM, args: { teamKey } };
+    const invoke = (key = teamKey) => callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "get_project_stage_settings", { ...request, args: { teamKey: key } });
+    try {
+      const accounts = () => listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) => ({ profileId, agent, provider, authMode, status }));
+      expect(JSON.parse((await invoke()).content[0].text)).toEqual({ teamKey, agentMode: "legacy", revision: null, accounts: accounts() });
+      saveAccountProfileRevision({ profileId: "stage-read", revision: 1, identity: "PRIVATE IDENTITY", agent: "claude",
+        provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:stage-read" } });
+      saveAccountProfileRevision({ profileId: "stage-primary", revision: 1, identity: "PRIVATE PRIMARY", agent: "claude",
+        provider: "anthropic", authMode: "anthropic-api-key" });
+      const secrets = createModelProtectedSecrets({ env: { RUNNER_TOKEN_SECRET: "stage-read-encryption" } });
+      expect(secrets.write("model-account:stage-read", "PRIVATE-STORED-API-KEY").ok).toBe(true);
+      const written = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "set_project_stage", {
+        caller: SYSTEM, args: { teamKey, stage: "implementation", agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", accountProfileId: "stage-primary", invocationTimeoutMs: 60000, abTest: true, fallbackModel: "claude-sonnet-4-6", fallbackAccountProfileId: "stage-read" },
+      });
+      expect(written.isError, written.content[0].text).toBeFalsy();
+      const response = await invoke();
+      const answer = JSON.parse(response.content[0].text);
+      const stored = getProjectStageConfig(teamKey)!;
+      expect(answer).toEqual({ teamKey, agentMode: stored.config.mode, revision: stored.revision, stages: stored.config.stages, accounts: accounts() });
+      expect(Object.keys(answer).sort()).toEqual(["accounts", "agentMode", "revision", "stages", "teamKey"]);
+      expect(answer.stages).toEqual({ implementation: { agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", accountProfileId: "stage-primary", invocationTimeoutMs: 60000, abTest: true, fallbackModel: "claude-sonnet-4-6", fallbackAccountProfileId: "stage-read" } });
+      for (const account of answer.accounts) expect(Object.keys(account).sort()).toEqual(["agent", "authMode", "profileId", "provider", "status"]);
+      for (const secret of ["PRIVATE-STORED-API-KEY", "PRIVATE IDENTITY", "model-account:stage-read"]) expect(response.content[0].text).not.toContain(secret);
+      const file = new URL("../../../docs/contracts/get_project_stage_settings/stored.json", import.meta.url);
+      const exchange = { request, response };
+      if (process.env.UPDATE_CONTRACT_FIXTURES === "1") {
+        mkdirSync(new URL(".", file), { recursive: true });
+        writeFileSync(file, JSON.stringify(exchange, null, 2) + "\n");
+      }
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(exchange);
+      expect(await invoke("UNKNOWN-STAGE-READ")).toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+      const denied = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "get_project_stage_settings", {
+        caller: { kind: "human", email: "user@example.com", role: "user" }, args: { teamKey },
+      });
+      expect(denied).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: get_project_stage_settings requires the admin role" }] });
+      const invalid = await fetch(env.baseUrl() + "/orchestratorTools/get_project_stage_settings", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...request, args: { teamKey, extra: true } }),
+      });
+      expect(invalid.ok).toBe(false);
+    } finally {
+      const db = dedup.getDb();
+      db.prepare("DELETE FROM stage_agent_config_revisions WHERE scope_kind = 'project' AND scope_key = ?").run(teamKey);
+      db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+      db.prepare("DELETE FROM model_protected_secrets WHERE secret_ref = ?").run("model-account:stage-read");
+      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-read");
+      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-read");
+      db.prepare("DELETE FROM model_account_profile_revisions WHERE profile_id = ?").run("stage-primary");
+      db.prepare("DELETE FROM model_account_profiles WHERE profile_id = ?").run("stage-primary");
+
+    }
   });
 
   it.each(VARIANTS.map(([label]) => label))("returns reviewer scores to a user with nested args (%s)", async (label) => {
@@ -445,6 +512,34 @@ describe("orchestratorTools (Restate)", () => {
     }
   });
 
+  it.each(VARIANTS.map(([label]) => label))("a keyed webhook delivery dispatches once (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const previous = process.env.GITHUB_TOKEN_SOURCE;
+    let dispatches = 0;
+    process.env.GITHUB_TOKEN_SOURCE = "builddown";
+    setGithubWebhookToolDeps(() => { dispatches++; return {}; });
+    try {
+      const body = {
+        caller: serviceCaller({ grants: ["webhooks"] }),
+        args: { event: "ping", deliveryId: `keyed-${label}`, payload: {} },
+      };
+      const headers = { "idempotency-key": `webhook-${label}` };
+      const first = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", body, headers);
+      const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", body, headers);
+      expect(first.isError).not.toBe(true);
+      expect(second).toEqual(first);
+      expect(dispatches).toBe(1);
+      const refused = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", { ...body, caller: SYSTEM });
+      expect(refused.isError).toBe(true);
+      expect(refused.content?.[0]?.text).toBe(forbiddenText("deliver_github_webhook"));
+      expect(dispatches).toBe(1);
+    } finally {
+      setGithubWebhookToolDeps(null);
+      if (previous === undefined) delete process.env.GITHUB_TOKEN_SOURCE;
+      else process.env.GITHUB_TOKEN_SOURCE = previous;
+    }
+  });
+
   it.each(VARIANTS.map(([label]) => label))("the webhooks grant reaches only deliver_github_webhook (%s)", async (label) => {
     const env = environments.get(label)!;
     // Bootstrap discovery with a harmless read, then select from the actual registry.
@@ -454,6 +549,14 @@ describe("orchestratorTools (Restate)", () => {
     const { handlers } = await response.json() as { handlers: Array<{ name: string; metadata?: Record<string, string> }> };
     const admins = handlers.filter((handler) => handler.metadata?.["mcp.role"] === "admin");
     expect(admins.length).toBeGreaterThan(0);
+    const discovered = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+    expect(discovered.find(t => t.name === "deliver_github_webhook")).toMatchObject({
+      operation: "write", grant: "webhooks", grantOnly: true,
+    });
+    expect(discovered.filter(t => toolAllowsCaller(t, serviceCaller({ grants: ["webhooks"] })))
+      .map(t => t.name)).toContain("deliver_github_webhook");
+    expect(discovered.filter(t => toolAllowsCaller(t, systemCaller()))
+      .map(t => t.name)).not.toContain("deliver_github_webhook");
     const args = { action: "cancel", attemptId: "test-attempt", pipeline: "kg-refresh",
       backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
@@ -683,6 +786,77 @@ describe("orchestratorTools (Restate)", () => {
       const handler = metadata.handlers.find((h) => h.name === "get_tenant_health");
       expect(handler?.metadata?.["mcp.type"]).toBe("tool");
       expect(handler?.metadata?.["mcp.role"]).toBe("user");
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "every handler publishes mcp.type/mcp.role/mcp.operation and discovery returns the same role and operation (%s)",
+    async (label) => {
+      const env = environments.get(label);
+      if (!env) throw new Error(`environment "${label}" did not start`);
+
+      // One harmless read refreshes the deployment record, which then carries every handler's metadata.
+      await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", {
+        caller: SYSTEM,
+        args: {},
+      });
+
+      const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
+      expect(response.ok).toBe(true);
+      const metadata = (await response.json()) as {
+        handlers: Array<{ name: string; metadata?: Record<string, string> }>;
+      };
+      const handlerNames = Object.keys((orchestratorTools as unknown as { service: Record<string, unknown> }).service);
+      expect(metadata.handlers.map((handler) => handler.name).sort()).toEqual([...handlerNames].sort());
+
+      for (const handler of metadata.handlers) {
+        expect(handler.metadata?.["mcp.type"], handler.name).toBe("tool");
+        expect(["user", "admin"], handler.name).toContain(handler.metadata?.["mcp.role"]);
+        expect(["read", "write"], handler.name).toContain(handler.metadata?.["mcp.operation"]);
+      }
+
+      const deps: DiscoverToolsDeps = { adminBaseUrl: env.adminAPIBaseUrl() };
+      const discovered = await discoverTools(deps);
+      expect(discovered.map((tool) => tool.name).sort()).toEqual([...handlerNames].sort());
+      for (const handler of metadata.handlers) {
+        const entry = discovered.find((tool) => tool.name === handler.name);
+        expect(entry?.role, handler.name).toBe(handler.metadata?.["mcp.role"]);
+        expect(entry?.operation, handler.name).toBe(handler.metadata?.["mcp.operation"]);
+      }
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "toolOperation reads each handler's published operation from the variant's admin API (%s)",
+    async (label) => {
+      const env = environments.get(label);
+      if (!env) throw new Error(`environment "${label}" did not start`);
+
+      // One harmless read refreshes the deployment record, which then carries every handler's metadata.
+      await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", { caller: SYSTEM, args: {} });
+      resetToolOperationCache();
+      const deps = { adminBaseUrl: env.adminAPIBaseUrl() };
+      expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+      expect(await toolOperation("get_runner_mode", deps)).toBe("read");
+      expect(await toolOperation("no_such_handler", deps)).toBeUndefined();
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "callTool against the real ingress answers a missing well-formed handler with a 404 tool error (%s)",
+    async (label) => {
+      const env = environments.get(label);
+      if (!env) throw new Error(`environment "${label}" did not start`);
+
+      const result = await callTool("no_such_handler", {}, { ...SYSTEM, grants: [] }, {
+        ingressBaseUrl: env.baseUrl(),
+        permitsExternalCall: () => true,
+        restateReady: () => true,
+      });
+      expect(result.status).toBe("ok");
+      if (result.status !== "ok") throw new Error("unreachable");
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toMatch(/^404/);
     },
   );
 
@@ -1240,6 +1414,63 @@ describe("orchestratorTools (Restate)", () => {
     expect(replayInsideCounter).toBe(1);
     expect(replayOutsideCounter).toBeGreaterThan(1);
   });
+
+  it.each(VARIANTS.map(([label]) => label))("checks a slow multi-invocation OpenRouter batch with a secret-free journal and admin discovery (%s)", async label => {
+    const env = environments.get(label)!;
+    const key = "SENTINEL-RESTATE-OPENROUTER-KEY";
+    const body = "SENTINEL-RESTATE-OPENROUTER-BODY";
+    const dispatchId = `cost-check-${label}`;
+    saveAccountProfileRevision({ ...makeStageAgentProfile(), profileId: dispatchId, provider: "openrouter",
+      authMode: "openrouter-api-key", metadata: { credentialRef: `model-account:${dispatchId}` } });
+    dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'implementation', ?, 1, 'claude', 'openrouter', 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`)
+      .run(dispatchId, dispatchId, dispatchId, JSON.stringify({ costUsd: 0.3, openrouterGenerations: ["gen-1", "gen-2"] }));
+    for (let i = 0; i < 6; i++) {
+      dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, ?, 'implementation', ?, 1, 'claude', 'openrouter', 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`)
+        .run(`${dispatchId}-${i}`, dispatchId, dispatchId, JSON.stringify({ costUsd: 0.1, openrouterGenerations: ["gen-1"] }));
+    }
+    const credentials = createModelAuthRuntime({ config: { githubAppId: "", githubAppPrivateKey: "", sessionImage: "" } }).credentials;
+    credentials.resolveProtectedSecret = () => key;
+    const fake = fakeFetch({ "GET /api/v1/generation": async ({ url, headers }) => {
+      await new Promise(resolve => setTimeout(resolve, 9_000)); // restate-test-allow: slow HTTP dependency exercises the dispatch-wide pool
+      expect(headers.get("authorization")).toBe(`Bearer ${key}`);
+      return { json: { data: { total_cost: url.searchParams.get("id") === "gen-1" ? 0.1 : 0.2 }, extra: body } };
+    } });
+    setOpenRouterCostCredentialDeps(credentials, fake.fetch);
+    try {
+      const invoke = (caller: Caller) => callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "check_openrouter_costs", { caller, args: { dispatchId } });
+      expect((await invoke(serviceCaller())).isError).toBe(true);
+      expect(fake.calls).toHaveLength(0);
+      const result = await invoke(systemCaller());
+      expect(JSON.parse(result.content[0]!.text).invocations[0]).toMatchObject({ status: "match", differenceUsd: "0" });
+      expect(fake.calls).toHaveLength(8);
+      const comparisons = JSON.parse(result.content[0]!.text).invocations;
+      expect(comparisons).toHaveLength(7);
+      expect(comparisons.every((comparison: { status: string }) => comparison.status === "match")).toBe(true);
+      const metadata = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/check_openrouter_costs`).then(r => r.json());
+      expect(OPENROUTER_COST_TOOL_TIMEOUT_MS).toBe(560_000);
+      expectDurationMs(metadata.inactivity_timeout, OPENROUTER_COST_TOOL_TIMEOUT_MS, "inactivity_timeout");
+      expectDurationMs(metadata.abort_timeout, OPENROUTER_COST_TOOL_TIMEOUT_MS + 300_000, "abort_timeout");
+      expect(metadata.abort_timeout).not.toEqual(metadata.inactivity_timeout);
+      const catalog = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+      expect(catalog.find(t => t.name === "check_openrouter_costs")).toMatchObject({ role: "admin" });
+      const invocations = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'orchestratorTools' AND target_handler_name = 'check_openrouter_costs'");
+      const journals: string[] = [];
+      for (const invocation of invocations) {
+        const entries = await journalEntries(env.adminAPIBaseUrl(), String(invocation.id));
+        expect(entries.length).toBeGreaterThan(0);
+        const text = journalText(entries);
+        journals.push(text);
+        expect(text).not.toContain(key);
+        expect(text).not.toContain(body);
+      }
+      expect(journals.join("\n")).toContain("check-openrouter-costs");
+      expect(journals.join("\n")).toContain("match");
+    } finally { setOpenRouterCostCredentialDeps(null); }
+  }, 90_000);
 
   it("imports an environment account through one secret-free journal step", async () => {
     const env = environments.get("strict")!;

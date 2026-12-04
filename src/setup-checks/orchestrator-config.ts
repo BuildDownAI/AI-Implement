@@ -160,9 +160,10 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
     onAdminPath: false,
     perProject: false,
     verifiable: true,
-    contextReaders: ["env"],
-    run: ({ env }) => {
-      if (!isRemoteKgStore(env)) return [{
+    contextReaders: [],
+    run: () => {
+      // The image decides the source: only the Stardog image carries the marker.
+      if (!isRemoteKgStore()) return [{
         state: "not-applicable",
         detail: "The knowledge graph is served from the local sidecar store",
       }];

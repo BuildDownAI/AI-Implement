@@ -21,8 +21,8 @@ On Models & providers, the Orchestrator stage defaults card edits this list with
 - Projects do not store a list. A project that overrides `accountProfileId` runs with its project account first, followed by the defaults in order without repeating that profile. Blank default models inherit the first default model, not the project model. Defaults that would move from a subscription to paid API use are omitted. A project that overrides other fields keeps the default's fallbacks.
 - `invocationTimeoutMs` is a stage field, merged field by field. A project `fallbackModel` takes precedence over the default. If a project overrides `provider` or `accountProfileId` without setting its own `fallbackModel`, the stage has no fallback model, even when the override equals the default value. Otherwise, the default `fallbackModel` is inherited, including for model-only overrides. The effective `fallbackModel` must differ from the stage model.
 
-The implementation stage can also store `fallbackAccountProfileId`, paired with
-`fallbackModel`. It is refused in orchestrator defaults and on planning and review.
+The implementation and planning stages can also store `fallbackAccountProfileId`,
+paired with `fallbackModel`. It is refused in orchestrator defaults and on review.
 A save is refused when the account is set without a project `fallbackModel`, when it
 equals entry 1's account, or when its profile is unknown, disabled, incompatible or
 unsupported by the backend. `null` clears it. When set, entry 2 is that account with
@@ -32,7 +32,9 @@ the subscription-to-paid filter does not apply to the operator-named entry. The
 fallback model belongs to that account, so `fallbackModels` is empty for the stage and
 the model is not used as a same-account overload fallback on entry 1. Without the
 field, `fallbackModel` keeps its existing same-account behavior. Row 2 of the A/B test
-is entry 2, so a fallback account makes row 2 that account and model.
+is entry 2, so a fallback account makes row 2 that account and model. When planning is
+the stage under test, that named entry and model are row 2 of a planning run; otherwise
+the stored planning pair has no runtime effect.
 If a later orchestrator defaults change makes entry 1 use the saved fallback account,
 dispatch skips that named entry like any other unusable fallback and continues with
 later defaults; the next project save is refused until the collision is cleared.
@@ -45,42 +47,66 @@ The Projects Agents tab has no mode control. It shows the project mode and names
 
 ### A/B test toggle
 
-Project settings may store an optional boolean `abTest` in the
-`implementation` stage only. Absent means false. Other types (including null),
-other stages, and orchestrator defaults reject this field.
+For the manual live procedure on TEST, see the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md), parameterized by the stage under test.
+
+Project settings may store an optional boolean `abTest` on `implementation` and
+`planning` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null),
+`review`, and orchestrator defaults reject this field. A project may have only one
+stage under test: a save that leaves `abTest` true on both is refused, naming the
+stage already under test. Turning one off and the other on in the same save is
+accepted, so the operator can move the test atomically.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
-and saves it with **Save agent settings**, including for legacy projects.
+in each eligible stage block, and saves it with **Save agent settings**, including for
+legacy projects. Checking one stage disables the other's checkbox and names the stage
+under test until it is turned off.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed runs participate when the stored project toggle is true, an admission record
-exists and is not planning, a tracker issue is found, no implementation model override
-is set on the issue, and the runtime provides the ModelAbTest ingress client.
+Managed runs participate when the stored project toggle is true, the dispatch runs that
+stage, a tracker issue is found, no issue model override is set for that stage, and the
+runtime provides the ModelAbTest ingress client. A planning dispatch participates only
+when planning is under test; an implementation or review-fix dispatch participates only
+when implementation is under test. Every other dispatch gets no row and stores no A/B
+record.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
 ModelAbTest alone assigns the row for the project and issue. If the object does not
 answer, preparation holds with `preparation_failed`; it never guesses a row.
 An issue that started before the toggle was on gets its row at its next run.
-Preparation receives the assigned row and tracker issue id.
-Row `first` uses ordinary resolution. Row `second` starts implementation at entry 2,
+Preparation receives the assigned row, its stage and the tracker issue id. The stage is
+a value on both the request and the stored record, so the same code serves planning and
+implementation. A record written before the stage became a value is read as
+`implementation`.
+Row `first` uses ordinary resolution. Row `second` starts the stage under test at entry 2,
 with blank models inherited from entry 1 before selection; entry 1 is excluded from
 selection and fallbacks, and a project account override is not mandatory for this row.
 With a project fallback account, that named entry and its fallback model are row 2.
-Planning and review are unchanged. The second row is usable only when the chosen
-implementation entry is entry 2 (stored chosen index 1). If resolution selects any
-other entry, fails, chooses the same provider and model as entry 1
+The other stages resolve as they do with no test. A planning run on row 2 keeps its
+planning tool list and read-only policy; the row changes only its account and model.
+The second row is usable only when the chosen entry for the stage under test is entry 2
+(stored chosen index 1). If resolution selects any other entry, fails, chooses the same
+provider and model as entry 1
 (including an inherited blank model), or its credential is
 not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
 reason `no-second-row`. This is a moved run in group `second`, never a refusal.
-Operational database failures still fail preparation.
+The same fallback applies when the chosen row-2 account fails the runner capability check
+(`checkSelection`): for example an OpenRouter account on a GitHub Actions project whose
+synced workflow lacks the `openrouter-accounts-v1` marker. The check runs on the fresh
+snapshot before it is stored, so the run prepares on row 1 and records `no-second-row`;
+the rejected account is not retained as a row-1 fallback. A stored snapshot is never
+rechecked or rewritten. A row 1 that fails the capability check remains a configuration
+error. Operational database failures still fail preparation.
 
-The immutable `resolved_config_json` stores `abTest: { stage: "implementation", row,
-issueId }`, always retaining the row from ModelAbTest, plus `reason: "no-second-row"`
+The immutable `resolved_config_json` stores `abTest: { stage, row, issueId }`, always
+retaining the row from ModelAbTest, plus `reason: "no-second-row"`
 when ordinary resolution is used instead. Retries reuse that record;
-`loadStoredAbTest` reads it with the project key and stored implementation selection
+`loadStoredAbTest` reads it with the stage, project key and stored selection for that stage
 `chosen` index (defaulting to 0 without a stored selection). A run is moved if that
-index differs from its row (0 for first, 1 for second), or an implementation call
-differs from its stored model or provider. Without an explicit row there is no
-new key. Managed dispatch omits A/B assignment for implementation issue-model overrides.
+index differs from its row (0 for first, 1 for second), or a call for the stage under test
+differs from its stored model or provider. Fleet comparisons exclude every run of
+a moved issue from that row’s figures. Planning comparisons use linked implementation
+and review-fix jobs for outcomes, while usage and stage duration come from planning
+runs. Without an explicit row there is no new key. Managed dispatch omits A/B assignment for an issue-model override on the stage
+under test.
 Historical `preferOpenModel` metadata is discarded on read and omitted on the next save.
 
 Before rolling back this feature, remove the `abTest` key entirely from every
@@ -136,7 +162,41 @@ Repeated refusals count as dispatch failures and park the issue at the limit.
 Recover by setting the project to legacy, or by merging the workflow sync pull request
 and removing the park.
 
-OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider at `https://openrouter.ai/api/v1`, using the selected key in `OPENROUTER_API_KEY`.
+OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider, normally at this invocation's loopback meter (see below), using the selected key in `OPENROUTER_API_KEY`.
+
+### Codex metering and cost for OpenRouter
+
+Each `CodexExecutor.invoke()` that selects OpenRouter starts one loopback meter
+(`startOpenRouterMeter` in `src/pipeline/openrouter-meter.ts`) and closes it in a
+`finally`, so every internal retry of that invoke shares one meter and a later
+invoke gets its own. The executor points all three `base_url` places at the
+meter's `http://127.0.0.1:<port>/api/v1`: the `codex exec` `-c` pairs, the
+app-server `-c` pairs, and the app-server's generated `config.toml`. `env_key`,
+`wire_api`, the `x-session-id` header and the model catalog are unchanged, and
+other providers keep today's arguments exactly.
+
+Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
+to the child's `NO_PROXY` and `no_proxy` while a meter is active, so meter
+loopback traffic never goes to the proxy. Existing entries are kept. The meter’s
+outbound agent honors the runner’s `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
+settings (including lowercase variants) through Node 24’s built-in proxy support.
+SSE observation bounds the pending event and undelimited tail to 16 MiB; on
+overflow it releases its copy and stops observing that reply, leaving cost
+unavailable and forwarding unchanged.
+
+Cost rule: when the meter saw at least one call and every call reported a
+non-null `usage.cost`, the invocation's `RunTelemetry.costUsd` is the exact
+decimal sum of those calls (converted to a number only at that boundary), and
+the cost status is `reported`. Zero calls, or any call without a cost, gives
+`null` / `unavailable`, never `0`. The metered cost replaces any cost Codex's
+own events carried for an OpenRouter invocation. A call without a generation id
+contributes no id, but the invocation still reports the ids it did see.
+
+If the meter cannot start, the executor logs one fixed warning, points Codex at
+`https://openrouter.ai/api/v1` as before, and reports cost `unavailable`. A
+metering fault never stops a run. The meter closes after success, error, timeout
+and cancel; a child that outlives the meter fails to connect rather than
+blocking the runner.
 
 ### Codex sticky routing for OpenRouter
 
