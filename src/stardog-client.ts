@@ -8,6 +8,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { getStardogRunToken, getStardogValues, stardogDataset } from "./kg-graph-source.js";
 
 /**
@@ -22,6 +23,12 @@ export const DEFAULT_STARDOG_RUN_CONSOLE = "https://console.stardog.run";
 
 /** One real query; each try is billed, so a switch sends as few as it can. */
 export const STARDOG_COUNT_TRIPLES_QUERY = "SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }";
+
+/** Only `.nt` entries name data graphs; the ontology entry names a Stardog system graph. */
+const STARDOG_DATA_FILE = /^data\/[A-Za-z0-9._-]+\.nt$/;
+
+/** An `http`/`https` IRI without the characters that could break out of a `CLEAR GRAPH` term. */
+const STARDOG_GRAPH_IRI = /^https?:\/\/[^\x00-\x20<>"{}|\\^`]+$/u;
 
 export type StardogImportEvent = "done" | { failed: string } | null;
 
@@ -283,9 +290,44 @@ function safeDetail(text: string, secrets: string[]): string {
     .replace(/Bearer\s+[^\s"',}]+/gi, "[redacted]").slice(0, 2000);
 }
 
-async function startImport(fetchImpl: typeof fetch, packageDir: string, files: string[], target: StardogTarget) {
+/** The graphs the import loads, read and validated before any request to Stardog. */
+async function importGraphs(packageDir: string): Promise<string[]> {
+  const kit: unknown = parseYaml(await readFile(join(packageDir, "kit.yaml"), "utf8"));
+  const data = kit && typeof kit === "object" && !Array.isArray(kit) ? (kit as { data?: unknown }).data : undefined;
+  if (!Array.isArray(data)) throw new Error("Stardog Run import kit.yaml has no data list");
+  const graphs: string[] = [];
+  for (const entry of data) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const file = (entry as { file?: unknown }).file;
+    if (typeof file !== "string" || !STARDOG_DATA_FILE.test(file)) continue;
+    const graph = (entry as { graph?: unknown }).graph;
+    if (typeof graph !== "string" || !STARDOG_GRAPH_IRI.test(graph)) {
+      throw new Error("Stardog Run import kit.yaml has an invalid data graph");
+    }
+    if (!graphs.includes(graph)) graphs.push(graph);
+  }
+  return graphs;
+}
+
+/** One SPARQL update; Stardog may apply a clear whose answer is lost, so only a refusal means nothing changed. */
+async function clearGraphs(fetchImpl: typeof fetch, endpoint: string, db: string, bearer: string, graphs: string[]): Promise<void> {
   const signal = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
-  const auth = await importAuth(fetchImpl, signal);
+  const update = graphs.map(graph => `CLEAR SILENT GRAPH <${graph}>`).join(";");
+  const response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}/update`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ update }).toString(),
+    signal,
+  }).catch(() => {
+    if (signal.aborted) throw new Error(`Stardog Run clear timed out after ${STARDOG_REQUEST_TIMEOUT_MS} ms; the KG graphs may be cleared`);
+    throw new Error("Stardog Run clear request failed: transport error; the KG graphs may be cleared");
+  });
+  void response.body?.cancel().catch(() => {});
+  if (!response.ok) throw new Error(`Stardog Run clear answered HTTP ${response.status}`);
+}
+
+async function startImport(fetchImpl: typeof fetch, packageDir: string, files: string[], target: StardogTarget) {
+  const graphs = await importGraphs(packageDir);
   const form = new FormData();
   for (const file of files) {
     if (!/^(kit\.yaml|ontology\.ttl|data\/[A-Za-z0-9._-]+\.nt)$/.test(file) || file.includes("..")) {
@@ -293,20 +335,32 @@ async function startImport(fetchImpl: typeof fetch, packageDir: string, files: s
     }
     form.append("files", new Blob([await readFile(join(packageDir, file))]), `${basename(packageDir)}/${file}`);
   }
-  const query = new URLSearchParams({ replace: "true", endpoint: auth.endpoint, database: target.db });
-  const body = await fetchJson(fetchImpl, `${auth.platform}/voicebox/kits/import?${query}`, {
-    method: "POST", headers: { Authorization: `Bearer ${auth.bearer}`, "X-Voicebox-Auth": `Bearer ${auth.apiToken}` }, body: form,
-  }, "import", signal);
-  const kitId = stringField(body, "kit_id", "import");
-  const publishId = stringField(body, "publish_id", "import");
-  for (const [field, id] of [["kit_id", kitId], ["publish_id", publishId]]) {
-    let reason: string | undefined;
-    if (id.length > 256) reason = "too long";
-    else if (/[\s\p{Cc}]/u.test(id)) reason = "control or whitespace character";
-    else if ([auth.apiToken, auth.bearer].some(secret => id.includes(secret))) reason = "contains a credential";
-    if (reason) throw new Error(`Stardog Run import returned an invalid ${field}: ${reason}`);
+  const auth = await importAuth(fetchImpl, AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS));
+  const cleared = graphs.length > 0;
+  if (cleared) {
+    await clearGraphs(fetchImpl, auth.endpoint, target.db, auth.bearer, graphs);
   }
-  return { kitId, publishId };
+  try {
+    const signal = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
+    const query = new URLSearchParams({ replace: "true", endpoint: auth.endpoint, database: target.db });
+    const body = await fetchJson(fetchImpl, `${auth.platform}/voicebox/kits/import?${query}`, {
+      method: "POST", headers: { Authorization: `Bearer ${auth.bearer}`, "X-Voicebox-Auth": `Bearer ${auth.apiToken}` }, body: form,
+    }, "import", signal);
+    const kitId = stringField(body, "kit_id", "import");
+    const publishId = stringField(body, "publish_id", "import");
+    for (const [field, id] of [["kit_id", kitId], ["publish_id", publishId]]) {
+      let reason: string | undefined;
+      if (id.length > 256) reason = "too long";
+      else if (/[\s\p{Cc}]/u.test(id)) reason = "control or whitespace character";
+      else if ([auth.apiToken, auth.bearer].some(secret => id.includes(secret))) reason = "contains a credential";
+      if (reason) throw new Error(`Stardog Run import returned an invalid ${field}: ${reason}`);
+    }
+    return { kitId, publishId };
+  } catch (err) {
+    if (!cleared) throw err;
+    // This try begins only after an accepted clear, so every failure here leaves no good graph.
+    throw new Error(`${err instanceof Error ? err.message : String(err)}; the KG graphs were cleared and Stardog has no good graph until a new import passes`);
+  }
 }
 
 async function readEvents(fetchImpl: typeof fetch, kitId: string, publishId: string, { maxMs }: { maxMs: number }): Promise<StardogImportEvent> {
