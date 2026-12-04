@@ -1213,6 +1213,8 @@ it("runs BuildDown checks with production facts without any App JWT requests", a
   const api = fakeFetch({
     "POST /api/auth/oauth2/token": { json: { access_token: "cp-token" } },
     "POST /api/connections/github/token": { json: { token: "ghs_read", expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1, account: { login: "o" }, appSlug: "managed", repositorySelection: "all", permissions: { contents: "read" }, installationPermissions: permissions } },
+    "GET /repos/other/docs": { json: { private: false } },
+    "GET /repos/other/skills": { json: { private: false } },
     "GET /repos/o/app": { json: { private: false, permissions: { push: true } } },
     "GET /repos/o/app/tarball/main": { status: 404 },
     "GET /repos/o/app/contents/.github/workflows/claude-implement.yml": { status: 404 },
@@ -1220,13 +1222,33 @@ it("runs BuildDown checks with production facts without any App JWT requests", a
     "GET /repos/BuildDownAI/bd-knowledge-graph-base": { json: { private: false } },
     "POST /graphql": { json: { data: { r0: { defaultBranchRef: { name: "main" }, isPrivate: false, e0: null, e1: null, e2: null, p0: { nodes: [] } } } } },
   }).install();
-  const ctx = checks.createSetupCheckContext({ env, restateStatus: () => ({ sidecar: { state: "running" }, registration: { state: "registered" } }), mappings: () => ({ ENG: makeMapping({ owner: "o", repo: "app", executionMode: "fly-machines" }) }), trackerProvider: async () => makeProvider(), trackerSetupFacts: async () => null });
+  const ctx = checks.createSetupCheckContext({ env, restateStatus: () => ({ sidecar: { state: "running" }, registration: { state: "registered" } }), mappings: () => ({ ENG: makeMapping({ owner: "o", repo: "app", executionMode: "fly-machines", referenceRepos: [{ repo: "https://github.com/other/docs", path: "docs" }], skillsRepo: "https://github.com/other/skills" }) }), trackerProvider: async () => makeProvider(), trackerSetupFacts: async () => null });
   const run = await checks.runSetupChecks(ctx);
   await ctx.githubSetupFacts().repositories("o");
-  for (const id of ["env.github-app", "github.app-identity", "github.clock", "github.webhook-signature", "github.webhook-events", "github.installation", "github.permissions", "github.builddown-runs"]) {
+  for (const id of ["env.github-app", "github.app-identity", "github.clock", "github.webhook-signature", "github.webhook-events", "github.installation", "github.permissions", "github.builddown-runs", "github.reference-repos", "github.skills-repo"]) {
     expect(run.results.find((row) => row.id === id), id).toMatchObject({ state: "pass" });
+  }
+  await expect(ctx.githubSetupFacts().installation("other")).resolves.toBeNull();
+  for (const repo of ["docs", "skills"]) {
+    const reads = api.calls.filter((call) => call.path === `/repos/other/${repo}`);
+    expect(reads).toHaveLength(1);
+    expect(reads[0].headers.has("authorization")).toBe(false);
   }
   expect(api.calls.some((call) => call.path === "/graphql")).toBe(true);
   expect(api.calls.some((call) => call.path === "/app" || call.path === "/app/hook/deliveries")).toBe(false);
   expect(run.results.filter((row) => row.fix === "The check itself could not run, its detail names the error.")).toEqual([]);
+});
+
+it.each([401, 403, 429, 503])("preserves BuildDown installation lookup errors with status %s", async (status) => {
+  const env = { GITHUB_TOKEN_SOURCE: "builddown", BUILDDOWN_OIDC_ISSUER: "https://cp.example.com", BUILDDOWN_OIDC_CLIENT_ID: "id", BUILDDOWN_OIDC_CLIENT_SECRET: "secret" };
+  for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+  const api = fakeFetch({
+    "POST /api/auth/oauth2/token": { json: { access_token: "cp-token" } },
+    "POST /api/connections/github/token": { status, json: { error: "lookup_failed" } },
+  }).install();
+  const facts = checks.createSetupCheckContext({ env, restateStatus: () => ({ sidecar: { state: "running" }, registration: { state: "registered" } }) }).githubSetupFacts();
+
+  await expect(facts.installation("other")).rejects.toMatchObject({ status });
+  await expect(facts.installation("OTHER")).rejects.toMatchObject({ status });
+  expect(api.calls.filter((call) => call.path === "/api/connections/github/token")).toHaveLength(1);
 });

@@ -18,6 +18,7 @@ import { getDatabasePath, getDb } from "../dedup.js";
 import { readKgSourceRepo } from "../deploy.js";
 import { getAppInstallation, getScopedInstallationToken, listInstallationRepositoryNames, readAppIdentity } from "../github-app-auth.js";
 import { readPublicRepository, readRepositoryFacts } from "../github.js";
+import { GitHubApiError } from "../github-errors.js";
 import { ORCHESTRATOR_INSTANCE_ID, readOrchestratorHealth, type HealthSetupChecks } from "../health-body.js";
 import { runKgRefreshPreflight } from "../kg-refresh.js";
 import { getRunnerBackendSource, getFlySessionsConfig, getOrchestratorSettings } from "../orchestrator-settings.js";
@@ -105,7 +106,13 @@ function createGitHubSetupFacts(ctx: SetupCheckContext): GitHubSetupFacts {
     }),
     installation: (owner) => once(`installation:${owner.toLowerCase()}`, async () => {
       const { appId, privateKey } = app();
-      return getAppInstallation(appId, privateKey, owner);
+      try {
+        return await getAppInstallation(appId, privateKey, owner);
+      } catch (error) {
+        // BuildDown throws for an absent installation; repository checks need null to try a public read.
+        if (error instanceof GitHubApiError && error.status === 404) return null;
+        throw error;
+      }
     }),
     installationRepositories: (owner) => once(`installation-repositories:${owner.toLowerCase()}`, async () => {
       const installation = await facts.installation(owner);
