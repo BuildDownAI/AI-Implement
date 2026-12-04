@@ -61,6 +61,7 @@ const unreachable = (err: unknown): SetupCheckOutcome => ({
 
 /** Why GitHub cannot be asked as the App, in env.github-app's own words, or null when it can. */
 function credentialsGate(ctx: Pick<SetupCheckContext, "env">): SetupCheckOutcome | null {
+  if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return null;
   const problem = appCredentialsProblem(ctx.env);
   return problem ? { state: "cannot-verify", detail: `${problem}, so GitHub cannot be asked as the App`, ...waitOnCheck("env.github-app") } : null;
 }
@@ -113,7 +114,7 @@ async function readAppFor(ctx: AppReads, subject: string): Promise<{ app: Accept
 async function judgeProjects(
   ctx: DeclaredSetupCheckContext<"env" | "mappings", "app">,
   subject: string,
-  judge: (app: AcceptedApp, mapping: RepoMapping, key: string) => Promise<SetupCheckOutcome>,
+  judge: (app: AcceptedApp | null, mapping: RepoMapping, key: string) => Promise<SetupCheckOutcome>,
   notNeeded: (mapping: RepoMapping) => SetupCheckOutcome | null = () => null,
 ): Promise<SetupCheckOutcome[]> {
   const projects = Object.entries(ctx.mappings());
@@ -122,6 +123,7 @@ async function judgeProjects(
   return Promise.all(projects.map(async ([key, mapping]): Promise<SetupCheckOutcome> => {
     const off = notNeeded(mapping);
     if (off) return { ...off, project: key };
+    if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return { ...(await judge(null, mapping, key).catch(unreachable)), project: key };
     const read = await readAppFor(ctx, subject);
     if ("outcome" in read) return { ...read.outcome, project: key };
     return { ...(await judge(read.app, mapping, key).catch(unreachable)), project: key };
@@ -211,6 +213,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["app"],
     waitsOnChecks: ["env.github-app"],
     run: async (ctx) => {
+      if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return [{ state: "pass", detail: "managed by BuildDown" }];
       const read = await readApp(ctx);
       if ("outcome" in read) return [read.outcome];
       const { app } = read;
@@ -239,6 +242,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["app"],
     waitsOnChecks: ["env.github-app"],
     run: async (ctx) => {
+      if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return [{ state: "pass", detail: "managed by BuildDown" }];
       const read = await readApp(ctx);
       if ("outcome" in read) return [read.outcome];
       const skew = clockSkewSeconds(read.app);
@@ -272,7 +276,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
           state: "fail",
           detail: `The App is not installed on ${owner}, so the orchestrator cannot dispatch to or clone ${owner}/${repo}`,
           fix: `Install the App on ${owner}.`,
-          fixUrl: appInstallUrl(app.slug),
+          ...(app ? { fixUrl: appInstallUrl(app.slug) } : {}),
         };
       }
       const included = await facts.installationRepositories(owner);
@@ -282,7 +286,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
           state: "fail",
           detail: `The App's installation on ${owner} does not include ${repo}, so the orchestrator cannot dispatch to or clone it`,
           fix: `Add ${repo} to the App's installation on ${owner}.`,
-          fixUrl: appInstallUrl(app.slug),
+          ...(app ? { fixUrl: appInstallUrl(app.slug) } : {}),
         };
       }
       return { state: "pass", detail: `The App's installation on ${owner} includes ${repo}` };
@@ -349,6 +353,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     githubReaders: ["deliveries"],
     waitsOnChecks: ["env.github-app", "github.app-identity"],
     run: async (ctx) => {
+      if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return [{ state: "pass", detail: "managed by BuildDown" }];
       if (!ctx.env.GITHUB_WEBHOOK_SECRET) return [{ state: "not-applicable", detail: "GITHUB_WEBHOOK_SECRET is not set, so there is no webhook signature to check" }];
       const gate = credentialsGate(ctx);
       if (gate) return [gate];
@@ -388,6 +393,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
     waitsOnChecks: ["env.github-app", "github.app-identity"],
     // An installation whose owner has not accepted the permission an event needs shows on github.permissions, per project.
     run: async (ctx) => {
+      if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return [{ state: "pass", detail: "managed by BuildDown" }];
       // Without the secret every delivery is refused, which github.webhook-signature reports, so no event is received to judge.
       if (!ctx.env.GITHUB_WEBHOOK_SECRET) return [];
       const read = await readApp(ctx);

@@ -88,6 +88,7 @@ function createGitHubSetupFacts(ctx: SetupCheckContext): GitHubSetupFacts {
   const app = () => {
     const appId = ctx.env.GITHUB_APP_ID;
     const privateKey = ctx.env.GITHUB_APP_PRIVATE_KEY;
+    if (ctx.env.GITHUB_TOKEN_SOURCE === "builddown") return { appId: "", privateKey: "" };
     if (!appId || !privateKey) throw new Error("GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY are not both set");
     return { appId, privateKey };
   };

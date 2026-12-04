@@ -70,6 +70,7 @@ export const SETUP_CHECK_IDS = [
   // github-config.ts
   "github.app-identity",
   "github.clock",
+  "github.builddown-runs",
   "github.installation",
   "github.permissions",
   "github.target-secrets",
