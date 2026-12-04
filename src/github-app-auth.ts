@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { GitHubApiError } from "./github-errors.js";
 import { defaultFetchSignal } from "./github.js";
+import { isValidBuilddownLinearIssuer } from "./linear-app-auth.js";
 
 export interface InstallationDetails {
   token: string;
@@ -15,6 +16,97 @@ const tokenCache = new Map<string, { token: string; expiresAt: number; installat
 const scopedTokenCache = new Map<string, { token: string; expiresAt: string; staleAt: number; installationId: number }>();
 let cachedAppSlug: string | null = null;
 const TOKEN_CACHE_TTL_MS = 50 * 60 * 1000;
+
+/** Account identity is shared across broad and scoped tokens, including cached owner misses. */
+let builddownAccount: string | null = null;
+
+interface BuilddownInstallation {
+  token: string;
+  expiresAt: string;
+  installationId: number;
+  account: { login: string };
+  appSlug: string;
+  permissions: Record<string, string>;
+  installationPermissions: Record<string, string>;
+  repositorySelection: "all" | "selected";
+}
+
+function usesBuilddown(): boolean {
+  return process.env.GITHUB_TOKEN_SOURCE === "builddown";
+}
+
+function notInstalled(owner: string): GitHubApiError {
+  return new GitHubApiError({ status: 404, path: `/orgs/${owner}/installation`,
+    message: `GitHub App not installed for owner "${owner}" (404)` });
+}
+
+function checkBuilddownOwner(owner: string): void {
+  if (builddownAccount !== null && builddownAccount.toLowerCase() !== owner.toLowerCase()) {
+    throw notInstalled(owner);
+  }
+}
+
+/** Never attach upstream bodies or transport errors: either may contain credentials. */
+async function builddownFetch(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, { ...init, redirect: "error", signal: defaultFetchSignal() });
+  } catch {
+    throw new GitHubApiError({ status: 503, path: "/api/connections/github/token",
+      message: "BuildDown GitHub token service unavailable" });
+  }
+}
+
+async function getBuilddownInstallation(owner?: string, options?: ScopedTokenOptions): Promise<BuilddownInstallation> {
+  if (owner !== undefined) checkBuilddownOwner(owner);
+  const { BUILDDOWN_OIDC_ISSUER: rawIssuer, BUILDDOWN_OIDC_CLIENT_ID: clientId,
+    BUILDDOWN_OIDC_CLIENT_SECRET: clientSecret } = process.env;
+  if (!isValidBuilddownLinearIssuer(rawIssuer) || !clientId || !clientSecret) {
+    throw new Error("BuildDown GitHub auth needs a valid HTTPS BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
+  }
+  const issuer = rawIssuer!.replace(/\/+$/, "");
+  const oauth = await builddownFetch(`${issuer}/api/auth/oauth2/token`, {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "client_credentials", client_id: clientId,
+      client_secret: clientSecret, scope: "connections:github", resource: `${issuer}/api/connections` }),
+  });
+  if (!oauth.ok) throw new GitHubApiError({ status: oauth.status,
+    message: `BuildDown OAuth token mint failed (${oauth.status})` });
+  const identity = await oauth.json().catch(() => null) as { access_token?: unknown } | null;
+  if (typeof identity?.access_token !== "string" || !identity.access_token) throw new Error("Invalid BuildDown OAuth token response");
+  const body: { repositories?: string[]; permissions?: Record<string, string> } = {};
+  if (options?.repositories !== undefined) body.repositories = options.repositories;
+  if (options?.permissions !== undefined) body.permissions = options.permissions;
+  const path = "/api/connections/github/token";
+  const response = await builddownFetch(`${issuer}${path}`, {
+    method: "POST", headers: { Authorization: `Bearer ${identity.access_token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null) as { error?: unknown } | null;
+    if (data?.error === "not_connected") {
+      clearTokenCache();
+      throw notInstalled(owner ?? "");
+    }
+    const status = data?.error === "rate_limited" ? 429 : data?.error === "unavailable" ? 503 : response.status;
+    throw new GitHubApiError({ status, path, message: `BuildDown GitHub token mint failed (${status})` });
+  }
+  const data = await response.json().catch(() => null) as BuilddownInstallation | null;
+  if (!data || typeof data.token !== "string" || !data.token || typeof data.expiresAt !== "string"
+    || !Number.isFinite(Date.parse(data.expiresAt)) || !Number.isSafeInteger(data.installationId)
+    || typeof data.account?.login !== "string" || !data.account.login || typeof data.appSlug !== "string"
+    || !data.permissions || !data.installationPermissions
+    || !["all", "selected"].includes(data.repositorySelection)) {
+    throw new Error("Invalid BuildDown GitHub token response");
+  }
+  // A successful response may represent a reconnect to another account. Retire its predecessor's tokens.
+  if (builddownAccount !== null && builddownAccount.toLowerCase() !== data.account.login.toLowerCase()) {
+    tokenCache.clear();
+    scopedTokenCache.clear();
+  }
+  builddownAccount = data.account.login;
+  if (owner !== undefined) checkBuilddownOwner(owner);
+  return data;
+}
 
 /**
  * Wraps raw bytes in an ASN.1 TLV (tag-length-value) structure.
@@ -155,8 +247,12 @@ async function resolveInstallationId(
   return installRes.json() as Promise<AppInstallation>;
 }
 
-/** The App's installation on an owner, or null when GitHub has none on either endpoint. Uncached and mints no token. */
+/** The App's installation on an owner. Own-App lookup returns null when absent; BuildDown mints and throws on absence. */
 export async function getAppInstallation(appId: string, privateKey: string, owner: string): Promise<AppInstallation | null> {
+  if (usesBuilddown()) {
+    const data = await getBuilddownInstallation(owner);
+    return { id: data.installationId, repository_selection: data.repositorySelection, permissions: data.installationPermissions };
+  }
   const jwt = createAppJwt(appId, privateKey.replace(/\\n/g, "\n"));
   try {
     return await resolveInstallationId(githubAppHeaders(jwt), owner);
@@ -247,6 +343,11 @@ export async function getInstallation(
   privateKey: string,
   owner: string,
 ): Promise<InstallationDetails> {
+  if (usesBuilddown()) {
+    const data = await getBuilddownInstallation(owner);
+    return { token: data.token, expiresAt: Date.parse(data.expiresAt), installationId: data.installationId,
+      repositorySelection: data.repositorySelection };
+  }
   const normalizedKey = privateKey.replace(/\\n/g, "\n"); // handle \n literals from env vars
   const jwt = createAppJwt(appId, normalizedKey);
   const headers = githubAppHeaders(jwt);
@@ -331,10 +432,18 @@ export async function getScopedInstallationToken(
   owner: string,
   options?: ScopedTokenOptions,
 ): Promise<ScopedInstallationToken> {
+  if (usesBuilddown()) checkBuilddownOwner(owner);
   const cacheKey = scopedCacheKey(owner, options);
   const cached = scopedTokenCache.get(cacheKey);
   if (!options?.forceRefresh && cached && Date.now() < cached.staleAt) {
     return { token: cached.token, expiresAt: cached.expiresAt, installationId: cached.installationId };
+  }
+
+  if (usesBuilddown()) {
+    const data = await getBuilddownInstallation(owner, options);
+    const result = { token: data.token, expiresAt: data.expiresAt, installationId: data.installationId };
+    scopedTokenCache.set(cacheKey, { ...result, staleAt: Date.parse(data.expiresAt) - 5 * 60 * 1000 });
+    return result;
   }
 
   const normalizedKey = privateKey.replace(/\\n/g, "\n");
@@ -423,6 +532,7 @@ export async function listInstallationRepositoryNames(token: string): Promise<Se
  * Derived from the credentials the orchestrator already needs, so no extra config and zero new secrets.
  */
 export async function getAppSlug(appId: string, privateKey: string): Promise<string> {
+  if (usesBuilddown()) return (await getBuilddownInstallation()).appSlug;
   if (cachedAppSlug) return cachedAppSlug;
 
   const app = await readAppIdentity(appId, privateKey);
@@ -522,6 +632,7 @@ export async function getInstallationToken(
   privateKey: string,
   owner: string,
 ): Promise<string> {
+  if (usesBuilddown()) checkBuilddownOwner(owner);
   const cached = tokenCache.get(owner);
   if (cached && Date.now() < cached.expiresAt) {
     return cached.token;
@@ -535,6 +646,7 @@ export async function getInstallationId(
   privateKey: string,
   owner: string,
 ): Promise<number> {
+  if (usesBuilddown()) checkBuilddownOwner(owner);
   const cached = tokenCache.get(owner);
   if (cached && Date.now() < cached.expiresAt) return cached.installationId;
   await refreshInstallationToken(appId, privateKey, owner);
@@ -559,6 +671,7 @@ export async function refreshInstallationToken(
 
 /** Clears both token caches (useful for testing). */
 export function clearTokenCache(): void {
+  builddownAccount = null;
   tokenCache.clear();
   scopedTokenCache.clear();
   warnedPermissionPairs.clear();

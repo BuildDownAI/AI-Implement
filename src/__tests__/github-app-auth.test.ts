@@ -922,3 +922,90 @@ describe("createAppJwt clock-skew tolerance", () => {
     expect(payload.exp).toBe(REF + 300);
   });
 });
+
+describe("BuildDown GitHub authentication transport", () => {
+  beforeEach(() => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    vi.stubEnv("BUILDDOWN_OIDC_ISSUER", "https://control.example");
+    vi.stubEnv("BUILDDOWN_OIDC_CLIENT_ID", "client");
+    vi.stubEnv("BUILDDOWN_OIDC_CLIENT_SECRET", "test-client-secret");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    "http://control.example", "https://user:password@control.example",
+    "https://control.example?query=value", "https://control.example#fragment", "invalid",
+  ])("rejects unsafe issuer %s before sending credentials", async (issuer) => {
+    vi.stubEnv("BUILDDOWN_OIDC_ISSUER", issuer);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getInstallationToken("", "", "owner")).rejects.toThrow("valid HTTPS");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("requests the GitHub audience and scope with redirects disabled and redacts OAuth errors", async () => {
+    let requestIsCorrect = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      const body = init.body as URLSearchParams;
+      // Compare without emitting credential-bearing requests on assertion failure.
+      requestIsCorrect = url === "https://control.example/api/auth/oauth2/token"
+        && init.method === "POST" && init.redirect === "error"
+        && body.get("grant_type") === "client_credentials"
+        && body.get("client_id") === "client"
+        && body.get("client_secret") === "test-client-secret"
+        && body.get("scope") === "connections:github"
+        && body.get("resource") === "https://control.example/api/connections";
+      return Response.json({ error: "test-client-secret" }, { status: 401 });
+    }));
+    const error = await getScopedInstallationToken("", "", "owner").catch((err: unknown) => err);
+    expect(requestIsCorrect).toBe(true);
+    expect(error).toBeInstanceOf(GitHubApiError);
+    expect(error).toMatchObject({ status: 401, bodyText: "" });
+    expect(String(error).includes("test-client-secret")).toBe(false);
+    expect(JSON.stringify(error).includes("test-client-secret")).toBe(false);
+  });
+
+  it("redacts transport errors and makes them retryable", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("test-client-secret")));
+    const error = await getInstallationToken("", "", "owner").catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(GitHubApiError);
+    expect(error).toMatchObject({ status: 503, bodyText: "" });
+    expect(String(error).includes("test-client-secret")).toBe(false);
+    expect(JSON.stringify(error).includes("test-client-secret")).toBe(false);
+  });
+
+  it.each(["oauth-body", "oauth-transport", "route-body", "route-transport"])(
+    "does not expose upstream credential echoes from %s",
+    async (failure) => {
+      const credentials = ["test-client-secret", "control-access-credential", "github-installation-credential"];
+      const echo = credentials.join(" ");
+      const logs = ["log", "warn", "error", "info", "debug"].map((method) =>
+        vi.spyOn(console, method as "log").mockImplementation(() => {}));
+      let requests = 0;
+      let redirectsDisabled = true;
+      vi.stubGlobal("fetch", vi.fn(async (_input: string, init: RequestInit) => {
+        requests++;
+        redirectsDisabled &&= init.redirect === "error";
+        if (requests === 1 && failure.startsWith("route")) {
+          return Response.json({ access_token: credentials[1] });
+        }
+        if (failure.endsWith("transport")) throw new Error(echo);
+        // This is an adversarial error echo, not a substitute for a producer route recording.
+        return Response.json({ error: echo, message: echo }, { status: 503 });
+      }));
+      const error = await getInstallationToken("", "", "owner").catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(GitHubApiError);
+      expect(error).toMatchObject({ status: 503, bodyText: "" });
+      expect(requests).toBe(failure.startsWith("route") ? 2 : 1);
+      expect(redirectsDisabled).toBe(true);
+      const captured = [String(error), JSON.stringify(error), ...logs.map(log => JSON.stringify(log.mock.calls))];
+      // Boolean assertions keep credentials out of failure diagnostics too.
+      expect(captured.every(text => credentials.every(credential => !text.includes(credential)))).toBe(true);
+    },
+  );
+
+});
