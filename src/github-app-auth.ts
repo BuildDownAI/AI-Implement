@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { GitHubApiError } from "./github-errors.js";
 import { defaultFetchSignal } from "./github.js";
-import { isValidBuilddownLinearIssuer } from "./linear-app-auth.js";
+import { isValidBuilddownIssuer } from "./builddown-oidc.js";
 
 export interface InstallationDetails {
   token: string;
@@ -19,6 +19,8 @@ const TOKEN_CACHE_TTL_MS = 50 * 60 * 1000;
 
 /** Account identity is shared across broad and scoped tokens, including cached owner misses. */
 let builddownAccount: string | null = null;
+let builddownAccountCheckedAt = 0;
+const BUILDDOWN_ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000;
 let builddownAppSlug: string | null = null;
 
 interface BuilddownInstallation {
@@ -71,6 +73,12 @@ function notInstalled(owner: string): GitHubApiError {
 
 function checkBuilddownOwner(owner: string): void {
   if (builddownAccount !== null && builddownAccount.toLowerCase() !== owner.toLowerCase()) {
+    // Keep repeated misses cheap, but rediscover a reconnected account without requiring an
+    // old-owner request or a process restart. Retire both caches before accepting its replacement.
+    if (Date.now() - builddownAccountCheckedAt >= BUILDDOWN_ACCOUNT_CACHE_TTL_MS) {
+      clearTokenCache();
+      return;
+    }
     throw notInstalled(owner);
   }
 }
@@ -89,7 +97,7 @@ async function getBuilddownInstallation(owner?: string, options?: ScopedTokenOpt
   if (owner !== undefined) checkBuilddownOwner(owner);
   const { BUILDDOWN_OIDC_ISSUER: rawIssuer, BUILDDOWN_OIDC_CLIENT_ID: clientId,
     BUILDDOWN_OIDC_CLIENT_SECRET: clientSecret } = process.env;
-  if (!isValidBuilddownLinearIssuer(rawIssuer) || !clientId || !clientSecret) {
+  if (!isValidBuilddownIssuer(rawIssuer) || !clientId || !clientSecret) {
     throw new Error("BuildDown GitHub auth needs a valid HTTPS BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
   }
   const issuer = rawIssuer!.replace(/\/+$/, "");
@@ -133,6 +141,7 @@ async function getBuilddownInstallation(owner?: string, options?: ScopedTokenOpt
     scopedTokenCache.clear();
   }
   builddownAccount = data.account.login;
+  builddownAccountCheckedAt = Date.now();
   builddownAppSlug = data.appSlug;
   if (owner !== undefined) checkBuilddownOwner(owner);
   return data;
@@ -713,6 +722,7 @@ export async function refreshInstallationToken(
 /** Clears both token caches (useful for testing). */
 export function clearTokenCache(): void {
   builddownAccount = null;
+  builddownAccountCheckedAt = 0;
   builddownAppSlug = null;
   tokenCache.clear();
   scopedTokenCache.clear();

@@ -229,7 +229,7 @@ async function handleKgPrCheckWebhook(
   }
 
   const key = `${repoFullName}#${prNumber}`;
-  if (!kgPrCheck.githubAppId || !kgPrCheck.githubAppPrivateKey) {
+  if (!isBuilddownGithubTokenSource() && (!kgPrCheck.githubAppId || !kgPrCheck.githubAppPrivateKey)) {
     return answer(200, { ignored: true, reason: "no_app_credentials" }, "no App credentials");
   }
 
@@ -243,7 +243,7 @@ async function handleKgPrCheckWebhook(
   let files: string[] = [];
   if (!KG_GUARD_BRANCH_PATTERNS.some((re) => re.test(headRef))) {
     try {
-      const token = await getInstallationToken(kgPrCheck.githubAppId, kgPrCheck.githubAppPrivateKey, owner);
+      const token = await getInstallationToken(kgPrCheck.githubAppId ?? "", kgPrCheck.githubAppPrivateKey ?? "", owner);
       files = await listPullRequestFiles(token, owner, repo, prNumber);
     } catch (err) {
       console.warn(`[webhook] kg-refresh dry-run: failed to fetch changed files for ${repoFullName}#${prNumber}:`, err);
@@ -1042,13 +1042,13 @@ async function handleIssueCommentWebhook(
       return eventResult(200, { ignored: true, reason: "no_mapping" });
     }
 
-    if (!appId || !privateKey) {
+    if (!isBuilddownGithubTokenSource() && (!appId || !privateKey)) {
       return eventResult(200, { ignored: true, reason: "no_app_credentials" });
     }
 
     let token: string;
     try {
-      token = await getInstallationToken(appId, privateKey, owner);
+      token = await getInstallationToken(appId ?? "", privateKey ?? "", owner);
     } catch (err) {
       console.error(`[webhook] /ai-implement: failed to get installation token for ${owner}:`, err);
       return eventResult(200, { ignored: true, reason: "token_error" });

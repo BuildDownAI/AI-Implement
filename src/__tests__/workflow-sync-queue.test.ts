@@ -180,9 +180,13 @@ describe("a project's sync, as the setup checks read it", () => {
 });
 
 describe("runWorkflowSync executor", () => {
-  it("records the BuildDown App as not used and calls no sync in builddown mode", async () => {
+  it("records the BuildDown not-used result from the shared sync implementation", async () => {
     seedMapping("ENG");
     const { id } = queue.enqueueWorkflowSync("ENG");
+    vi.mocked(workflowSync.syncWorkflowTemplates).mockResolvedValueOnce({
+      ...RESULT, status: "not-used", message: "not used with the BuildDown GitHub App",
+      changedFiles: [], prNumber: null, prUrl: null,
+    });
     vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
     try {
       await queue.runWorkflowSync(id, CREDS);
@@ -190,7 +194,7 @@ describe("runWorkflowSync executor", () => {
       vi.unstubAllEnvs();
     }
 
-    expect(workflowSync.syncWorkflowTemplates).not.toHaveBeenCalled();
+    expect(workflowSync.syncWorkflowTemplates).toHaveBeenCalledOnce();
     expect(queue.getWorkflowSyncById(id)).toMatchObject({
       status: "completed",
       result: { status: "not-used", message: "not used with the BuildDown GitHub App", changedFiles: [], prNumber: null, prUrl: null },

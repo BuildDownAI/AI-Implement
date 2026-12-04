@@ -5,6 +5,10 @@
  */
 
 import { defaultFetchSignal } from "./github.js";
+import { isValidBuilddownIssuer } from "./builddown-oidc.js";
+
+// Preserve the existing export for callers while sharing transport validation across token sources.
+export { isValidBuilddownIssuer as isValidBuilddownLinearIssuer } from "./builddown-oidc.js";
 
 const TOKEN_ENDPOINT = "https://api.linear.app/oauth/token";
 const SCOPES = "read,write";
@@ -47,17 +51,6 @@ export function configureLinearAuth(id: string, secret: string): void {
   clientSecret = secret;
 }
 
-/** Shared transport validation for startup and configuration readiness. */
-export function isValidBuilddownLinearIssuer(value: string | undefined): boolean {
-  if (!value) return false;
-  try {
-    const issuer = new URL(value);
-    return issuer.protocol === "https:" && !issuer.username && !issuer.password && !issuer.search && !issuer.hash;
-  } catch {
-    return false;
-  }
-}
-
 /** Selects the token source at startup; BuildDown never falls back to own-app credentials. */
 export function configureLinearAuthFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
   if (env.LINEAR_TOKEN_SOURCE === "builddown") {
@@ -68,7 +61,7 @@ export function configureLinearAuthFromEnv(env: Readonly<Record<string, string |
       console.warn("LINEAR_TOKEN_SOURCE=builddown needs BUILDDOWN_OIDC_ISSUER, BUILDDOWN_OIDC_CLIENT_ID and BUILDDOWN_OIDC_CLIENT_SECRET");
       return false;
     }
-    if (!isValidBuilddownLinearIssuer(env.BUILDDOWN_OIDC_ISSUER)) {
+    if (!isValidBuilddownIssuer(env.BUILDDOWN_OIDC_ISSUER)) {
       console.warn("LINEAR_TOKEN_SOURCE=builddown needs a valid HTTPS BUILDDOWN_OIDC_ISSUER without credentials, query or fragment");
       return false;
     }

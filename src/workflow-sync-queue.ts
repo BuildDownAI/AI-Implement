@@ -1,7 +1,6 @@
 import { getDb } from "./dedup.js";
 import { getMappings } from "./config.js";
-import { buildSyncBranchName, syncWorkflowTemplates, classifySyncError, WORKFLOW_SYNC_NOT_USED_MESSAGE, type WorkflowSyncResult, type ClassifiedSyncError } from "./workflow-sync.js";
-import { isBuilddownGithubTokenSource } from "./github-app-auth.js";
+import { syncWorkflowTemplates, classifySyncError, type WorkflowSyncResult, type ClassifiedSyncError } from "./workflow-sync.js";
 import { isDeployHeld } from "./deploy-hold.js";
 import { gitHubAppErrorChecks, pointAtSetupChecks } from "./setup-checks/recheck.js";
 
@@ -159,24 +158,11 @@ export async function runWorkflowSync(jobId: number, creds: WorkflowSyncCreds): 
   }
 
   try {
-    // A BuildDown-App orchestrator does not use GitHub Actions, so there is nothing to sync and
-    // no GitHub request to make. Record the unused result rather than minting a token.
-    const result = isBuilddownGithubTokenSource()
-      ? {
-          status: "not-used" as const,
-          targetRepo: `${mapping.owner}/${mapping.repo}`,
-          baseBranch: mapping.defaultBranch,
-          syncBranch: buildSyncBranchName(mapping.branchPrefix),
-          changedFiles: [],
-          prNumber: null,
-          prUrl: null,
-          message: WORKFLOW_SYNC_NOT_USED_MESSAGE,
-        }
-      : await syncWorkflowTemplates({
-          mapping,
-          githubAppId: creds.githubAppId,
-          githubAppPrivateKey: creds.githubAppPrivateKey,
-        });
+    const result = await syncWorkflowTemplates({
+      mapping,
+      githubAppId: creds.githubAppId,
+      githubAppPrivateKey: creds.githubAppPrivateKey,
+    });
     updateWorkflowSyncStatus(jobId, "completed", { result });
   } catch (err) {
     const pointer = pointAtSetupChecks({ ids: gitHubAppErrorChecks(err), project: job.teamKey, cause: "workflow-sync" });

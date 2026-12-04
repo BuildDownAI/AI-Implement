@@ -398,6 +398,33 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
     };
   }
 
+  it("dispatches a BuildDown KG dry-run without own-App credentials", async () => {
+    const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
+    const kgPrCheck = makeKgPrCheck({ enqueueDryRun, githubAppId: "", githubAppPrivateKey: "" });
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      prFiles(42, ["sources.yml"]);
+
+      const { req, res, deliveryId } = makeRequest(
+        SECRET,
+        "pull_request",
+        prPayload({ action: "opened", number: 42, ref: "feature/x", sha: "sha-42", repo: KG_SOURCE_REPO }),
+      );
+      webhook.handleGitHubWebhook(req as never, res as never, SECRET, undefined, undefined, undefined, kgPrCheck);
+      await res.done;
+
+      expect(enqueueDryRun).toHaveBeenCalledTimes(1);
+      expect(enqueueDryRun).toHaveBeenCalledWith(
+        `${KG_SOURCE_REPO}#42`,
+        { ref: "feature/x", report: { repo: KG_SOURCE_REPO, prNumber: 42, sha: "sha-42" } },
+        { idempotencyKey: deliveryId },
+      );
+      expect(res.statusCode).toBe(202);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("dispatches a dry-run when a KG source repo PR touches sources.yml", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
     const kgPrCheck = makeKgPrCheck({ enqueueDryRun });
@@ -2591,6 +2618,23 @@ function makeAiImplComment(body: string, commentId = 9001, login = "alice") {
 }
 
 describe("/ai-implement comment trigger", () => {
+  it("queues a BuildDown comment trigger without own-App credentials", async () => {
+    hoisted.getMappings.mockReturnValue(orgRepoMapping());
+    commentTriggerApi();
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      const { req, res } = makeRequest(SECRET, "issue_comment", makeAiImplComment("/ai-implement fix the tests"));
+      webhook.handleGitHubWebhook(req as never, res as never, SECRET, "", "");
+      await res.done;
+      expect(JSON.parse(res.body)).toMatchObject({ queued: true });
+      expect(commentGapfillQueue.claimPendingCommentGapfills(10)).toMatchObject([
+        { instruction: "fix the tests", prNumber: 1 },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("(a) write-permission collaborator with instruction enqueues a row and returns queued:true", async () => {
     hoisted.getMappings.mockReturnValue(orgRepoMapping());
     const github = commentTriggerApi();

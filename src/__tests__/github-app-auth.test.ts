@@ -1234,6 +1234,28 @@ describe("BuildDown GitHub producer answers", () => {
     expect(broad.calls).toHaveLength(2);
   });
 
+  it.each(["broad", "scoped", "identity", "installation"])("discovers a new account after the owner cache expires through %s", async (path) => {
+    const reconnected = { ...answer, token: "new-account-token", installationId: 987,
+      account: { ...answer.account, login: "new-account" } };
+    const api = fakeFetch({
+      "POST /api/auth/oauth2/token": { json: { access_token: "test-control-bearer" } },
+      "POST /api/connections/github/token": [
+        { json: answer }, { json: answer }, { json: reconnected }, { json: reconnected },
+      ],
+    }).install();
+    await getInstallationToken("", "", owner);
+    await getScopedInstallationToken("", "", owner, scoped);
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    if (path === "broad") expect(await getInstallationToken("", "", "new-account")).toBe(reconnected.token);
+    if (path === "scoped") expect((await getScopedInstallationToken("", "", "new-account", scoped)).token).toBe(reconnected.token);
+    if (path === "identity") expect(await getInstallationId("", "", "new-account")).toBe(reconnected.installationId);
+    if (path === "installation") expect((await getAppInstallation("", "", "new-account"))?.id).toBe(reconnected.installationId);
+    expect(api.calls).toHaveLength(6);
+    await expect(getInstallationToken("", "", owner)).rejects.toMatchObject({ status: 404 });
+    await expect(getScopedInstallationToken("", "", owner, scoped)).rejects.toMatchObject({ status: 404 });
+    expect(api.calls).toHaveLength(6);
+  });
+
   it("replaces the account after reconnect and retires its predecessor's cached tokens", async () => {
     const reconnected = { ...answer, account: { ...answer.account, login: "new-account" } };
     // Vary only account identity to exercise reconnect; all route fields come from the producer recording.

@@ -263,7 +263,12 @@ account must match the requested owner, case-insensitively.
 
 Broad and scoped tokens retain their separate caches and expire from the cache
 five minutes before the reported expiry. A `not_connected` response clears both
-caches and the cached account identity. Upstream errors omit response bodies to
+caches and the cached account identity. Owner mismatches are rejected locally for
+five minutes after the last successful identity lookup; after that, a mismatched
+owner retires both token caches and retries the control plane. Reconnecting to a
+new account therefore recovers without a request for the old owner or a restart.
+The `/ai-implement` PR-comment trigger and KG PR dry-run guard also use these
+tokens without requiring own-App credentials. Upstream errors omit response bodies to
 avoid exposing credentials. Unset `GITHUB_TOKEN_SOURCE` to restore own-App minting.
 
 This source applies to the installation auth helpers, `getAppSlug` and the
