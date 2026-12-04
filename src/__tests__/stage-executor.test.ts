@@ -125,6 +125,68 @@ describe("createStageExecutor", () => {
     expect(events).toEqual(["invoke:p-impl", "checkpoint"]);
   });
 
+  it.each([
+    ["claude", "openrouter", null],
+    ["claude", "anthropic", 0.25],
+    ["claude", "bedrock", 0.25],
+    ["codex", "openrouter", 0.25],
+  ] as const)("handles reported cost for %s on %s", async (agent, provider, costUsd) => {
+    resetJobAccounting();
+    const selected: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: { ...snapshot.stages, implementation: { ...snapshot.stages.implementation, agent, provider } },
+      profiles: { ...snapshot.profiles, implementation: { ...snapshot.profiles.implementation, agent, provider } },
+    };
+    const telemetry = { ...ok.telemetry!, costUsd: 0.25, cacheReadTokens: 12, cacheCreationTokens: 6 };
+    const exec = fakeExec({ ...ok, telemetry: { ...telemetry } });
+    const executor = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected,
+      auth: fakeAuth(), createClaude: () => exec as never, createCodex: () => exec });
+    const result = await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(result.telemetry).toMatchObject({ ...telemetry, costUsd });
+    expect(collectedInvocations()).toMatchObject([{ cacheReadTokens: 12, cacheCreationTokens: 6,
+      attribution: { agent, provider, outcome: "success", usage: {
+        tokensIn: telemetry.tokensIn, tokensOut: telemetry.tokensOut, costUsd,
+        costStatus: costUsd === null ? "unavailable" : "reported",
+      } } }]);
+    resetJobAccounting();
+  });
+
+  it.each([false, true])("uses the invocation provider across account rotation (thrown=%s)", async thrown => {
+    resetJobAccounting();
+    const selected: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: { ...snapshot.stages, implementation: { ...snapshot.stages.implementation, provider: "openrouter" } },
+      profiles: { ...snapshot.profiles, implementation: { ...snapshot.profiles.implementation, provider: "openrouter", authMode: "openrouter-api-key" } },
+    };
+    const telemetry = { ...ok.telemetry!, outcome: "error" as const, costUsd: 0.25, cacheReadTokens: 12, cacheCreationTokens: 6 };
+    const failure = { category: "auth" as const, code: "PROVIDER_AUTH", stage: "implement", attempt: 1,
+      retryable: false, message: "refused", evidence: { truncated: false } };
+    const error = Object.assign(new Error("refused"), { telemetry: { ...telemetry }, failure });
+    const exec = fakeExec();
+    if (thrown) exec.invoke.mockRejectedValueOnce(error);
+    else exec.invoke.mockResolvedValueOnce({ ...ok, telemetry: { ...telemetry }, failure });
+    exec.invoke.mockResolvedValue({ ...ok, telemetry: { ...ok.telemetry!, costUsd: 0.25 } });
+    const executor = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected,
+      auth: fakeAuth(), createClaude: () => exec as never,
+      accountFallbacks: { implementation: [{ accountProfileId: "next", profileRevision: 1, agent: "claude",
+        provider: "anthropic", authMode: "anthropic-api-key", model: "claude-next" }] } });
+    const call = executor.invoke({ ...base, agentStage: "implementation" });
+    if (thrown) {
+      await expect(call).rejects.toBe(error);
+      expect(error.telemetry).toMatchObject({ ...telemetry, costUsd: null });
+    } else {
+      expect((await call).telemetry).toMatchObject({ ...telemetry, costUsd: null });
+    }
+    expect(collectedInvocations()[0]).toMatchObject({ cacheReadTokens: 12, cacheCreationTokens: 6,
+      attribution: { provider: "openrouter", outcome: "error", usage: { tokensIn: telemetry.tokensIn,
+        tokensOut: telemetry.tokensOut, costUsd: null, costStatus: "unavailable" } } });
+    const next = await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(next.telemetry?.costUsd).toBe(0.25);
+    expect(collectedInvocations()[1].attribution).toMatchObject({ provider: "anthropic",
+      usage: { costUsd: 0.25, costStatus: "reported" } });
+    resetJobAccounting();
+  });
+
   it("records every invocation for job accounting, including repeated stage calls, failures and missing usage", async () => {
     resetJobAccounting();
     const withCache: LLMResult = {

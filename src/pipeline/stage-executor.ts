@@ -250,6 +250,14 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       const attribute = (outcomeHint: InvocationAttributionV1["outcome"], telemetry?: RunTelemetry): InvocationAttributionV1 =>
         withOutcome(base, outcomeHint, telemetry);
 
+      const normalizeCost = (telemetry?: RunTelemetry): void => {
+        // Claude Code's cost is not the OpenRouter price. Leave it unavailable for report estimates.
+        // Use this invocation's selection even if switchOnFailure has selected the next account.
+        if (telemetry && selection.agent === "claude" && selection.provider === "openrouter") {
+          telemetry.costUsd = null;
+        }
+      };
+
       // Snapshot values always win; caller and repository model/timeout values are discarded.
       const call: InvokeParams = { ...params, model: selection.model, invocationTimeoutMs: selection.invocationTimeoutMs };
       // Codex has a timeout, not a native turn cap: never forward one.
@@ -294,6 +302,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         } else {
           result = await getCodex(profileId, stage, implementationFullAccess).invoke(call);
         }
+        normalizeCost(result.telemetry);
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", result.telemetry);
         recordInvocationOf(attribution, result.telemetry, result.attempts);
@@ -318,6 +327,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         if (err instanceof Error || (typeof err === "object" && err !== null)) {
           if (reachedExecutor) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
           const carried = (err as { telemetry?: RunTelemetry }).telemetry;
+          normalizeCost(carried);
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;

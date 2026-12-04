@@ -127,6 +127,8 @@ Import and remove API-key and Bedrock credentials with `secret-import` and `secr
 
 ### OpenRouter API credentials
 
+A Claude Code run on OpenRouter stores no cost because Claude Code’s calculated cost does not reflect OpenRouter pricing. Reports estimate the cost from token usage and the model price table.
+
 `OPENROUTER_API_KEY` is a reserved name; do not use it in a project's Extra Env or as a forwarded secret name.
 
 For an `openrouter-api-key` profile, the selected model environment contains these four values:
