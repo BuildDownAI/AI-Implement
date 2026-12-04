@@ -165,8 +165,23 @@ it("defaults to an installation token and the complete GitHub reader", async () 
   await api.listOpenPulls();
   const auth = await import("../github-app-auth.js");
   const github = await import("../github.js");
-  expect(auth.getInstallationToken).toHaveBeenCalledWith(process.env.GITHUB_APP_ID, process.env.GITHUB_APP_PRIVATE_KEY, "acme");
+  expect(auth.getInstallationToken).toHaveBeenCalledWith(process.env.GITHUB_APP_ID ?? "", process.env.GITHUB_APP_PRIVATE_KEY ?? "", "acme");
   expect(github.listAllOpenPullRequests).toHaveBeenCalledWith("token", "acme", "app");
+});
+
+it("defaults to an installation token with empty App values in builddown mode", async () => {
+  vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+  vi.stubEnv("GITHUB_APP_ID", undefined);
+  vi.stubEnv("GITHUB_APP_PRIVATE_KEY", undefined);
+  try {
+    const auth = await import("../github-app-auth.js");
+    const mocked = vi.mocked(auth.getInstallationToken);
+    mocked.mockClear();
+    await api.listOpenPulls();
+    expect(mocked).toHaveBeenCalledWith("", "", "acme");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 it.each([120_000, 299_999])("serves every repository after a refresh failure at age %i", async age => {
   config.upsertMapping("Z", makeMapping({ owner: "z", repo: "app" }));

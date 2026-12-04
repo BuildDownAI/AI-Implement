@@ -67,7 +67,7 @@ import { trackerAccounting, type TrackerAccounting } from "./job-accounting.js";
 import { initLogTable, appendLog, recordGhaRunCompleted, type MachineSize, countPriorDispatches, completeOrphanedPlanningJobs, attachJobRunIdIfMissing, updateJobRunId, updateJobStatus, updateJobPrUrl, markJobNotified, getInFlightJobs, getInFlightIssueIds, getUnnotifiedTerminalJobs, getClaimedRunIds, suppressStaleNotifications, invalidateNonce, getJobById, getJobByMachineId, getJobByDispatchId, getRecentFailedRunUrls } from "./log.js";
 import { listParked, recordDispatchFailure, recordDispatchSuccess, shouldCountFailure, initDispatchBreakerTable, parkIssue, prBudgetParkMessage, isParked, breakerPhaseFor, breakerProject, claimPrBudgetNotice, prBudgetMarker, releasePrBudgetNotice, prBudgetTrackerCommentOwed, markTripNotified, type BreakerSubject } from "./dispatch-breaker.js";
 import type { Job, JobStatus } from "./log.js";
-import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallationToken, mintSourceTokenOrJwt } from "./github-app-auth.js";
+import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallationToken, mintSourceTokenOrJwt, githubTokenSourceBootRequirements, operatorRefreshTokenKey } from "./github-app-auth.js";
 import { configureLinearAuthFromEnv } from "./linear-app-auth.js";
 import { configureOAuthProviders, isOAuthConfigured, resolveProviders } from "./oauth/providers.js";
 import { handleOAuthCallback, handleOAuthLogout, handleOAuthProviders, handleOAuthStart } from "./oauth/routes.js";
@@ -334,9 +334,20 @@ export function loadConfig(): AppConfig {
     console.warn("[main] Configure LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET or LINEAR_TOKEN_SOURCE=builddown with BUILDDOWN_OIDC_ISSUER/BUILDDOWN_OIDC_CLIENT_ID/BUILDDOWN_OIDC_CLIENT_SECRET — Linear mappings will be skipped (the ProviderRegistry tolerates missing per-provider config)");
   }
 
+  // A builddown-mode orchestrator holds no GitHub App of its own: it reaches GitHub through the
+  // BuildDown control plane, so the App pair is not a boot requirement and the OIDC client is.
+  // The operator refresh-token key has no own-App value to fall back to here, so one source must be set.
+  const builddownTokenSource = process.env.GITHUB_TOKEN_SOURCE === "builddown";
+  if (builddownTokenSource) {
+    for (const name of githubTokenSourceBootRequirements(process.env)) required(name);
+    if (!operatorRefreshTokenKey(process.env)) {
+      throw new Error("Missing required env var: OPERATOR_REFRESH_TOKEN_KEY (GITHUB_APP_PRIVATE_KEY fallback is not set)");
+    }
+  }
+
   return {
-    githubAppId: required("GITHUB_APP_ID"),
-    githubAppPrivateKey: required("GITHUB_APP_PRIVATE_KEY"),
+    githubAppId: builddownTokenSource ? process.env.GITHUB_APP_ID ?? "" : required("GITHUB_APP_ID"),
+    githubAppPrivateKey: builddownTokenSource ? process.env.GITHUB_APP_PRIVATE_KEY ?? "" : required("GITHUB_APP_PRIVATE_KEY"),
     notifyWebhookUrl,
     notifyType,
     adminAccessCode,

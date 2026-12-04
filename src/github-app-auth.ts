@@ -36,6 +36,30 @@ function usesBuilddown(): boolean {
   return process.env.GITHUB_TOKEN_SOURCE === "builddown";
 }
 
+/** The BuildDown control-plane OIDC variables. All three are required together in builddown mode. */
+const BUILDDOWN_OIDC_VARS = ["BUILDDOWN_OIDC_ISSUER", "BUILDDOWN_OIDC_CLIENT_ID", "BUILDDOWN_OIDC_CLIENT_SECRET"] as const;
+
+/**
+ * Boot's credential requirements for the selected GitHub token source (AII-2184). In builddown mode the
+ * orchestrator holds no App of its own, so it needs the three BuildDown OIDC variables instead of the App
+ * id and key. In own-App mode both App values remain required. Answers the requirements as `[key, label]`
+ * pairs, never reading or returning a secret value; empty and whitespace-only values count as missing.
+ */
+export function githubTokenSourceBootRequirements(env: Readonly<Record<string, string | undefined>>): string[] {
+  if (env.GITHUB_TOKEN_SOURCE === "builddown") {
+    return BUILDDOWN_OIDC_VARS.filter((name) => !env[name]?.trim());
+  }
+  return ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY"].filter((name) => !env[name]?.trim());
+}
+
+/**
+ * The operator refresh-token key (AII-2184): `OPERATOR_REFRESH_TOKEN_KEY` when set, else the App private key.
+ * The fallback keeps an existing orchestrator's operator sessions valid across this change. Never logs the value.
+ */
+export function operatorRefreshTokenKey(env: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
+  return env.OPERATOR_REFRESH_TOKEN_KEY || env.GITHUB_APP_PRIVATE_KEY || undefined;
+}
+
 function notInstalled(owner: string): GitHubApiError {
   return new GitHubApiError({ status: 404, path: `/orgs/${owner}/installation`,
     message: `GitHub App not installed for owner "${owner}" (404)` });

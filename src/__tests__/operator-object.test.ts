@@ -193,8 +193,9 @@ const realRefresh: RefreshHandler = (operatorObject as unknown as { object: { re
  */
 function fakeObjectContext(
   state: { email?: string; sub?: string; provider?: string; family?: FamilyState | null },
-  now: number,
+  now: number | (() => number),
 ): { ctx: ObjectContext; clearAllCalls: () => number; store: Map<string, unknown> } {
+  const clock = typeof now === "function" ? now : () => now;
   const store = new Map<string, unknown>(
     Object.entries(state).filter(([, value]) => value !== undefined) as Array<[string, unknown]>,
   );
@@ -208,7 +209,7 @@ function fakeObjectContext(
       clearAllCalls += 1;
       store.clear();
     },
-    date: { now: async (): Promise<number> => now },
+    date: { now: async (): Promise<number> => clock() },
   } as unknown as ObjectContext;
   return { ctx, clearAllCalls: () => clearAllCalls, store };
 }
@@ -334,6 +335,37 @@ describe("RestateRefreshAuthority — unavailable against an unroutable ingress"
   });
 });
 
+/** The `refresh` handler's success response: a rotation the caller converged on. */
+const refreshOk: Reply = () => ({
+  json: { status: "ok", expiresAt: Date.now() + 1000, email: "ada@eudoxus.ai", sub: "sub-1", provider: "google" },
+});
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+/** Captures console.error/warn for a leak check, restored when the test finishes. */
+function captureDiagnostics(): () => string {
+  const lines: string[] = [];
+  const capture = (...args: unknown[]): void => {
+    lines.push(args.map(String).join(" "));
+  };
+  const error = vi.spyOn(console, "error").mockImplementation(capture);
+  const warn = vi.spyOn(console, "warn").mockImplementation(capture);
+  onTestFinished(() => {
+    error.mockRestore();
+    warn.mockRestore();
+  });
+  return () => lines.join("\n");
+}
+
+/** The body the authority sent to the refresh handler. */
+function refreshBody(sidecar: { calls: { url: URL; body: string }[] }): Record<string, string> {
+  const call = sidecar.calls.find((candidate) => candidate.url.href.endsWith("/refresh"));
+  expect(call).toBeDefined();
+  return JSON.parse(call!.body) as Record<string, string>;
+}
+
 /** The `identity` handler's response for an admitted, already-issued client. */
 const identityOk: Reply = () => ({
   json: { email: "ada@eudoxus.ai", sub: "sub-1", provider: "google", expiresAt: Date.now() + 1000 },
@@ -374,6 +406,7 @@ describe("RestateRefreshAuthority — invoke() bounded at 10s (AII-728)", () => 
 describe("RestateRefreshAuthority — outcome mapping", () => {
   it("answers unavailable (cause restate) without calling refresh when no secret is available", async () => {
     vi.stubEnv("GITHUB_APP_PRIVATE_KEY", undefined);
+    vi.stubEnv("OPERATOR_REFRESH_TOKEN_KEY", undefined);
     onTestFinished(() => {
       vi.unstubAllEnvs();
     });
@@ -388,6 +421,88 @@ describe("RestateRefreshAuthority — outcome mapping", () => {
       cause: "restate",
     });
     expect(sidecar.calls.some((call) => call.url.href.endsWith("/refresh"))).toBe(false);
+  });
+
+  it("uses OPERATOR_REFRESH_TOKEN_KEY for the next-token key when it is set, over the App private key", async () => {
+    vi.stubEnv("OPERATOR_REFRESH_TOKEN_KEY", "dedicated-refresh-key");
+    vi.stubEnv("GITHUB_APP_PRIVATE_KEY", "sentinel-app-private-key");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const diagnostics = captureDiagnostics();
+    const sidecar = ingress({ identity: identityOk, refresh: refreshOk });
+    const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, fetchImpl: sidecar.fetch, accessTokenTtlMs: 3600_000 });
+    const outcome = await authority.rotate({ refreshToken: "old-raw-token", clientId: "c1" });
+    expect(outcome).toMatchObject({ status: "ok", refreshToken: deriveNextRefreshToken("old-raw-token", "dedicated-refresh-key") });
+    expect(refreshBody(sidecar).nextHash).toBe(sha256Hex(deriveNextRefreshToken("old-raw-token", "dedicated-refresh-key")));
+    expect(JSON.stringify(sidecar.calls)).not.toContain("dedicated-refresh-key");
+    expect(diagnostics()).not.toContain("dedicated-refresh-key");
+    expect(diagnostics()).not.toContain("sentinel-app-private-key");
+  });
+
+  it("accepts a pre-change session with OPERATOR_REFRESH_TOKEN_KEY absent: the seeded legacy family rotates, and a grace-window retry returns the same successor", async () => {
+    vi.stubEnv("OPERATOR_REFRESH_TOKEN_KEY", undefined);
+    vi.stubEnv("GITHUB_APP_PRIVATE_KEY", TEST_SECRET);
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const diagnostics = captureDiagnostics();
+
+    // A family issued before this change: its current hash is sha256 of the raw token, a fixed
+    // legacy vector computed independently rather than by calling the code under test.
+    const LEGACY_RAW_TOKEN = "pre-change-issued-token";
+    const LEGACY_CURRENT_HASH = "b86b47503a288d4ac24d64640a53e21e1ea4a6262dd3a94c93fa991e6f3efa8b";
+    // The successor under the App key (HKDF-SHA256 over the key, then HMAC-SHA256 of the token),
+    // likewise a fixed vector rather than a call to deriveNextRefreshToken.
+    const LEGACY_SUCCESSOR = "31c6a4294e16f21fb91e3d301104e0209d04b02743e2c48413498352b26b4992";
+    const state = {
+      email: "ada@eudoxus.ai",
+      sub: "sub-1",
+      provider: "google",
+      family: {
+        currentHash: LEGACY_CURRENT_HASH,
+        previousHash: null as string | null,
+        rotatedAt: 1_000_000,
+        expiresAt: 1_000_000 + 30 * 24 * 60 * 60 * 1000,
+      },
+    };
+
+    // The authority's ingress is backed by the real `refresh` handler over a fake ObjectContext
+    // whose state is the seeded legacy family, so persisted-state checks and the grace window run.
+    let now = 1_000_500;
+    const fake = fakeObjectContext(state, () => now);
+    const sidecar = fakeFetch({
+      "POST /Operator/c1/identity": identityOk,
+      "POST /Operator/c1/refresh": async (call) => {
+        const result = await realRefresh(fake.ctx, JSON.parse(call.body));
+        return { json: result };
+      },
+    });
+    const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, fetchImpl: sidecar.fetch, accessTokenTtlMs: 3600_000 });
+
+    const first = await authority.rotate({ refreshToken: LEGACY_RAW_TOKEN, clientId: "c1" });
+    expect(first).toMatchObject({ status: "ok" });
+    if (first.status !== "ok") throw new Error("expected ok");
+    // The successor is the legacy derivation under the App key: the fallback kept the session valid.
+    expect(first.refreshToken).toBe(LEGACY_SUCCESSOR);
+    const rotated = fake.store.get("family") as FamilyState;
+    expect(rotated).toMatchObject({ currentHash: sha256Hex(first.refreshToken), previousHash: LEGACY_CURRENT_HASH });
+    expect(rotated.currentHash).toBe(sha256Hex(LEGACY_SUCCESSOR));
+    expect(JSON.stringify(sidecar.calls)).not.toContain(TEST_SECRET);
+    expect(diagnostics()).not.toContain(TEST_SECRET);
+
+    // A retry inside the grace window presenting the pre-rotation token converges on the same
+    // successor: decideRefresh's "concurrent" branch checks the stored hash and hands it back.
+    now = rotated.rotatedAt + GRACE_MS;
+    const retry = await authority.rotate({ refreshToken: LEGACY_RAW_TOKEN, clientId: "c1" });
+    expect(retry).toMatchObject({ status: "ok", refreshToken: first.refreshToken });
+    expect(fake.store.get("family")).toEqual(rotated);
+  });
+
+  it("also falls back to GITHUB_APP_PRIVATE_KEY when OPERATOR_REFRESH_TOKEN_KEY is empty", async () => {
+    vi.stubEnv("OPERATOR_REFRESH_TOKEN_KEY", "");
+    vi.stubEnv("GITHUB_APP_PRIVATE_KEY", "app-private-key");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const sidecar = ingress({ identity: identityOk, refresh: refreshOk });
+    const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, fetchImpl: sidecar.fetch, accessTokenTtlMs: 3600_000 });
+    const outcome = await authority.rotate({ refreshToken: "old-raw-token", clientId: "c1" });
+    expect(outcome).toMatchObject({ status: "ok", refreshToken: deriveNextRefreshToken("old-raw-token", "app-private-key") });
   });
 
   it("maps a 5xx ingress response on the identity read to unavailable (cause restate), never reaching refresh", async () => {
