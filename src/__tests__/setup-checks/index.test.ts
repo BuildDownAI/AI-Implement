@@ -690,7 +690,7 @@ describe("the run before Restate serves", () => {
   it("runs the orchestrator's own checks, less those that call a reader it cannot read yet", async () => {
     const run = await checks.runSetupChecksBeforeRestate(makeSetupCheckContext());
     const later = ["restate", "runner.fly-sessions", "callback.reachable"];
-    const own = checks.SETUP_CHECKS.filter((check) => check.group === "orchestrator").map((check) => check.id).filter((id) => !later.includes(id));
+    const own = checks.SETUP_CHECKS.filter((check) => (check.group === "orchestrator" || check.id === "github.builddown-runs")).map((check) => check.id).filter((id) => !later.includes(id));
     expect(new Set(run.results.map((row) => row.id))).toEqual(new Set(own));
   });
 });
@@ -1204,4 +1204,29 @@ describe("the summary every allowlisted identity sees", () => {
       ],
     });
   });
+});
+
+it("runs BuildDown checks with production facts without any App JWT requests", async () => {
+  const env = { GITHUB_TOKEN_SOURCE: "builddown", BUILDDOWN_OIDC_ISSUER: "https://cp.example.com", BUILDDOWN_OIDC_CLIENT_ID: "id", BUILDDOWN_OIDC_CLIENT_SECRET: "secret", RUNNER_MODE: "fly", FLY_SESSIONS_APP: "sessions", FLY_SESSIONS_TOKEN: "fly", GITHUB_WEBHOOK_SECRET: "hook", KG_SOURCE_REPO: "o/app" };
+  for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+  const permissions = { contents: "write", pull_requests: "write", workflows: "write", actions: "write", issues: "write", metadata: "read", checks: "read", statuses: "write" };
+  const api = fakeFetch({
+    "POST /api/auth/oauth2/token": { json: { access_token: "cp-token" } },
+    "POST /api/connections/github/token": { json: { token: "ghs_read", expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1, account: { login: "o" }, appSlug: "managed", repositorySelection: "all", permissions: { contents: "read" }, installationPermissions: permissions } },
+    "GET /repos/o/app": { json: { private: false, permissions: { push: true } } },
+    "GET /repos/o/app/tarball/main": { status: 404 },
+    "GET /repos/o/app/contents/.github/workflows/claude-implement.yml": { status: 404 },
+    "GET /repos/o/app/compare/BuildDownAI:main...main": { status: 404 },
+    "GET /repos/BuildDownAI/bd-knowledge-graph-base": { json: { private: false } },
+    "POST /graphql": { json: { data: { r0: { defaultBranchRef: { name: "main" }, isPrivate: false, e0: null, e1: null, e2: null, p0: { nodes: [] } } } } },
+  }).install();
+  const ctx = checks.createSetupCheckContext({ env, restateStatus: () => ({ sidecar: { state: "running" }, registration: { state: "registered" } }), mappings: () => ({ ENG: makeMapping({ owner: "o", repo: "app", executionMode: "fly-machines" }) }), trackerProvider: async () => makeProvider(), trackerSetupFacts: async () => null });
+  const run = await checks.runSetupChecks(ctx);
+  await ctx.githubSetupFacts().repositories("o");
+  for (const id of ["env.github-app", "github.app-identity", "github.clock", "github.webhook-signature", "github.webhook-events", "github.installation", "github.permissions", "github.builddown-runs"]) {
+    expect(run.results.find((row) => row.id === id), id).toMatchObject({ state: "pass" });
+  }
+  expect(api.calls.some((call) => call.path === "/graphql")).toBe(true);
+  expect(api.calls.some((call) => call.path === "/app" || call.path === "/app/hook/deliveries")).toBe(false);
+  expect(run.results.filter((row) => row.fix === "The check itself could not run, its detail names the error.")).toEqual([]);
 });

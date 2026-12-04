@@ -1,0 +1,43 @@
+{
+  "request": {
+    "args": {
+      "event": "pull_request_review",
+      "deliveryId": "cp-delivery-1",
+      "payload": {
+        "action": "submitted",
+        "repository": {
+          "full_name": "org/repo"
+        },
+        "pull_request": {
+          "number": 42,
+          "html_url": "https://github.com/org/repo/pull/42",
+          "head": {
+            "ref": "ai-implement/aii-1-fix",
+            "sha": "current"
+          }
+        },
+        "installation": {
+          "id": 123
+        },
+        "review": {
+          "id": 7,
+          "state": "changes_requested",
+          "body": "Fix the race.",
+          "user": {
+            "login": "human",
+            "type": "User"
+          }
+        }
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"status\":\"duplicate\"}"
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/api/connections/github/token",
+    "body": {
+      "permissions": {
+        "unknown": "read"
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": "bad_request"
+    }
+  }
+}

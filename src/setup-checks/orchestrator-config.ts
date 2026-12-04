@@ -1,5 +1,6 @@
 /** Checks of the orchestrator's own environment and settings: the `orchestrator` group. */
 
+import { hasEphemeralFullAccessOptIn } from "../model-auth-contract.js";
 import { getStardogValues } from "../kg-graph-source.js";
 import { dirname } from "node:path";
 import { isRemoteKgStore } from "../kg-sidecar.js";
@@ -39,6 +40,30 @@ export function isAdminPathConfigured({ env, effectiveAllowlist, allowlistReadAv
 }
 
 export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
+  defineCheck({
+    id: "github.builddown-runs",
+    title: "BuildDown run backend",
+    group: "github",
+    tier: "core",
+    onAdminPath: false,
+    perProject: false,
+    verifiable: true,
+    contextReaders: ["env", "mappings"],
+    run: ({ env, mappings }) => {
+      if (env.GITHUB_TOKEN_SOURCE !== "builddown") return [{ state: "not-applicable", detail: "The orchestrator uses its own GitHub App" }];
+      const fixes: string[] = [];
+      if (env.RUNNER_MODE !== "fly") fixes.push("Set RUNNER_MODE=fly.");
+      if (!env.FLY_SESSIONS_APP) fixes.push("Set FLY_SESSIONS_APP to the Fly sessions app.");
+      if (!env.FLY_SESSIONS_TOKEN) fixes.push("Set FLY_SESSIONS_TOKEN to the Fly sessions token.");
+      for (const [key, mapping] of Object.entries(mappings())) {
+        if (mapping.provider === "bedrock") fixes.push(`Change project ${key}'s provider from Bedrock to a provider supported on Fly at /admin#projects.`);
+        if (hasEphemeralFullAccessOptIn(mapping.extraEnv)) fixes.push(`Remove the ephemeral full-access opt-in from project ${key}'s extraEnv at /admin#projects.`);
+      }
+      return fixes.length > 0
+        ? [{ state: "fail", detail: "BuildDown runs require Fly session machines; GitHub Actions cannot mint an App token without the managed App key", fix: fixes.join(" ") }]
+        : [{ state: "pass", detail: "BuildDown runs can use Fly session machines" }];
+    },
+  }),
   defineCheck({
     id: "model.credentials-adopted",
     title: "Model credential adoption",
@@ -81,6 +106,7 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
     verifiable: true,
     contextReaders: ["env"],
     run: ({ env }) => {
+      if (env.GITHUB_TOKEN_SOURCE === "builddown") return [{ state: "pass", detail: "managed by BuildDown" }];
       const problem = appCredentialsProblem(env);
       if (problem) return [{ state: "fail", detail: problem, fix: "Set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY. The private key is the PEM file from the GitHub App's settings page." }];
       return [{ state: "pass", detail: "Both set, and the key parses" }];
@@ -422,8 +448,8 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
     onAdminPath: false,
     perProject: false,
     verifiable: true,
-    contextReaders: ["runnerMode", "mappings"],
-    run: ({ runnerMode, mappings }) => {
+    contextReaders: ["env", "runnerMode", "mappings"],
+    run: ({ env, runnerMode, mappings }) => {
       const projects = Object.entries(mappings());
       if (projects.length === 0) return [{ state: "not-applicable", detail: "No project is saved" }];
       const mode = runnerMode().mode;
@@ -433,7 +459,9 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
         || (mapping.provider === "bedrock" && resolveExecutionBackend(mode, mapping.executionMode) !== "github-actions")).map(([key]) => key);
       if (refused.length === 0) return [{ state: "pass", detail: "Every project runs on a backend that accepts its settings" }];
       // A forced runner mode sends every project to one backend, so its fix is the runner mode rather than each project.
-      const fix = mode === "default"
+      const fix = env.GITHUB_TOKEN_SOURCE === "builddown"
+        ? "Keep RUNNER_MODE=fly; change the listed projects to a supported provider and remove the ephemeral full-access opt-in at /admin#projects."
+        : mode === "default"
         ? "Set each listed project's Execution Mode to GitHub Actions at /admin#projects."
         : "Set the runner mode back to default at /admin#runners, or set it to gha.";
       return [{ state: "fail", detail: `These projects use Bedrock or the ephemeral full-access opt-in, which run only on GitHub Actions, but their runs go to Fly Machines or local Docker, which refuse them: ${refused.join(", ")}`, fix }];

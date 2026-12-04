@@ -28,6 +28,8 @@ export interface DiscoveredTool {
   inputSchema: Record<string, unknown>;
   role: AccessRole;
   operation?: "read" | "write";
+  grant?: Caller["grants"][number];
+  grantOnly?: boolean;
 }
 
 /** Shape of the fields this module reads from the admin API's GET /services/<name> response. */
@@ -100,6 +102,8 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
       inputSchema,
       role,
       operation,
+      ...(handler.metadata["mcp.grant"] ? { grant: handler.metadata["mcp.grant"] as Caller["grants"][number] } : {}),
+      ...(handler.metadata["mcp.grantOnly"] === "true" ? { grantOnly: true } : {}),
     });
   }
   return tools;
@@ -266,4 +270,10 @@ export async function callToolAsSystem(
   deps: CallToolDeps = {},
 ): Promise<CallToolResult> {
   return callTool(name, args, systemCaller(), deps);
+}
+
+/** Discovery mirrors the handler wrapper; the handler still enforces admission. */
+export function toolAllowsCaller(tool: DiscoveredTool, caller: Caller): boolean {
+  const granted = tool.grant !== undefined && caller.grants.includes(tool.grant);
+  return tool.grantOnly ? granted : granted || caller.role === "admin" || caller.role === tool.role;
 }

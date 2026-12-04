@@ -1,4 +1,4 @@
-import { createAppJwt, githubAppHeaders } from "./github-app-auth.js";
+import { createAppJwt, githubAppHeaders, isBuilddownGithubTokenSource } from "./github-app-auth.js";
 import { GitHubApiError } from "./github-errors.js";
 import { defaultFetchSignal } from "./github.js";
 
@@ -163,6 +163,8 @@ export function sweepOnRegistered(
   sweep: (deps: RedeliveryDeps) => Promise<RedeliveryResult> = redeliverFailedAppDeliveries,
 ): void {
   if (!config.githubWebhookSecret) return;
+  // BuildDown mode has no App JWT, and the control plane owns webhook delivery there.
+  if (isBuilddownGithubTokenSource()) return;
   void sweep({ appId: config.githubAppId, privateKey: config.githubAppPrivateKey })
     .then((r) => console.log(`[webhook-redelivery] scanned ${r.scanned}, redelivered ${r.redelivered}, skipped ${r.skipped}`))
     .catch(() => {});

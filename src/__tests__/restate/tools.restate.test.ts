@@ -3,7 +3,7 @@ import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js
 import { initKeyBindingsTable } from "../../key-bindings.js";
 import { fakeFetch } from "../helpers/fake-fetch.js";
 import { createModelAuthRuntime } from "../../model-auth-runtime.js";
-import { discoverTools, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
+import { discoverTools, toolAllowsCaller, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
 import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
@@ -25,7 +25,7 @@ import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { orchestratorTools, tool, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
+import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
@@ -58,8 +58,17 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     };
     case "set_project_stage": return { teamKey: "BDS", stage: "implementation" };
     case "set_kg_graph_source": return { source: "sidecar" };
+    case "deliver_github_webhook": return { event: "pull_request", deliveryId: "grant-test-delivery", payload: {} };
     default: return fallback;
   }
+}
+
+// The refusal a caller without authority gets for `name`. Most admin tools require the
+// admin role; `deliver_github_webhook` is grant-only, so its message names the grant.
+function forbiddenText(name: string): string {
+  return name === "deliver_github_webhook"
+    ? "forbidden: deliver_github_webhook requires the webhooks grant"
+    : `forbidden: ${name} requires the admin role`;
 }
 
 // A second service, built with tool(), whose only handler throws — proves the wrapper's
@@ -475,7 +484,7 @@ describe("orchestratorTools (Restate)", () => {
         caller: serviceCaller({ grants: ["deploy"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
-      expect(result.content?.[0]?.text).toBe(`forbidden: ${name} requires the admin role`);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
     }
   });
 
@@ -499,7 +508,72 @@ describe("orchestratorTools (Restate)", () => {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
-      expect(result.content?.[0]?.text).toBe(`forbidden: ${name} requires the admin role`);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("a keyed webhook delivery dispatches once (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const previous = process.env.GITHUB_TOKEN_SOURCE;
+    let dispatches = 0;
+    process.env.GITHUB_TOKEN_SOURCE = "builddown";
+    setGithubWebhookToolDeps(() => { dispatches++; return {}; });
+    try {
+      const body = {
+        caller: serviceCaller({ grants: ["webhooks"] }),
+        args: { event: "ping", deliveryId: `keyed-${label}`, payload: {} },
+      };
+      const headers = { "idempotency-key": `webhook-${label}` };
+      const first = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", body, headers);
+      const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", body, headers);
+      expect(first.isError).not.toBe(true);
+      expect(second).toEqual(first);
+      expect(dispatches).toBe(1);
+      const refused = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", { ...body, caller: SYSTEM });
+      expect(refused.isError).toBe(true);
+      expect(refused.content?.[0]?.text).toBe(forbiddenText("deliver_github_webhook"));
+      expect(dispatches).toBe(1);
+    } finally {
+      setGithubWebhookToolDeps(null);
+      if (previous === undefined) delete process.env.GITHUB_TOKEN_SOURCE;
+      else process.env.GITHUB_TOKEN_SOURCE = previous;
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("the webhooks grant reaches only deliver_github_webhook (%s)", async (label) => {
+    const env = environments.get(label)!;
+    // Bootstrap discovery with a harmless read, then select from the actual registry.
+    await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", { caller: SYSTEM, args: {} });
+    const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
+    expect(response.ok).toBe(true);
+    const { handlers } = await response.json() as { handlers: Array<{ name: string; metadata?: Record<string, string> }> };
+    const admins = handlers.filter((handler) => handler.metadata?.["mcp.role"] === "admin");
+    expect(admins.length).toBeGreaterThan(0);
+    const discovered = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+    expect(discovered.find(t => t.name === "deliver_github_webhook")).toMatchObject({
+      operation: "write", grant: "webhooks", grantOnly: true,
+    });
+    expect(discovered.filter(t => toolAllowsCaller(t, serviceCaller({ grants: ["webhooks"] })))
+      .map(t => t.name)).toContain("deliver_github_webhook");
+    expect(discovered.filter(t => toolAllowsCaller(t, systemCaller()))
+      .map(t => t.name)).not.toContain("deliver_github_webhook");
+    const args = { action: "cancel", attemptId: "test-attempt", pipeline: "kg-refresh",
+      backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
+      paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
+    // The one admin tool the webhooks grant reaches; assert it reached the handler body
+    // (GITHUB_TOKEN_SOURCE is unset here, so the handler answers its terminal status).
+    const delivered = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "deliver_github_webhook", {
+      caller: serviceCaller({ grants: ["webhooks"] }), args: adminToolArgs("deliver_github_webhook", args),
+    });
+    expect(delivered.isError, "deliver_github_webhook").not.toBe(true);
+    expect(JSON.parse(delivered.content?.[0]?.text as string)).toEqual({ status: "not in builddown mode" });
+    // Every other admin tool refuses the webhooks grant with its normal refusal text.
+    for (const { name } of admins.filter((handler) => handler.name !== "deliver_github_webhook")) {
+      const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
+        caller: serviceCaller({ grants: ["webhooks"] }), args: adminToolArgs(name, args),
+      });
+      expect(result.isError, name).toBe(true);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
     }
   });
 

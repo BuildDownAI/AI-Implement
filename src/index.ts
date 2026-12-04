@@ -67,7 +67,7 @@ import { trackerAccounting, type TrackerAccounting } from "./job-accounting.js";
 import { initLogTable, appendLog, recordGhaRunCompleted, type MachineSize, countPriorDispatches, completeOrphanedPlanningJobs, attachJobRunIdIfMissing, updateJobRunId, updateJobStatus, updateJobPrUrl, markJobNotified, getInFlightJobs, getInFlightIssueIds, getUnnotifiedTerminalJobs, getClaimedRunIds, suppressStaleNotifications, invalidateNonce, getJobById, getJobByMachineId, getJobByDispatchId, getRecentFailedRunUrls } from "./log.js";
 import { listParked, recordDispatchFailure, recordDispatchSuccess, shouldCountFailure, initDispatchBreakerTable, parkIssue, prBudgetParkMessage, isParked, breakerPhaseFor, breakerProject, claimPrBudgetNotice, prBudgetMarker, releasePrBudgetNotice, prBudgetTrackerCommentOwed, markTripNotified, type BreakerSubject } from "./dispatch-breaker.js";
 import type { Job, JobStatus } from "./log.js";
-import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallationToken, mintSourceTokenOrJwt } from "./github-app-auth.js";
+import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallationToken, mintSourceTokenOrJwt, githubTokenSourceBootRequirements, operatorRefreshTokenKey } from "./github-app-auth.js";
 import { configureLinearAuthFromEnv } from "./linear-app-auth.js";
 import { configureOAuthProviders, isOAuthConfigured, resolveProviders } from "./oauth/providers.js";
 import { handleOAuthCallback, handleOAuthLogout, handleOAuthProviders, handleOAuthStart } from "./oauth/routes.js";
@@ -106,7 +106,7 @@ import { getMachine, listMachines, updateMachine, generateSessionToken, generate
 import { reconcileRestateMachine, reconcileRestateLocalContainers, isDurableRunnerMachine, safeDestroyMachine, sweepOrphanedMachines } from "./reaper.js";
 import type { ReaperHelpers } from "./reaper.js";
 import { getRunnerMode, initSettingsTable, resolveExecutionBackend, resolveRunnerCallbackBaseUrl, checkForcedPathEligibility, type ExecutionBackend } from "./runner-mode.js";
-import { handleGitHubWebhook, type KgPrCheckConfig } from "./webhook.js";
+import { handleGitHubWebhook, type GitHubEventDependencies, type KgPrCheckConfig } from "./webhook.js";
 import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
@@ -183,6 +183,7 @@ import { createImplementationAdmissionTerminationHook, createImplementationRunIn
 import { createProductionPlanningRunServices, PLANNING_CONTEXT_BRANCH_KEY, PLANNING_CONTEXT_FIELD_VALUE_KEY } from "./restate/planning-run-production.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "./restate/planning-run-client.js";
 import { setKgRefreshToolDeps, setKgGraphSourceToolDeps, STARDOG_TEST_PAUSE_MS, type KgGraphSourceToolDeps } from "./restate/tools.js";
+import { setGithubWebhookToolDeps } from "./restate/tools.js";
 import { createStardogClient } from "./stardog-client.js";
 import { isRemoteKgStore, KG_DIR } from "./kg-sidecar.js";
 import { setKgGraphSource, type KgGraphSource } from "./kg-graph-source.js";
@@ -333,9 +334,20 @@ export function loadConfig(): AppConfig {
     console.warn("[main] Configure LINEAR_CLIENT_ID/LINEAR_CLIENT_SECRET or LINEAR_TOKEN_SOURCE=builddown with BUILDDOWN_OIDC_ISSUER/BUILDDOWN_OIDC_CLIENT_ID/BUILDDOWN_OIDC_CLIENT_SECRET — Linear mappings will be skipped (the ProviderRegistry tolerates missing per-provider config)");
   }
 
+  // A builddown-mode orchestrator holds no GitHub App of its own: it reaches GitHub through the
+  // BuildDown control plane, so the App pair is not a boot requirement and the OIDC client is.
+  // The operator refresh-token key has no own-App value to fall back to here, so one source must be set.
+  const builddownTokenSource = process.env.GITHUB_TOKEN_SOURCE === "builddown";
+  if (builddownTokenSource) {
+    for (const name of githubTokenSourceBootRequirements(process.env)) required(name);
+    if (!operatorRefreshTokenKey(process.env)) {
+      throw new Error("Missing required env var: OPERATOR_REFRESH_TOKEN_KEY (GITHUB_APP_PRIVATE_KEY fallback is not set)");
+    }
+  }
+
   return {
-    githubAppId: required("GITHUB_APP_ID"),
-    githubAppPrivateKey: required("GITHUB_APP_PRIVATE_KEY"),
+    githubAppId: builddownTokenSource ? process.env.GITHUB_APP_ID ?? "" : required("GITHUB_APP_ID"),
+    githubAppPrivateKey: builddownTokenSource ? process.env.GITHUB_APP_PRIVATE_KEY ?? "" : required("GITHUB_APP_PRIVATE_KEY"),
     notifyWebhookUrl,
     notifyType,
     adminAccessCode,
@@ -4450,6 +4462,27 @@ export function startServer(
     dryRunOutcomes: kgRefreshIngressClient,
   });
   migrateLegacyDryRunOutcomes();
+  // One source for the HTTP webhook route and the control-plane `deliver_github_webhook` tool:
+  // a forwarded event and a direct webhook must reach `dispatchGitHubEvent` with the same values.
+  const githubWebhookDeps = (): GitHubEventDependencies => ({
+    appId: config.githubAppId,
+    privateKey: config.githubAppPrivateKey,
+    selfDeploy: config.selfDeployTarget ?? undefined,
+    kgPrCheck: getBootKgRefreshSource()?.mode === "base" ? undefined : {
+      kgSourceRepo: config.kgSourceRepo,
+      kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+      githubAppId: config.githubAppId,
+      githubAppPrivateKey: config.githubAppPrivateKey,
+      enqueueDryRun: makeKgDryRunEnqueue(config.kgSourceRepo, kgRefreshIngressClient, restateCanServe),
+      forgetKgPr: (repo, prNumber) => kgRefresh.forgetPr(repo, prNumber),
+    },
+    onReviewFixPrClosed: async (repository, prNumber) => {
+      await queueReviewFixCancellationForClosedPr(repository, prNumber, reviewFixIngressClient);
+    },
+    reviewFixIngress: reviewFixIngressClient,
+    claudeReviewStart: { send: claudeReviewClient.send },
+  });
+  setGithubWebhookToolDeps(githubWebhookDeps);
   const modelAuthRoutes = createModelAuthRoutes({
     runtime: getModelAuthRuntime(config),
     onFly: config.flyOrchestratorApp !== null,
@@ -4704,14 +4737,8 @@ export function startServer(
         res.end(JSON.stringify({ error: "Webhook endpoint not configured: GITHUB_WEBHOOK_SECRET is not set" }));
         return;
       }
-      handleGitHubWebhook(req, res, config.githubWebhookSecret, config.githubAppId, config.githubAppPrivateKey, config.selfDeployTarget ?? undefined, getBootKgRefreshSource()?.mode === "base" ? undefined : {
-        kgSourceRepo: config.kgSourceRepo,
-        kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
-        githubAppId: config.githubAppId,
-        githubAppPrivateKey: config.githubAppPrivateKey,
-        enqueueDryRun: makeKgDryRunEnqueue(config.kgSourceRepo, kgRefreshIngressClient, restateCanServe),
-        forgetKgPr: (repo, prNumber) => kgRefresh.forgetPr(repo, prNumber),
-      }, async (repository, prNumber) => { await queueReviewFixCancellationForClosedPr(repository, prNumber, reviewFixIngressClient); }, reviewFixIngressClient, { send: claudeReviewClient.send }).catch((err) => {
+      const deps = githubWebhookDeps();
+      handleGitHubWebhook(req, res, config.githubWebhookSecret, deps.appId, deps.privateKey, deps.selfDeploy, deps.kgPrCheck, deps.onReviewFixPrClosed, deps.reviewFixIngress, deps.claudeReviewStart).catch((err) => {
         console.error("[webhook] Unhandled error:", err);
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "application/json" });

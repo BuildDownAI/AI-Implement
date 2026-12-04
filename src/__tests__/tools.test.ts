@@ -12,6 +12,7 @@ import { z } from "zod";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   tool,
+  deliverGithubWebhookTool,
   listProjects,
   getProjectBinding,
   kgPath,
@@ -52,7 +53,7 @@ import {
   STARDOG_TEST_PAUSE_MS,
 } from "../restate/tools.js";
 import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
-import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache } from "../restate/tools-client.js";
+import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
 import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
@@ -3127,8 +3128,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(21);
-    expect(docs).toContain("twenty-one declared write handlers");
+    expect(writes).toBe(22);
+    expect(docs).toContain("twenty-two declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
@@ -3519,5 +3520,72 @@ describe("set_kg_base_settings", () => {
     expect(setter.mock.calls).toEqual([["kgCodeRepo", "owner/base"], ["kgGraphLabel", "Base graph"]]);
     expect(graph.getStardogValues()).toEqual(before);
     expect(source.getBootKgRefreshSource()).toEqual(boot);
+  });
+});
+
+
+function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  return name === "deliver_github_webhook"
+    ? { event: "pull_request", deliveryId: "unit-delivery", payload: {} }
+    : fallback;
+}
+
+describe("deliver_github_webhook", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([SYSTEM_ADMIN, HUMAN_USER, NO_ROLE, serviceCaller({ grants: ["deploy"] })])("refuses a caller without the webhooks grant: %j", async caller => {
+    const calls: RunCall[] = [];
+    const result = await deliverGithubWebhookTool(fakeContext("deliver_github_webhook", calls), {
+      caller, args: adminToolArgs("deliver_github_webhook", {}) as { event: string; deliveryId: string; payload: Record<string, unknown> },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("forbidden: deliver_github_webhook requires the webhooks grant");
+    expect(calls).toEqual([]);
+  });
+
+  it("admits a webhooks-only caller and leaves non-builddown mode untouched", async () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "local");
+    const calls: RunCall[] = [];
+    const result = await deliverGithubWebhookTool(fakeContext("deliver_github_webhook", calls), {
+      caller: serviceCaller({ grants: ["webhooks"] }),
+      args: { event: "ping", deliveryId: "unit-delivery", payload: {} },
+    });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toEqual({ status: "not in builddown mode" });
+    expect(calls).toEqual([]);
+  });
+
+  it("rejects oversized UTF-8 args before dispatch", async () => {
+    const calls: RunCall[] = [];
+    const result = await deliverGithubWebhookTool(fakeContext("deliver_github_webhook", calls), {
+      caller: serviceCaller({ grants: ["webhooks"] }),
+      args: { event: "ping", deliveryId: "unit-delivery", payload: { text: "é".repeat(600_000) } },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("payload-too-large");
+    expect(calls).toEqual([]);
+  });
+
+  it("rejects extra fields at the strict SDK boundary", async () => {
+    const calls: RunCall[] = [];
+    await expect(invokeModelTool(deliverGithubWebhookTool, "deliver_github_webhook", {
+      ...adminToolArgs("deliver_github_webhook", {}), unexpected: true,
+    }, calls)).rejects.toThrow("deserialize");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("grant-only discovery", () => {
+  it("propagates published authority and lists a webhook only for its grant", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [{ json: { handlers: [{
+      name: "deliver_github_webhook",
+      metadata: { "mcp.type": "tool", "mcp.role": "admin", "mcp.operation": "write", "mcp.grant": "webhooks", "mcp.grantOnly": "true" },
+    }] } }] });
+    const tools = await discoverTools({ fetchImpl: fake.fetch });
+    expect(tools[0]).toMatchObject({ operation: "write", grant: "webhooks", grantOnly: true });
+    expect(tools.filter(t => toolAllowsCaller(t, serviceCaller({ grants: ["webhooks"] })))).toHaveLength(1);
+    expect(tools.filter(t => toolAllowsCaller(t, SYSTEM_ADMIN))).toEqual([]);
+    expect(tools.filter(t => toolAllowsCaller(t, HUMAN_USER))).toEqual([]);
+    expect(toolAllowsCaller({ ...tools[0], grant: undefined }, SYSTEM_ADMIN)).toBe(false);
   });
 });

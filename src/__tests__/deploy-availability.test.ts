@@ -634,6 +634,70 @@ describe("refreshAvailability — public mode (no App installation)", () => {
     expect(api.calls[1].headers.get("if-none-match")).toBe('"v1"');
     expect(state.headCommit).toBe(HEAD);
   });
+
+  it("reads with empty builddown credentials and no token, never touching an App endpoint", async () => {
+    vi.mocked(githubAppAuth.mintSourceTokenOrJwt).mockResolvedValue({ token: null, authMode: "public" });
+    const api = fakeFetch({ [COMMITS]: { json: [{ sha: HEAD }] } }).install();
+
+    const state = await availability.refreshAvailability(input({ appId: "", privateKey: "" }));
+
+    expect(githubAppAuth.mintSourceTokenOrJwt).toHaveBeenCalledWith("", "", "BuildDownAI", {
+      permissions: { contents: "read" }, repositories: ["AI-Implement"],
+    });
+    expect(api.calls.map((call) => call.path)).toEqual(["/repos/BuildDownAI/AI-Implement/commits"]);
+    expect(api.calls[0].headers.has("authorization")).toBe(false);
+    expect(state.headCommit).toBe(HEAD);
+  });
+
+  it("still reads anonymously when the source owner matches the BuildDown installation owner", async () => {
+    vi.mocked(githubAppAuth.mintSourceTokenOrJwt).mockResolvedValue({ token: null, authMode: "public" });
+    const api = fakeFetch({ "GET /repos/acme/AI-Implement/commits": { json: [{ sha: HEAD }] } }).install();
+
+    await availability.refreshAvailability(input({ owner: "acme" }));
+
+    expect(api.calls[0].url.pathname).toBe("/repos/acme/AI-Implement/commits");
+    expect(api.calls[0].headers.has("authorization")).toBe(false);
+  });
+
+  it("reads comparison and publication status anonymously with empty BuildDown credentials, touching no App endpoint", async () => {
+    vi.mocked(githubAppAuth.mintSourceTokenOrJwt).mockResolvedValue({ token: null, authMode: "public" });
+    // Exercise the real HTTP helpers rather than their stubs, so the assertion covers the actual requests.
+    const realGithub = await vi.importActual<typeof GithubModule>("../github.js");
+    vi.mocked(github.compareCommits).mockImplementation(realGithub.compareCommits);
+    const COMPARE = `GET /repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD}`;
+    const STATUSES = `GET /repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`;
+    const api = fakeFetch({
+      [COMMITS]: { json: [{ sha: HEAD }] },
+      [COMPARE]: { json: { behind_by: 2 } },
+      [STATUSES]: { json: [{ context: "orchestrator-image/public", state: "success" }] },
+    }).install();
+
+    const state = await availability.refreshAvailability(input({ appId: "", privateKey: "" }));
+    const published = await availability.githubImagePublished("", "", { owner: "BuildDownAI", repo: "AI-Implement" }, HEAD, "orchestrator-image/public");
+
+    expect(state.isDowngrade).toBe(true);
+    expect(published).toBe(true);
+    expect(api.calls.map((call) => call.path)).toEqual([
+      "/repos/BuildDownAI/AI-Implement/commits",
+      `/repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD}`,
+      `/repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`,
+    ]);
+    expect(api.calls.every((call) => call.headers.has("authorization"))).toBe(false);
+    expect(api.calls.every((call) => !/^\/app(?:\/|$)/.test(call.path))).toBe(true);
+    expect(githubAppAuth.mintSourceTokenOrJwt).toHaveBeenNthCalledWith(1, "", "", "BuildDownAI", {
+      permissions: { contents: "read" }, repositories: ["AI-Implement"],
+    });
+    expect(githubAppAuth.mintSourceTokenOrJwt).toHaveBeenNthCalledWith(2, "", "", "BuildDownAI", {
+      permissions: { statuses: "read" }, repositories: ["AI-Implement"],
+    });
+  });
+
+  it("preserves a non-404 mint failure rather than treating it as public", async () => {
+    vi.mocked(githubAppAuth.mintSourceTokenOrJwt).mockRejectedValue(new GitHubApiError({ status: 429, path: "/api/connections/github/token", message: "rate limited" }));
+
+    await expect(availability.refreshAvailability(input({ appId: "", privateKey: "" }))).rejects.toMatchObject({ status: 429 });
+    expect(availability.getAvailability()).toBeNull();
+  });
 });
 
 describe("getAvailability", () => {

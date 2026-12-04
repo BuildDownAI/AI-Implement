@@ -6,6 +6,7 @@ import {
   isReviewProcessId,
   isTrustedReviewAuthor,
   parseBughunterSeverity,
+  reviewAuthorsWithOrchestrator,
   resolveReviewProcess,
   type ReviewVerdictInput,
 } from "../review-process.js";
@@ -84,6 +85,22 @@ describe("isTrustedReviewAuthor", () => {
     expect(isTrustedReviewAuthor("topia-ai-implement-bot[bot]", claude, [])).toBe(false);
     expect(isTrustedReviewAuthor("github-actions[bot]", claude, [])).toBe(false);
     expect(isTrustedReviewAuthor("github-actions[bot]", aiImplement, [])).toBe(true);
+  });
+
+  it("trusts the BuildDown slug bot only for the native ai-implement process", () => {
+    const extras = reviewAuthorsWithOrchestrator(aiImplement, [], "Acme-BuildDown[bot]");
+    expect(extras).toEqual(["acme-builddown[bot]"]);
+    expect(isTrustedReviewAuthor("acme-builddown[bot]", aiImplement, extras)).toBe(true);
+    expect(isTrustedReviewAuthor("ai-implement-orchestrator-bot[bot]", aiImplement, extras)).toBe(false);
+
+    expect(reviewAuthorsWithOrchestrator(claude, [], "acme-builddown[bot]")).toEqual([]);
+    expect(reviewAuthorsWithOrchestrator(REVIEW_PROCESSES["codex-code-review"], ["extra[bot]"], "acme-builddown[bot]")).toEqual(["extra[bot]"]);
+  });
+
+  it("keeps own-App authors exactly as given when no slug login is supplied", () => {
+    const extras = ["custom[bot]"];
+    expect(reviewAuthorsWithOrchestrator(aiImplement, extras, undefined)).toBe(extras);
+    expect(reviewAuthorsWithOrchestrator(aiImplement, extras, "")).toBe(extras);
   });
 });
 

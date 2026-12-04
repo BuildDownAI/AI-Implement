@@ -22,13 +22,18 @@ import { testDb } from "./helpers/test-db.js";
 const hoisted = vi.hoisted(() => ({
   getMappings: vi.fn<() => Record<string, RepoMapping>>(() => ({})),
   getInstallationToken: vi.fn<() => Promise<string>>(() => Promise.resolve("fake-token")),
+  getAppSlug: vi.fn<() => Promise<string>>(() => Promise.resolve("builddown")),
   resolveWorkflowContract: vi.fn<() => Promise<"envelope" | "legacy">>(() => Promise.resolve("envelope")),
 }));
 
 vi.mock("../config.js", () => ({
   getMappings: hoisted.getMappings,
 }));
-vi.mock("../github-app-auth.js", () => ({ getInstallationToken: hoisted.getInstallationToken }));
+vi.mock("../github-app-auth.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../github-app-auth.js")>()),
+  getInstallationToken: hoisted.getInstallationToken,
+  getAppSlug: hoisted.getAppSlug,
+}));
 vi.mock("../workflow-probe.js", () => ({
   resolveWorkflowContract: hoisted.resolveWorkflowContract,
   __clearWorkflowProbeCacheForTests: vi.fn(),
@@ -151,6 +156,8 @@ beforeEach(async () => {
   // Reset hoisted mocks to safe defaults for each test
   hoisted.getMappings.mockReturnValue({});
   hoisted.getInstallationToken.mockResolvedValue("fake-token");
+  hoisted.getAppSlug.mockReset();
+  hoisted.getAppSlug.mockResolvedValue("builddown");
   hoisted.resolveWorkflowContract.mockResolvedValue("envelope");
 
   unrouted = fakeFetch({}).install();
@@ -390,6 +397,33 @@ describe("KG PR-triggered dry-run (AII-633)", () => {
       repository: { full_name: opts.repo },
     };
   }
+
+  it("dispatches a BuildDown KG dry-run without own-App credentials", async () => {
+    const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
+    const kgPrCheck = makeKgPrCheck({ enqueueDryRun, githubAppId: "", githubAppPrivateKey: "" });
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      prFiles(42, ["sources.yml"]);
+
+      const { req, res, deliveryId } = makeRequest(
+        SECRET,
+        "pull_request",
+        prPayload({ action: "opened", number: 42, ref: "feature/x", sha: "sha-42", repo: KG_SOURCE_REPO }),
+      );
+      webhook.handleGitHubWebhook(req as never, res as never, SECRET, undefined, undefined, undefined, kgPrCheck);
+      await res.done;
+
+      expect(enqueueDryRun).toHaveBeenCalledTimes(1);
+      expect(enqueueDryRun).toHaveBeenCalledWith(
+        `${KG_SOURCE_REPO}#42`,
+        { ref: "feature/x", report: { repo: KG_SOURCE_REPO, prNumber: 42, sha: "sha-42" } },
+        { idempotencyKey: deliveryId },
+      );
+      expect(res.statusCode).toBe(202);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("dispatches a dry-run when a KG source repo PR touches sources.yml", async () => {
     const enqueueDryRun = vi.fn().mockResolvedValue({ status: "accepted", value: { triggerId: "t-1" } });
@@ -2584,6 +2618,23 @@ function makeAiImplComment(body: string, commentId = 9001, login = "alice") {
 }
 
 describe("/ai-implement comment trigger", () => {
+  it("queues a BuildDown comment trigger without own-App credentials", async () => {
+    hoisted.getMappings.mockReturnValue(orgRepoMapping());
+    commentTriggerApi();
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      const { req, res } = makeRequest(SECRET, "issue_comment", makeAiImplComment("/ai-implement fix the tests"));
+      webhook.handleGitHubWebhook(req as never, res as never, SECRET, "", "");
+      await res.done;
+      expect(JSON.parse(res.body)).toMatchObject({ queued: true });
+      expect(commentGapfillQueue.claimPendingCommentGapfills(10)).toMatchObject([
+        { instruction: "fix the tests", prNumber: 1 },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("(a) write-permission collaborator with instruction enqueues a row and returns queued:true", async () => {
     hoisted.getMappings.mockReturnValue(orgRepoMapping());
     const github = commentTriggerApi();
@@ -3313,6 +3364,38 @@ describe("orchestrator Claude review starts", () => {
     await deliver(payload("synchronize", true, "org/repo", "ai-implement-orchestrator-bot[bot]"));
     expect(send).toHaveBeenCalledWith("org/repo#42", { ref: "testing", allowDraft: true }, expect.anything());
   });
+  it("in BuildDown mode admits the slug bot's draft synchronize, not the old App's login", async () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      hoisted.getAppSlug.mockResolvedValue("acme-builddown");
+      await deliver(payload("synchronize", true, "org/repo", "acme-builddown[bot]"));
+      expect(send).toHaveBeenCalledWith("org/repo#42", { ref: "testing", allowDraft: true }, expect.anything());
+
+      send.mockClear();
+      await deliver(payload("synchronize", true, "org/repo", "ai-implement-orchestrator-bot[bot]"));
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it("retries a BuildDown draft synchronize after the slug lookup is rejected", async () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      hoisted.getAppSlug.mockRejectedValueOnce(new Error("control plane unavailable"));
+      const first = makeRequest(SECRET, "pull_request", payload("synchronize", true, "org/repo", "acme-builddown[bot]"));
+      await webhook.handleGitHubWebhook(first.req as never, first.res as never, SECRET, undefined, undefined, stamped,
+        undefined, undefined, undefined, { send });
+      expect(first.res.statusCode).toBe(503);
+      expect(JSON.parse(first.res.body)).toEqual({ error: "orchestrator_identity_unavailable" });
+      expect(send).not.toHaveBeenCalled();
+
+      hoisted.getAppSlug.mockResolvedValueOnce("acme-builddown");
+      await deliver(payload("synchronize", true, "org/repo", "acme-builddown[bot]"));
+      expect(send).toHaveBeenCalledWith("org/repo#42", { ref: "testing", allowDraft: true }, expect.anything());
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it("sends while Restate cannot start work", async () => {
     const { setRestateStatus } = await import("../restate/status.js");
     setRestateStatus({ sidecar: { state: "starting" } });
@@ -3349,5 +3432,171 @@ describe("orchestrator Claude review starts", () => {
       await deliver(payload(), stamped, "");
       expect(send).toHaveBeenCalledWith("org/repo#42", { ref: "testing", allowDraft: false }, undefined);
     } finally { release(); }
+  });
+});
+
+// The forwarded-event caller uses this contract without constructing HTTP objects.
+describe("dispatchGitHubEvent", () => {
+  const pr = {
+    number: 42,
+    html_url: "https://github.com/org/repo/pull/42",
+    head: { ref: "ai-implement/aii-1-fix", sha: "current" },
+  };
+  const repository = { full_name: "org/repo" };
+
+  function seed() {
+    const id = appendDispatch({ issueId: "issue-1", issueIdentifier: "AII-1", repo: "org/repo" });
+    log.updateJobStatus(id, "completed", "success", pr.html_url);
+  }
+
+  function reviewInput() {
+    return {
+      event: "pull_request_review", deliveryId: "direct-review",
+      payload: {
+        action: "submitted", repository, pull_request: pr, installation: { id: 123 },
+        review: { id: 7, state: "changes_requested", body: "Fix the race.", user: { login: "human", type: "User" } },
+      },
+    };
+  }
+
+  it("handles pull_request synchronize with the existing acknowledgement", async () => {
+    seed();
+    expect(await webhook.dispatchGitHubEvent({
+      event: "pull_request", payload: { action: "synchronize", repository, pull_request: pr },
+    }, {})).toEqual({ status: "handled", code: 200, body: { acknowledged: true, reason: "awaiting_gap_analysis_result" } });
+  });
+
+  it("handles reviews and reports only the existing review-fix duplicate", async () => {
+    seed();
+    const first = await webhook.dispatchGitHubEvent(reviewInput(), {});
+    const second = await webhook.dispatchGitHubEvent(reviewInput(), {});
+    expect(first).toMatchObject({ status: "handled", code: 200, body: { queued: true, duplicate: false } });
+    expect(second).toEqual({ status: "duplicate", code: 200, body: { ...first.body, duplicate: true } });
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toHaveLength(1);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(1);
+  });
+
+  it("trusts the BuildDown slug bot's review author in builddown mode, not the old App login", async () => {
+    seed();
+    hoisted.getMappings.mockReturnValue(orgRepoMapping());
+    hoisted.getAppSlug.mockResolvedValue("acme-builddown");
+    const { setRestateStatus } = await import("../restate/status.js");
+    setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "registered" } });
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    const review = (login: string, id: number) => ({
+      event: "pull_request_review", deliveryId: `direct-${login}`,
+      payload: {
+        action: "submitted", repository, pull_request: pr, installation: { id: 123 },
+        review: { id, state: "changes_requested", body: "Fix the race.", commit_id: "current", user: { login, type: "Bot" } },
+      },
+    });
+    try {
+      const ingress = recordingReviewIngress();
+      expect((await webhook.dispatchGitHubEvent(review("acme-builddown[bot]", 7), { reviewFixIngress: ingress as never })).body)
+        .toMatchObject({ forwarded: true });
+      expect(ingress.events).toHaveLength(1);
+      expect((await webhook.dispatchGitHubEvent(review("ai-implement-orchestrator-bot[bot]", 8), {})).body)
+        .toMatchObject({ ignored: true, reason: "untrusted_author" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("retries a BuildDown review after the slug lookup is rejected", async () => {
+    seed();
+    hoisted.getMappings.mockReturnValue(orgRepoMapping());
+    const { setRestateStatus } = await import("../restate/status.js");
+    setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "registered" } });
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    const review = {
+      event: "pull_request_review", deliveryId: "direct-retry",
+      payload: {
+        action: "submitted", repository, pull_request: pr, installation: { id: 123 },
+        review: { id: 9, state: "changes_requested", body: "Fix the race.", commit_id: "current", user: { login: "acme-builddown[bot]", type: "Bot" } },
+      },
+    };
+    try {
+      hoisted.getAppSlug.mockRejectedValueOnce(new Error("control plane unavailable"));
+      expect(await webhook.dispatchGitHubEvent(review, { reviewFixIngress: recordingReviewIngress() as never })).toEqual({
+        status: "unavailable", code: 503, body: { error: "orchestrator_identity_unavailable" },
+      });
+      expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toEqual([]);
+
+      hoisted.getAppSlug.mockResolvedValueOnce("acme-builddown");
+      const ingress = recordingReviewIngress();
+      expect((await webhook.dispatchGitHubEvent(review, { reviewFixIngress: ingress as never })).body).toMatchObject({ forwarded: true });
+      expect(ingress.events).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("records human inline comments without starting a fix", async () => {
+    seed();
+    const result = await webhook.dispatchGitHubEvent({
+      event: "pull_request_review_comment", deliveryId: "inline",
+      payload: { action: "created", repository, pull_request: pr,
+        comment: { body: "Check this guard.", path: "src/x.ts", line: 3, user: { login: "human", type: "User" } } },
+    }, {});
+    expect(result).toMatchObject({ status: "handled", code: 200, body: { recorded: true, reason: "awaiting_changes_requested" } });
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toMatchObject([{ body: "Check this guard.", path: "src/x.ts", line: 3 }]);
+    expect(reviewFixQueue.getPendingReviewFixes()).toEqual([]);
+  });
+
+  it("handles issue comments through the existing review classifier", async () => {
+    seed();
+    const result = await webhook.dispatchGitHubEvent({
+      event: "issue_comment", deliveryId: "issue-comment",
+      payload: { action: "created", repository,
+        issue: { number: 42, html_url: pr.html_url, pull_request: {} },
+        comment: { created_at: new Date().toISOString(), user: { login: "claude[bot]", type: "Bot" },
+          body: '## Review\n\n```json review-findings\n{"schema":"review-findings/v1","verdict":"changes_requested","findings":[{"severity":"blocking","body":"Fix the race."}]}\n```' } },
+    }, {});
+    expect(result).toMatchObject({ status: "handled", code: 200, body: { queued: true, duplicate: false } });
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toHaveLength(1);
+  });
+
+  it("handles push availability refresh", async () => {
+    const availability = await import("../deploy-availability.js");
+    const refresh = vi.spyOn(availability, "refreshAvailability").mockResolvedValue({
+      available: false, runningCommit: "current", headCommit: "current", checkedAt: 1, isDowngrade: false,
+    });
+    const selfDeploy = { owner: "org", repo: "repo", branch: "main", runningCommit: "current" };
+    const result = await webhook.dispatchGitHubEvent({ event: "push", payload: { ref: "refs/heads/main", repository } }, {
+      appId: "app", privateKey: "key", selfDeploy,
+    });
+    expect(result).toEqual({ status: "handled", code: 200, body: { refreshed: true } });
+    expect(refresh).toHaveBeenCalledWith({ appId: "app", privateKey: "key", ...selfDeploy });
+    refresh.mockRestore();
+  });
+
+  it("gives ignored results a reason without adding it to the response body", async () => {
+    const result = await webhook.dispatchGitHubEvent({ event: "unknown", payload: {} }, {});
+    expect(result).toEqual({ status: "ignored", reason: "ignored", code: 200, body: { ignored: true } });
+  });
+
+  it("reports unavailable ingress and forwards redeliveries without local deduplication", async () => {
+    seed();
+    hoisted.getMappings.mockReturnValue({ AII: makeMapping({ owner: "org", repo: "repo" }) });
+    expect(await webhook.dispatchGitHubEvent(reviewInput(), {})).toEqual({ status: "unavailable", code: 503, body: { error: "restate_unavailable" } });
+    const ingress = {
+      feedback: vi.fn<import("../restate/review-fix-client.js").ReviewFixIngressClient["feedback"]>().mockResolvedValue({ status: "accepted" }),
+      result: vi.fn().mockResolvedValue({ status: "unavailable" as const }),
+      cancel: vi.fn().mockResolvedValue({ status: "accepted" as const }),
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await webhook.dispatchGitHubEvent(reviewInput(), { reviewFixIngress: ingress })).toEqual({ status: "handled", code: 202, body: { forwarded: true } });
+    }
+    expect(ingress.feedback).toHaveBeenCalledTimes(2);
+    expect(reviewStore.listOpenReviewFindings("org/repo", 42)).toEqual([]);
+  });
+
+  it("cancels closed PRs before merge filtering and reports cancellation unavailability", async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error("unavailable"));
+    const result = await webhook.dispatchGitHubEvent({ event: "pull_request", payload: {
+      action: "closed", repository, pull_request: { ...pr, merged: false },
+    } }, { onReviewFixPrClosed: cancel });
+    expect(cancel).toHaveBeenCalledWith("org/repo", 42);
+    expect(result).toEqual({ status: "unavailable", code: 503, body: { error: "Review-fix cancellation unavailable" } });
   });
 });

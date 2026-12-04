@@ -602,6 +602,13 @@ export const projectsScript = `
         syncLink.textContent = 'Workflows synced \u2014 PR opened \u2197';
         actionCell.appendChild(syncLink);
         actionCell.appendChild(document.createTextNode(' '));
+      } else if (recent && recent.message) {
+        const note = document.createElement('span');
+        note.className = 'text-tertiary';
+        note.style.fontSize = '0.85em';
+        note.textContent = recent.message;
+        actionCell.appendChild(note);
+        actionCell.appendChild(document.createTextNode(' '));
       } else {
         const syncBtn = document.createElement('button');
         syncBtn.className = 'btn btn-sm btn-ghost';
@@ -1912,8 +1919,8 @@ export const projectsScript = `
   // - written when a mapping is created/edited AND syncing was successful
   // - cleared on page refresh, so the row reverts to the normal button.
   function noteSyncResult(teamKey, sync) {
-    if (sync && sync.ok && sync.result && sync.result.prUrl) {
-      recentSync[teamKey] = { prUrl: sync.result.prUrl, status: sync.result.status };
+    if (sync && sync.ok && sync.result) {
+      recentSync[teamKey] = { prUrl: sync.result.prUrl || null, status: sync.result.status, message: sync.result.message || null };
     }
   }
 

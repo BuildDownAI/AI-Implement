@@ -241,3 +241,19 @@ The setup checks' code and this page use these words in one sense each. Where th
 | the stored run, the cache | the run the `SetupChecks` object keeps (`lastRun`); this process's copy of it, which `GET /` reads (`getCachedSetupCheckRun`) | |
 | recheck, cause | one check run again for a runtime failure; the kind of failure that sent it (`SETUP_RECHECK_CAUSES`) | |
 | ingress client | `createSetupChecksIngressClient()`, the one way code outside a Restate handler reaches the object, a method per handler | as SelfDeploy's and the other `create…IngressClient` clients |
+
+### BuildDown GitHub App
+
+With `GITHUB_TOKEN_SOURCE=builddown`, `env.github-app`, `github.app-identity`,
+`github.clock`, `github.webhook-signature` and `github.webhook-events` pass with
+“managed by BuildDown”. The control plane owns the App key; these checks do not
+read App identity or webhook deliveries. Installation and repository checks still
+run with control-plane installation tokens, using installation-wide permissions
+rather than the narrowed token permissions.
+
+The core `github.builddown-runs` check requires `RUNNER_MODE=fly`,
+`FLY_SESSIONS_APP` and `FLY_SESSIONS_TOKEN`, even before projects are configured.
+It also fails for projects using Bedrock or the exact ephemeral full-access
+opt-in, naming each project and the setting to change. These configurations need
+GitHub Actions, whose App-key secrets are unavailable in BuildDown mode. Own-App
+mode leaves this check not applicable and retains its existing checks.

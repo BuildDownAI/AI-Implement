@@ -787,3 +787,27 @@ describe("model.credentials-adopted", () => {
     expect(changes()).toEqual(configuredBefore);
   });
 });
+
+describe("BuildDown run requirements", () => {
+  const env = { GITHUB_TOKEN_SOURCE: "builddown", RUNNER_MODE: "fly", FLY_SESSIONS_APP: "sessions", FLY_SESSIONS_TOKEN: "token" };
+  it("manages App credentials and permits Fly even without projects", async () => {
+    expect(await run("env.github-app", { env })).toEqual([{ state: "pass", detail: "managed by BuildDown" }]);
+    expect(await run("github.builddown-runs", { env })).toMatchObject([{ state: "pass" }]);
+    expect(await run("github.builddown-runs")).toMatchObject([{ state: "not-applicable" }]);
+  });
+  it.each([
+    ["RUNNER_MODE", undefined, "RUNNER_MODE=fly"],
+    ["RUNNER_MODE", "gha", "RUNNER_MODE=fly"],
+    ["FLY_SESSIONS_APP", undefined, "FLY_SESSIONS_APP"],
+    ["FLY_SESSIONS_TOKEN", undefined, "FLY_SESSIONS_TOKEN"],
+  ])("names the fix for %s=%s", async (key, value, fix) => {
+    expect(await run("github.builddown-runs", { env: { ...env, [key]: value } })).toMatchObject([{ state: "fail", fix: expect.stringContaining(fix) }]);
+  });
+  it("names incompatible projects and accepts only the exact ephemeral opt-in", async () => {
+    const mappings = () => ({ BED: makeMapping({ provider: "bedrock" }), FULL: makeMapping({ extraEnv: { AI_IMPLEMENT_EPHEMERAL_FULL_ACCESS: "ephemeral-runner-asserted-v1" } }) });
+    const result = await run("github.builddown-runs", { env, mappings });
+    expect(result).toMatchObject([{ state: "fail", fix: expect.stringContaining("BED") }]);
+    expect(result[0].fix).toContain("FULL");
+    expect(await run("github.builddown-runs", { env, mappings: () => ({ SAFE: makeMapping({ extraEnv: { AI_IMPLEMENT_EPHEMERAL_FULL_ACCESS: "true" } }) }) })).toMatchObject([{ state: "pass" }]);
+  });
+});

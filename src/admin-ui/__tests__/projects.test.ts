@@ -364,6 +364,29 @@ describe("projects page sync poll — the project's setup checks", () => {
     await tick();
     expect(calls.slice(calls.indexOf(PROJECT_RUN))).toContain("GET /api/mappings");
   });
+
+  it("shows the sync result's BuildDown message in place of a PR link", async () => {
+    let tick!: () => Promise<void>;
+    const { win, doc } = mountAdminPage({
+      html: projectsHtml,
+      script: projectsScript,
+      route: "projects",
+      api: async (url) => {
+        if (url.includes("/sync-status/")) return { ok: true, status: 200, json: async () => ({ status: "completed", result: { prUrl: null, status: "not-used", message: "not used with the BuildDown GitHub App" } }) };
+        if (url === "/api/mappings") return { ok: true, status: 200, json: async () => ({ AII: makeMapping() }) };
+        return { ok: true, status: 200, json: async () => ({ run: null }) };
+      },
+      before: (w) => {
+        w.setInterval = (fn: () => Promise<void>) => { tick = fn; return 1; };
+        w.clearInterval = () => {};
+        w.alert = () => {};
+      },
+    });
+    win.pollSyncStatus("AII", "job-1");
+    await tick();
+
+    expect(doc.getElementById("mappings-body")?.textContent).toContain("not used with the BuildDown GitHub App");
+  });
 });
 
 describe("projects page reviewer control", () => {

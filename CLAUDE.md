@@ -130,14 +130,14 @@ Entry points for areas that are easy to miss. Each names the module to start fro
 ## Running locally
 
 ```bash
-cp .env.example .env   # GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY are the only required pair
+cp .env.example .env   # GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY are the only required pair (builddown mode: BUILDDOWN_OIDC_* instead)
 npm install
 npm run dev            # checks the Node major, loads .env when present, runs src/index.ts via tsx
 npm run dev:local      # rebuilds the local runner image, then runs dispatches in local Docker
 npm run check-setup    # runs the setup checks read-only against .env and the local database
 ```
 
-Only the GitHub App pair is hard-required — `loadConfig` throws without it. Ticketing credentials are not: an absent Linear or Jira configuration logs a warning and skips that provider's mappings, so the orchestrator still boots and serves.
+Only the GitHub App pair is hard-required — `loadConfig` throws without it — except in builddown mode (`GITHUB_TOKEN_SOURCE=builddown`), which requires the three `BUILDDOWN_OIDC_*` variables and an operator refresh key instead. Ticketing credentials are not: an absent Linear or Jira configuration logs a warning and skips that provider's mappings, so the orchestrator still boots and serves.
 
 `npm run dev` also spawns the Restate sidecar (`RestateSidecar`, `src/restate/server.ts`) from `node_modules`, with its data under `./restate` — boot waits for Restate readiness, successful registration, and completion of the registered hook before dispatch begins. Startup, registration, or hook failure exits 1, as does expiry of the five-minute boot deadline unless registration is `declined-conflict`; that state keeps boot waiting and retrying registration every 60 seconds, even beyond the deadline. See [docs/restate.md](docs/restate.md#boot-sequence) § Boot sequence and the [ADR 023 amendment](docs/adr/023-run-the-restate-server-as-an-orchestrator-sidecar.md#amendment-2026-11-07-restate-is-a-hard-dependency).
 

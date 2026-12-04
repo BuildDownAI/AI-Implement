@@ -5,7 +5,7 @@ import { recordAuthEvent, type AuthEventCause } from "./mcp-auth-events.js";
 import { recheckIdentity, type AccessRole } from "./access-entries.js";
 import { type MemoryProvider, KG_TOOL_CAPABILITY, getKgMemoryProvider } from "./kg-provider.js";
 import type { Caller } from "./mcp-identity.js";
-import { discoverTools, toolOperation, callTool } from "./restate/tools-client.js";
+import { toolAllowsCaller, discoverTools, toolOperation, callTool } from "./restate/tools-client.js";
 import { refreshRunnerBackendCache } from "./orchestrator-settings.js";
 
 interface JsonRpcRequest {
@@ -102,12 +102,6 @@ function formatUnknownToolName(rawName: unknown): string {
     return "";
   }
 }
-
-// admin is a strict superset of user (docs/access-model.md § Roles): an entry's role satisfies
-// a requirement when it matches exactly or is admin. Used only for the tools/list courtesy
-// filter below — the boundary itself is the tool() wrapper's own copy (src/restate/tools.ts).
-const roleAllows = (have: AccessRole | null, need: AccessRole): boolean =>
-  have === "admin" || have === need;
 
 // ---- Main handler ----
 
@@ -237,7 +231,7 @@ export async function handleMcpRequest(
     };
     const discovered = await discoverTools();
     const restateTools = discovered
-      .filter((t) => roleAllows(role, t.role) && kgToolVisible(t.name))
+      .filter((t) => toolAllowsCaller(t, { kind: identity.kind, email: identity.email, role, grants: [] }) && kgToolVisible(t.name))
       .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
     json(res, 200, {
       jsonrpc: "2.0",

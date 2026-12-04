@@ -1,0 +1,33 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/api/connections/github/token",
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store"
+    },
+    "body": {
+      "token": "fixed-fake-github-installation-token",
+      "expiresAt": "2026-12-01T01:00:00.000Z",
+      "permissions": {
+        "contents": "read",
+        "issues": "write"
+      },
+      "installationId": 1,
+      "account": {
+        "id": 2,
+        "login": "acme",
+        "type": "Organization"
+      },
+      "appSlug": "builddown",
+      "repositorySelection": "selected",
+      "installationPermissions": {
+        "contents": "read",
+        "issues": "write"
+      }
+    }
+  }
+}

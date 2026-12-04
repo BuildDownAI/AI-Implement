@@ -719,6 +719,18 @@ describe("handleMcpRequest", () => {
   });
 
   describe("tools/list", () => {
+    it("omits a grant-only webhook from an admin session without the grant", async () => {
+      mockRole("admin");
+      vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([{
+        name: "deliver_github_webhook", description: "webhook", inputSchema: {},
+        role: "admin", operation: "write", grant: "webhooks", grantOnly: true,
+      }]);
+      const result = await callMcp({ authorization: "Bearer tok" }, true, null, BASE_URL,
+        "POST", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}');
+      expect(JSON.parse(result.body).result.tools.map((t: { name: string }) => t.name))
+        .not.toContain("deliver_github_webhook");
+    });
+
     it("returns every discovered read tool when sidecar is not configured", async () => {
       const result = await callMcp(
         { authorization: "Bearer tok" },
