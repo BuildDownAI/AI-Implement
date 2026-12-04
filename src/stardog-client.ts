@@ -309,10 +309,15 @@ async function countTriplesPerGraph(
   );
 
   const results = body.results;
-  const bindings = results && typeof results === "object" ? (results as { bindings?: unknown }).bindings : undefined;
-  const rows = Array.isArray(bindings) ? bindings : [];
+  if (!results || typeof results !== "object" || Array.isArray(results)) {
+    throw new Error("Stardog Run count query returned an invalid result");
+  }
+  const bindings = (results as { bindings?: unknown }).bindings;
+  if (!Array.isArray(bindings)) {
+    throw new Error("Stardog Run count query returned an invalid result");
+  }
   const graphs: { graph: string; triples: number }[] = [];
-  for (const row of rows) {
+  for (const row of bindings) {
     const binding = row && typeof row === "object" ? (row as Record<string, unknown>) : {};
     const graphValue = binding.g && typeof binding.g === "object" ? (binding.g as { value?: unknown }).value : undefined;
     const countValue = binding.count && typeof binding.count === "object" ? (binding.count as { value?: unknown }).value : undefined;

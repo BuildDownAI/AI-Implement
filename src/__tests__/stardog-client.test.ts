@@ -282,6 +282,26 @@ describe("Stardog per-graph counts", () => {
   });
 
   it.each([
+    ["a missing results container", {}],
+    ["a null results container", { results: null }],
+    ["an array results container", { results: [] }],
+    ["a non-object results container", { results: "nope" }],
+    ["missing bindings", { results: {} }],
+    ["null bindings", { results: { bindings: null } }],
+    ["object bindings", { results: { bindings: {} } }],
+    ["string bindings", { results: { bindings: "nope" } }],
+  ])("rejects %s", async (_label, json) => {
+    const { modules } = await fixture();
+    fakeFetch({
+      [`GET /api/cli/endpoints`]: { json: [{ name: "kg", target: "tenant/kg", address: RUN_ENDPOINT }] },
+      [`POST /api/token`]: { json: { pass: PASS, edgeUrl: EDGE } },
+      [`POST /edge/token`]: { json: { token: BEARER, endpoint: ENDPOINT } },
+      [`POST /builddown-kg/query`]: { json },
+    }).install();
+    await expect(modules.client.createStardogClient().countTriplesPerGraph()).rejects.toThrow(/invalid result/);
+  });
+
+  it.each([
     ["a missing graph", { count: { value: "1" } }],
     ["a non-string graph", { g: { value: 7 }, count: { value: "1" } }],
     ["a negative count", row("urn:a", "-1")],
