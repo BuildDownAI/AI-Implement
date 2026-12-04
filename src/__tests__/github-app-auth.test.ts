@@ -1092,6 +1092,29 @@ describe("BuildDown GitHub producer answers", () => {
     expect(api.calls).toHaveLength(2);
   });
 
+  it("reuses the BuildDown app slug on repeated calls", async () => {
+    const api = githubRecordingFetch(["ok-whole-install.json"]);
+    expect(await getAppSlug("", "")).toBe(answer.appSlug);
+    expect(await getAppSlug("", "")).toBe(answer.appSlug);
+    expect(api.calls).toHaveLength(2);
+  });
+
+  it.each(Object.entries(calls).filter(([name]) => name !== "getAppSlug"))("reuses the app slug after %s succeeds", async (name, call) => {
+    const api = githubRecordingFetch([name === "getScopedInstallationToken" ? "ok-scoped.json" : "ok-whole-install.json"]);
+    await call();
+    expect(await getAppSlug("", "")).toBe(answer.appSlug);
+    expect(api.calls).toHaveLength(2);
+  });
+
+  it("requests the app slug again after not_connected clears the cache", async () => {
+    const api = githubRecordingFetch(["ok-whole-install.json", "not-connected.json", "ok-whole-install.json"]);
+    expect(await getAppSlug("", "")).toBe(answer.appSlug);
+    await expect(refreshInstallationToken("", "", owner)).rejects.toMatchObject({ status: 404 });
+    expect(api.calls).toHaveLength(4);
+    expect(await getAppSlug("", "")).toBe(answer.appSlug);
+    expect(api.calls).toHaveLength(6);
+  });
+
   it("keeps broad and scoped caches separate, reuses entries and renews at the expiry margin", async () => {
     const api = githubRecordingFetch(["ok-whole-install.json", "ok-scoped.json", "ok-whole-install.json", "ok-scoped.json"]);
     expect(await getInstallationToken("", "", owner) === answer.token).toBe(true);
@@ -1196,7 +1219,7 @@ describe("BuildDown GitHub producer answers", () => {
     }).install();
     await getInstallationToken("", "", owner);
     await getScopedInstallationToken("", "", owner, scoped);
-    await expect(getAppSlug("", "")).rejects.toMatchObject({ status: 404 });
+    await expect(refreshInstallationToken("", "", owner)).rejects.toMatchObject({ status: 404 });
     expect(await getInstallationToken("", "", "new-account") === answer.token).toBe(true);
     await expect(getInstallationToken("", "", owner)).rejects.toMatchObject({ status: 404 });
     await expect(getScopedInstallationToken("", "", owner, scoped)).rejects.toMatchObject({ status: 404 });

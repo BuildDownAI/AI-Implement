@@ -19,6 +19,7 @@ const TOKEN_CACHE_TTL_MS = 50 * 60 * 1000;
 
 /** Account identity is shared across broad and scoped tokens, including cached owner misses. */
 let builddownAccount: string | null = null;
+let builddownAppSlug: string | null = null;
 
 interface BuilddownInstallation {
   token: string;
@@ -104,6 +105,7 @@ async function getBuilddownInstallation(owner?: string, options?: ScopedTokenOpt
     scopedTokenCache.clear();
   }
   builddownAccount = data.account.login;
+  builddownAppSlug = data.appSlug;
   if (owner !== undefined) checkBuilddownOwner(owner);
   return data;
 }
@@ -535,7 +537,7 @@ export async function listInstallationRepositoryNames(token: string): Promise<Se
  * Derived from the credentials the orchestrator already needs, so no extra config and zero new secrets.
  */
 export async function getAppSlug(appId: string, privateKey: string): Promise<string> {
-  if (usesBuilddown()) return (await getBuilddownInstallation()).appSlug;
+  if (usesBuilddown()) return builddownAppSlug ?? (await getBuilddownInstallation()).appSlug;
   if (cachedAppSlug) return cachedAppSlug;
 
   const app = await readAppIdentity(appId, privateKey);
@@ -675,6 +677,7 @@ export async function refreshInstallationToken(
 /** Clears both token caches (useful for testing). */
 export function clearTokenCache(): void {
   builddownAccount = null;
+  builddownAppSlug = null;
   tokenCache.clear();
   scopedTokenCache.clear();
   warnedPermissionPairs.clear();
