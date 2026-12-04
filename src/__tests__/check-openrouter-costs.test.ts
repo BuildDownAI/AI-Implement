@@ -44,10 +44,89 @@ it("compares exact decimals, signed differences, revisions and dispatch totals; 
   } });
   const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
   expect(result.invocations).toEqual([
-    { invocationId: "a", model: "test-model", storedCostUsd: "0.3", openrouterCostUsd: "0.3", differenceUsd: "0", ids: ["gen-1", "gen-2"], status: "match" },
-    { invocationId: "b", model: "test-model", storedCostUsd: "0.300000000000000001", openrouterCostUsd: "0.2", differenceUsd: "-0.100000000000000001", ids: ["gen-3"], status: "differs" },
+    { invocationId: "a", model: "test-model", storedCostUsd: "0.3", openrouterCostUsd: "0.3", differenceUsd: "0", ids: ["gen-1", "gen-2"], fields: { usageUsd: null, byok: 0 }, status: "match" },
+    { invocationId: "b", model: "test-model", storedCostUsd: "0.300000000000000001", openrouterCostUsd: "0.2", differenceUsd: "-0.100000000000000001", ids: ["gen-3"], fields: { usageUsd: null, byok: 0 }, status: "differs" },
   ]);
   expect(result.totals).toEqual({ storedCostUsd: "0.600000000000000001", openrouterCostUsd: "0.5", differenceUsd: "-0.100000000000000001", complete: true });
+});
+
+it("sums usage and counts BYOK independently of total_cost", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 0, ["gen-1", "gen-2"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => url.searchParams.get("id") === "gen-1"
+    ? { json: { data: { total_cost: 0, usage: 0.000228, is_byok: false } } }
+    : { json: { data: { total_cost: 0, usage: 2e-4, is_byok: true } } } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations[0]).toMatchObject({
+    fields: { usageUsd: "0.000428", byok: 1 }, openrouterCostUsd: "0", status: "match",
+  });
+});
+
+it("reports null usage when any successful reply lacks a valid usage value", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 0, ["gen-1", "gen-2"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => url.searchParams.get("id") === "gen-1"
+    ? { json: { data: { total_cost: 0, usage: 0.0001 } } }
+    : { json: { data: { total_cost: 0 } } } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations[0]).toMatchObject({ fields: { usageUsd: null }, status: "match", openrouterCostUsd: "0" });
+});
+
+it("reports null usage for a present invalid usage value without changing the comparison", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 0.2, ["gen-1", "gen-2"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => url.searchParams.get("id") === "gen-1"
+    ? { json: { data: { total_cost: 0.1, usage: "not-a-decimal" } } }
+    : { json: { data: { total_cost: 0.1, usage: 0.0001 } } } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations[0]).toMatchObject({
+    fields: { usageUsd: null }, status: "match", openrouterCostUsd: "0.2", differenceUsd: "0",
+  });
+});
+
+it("treats malformed successful bodies as missing usage", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 0, ["gen-1", "gen-2"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => url.searchParams.get("id") === "gen-1"
+    ? { json: { data: { total_cost: 0, usage: 0.0001 } } }
+    : { text: "not json" } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations[0]).toMatchObject({ fields: { usageUsd: null }, status: "error" });
+});
+
+it("reads diagnostics independently of total_cost and counts only strict BYOK booleans", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 0, ["gen-1", "gen-2"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => url.searchParams.get("id") === "gen-1"
+    ? { json: { data: { total_cost: "invalid", usage: 0.0001, is_byok: true } } }
+    : { json: { data: { total_cost: 0, usage: 0.0002, is_byok: 1 } } } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations[0]).toMatchObject({ fields: { usageUsd: "0.0003", byok: 1 }, status: "error" });
+});
+
+it("defaults fields when no account or lookup is available", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 1, ["gen-1"], "unconfigured");
+  row("b", 1, ["gen-2"], "missing");
+  saveAccountProfileRevision({ ...makeStageAgentProfile(), profileId: "disabled", provider: "openrouter", authMode: "openrouter-api-key", status: "disabled" });
+  row("c", 1, ["gen-3"], "disabled");
+  row("d", 1, ["gen-4"]);
+  row("e", 1, ["gen-5"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => url.searchParams.get("id") === "gen-5"
+    ? { status: 404, text: BODY } : { status: 500, text: BODY } });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations.map(r => r.fields)).toEqual([
+    { usageUsd: "0", byok: 0 },
+    { usageUsd: "0", byok: 0 },
+    { usageUsd: "0", byok: 0 },
+    { usageUsd: "0", byok: 0 },
+    { usageUsd: "0", byok: 0 },
+  ]);
+  expect(fake.calls).toHaveLength(2);
+  const credsThrowing = () => { throw new Error("credential store unavailable"); };
+  const failed = await checkOpenRouterCosts("dispatch", credsThrowing, fake.fetch);
+  expect(failed.invocations[3]?.fields).toEqual({ usageUsd: "0", byok: 0 });
+  expect(failed.invocations[4]?.fields).toEqual({ usageUsd: "0", byok: 0 });
 });
 
 it("reports missing ids and absent/disabled/unconfigured accounts with partial totals", async () => {
@@ -106,7 +185,7 @@ it("refuses non-admins before entering the credential/HTTP step and journals onl
   const { row, credentials } = await fixture();
   row("a", 0, ["gen-1"]);
   setOpenRouterCostCredentialDeps(credentials);
-  fakeFetch({ "GET /api/v1/generation": { json: { data: { total_cost: 0 }, extra: KEY + BODY } } }).install();
+  fakeFetch({ "GET /api/v1/generation": { json: { data: { total_cost: 0, usage: 0.0001 }, extra: KEY + BODY } } }).install();
   const journal: unknown[] = [];
   const run = vi.fn(async (_name: string, action: () => unknown) => { const result = await action(); journal.push(result); return result; });
   const ctx = { request: () => ({ target: { handler: "check_openrouter_costs" } }), run } as unknown as restate.Context;
@@ -116,7 +195,9 @@ it("refuses non-admins before entering the credential/HTTP step and journals onl
   caller.role = "admin";
   const response = await checkOpenRouterCostsTool(ctx, { caller, args: { dispatchId: "dispatch" } });
   expect(JSON.parse(response.content[0]!.text).invocations[0].status).toBe("match");
+  expect(JSON.parse(response.content[0]!.text).invocations[0].fields).toEqual({ usageUsd: "0.0001", byok: 0 });
   expect(run).toHaveBeenCalledTimes(1);
+  expect((journal[0] as { invocations: Array<{ fields: unknown }> }).invocations[0]!.fields).toEqual({ usageUsd: "0.0001", byok: 0 });
   expect(JSON.stringify(journal)).not.toContain(KEY);
   expect(JSON.stringify(journal)).not.toContain(BODY);
 });
@@ -130,6 +211,17 @@ it("preserves OpenRouter JSON numeric digits and scientific notation", async () 
   }) });
   const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
   expect(result.invocations[0]).toMatchObject({ status: "match", openrouterCostUsd: "0.300000000000000001", differenceUsd: "0" });
+});
+
+it("preserves usage digits and scientific notation with the same JSON source reviver", async () => {
+  const { row, credentials } = await fixture();
+  row("a", 0, ["gen-1", "gen-2"]);
+  const fake = fakeFetch({ "GET /api/v1/generation": ({ url }) => ({
+    text: url.searchParams.get("id") === "gen-1"
+      ? '{"data":{"total_cost":0,"usage":0.100000000000000001}}' : '{"data":{"total_cost":0,"usage":2e-4}}',
+  }) });
+  const result = await checkOpenRouterCosts("dispatch", () => credentials, fake.fetch);
+  expect(result.invocations[0]).toMatchObject({ fields: { usageUsd: "0.100200000000000001", byok: 0 } });
 });
 
 it("bounds response body consumption and sanitizes credential resolver exceptions", async () => {
