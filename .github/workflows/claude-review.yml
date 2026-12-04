@@ -8,8 +8,6 @@ name: Claude PR review
 # upstream won't try to keep a one-size-fits-all auth matrix working here.
 
 on:
-  pull_request_target:
-    types: [opened, ready_for_review, synchronize]
   issue_comment:
     types: [created]
 
