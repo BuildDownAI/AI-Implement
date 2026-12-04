@@ -40,6 +40,19 @@ const UNKNOWN_LAUNCH_GRACE_MS = 30 * 60_000;
 const POST_DEADLINE_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const RUN_STATUS_TICK_MS = 60_000;
 
+/** Delay for one unresolved-launch wait, clipped to the current phase boundary. */
+export function reviewFixAttemptWaitDelay(
+  now: number,
+  deadlineAt: number,
+  graceBoundary: number,
+  reconcileIntervalMs: number,
+  postDeadlineReconcileIntervalMs: number,
+): number {
+  const interval = now >= deadlineAt ? postDeadlineReconcileIntervalMs : reconcileIntervalMs;
+  const boundary = now >= deadlineAt ? graceBoundary : deadlineAt;
+  return Math.max(1, Math.min(interval, boundary - now));
+}
+
 /** The adapter supplying approval facts must read the current PR head and policy,
  * including persisted result conflicts. None may be inferred from the runner result. */
 export interface ReviewFixApprovalEvidence {
@@ -66,8 +79,9 @@ export interface ReviewFixAttemptDependencies {
    * so the real two-minute threshold applies; a test exercising the alert
    * deterministically (rather than waiting two real minutes) supplies a short
    * value here, the same way a short `jobTimeoutMinutes` on an admission request
-   * shrinks `deadlineAt` without touching the production buffer constant. */
-  unknownLaunchAlertMs?: number;
+   * shrinks `deadlineAt` without touching the production buffer constant.
+   * Scope callbacks must be pure: they are evaluated again on workflow replay. */
+  unknownLaunchAlertMs?: number | ((scope: PreparedReviewFixAttempt["scope"]) => number);
   /** Test timing overrides; production uses a fixed 30-minute grace and five-minute backoff.
    * Scope callbacks must be pure: they are evaluated again on workflow replay. */
   unknownLaunchGraceMs?: number | ((scope: PreparedReviewFixAttempt["scope"]) => number);
@@ -106,7 +120,11 @@ function sameScope(a: PreparedReviewFixAttempt, b: ReviewFixResultMetadataV1): b
 export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
   const { store, worker, finalizer } = deps;
   const retentionMs = deps.retentionMs ?? restateRetentionMs();
-  const unknownLaunchAlertMs = deps.unknownLaunchAlertMs ?? REVIEW_FIX_UNKNOWN_LAUNCH_ALERT_MINUTES * 60_000;
+  const alertThreshold = deps.unknownLaunchAlertMs;
+  const unknownLaunchAlertMs: (scope: PreparedReviewFixAttempt["scope"]) => number =
+    typeof alertThreshold === "function"
+      ? alertThreshold
+      : () => alertThreshold ?? REVIEW_FIX_UNKNOWN_LAUNCH_ALERT_MINUTES * 60_000;
 
   async function alert(ctx: WorkflowSharedContext, attemptId: AttemptId, reason: string, step: string): Promise<void> {
     await ctx.run(step, async () => {
@@ -115,7 +133,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
     });
   }
 
-  async function runAttempt(ctx: WorkflowContext, input: { attemptId: string }): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"] }> {
+  async function runAttempt(ctx: WorkflowContext, input: { attemptId: string }): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"]; endAlertDue: boolean }> {
     const attemptId = validKey(ctx.key, input?.attemptId);
     const attempt = await ctx.run("load-prepared-attempt", () => store.getPreparedAttempt(attemptId));
     if (!attempt || attempt.attemptId !== attemptId || attempt.owner !== attemptId) {
@@ -131,7 +149,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         attemptId, scope: attempt.scope, terminal: { status: "cancelled" },
       }, recordedAt));
       await ctx.run("release-expired-before-launch", () => store.releaseOwner(attempt.owner, "deadline_exceeded"));
-      return { completion: { status: "deadline_before_launch" }, scope: attempt.scope };
+      return { completion: { status: "deadline_before_launch" }, scope: attempt.scope, endAlertDue: false };
     }
 
     // A cancellation or conflicting early result can revoke authority before run starts.
@@ -141,7 +159,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         attemptId, scope: attempt.scope, terminal: { status: "cancelled" },
       }, recordedAt));
       await ctx.run("release-before-launch", () => store.releaseOwner(attempt.owner, "cancelled"));
-      return { completion: { status: "not_owner" }, scope: attempt.scope };
+      return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
     }
 
     const plan = await worker.prepare(attempt); // pure, deterministic adapter obligation
@@ -173,7 +191,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         attemptId, scope: attempt.scope, terminal: { status: "failed", reason: launch.reason },
       }, recordedAt));
       await ctx.run("release-rejected-launch", () => store.releaseOwner(attempt.owner, "launch_rejected"));
-      return { completion: { status: "launch_rejected" }, scope: attempt.scope };
+      return { completion: { status: "launch_rejected" }, scope: attempt.scope, endAlertDue: false };
     }
 
     let execution: WorkerExecutionIdentity;
@@ -200,7 +218,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           }, checkedAt));
           // No execution identity means no proof of termination. Only an operator
           // may release this reservation after checking GitHub.
-          return { completion: { status: "launch_unresolved" }, scope: attempt.scope };
+          return { completion: { status: "launch_unresolved" }, scope: attempt.scope, endAlertDue: !warned };
         }
         const lookup = await ctx.run(`reconcile-${lookupIndex++}`, () => worker.reconcile(attemptId, attempt.scope));
         if (lookup.status === "found") {
@@ -210,7 +228,7 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         // Even an empty exact search cannot prove the dispatch never started.
         // A deadline or cancellation revokes authority, not occupancy.
         const now = await ctx.date.now();
-        if (!warned && now - unknownSince >= unknownLaunchAlertMs) {
+        if (!warned && now - unknownSince >= unknownLaunchAlertMs(attempt.scope)) {
           await alert(ctx, attemptId, "launch identity still unresolved; occupancy retained", "alert-unknown-launch");
           warned = true;
         }
@@ -218,20 +236,18 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           await ctx.run("revoke-unresolved-launch", () => store.revokeAuthority(attemptId, now));
           revoked = true;
         }
-        const interval = now >= attempt.deadlineAt
-          ? postDeadlineReconcileIntervalMs
-          : RECONCILE_INTERVAL_MS;
-        const boundary = now >= attempt.deadlineAt ? unresolvedUntil : attempt.deadlineAt;
         await restate.RestatePromise.race([
           ctx.promise<boolean>("cancel").get(),
-          ctx.sleep(Math.max(1, Math.min(interval, boundary - now))),
+          ctx.sleep(reviewFixAttemptWaitDelay(
+            now, attempt.deadlineAt, unresolvedUntil, RECONCILE_INTERVAL_MS, postDeadlineReconcileIntervalMs,
+          )),
         ]);
       }
     }
 
     const boundAt = await ctx.date.now();
     const bound = await ctx.run("bind-exact-execution", () => store.bindExecution(attemptId, execution, boundAt));
-    if (bound.status === "not_owner") return { completion: { status: "not_owner" }, scope: attempt.scope };
+    if (bound.status === "not_owner") return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
     if (bound.status === "already_bound" && !sameExecution(normalizeExecutionIdentity(bound.execution), execution)) {
       const revokedAt = await ctx.date.now();
       await ctx.run("revoke-conflicting-execution", () => store.revokeAuthority(attemptId, revokedAt));
@@ -343,11 +359,11 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
     await ctx.run("release-confirmed-terminal", () => store.releaseOwner(
       attempt.owner, cancelled ? "cancelled" : "finalized",
     ));
-    return { completion: { status: "finalized", terminal, approval, ...(approvalReason ? { approvalReason } : {}) }, scope: attempt.scope };
+    return { completion: { status: "finalized", terminal, approval, ...(approvalReason ? { approvalReason } : {}) }, scope: attempt.scope, endAlertDue: false };
   }
 
   async function run(ctx: WorkflowContext, input: { attemptId: string }): Promise<ReviewFixAttemptCompletion> {
-    const { completion, scope } = await runAttempt(ctx, input);
+    const { completion, scope, endAlertDue } = await runAttempt(ctx, input);
     if (deps.notifyPrOnCompletion) {
       // The durable send is recorded after the terminal business state. A
       // replay cannot clear a successor: ReviewFixPR.completed compares IDs.
@@ -355,6 +371,12 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         service: "ReviewFixPR", method: "completed", key: reviewFixPRKey(scope),
         parameter: { attemptId: input.attemptId }, inputSerde: restate.serde.json,
       });
+    }
+    // Append after every existing command, including the completion send, so
+    // in-flight journals replay without inserting a step before recorded work.
+    // Journaled loop values rebuild warned, excluding the threshold alert.
+    if (endAlertDue) {
+      await alert(ctx, input.attemptId, "launch identity still unresolved; occupancy retained", "alert-unknown-launch-at-end");
     }
     return completion;
   }

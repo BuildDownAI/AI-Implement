@@ -1,0 +1,76 @@
+---
+target: orchestrator
+auth: admin session
+timeout_minutes: 60
+---
+
+# Live A/B test on the TEST project
+
+Manual procedure proved live on 2026-12-02 on the testing orchestrator's TEST
+project (`BuildDownAI/codex-sandbox-repo`), for implementation and planning.
+Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
+
+## Parameters and tools
+
+- Stage under test: `implementation` or `planning`. Use that stage throughout
+  the procedure; the planning differences below apply when it is `planning`.
+- Row 1 values: `agent`, `provider`, `model`, `accountProfileId`. Row 2 is the
+  orchestrator default, or the project's fallback account and fallback model.
+- Orchestrator MCP, admin role: `get_project_stage_settings`, `list_projects`,
+  `set_project_execution_mode`, `set_project_stage`, `get_issue_report_card`,
+  `get_fleet_report`.
+- Tracker connector to file, label and cancel issues; `gh` for the pull request
+  request comment and closing test pull requests.
+
+## Steps and asserts
+
+1. Record the TEST project settings: `get_project_stage_settings` for stages,
+   agent mode and revision; `list_projects` for execution mode.
+2. If the backend changes for the test, call `set_project_execution_mode`.
+3. Set the test in one `set_project_stage` call with the stage under test, the
+   four row 1 values and `abTest: true`.
+4. Check the stored settings with `get_project_stage_settings`.
+5. File four small issues in the test team. Each creates one new file with one
+   line, and each uses a different file.
+6. Add the pickup label to the four issues one at a time, in a known order.
+   Wait with `get_issue_report_card` until the run of the stage under test shows
+   `abTest`, then label the next issue. Planning dispatch starts about 1 minute
+   after the label; implementation dispatch about 3 minutes after it (planning
+   runs first).
+7. Read `get_issue_report_card` for each issue. Assert that rows are first,
+   second, first, second in label order; `runs[].abTest.stage` is the stage under
+   test; `runs[].invocations` shows the row 1 model for row first and the row 2
+   model for row second; other stages show their normal model. A run's model is
+   visible only after its first call, so read a running issue again after it ends.
+8. Implementation only: start one more run of one issue with a request comment
+   on its pull request using `gh`. Assert with `get_issue_report_card` that the
+   new run has the same row and the same model. Skip this step for planning.
+9. Read `get_fleet_report` with `days: 1`. Assert one entry for the test project
+   with `stage` equal to the stage under test, two issues in each group, and
+   `movedIssues` 0.
+
+## Planning differences
+
+- The row is given at the planning dispatch. The planning run has `abTest` with
+  `stage: "planning"`.
+- Each issue's implementation run has `abTest: null` and uses its normal model.
+- While planning is under test, assert that `set_project_stage` with
+  `abTest: true` for implementation is refused with status 400 and the text
+  "planning is already under test; a project can have only one stage under test".
+- The `get_fleet_report` entry has `stage: "planning"`. The report compares
+  implementation results by planning row: `jobs` counts the implementation jobs
+  of the issues in each group; `stageJobs` counts planning jobs; token values
+  are those of planning calls.
+- Step 8 is not part of a planning test.
+
+## Restore and cleanup
+
+10. Call `set_project_stage` for the stage under test with `agent`, `provider`,
+    `model` and `accountProfileId` all `null`, and `abTest: false`. Call
+    `set_project_execution_mode` to restore the recorded mode. Check with
+    `get_project_stage_settings`. The expected end state is the values recorded
+    in step 1, except that `abTest: false` stays in the stored stage: no tool
+    removes the key, and the behavior is the same. This restore matches the
+    proved TEST baseline; nulling overrides does not restore arbitrary overrides.
+11. Close the test pull requests with `gh pr close`, and cancel the test issues
+    with the pickup label removed.

@@ -12,6 +12,7 @@ import { z } from "zod";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   tool,
+  deliverGithubWebhookTool,
   listProjects,
   getProjectBinding,
   kgPath,
@@ -52,7 +53,7 @@ import {
   STARDOG_TEST_PAUSE_MS,
 } from "../restate/tools.js";
 import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
-import { discoverTools, callTool, callToolAsSystem, toolCatalog } from "../restate/tools-client.js";
+import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
 import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
@@ -83,7 +84,7 @@ import type * as ToolsModule from "../restate/tools.js";
 import { makeAppendLogEntry, makeMapping, makeProvider, makeRegistry, makeStageAgentDefaults, makeStageAgentProfile } from "./helpers/builders.js";
 import type { SetupCheckId, SetupCheckResult } from "../setup-checks/contract.js";
 import type { SetupCheckRun } from "../setup-checks/index.js";
-import { fakeFetch, hangUntilAborted } from "./helpers/fake-fetch.js";
+import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
 vi.mock("../report-card.js", () => ({
@@ -187,9 +188,18 @@ const HUMAN_USER: Caller = { kind: "human", email: "user@example.com", role: "us
 const NO_ROLE: Caller = { kind: "human", email: "user@example.com", role: null, grants: [] };
 
 describe("tool()", () => {
+  it("requires operation at the type level — a declaration without one does not typecheck", async () => {
+    const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+    // @ts-expect-error operation is required: there is no role-derived default.
+    const missingOperation = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+
+    await missingOperation(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
+    expect(handlerBody).toHaveBeenCalledOnce();
+  });
+
   it("refuses a caller with role: null against a role: \"user\" tool without invoking the handler", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: NO_ROLE, args: {} });
 
@@ -202,7 +212,7 @@ describe("tool()", () => {
 
   it("runs the handler for a caller whose role matches exactly", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -212,7 +222,7 @@ describe("tool()", () => {
 
   it("admin satisfies a tool declared role: \"user\" (admin-superset rule)", async () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: SYSTEM_ADMIN, args: {} });
 
@@ -224,7 +234,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw new Error("boom");
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -242,7 +252,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw suspended;
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     await expect(myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} })).rejects.toBe(suspended);
   });
@@ -251,7 +261,7 @@ describe("tool()", () => {
     const handlerBody = vi.fn(async () => {
       throw "boom";
     });
-    const myTool = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+    const myTool = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
     const result = await myTool(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
 
@@ -274,7 +284,7 @@ describe("tool()", () => {
     it("logs one line for a role: \"admin\" tool call that succeeds", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: ADMIN, args: {} });
 
@@ -286,7 +296,7 @@ describe("tool()", () => {
     it("logs a forbidden line without invoking the handler", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: HUMAN_USER, args: {} });
 
@@ -301,7 +311,7 @@ describe("tool()", () => {
       const handlerBody = vi.fn(async () => {
         throw new Error("boom");
       });
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       await myWrite(fakeContext("my_write"), { caller: SYSTEM_ADMIN, args: {} });
 
@@ -313,7 +323,7 @@ describe("tool()", () => {
     it("refuses a service caller on a write tool and audits actor=control-plane", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myWrite = tool({ description: "d", input: z.object({}), role: "admin" }, handlerBody);
+      const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
       const res = await myWrite(fakeContext("my_write"), { caller: serviceCaller(), args: {} });
 
@@ -333,7 +343,7 @@ describe("tool()", () => {
 
     it("lets a service caller call a read tool", async () => {
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myRead = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+      const myRead = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
       const res = await myRead(fakeContext("my_read"), { caller: serviceCaller(), args: {} });
 
@@ -344,7 +354,7 @@ describe("tool()", () => {
     it("never logs for a role: \"user\" tool, success or refusal", async () => {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
-      const myRead = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
+      const myRead = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
 
       await myRead(fakeContext("my_read"), { caller: HUMAN_USER, args: {} });
       await myRead(fakeContext("my_read"), { caller: NO_ROLE, args: {} });
@@ -482,7 +492,7 @@ describe("discoverTools", () => {
             {
               name: "get_widget",
               documentation: "Gets a widget",
-              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
               input_json_schema: {
                 properties: {
                   caller: { type: "object" },
@@ -508,6 +518,36 @@ describe("discoverTools", () => {
         description: "Gets a widget",
         inputSchema: { type: "object", properties: { id: { type: "string" } } },
         role: "user",
+        operation: "read",
+      },
+    ]);
+  });
+
+  it("still returns a handler whose mcp.operation is missing, with operation undefined", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [{
+        json: {
+          handlers: [
+            {
+              name: "old_deployment_tool",
+              documentation: "From the deployment Restate still serves before registration",
+              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+            },
+          ],
+        },
+      }],
+    });
+
+    const tools = await discoverTools({ adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch });
+
+    expect(tools).toEqual([
+      {
+        name: "old_deployment_tool",
+        description: "From the deployment Restate still serves before registration",
+        inputSchema: { type: "object", properties: {} },
+        role: "user",
+        operation: undefined,
       },
     ]);
   });
@@ -753,6 +793,103 @@ describe("callToolAsSystem", () => {
   });
 });
 
+describe("toolOperation", () => {
+  beforeEach(() => resetToolOperationCache());
+
+  const discovery = (handlers: Array<{ name: string; operation?: string }>): Reply => ({
+    json: {
+      handlers: handlers.map((handler) => ({
+        name: handler.name,
+        metadata: {
+          "mcp.type": "tool",
+          "mcp.role": "user",
+          ...(handler.operation ? { "mcp.operation": handler.operation } : {}),
+        },
+        input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+      })),
+    },
+  });
+
+  it("returns a published operation, and undefined for an unknown handler or one with no operation", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [discovery([
+        { name: "set_runner_mode", operation: "write" },
+        { name: "get_runner_mode", operation: "read" },
+        { name: "old_deployment_tool" },
+      ])],
+    });
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(await toolOperation("get_runner_mode", deps)).toBe("read");
+    expect(await toolOperation("old_deployment_tool", deps)).toBeUndefined();
+    expect(await toolOperation("no_such_tool", deps)).toBeUndefined();
+    // All four answers came from one cached discovery: one admin-API request.
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("keeps a non-empty result for 60 seconds, then reads it again", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        discovery([{ name: "set_runner_mode", operation: "read" }]),
+      ],
+    });
+    let clock = 1_000;
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => clock };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    clock += 59_999;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(1);
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("read");
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("keys the cache by admin base URL", async () => {
+    const fakeA = fakeFetch({ [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "write" }])] });
+    const fakeB = fakeFetch({ [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "read" }])] });
+    let clock = 0;
+    const now = () => clock;
+    expect(await toolOperation("set_runner_mode", { adminBaseUrl: "http://a.example", fetchImpl: fakeA.fetch, now })).toBe("write");
+    expect(await toolOperation("set_runner_mode", { adminBaseUrl: "http://b.example", fetchImpl: fakeB.fetch, now })).toBe("read");
+    expect(fakeA.calls).toHaveLength(1);
+    expect(fakeB.calls).toHaveLength(1);
+  });
+
+  it("does not keep a failed or empty discovery, and retries on the next call", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        () => { throw new Error("ECONNREFUSED"); },
+        { json: { handlers: [] } },
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+      ],
+    });
+    let clock = 0;
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => clock };
+    expect(await toolOperation("set_runner_mode", deps)).toBeUndefined();
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBeUndefined();
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(3);
+    // The successful result is now cached.
+    clock += 1;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(3);
+  });
+
+  it("resetToolOperationCache forces the next call to discover again", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "write" }]), discovery([{ name: "set_runner_mode", operation: "read" }])],
+    });
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => 0 };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    resetToolOperationCache();
+    expect(await toolOperation("set_runner_mode", deps)).toBe("read");
+    expect(fake.calls).toHaveLength(2);
+  });
+});
+
 describe("toolCatalog", () => {
   it("returns the same discovered names and schemas as discoverTools, sourced from the registry", async () => {
     const fake = fakeFetch({
@@ -762,7 +899,7 @@ describe("toolCatalog", () => {
             {
               name: "get_tenant_health",
               documentation: "Health summary",
-              metadata: { "mcp.type": "tool", "mcp.role": "user" },
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
               input_json_schema: { properties: { args: { type: "object", properties: {} } } },
             },
           ],
@@ -778,6 +915,7 @@ describe("toolCatalog", () => {
         description: "Health summary",
         inputSchema: { type: "object", properties: {} },
         role: "user",
+        operation: "read",
       },
     ]);
   });
@@ -2869,12 +3007,30 @@ describe("model administration acceptance through shared actions", () => {
     } } })).status).toBe(400);
   });
 
+  it("stores a planning A/B test and fallback account through set_project_stage", async () => {
+    const { store, tools } = await setup();
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.saveAccountProfileRevision({
+      profileId: "fallback", identity: "Fallback", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
+    const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
+      teamKey: "AII", stage: "planning", abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
+    });
+    expect(result.isError).toBeUndefined();
+    expect(store.getProjectStageConfig("AII")!.config.stages!.planning).toMatchObject({
+      abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
+    });
+  });
+
   it.each([
     { name: "unknown profile", patch: { fallbackAccountProfileId: "missing", fallbackModel: "m" } },
     { name: "disabled profile", patch: { fallbackAccountProfileId: "disabled", fallbackModel: "m" } },
     { name: "missing model", patch: { fallbackAccountProfileId: "fallback" } },
     { name: "entry 1 account", patch: { fallbackAccountProfileId: "health-test", fallbackModel: "m" } },
-    { name: "planning stage", stage: "planning", patch: { fallbackAccountProfileId: "fallback", fallbackModel: "m" } },
+    { name: "review stage", stage: "review", patch: { fallbackAccountProfileId: "fallback", fallbackModel: "m" } },
   ])("matches the admin route refusal for $name through set_project_stage", async ({ stage = "implementation", patch }) => {
     const { admin, store, tools, deps } = await setup();
     store.saveAccountProfileRevision(makeStageAgentProfile());
@@ -2913,7 +3069,6 @@ describe("model administration acceptance through shared actions", () => {
   it.each([
     { teamKey: "missing", stage: "implementation" },
     { teamKey: "AII", stage: "review", abTest: true },
-    { teamKey: "AII", stage: "planning", abTest: false },
     { teamKey: "AII", stage: "implementation", model: " " },
   ])("matches route validation refusal without writing: %j", async args => {
     const { admin, store, tools, deps } = await setup();
@@ -2948,25 +3103,35 @@ describe("model administration acceptance through shared actions", () => {
     expect(store.getProjectStageConfig("AII")).toEqual(before);
   });
 
-  it("registers and routes both writes and keeps documented counts accurate", async () => {
+  it("routes every orchestratorTools handler through the MCP door", async () => {
     const { tools } = await setup();
-    const { RESTATE_WRITE_TOOL_NAMES } = await import("../mcp.js");
     const source = readFileSync("src/mcp.ts", "utf8");
-    const routing = source.slice(source.indexOf("const RESTATE_TOOL_NAMES"), source.indexOf("export const RESTATE_WRITE_TOOL_NAMES"));
+    // The door keeps no tool list: every well-formed name is sent to Restate, so there is
+    // nothing to keep in sync with the registry. The only inline tool is the door's own identity.
+    expect(source).not.toMatch(/RESTATE_(TOOL|WRITE_TOOL)_NAMES/);
+    expect(source).toContain("TOOL_NAME_SHAPE");
+    expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service).toBeTruthy();
+    // Every registered handler's name is a well-formed name the door will forward.
+    const handlers = Object.keys((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service);
+    expect(handlers.length).toBeGreaterThan(0);
+    const shape = /^[a-z][a-z0-9_]{0,63}$/;
+    expect(handlers.filter((name) => !shape.test(name))).toEqual([]);
+  });
+
+  it("routes every orchestratorTools handler through the MCP door and keeps documented counts accurate", async () => {
+    const { tools } = await setup();
     const docs = readFileSync("docs/mcp-server.md", "utf8");
     for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
       expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service[name]).toBe(handler);
-      expect(RESTATE_WRITE_TOOL_NAMES.has(name)).toBe(true);
-      expect(routing).toContain(`"${name}"`);
       expect(docs).toContain(`| \`${name}\` | admin |`);
     }
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
-      .filter(([, options]) => options.includes('role: "admin"') && !options.includes('operation: "read"')).length;
+      .filter(([, options]) => options.includes('operation: "write"')).length;
     expect(writes).toBe(22);
-    expect(RESTATE_WRITE_TOOL_NAMES.size).toBe(21);
     expect(docs).toContain("twenty-two declared write handlers");
-    expect(docs).toContain("twenty-one are in `RESTATE_WRITE_TOOL_NAMES`");
+    // The operation comes from the published metadata, never from a list in the door.
+    expect(docs).toContain("the door keeps no tool list");
   });
 });
 
@@ -2991,6 +3156,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
     status?: unknown;
     countTriples?: () => Promise<number>;
     sidecarGraphPresent?: boolean;
+    stardogQueryCodePresent?: () => boolean;
     testPauseMs?: number;
     effectiveSource?: () => "sidecar" | "stardog_run";
   } = {}) {
@@ -3000,7 +3166,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
       countTriples: opts.countTriples ?? (async () => 7),
       saveGraphSource: () => {},
       restartSidecar: async () => { restarts.push("restart"); },
-      stardogQueryCodePresent: () => true,
+      stardogQueryCodePresent: opts.stardogQueryCodePresent ?? (() => true),
       sidecarGraphPresent: () => opts.sidecarGraphPresent ?? true,
       effectiveSource: opts.effectiveSource,
       testPauseMs: opts.testPauseMs ?? STARDOG_TEST_PAUSE_MS,
@@ -3024,7 +3190,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
 
   it("keeps the production pause at 15 s, not the SDK's 10 s cap", async () => {
     const runCalls: RunCall[] = [];
-    const { ctx } = stage({ runCalls });
+    const { ctx } = stage({ runCalls, sidecarGraphPresent: false });
     await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
     const test = runCalls.find((c) => c.name === "stardog-test");
     expect(test?.options).toMatchObject({
@@ -3038,8 +3204,8 @@ describe("set_kg_graph_source (AII-1974)", () => {
       .toBe((test?.options as { initialRetryInterval: number }).initialRetryInterval);
   });
 
-  it("logs the effective source, not the raw row, on a base-only image with the row unset", async () => {
-    // The `.base-only` marker makes isRemoteKgStore() true; the row stays unset (sidecar).
+  it("logs the effective source the caller read, not the raw row", async () => {
+    // The image marker makes the effective source Stardog; the row may still say sidecar.
     getDb().prepare("DELETE FROM settings WHERE key = 'kg_graph_source'").run();
     const runCalls: RunCall[] = [];
     const { ctx, logs } = stage({ runCalls, effectiveSource: () => "stardog_run" });
@@ -3048,11 +3214,42 @@ describe("set_kg_graph_source (AII-1974)", () => {
     expect(logs).toEqual(["[kg] graph source stardog_run -> sidecar: ok"]);
   });
 
-  it("logs the row-backed source when no marker is present", async () => {
+  it("logs the source on a Stardog image", async () => {
     const runCalls: RunCall[] = [];
-    const { ctx, logs } = stage({ runCalls, effectiveSource: () => "sidecar" });
+    const { ctx, logs } = stage({ runCalls, sidecarGraphPresent: false, effectiveSource: () => "sidecar" });
     await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
     expect(logs).toEqual(["[kg] graph source sidecar -> stardog_run: ok"]);
+  });
+
+  it("refuses stardog_run on an image with a local graph before values, query, save or restart", async () => {
+    const runCalls: RunCall[] = [];
+    const countTriples = vi.fn(async () => 7);
+    // No stored Stardog values: the refusal must not depend on them.
+    getDb().prepare("DELETE FROM settings WHERE key IN ('kg_stardog_db', 'kg_namespace')").run();
+    const { ctx, restarts } = stage({ runCalls, countTriples, sidecarGraphPresent: true });
+    const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
+    expect(parse(result)).toEqual({
+      switched: false,
+      error: "local-graph-image",
+      message: "This image has a local graph. The local graph is the only graph source on this image.",
+    });
+    expect(countTriples).not.toHaveBeenCalled();
+    expect(runCalls.map((c) => c.name)).toEqual(["read-source", "log-source"]);
+    expect(restarts).toEqual([]);
+    expect(getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
+  });
+
+  it("refuses stardog_run on a local graph image before the Stardog capability check", async () => {
+    const runCalls: RunCall[] = [];
+    const stardogQueryCodePresent = vi.fn(() => { throw new Error("the capability check must not run"); });
+    const { ctx } = stage({
+      runCalls,
+      sidecarGraphPresent: true,
+      stardogQueryCodePresent,
+    });
+    const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
+    expect(parse(result)).toMatchObject({ switched: false, error: "local-graph-image" });
+    expect(stardogQueryCodePresent).not.toHaveBeenCalled();
   });
 
   it("a sidecar switch tests nothing and saves and restarts once", async () => {
@@ -3070,7 +3267,11 @@ describe("set_kg_graph_source (AII-1974)", () => {
     const runCalls: RunCall[] = [];
     const { ctx, restarts } = stage({ runCalls, sidecarGraphPresent: false });
     const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "sidecar" } });
-    expect(parse(result)).toEqual({ switched: false, error: "no-sidecar-graph" });
+    expect(parse(result)).toEqual({
+      switched: false,
+      error: "no-sidecar-graph",
+      message: "This image has no local graph. Stardog is the only graph source on this image.",
+    });
     expect(runCalls.map((c) => c.name)).toEqual(["read-source", "log-source"]);
     expect(restarts).toEqual([]);
   });
@@ -3101,7 +3302,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
       saveGraphSource: () => {},
       restartSidecar: async () => { throw new Error("sidecar restart left KG_SIDECAR_URL unset"); },
       stardogQueryCodePresent: () => true,
-      sidecarGraphPresent: () => true,
+      sidecarGraphPresent: () => false,
       testPauseMs: 0,
       log: (from, to, ok) => { logs.push(`[kg] graph source ${from} -> ${to}: ${ok ? "ok" : "failed"}`); },
     });
@@ -3122,6 +3323,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
     const runCalls: RunCall[] = [];
     const { ctx, restarts } = stage({
       runCalls,
+      sidecarGraphPresent: false,
       countTriples: async () => { throw new restate.TerminalError("Stardog Run count query answered HTTP 503"); },
     });
     const result = await setKgGraphSourceTool(ctx, { caller: admin, args: { source: "stardog_run" } });
@@ -3305,7 +3507,6 @@ describe("set_kg_base_settings", () => {
   it("changes only the two base rows and leaves the running source unchanged", async () => {
     const graph = await import("../kg-graph-source.js");
     graph.setStardogValues({ namespace: "https://example.org/", graphName: "graph", db: "db" });
-    graph.setKgGraphSource("stardog_run");
     const before = graph.getStardogValues();
     const boot = source.getBootKgRefreshSource();
     const setter = vi.spyOn(settings, "setOrchestratorSetting");
@@ -3316,7 +3517,73 @@ describe("set_kg_base_settings", () => {
 
     expect(setter.mock.calls).toEqual([["kgCodeRepo", "owner/base"], ["kgGraphLabel", "Base graph"]]);
     expect(graph.getStardogValues()).toEqual(before);
-    expect(graph.getKgGraphSource()).toBe("stardog_run");
     expect(source.getBootKgRefreshSource()).toEqual(boot);
+  });
+});
+
+
+function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  return name === "deliver_github_webhook"
+    ? { event: "pull_request", deliveryId: "unit-delivery", payload: {} }
+    : fallback;
+}
+
+describe("deliver_github_webhook", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([SYSTEM_ADMIN, HUMAN_USER, NO_ROLE, serviceCaller({ grants: ["deploy"] })])("refuses a caller without the webhooks grant: %j", async caller => {
+    const calls: RunCall[] = [];
+    const result = await deliverGithubWebhookTool(fakeContext("deliver_github_webhook", calls), {
+      caller, args: adminToolArgs("deliver_github_webhook", {}) as { event: string; deliveryId: string; payload: Record<string, unknown> },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("forbidden: deliver_github_webhook requires the webhooks grant");
+    expect(calls).toEqual([]);
+  });
+
+  it("admits a webhooks-only caller and leaves non-builddown mode untouched", async () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "local");
+    const calls: RunCall[] = [];
+    const result = await deliverGithubWebhookTool(fakeContext("deliver_github_webhook", calls), {
+      caller: serviceCaller({ grants: ["webhooks"] }),
+      args: { event: "ping", deliveryId: "unit-delivery", payload: {} },
+    });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toEqual({ status: "not in builddown mode" });
+    expect(calls).toEqual([]);
+  });
+
+  it("rejects oversized UTF-8 args before dispatch", async () => {
+    const calls: RunCall[] = [];
+    const result = await deliverGithubWebhookTool(fakeContext("deliver_github_webhook", calls), {
+      caller: serviceCaller({ grants: ["webhooks"] }),
+      args: { event: "ping", deliveryId: "unit-delivery", payload: { text: "é".repeat(600_000) } },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("payload-too-large");
+    expect(calls).toEqual([]);
+  });
+
+  it("rejects extra fields at the strict SDK boundary", async () => {
+    const calls: RunCall[] = [];
+    await expect(invokeModelTool(deliverGithubWebhookTool, "deliver_github_webhook", {
+      ...adminToolArgs("deliver_github_webhook", {}), unexpected: true,
+    }, calls)).rejects.toThrow("deserialize");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("grant-only discovery", () => {
+  it("propagates published authority and lists a webhook only for its grant", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [{ json: { handlers: [{
+      name: "deliver_github_webhook",
+      metadata: { "mcp.type": "tool", "mcp.role": "admin", "mcp.operation": "write", "mcp.grant": "webhooks", "mcp.grantOnly": "true" },
+    }] } }] });
+    const tools = await discoverTools({ fetchImpl: fake.fetch });
+    expect(tools[0]).toMatchObject({ operation: "write", grant: "webhooks", grantOnly: true });
+    expect(tools.filter(t => toolAllowsCaller(t, serviceCaller({ grants: ["webhooks"] })))).toHaveLength(1);
+    expect(tools.filter(t => toolAllowsCaller(t, SYSTEM_ADMIN))).toEqual([]);
+    expect(tools.filter(t => toolAllowsCaller(t, HUMAN_USER))).toEqual([]);
+    expect(toolAllowsCaller({ ...tools[0], grant: undefined }, SYSTEM_ADMIN)).toBe(false);
   });
 });

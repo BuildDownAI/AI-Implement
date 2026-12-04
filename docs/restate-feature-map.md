@@ -97,7 +97,7 @@ Every owned-run result uses the authenticated dispatch id as its forwarding idem
 
 Re-check of every `ctx.run` step against the journal rule of ADR 018 (amendment 2026-10-08): a value a SQLite row carries is a journaled step result, and a SQLite write is a projection of journaled values (`docs/restate.md` § "Journal projections"). Kinds: `read`; `external` (GitHub or the worker); `atomic SQLite step` (admission only); `projection` (a SQLite write of a journaled value, named in the last column).
 
-Step names are unchanged; `docs/restate-review-fix-pilot.md` and the job drawer read them. The count differs from the issue text: `review-fix-attempt.ts` has 28 `ctx.run` sites (the `alert` helper is one site that runs under four step names; the `reconcile-N`, `cancel-worker-N` and `inspect-terminal-N` names are indexed), and `review-fix-pr.ts` has five.
+Existing step names are preserved; `alert-unknown-launch-at-end` is appended as the final workflow command when an unresolved launch has not yet alerted. `docs/restate-review-fix-pilot.md` and the job drawer read these names. The count differs from the issue text: `review-fix-attempt.ts` has 28 `ctx.run` sites (the `alert` helper is one site that runs under five step names; the `reconcile-N`, `cancel-worker-N` and `inspect-terminal-N` names are indexed), and `review-fix-pr.ts` has five.
 
 **`ReviewFixAttempt`**
 
@@ -114,7 +114,7 @@ Step names are unchanged; `docs/restate-review-fix-pilot.md` and the job drawer 
 | `record-rejected-outcome` | projection | `terminal_outcome_json`, `completed_at` = `ctx.date.now()` |
 | `release-rejected-launch` | projection | release, as above |
 | `reconcile-N` | external | |
-| `alert-unknown-launch`, `alert-conflicting-execution`, `alert-unconfirmed-stop`, `alert-stale-result` (the `alert` helper) | external | |
+| `alert-unknown-launch`, `alert-unknown-launch-at-end`, `alert-conflicting-execution`, `alert-unconfirmed-stop`, `alert-stale-result` (the `alert` helper) | external | |
 | `revoke-unresolved-launch` | projection | `authority_revoked_at` = the `ctx.date.now()` read in the same loop pass |
 | `bind-exact-execution` | projection | `github_run_id`, `github_run_attempt` from the launch or reconcile result; `result_conflict_at` = `ctx.date.now()` on an early-result mismatch |
 | `revoke-conflicting-execution` | projection | `authority_revoked_at` = `ctx.date.now()` |

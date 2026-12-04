@@ -8,13 +8,16 @@ import { getDb } from "./dedup.js";
 import {
   STAGE_AGENT_CONFIG_VERSION,
   STAGE_NAMES,
+  AB_TEST_STAGE_NAMES,
   STORED_STAGE_SELECTION_FIELDS,
   validateFallbackModel,
   validateFallbackAccountProfileId,
   validateProjectFallbackAccount,
   validateAbTest,
+  validateAbTestStage,
   validateDefaultAccounts,
   validateAccounts,
+  isAbTestStage,
   inspectStageAccounts,
   type ResolveStageAgentConfigInput,
   resolveStageAgentConfig,
@@ -24,6 +27,7 @@ import {
   type StageAgent,
   type StageAgentConfigurationV1,
   type StageConfigResolution,
+  type AbTestStageName,
   type StageName,
   type StoredStageSelectionField,
 } from "./agent-config.js";
@@ -185,6 +189,7 @@ function validateProfileInput(input: SaveAccountProfileRevisionInput): void {
 function assertConfigShape(
   config: StageAgentConfigurationV1,
   name: string,
+  projectKey?: string,
   db?: Database.Database,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
 ): void {
@@ -215,6 +220,7 @@ function assertConfigShape(
     }
   }
   if (name === "projectConfig" && db) {
+    validateAbTestStage(config, projectKey ? parseConfig(latestConfigRow(db, "project", projectKey)) : undefined);
     validateProjectFallbackAccount(
       config,
       parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
@@ -458,7 +464,7 @@ function assertNonEmptyProjectKey(projectKey: string): void {
 
 export function setOrchestratorDefaults(config: StageAgentConfigurationV1, createdBy: string | null = null): StoredStageConfig {
   const db = getDb();
-  assertConfigShape(config, "orchestratorDefaults", db);
+  assertConfigShape(config, "orchestratorDefaults", undefined, db);
   return db
     .transaction(() => {
       config = validateDefaultAccounts(config, loadProfiles(db));
@@ -516,10 +522,11 @@ export function resolveCandidateProjectStageConfig(
   candidate: StageAgentConfigurationV1,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+  abTestStage?: AbTestStageName,
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(candidate, "projectConfig", db, checkAccount);
+  assertConfigShape(candidate, "projectConfig", projectKey, db, checkAccount);
   return db.transaction(() => {
     const projectRow = latestConfigRow(db, "project", projectKey);
     const defaultsRow = currentDefaults(db);
@@ -529,6 +536,7 @@ export function resolveCandidateProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
+      abTestStage,
       requireFallbackAccount: true,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
@@ -554,7 +562,7 @@ export function setProjectStageConfig(
 ): StoredStageConfig {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(config, "projectConfig", db, checkAccount);
+  assertConfigShape(config, "projectConfig", projectKey, db, checkAccount);
   return db
     .transaction(() => {
       if (expectedInputs !== undefined && inputsFingerprint(db, projectKey) !== expectedInputs) throw new StaleStageInputsError();
@@ -579,11 +587,11 @@ export function clearProjectStageField(
   assertNonEmptyProjectKey(projectKey);
   if (!(STAGE_NAMES as readonly string[]).includes(stage)) throw new Error("unknown stage");
   if (!(STORED_STAGE_SELECTION_FIELDS as readonly string[]).includes(field)) throw new Error("unknown stage field");
-  if (field === "abTest" && stage !== "implementation") {
-    throw new Error("abTest is only supported in project implementation settings");
+  if (field === "abTest" && !isAbTestStage(stage)) {
+    throw new Error(`abTest is only supported in project ${AB_TEST_STAGE_NAMES.join(" and ")} settings`);
   }
-  if (field === "fallbackAccountProfileId" && stage !== "implementation") {
-    throw new Error("fallbackAccountProfileId is only supported in project implementation settings");
+  if (field === "fallbackAccountProfileId" && !isAbTestStage(stage)) {
+    throw new Error(`fallbackAccountProfileId is only supported in project ${AB_TEST_STAGE_NAMES.join(" and ")} settings`);
   }
   const db = getDb();
   return db
@@ -594,8 +602,8 @@ export function clearProjectStageField(
         ...current,
         stages: { ...current.stages, [stage]: { ...current.stages?.[stage], [field]: null } },
       };
-      if (field === "abTest") delete next.stages![stage]!.abTest;
-      assertConfigShape(next, "projectConfig", db);
+      if (field === "abTest" || field === "fallbackAccountProfileId") delete next.stages![stage]![field];
+      assertConfigShape(next, "projectConfig", projectKey, db);
       if (next.mode === "configured") assertProjectResolves(db, next);
       return appendConfig(db, "project", projectKey, next, createdBy);
     })
@@ -628,7 +636,13 @@ export function setProjectConfigured(projectKey: string, configured: boolean, cr
  * Resolves a project's stage configuration from current heads. Legacy (no row or mode=legacy) resolves as such;
  * a disabled, archived, or unknown profile throws.
  */
-export function resolveProjectStageConfig(projectKey: string, remainingJobMs?: number, checkAccount?: ResolveStageAgentConfigInput["checkAccount"], abTestRow?: ResolveStageAgentConfigInput["abTestRow"]): ProjectStageResolution {
+export function resolveProjectStageConfig(
+  projectKey: string,
+  remainingJobMs?: number,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+  abTestRow?: ResolveStageAgentConfigInput["abTestRow"],
+  abTestStage?: AbTestStageName,
+): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
   return db.transaction(() => {
@@ -641,6 +655,7 @@ export function resolveProjectStageConfig(projectKey: string, remainingJobMs?: n
       remainingJobMs,
       checkAccount,
       abTestRow,
+      abTestStage,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
     if (!defaultsRow || !projectRow) throw new Error("configured resolution requires orchestrator and project config rows");

@@ -5,6 +5,12 @@
  */
 import { describe, it, expect, beforeEach, onTestFinished, vi } from "vitest";
 import { createStageExecutor } from "../pipeline/stage-executor.js";
+import { EventEmitter } from "node:events";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { spawnSync, type spawn } from "node:child_process";
+import { runPlanningLocally } from "../run-planning.js";
+import { AB_TEST_STAGE_NAMES } from "../agent-config.js";
 import { issueDispatchFields, parseIssueConfig } from "../issue-config.js";
 import crypto from "node:crypto";
 import { serializeChatGptPlanRecord } from "../chatgpt-plan-token.js";
@@ -16,6 +22,7 @@ import type * as SessionModule from "../model-session-store.js";
 import { createModelSessionKeyProvider } from "../model-session-keys.js";
 import { makeChatGptPlanRecord } from "./helpers/builders.js";
 import { testDb, type TestDb } from "./helpers/test-db.js";
+import { testDir } from "./helpers/test-dir.js";
 
 // `events` records resolver calls and reservations in order, to assert proof timing.
 let events: string[];
@@ -990,7 +997,7 @@ describe("ordered account preparation", () => {
     try {
       const result = ready(await prep.prepareAgentRun(request(), deps));
       const stored = JSON.parse(rows("run_agent_config_snapshots")[0].resolved_config_json as string);
-      expect(prep.loadStoredAbTest("d1")).toEqual({ row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
+      expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
       expect(stored.selection).toEqual(winnerSelection);
       expect(stored.accountFallbacks).toEqual(winnerFallbacks);
       expect(result.selection).toEqual(stored.selection);
@@ -1047,18 +1054,18 @@ describe("explicit A/B rows", () => {
     configure();
     deps.checkRunnerCapability = async () => true;
     const result = ready(await prep.prepareAgentRun(request({
-      backend: "local-docker", abTest: { row: "second", issueId: "issue" },
+      backend: "local-docker", abTest: { stage: "implementation", row: "second", issueId: "issue" },
     }), deps));
     expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
     expect(prep.loadStoredAbTest("d1")).toEqual({
-      row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0,
+      stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0,
     });
   });
 
   it("selects and freezes the second entry with only later fallbacks", async () => {
     configure();
     const baseline = ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
-    const result = ready(await prep.prepareAgentRun(request({ abTest: { row: "second", issueId: "issue" } }), deps));
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "second", issueId: "issue" } }), deps));
     expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "brk", provider: "bedrock", model: "second" });
     expect(result.snapshot.sources.implementation).toMatchObject({ accountProfileId: "orchestrator-default", agent: "orchestrator-default", provider: "orchestrator-default" });
     expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
@@ -1066,9 +1073,9 @@ describe("explicit A/B rows", () => {
     for (const stage of ["planning", "review"] as const) expect(result.snapshot.stages[stage]).toEqual(baseline.snapshot.stages[stage]);
     expect(payload("d1").abTest).toEqual({ stage: "implementation", row: "second", issueId: "issue" });
     const frozen = payload("d1");
-    ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "other" } }), deps));
+    ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "first", issueId: "other" } }), deps));
     expect(payload("d1")).toEqual(frozen);
-    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
     expect(prep.loadStoredAbTest("base")).toBeUndefined();
     const legacy = payload("d1");
     delete legacy.selection;
@@ -1081,7 +1088,7 @@ describe("explicit A/B rows", () => {
   it("first differs only by metadata", async () => {
     configure();
     ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
-    ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "issue" } }), deps));
+    ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "first", issueId: "issue" } }), deps));
     const { abTest, ...rest } = payload("d1");
     expect(rest).toEqual(payload("base"));
     expect(abTest.row).toBe("first");
@@ -1096,12 +1103,12 @@ describe("explicit A/B rows", () => {
     store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: {
       fallbackAccountProfileId: "fallback", fallbackModel: "project-fallback",
     } } });
-    const result = ready(await prep.prepareAgentRun(request({ abTest: { row: "second", issueId: "issue" } }), deps));
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "second", issueId: "issue" } }), deps));
     expect(result.snapshot.stages.implementation).toMatchObject({
       accountProfileId: "fallback", provider: "anthropic", model: "project-fallback",
     });
     expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
   });
 
   it("puts the project fallback account first among the first row's stored fallbacks", async () => {
@@ -1112,28 +1119,294 @@ describe("explicit A/B rows", () => {
     store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: {
       fallbackAccountProfileId: "fallback", fallbackModel: "project-fallback",
     } } });
-    const result = ready(await prep.prepareAgentRun(request({ abTest: { row: "first", issueId: "issue" } }), deps));
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "first", issueId: "issue" } }), deps));
     expect(result.accountFallbacks!.implementation!.map(entry => [entry.accountProfileId, entry.model])).toEqual([
       ["fallback", "project-fallback"], ["brk", "second"], ["sub", "third"],
     ]);
   });
-  it.each(["singleton", "identical", "unsupported", "missing", "throwing", "reserved"])("falls back safely for %s", async kind => {
-    if (kind === "reserved") {
-      // Exercise reservation eligibility even though current production modes use stored tokens.
+});
+
+describe("A/B stage selection", () => {
+  function configureStage(stage: "planning" | "implementation", accounts = [
+    { accountProfileId: "api", model: "first" },
+    { accountProfileId: "brk", model: "second" },
+    { accountProfileId: "sub2", model: "third" },
+  ]) {
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages![stage] = { invocationTimeoutMs: 60_000, accounts };
+    store.setOrchestratorDefaults(config);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true } } });
+    optIn();
+  }
+
+  function payload(dispatchId: string) {
+    return JSON.parse((dedup.getDb().prepare("SELECT resolved_config_json FROM run_agent_config_snapshots WHERE dispatch_id = ?") .get(dispatchId) as { resolved_config_json: string }).resolved_config_json);
+  }
+
+  it.each(AB_TEST_STAGE_NAMES)("applies the second row only to %s", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    configureStage(stage);
+    const baseline = ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "brk", model: "second" });
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    for (const other of (["planning", "implementation", "review"] as const).filter(s => s !== stage)) {
+      expect(result.snapshot.stages[other]).toEqual(baseline.snapshot.stages[other]);
+    }
+    expect(payload("d1").abTest).toEqual({ stage, row: "second", issueId: "issue" });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+  });
+
+  /** A real managed planning child: captures the guarded argv and the write policy it runs under. */
+  function planningSpawn(workspaceDir: string) {
+    const captures: Array<{ args: string[]; guard: string; settings: string; allowWrite: number; denyWrite: number }> = [];
+    const impl = ((_cmd: string, args: readonly string[]) => {
+      const settingsPath = args[args.indexOf("--settings") + 1]!;
+      const guardPath = join(dirname(settingsPath), "guard.mjs");
+      const guard = readFileSync(guardPath, "utf8");
+      const settings = readFileSync(settingsPath, "utf8");
+      const verdict = (tool_input: unknown) => spawnSync(process.execPath, [guardPath, workspaceDir], {
+        input: JSON.stringify({ tool_name: "Write", tool_input }),
+      }).status ?? -1;
+      captures.push({ args: [...args], guard, settings,
+        allowWrite: verdict({ file_path: "ai-output/comments/99-evidence.md" }),
+        denyWrite: verdict({ file_path: "src/a.ts" }),
+      });
+      const proc = new EventEmitter() as EventEmitter & Record<string, unknown>;
+      const stream = () => Object.assign(new EventEmitter(), { destroy: () => {}, end: () => {} });
+      proc.stdout = stream();
+      proc.stderr = stream();
+      proc.stdin = Object.assign(stream(), { write: () => undefined, end: () => undefined });
+      proc.pid = 0;
+      proc.kill = () => true;
+      setImmediate(() => {
+        const dir = join(workspaceDir, "ai-output", "comments");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "01-plan.md"), "# Plan\n");
+        const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok", num_turns: 1 }) + "\n";
+        (proc.stdout as EventEmitter).emit("data", Buffer.from(line));
+        proc.emit("close", 0, null);
+      });
+      return proc;
+    }) as unknown as typeof spawn;
+    return { impl, captures };
+  }
+
+  it("keeps planning's tool list and read-only policy identical on rows 1 and 2", async () => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api2" } });
+    configureStage("planning", [{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "second" }]);
+    const local = () => ({ localCredentialPort: { load: async () => ({ kind: "api-key" as const, apiKey: "sk-synthetic-planning-key" }) } });
+    const plan = async (row: "first" | "second", issueId: string) => {
+      const prepared = ready(await prep.prepareAgentRun(request({ dispatchId: `plan-${row}`, abTest: { stage: "planning", row, issueId } }), deps));
+      const workspaceDir = testDir("ab-policy");
+      const spawn = planningSpawn(workspaceDir);
+      const result = await runPlanningLocally({
+        workspaceDir, issueIdentifier: "AII-0", issueTitle: "Plan", issueDescription: "Plan it",
+        agentConfig: prepared.snapshot, configuredEnv: {}, configured: local(), spawnImpl: spawn.impl,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(spawn.captures).toHaveLength(1);
+      return { snapshot: prepared.snapshot, ...spawn.captures[0]! };
+    };
+    const first = await plan("first", "a");
+    const second = await plan("second", "b");
+    // Row 2 changes only the account and model; the policy-bearing selection and argv do not move.
+    expect(second.snapshot.stages.planning.agent).toBe(first.snapshot.stages.planning.agent);
+    expect(second.snapshot.stages.planning.invocationTimeoutMs).toBe(first.snapshot.stages.planning.invocationTimeoutMs);
+    const policy = (args: string[]) => ({
+      tools: args[args.indexOf("--tools") + 1],
+      disallowed: args[args.indexOf("--disallowed-tools") + 1],
+      settingSources: args[args.indexOf("--setting-sources") + 1],
+      settings: args.includes("--settings"),
+    });
+    expect(policy(second.args)).toEqual(policy(first.args));
+    expect(policy(first.args)).toEqual({ tools: "Read,Glob,Grep,Write", disallowed: "Bash,Edit,NotebookEdit,Task,Agent,Skill,mcp__*", settingSources: "", settings: true });
+    // The trusted write guard is byte-identical and its settings differ only in the temp paths.
+    expect(second.guard).toBe(first.guard);
+    const normalize = (settings: string) => settings.replace(/planning-guard-[^/'"]+|ai-implement-ab-policy-[^/'"]+/g, "<path>");
+    expect(normalize(second.settings)).toBe(normalize(first.settings));
+    expect(JSON.parse(second.settings)).toMatchObject({ disableAllHooks: false });
+    for (const row of [first, second]) expect([row.allowWrite, row.denyWrite]).toEqual([0, 2]);
+  });
+
+  // Every stage in the list gets the same unusable-row safety matrix. Entry 3 is present and usable
+  // in each case, so "row 1, never entry 3" is proved rather than implied.
+  const SAFETY_SCENARIOS = [
+    { name: "unsupported on the backend", backend: "local-docker" as const,
+      accounts: [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }, { accountProfileId: "sub2", model: "third" }] },
+    { name: "missing credentials", backend: "github-actions" as const,
+      accounts: [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }, { accountProfileId: "sub2", model: "third" }] },
+    { name: "unreadable credentials", backend: "github-actions" as const,
+      accounts: [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }, { accountProfileId: "sub2", model: "third" }] },
+    { name: "a reserved account", backend: "github-actions" as const,
+      accounts: [{ accountProfileId: "api", model: "first" }, { accountProfileId: "sub", model: "second" }, { accountProfileId: "sub2", model: "third" }] },
+    { name: "the same provider and model as entry 1", backend: "github-actions" as const,
+      accounts: [{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "" }, { accountProfileId: "sub2", model: "third" }] },
+  ];
+  const SAFETY_MATRIX = AB_TEST_STAGE_NAMES.flatMap(stage => SAFETY_SCENARIOS.map(scenario => ({ stage, ...scenario })));
+
+  it.each(SAFETY_MATRIX)("$stage on $name: keeps row 1 with reason no-second-row, never the usable entry 3", async ({ stage, name, backend, accounts }) => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    if (name === "the same provider and model as entry 1") {
+      store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic",
+        authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api" } });
+    }
+    configureStage(stage, accounts);
+    deps.checkRunnerCapability = async () => true;
+    if (name === "a reserved account") {
       const contract = await import("../model-auth-contract.js");
       const spy = vi.spyOn(contract, "reservesModelAccount").mockImplementation(mode => mode === "claude-subscription");
       onTestFinished(() => spy.mockRestore());
     }
-    if (kind === "identical") store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api" } });
-    configure(kind === "singleton" ? [{ accountProfileId: "api", model: "first" }] :
-      kind === "identical" ? [{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "" }] :
-      kind === "reserved" ? [{ accountProfileId: "api", model: "first" }, { accountProfileId: "sub", model: "second" }] :
-      [{ accountProfileId: "api", model: "first" }, { accountProfileId: "brk", model: "second" }]);
-    if (kind === "missing") secrets.delete("model-account:brk");
-    if (kind === "throwing") { const original = deps.credentials.resolveProtectedSecret; deps.credentials.resolveProtectedSecret = ref => { if (ref === "model-account:brk") throw new Error("unavailable"); return original!(ref); }; }
+    if (name === "missing credentials") {
+      const original = deps.credentials.resolveProtectedSecret;
+      deps.credentials.resolveProtectedSecret = ref => ref === "model-account:brk" ? null : original(ref);
+    }
+    if (name === "unreadable credentials") {
+      const original = deps.credentials.resolveProtectedSecret;
+      deps.credentials.resolveProtectedSecret = ref => { if (ref === "model-account:brk") throw new Error("unavailable"); return original(ref); };
+    }
+    const result = ready(await prep.prepareAgentRun(request({
+      backend, abTest: { stage, row: "second", issueId: "issue" },
+    }), deps));
+    // Ordinary resolution keeps entry 1, never the still-usable entry 3, and records why.
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("falls back to row 1 on %s when the runner cannot run the OpenRouter row 2", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:router", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "router", model: "openai/gpt-oss-120b" },
+    ]);
+    // The workflow cannot deliver an OpenRouter account, but row 1 can run.
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(result.selection[stage]).toEqual({ chosen: 0, skipped: [] });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+    // The unusable row-2 account is not carried as a fallback that would refuse the row-1 launch.
+    expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
+    const stored = payload("d1");
+    expect(stored.abTest).toEqual({ stage, row: "second", issueId: "issue", reason: "no-second-row" });
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("uses row 2 on %s when the runner supports OpenRouter, and never re-resolves a frozen snapshot", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:router", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "router", model: "openai/gpt-oss-120b" },
+    ]);
+    files = { ...(files as Record<string, string | null>),
+      ".github/workflows/claude-implement.yml": WORKFLOW + "# ai-implement-capability: openrouter-accounts-v1\n",
+    };
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "router", model: "openai/gpt-oss-120b" });
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    // The stored dispatch is frozen: a retry does not re-resolve or rewrite it.
+    const frozen = payload("d1");
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true, model: "changed" } } });
+    const again = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(again.snapshot).toEqual(result.snapshot);
+    expect(payload("d1")).toEqual(frozen);
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("uses row 2 on %s when a later fallback has no credential but cannot run anyway", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key",
+      metadata: { credentialRef: "model-account:api2" } });
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:api2", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "api2", model: "second" },
+      { accountProfileId: "router", model: "third" },
+    ]);
+    // The workflow cannot deliver OpenRouter, but persistence drops the uncredentialed
+    // row-3 fallback before capability checking, so the runnable row 2 must still run.
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api2", model: "second" });
+    expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
+    expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(payload("d1").droppedAccountFallbacks).toEqual([
+      { stage, profileId: "router", reason: expect.any(String) },
+    ]);
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("keeps a row 1 that fails the capability check on %s a configuration error", async stage => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "router", identity: "Router", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:router" } });
+    secrets.set("model-account:router", API_SENTINEL);
+    configureStage(stage, [
+      { accountProfileId: "router", model: "openai/gpt-oss-120b" },
+      { accountProfileId: "api", model: "second" },
+    ]);
+    // Row 1 itself is the OpenRouter account, so this is not a row-2 fallback.
+    expect(await prep.prepareAgentRun(request({ abTest: { stage, row: "first", issueId: "issue" } }), deps)).toEqual({
+      status: "configuration-error", code: "runner_incompatible",
+    });
+  });
+
+  it("uses the project fallback account for planning's second row", async () => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "fallback", identity: "Fallback", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:fallback" } });
+    secrets.set("model-account:fallback", API_SENTINEL);
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.planning = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "sub2", model: "third" },
+    ] };
+    store.setOrchestratorDefaults(config);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { planning: {
+      abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "project-fallback",
+    } } });
+    const result = ready(await prep.prepareAgentRun(request({ abTest: { stage: "planning", row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "fallback", model: "project-fallback" });
+    expect(result.selection.planning).toEqual({ chosen: 1, skipped: [] });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+  });
+
+  it("keeps a planning run on row 1 when row 2 cannot be used", async () => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    configureStage("planning", [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "brk", model: "second" },
+      { accountProfileId: "sub2", model: "third" },
+    ]);
     deps.checkRunnerCapability = async () => true;
-    ready(await prep.prepareAgentRun(request({ backend: kind === "unsupported" ? "local-docker" : "github-actions", abTest: { row: "second", issueId: "issue" } }), deps));
-    expect(payload("d1").stages.implementation.accountProfileId).toBe("api");
-    expect(prep.loadStoredAbTest("d1")).toMatchObject({ row: "second", reason: "no-second-row", chosen: 0 });
+    const result = ready(await prep.prepareAgentRun(request({ backend: "local-docker", abTest: { stage: "planning", row: "second", issueId: "issue" } }), deps));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+  });
+
+  it("reads a record stored before the stage was a value as implementation", async () => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    configureStage("implementation");
+    ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "first", issueId: "issue" } }), deps));
+    const legacy = payload("d1");
+    delete legacy.abTest.stage;
+    dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      SELECT 'legacy-stage', 'legacy-stage', project_key, ?, source_map_json, config_revision_ids_json, created_at
+      FROM run_agent_config_snapshots WHERE dispatch_id = 'd1'`).run(JSON.stringify(legacy));
+    expect(prep.loadStoredAbTest("legacy-stage")).toEqual({ stage: "implementation", row: "first", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 0 });
   });
 });

@@ -2848,35 +2848,28 @@ describe("admin settings", () => {
       expect((await getSettings(token)).kg_graph_label).toBe(label);
     });
 
-    it("POST /api/settings with kgGraphSource does not change the source", async () => {
+    it("POST /api/settings with kgGraphSource does not write the source row", async () => {
       const token = await login("secret");
       const res = await request("/api/settings", "POST", "secret", { kgGraphSource: "stardog_run" } as never, token);
       expect(res.statusCode).toBe(200);
-      expect((await getSettings(token)).kgGraphSource).toBe("sidecar");
       expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
     });
 
-    it("GET /api/settings reports kgCustomerRepo from KG_SOURCE_REPO", async () => {
-      const saved = process.env.KG_SOURCE_REPO;
-      try {
-        delete process.env.KG_SOURCE_REPO;
-        const token = await login("secret");
-        expect((await getSettings(token)).kgCustomerRepo).toBe(false);
-        process.env.KG_SOURCE_REPO = "owner/kg";
-        expect((await getSettings(token)).kgCustomerRepo).toBe(true);
-      } finally {
-        if (saved === undefined) delete process.env.KG_SOURCE_REPO;
-        else process.env.KG_SOURCE_REPO = saved;
-      }
-    });
-
-    it("GET /api/settings shows the base-only image as stardog_run while the row is unset", async () => {
+    it("GET /api/settings reports the Stardog image as stardog_run", async () => {
       const token = await login("secret");
-      // `isRemoteKgStore` is true with the `.base-only` marker (src/__tests__/kg-sidecar.test.ts
-      // proves the marker itself); the admin read must report that effective source, not the row.
-      expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get()).toBeUndefined();
       const res = await requestWithDeps("/api/settings", "GET", token, { isRemoteKgStore: () => true });
       expect(JSON.parse(res.body).kgGraphSource).toBe("stardog_run");
+    });
+
+    it("GET /api/settings answers sidecar on a local graph image whatever the stored row says", async () => {
+      const token = await login("secret");
+      // `isRemoteKgStore` is false without the `.base-only` marker (src/__tests__/kg-sidecar.test.ts
+      // proves the marker itself). A stale `stardog_run` row must not change what the image serves.
+      modules.kgGraphSource.setKgGraphSource("stardog_run");
+      expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = 'kg_graph_source'").get())
+        .toEqual({ value: "stardog_run" });
+      const res = await requestWithDeps("/api/settings", "GET", token, { isRemoteKgStore: () => false });
+      expect(JSON.parse(res.body).kgGraphSource).toBe("sidecar");
     });
   });
 
@@ -4776,24 +4769,47 @@ describe("POST /api/tools/<name>", () => {
   it("forwards an Idempotency-Key header to callTool's deps, scoped by the session identity with the caller's key as the suffix", async () => {
     const token = await login("secret");
     let capturedDeps: { idempotencyKey?: string } | undefined;
+    const toolOperation = vi.fn(async () => "write" as const);
     await toolRequest(
       token,
       { args: {} },
       {
+        toolOperation,
         callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
       },
       "set_runner_mode",
       { "idempotency-key": "abc" },
     );
+    expect(toolOperation).toHaveBeenCalledWith("set_runner_mode");
     expect(capturedDeps).toEqual({ idempotencyKey: "session:abc" });
   });
 
   it("forwards no idempotency key when the header is absent", async () => {
     const token = await login("secret");
     let capturedDeps: { idempotencyKey?: string } | undefined;
+    const toolOperation = vi.fn(async () => "write" as const);
     await toolRequest(token, { args: {} }, {
+      toolOperation,
       callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
     });
+    // No key means no discovery: the operation only decides whether a supplied key applies.
+    expect(toolOperation).not.toHaveBeenCalled();
+    expect(capturedDeps).toBeUndefined();
+  });
+
+  it("ignores a supplied header and forwards no key when the optional toolOperation dep is absent", async () => {
+    const token = await login("secret");
+    let capturedDeps: { idempotencyKey?: string } | undefined;
+    const called = vi.fn();
+    const res = await toolRequest(
+      token,
+      { args: {} },
+      { callTool: async (_name, _args, _caller, deps) => { called(); capturedDeps = deps; return { status: "ok", content: [] }; } },
+      "set_runner_mode",
+      { "idempotency-key": "abc" },
+    );
+    expect(res.statusCode).toBe(200);
+    expect(called).toHaveBeenCalledTimes(1);
     expect(capturedDeps).toBeUndefined();
   });
 
@@ -4803,7 +4819,7 @@ describe("POST /api/tools/<name>", () => {
     const res = await toolRequest(
       token,
       { args: {} },
-      { callTool: async () => { called(); return { status: "ok", content: [] }; } },
+      { toolOperation: async () => "write", callTool: async () => { called(); return { status: "ok", content: [] }; } },
       "set_runner_mode",
       { "idempotency-key": "has a space" },
     );
@@ -4827,6 +4843,7 @@ describe("POST /api/tools/<name>", () => {
     (req.headers as Record<string, string | string[]>)["idempotency-key"] = ["abc", "def"];
     const res = new MockResponse();
     admin.handleAdminRequest(req as never, res as never, adminConfig("secret"), makeFakeRegistry(provider), {
+      toolOperation: async () => "write",
       callTool: async () => { called(); return { status: "ok", content: [] }; },
     });
     await res.done;
@@ -4835,9 +4852,44 @@ describe("POST /api/tools/<name>", () => {
     expect(called).not.toHaveBeenCalled();
   });
 
-  // Mirrors /mcp's read-tool gate on RESTATE_WRITE_TOOL_NAMES: a read tool ignores a
-  // supplied Idempotency-Key silently rather than either erroring or forwarding it, since
-  // forwarding it would let a repeat of the same read return a stale cached answer.
+  it("attaches the key to import_environment_credential, a write outside any old list", async () => {
+    const token = await login("secret");
+    let capturedDeps: { idempotencyKey?: string } | undefined;
+    await toolRequest(
+      token,
+      { args: {} },
+      {
+        toolOperation: async () => "write",
+        callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
+      },
+      "import_environment_credential",
+      { "idempotency-key": "abc" },
+    );
+    expect(capturedDeps).toEqual({ idempotencyKey: "session:abc" });
+  });
+
+  it("skips validation and sends the call with no key when the supplied key is invalid but toolOperation answers undefined", async () => {
+    const token = await login("secret");
+    let capturedDeps: { idempotencyKey?: string } | undefined;
+    const called = vi.fn();
+    const res = await toolRequest(
+      token,
+      { args: {} },
+      {
+        toolOperation: async () => undefined,
+        callTool: async (_name, _args, _caller, deps) => { called(); capturedDeps = deps; return { status: "ok", content: [] }; },
+      },
+      "set_runner_mode",
+      { "idempotency-key": "has a space" },
+    );
+    expect(res.statusCode).toBe(200);
+    expect(called).toHaveBeenCalledTimes(1);
+    expect(capturedDeps).toBeUndefined();
+  });
+
+  // Mirrors /mcp's operation gate: a read tool ignores a supplied Idempotency-Key silently
+  // rather than either erroring or forwarding it, since forwarding it would let a repeat of
+  // the same read return a stale cached answer.
   it("ignores an Idempotency-Key header on a read tool, forwarding no idempotency key at all", async () => {
     const token = await login("secret");
     let capturedDeps: { idempotencyKey?: string } | undefined;
@@ -4845,6 +4897,7 @@ describe("POST /api/tools/<name>", () => {
       token,
       { args: {} },
       {
+        toolOperation: async () => "read",
         callTool: async (_name, _args, _caller, deps) => { capturedDeps = deps; return { status: "ok", content: [] }; },
       },
       "get_tenant_health",
@@ -7474,14 +7527,36 @@ describe("model accounts and stage configuration (AII-962)", () => {
       expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: { abTest } } }, deps)).status).toBe(200);
       expect((await call("/api/mappings/APP/agent-config", "GET", t, undefined, deps)).json.stages.implementation.abTest).toBe(abTest);
     }
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { planning: { abTest: true } } }, deps)).status).toBe(200);
+    expect((await call("/api/mappings/APP/agent-config", "GET", t, undefined, deps)).json.stages.planning.abTest).toBe(true);
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { planning: { abTest: false } } }, deps)).status).toBe(200);
     const revs = count("stage_agent_config_revisions");
-    for (const [stage, value] of [["implementation", null], ["implementation", "true"], ["implementation", 1], ["planning", true], ["review", false]]) {
+    for (const [stage, value] of [["implementation", null], ["implementation", "true"], ["implementation", 1], ["review", false]]) {
       expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { [stage as string]: { abTest: value } } }, deps)).status).toBe(400);
     }
     for (const stage of ["planning", "implementation", "review"]) {
       expect((await call("/api/agent-defaults", "PUT", t, { mode: "configured", stages: { [stage]: { abTest: false } } })).status).toBe(400);
     }
     expect(count("stage_agent_config_revisions")).toBe(revs);
+  });
+
+  it.each([false, true])("refuses two stages under test on the merged single-stage path and accepts an atomic switch (configured=%s)", async (configured) => {
+    const t = await seed();
+    modules.agentConfigStore.setProjectConfigured("APP", configured);
+    const deps = readyDeps();
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: { abTest: true } } }, deps)).status).toBe(200);
+    const revs = count("stage_agent_config_revisions");
+    // The caller merges a planning-only patch with the stored implementation settings.
+    const refused = await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { planning: { abTest: true } } }, deps);
+    expect(refused.status).toBe(400);
+    expect(refused.json.error).toContain("implementation is already under test");
+    expect(count("stage_agent_config_revisions")).toBe(revs);
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: {
+      implementation: { abTest: false }, planning: { abTest: true },
+    } }, deps)).status).toBe(200);
+    const stored = (await call("/api/mappings/APP/agent-config", "GET", t)).json.stages;
+    expect(stored.implementation.abTest).toBe(false);
+    expect(stored.planning.abTest).toBe(true);
   });
 
   it("saves and resolves fallback models with field provenance", async () => {
@@ -7532,7 +7607,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: { fallbackModel: null } } }, deps)).status).toBe(200);
     const revs = count("stage_agent_config_revisions");
     for (const body of [
-      { stages: { planning: { fallbackAccountProfileId: "cl-fallback", fallbackModel: "m" } } },
+      { stages: { review: { fallbackAccountProfileId: "cl-fallback", fallbackModel: "m" } } },
       { stages: { implementation: { fallbackAccountProfileId: "cl-fallback" } } },
       { stages: { implementation: { fallbackAccountProfileId: "oai-1", fallbackModel: "m" } } },
       { stages: { implementation: { fallbackAccountProfileId: "", fallbackModel: "m" } } },

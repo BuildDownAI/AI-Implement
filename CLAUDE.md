@@ -243,11 +243,9 @@ A change that adds or alters an architectural feature must update the matching `
 
 A new project starts configured when the orchestrator stage defaults are on (unless a stored project row already exists or configuration fails to resolve); existing projects keep their mode.
 
-The GitHub App needs **Workflows** permission alongside **Contents** — GitHub rejects writes under `.github/workflows/` without it, and the sync fails with "permission denied" before opening its PR. If the orchestrator restarts mid-sync, the poll loop reclaims the orphaned job after a stale window.
+Install the orchestrator's GitHub App with the permissions and webhook subscriptions in the [full setup reference](docs/deployment.md#github-app-permissions-install-prerequisite). Workflow sync needs Workflows permission to push `.github/workflows/`; if the orchestrator restarts mid-sync, the poll loop reclaims the orphaned job after a stale window.
 
-The App also needs **Checks: read**. Without it, every check-runs read (post-push review's wait for the external review check, its CI gate, and `getCombinedChecksState` for the late external review) gets a 403 instead of data — reported as `CHECKS_PERMISSION_DENIED`, not a review timeout. Child auto-merge's readiness gate reads the PR's `mergeable_state`, which GitHub computes, not check runs. Granting the permission after the App is already installed requires the installation to accept the updated permission set, not just a settings change.
-
-The target repo's "Allow GitHub Actions to create and approve pull requests" toggle is **not** a prerequisite, despite older instructions saying so. Every synced workflow opens PRs with a **GitHub App token**, while that toggle governs the default `github-actions[bot]` actor — a different identity. Leaving it on is harmless; the real prerequisite is the App installed with contents, pull-requests, workflows, and checks permissions.
+The target repo's "Allow GitHub Actions to create and approve pull requests" toggle is **not** a prerequisite. Every synced workflow opens PRs with a **GitHub App token**; the toggle governs the default `github-actions[bot]` actor.
 
 Orchestrator sync is the only distribution path for workflow templates to target repos.
 

@@ -1,4 +1,4 @@
-import type { InvocationRecordV1 } from "./types.js";
+import type { InvocationRecordV1, OpenRouterGenerations } from "./types.js";
 
 /**
  * Run-scoped accounting state for the one job a runner process executes: every model invocation the
@@ -7,6 +7,7 @@ import type { InvocationRecordV1 } from "./types.js";
  */
 let invocations: InvocationRecordV1[] = [];
 let pushedCommits: string[] | null = null;
+let openrouterGenerations: OpenRouterGenerations[] = [];
 let invocationListener: ((record: InvocationRecordV1) => void) | undefined;
 
 export function recordInvocation(record: InvocationRecordV1): void {
@@ -39,7 +40,20 @@ export function collectedPushedCommits(): readonly string[] | null {
   return pushedCommits;
 }
 
+/**
+ * OpenRouter generation ids per invocation, in the order the stage executor recorded them (AII-2189).
+ * A single invoke with no OpenRouter calls contributes no entry; only calls with a generation id are kept.
+ */
+export function recordOpenRouterGenerations(entry: OpenRouterGenerations): void {
+  openrouterGenerations.push(entry);
+}
+
+export function collectedOpenRouterGenerations(): readonly OpenRouterGenerations[] {
+  return openrouterGenerations;
+}
+
 export function resetJobAccounting(): void {
   invocations = [];
   pushedCommits = null;
+  openrouterGenerations = [];
 }

@@ -199,7 +199,7 @@ import { createLateExternalReviewIngressClient, createLateExternalReviewSubmitHo
 import { getRestateStatus, restateCanServe, restateCanStartWork, setRestateStatus } from "./restate/status.js";
 import type { RestateStatus, RestateRegistrationStatus } from "./restate/status.js";
 import { setAdmissionTerminationCheck, setProviderRegistry, setReviewFixAttemptsFacade } from "./restate/tools.js";
-import { callTool, callToolAsSystem } from "./restate/tools-client.js";
+import { callTool, callToolAsSystem, toolOperation } from "./restate/tools-client.js";
 import { makeKgRefresh, migrateLegacyDryRunOutcomes, runKgRefreshPreflight, defaultFetchDefaultBranch, defaultFetchSnapshotCommitSha, defaultMaterialize, defaultMcpToolCall, defaultPersistLastRefresh, defaultLoadLastRefresh } from "./kg-refresh.js";
 import type { KgRefreshHandle } from "./kg-refresh.js";
 import { beginCycle, isCurrentCycle, getPollStats, parsePollIntervalMs, runWithDeadline } from "./poll-cycle.js";
@@ -4288,9 +4288,9 @@ export function makeKgRefreshAdminDeps(
 /**
  * The `set_kg_graph_source` dependencies (AII-1974), extracted from `main()` so the switch's
  * restart step is testable without booting the orchestrator. Bound even when no KG source
- * repo is configured: a base-only image switches between its absent sidecar graph and Stardog.
+ * repo is configured: the Stardog image starts its sidecar through the switch.
  *
- * The restart step starts a sidecar that did not start at boot (for example a base-only image
+ * The restart step starts a sidecar that did not start at boot (for example the Stardog image
  * whose Stardog values arrived later), then installs a probed provider so `/mcp`'s `tools/list`
  * advertises `kg_*` with no orchestrator restart. It keeps a provider that already exists.
  */
@@ -5094,7 +5094,7 @@ export function startServer(
           return { started: getPollStats().pollCount > before };
         },
         notifyWebhookUrl: config.notifyWebhookUrl,
-      }, registry, { selfDeploy: canSelfDeploy(config) ? selfDeployClient : undefined, selfDeployTarget: config.selfDeployTarget, kgRefresh: kgRefreshAdminDeps, callTool, trackerExport: trackerExportClient, readChatGptPlanState, clearAccessBindings: clearAccessBindingsViaObject, bindKey, clearKeyBinding, readSetupChecks: () => setupChecksClient.read(), startSetupChecks: () => setupChecksClient.start(), setupCheckProgress: getSetupCheckProgress,
+      }, registry, { selfDeploy: canSelfDeploy(config) ? selfDeployClient : undefined, selfDeployTarget: config.selfDeployTarget, kgRefresh: kgRefreshAdminDeps, callTool, toolOperation, trackerExport: trackerExportClient, readChatGptPlanState, clearAccessBindings: clearAccessBindingsViaObject, bindKey, clearKeyBinding, readSetupChecks: () => setupChecksClient.read(), startSetupChecks: () => setupChecksClient.start(), setupCheckProgress: getSetupCheckProgress,
         runCandidateChecks: (key, mapping) => runProjectSetupChecks(productionSetupCheckContext({ key, mapping }), key, BEFORE_FIRST_SYNC),
         runProjectSetupChecks: (project) => setupChecksClient.runProject(project),
         retention: {
@@ -5638,8 +5638,8 @@ async function main(): Promise<void> {
     })
     : null;
   setKgRefreshToolDeps(kgComposition?.toolDeps ?? null);
-  // set_kg_graph_source (AII-1974): bound even without KG_SOURCE_REPO, because a base-only
-  // image switches between its absent sidecar graph and Stardog.
+  // set_kg_graph_source (AII-1974): bound even without KG_SOURCE_REPO, because the Stardog
+  // image starts its sidecar through the switch.
   setKgGraphSourceToolDeps(createKgGraphSourceToolDeps({ sidecar, memoryProviderId: config.memoryProviderId }));
   kgScheduleBound = kgComposition !== null;
   const kgServices = kgComposition?.services ?? [];

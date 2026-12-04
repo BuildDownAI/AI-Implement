@@ -27,7 +27,7 @@ The post-run half's finding-driven enqueues are **entirely webhook-driven**. Thr
 
 The `issue_comment` path calls the same `classifyReviewIssueComment` function post-push review uses (`collectClaudeIssueComments` in `src/pipeline/review-ledger.ts`), so both readers share one author rule and one parse order: the fenced `review-findings` contract block first (`extractReviewFindingsBlock`, "The review-findings contract" below), then heading-based prose. A block that parses to an `approve` verdict with no findings is ignored with reason `approved`; a broken/unclosed block, or a well-formed block whose verdict is `incomplete` with no findings, is ignored with reason `findings_unavailable` and logged. Only when no block is present does a trusted-author comment fall back to prose scanning.
 
-`GITHUB_WEBHOOK_SECRET` must be set, and deliveries are rejected 401 on an invalid signature. Note that `pull_request` and `issue_comment` are already needed for merge reconciliation and `/ai-implement` handling respectively — the two review events are the ones easily missed.
+`GITHUB_WEBHOOK_SECRET` must be set, and deliveries are rejected 401 on an invalid signature. `issue_comment` also handles `/ai-implement`. The optional `pull_request` event reduces merge-reconciliation latency; the poll detector also finds merges. See the [full GitHub App permissions and webhook setup reference](deployment.md#github-app-permissions-install-prerequisite) for all grants and subscriptions.
 
 Every path additionally requires a **matching dispatch record**: the orchestrator looks up the PR against its own dispatch log, and ignores anything it did not create. Reviews on unrelated PRs in the same repo are not picked up.
 

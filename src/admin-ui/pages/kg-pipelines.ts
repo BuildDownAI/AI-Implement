@@ -92,7 +92,7 @@ export const kgPipelinesHtml = `
           <div id="kg-graph-source-error" class="error" hidden></div>
         </div>
         <div class="kpi-trend text-secondary" id="kg-graph-source-billing-note">Stardog bills each query.</div>
-        <div class="kpi-trend text-secondary" id="kg-graph-customer-repo-note" hidden>Only a base-repo refresh loads Stardog. With a customer KG repo, nothing refreshes the Stardog graph.</div>
+        <div class="kpi-trend text-secondary" id="kg-graph-local-source-note" hidden>This image serves its local graph. A different graph source needs a different image.</div>
         <div class="field">
           <label for="kg-stardog-db">Database</label>
           <input class="input" id="kg-stardog-db" placeholder="e.g. builddown-kg">
@@ -124,6 +124,10 @@ export const kgPipelinesHtml = `
           <div class="text-tertiary">The saved document controls refreshes in both customer and base modes. The repository sources.yml is a generated copy, replaced on each refresh; hand edits there are lost. Without a saved document, refreshes use the repository file.</div>
           <button class="btn btn-sm" id="btn-kg-sources-save" onclick="window.saveKgSources()" disabled>Save Sources</button>
           <span id="kg-sources-status"></span>
+        </div>
+        <div class="field">
+          <div class="field-label">Sources of the last refresh</div>
+          <div class="kpi-trend text-secondary" id="kg-last-sources" hidden></div>
         </div>
         <div class="field">
           <label for="kg-code-repo">KG code repo</label>
@@ -252,6 +256,7 @@ export const kgPipelinesScript = `
         sidecarEl.hidden = true;
       }
       renderKgLastSteps(data.currentRun ? null : last);
+      renderKgLastSources(last, !!data.currentRun);
       renderKgCurrentRun(data.currentRun, stage);
       const busy = !!data.running || !!data.deployHeld;
       document.getElementById('kg-refresh-btn').disabled = busy;
@@ -269,6 +274,39 @@ export const kgPipelinesScript = `
     steps.forEach(function (st) {
       const row = document.createElement('div');
       row.textContent = st.id + ': ' + st.status;
+      el.appendChild(row);
+    });
+  }
+
+  // The read-only list of what the last refresh actually read. Rows are set with textContent,
+  // never innerHTML, so a source name cannot become markup.
+  function renderKgLastSources(last, running) {
+    const el = document.getElementById('kg-last-sources');
+    el.textContent = '';
+    el.hidden = false;
+    if (!last) {
+      el.textContent = 'No refresh has run since boot.';
+      return;
+    }
+    const sources = Array.isArray(last.sources) ? last.sources : [];
+    if (sources.length === 0) {
+      el.textContent = 'The last refresh recorded no sources.';
+      return;
+    }
+    if (running) {
+      const row = document.createElement('div');
+      row.textContent = 'A refresh is running. These are the sources of the last finished refresh.';
+      el.appendChild(row);
+    }
+    sources.forEach(function (source) {
+      const row = document.createElement('div');
+      let text = String(source.source);
+      if (source.kind) text += ' (' + source.kind + ')';
+      text += ' \u2014 ' + String(source.status);
+      if ((source.status === 'skipped' || source.status === 'failed') && source.reason) {
+        text += ' \u2014 ' + String(source.reason);
+      }
+      row.textContent = text;
       el.appendChild(row);
     });
   }
@@ -592,7 +630,9 @@ export const kgPipelinesScript = `
       }
       document.getElementById('kg-stardog-token-status').textContent =
         data.stardogTokenSet ? 'Token set' : 'Token not set';
-      document.getElementById('kg-graph-customer-repo-note').hidden = !data.kgCustomerRepo;
+      // The image decides the graph source. On a local graph image the note explains why
+      // selecting Stardog is refused; the select itself stays so the refusal is visible.
+      document.getElementById('kg-graph-local-source-note').hidden = source !== 'sidecar';
       kgGraphSettingsLoaded = true;
       kgPaintStardogSave();
       if (!kgGraphSourceBusy) kgPaintGraphSource(source);
