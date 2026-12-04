@@ -3163,6 +3163,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
     const logs: string[] = [];
     setKgGraphSourceToolDeps({
       countTriples: opts.countTriples ?? (async () => 7),
+      countTriplesPerGraph: async () => ({ db: "graph", graphs: [] }),
       saveGraphSource: () => {},
       restartSidecar: async () => { restarts.push("restart"); },
       stardogQueryCodePresent: opts.stardogQueryCodePresent ?? (() => true),
@@ -3298,6 +3299,7 @@ describe("set_kg_graph_source (AII-1974)", () => {
     const logs: string[] = [];
     setKgGraphSourceToolDeps({
       countTriples: async () => 7,
+      countTriplesPerGraph: async () => ({ db: "graph", graphs: [] }),
       saveGraphSource: () => {},
       restartSidecar: async () => { throw new Error("sidecar restart left KG_SIDECAR_URL unset"); },
       stardogQueryCodePresent: () => true,

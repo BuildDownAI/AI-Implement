@@ -231,6 +231,124 @@ describe("Stardog client", () => {
   });
 });
 
+describe("Stardog per-graph counts", () => {
+  function graphRoutes(bindings: unknown[], extra: Parameters<typeof fakeFetch>[0] = {}) {
+    return fakeFetch({
+      [`GET /api/cli/endpoints`]: { json: [{ name: "kg", target: "tenant/kg", address: RUN_ENDPOINT }] },
+      [`POST /api/token`]: { json: { pass: PASS, edgeUrl: EDGE } },
+      [`POST /edge/token`]: { json: { token: BEARER, endpoint: ENDPOINT } },
+      [`POST /builddown-kg/query`]: { json: { results: { bindings } } },
+      ...extra,
+    });
+  }
+
+  const row = (graph: string, count: string) => ({
+    g: { type: "uri", value: graph },
+    count: { type: "literal", value: count },
+  });
+
+  it("sends one fixed grouped query with no default-graph-uri and returns every row", async () => {
+    const { modules } = await fixture();
+    const fake = graphRoutes([row("urn:b", "2"), row("urn:a", "10")]).install();
+    const result = await modules.client.createStardogClient().countTriplesPerGraph();
+    expect(result).toEqual({
+      db: "builddown-kg",
+      graphs: [{ graph: "urn:b", triples: 2 }, { graph: "urn:a", triples: 10 }],
+    });
+    expect(fake.calls.map((c) => `${c.method} ${c.path}`).sort()).toEqual([
+      "GET /api/cli/endpoints", "POST /api/token", "POST /builddown-kg/query", "POST /edge/token",
+    ]);
+    const query = new URLSearchParams(fake.calls.find((c) => c.path === "/builddown-kg/query")!.body);
+    expect(query.get("query")).toBe("SELECT ?g (COUNT(*) AS ?count) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ORDER BY ?g");
+    expect(query.has("default-graph-uri")).toBe(false);
+  });
+
+  it("sends no default-graph-uri even with an explicit target", async () => {
+    const { modules } = await fixture();
+    const fake = graphRoutes([], {
+      [`POST /other-db/query`]: { json: { results: { bindings: [row("urn:a", "1")] } } },
+    }).install();
+    const result = await modules.client.createStardogClient().countTriplesPerGraph({ db: "other-db", graphName: "some-graph" });
+    expect(result.db).toBe("other-db");
+    expect(fake.calls.at(-1)!.path).toBe("/other-db/query");
+    const query = new URLSearchParams(fake.calls.at(-1)!.body);
+    expect(query.has("default-graph-uri")).toBe(false);
+  });
+
+  it("returns an empty graphs list for no bindings", async () => {
+    const { modules } = await fixture();
+    graphRoutes([]).install();
+    expect(await modules.client.createStardogClient().countTriplesPerGraph()).toEqual({ db: "builddown-kg", graphs: [] });
+  });
+
+  it.each([
+    ["a missing results container", {}],
+    ["a null results container", { results: null }],
+    ["an array results container", { results: [] }],
+    ["a non-object results container", { results: "nope" }],
+    ["missing bindings", { results: {} }],
+    ["null bindings", { results: { bindings: null } }],
+    ["object bindings", { results: { bindings: {} } }],
+    ["string bindings", { results: { bindings: "nope" } }],
+  ])("rejects %s", async (_label, json) => {
+    const { modules } = await fixture();
+    fakeFetch({
+      [`GET /api/cli/endpoints`]: { json: [{ name: "kg", target: "tenant/kg", address: RUN_ENDPOINT }] },
+      [`POST /api/token`]: { json: { pass: PASS, edgeUrl: EDGE } },
+      [`POST /edge/token`]: { json: { token: BEARER, endpoint: ENDPOINT } },
+      [`POST /builddown-kg/query`]: { json },
+    }).install();
+    await expect(modules.client.createStardogClient().countTriplesPerGraph()).rejects.toThrow(/invalid result/);
+  });
+
+  it.each([
+    ["a missing graph", { count: { value: "1" } }],
+    ["a non-string graph", { g: { value: 7 }, count: { value: "1" } }],
+    ["a negative count", row("urn:a", "-1")],
+    ["a fractional count", row("urn:a", "1.5")],
+    ["a nonnumeric count", row("urn:a", "many")],
+    ["an unsafe count", row("urn:a", "9007199254740993")],
+    ["a missing count", { g: { value: "urn:a" } }],
+  ])("rejects %s", async (_label, binding) => {
+    const { modules } = await fixture();
+    graphRoutes([binding]).install();
+    await expect(modules.client.createStardogClient().countTriplesPerGraph()).rejects.toThrow(/invalid count/);
+  });
+
+  it("errors never hold a credential or a header", async () => {
+    const { modules } = await fixture();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    fakeFetch({
+      [`GET /api/cli/endpoints`]: { json: [{ name: "kg", target: "tenant/kg", address: RUN_ENDPOINT }] },
+      [`POST /api/token`]: { status: 401, text: `${TOKEN} ${PASS}` },
+    }).install();
+    let thrown: unknown;
+    try {
+      await modules.client.createStardogClient().countTriplesPerGraph();
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    const message = (thrown as Error).message;
+    for (const secret of [TOKEN, PASS, BEARER, "Bearer", "authorization"]) expect(message).not.toContain(secret);
+    const logged = [...log.mock.calls, ...error.mock.calls, ...warn.mock.calls].map((args) => JSON.stringify(args)).join("\n");
+    for (const secret of [TOKEN, PASS, BEARER]) expect(logged).not.toContain(secret);
+    expect(message).toContain("/api/token");
+  });
+
+  it("shares one 30 s deadline across all four requests of an attempt", async () => {
+    const { modules } = await fixture();
+    const deadline = vi.spyOn(AbortSignal, "timeout");
+    const fake = graphRoutes([row("urn:a", "1")]).install();
+    expect(await modules.client.createStardogClient().countTriplesPerGraph()).toEqual({ db: "builddown-kg", graphs: [{ graph: "urn:a", triples: 1 }] });
+    expect(deadline).toHaveBeenCalledOnce();
+    expect(deadline).toHaveBeenCalledWith(30_000);
+    expect(new Set(fake.calls.map((c) => c.signal)).size).toBe(1);
+  });
+});
+
 
 describe("Stardog import client", () => {
   it("sends only listed files with folder-prefixed multipart names to the stored platform", async () => {

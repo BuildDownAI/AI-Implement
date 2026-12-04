@@ -875,6 +875,8 @@ let kgRefreshToolDeps: KgRefreshToolDeps | null = null;
 export interface KgGraphSourceToolDeps {
   /** The Stardog client's one real query. Each try is billed; the Restate step repeats it. */
   countTriples(): Promise<number>;
+  /** Counts triples in every named graph. Each call is one billed Stardog query. */
+  countTriplesPerGraph(): Promise<{ db: string; graphs: { graph: string; triples: number }[] }>;
   /** Writes the `kg_graph_source` row. Called inside a journaled step; the row no longer selects serving behavior. */
   saveGraphSource(source: KgGraphSource): void;
   /** Restarts the sidecar (starting it if it did not start at boot) and ensures a probed provider exists. */
@@ -2185,6 +2187,37 @@ export const setKgGraphSourceTool = tool(
   },
 );
 
+export const GET_KG_GRAPH_COUNTS_DESCRIPTION =
+  "Count triples in every named graph of the Stardog KG database (user role, read-only). Use it to find which graph holds extra or missing data after a refresh. Answers { db, graphs: [{ graph, triples }], totalTriples }; totalTriples sums every named graph and can exceed the stardog-verify count because Stardog's own graphs (tag:stardog:...) are included. Refusals: kg-graph-source-not-configured, not-stardog (a local-graph image), stardog-values-missing. A Stardog failure answers { error: \"stardog-query-failed\", detail }. Each call is one billed Stardog query.";
+
+export const getKgGraphCountsTool = tool(
+  { description: GET_KG_GRAPH_COUNTS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
+  async (ctx): Promise<ToolResponse> => {
+    const reply = (result: Record<string, unknown>): ToolResponse => ({
+      content: [{ type: "text", text: JSON.stringify(result) }],
+    });
+    const deps = kgGraphSourceToolDeps;
+    if (!deps) return reply({ error: "kg-graph-source-not-configured" });
+    // A local graph is the only source on that image; refuse before any billed Stardog query.
+    if (deps.sidecarGraphPresent()) return reply({ error: "not-stardog" });
+    const values = getStardogValues();
+    if (!values.db || !values.namespace || !values.tokenSet) return reply({ error: "stardog-values-missing" });
+    // One journaled, nonthrowing step: the journal holds the exact message, and a billed query
+    // is never retried. A suspension still unwinds through the wrapper, so no outer catch.
+    const result = await ctx.run("stardog-graph-counts", async () => {
+      try {
+        const counts = await deps.countTriplesPerGraph();
+        return { ok: true as const, db: counts.db, graphs: counts.graphs };
+      } catch (err) {
+        return { ok: false as const, detail: err instanceof Error ? err.message : String(err) };
+      }
+    }, { maxRetryAttempts: 1 });
+    if (!result.ok) return reply({ error: "stardog-query-failed", detail: result.detail });
+    const totalTriples = result.graphs.reduce((sum, row) => sum + row.triples, 0);
+    return reply({ db: result.db, graphs: result.graphs, totalTriples });
+  },
+);
+
 export const orchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
@@ -2203,6 +2236,7 @@ export const orchestratorTools = restate.service({
     get_reviewer_scorecard: getReviewerScorecardTool,
     get_deploy_posture: getDeployPostureTool,
     get_kg_status: getKgStatusTool,
+    get_kg_graph_counts: getKgGraphCountsTool,
     get_review_fix_attempt: getReviewFixAttemptTool,
     get_review_fix_activity: getReviewFixActivityTool,
     list_job_accounting: listJobAccountingTool,

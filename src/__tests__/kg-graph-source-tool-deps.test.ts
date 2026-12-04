@@ -17,6 +17,7 @@ import { getDb } from "../dedup.js";
 import { initSettingsTable } from "../runner-mode.js";
 import { setKgGraphSource, setStardogValues } from "../kg-graph-source.js";
 import { testDir } from "./helpers/test-dir.js";
+import { fakeFetch } from "./helpers/fake-fetch.js";
 
 // The image marker is authoritative for the serving source; these fixtures point it at a temp
 // directory for `sidecarGraphPresent`, so the provider's source check is driven here too.
@@ -74,6 +75,25 @@ describe("createKgGraphSourceToolDeps restart step (AII-1974)", () => {
   function markStardogImage(kgDir: string): void {
     writeFileSync(join(kgDir, ".base-only"), "");
   }
+
+  it("binds both count methods to the client built from fetchImpl", async () => {
+    const fake = fakeFetch({
+      [`GET /api/cli/endpoints`]: { json: [{ name: "kg", target: "tenant/kg", address: "https://tenant.stardog.run/kg" }] },
+      [`POST /api/token`]: { json: { token: "SENTINEL-edge-bearer", endpoint: "https://endpoint.stardog.run" } },
+      [`POST /builddown-kg/query`]: [
+        { json: { results: { bindings: [{ count: { value: "7" } }] } } },
+        { json: { results: { bindings: [{ g: { value: "urn:a" }, count: { value: "3" } }] } } },
+      ],
+    }).install();
+    const deps = createKgGraphSourceToolDeps({ sidecar: { restart: async () => {} }, kgDir: testDir("kg-count-deps"), fetchImpl: fake.fetch });
+    await expect(deps.countTriples()).resolves.toBe(7);
+    await expect(deps.countTriplesPerGraph()).resolves.toEqual({ db: "builddown-kg", graphs: [{ graph: "urn:a", triples: 3 }] });
+    const queries = fake.calls.filter((call) => call.path === "/builddown-kg/query").map((call) => new URLSearchParams(call.body).get("query"));
+    expect(queries).toEqual([
+      "SELECT (COUNT(*) AS ?count) WHERE { ?s ?p ?o }",
+      "SELECT ?g (COUNT(*) AS ?count) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ORDER BY ?g",
+    ]);
+  });
 
   it("detects Stardog query code in the configured KG folder", () => {
     const kgDir = testDir("kg-query-code");
