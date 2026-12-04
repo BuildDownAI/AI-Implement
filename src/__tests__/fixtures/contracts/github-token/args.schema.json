@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Optional HTTP JSON body. An omitted body is treated as {}; JSON null is invalid.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "repositories": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]{1,100}$",
+        "not": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]+$"
+            },
+            {
+              "enum": [
+                ".",
+                ".."
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "contents": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "pull_requests": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "workflows": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "actions": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "issues": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "metadata": {
+          "enum": [
+            "read"
+          ]
+        },
+        "checks": {
+          "enum": [
+            "read"
+          ]
+        },
+        "statuses": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        }
+      }
+    }
+  }
+}

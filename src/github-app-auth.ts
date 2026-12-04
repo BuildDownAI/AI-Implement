@@ -13,7 +13,7 @@ export interface InstallationDetails {
 // Cache the installation identity with the token so admission and dispatch use the same install.
 const tokenCache = new Map<string, { token: string; expiresAt: number; installationId: number }>();
 // Cache: scopedCacheKey(owner, options) → { token, real expiresAt (ISO), staleAt (cache cutoff, ms) }
-const scopedTokenCache = new Map<string, { token: string; expiresAt: string; staleAt: number; installationId: number }>();
+const scopedTokenCache = new Map<string, { token: string; expiresAt: string; staleAt: number; installationId: number; permissions?: Record<string, string> }>();
 let cachedAppSlug: string | null = null;
 const TOKEN_CACHE_TTL_MS = 50 * 60 * 1000;
 
@@ -79,7 +79,7 @@ async function getBuilddownInstallation(owner?: string, options?: ScopedTokenOpt
   const path = "/api/connections/github/token";
   const response = await builddownFetch(`${issuer}${path}`, {
     method: "POST", headers: { Authorization: `Bearer ${identity.access_token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: Object.keys(body).length > 0 ? JSON.stringify(body) : undefined,
   });
   if (!response.ok) {
     const data = await response.json().catch(() => null) as { error?: unknown } | null;
@@ -391,6 +391,8 @@ export interface ScopedTokenOptions {
 
 export interface ScopedInstallationToken {
   token: string;
+  /** Actual token grants returned by the BuildDown control plane. */
+  permissions?: Record<string, string>;
   /** GitHub's actual expiry for this token (ISO 8601), passed through verbatim. */
   expiresAt: string;
   /** The GitHub App installation the token was minted from. */
@@ -436,12 +438,13 @@ export async function getScopedInstallationToken(
   const cacheKey = scopedCacheKey(owner, options);
   const cached = scopedTokenCache.get(cacheKey);
   if (!options?.forceRefresh && cached && Date.now() < cached.staleAt) {
-    return { token: cached.token, expiresAt: cached.expiresAt, installationId: cached.installationId };
+    return { token: cached.token, expiresAt: cached.expiresAt, installationId: cached.installationId,
+      ...(cached.permissions ? { permissions: cached.permissions } : {}) };
   }
 
   if (usesBuilddown()) {
     const data = await getBuilddownInstallation(owner, options);
-    const result = { token: data.token, expiresAt: data.expiresAt, installationId: data.installationId };
+    const result = { token: data.token, expiresAt: data.expiresAt, installationId: data.installationId, permissions: data.permissions };
     scopedTokenCache.set(cacheKey, { ...result, staleAt: Date.parse(data.expiresAt) - 5 * 60 * 1000 });
     return result;
   }

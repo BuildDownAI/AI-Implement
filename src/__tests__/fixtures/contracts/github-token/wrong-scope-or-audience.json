@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/api/connections/github/token",
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": "unauthorized"
+    }
+  }
+}
