@@ -1099,6 +1099,34 @@ describe("BuildDown GitHub producer answers", () => {
     expect(api.calls).toHaveLength(2);
   });
 
+  it("reads the public source repository with no token when the BuildDown installation is not connected, never listing App installations", async () => {
+    const api = githubRecordingFetch(["not-connected.json"]);
+
+    expect(await mintSourceTokenOrJwt("", "", "BuildDownAI", { permissions: { contents: "read" }, repositories: ["AI-Implement"] }))
+      .toEqual({ token: null, authMode: "public" });
+    expect(api.calls).toHaveLength(2);
+    expect(api.calls.every((call) => !/^\/app(?:\/|$)/.test(call.path))).toBe(true);
+  });
+
+  it("uses the BuildDown installation token when it covers the source owner", async () => {
+    const api = githubRecordingFetch(["ok-scoped.json"]).install();
+
+    expect(await mintSourceTokenOrJwt("", "", owner, { permissions: { contents: "read" }, repositories: ["AI-Implement"] }))
+      .toEqual({ token: answer.token, authMode: "installation" });
+    expect(api.calls.every((call) => !/^\/app(?:\/|$)/.test(call.path))).toBe(true);
+  });
+
+  it.each([["github-failed.json", 503], ["rate-limited.json", 429]])(
+    "preserves a non-404 control-plane failure (%s) instead of reading anonymously",
+    async (name, status) => {
+      const api = githubRecordingFetch([name]).install();
+
+      await expect(mintSourceTokenOrJwt("", "", "BuildDownAI", { permissions: { contents: "read" } }))
+        .rejects.toMatchObject({ status });
+      expect(api.calls.every((call) => !/^\/app(?:\/|$)/.test(call.path))).toBe(true);
+    },
+  );
+
   it.each(Object.entries(calls).filter(([name]) => name !== "getAppSlug"))("reuses the app slug after %s succeeds", async (name, call) => {
     const api = githubRecordingFetch([name === "getScopedInstallationToken" ? "ok-scoped.json" : "ok-whole-install.json"]);
     await call();

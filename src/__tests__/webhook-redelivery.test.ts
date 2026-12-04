@@ -173,4 +173,15 @@ describe("sweepOnRegistered", () => {
     sweepOnRegistered({ ...cfg, githubWebhookSecret: null }, sweep);
     expect(sweep).not.toHaveBeenCalled();
   });
+
+  it("does not sweep in builddown mode, which has no App JWT", () => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    const sweep = vi.fn(async () => ({ scanned: 0, redelivered: 0, skipped: 0 }));
+    try {
+      sweepOnRegistered(cfg, sweep);
+      expect(sweep).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

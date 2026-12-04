@@ -13,6 +13,8 @@ import { testDb } from "./helpers/test-db.js";
 // shape so a thrown error still becomes a { category, message } pair. The lifecycle tests don't touch it.
 vi.mock("../workflow-sync.js", () => ({
   syncWorkflowTemplates: vi.fn(),
+  buildSyncBranchName: (prefix?: string | null) => `${prefix ? `${prefix}/` : ""}sync/ai-implement`,
+  WORKFLOW_SYNC_NOT_USED_MESSAGE: "not used with the BuildDown GitHub App",
   classifySyncError: (err: unknown) => ({
     category: "unknown",
     message: err instanceof Error ? err.message : String(err),
@@ -178,6 +180,23 @@ describe("a project's sync, as the setup checks read it", () => {
 });
 
 describe("runWorkflowSync executor", () => {
+  it("records the BuildDown App as not used and calls no sync in builddown mode", async () => {
+    seedMapping("ENG");
+    const { id } = queue.enqueueWorkflowSync("ENG");
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    try {
+      await queue.runWorkflowSync(id, CREDS);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    expect(workflowSync.syncWorkflowTemplates).not.toHaveBeenCalled();
+    expect(queue.getWorkflowSyncById(id)).toMatchObject({
+      status: "completed",
+      result: { status: "not-used", message: "not used with the BuildDown GitHub App", changedFiles: [], prNumber: null, prUrl: null },
+    });
+  });
+
   it("marks the job completed with the sync result on success", async () => {
     seedMapping("ENG");
     const { id } = queue.enqueueWorkflowSync("ENG");

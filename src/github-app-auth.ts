@@ -32,8 +32,12 @@ interface BuilddownInstallation {
   repositorySelection: "all" | "selected";
 }
 
-function usesBuilddown(): boolean {
-  return process.env.GITHUB_TOKEN_SOURCE === "builddown";
+/**
+ * Whether this orchestrator reaches GitHub through the BuildDown control plane rather than an App of
+ * its own (`GITHUB_TOKEN_SOURCE=builddown`). Own-App mode is every other value, including unset.
+ */
+export function isBuilddownGithubTokenSource(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return env.GITHUB_TOKEN_SOURCE === "builddown";
 }
 
 /** The BuildDown control-plane OIDC variables. All three are required together in builddown mode. */
@@ -275,7 +279,7 @@ async function resolveInstallationId(
 
 /** The App's installation on an owner. Own-App lookup returns null when absent; BuildDown mints and throws on absence. */
 export async function getAppInstallation(appId: string, privateKey: string, owner: string): Promise<AppInstallation | null> {
-  if (usesBuilddown()) {
+  if (isBuilddownGithubTokenSource()) {
     const data = await getBuilddownInstallation(owner);
     return { id: data.installationId, repository_selection: data.repositorySelection, permissions: data.installationPermissions };
   }
@@ -369,7 +373,7 @@ export async function getInstallation(
   privateKey: string,
   owner: string,
 ): Promise<InstallationDetails> {
-  if (usesBuilddown()) {
+  if (isBuilddownGithubTokenSource()) {
     const data = await getBuilddownInstallation(owner);
     return { token: data.token, expiresAt: Date.parse(data.expiresAt), installationId: data.installationId,
       repositorySelection: data.repositorySelection };
@@ -460,7 +464,7 @@ export async function getScopedInstallationToken(
   owner: string,
   options?: ScopedTokenOptions,
 ): Promise<ScopedInstallationToken> {
-  if (usesBuilddown()) checkBuilddownOwner(owner);
+  if (isBuilddownGithubTokenSource()) checkBuilddownOwner(owner);
   const cacheKey = scopedCacheKey(owner, options);
   const cached = scopedTokenCache.get(cacheKey);
   if (!options?.forceRefresh && cached && Date.now() < cached.staleAt) {
@@ -468,7 +472,7 @@ export async function getScopedInstallationToken(
       ...(cached.permissions ? { permissions: cached.permissions } : {}) };
   }
 
-  if (usesBuilddown()) {
+  if (isBuilddownGithubTokenSource()) {
     const data = await getBuilddownInstallation(owner, options);
     const result = { token: data.token, expiresAt: data.expiresAt, installationId: data.installationId, permissions: data.permissions };
     scopedTokenCache.set(cacheKey, { ...result, staleAt: Date.parse(data.expiresAt) - 5 * 60 * 1000 });
@@ -561,7 +565,7 @@ export async function listInstallationRepositoryNames(token: string): Promise<Se
  * Derived from the credentials the orchestrator already needs, so no extra config and zero new secrets.
  */
 export async function getAppSlug(appId: string, privateKey: string): Promise<string> {
-  if (usesBuilddown()) return builddownAppSlug ?? (await getBuilddownInstallation()).appSlug;
+  if (isBuilddownGithubTokenSource()) return builddownAppSlug ?? (await getBuilddownInstallation()).appSlug;
   if (cachedAppSlug) return cachedAppSlug;
 
   const app = await readAppIdentity(appId, privateKey);
@@ -626,6 +630,10 @@ export interface SourceTokenResult {
  * GitHub serves public resources to any installation token without the permissions a private one needs, at that installation's rate limit,
  * where a read with no token shares 60 an hour with every client behind the same address.
  * Only an App installed nowhere reads with no token. Logs which path was taken. Any other error is rethrown unchanged.
+ *
+ * In builddown mode the orchestrator has no App JWT to list installations with, so an owner the
+ * BuildDown installation does not cover is read with no token instead of falling back to
+ * `GET /app/installations`. A covered owner still uses its installation token.
  */
 export async function mintSourceTokenOrJwt(
   appId: string,
@@ -638,6 +646,10 @@ export async function mintSourceTokenOrJwt(
     return { token, authMode: "installation" };
   } catch (err) {
     if (!(err instanceof GitHubApiError && err.status === 404)) throw err;
+    if (isBuilddownGithubTokenSource()) {
+      console.log(`[deploy] BuildDown installation does not cover "${owner}". Reading its public repositories without a token (auth=public)`);
+      return { token: null, authMode: "public" };
+    }
   }
   const installedAccount = await firstInstallationAccount(appId, privateKey);
   if (installedAccount === null) {
@@ -661,7 +673,7 @@ export async function getInstallationToken(
   privateKey: string,
   owner: string,
 ): Promise<string> {
-  if (usesBuilddown()) checkBuilddownOwner(owner);
+  if (isBuilddownGithubTokenSource()) checkBuilddownOwner(owner);
   const cached = tokenCache.get(owner);
   if (cached && Date.now() < cached.expiresAt) {
     return cached.token;
@@ -675,7 +687,7 @@ export async function getInstallationId(
   privateKey: string,
   owner: string,
 ): Promise<number> {
-  if (usesBuilddown()) checkBuilddownOwner(owner);
+  if (isBuilddownGithubTokenSource()) checkBuilddownOwner(owner);
   const cached = tokenCache.get(owner);
   if (cached && Date.now() < cached.expiresAt) return cached.installationId;
   await refreshInstallationToken(appId, privateKey, owner);
