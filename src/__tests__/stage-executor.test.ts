@@ -631,6 +631,130 @@ describe("static attribution validation", () => {
     expect(result.attribution).toMatchObject({ agent: "claude", model: "claude-impl", profileId: "p-impl", limit: { kind: "max_turns", value: 7 } });
     expect(result.attribution?.usage).toBeNull();
   });
+
+  describe("Claude on OpenRouter stores no cost (AII-2228)", () => {
+    const withImpl = (agent: "claude" | "codex", provider: "anthropic" | "bedrock" | "openai" | "openrouter", authMode: ResolvedAgentSnapshotV1["profiles"]["implementation"]["authMode"]): ResolvedAgentSnapshotV1 => ({
+      ...snapshot,
+      stages: { ...snapshot.stages, implementation: { ...snapshot.stages.implementation, agent, provider } },
+      profiles: { ...snapshot.profiles, implementation: { ...snapshot.profiles.implementation, agent, provider, authMode } },
+    });
+    const priced: LLMResult = {
+      ...ok,
+      telemetry: { outcome: "success", numTurns: 3, durationMs: 42, costUsd: 0.25, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12, cacheCreationTokens: 6 },
+    };
+
+    beforeEach(() => resetJobAccounting());
+    afterEach(() => resetJobAccounting());
+
+    it("clears a Claude + OpenRouter cost in both the record and the returned telemetry, keeping every other field", async () => {
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("claude", "openrouter", "openrouter-api-key"),
+        auth: fakeAuth(), createClaude: () => fakeExec(priced) as never,
+      });
+      const result = await ex.invoke({ ...base, agentStage: "implementation" });
+      expect(result.attribution?.usage).toMatchObject({ costUsd: null, costStatus: "unavailable", tokensIn: 20, tokensOut: 4, availability: "complete" });
+      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable", tokensIn: 20, tokensOut: 4 });
+      expect(collectedInvocations()[0]).toMatchObject({ cacheReadTokens: 12, cacheCreationTokens: 6 });
+      expect(result.telemetry).toMatchObject({ costUsd: null, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12, cacheCreationTokens: 6, outcome: "success", numTurns: 3, durationMs: 42 });
+      // The executor's own object is not mutated.
+      expect(priced.telemetry?.costUsd).toBe(0.25);
+    });
+
+    it("keeps the reported cost for a Claude + Anthropic invocation", async () => {
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("claude", "anthropic", "anthropic-api-key"),
+        auth: fakeAuth(), createClaude: () => fakeExec(priced) as never,
+      });
+      const result = await ex.invoke({ ...base, agentStage: "implementation" });
+      expect(result.attribution?.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+      expect(result.telemetry?.costUsd).toBe(0.25);
+    });
+
+    it("keeps the reported cost for a Claude + Bedrock invocation", async () => {
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("claude", "bedrock", "bedrock"),
+        auth: fakeAuth(), createClaude: () => fakeExec(priced) as never,
+      });
+      const result = await ex.invoke({ ...base, agentStage: "implementation" });
+      expect(result.attribution?.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+      expect(result.telemetry?.costUsd).toBe(0.25);
+    });
+
+    it("keeps the metered cost for a Codex + OpenRouter invocation", async () => {
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("codex", "openrouter", "openrouter-api-key"),
+        auth: fakeAuth(), createCodex: () => fakeExec(priced),
+      });
+      const result = await ex.invoke({ ...base, agentStage: "implementation" });
+      expect(result.attribution?.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+      expect(result.telemetry?.costUsd).toBe(0.25);
+    });
+
+    it("clears a Claude + OpenRouter cost on a thrown error that carries telemetry", async () => {
+      const error = Object.assign(new Error("boom"), { telemetry: { ...priced.telemetry! } });
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("claude", "openrouter", "openrouter-api-key"),
+        auth: fakeAuth(), createClaude: () => fakeExec(error) as never,
+      });
+      const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+      expect(err).toBe(error);
+      expect(err.telemetry).toMatchObject({ costUsd: null, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12, outcome: "success" });
+      expect(err.attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable", tokensIn: 20, tokensOut: 4 });
+      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+      expect(collectedInvocations()[0]).toMatchObject({ cacheReadTokens: 12 });
+    });
+
+    it("uses the invocation's own selection for the cost rule before an account fallback changes providers", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const failure = { category: "auth" as const, code: "ACCOUNT_USAGE_LIMIT", stage: "implement", attempt: 1, retryable: false, message: "limit", evidence: { truncated: false } };
+      const fallback = { accountProfileId: "B", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-next" };
+      const primary = withImpl("claude", "openrouter", "openrouter-api-key");
+      const claude = { invoke: vi.fn(async () => ({ ...priced, failure })) };
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: primary, auth: fakeAuth(), accountFallbacks: { implementation: [fallback] }, createClaude: () => claude as never,
+      });
+      const params = { ...base, agentStage: "implementation" as const };
+      const first = await ex.invoke(params);
+      expect(first.attribution?.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+
+      const second = await ex.invoke(params);
+      expect(second.attribution).toMatchObject({ profileId: "B", agent: "claude", provider: "anthropic" });
+      expect(second.attribution?.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+      expect(second.telemetry?.costUsd).toBe(0.25);
+      expect(collectedInvocations()[1].attribution.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+    });
+
+    it("keeps null cost on a thrown failure that rotates providers, then reports the fallback's cost", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const failure = { category: "auth" as const, code: "ACCOUNT_USAGE_LIMIT", stage: "implement", attempt: 1, retryable: false, message: "limit", evidence: { truncated: false } };
+      const fallback = { accountProfileId: "B", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-next" };
+      const primary = withImpl("claude", "openrouter", "openrouter-api-key");
+      const error = Object.assign(new Error("boom"), { failure, telemetry: { ...priced.telemetry! } });
+      const claude = { invoke: vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(priced) };
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: primary, auth: fakeAuth(), accountFallbacks: { implementation: [fallback] }, createClaude: () => claude as never,
+      });
+      const params = { ...base, agentStage: "implementation" as const };
+
+      const err = await ex.invoke(params).catch((e) => e);
+      expect(err).toBe(error);
+      expect(err.failure?.accountFallback).toEqual({ stage: "implementation", from: "p-impl", to: "B" });
+      expect(err.telemetry).toMatchObject({ costUsd: null, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12 });
+      expect(err.attribution).toMatchObject({ profileId: "p-impl", provider: "openrouter" });
+      expect(err.attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable", tokensIn: 20, tokensOut: 4 });
+      expect(collectedInvocations()[0].attribution).toMatchObject({ profileId: "p-impl", provider: "openrouter" });
+      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+      expect(collectedInvocations()[0]).toMatchObject({ cacheReadTokens: 12 });
+
+      const second = await ex.invoke(params);
+      expect(second.attribution).toMatchObject({ profileId: "B", provider: "anthropic" });
+      expect(second.attribution?.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+      expect(second.telemetry?.costUsd).toBe(0.25);
+      expect(collectedInvocations()[1].attribution.usage).toMatchObject({ costUsd: 0.25, costStatus: "reported" });
+    });
+  });
 });
 
 describe("held profiles across stages", () => {

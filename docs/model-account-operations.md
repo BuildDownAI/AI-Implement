@@ -142,6 +142,8 @@ The endpoint is fixed in code; inherited endpoints and credentials cannot overri
 
 The model name passes through unchanged: use an OpenRouter model ID such as `anthropic/<model>`. Environment tests cover construction and stripping; a post-landing operator run against the pinned Claude Code version remains the integration proof.
 
+A Claude Code run on OpenRouter stores no cost. Claude Code reports its own session cost, which is not the OpenRouter price of the model, so the stage executor discards it for the `claude` + `openrouter` selection. The reports estimate the cost from the recorded tokens and the price table instead. This applies to the recorded attribution and to the returned or thrown telemetry alike; tokens, cache tokens and outcome are unchanged. Claude runs on Anthropic or Bedrock, and Codex runs, are unaffected.
+
 ### API keys and Codex stages
 
 An `openai-api-key` profile works for every Codex stage, including review and planning, which run `codex app-server`. The invocation env carries the key as `CODEX_API_KEY`. `codex exec` reads that variable directly. The app-server path has no `auth.json`, and its built-in `openai` provider does not read the variable, so the executor selects a provider named `openai_api_key` whose `env_key` is `CODEX_API_KEY` (`base_url` is `OPENAI_BASE_URL` when the invocation sets an allowed one, else `https://api.openai.com/v1`). The provider is chosen the same way in the view's `config.toml`, the argv and the thread request. `CODEX_API_KEY` stays in the shell-environment exclusion list, so the Codex process has the key and the commands the model runs do not. A run without `CODEX_API_KEY` in its env keeps the built-in provider.

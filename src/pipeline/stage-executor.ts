@@ -249,6 +249,13 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       if (!base) throw new AgentStageError("The stage selection cannot be attributed safely; refusing to run it");
       const attribute = (outcomeHint: InvocationAttributionV1["outcome"], telemetry?: RunTelemetry): InvocationAttributionV1 =>
         withOutcome(base, outcomeHint, telemetry);
+      // Claude Code reports its own `total_cost_usd`, which is not the OpenRouter price. A Claude run on
+      // OpenRouter stores no cost, on both the recorded attribution and the returned/carried telemetry, so
+      // reports estimate it from the tokens and the price table (AII-2228). The captured `selection` is used
+      // because `switchOnFailure` changes `effectiveAccounts` for the next call before attribution happens.
+      const claudeOnOpenRouter = selection.agent === "claude" && selection.provider === "openrouter";
+      const normalizeCost = (telemetry: RunTelemetry | undefined): RunTelemetry | undefined =>
+        claudeOnOpenRouter && telemetry ? { ...telemetry, costUsd: null } : telemetry;
 
       // Snapshot values always win; caller and repository model/timeout values are discarded.
       const call: InvokeParams = { ...params, model: selection.model, invocationTimeoutMs: selection.invocationTimeoutMs };
@@ -294,11 +301,12 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         } else {
           result = await getCodex(profileId, stage, implementationFullAccess).invoke(call);
         }
+        const telemetry = normalizeCost(result.telemetry);
         switchOnFailure(stage, result.failure);
-        const attribution = attribute(result.failure ? "error" : "success", result.telemetry);
-        recordInvocationOf(attribution, result.telemetry, result.attempts);
+        const attribution = attribute(result.failure ? "error" : "success", telemetry);
+        recordInvocationOf(attribution, telemetry, result.attempts);
         recordGenerationsOf(invocationId, result.openrouterCalls);
-        return withAttribution(result, attribution);
+        return withAttribution(telemetry === result.telemetry ? result : { ...result, telemetry }, attribution);
       } catch (err) {
         // A Codex executor that holds (child not terminated, auth sync or checkpoint uncertain) holds the
         // profile for every stage; the error itself propagates unchanged.
@@ -317,7 +325,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         }
         if (err instanceof Error || (typeof err === "object" && err !== null)) {
           if (reachedExecutor) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
-          const carried = (err as { telemetry?: RunTelemetry }).telemetry;
+          const carried = normalizeCost((err as { telemetry?: RunTelemetry }).telemetry);
+          if (carried && carried !== (err as { telemetry?: RunTelemetry }).telemetry) Object.assign(err, { telemetry: carried });
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
