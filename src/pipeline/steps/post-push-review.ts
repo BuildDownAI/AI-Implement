@@ -1792,6 +1792,7 @@ async function runSelectedInternalReviewers(params: {
         diff: params.diff,
         previousFindings: params.previousFindings,
         humanComments: params.humanComments,
+        pastLessons: params.context.data.pastLessons,
       });
       if (params.referenceRepoResults && params.referenceRepoResults.length > 0) {
         prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "post-push-review")}`;

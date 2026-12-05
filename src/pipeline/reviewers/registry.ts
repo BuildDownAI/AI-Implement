@@ -52,6 +52,8 @@ export interface ReviewerPromptInput {
   previousFindings: string;
   /** JSON-encoded PR comments from trusted people, or undefined when none were read. */
   humanComments?: string;
+  /** Guarded past lessons for context only, not acceptance criteria. */
+  pastLessons?: string;
 }
 
 /**
