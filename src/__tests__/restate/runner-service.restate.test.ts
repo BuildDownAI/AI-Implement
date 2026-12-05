@@ -735,6 +735,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       const runId = randomUUID();
       seedFinishedDispatch(runId);
       const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "runner-result-"));
+      const tools = createFakeOrchestratorTools();
+      tools.setAnswer({ content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ query: "Implement", count: 0, degraded: false, results: [] }) }] }) }] });
       const recording = fakeFetch({ "GET /runner/planning-context": noPlanningContext });
       for (const [name, value] of Object.entries({ ISSUE_ID: "i", ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
         GITHUB_DEFAULT_BRANCH: "main", GITHUB_OWNER: "acme", GITHUB_REPO: "app", GITHUB_TOKEN: "synthetic-token", RUN_TOKEN: "synthetic-result-token", RUN_PROGRESS_TOKEN: "synthetic-progress-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
@@ -748,7 +750,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
         const endpoint = await registerRunner(env, [implementationWorkflow(), createRunnerService({ runId, runAutonomous: options => runAutonomous({ ...options,
           workspaceDir, fetchImpl: recording.fetch, llmExecutor: makeExecutor(), runner,
           pipeline: { id: "result", steps: ["feedback-loop", "push"].map(id => ({ id, type: "custom", moduleId: id })) },
-        }) })]);
+        }) }), tools.service]);
         endpoints.push(endpoint);
         const result = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
         expect(result)
