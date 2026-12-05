@@ -47,6 +47,8 @@ export interface PipelineContextData {
   workspaceDir?: string;
   /** Autonomous runner: planning context fetched from the ticketing provider. */
   planningContext?: string;
+  /** Autonomous runner: guarded past-lessons block fetched from the knowledge graph. */
+  pastLessons?: string;
   /** Autonomous runner: fully rendered implementation prompt from WORKFLOW.md or fallback. */
   implementationPrompt?: string;
   /** Autonomous runner: existing PR number for gap-fill runs, "" if none. */
