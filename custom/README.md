@@ -121,7 +121,7 @@ These files belong to the public project. A private fork does not need them:
 | `CONTRIBUTING.md` | None. Text only. |
 | `legal/CCLA.md`, `legal/ICLA.md` | None. Text only. |
 | `SECURITY.md` | None. Text only. Names the upstream disclosure contact. |
-| `.github/workflows/cla.yml` | Runs on every PR in the fork and asks contributors to sign the upstream CLA against a `cla-signatures` branch the fork does not have. Remove it, or wait for the repository guard (AII-692). |
+| `.github/workflows/cla.yml` | Runs on a PR comment in the fork and asks contributors to sign the upstream CLA against a `cla-signatures` branch the fork does not have. Remove it, or wait for the repository guard (AII-692). |
 
 `.gitignore` cannot exclude them. It applies to untracked files only. A tracked file always takes part in a merge.
 
