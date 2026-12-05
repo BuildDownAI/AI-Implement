@@ -409,6 +409,7 @@ export const feedbackLoopStep: StepModule<FeedbackLoopInputs, FeedbackLoopOutput
         runStartHead,
         parentStepId,
         verifyEnabled,
+        pastLessons: context.data.pastLessons,
       },
       {
         implement: (args) =>
