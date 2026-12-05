@@ -1,6 +1,6 @@
 # AI-Implement
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License: BSL 1.1](https://img.shields.io/badge/License-BSL_1.1-blue.svg)](LICENSE)
 
 **Turn your backlog into pull requests.** Label a Linear issue `AI-Implement` — or set a Jira issue's `AI-Implement Status` to `Ready` — and a PR appears in the right repo a few minutes later.
 
@@ -466,4 +466,4 @@ PRs welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, and the 
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Business Source License 1.1 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Each version changes to the Apache License 2.0 four years after its release.
