@@ -153,6 +153,16 @@ describe("classifyLlmResult", () => {
   });
 
   const PATH_WARNING = 'WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: AbsolutePathBuf("/tmp/codex-sessions-Ha1OPV"))';
+
+  it("retries an app-server protocol error with PATH warning", () => {
+    const record = classifyLlmResult(llmResult({ exitCode: 1, stderr: `codex app-server transport: protocol_error\n${PATH_WARNING}` }), CTX);
+    expect(record).toMatchObject({ category: "transient", code: "CODEX_APP_SERVER_PROTOCOL_ERROR", retryable: true });
+  });
+
+  it("keeps usage-limit precedence over an app-server protocol error", () => {
+    const record = classifyLlmResult(llmResult({ exitCode: 1, stderr: "codex app-server transport: protocol_error: usage limit reached" }), CTX);
+    expect(record.code).toBe("ACCOUNT_USAGE_LIMIT");
+  });
   const CAPACITY_ERROR = "Selected model is at capacity. Please try a different model.";
 
   it.each([CAPACITY_ERROR, "Selected model is AT CAPACITY", "Please TRY A DIFFERENT MODEL"])(
