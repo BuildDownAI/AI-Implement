@@ -10,7 +10,8 @@ import { wrapWithPlanningGuard, assemblePlanningContext } from "../planning-cont
 import { makeContext } from "./helpers/builders.js";
 import { testDir } from "./helpers/test-dir.js";
 
-vi.mock("node:child_process", () => ({
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
   spawnSync: vi.fn().mockReturnValue({
     status: 0,
     stdout: Buffer.from(""),
@@ -25,6 +26,11 @@ vi.mock("../pipeline/steps/implement.js", () => ({
 vi.mock("../pipeline/steps/review.js", () => ({
   reviewStep: { run: vi.fn() },
   capDiff: (d: string) => d,
+}));
+
+vi.mock("../pipeline/steps/hooks.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../pipeline/steps/hooks.js")>()),
+  runHookScript: vi.fn(async () => ({ exitCode: 0, output: "" })),
 }));
 
 import { feedbackLoopStep, splitPlanningContext } from "../pipeline/steps/feedback-loop.js";
@@ -101,6 +107,17 @@ const REAL_SEPARATOR_CONTEXT = [
   "Some risks.",
 ].join("\n");
 
+const FALLBACK_BASE_PROMPT = "Implement the following issue.\n\nTitle: T\n\nDescription:\nD";
+
+const INSTALL_FAILURE_BLOCK = "\n\n## Dependency install failed\n\n`npm ci` failed in this workspace, so `node_modules` is missing or incomplete:\n\n```\nnpm ERR! could not resolve dependency\n```\n\nBuild, test, lint, and typecheck commands will not work until this is resolved.\nDo not treat their failure as a defect in the code you are asked to change. If the\ndependency problem is within the scope of this issue, fixing it is in scope. The\npipeline runs the install again after you finish. Otherwise work from source and\nsay so in your summary.";
+
+const VERIFY_HOOK_BLOCK = "\n\n## Verify hook\n\nAfter each pass the pipeline runs this repo's verify hook (build and checks) and sends you its output if it fails. You do not need to repeat full builds in a loop; you can still run a build when you want to.";
+
+const REVIEW_FEEDBACK_BLOCK = "\n\n## Reviewer Feedback\n\nYou previously attempted to implement ENG-1: T.\n\nReviewer issues:\n1. fix it\n\nReviewer feedback:\nnot done yet\n\nPlease address every listed issue and use the feedback for context.";
+
+const PAST_LESSONS_BLOCK = "<past_lessons>\nUse the schema before changing the query.\n</past_lessons>";
+const PAST_LESSONS_SUFFIX = `\n\n${PAST_LESSONS_BLOCK}\n\nIn your summary, name each past lesson that you used.`;
+
 // The loop writes cycle summaries and reviewer feedback under the workspace's ai-output/.
 let workspaceDir: string;
 
@@ -109,6 +126,122 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockImplementRun.mockResolvedValue(IMPLEMENT_SUCCESS);
   mockReviewRun.mockResolvedValue(REVIEW_APPROVED);
+});
+
+describe("feedbackLoopStep — past lessons (AII-2242)", () => {
+  const reporter = { report: vi.fn(async () => undefined) };
+
+  it("keeps both iteration prompts byte-identical when pastLessons is undefined", async () => {
+    mockReviewRun
+      .mockResolvedValueOnce(REVIEW_REJECTED)
+      .mockResolvedValueOnce(REVIEW_APPROVED);
+
+    await feedbackLoopStep.run(
+      makeContext(),
+      { workspaceDir, issueTitle: "T", issueDescription: "D", maxIterations: 2 },
+      reporter,
+    );
+
+    expect(mockImplementRun).toHaveBeenCalledTimes(2);
+    expect(mockImplementRun.mock.calls[0][1].prompt).toBe(FALLBACK_BASE_PROMPT);
+    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(FALLBACK_BASE_PROMPT + REVIEW_FEEDBACK_BLOCK);
+    expect(mockImplementRun.mock.calls[0][1].prompt).not.toContain("<past_lessons>");
+    expect(mockImplementRun.mock.calls[1][1].prompt).not.toContain("<past_lessons>");
+  });
+
+  it("keeps an explicit implementationPrompt and the install notice byte-identical when pastLessons is undefined", async () => {
+    mockReviewRun
+      .mockResolvedValueOnce(REVIEW_REJECTED)
+      .mockResolvedValueOnce(REVIEW_APPROVED);
+
+    await feedbackLoopStep.run(
+      makeContext(),
+      {
+        workspaceDir,
+        issueTitle: "T",
+        issueDescription: "D",
+        implementationPrompt: "Follow WORKFLOW.md instructions",
+        installFailed: true,
+        installMethod: "npm ci",
+        installError: "npm ERR! could not resolve dependency",
+        maxIterations: 2,
+      },
+      reporter,
+    );
+
+    expect(mockImplementRun).toHaveBeenCalledTimes(2);
+    expect(mockImplementRun.mock.calls[0][1].prompt).toBe("Follow WORKFLOW.md instructions" + INSTALL_FAILURE_BLOCK);
+    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(
+      "Follow WORKFLOW.md instructions" + INSTALL_FAILURE_BLOCK + REVIEW_FEEDBACK_BLOCK,
+    );
+  });
+
+  it("keeps the verify notice byte-identical when pastLessons is undefined", async () => {
+    mockReviewRun
+      .mockResolvedValueOnce(REVIEW_REJECTED)
+      .mockResolvedValueOnce(REVIEW_APPROVED);
+
+    await feedbackLoopStep.run(
+      makeContext(),
+      { workspaceDir, issueTitle: "T", issueDescription: "D", verifyScriptPath: "verify.sh", maxIterations: 2 },
+      reporter,
+    );
+
+    expect(mockImplementRun).toHaveBeenCalledTimes(2);
+    expect(mockImplementRun.mock.calls[0][1].prompt).toBe(FALLBACK_BASE_PROMPT + VERIFY_HOOK_BLOCK);
+    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(
+      FALLBACK_BASE_PROMPT + VERIFY_HOOK_BLOCK + REVIEW_FEEDBACK_BLOCK,
+    );
+  });
+
+  it("appends the guarded block and summary instruction after the install notice on iteration 1 only", async () => {
+    mockReviewRun
+      .mockResolvedValueOnce(REVIEW_REJECTED)
+      .mockResolvedValueOnce(REVIEW_APPROVED);
+
+    await feedbackLoopStep.run(
+      makeContext({ pastLessons: PAST_LESSONS_BLOCK }),
+      {
+        workspaceDir,
+        issueTitle: "T",
+        issueDescription: "D",
+        implementationPrompt: "Follow WORKFLOW.md instructions",
+        installFailed: true,
+        installMethod: "npm ci",
+        installError: "npm ERR! could not resolve dependency",
+        maxIterations: 2,
+      },
+      reporter,
+    );
+
+    const firstPrompt = mockImplementRun.mock.calls[0][1].prompt as string;
+    const secondPrompt = mockImplementRun.mock.calls[1][1].prompt as string;
+
+    expect(firstPrompt).toBe("Follow WORKFLOW.md instructions" + INSTALL_FAILURE_BLOCK + PAST_LESSONS_SUFFIX);
+    expect(firstPrompt.endsWith(PAST_LESSONS_SUFFIX)).toBe(true);
+    expect(firstPrompt.indexOf(INSTALL_FAILURE_BLOCK)).toBeLessThan(firstPrompt.indexOf(PAST_LESSONS_BLOCK));
+    expect(secondPrompt).not.toContain("<past_lessons>");
+    expect(secondPrompt).not.toContain("In your summary, name each past lesson that you used.");
+  });
+
+  it("puts the past lessons after the verify notice on iteration 1 only", async () => {
+    mockReviewRun
+      .mockResolvedValueOnce(REVIEW_REJECTED)
+      .mockResolvedValueOnce(REVIEW_APPROVED);
+
+    await feedbackLoopStep.run(
+      makeContext({ pastLessons: PAST_LESSONS_BLOCK }),
+      { workspaceDir, issueTitle: "T", issueDescription: "D", verifyScriptPath: "verify.sh", maxIterations: 2 },
+      reporter,
+    );
+
+    const firstPrompt = mockImplementRun.mock.calls[0][1].prompt as string;
+    const secondPrompt = mockImplementRun.mock.calls[1][1].prompt as string;
+
+    expect(firstPrompt).toBe(FALLBACK_BASE_PROMPT + VERIFY_HOOK_BLOCK + PAST_LESSONS_SUFFIX);
+    expect(firstPrompt.indexOf(VERIFY_HOOK_BLOCK)).toBeLessThan(firstPrompt.indexOf(PAST_LESSONS_BLOCK));
+    expect(secondPrompt).not.toContain("<past_lessons>");
+  });
 });
 
 describe("splitPlanningContext", () => {

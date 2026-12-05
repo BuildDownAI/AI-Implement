@@ -142,6 +142,8 @@ The YAML declares only three things per step: `id`, `type`, and an optional `mod
 
 Adding a step therefore means two edits, not one: the YAML entry and the `applyWiring` case.
 
+The feedback loop is a deliberate exception for one input: it reads `pastLessons` from `context.data` rather than from its declared inputs, and appends that block to the implement prompt of iteration 1 only. `pastLessons` is a run-scoped value the runner fetches once, not step configuration, so it is not wired in `applyWiring`; later iterations omit it because a fix pass works from the reviewer feedback and the block would make each pass larger.
+
 ## Steps are coupled by step id
 
 Steps communicate through `context.getOutputs("<step id>")`. The ids in that call are string literals scattered across `applyWiring` and the step modules — `clone` supplies `workspaceDir` and `githubToken` to nearly everything, `install` supplies `packageManager`, `repoModels`, and `installFailed`/`installError` (set when the dependency install itself failed, without failing the step), `feedback-loop` supplies `approved` and the termination reason, `push` supplies `prNumber` and `branchPushed`. `install-retry` reads `install`'s `packageManager` and `installFailed` outputs to decide whether to run and what to reinstall, but is skipped by default and downstream steps still read config (`repoModels`, `reviewProviders`, etc.) from the `install` step id, not `install-retry`.

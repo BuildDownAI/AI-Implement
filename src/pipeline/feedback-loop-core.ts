@@ -154,6 +154,7 @@ function buildImplementPrompt(
   installError?: string,
   verifyFailure?: string,
   verifyHookConfigured?: boolean,
+  pastLessons?: string,
 ): string {
   const basePrompt =
     implementationPrompt && implementationPrompt.trim()
@@ -183,6 +184,10 @@ function buildImplementPrompt(
         ? `\n\nReviewer issues:\n${reviewIssues.map((issue, index) => `${index + 1}. ${issue}`).join("\n")}`
         : "";
     prompt += `\n\n## Reviewer Feedback\n\nYou previously attempted to implement ${issueIdentifier}: ${issueTitle}.${issueBlock}\n\nReviewer feedback:\n${reviewFeedback ?? "(none)"}\n\nPlease address every listed issue and use the feedback for context.`;
+  }
+
+  if (pastLessons) {
+    prompt += `\n\n${pastLessons}\n\nIn your summary, name each past lesson that you used.`;
   }
 
   return prompt;
@@ -251,6 +256,8 @@ export interface FeedbackLoopCoreParams {
   /** True when a `verify` hook is configured and the first install succeeded: the hook runs after
    *  every implement pass that ends normally, before that pass's review (`effects.runVerifyHook`). */
   verifyEnabled?: boolean;
+  /** Guarded past-lessons block for this run. Only the first implement prompt of the run gets it. */
+  pastLessons?: string;
 }
 
 export async function runFeedbackLoop(
@@ -307,6 +314,7 @@ export async function runFeedbackLoop(
       params.installError,
       verifyFailure,
       verifyEnabled,
+      iteration === 1 ? params.pastLessons : undefined,
     );
 
     // --- implement sub-step (stage-level retry on a transient failure, BAC-27134) ---
