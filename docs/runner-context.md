@@ -192,7 +192,7 @@ Each entry is exactly three lines. Line breaks inside a title or snippet become 
 | the issue title is empty, equals the issue identifier, or equals the issue id | no |
 | any other implementation or gap-fill run with `options.callTool` | yes, one time |
 
-**Storage.** The guarded block lands on the pipeline context as `pastLessons`, beside `planningContext`, and stays there for the run. It is not a step input, so it is not reported to the orchestrator with each step. No prompt reads it yet; the implement prompt is where a later change consumes it.
+**Storage.** The guarded block lands on the pipeline context as `pastLessons`, beside `planningContext`, and stays there for the run. It is not a step input, so it is not reported to the orchestrator with each step. The first implement prompt of iteration 1 and the built-in post-push code-review prompt consume it; later implement iterations and the in-loop review do not.
 
 **Limits.** The text comes from tracker comments of each project in the orchestrator's scope, so a project can see another project's merged learnings. The guard text is the only control: the content is never executed, and the type filter, the entry cap and the tag stripping only bound what reaches the prompt. A failed or slow call does not fail or slow the run past the tool-call timeout; the helper resolves `undefined` and the run proceeds without the block. A `degraded: true` answer is used as it is.
 
