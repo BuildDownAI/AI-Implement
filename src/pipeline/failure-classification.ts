@@ -137,6 +137,12 @@ export const PROVIDER_SIGNATURES: SignatureRow[] = [
     code: "PROVIDER_CONFIG",
     test: /not_found_error|invalid_request_error|unknown model/i,
   },
+  // Specific provider signatures in the app-server detail must win.
+  {
+    category: "transient",
+    code: "CODEX_APP_SERVER_PROTOCOL_ERROR",
+    test: /codex app-server transport: protocol_error/i,
+  },
 ];
 
 /** Provider codes permitted for exit-zero terminal error matching. */

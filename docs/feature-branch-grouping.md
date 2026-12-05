@@ -327,7 +327,7 @@ require a person to check the tracker); no new table is used. Tracker enumeratio
 must finish successfully before filing, so an unreadable page cannot reset the cap.
 
 An incomplete roll-up review with a nonempty list of failed reviewers, all classified
-`transient` (for example `PROVIDER_OVERLOADED`), queues one retry for the same head.
+`transient` (for example `PROVIDER_OVERLOADED` or `CODEX_APP_SERVER_PROTOCOL_ERROR`), queues one retry for the same head.
 `ROLLUP_REVIEW_RETRY_LIMIT = 1` caps retries per repository/PR/head across every queue
 state. Non-transient or unclassified failures and a second incomplete result get no
 retry. The initial queue key is unchanged; attempt 1 has a distinct hashed negative

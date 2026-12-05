@@ -17,7 +17,7 @@ import {
   reviewContractFindingGates,
 } from "../pipeline/review-ledger.js";
 
-import { inlineCommentBody } from "../pipeline/review-inline-comments.js";
+import { AI_IMPLEMENT_INLINE_FINDING_TRAILER, inlineCommentBody } from "../pipeline/review-inline-comments.js";
 
 describe("isAiImplementComment", () => {
   const body = inlineCommentBody({ severity: "medium", body: "Add a null check." });
@@ -2186,6 +2186,129 @@ describe("collectExternalReviewFindingsFromGh review process options (AII-1181)"
     expect(classifyReviewIssueComment(comment)).toBeNull();
     const withExtra = { process: resolveReviewProcess("ai-implement"), extraAuthors: ["topia-ai-implement-bot[bot]"] };
     expect(classifyReviewIssueComment(comment, withExtra)?.findings.length).toBeGreaterThan(0);
+  });
+});
+
+describe("collectExternalReviewFindingsFromGh skips the run's own inline finding thread (AII-2236)", () => {
+  const trailer = AI_IMPLEMENT_INLINE_FINDING_TRAILER;
+  const findingBody = (text = "Add a null check.") => `**[medium]** **${text}**\n\n${trailer}`;
+  const baseOptions = { process: resolveReviewProcess(null), extraAuthors: [] as string[] };
+
+  function spawnWithThread(thread: {
+    origin?: { body: string; login: string };
+    latest: { body: string; login: string };
+  }): GhSpawn {
+    return (args) => {
+      if (isPullReviewsRequest(args)) return { exitCode: 0, stdout: "[]" };
+      if (isIssueCommentsRequest(args)) return { exitCode: 0, stdout: "[]" };
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [{
+                    isResolved: false,
+                    isOutdated: false,
+                    path: "src/x.ts",
+                    line: 1,
+                    ...(thread.origin
+                      ? { originatingComment: { nodes: [{ body: thread.origin.body, author: { login: thread.origin.login } }] } }
+                      : {}),
+                    comments: { nodes: [{ body: thread.latest.body, url: "https://example.com/t", author: { login: thread.latest.login } }] },
+                  }],
+                },
+              },
+            },
+          },
+        }),
+      };
+    };
+  }
+
+  it.each(["ai-implement[bot]", "ai-implement"])(
+    "skips a one-comment thread the own bot started with the trailer (ownLogin %s)",
+    (ownLogin) => {
+      const body = findingBody();
+      const spawn = spawnWithThread({
+        origin: { body, login: "ai-implement" },
+        latest: { body, login: "ai-implement" },
+      });
+      expect(collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin }).findings).toEqual([]);
+    },
+  );
+
+  it.each(["AI-Implement[Bot]", "AI-Implement"])(
+    "normalizes letter case between the own login and both thread authors (author %s)",
+    (authorLogin) => {
+      const body = findingBody();
+      const spawn = spawnWithThread({
+        origin: { body, login: authorLogin },
+        latest: { body, login: authorLogin },
+      });
+      expect(collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin: "ai-implement" }).findings)
+        .toEqual([]);
+    },
+  );
+
+  it("keeps the thread as a finding when ownLogin is not set", () => {
+    const body = findingBody();
+    const spawn = spawnWithThread({
+      origin: { body, login: "ai-implement" },
+      latest: { body, login: "ai-implement" },
+    });
+    expect(collectExternalReviewFindingsFromGh(spawn, "42", baseOptions).findings).toEqual([
+      expect.objectContaining({ source: "github-review-thread", severity: "medium", body: body.trim() }),
+    ]);
+  });
+
+  it("keeps the thread as a finding when the first author is not the own bot", () => {
+    const body = findingBody();
+    const spawn = spawnWithThread({
+      origin: { body, login: "reviewer" },
+      latest: { body, login: "ai-implement" },
+    });
+    expect(collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin: "ai-implement[bot]" }).findings)
+      .toHaveLength(1);
+  });
+
+  it("keeps an own-bot origin without the trailer as a finding", () => {
+    const spawn = spawnWithThread({
+      origin: { body: "**[medium]** **Add a null check.**", login: "ai-implement" },
+      latest: { body: "**[medium]** **Add a null check.**", login: "ai-implement" },
+    });
+    expect(collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin: "ai-implement[bot]" }).findings)
+      .toHaveLength(1);
+  });
+
+  it("does not let an own-bot trailer reply hide a thread a different author started", () => {
+    const spawn = spawnWithThread({
+      origin: { body: "Please investigate the null path.", login: "reviewer" },
+      latest: { body: findingBody(), login: "ai-implement" },
+    });
+    const result = collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin: "ai-implement[bot]" });
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]!.source).toBe("github-review-thread");
+  });
+
+  it("keeps a different author's reply on a thread the own bot started with the trailer", () => {
+    const spawn = spawnWithThread({
+      origin: { body: findingBody(), login: "ai-implement" },
+      latest: { body: "This still breaks when the input is empty.", login: "a-human" },
+    });
+    const result = collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin: "ai-implement[bot]" });
+    expect(result.findings).toEqual([
+      expect.objectContaining({ source: "github-review-thread", severity: "medium", body: "This still breaks when the input is empty." }),
+    ]);
+  });
+
+  it("never skips a thread with no originatingComment node", () => {
+    const spawn = spawnWithThread({
+      latest: { body: findingBody(), login: "ai-implement" },
+    });
+    expect(collectExternalReviewFindingsFromGh(spawn, "42", { ...baseOptions, ownLogin: "ai-implement[bot]" }).findings)
+      .toHaveLength(1);
   });
 });
 
