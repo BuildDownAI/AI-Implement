@@ -2331,6 +2331,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         : collectExternalReviewFindingsFromGh(ghSpawn, prNumber, {
             process: reviewProcess,
             extraAuthors: trustedReviewAuthors,
+            ...(ownLogin ? { ownLogin } : {}),
             ...(reviewProcess.id === "ai-implement" && externalReviewState === "completed"
               ? { requireCurrentReview: true, reviewWindow: "reviewWindow" in externalReviewResult ? externalReviewResult.reviewWindow : undefined } : {}),
             ...(externalReviewResult.headSha && reviewProcess.id !== "ai-implement" ? { headSha: externalReviewResult.headSha } : {}),

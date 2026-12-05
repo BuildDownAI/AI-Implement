@@ -65,6 +65,8 @@ export interface ReviewLedgerOptions {
   reviewWindow?: { startedAt: string; completedAt: string };
   /** A successful `issues/{pr}/comments` read the caller already made; when set, the readers reuse it instead of fetching again. */
   issueComments?: GhResult;
+  /** The login the run posts with. When set, a thread this login started with the inline-finding trailer is not an external finding. */
+  ownLogin?: string;
 }
 
 const DEFAULT_REVIEW_LEDGER_OPTIONS: ReviewLedgerOptions = { process: resolveReviewProcess(null), extraAuthors: [] };
@@ -961,7 +963,20 @@ function collectReviewThreadFindings(
     // Codex severity belongs to the originating finding, even after a human reply.
     // Keep the latest-comment behavior for all other processes.
     const originNodes = isRecord(thread.originatingComment) ? thread.originatingComment.nodes : undefined;
-    const origin = Array.isArray(originNodes) ? originNodes[0] : comments?.[0];
+    // The run's own inline findings come back as open threads on the new head. Skip only a
+    // thread this run started with the trailer AND whose latest comment is still the run's
+    // own, so a human reply on it still gates. The originating node is required: `comments`
+    // is `last: 1`, so falling back to it would test the latest comment, not the first.
+    const originatingComment = Array.isArray(originNodes) ? originNodes[0] : undefined;
+    const origin = Array.isArray(originNodes) ? originatingComment : comments?.[0];
+    if (options.ownLogin && isRecord(originatingComment) && typeof originatingComment.body === "string"
+      && isRecord(originatingComment.author) && typeof originatingComment.author.login === "string"
+      && isRecord(latestComment.author) && typeof latestComment.author.login === "string"
+      && originatingComment.body.trim().endsWith(AI_IMPLEMENT_INLINE_FINDING_TRAILER)
+      && normalizeReviewerLogin(originatingComment.author.login) === normalizeReviewerLogin(options.ownLogin)
+      && normalizeReviewerLogin(latestComment.author.login) === normalizeReviewerLogin(options.ownLogin)) {
+      continue;
+    }
     const findingComment = options.process.id === "codex-code-review"
       && isRecord(origin) && isRecord(origin.author)
       && typeof origin.author.login === "string"
