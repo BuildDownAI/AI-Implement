@@ -1,6 +1,7 @@
 name: CLA Assistant
 
-# Blocks merge until a first-time contributor signs the Individual CLA.
+# Asks a first-time contributor to sign the Individual CLA. A maintainer starts
+# the check with the comment `recheck` on the pull request.
 # Signatures are stored in this repository (branch: cla-signatures) rather than
 # in a third-party service — the cleaner position for a company that will be
 # diligenced later.
@@ -12,8 +13,6 @@ name: CLA Assistant
 on:
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [opened, closed, synchronize]
 
 permissions:
   actions: write
@@ -28,8 +27,7 @@ jobs:
       - name: CLA Assistant
         if: >
           (github.event.comment.body == 'recheck' ||
-           github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA') ||
-          github.event_name == 'pull_request_target'
+           github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')
         uses: contributor-assistant/github-action@v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
