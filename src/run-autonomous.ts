@@ -229,6 +229,11 @@ type RunAutopsyPasses = StatsPass[];
 export interface RunAutonomousOptions {
   /** Serve-mode terminal delivery; absent callers retain HTTP callbacks. */
   resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
+  /**
+   * Serve-mode tool request (AII-2240). The runner service supplies this; no code in
+   * `runAutonomous` reads it yet, and the pipeline reader follows in AII-2241.
+   */
+  callTool?: RunnerCallTool;
   workspaceDir?: string;
   reporter?: StepReporter;
   llmExecutor?: LLMExecutor;
@@ -245,6 +250,9 @@ export interface RunAutonomousOptions {
    *  fake here instead of exercising the real `ActivityReporter` transport. */
   activityReporting?: RunnerActivityReporting;
 }
+
+export interface RunnerToolAnswer { content: { type: string; text: string }[]; isError?: boolean }
+export type RunnerCallTool = (name: string, args: Record<string, unknown>) => Promise<RunnerToolAnswer>;
 
 /** Last pass carrying a valid attribution; projected through `sanitizeAttribution` so no consumer sees a raw claim. */
 function passAttribution(passes: unknown): InvocationAttributionV1 | undefined {
