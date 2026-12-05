@@ -2711,6 +2711,83 @@ describe("postPushReviewStep", () => {
     expect(submittedReview(ghSpawn)).toContain("the AI service was not available");
     expect(ghComments.every((c) => !c.includes("did not approve"))).toBe(true);
   });
+  it("retries the reviewer once on a transient failure and uses the second verdict (app-server protocol error)", async () => {
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stdout: "",
+        stderr: "codex app-server transport: protocol_error: response with an unknown id",
+        exitCode: 1,
+        tokensUsed: 0,
+      })
+      .mockResolvedValue(
+        structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] }),
+      );
+
+    const out = await runReview(
+      makeCtx(invoke),
+      {
+        prNumber: "42",
+        workspaceDir,
+        maxIterations: 2,
+        reviewProviders: [],
+        ghSpawn,
+        gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+        sleep: async () => {},
+      },
+      { report: vi.fn(async () => undefined) },
+    );
+
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+    // Gap-analysis retries once, then code-review succeeds; neither enters the fix loop.
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+  it("retains protocol detail after the reviewer exhausts its retries", async () => {
+    const ghComments: string[] = [];
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      if (args[0] === "pr" && args[1] === "comment") {
+        ghComments.push(args[args.indexOf("--body") + 1]);
+        return { stdout: "", exitCode: 0 };
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi.fn(async () => ({
+      stdout: "",
+      stderr: "codex app-server transport: protocol_error: response with an unknown id",
+      exitCode: 1,
+      tokensUsed: 0,
+    }));
+
+    const out = await runReview(
+      makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 1 } }),
+      {
+        prNumber: "42",
+        workspaceDir,
+        maxIterations: 2,
+        reviewProviders: [],
+        ghSpawn,
+        gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+        sleep: async () => {},
+      },
+      { report: vi.fn(async () => undefined) },
+    );
+
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("provider_unavailable");
+    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", stage: "post-push-review" }));
+    // 1 initial + 1 retry (stageRetries=1), then exhausted.
+    expect(invoke).toHaveBeenCalledTimes(4);
+    expect(ghComments.some((c) => c.includes(REVIEW_LINK) && c.includes("The second review is not complete"))).toBe(true);
+    expect(submittedReview(ghSpawn)).toContain("the AI service was not available");
+    expect(submittedReview(ghSpawn)).toContain("protocol_error: response with an unknown id");
+    expect(ghComments.every((c) => !c.includes("did not approve"))).toBe(true);
+  });
   it("carries the prior iteration's blockers and fix-revision count forward when the provider is unavailable on iteration >= 2 (BAC-27134)", async () => {
     const ghComments: string[] = [];
     const ghSpawn = vi.fn((args: string[]) => {

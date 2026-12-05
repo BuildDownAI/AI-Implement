@@ -531,6 +531,30 @@ describe("planning protocol driver", () => {
     expect(out.result.telemetry?.tokensOut).toBeNull();
   });
 
+
+  it("includes bounded and redacted JSON-RPC error details", async () => {
+    const server = new FakeServer((m, s) => {
+      if (m.method === "initialize") s.send({ id: m.id, error: { code: -1, message: "nope SECRETVALUE1 " + "x".repeat(PLANNING_LIMITS.errorChars) } });
+    });
+    const out = await drive(server, (t) => t.split("SECRETVALUE1").join("[redacted]"));
+    const prefix = "codex app-server transport: protocol_error: ";
+    expect(out.result.stderr?.startsWith(prefix)).toBe(true);
+    expect(out.result.stderr).toContain("-1");
+    expect(out.result.stderr).toContain("nope [redacted]");
+    expect(out.result.stderr).not.toContain("SECRETVALUE1");
+    expect(out.result.stderr?.length).toBeLessThanOrEqual(prefix.length + PLANNING_LIMITS.errorChars);
+  });
+
+  it.each([
+    [{ error: {} }, "error has no readable message"],
+    [{ result: null }, "response result is not an object"],
+  ])("explains unreadable responses %j", async (response, detail) => {
+    const server = new FakeServer((m, s) => {
+      if (m.method === "initialize") s.send({ id: m.id, ...response });
+    });
+    expect((await drive(server)).result.stderr).toContain(detail);
+  });
+
   it("fails on a JSON-RPC error response", async () => {
     const server = new FakeServer((m, s) => {
       if (m.method === "initialize") s.send({ id: m.id, error: { code: -1, message: "nope" } });

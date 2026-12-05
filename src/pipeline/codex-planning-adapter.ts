@@ -409,7 +409,7 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
     try {
       ctx = makeContext(input.workspaceDir, input.forbiddenRoots);
     } catch {
-      resolveRun(failure("protocol_error", false, null, input));
+      resolveRun(failure("protocol_error", false, null, input, "workspace path not readable"));
       return;
     }
 
@@ -482,9 +482,16 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
 
     const onResponse = (id: unknown, msg: Record<string, unknown>): void => {
       const kind = typeof id === "number" ? pending.get(id) : undefined;
-      if (!kind) return fail("protocol_error");
+      if (!kind) return fail("protocol_error", false, "response with an unknown id");
       pending.delete(id as number);
-      if (msg.error !== undefined || !isRecord(msg.result)) return fail("protocol_error");
+      if (msg.error !== undefined) {
+        const err = msg.error;
+        const detail = isRecord(err) && typeof err.code === "number" && typeof err.message === "string"
+          ? `${err.code}: ${err.message}`
+          : "error has no readable message";
+        return fail("protocol_error", false, detail);
+      }
+      if (!isRecord(msg.result)) return fail("protocol_error", false, "response result is not an object");
       if (kind === "initialize") {
         initialized = true;
         send({ method: "initialized" });
@@ -514,13 +521,13 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
         });
       } else if (kind === "thread") {
         const thread = msg.result.thread;
-        if (!isRecord(thread) || typeof thread.id !== "string" || thread.id.length > 200) return fail("protocol_error");
-        if (input.resumeThreadId && thread.id !== input.resumeThreadId) return fail("protocol_error");
+        if (!isRecord(thread) || typeof thread.id !== "string" || thread.id.length > 200) return fail("protocol_error", false, "thread response has an invalid id");
+        if (input.resumeThreadId && thread.id !== input.resumeThreadId) return fail("protocol_error", false, "resumed thread id differs");
         threadId = thread.id;
         startTurn();
       } else {
         const turn = msg.result.turn;
-        if (!isRecord(turn) || typeof turn.id !== "string" || turn.id.length === 0 || turn.id.length > 200) return fail("protocol_error");
+        if (!isRecord(turn) || typeof turn.id !== "string" || turn.id.length === 0 || turn.id.length > 200) return fail("protocol_error", false, "turn response has an invalid id");
         turnId = turn.id;
         for (const replay of deferred.splice(0)) {
           if (done) return;
@@ -536,16 +543,16 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
      */
     const bindActive = (turnIdOf: unknown, params: Record<string, unknown>, again: () => void): boolean => {
       if (!initialized || threadId === null || params.threadId !== threadId) {
-        fail("protocol_error", true);
+        fail("protocol_error", true, "event before thread acknowledgement or for a different thread");
         return false;
       }
       if (turnId === null) {
-        if (deferred.length >= MAX_DEFERRED) fail("protocol_error", true);
+        if (deferred.length >= MAX_DEFERRED) fail("protocol_error", true, "too many deferred events");
         else deferred.push(again);
         return false;
       }
       if (typeof turnIdOf !== "string" || turnIdOf !== turnId) {
-        fail("protocol_error", true);
+        fail("protocol_error", true, "event for a different turn");
         return false;
       }
       return true;
@@ -564,7 +571,7 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
         if (turnId === null) {
           if (deferred.length >= MAX_DEFERRED) {
             deny(id);
-            return fail("protocol_error", true);
+            return fail("protocol_error", true, "too many deferred tool requests");
           }
           deferred.push(() => onServerRequest(id, method, params));
           return;
@@ -627,7 +634,8 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
         if (sawHttp401 || hasHttp401(turn.error)) tokenExpired = true;
         return fail("turn_failed", false, err);
       }
-      return fail(status === "interrupted" ? "turn_interrupted" : "protocol_error");
+      if (status === "interrupted") return fail("turn_interrupted");
+      return fail("protocol_error", false, "turn status not known");
     };
 
     const success = (): CodexTransportResult => {
