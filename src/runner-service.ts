@@ -22,7 +22,8 @@ import { z } from "zod";
 import { setInvocationListener } from "./pipeline/job-accounting.js";
 import { RestateStepReporter } from "./pipeline/reporter.js";
 import type { Step, InvocationRecordV1 } from "./pipeline/types.js";
-import { runAutonomous, type RunAutonomousResult } from "./run-autonomous.js";
+import { serviceCaller } from "./mcp-identity.js";
+import { runAutonomous, type RunAutonomousResult, type RunnerToolAnswer } from "./run-autonomous.js";
 
 /** The run id is the dispatch id, set by the launch (AII-2048). */
 export const RUNNER_ID_ENV = "AI_IMPLEMENT_RUNNER_ID";
@@ -45,6 +46,17 @@ export const RUNNER_SERVICE_ABORT_TIMEOUT_MS = 8 * 60 * 60 * 1000;
 /** A dead runner must end the workflow; unbounded retries would never let it end (AII-2033 T2). */
 export const RUNNER_SERVICE_RETRY_POLICY = { maxAttempts: 3, onMaxAttempts: "kill" } as const;
 
+/** The only orchestrator tool the runner may ask for. The pipeline asks the flight; the handler calls Restate. */
+export const RUNNER_TOOL_ALLOWLIST: readonly string[] = ["kg_hybrid_search"];
+/** A tool call longer than this is answered with the error result; the Restate timer is the durable bound. */
+export const RUNNER_TOOL_TIMEOUT_MS = 20_000;
+/** Local backstop after the Restate timer, because that timer cannot run while the server is down. */
+export const RUNNER_TOOL_LOCAL_GRACE_MS = 10_000;
+export const RUNNER_TOOL_ERROR_ANSWER: RunnerToolAnswer = {
+  isError: true,
+  content: [{ type: "text", text: "The knowledge graph did not answer." }],
+};
+
 /** The `run` input. It holds no token or secret: model keys stay in `/runner/model-auth/*`, GitHub tokens in nonce vending. */
 export const runnerRunInputSchema = z.object({ workflowKey: z.string().min(1) }).strict();
 export type RunnerRunInput = z.infer<typeof runnerRunInputSchema>;
@@ -52,6 +64,7 @@ export type RunnerRunInput = z.infer<typeof runnerRunInputSchema>;
 export type RunnerEvent =
   | { kind: "step"; step: Step }
   | { kind: "invocation"; record: InvocationRecordV1 }
+  | { kind: "tool"; name: string; args: Record<string, unknown> }
   | { kind: "result"; result: import("./runner-callback.js").RunnerResultBody }
   | { kind: "settled" }
   | { kind: "failed"; message: string };
@@ -71,6 +84,8 @@ export interface RunnerServiceDeps {
   retryInitialIntervalMs?: number;
   inactivityTimeoutMs?: number;
   abortTimeoutMs?: number;
+  toolTimeoutMs?: number;
+  toolLocalGraceMs?: number;
   /** Test seam for the event payload scrubber; production reads `process.env`. */
   env?: NodeJS.ProcessEnv;
   onPipelineActivity?: (active: boolean) => void;
@@ -134,6 +149,7 @@ function redactRunnerPayload<T>(value: T, env: NodeJS.ProcessEnv): T {
 export class RunnerFlight {
   private readonly events: RunnerEvent[] = [];
   private readonly waiters = new Map<number, Array<{ resolve: (event: RunnerEvent) => void; reject: (err: Error) => void }>>();
+  private readonly pendingTools = new Map<number, { resolve: (answer: RunnerToolAnswer) => void; timer: ReturnType<typeof setTimeout> }>();
   private readonly detachInvocationListener: () => void;
   private started = false;
   private terminal = false;
@@ -143,6 +159,10 @@ export class RunnerFlight {
     private readonly run: (options: import("./run-autonomous.js").RunAutonomousOptions) => Promise<RunAutonomousResult>,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly onPipelineActivity?: (active: boolean) => void,
+    private readonly toolTimeouts: { toolTimeoutMs: number; toolLocalGraceMs: number } = {
+      toolTimeoutMs: RUNNER_TOOL_TIMEOUT_MS,
+      toolLocalGraceMs: RUNNER_TOOL_LOCAL_GRACE_MS,
+    },
   ) {
     // Installed for this flight, not for the process: `runAutonomous()` resets the
     // accounting list when it starts, and `resetJobAccounting()` must leave the
@@ -163,6 +183,7 @@ export class RunnerFlight {
       await this.run({
         reporter: new RestateStepReporter((event) => this.push(event)),
         resultSink: (result) => { this.push({ kind: "result", result }); },
+        callTool: (name, args) => this.callTool(name, args),
       });
       this.push({ kind: "settled" });
     } catch (err) {
@@ -173,8 +194,8 @@ export class RunnerFlight {
     }
   }
 
-  private push(event: RunnerEvent): void {
-    if (this.terminal) return;
+  private push(event: RunnerEvent): number {
+    if (this.terminal) return -1;
     if (event.kind === "step") {
       event = { kind: "step", step: redactRunnerPayload(event.step, this.env) };
     } else if (event.kind === "result") {
@@ -182,12 +203,50 @@ export class RunnerFlight {
     }
     const index = this.events.length;
     this.events.push(event);
-    if (event.kind === "settled" || event.kind === "failed") this.terminal = true;
+    if (event.kind === "settled" || event.kind === "failed") {
+      this.terminal = true;
+      this.resolvePendingTools(RUNNER_TOOL_ERROR_ANSWER);
+    }
     const waiting = this.waiters.get(index);
     if (waiting) {
       this.waiters.delete(index);
       for (const waiter of waiting) waiter.resolve(event);
     }
+    return index;
+  }
+
+  /** The pipeline's one way to ask for an orchestrator tool; the handler makes the Restate call. */
+  callTool(name: string, args: Record<string, unknown>): Promise<RunnerToolAnswer> {
+    if (!RUNNER_TOOL_ALLOWLIST.includes(name)) return Promise.resolve(RUNNER_TOOL_ERROR_ANSWER);
+    if (this.cancelled || this.terminal) return Promise.resolve(RUNNER_TOOL_ERROR_ANSWER);
+    const index = this.push({ kind: "tool", name, args: redactRunnerPayload(args, this.env) });
+    if (index < 0) return Promise.resolve(RUNNER_TOOL_ERROR_ANSWER);
+    return new Promise<RunnerToolAnswer>((resolve) => {
+      const timer = setTimeout(() => {
+        const pending = this.pendingTools.get(index);
+        if (!pending) return;
+        this.pendingTools.delete(index);
+        pending.resolve(RUNNER_TOOL_ERROR_ANSWER);
+      }, this.toolTimeouts.toolTimeoutMs + this.toolTimeouts.toolLocalGraceMs);
+      this.pendingTools.set(index, { resolve, timer });
+    });
+  }
+
+  /** A replay can deliver one index again; only the first delivery while waiting counts. */
+  deliverTool(index: number, answer: RunnerToolAnswer): void {
+    const pending = this.pendingTools.get(index);
+    if (!pending) return;
+    this.pendingTools.delete(index);
+    clearTimeout(pending.timer);
+    pending.resolve(answer);
+  }
+
+  private resolvePendingTools(answer: RunnerToolAnswer): void {
+    for (const pending of this.pendingTools.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(answer);
+    }
+    this.pendingTools.clear();
   }
 
   /** Event `index`, waiting for the live queue when the pipeline has not pushed it yet. */
@@ -206,6 +265,7 @@ export class RunnerFlight {
   cancel(reason = "runner invocation cancelled"): void {
     if (this.cancelled) return;
     this.cancelled = new restate.TerminalError(reason, { errorCode: 409 });
+    this.resolvePendingTools(RUNNER_TOOL_ERROR_ANSWER);
     for (const waiting of this.waiters.values()) {
       for (const waiter of waiting) waiter.reject(this.cancelled);
     }
@@ -222,12 +282,14 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   if (!runId) throw new Error(`${RUNNER_ID_ENV} is required to name a runner service`);
   const runPipeline = deps.runAutonomous ?? runAutonomous;
   const env = deps.env ?? process.env;
+  const toolTimeoutMs = deps.toolTimeoutMs ?? RUNNER_TOOL_TIMEOUT_MS;
+  const toolLocalGraceMs = deps.toolLocalGraceMs ?? RUNNER_TOOL_LOCAL_GRACE_MS;
   const flights = new Map<string, RunnerFlight>();
 
   const flightFor = (invocationId: string): RunnerFlight => {
     let flight = flights.get(invocationId);
     if (!flight) {
-      flight = new RunnerFlight(runPipeline, env, deps.onPipelineActivity);
+      flight = new RunnerFlight(runPipeline, env, deps.onPipelineActivity, { toolTimeoutMs, toolLocalGraceMs });
       flights.set(invocationId, flight);
     }
     flight.start();
@@ -275,6 +337,23 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
           parameter: event.record,
           inputSerde: restate.serde.json,
         });
+      }
+      if (event.kind === "tool") {
+        if (!RUNNER_TOOL_ALLOWLIST.includes(event.name)) {
+          flight.deliverTool(i, RUNNER_TOOL_ERROR_ANSWER);
+          continue;
+        }
+        const answer = await restate.RestatePromise.race([
+          ctx.genericCall({
+            service: "orchestratorTools",
+            method: event.name,
+            parameter: { caller: serviceCaller(), args: event.args },
+            inputSerde: restate.serde.json,
+            outputSerde: restate.serde.json,
+          }).orTimeout(toolTimeoutMs).map((value, failure) => (failure ? RUNNER_TOOL_ERROR_ANSWER : value)),
+          cancellation(),
+        ]);
+        flight.deliverTool(i, answer);
       }
     }
   }
