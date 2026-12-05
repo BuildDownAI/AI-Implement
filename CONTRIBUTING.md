@@ -11,7 +11,7 @@ Thanks for your interest. This is a small project; most contributions land via P
 | An individual contributing your own work | [Individual CLA](legal/ICLA.md) |
 | Contributing on behalf of an employer, or using employer time or equipment | Your employer signs the [Corporate CLA](legal/CCLA.md), **and** you sign the Individual CLA |
 
-When you open your first PR, the CLA bot will comment with a link. The status check blocks merge until it's signed.
+On your first PR, a maintainer comments `recheck`. The CLA bot then comments with a link and the sentence to sign with. We merge the PR only after you sign.
 
 **You keep ownership of your code.** The CLA is a licence, not an assignment — you can keep using, licensing and distributing your contribution however you like, including in competing projects.
 
