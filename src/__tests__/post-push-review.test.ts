@@ -2711,6 +2711,83 @@ describe("postPushReviewStep", () => {
     expect(submittedReview(ghSpawn)).toContain("the AI service was not available");
     expect(ghComments.every((c) => !c.includes("did not approve"))).toBe(true);
   });
+  it("retries the reviewer once on a transient failure and uses the second verdict (app-server protocol error)", async () => {
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stdout: "",
+        stderr: "codex app-server transport: protocol_error: response with an unknown id",
+        exitCode: 1,
+        tokensUsed: 0,
+      })
+      .mockResolvedValue(
+        structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] }),
+      );
+
+    const out = await runReview(
+      makeCtx(invoke),
+      {
+        prNumber: "42",
+        workspaceDir,
+        maxIterations: 2,
+        reviewProviders: [],
+        ghSpawn,
+        gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+        sleep: async () => {},
+      },
+      { report: vi.fn(async () => undefined) },
+    );
+
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+    // Gap-analysis retries once, then code-review succeeds; neither enters the fix loop.
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+  it("retains protocol detail after the reviewer exhausts its retries", async () => {
+    const ghComments: string[] = [];
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      if (args[0] === "pr" && args[1] === "comment") {
+        ghComments.push(args[args.indexOf("--body") + 1]);
+        return { stdout: "", exitCode: 0 };
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi.fn(async () => ({
+      stdout: "",
+      stderr: "codex app-server transport: protocol_error: response with an unknown id",
+      exitCode: 1,
+      tokensUsed: 0,
+    }));
+
+    const out = await runReview(
+      makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 1 } }),
+      {
+        prNumber: "42",
+        workspaceDir,
+        maxIterations: 2,
+        reviewProviders: [],
+        ghSpawn,
+        gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+        sleep: async () => {},
+      },
+      { report: vi.fn(async () => undefined) },
+    );
+
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("provider_unavailable");
+    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", stage: "post-push-review" }));
+    // 1 initial + 1 retry (stageRetries=1), then exhausted.
+    expect(invoke).toHaveBeenCalledTimes(4);
+    expect(ghComments.some((c) => c.includes(REVIEW_LINK) && c.includes("The second review is not complete"))).toBe(true);
+    expect(submittedReview(ghSpawn)).toContain("the AI service was not available");
+    expect(submittedReview(ghSpawn)).toContain("protocol_error: response with an unknown id");
+    expect(ghComments.every((c) => !c.includes("did not approve"))).toBe(true);
+  });
   it("carries the prior iteration's blockers and fix-revision count forward when the provider is unavailable on iteration >= 2 (BAC-27134)", async () => {
     const ghComments: string[] = [];
     const ghSpawn = vi.fn((args: string[]) => {
@@ -8310,5 +8387,81 @@ describe("completed check comment finality", () => {
       expect(out.terminationReason).toBe("external_review_pending");
     }
     if (mode === "blocking") expect(posted.join("\n")).toContain("Fix the regression");
+  });
+});
+
+describe("post-push-review does not re-read its own inline finding as external (AII-2236)", () => {
+  it("approves after one fix pass when the only open thread is the run's own inline finding", async () => {
+    const trailer = "<!-- ai-implement review-finding:v1 -->";
+    const inlineBody = `**[blocking]** **Mapped bug. Fix the new line.**\n\n${trailer}`;
+    const diff = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new";
+    const statusComments: string[] = [];
+    let fixRan = false;
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: diff, exitCode: 0 };
+      if (args[0] === "api" && args.includes("repos/:owner/:repo/issues/comments/999")) {
+        return { stdout: JSON.stringify({ user: { login: "ai-implement[bot]" } }), exitCode: 0 };
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        // Iteration 1 has no external thread; iteration 2 returns the inline comment the
+        // pipeline published for its own internal finding on the previous head.
+        const nodes = fixRan
+          ? [{
+              isResolved: false,
+              isOutdated: false,
+              path: "src/a.ts",
+              line: 1,
+              originatingComment: { nodes: [{ body: inlineBody, author: { login: "ai-implement" } }] },
+              comments: { nodes: [{ body: inlineBody, author: { login: "ai-implement" }, url: "https://example.com/own-inline" }] },
+            }]
+          : [];
+        return {
+          stdout: JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: {
+            nodes, pageInfo: { hasNextPage: false, endCursor: null },
+          } } } } }),
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "pr" && args[1] === "comment") {
+        statusComments.push(args[args.indexOf("--body") + 1]);
+        return { stdout: "https://github.com/owner/repo/pull/42#issuecomment-999", exitCode: 0 };
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M src/a.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi.fn(async (params: any) => {
+      if (params.stage.startsWith("post-push-review/fix-")) {
+        fixRan = true;
+        return structuredReviewResult({ fixed: [], testing: [], notes: "Fixed it." });
+      }
+      if (fixRan) {
+        return structuredReviewResult({ approved: true, findings: [], summary: "Approved.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] });
+      }
+      return structuredReviewResult({
+        approved: false,
+        findings: [{ severity: "blocking", body: "Mapped bug. Fix the new line.", path: "src/a.ts", line: 1 }],
+        summary: "Found a defect.",
+        checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }],
+      });
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 3, ghSpawn, gitSpawn,
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+    expect(out.iterations).toBe(2);
+    expect(invoke.mock.calls.filter(([params]) => params.stage.startsWith("post-push-review/fix-"))).toHaveLength(1);
+    expect(publicationFetch.calls[0] && JSON.parse(publicationFetch.calls[0].body).comments).toHaveLength(1);
+    expect(statusComments.join("\n")).not.toContain("Unresolved external review findings");
+    expect(statusComments.join("\n")).toContain("Ready to merge");
   });
 });
