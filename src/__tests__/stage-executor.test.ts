@@ -850,6 +850,29 @@ describe("held profiles across stages", () => {
     expect(spawnMock).toHaveBeenCalledTimes(1);
   });
 
+  it("closes the meter for a possibly-live Claude child on OpenRouter and refuses every later Claude call", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const spawnMock = liveChildSpawn();
+    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn, undefined, undefined, undefined, { termWaitMs: 10, killWaitMs: 10 });
+    const auth = pendingAuth();
+    const meter = fakeMeter();
+    const startMeter = vi.fn(async () => meter);
+    const selected: ResolvedAgentSnapshotV1 = {
+      ...meteredSnapshot,
+      stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent: "claude", invocationTimeoutMs: 1 } },
+      profiles: { ...meteredSnapshot.profiles, implementation: { ...meteredSnapshot.profiles.implementation, agent: "claude" } },
+    };
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected, auth, createClaude: () => claude, createCodex: () => fakeExec(), startMeter });
+    const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+    expect(err).toBeInstanceOf(AgentRecoveryRequiredError);
+    expect(err.reason).toBe("child_possibly_live");
+    expect(meter.close).toHaveBeenCalledOnce();
+    // The hold precedes meter startup, so the second call cannot open another meter.
+    const again = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+    expect(again).toBeInstanceOf(AgentRecoveryRequiredError);
+    expect(startMeter).toHaveBeenCalledOnce();
+  });
+
   it("holds a shared Codex profile for every stage that selects it", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const shared: ResolvedAgentSnapshotV1 = {
