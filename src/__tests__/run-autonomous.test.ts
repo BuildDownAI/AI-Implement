@@ -618,7 +618,7 @@ describe("runAutonomous", () => {
           type: "text",
           text: JSON.stringify({
             content: [{ type: "text", text: JSON.stringify({ query: "Test issue", count: 1, degraded: false, results: [
-              { iri: "kg:learning:1", type: "Learning", title: "A prior lesson", snippet: "Do this next time.", score: 1, matched_by: "hybrid" },
+              { iri: "kg:learning:1", type: "Learning", title: "A prior lesson", snippet: "Do this next time.", score: 1, matched_by: ["semantic"] },
             ] }) }],
           }),
         }],

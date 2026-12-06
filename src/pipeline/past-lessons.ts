@@ -41,13 +41,7 @@ function parseJson(text: string): unknown {
 }
 
 function searchResults(value: unknown): SearchResult[] | undefined {
-  if (
-    !isRecord(value) ||
-    typeof value.query !== "string" ||
-    typeof value.count !== "number" ||
-    typeof value.degraded !== "boolean" ||
-    !Array.isArray(value.results)
-  ) {
+  if (!isRecord(value) || !Array.isArray(value.results)) {
     return undefined;
   }
   const results: SearchResult[] = [];
@@ -57,11 +51,9 @@ function searchResults(value: unknown): SearchResult[] | undefined {
       typeof entry.iri !== "string" ||
       typeof entry.type !== "string" ||
       typeof entry.title !== "string" ||
-      typeof entry.snippet !== "string" ||
-      typeof entry.score !== "number" ||
-      typeof entry.matched_by !== "string"
+      typeof entry.snippet !== "string"
     ) {
-      return undefined;
+      continue;
     }
     results.push({ iri: entry.iri, type: entry.type, title: entry.title, snippet: entry.snippet });
   }
