@@ -1883,7 +1883,7 @@ async function runSelectedInternalReviewers(params: {
     if (reviewStageClassified && reviewStageClassified.category === "transient") {
       const failure = { ...reviewStageClassified, stage: "post-push-review", code: "PROVIDER_UNAVAILABLE" as const, retryable: false };
       const telemetryPart = reviewResult.telemetry ? summaryLine(reviewResult.telemetry) : "no telemetry reported";
-      const modelErrorDetail = reviewResult.errorMessage?.trim() ? ` ${reviewFailureMessage(reviewResult)}` : "";
+      const modelErrorDetail = ` ${reviewResult.errorMessage?.trim() ? reviewFailureMessage(reviewResult) : reviewStageClassified.message}`;
       const feedback = compactErrorMessage(`The reviewer ${label} could not run because the AI service was not available after ${reviewStageAttempt} attempt(s) (${telemetryPart}).${modelErrorDetail}`);
       if (reviewerGates(selection, provenance) && !firstTerminationReason) firstTerminationReason = "provider_unavailable";
       priorLlmFailure ||= reviewerGates(selection, provenance);
@@ -2332,6 +2332,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         : collectExternalReviewFindingsFromGh(ghSpawn, prNumber, {
             process: reviewProcess,
             extraAuthors: trustedReviewAuthors,
+            ...(ownLogin ? { ownLogin } : {}),
             ...(reviewProcess.id === "ai-implement" && externalReviewState === "completed"
               ? { requireCurrentReview: true, reviewWindow: "reviewWindow" in externalReviewResult ? externalReviewResult.reviewWindow : undefined } : {}),
             ...(externalReviewResult.headSha && reviewProcess.id !== "ai-implement" ? { headSha: externalReviewResult.headSha } : {}),
