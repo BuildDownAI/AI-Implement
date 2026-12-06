@@ -832,3 +832,5 @@ another token, GitHub request each minute, and a long-step time limit.
 An open tick still holds deploy drain; a hard restart during it retains the
 known registration gap. See [review start limits](review-fix-rail.md#durable-claude-review-starts)
 for sequential-call delays, omitted-list retries, drafts and stale snapshot limits.
+
+Tools called by code provide typed data in `structuredContent` using a shared zod schema. See [A tool that code calls](mcp-server.md#a-tool-that-code-calls) for the handler, caller, and fixture rules.

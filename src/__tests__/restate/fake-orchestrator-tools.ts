@@ -20,7 +20,7 @@ export interface FakeOrchestratorTools {
   calls: FakeOrchestratorToolCall[];
   callCount(): number;
   /** Replace the answer; defaults to a successful text result. */
-  setAnswer(answer: { content: { type: string; text: string }[]; isError?: boolean }): void;
+  setAnswer(answer: { content: { type: string; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> }): void;
   /** Hold the next call on a gate. `reached()` fires after the call arrives. */
   holdNextCall(): Gate<void>;
   reset(): void;
@@ -33,8 +33,8 @@ export interface FakeOrchestratorTools {
  */
 export function createFakeOrchestratorTools(): FakeOrchestratorTools {
   const calls: FakeOrchestratorToolCall[] = [];
-  let answer: { content: { type: string; text: string }[]; isError?: boolean } = {
-    content: [{ type: "text", text: JSON.stringify({ results: [] }) }],
+  let answer: { content: { type: string; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> } = {
+    structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ results: [] }) }],
   };
   let hold: Gate<void> | undefined;
 
@@ -68,7 +68,7 @@ export function createFakeOrchestratorTools(): FakeOrchestratorTools {
     },
     reset: () => {
       calls.length = 0;
-      answer = { content: [{ type: "text", text: JSON.stringify({ results: [] }) }] };
+      answer = { structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ results: [] }) }] };
       hold = undefined;
     },
   };

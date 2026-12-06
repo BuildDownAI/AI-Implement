@@ -13,23 +13,16 @@ interface Row {
   matched_by?: string[];
 }
 
-/** The graph sidecar's own tool result text, wrapped by the runner's outer answer. */
-function toolAnswer(inner: unknown, opts: { outerIsError?: boolean; searchIsError?: boolean } = {}): RunnerToolAnswer {
+function toolAnswer(inner: unknown, opts: { outerIsError?: boolean } = {}): RunnerToolAnswer {
   return {
-    content: [{
-      type: "text",
-      text: JSON.stringify({
-        content: [{ type: "text", text: JSON.stringify(inner) }],
-        ...(opts.searchIsError ? { isError: true } : {}),
-      }),
-    }],
+    content: [{ type: "text", text: "Model-facing text" }],
+    structuredContent: inner as Record<string, unknown>,
     ...(opts.outerIsError ? { isError: true } : {}),
   };
 }
 
-function answerFor(results: Row[], opts: { outerIsError?: boolean; searchIsError?: boolean; degraded?: boolean } = {}): RunnerToolAnswer {
-  const inner = { query: ISSUE.issueTitle, count: results.length, degraded: opts.degraded ?? false, results };
-  return toolAnswer(inner, opts);
+function answerFor(results: Row[], opts: { outerIsError?: boolean; degraded?: boolean } = {}): RunnerToolAnswer {
+  return toolAnswer({ results, degraded: opts.degraded ?? false }, opts);
 }
 
 function callReturning(answer: RunnerToolAnswer): RunnerCallTool {
@@ -135,37 +128,6 @@ describe("fetchPastLessons", () => {
     // if any one sanitizer were dropped, this exact-block assertion would fail.
   });
 
-  it("keeps the other Learning entries when one entry has no snippet", async () => {
-    const rows = [
-      row({ iri: "kg:l:1", title: "Kept first", snippet: "First." }),
-      { iri: "kg:l:bad", type: "Learning", title: "No snippet here" },
-      row({ iri: "kg:l:2", title: "Kept second", snippet: "Second." }),
-    ];
-    const result = await fetchPastLessons(callReturning(toolAnswer({ results: rows })), ISSUE);
-    expect(result).toBe(block([
-      entry({ title: "Kept first", iri: "kg:l:1", snippet: "First." }),
-      entry({ title: "Kept second", iri: "kg:l:2", snippet: "Second." }),
-    ]));
-  });
-
-  it.each([
-    ["a non-object entry", 42],
-    ["a null entry", null],
-    ["an array entry", []],
-    ["a missing iri", { type: "Learning", title: "Bad", snippet: "Bad." }],
-    ["a non-string iri", { iri: 1, type: "Learning", title: "Bad", snippet: "Bad." }],
-    ["a missing type", { iri: "kg:bad", title: "Bad", snippet: "Bad." }],
-    ["a null type", { iri: "kg:bad", type: null, title: "Bad", snippet: "Bad." }],
-    ["a missing title", { iri: "kg:bad", type: "Learning", snippet: "Bad." }],
-    ["a non-string title", { iri: "kg:bad", type: "Learning", title: 1, snippet: "Bad." }],
-    ["a non-string snippet", { iri: "kg:bad", type: "Learning", title: "Bad", snippet: 1 }],
-  ])("skips %s and keeps the other Learning entries in order", async (_label, badEntry) => {
-    const first = row({ iri: "kg:l:1", title: "Kept first", snippet: "First." });
-    const second = row({ iri: "kg:l:2", title: "Kept second", snippet: "Second." });
-    const result = await fetchPastLessons(callReturning(toolAnswer({ results: [first, badEntry, second] })), ISSUE);
-    expect(result).toBe(block([entry(first), entry(second)]));
-  });
-
   it("uses a degraded answer as it is", async () => {
     const result = await fetchPastLessons(callReturning(answerFor([row({ title: "Still useful" })], { degraded: true })), ISSUE);
     expect(result).toContain("### Still useful");
@@ -195,11 +157,9 @@ describe("fetchPastLessons", () => {
 
   it.each([
     ["a top-level isError", () => answerFor([row()], { outerIsError: true })],
-    ["an inner isError", () => answerFor([row()], { searchIsError: true })],
-    ["invalid JSON in the outer layer", () => ({ content: [{ type: "text", text: "not json" }] } as RunnerToolAnswer)],
-    ["invalid JSON in the inner layer", () => ({ content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: "not json" }] }) }] } as RunnerToolAnswer)],
+    ["good content without structuredContent", () => ({ content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ results: [row()] }) }] }) }] })],
+    ["malformed structured data", () => toolAnswer({ results: [{ type: null }] })],
     ["zero Learning rows", () => answerFor([row({ type: "Issue" }), row({ title: "AII-2241 own", type: "Learning" })])],
-    ["an answer with no text content", () => ({ content: [] } as unknown as RunnerToolAnswer)],
     ["only malformed search results", () => toolAnswer({ results: [42, { title: 1 }] })],
   ])("returns undefined without throwing on %s", async (_label, makeAnswer) => {
     await expect(fetchPastLessons(callReturning(makeAnswer()), ISSUE)).resolves.toBeUndefined();
