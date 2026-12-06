@@ -614,14 +614,10 @@ describe("runAutonomous", () => {
 
     function pastLessonsAnswer(): RunnerToolAnswer {
       return {
-        content: [{
-          type: "text",
-          text: JSON.stringify({
-            content: [{ type: "text", text: JSON.stringify({ query: "Test issue", count: 1, degraded: false, results: [
-              { iri: "kg:learning:1", type: "Learning", title: "A prior lesson", snippet: "Do this next time.", score: 1, matched_by: ["semantic"] },
-            ] }) }],
-          }),
-        }],
+        content: [{ type: "text", text: "Model-facing text" }],
+        structuredContent: { results: [
+          { iri: "kg:learning:1", type: "Learning", title: "A prior lesson", snippet: "Do this next time." },
+        ] },
       };
     }
 

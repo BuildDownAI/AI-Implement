@@ -166,7 +166,7 @@ A missing repository never fails the run or changes its classification. That is 
 
 **What it gives a run.** Learnings recorded when earlier issues were merged, so an agent can avoid repeating an error an older run already found. The content is reference only; it does not change the task, the acceptance criteria, or the review rules.
 
-**The source.** A serve-mode runner makes one `kg_hybrid_search` call for the issue title through its own Restate service's tool request, before any repository hook runs. The runner service forwards the call to the orchestrator's tool handler; the runner itself holds no knowledge-graph credential. The query uses `limit: 30` because the answer mixes `Issue`, `Decision` and `Learning` rows, and only `Learning` rows are kept.
+**The source.** The runner reads `structuredContent` and does not parse tool text. A serve-mode runner makes one `kg_hybrid_search` call for the issue title through its own Restate service's tool request, before any repository hook runs. The runner service forwards the call to the orchestrator's tool handler; the runner itself holds no knowledge-graph credential. The query uses `limit: 30` because the answer mixes `Issue`, `Decision` and `Learning` rows, and only `Learning` rows are kept.
 
 **The block.** The helper in `src/pipeline/past-lessons.ts` renders at most five whole entries, one per learning, joined by one empty line:
 

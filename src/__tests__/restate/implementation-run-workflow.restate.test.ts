@@ -563,7 +563,7 @@ describe("ImplementationRun durable workflow", () => {
         RUN_TOKEN: "synthetic-result-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
       const prUrl = `https://github.com/o/${w.dispatchId}/pull/1`;
       const tools = createFakeOrchestratorTools();
-      tools.setAnswer({ content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ query: "Implement", count: 0, degraded: false, results: [] }) }] }) }] });
+      tools.setAnswer({ structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ query: "Implement", count: 0, degraded: false, results: [] }) }] }) }] });
       const runner = createRunnerService({ runId: w.dispatchId, runAutonomous: async options => {
         w.sc.runnerOpen = true;
         try {

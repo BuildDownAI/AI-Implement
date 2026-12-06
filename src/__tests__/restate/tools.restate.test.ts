@@ -1,3 +1,4 @@
+import { kgSearchSidecarFixture, recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
 import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js";
 import { initKeyBindingsTable } from "../../key-bindings.js";
@@ -1124,6 +1125,36 @@ describe("orchestratorTools (Restate)", () => {
         expect(calls).toEqual([{ name: "kg_hybrid_search", args }]);
       } finally {
         setKgMemoryProvider(null);
+      }
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "kg_hybrid_search adds typed rows through ingress and preserves unreadable output (%s)",
+    async label => {
+      const env = environments.get(label)!;
+      const { score: _score, matched_by: _matchedBy, ...projected } = recordedKgSearchRow;
+      const missingSnippet = { iri: "bad", type: "Learning", title: "Missing snippet" };
+      for (const result of [
+        kgSearchSidecarFixture([recordedKgSearchRow, { ...recordedKgSearchRow, type: null }, missingSnippet]),
+        { content: [{ type: "text", text: "invalid JSON" }] },
+      ]) {
+        const { provider } = fakeKgProvider({ ok: true, result });
+        setKgMemoryProvider(provider);
+        try {
+          const body = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "kg_hybrid_search", {
+            caller: SYSTEM, args: { query: "lessons" },
+          });
+          expect(body?.content).toEqual([{ type: "text", text: JSON.stringify(result, null, 2) }]);
+          expect(body?.isError).toBeUndefined();
+          if (result.content[0].text === "invalid JSON") {
+            expect(body).not.toHaveProperty("structuredContent");
+          } else {
+            expect(body?.structuredContent).toEqual({ results: [projected] });
+          }
+        } finally {
+          setKgMemoryProvider(null);
+        }
       }
     },
   );

@@ -319,6 +319,18 @@ UPDATE_CONTRACT_FIXTURES=1 npx vitest run src/__tests__/job-accounting-contract.
 
 Review the fixture diff and coordinate changed contracts with Control-Plane as above.
 
+## A tool that code calls
+
+A model caller reads `content`. A code caller reads only `structuredContent`; code never parses the `content` text of a tool answer.
+
+- The handler fills `structuredContent` from a zod schema in a shared module with no Restate import. The code caller checks the value with the same schema.
+- The schema names only the fields that a caller uses.
+- One bad row is skipped; it does not reject the other rows.
+- The test fixture is a recorded real answer, with the date of the recording. A fixture written by a person from a field list is not sufficient.
+- `/mcp` and `POST /api/tools/<name>` do not pass `structuredContent` today (`callTool` in `src/restate/tools-client.ts`). When a door caller needs it, that is a separate change with its own contract files.
+
+The first case is `kg_hybrid_search`: `src/kg-search-answer.ts` supplies the shared schema and sidecar adapter, used by `src/pipeline/past-lessons.ts`. Its fixture was recorded on 2026-12-04.
+
 ## Run identities
 
 Placeholder. [AII-702](https://linear.app/eudoxus/issue/AII-702/accept-a-run-capability-at-mcp-as-a-read-only-run-identity) adds a third `IdentityKind`, `"run"`: a Restate-issued, read-only capability a dispatched run carries so it can call `/mcp` reads (e.g. `kg_*`, `get_project_binding`) without an OAuth session. This section describes that identity's shape, how it's minted and verified, and which tools it may call once that issue lands.

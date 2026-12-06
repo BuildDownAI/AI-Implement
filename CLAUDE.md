@@ -65,6 +65,8 @@ Four operator rules apply to every plan, issue, ADR, review, and change. **Full 
 
 A tool the BuildDown control plane calls is a cross-repo contract: arguments arrive only inside `args`, its paging and `null` rules are documented, and its request and response are recorded from the real handler in `docs/contracts/<tool>/` for the control plane's tests. See `docs/mcp-server.md` § "Tools the control plane calls".
 
+A tool that code calls gives its data in `structuredContent` from a shared zod schema, and code never parses tool text. See `docs/mcp-server.md` § "A tool that code calls".
+
 ## Architecture
 
 ```

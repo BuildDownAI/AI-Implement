@@ -252,7 +252,7 @@ export interface RunAutonomousOptions {
   activityReporting?: RunnerActivityReporting;
 }
 
-export interface RunnerToolAnswer { content: { type: string; text: string }[]; isError?: boolean }
+export interface RunnerToolAnswer { structuredContent?: Record<string, unknown>; content: { type: string; text: string }[]; isError?: boolean }
 export type RunnerCallTool = (name: string, args: Record<string, unknown>) => Promise<RunnerToolAnswer>;
 
 /** Last pass carrying a valid attribution; projected through `sanitizeAttribution` so no consumer sees a raw claim. */
