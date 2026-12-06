@@ -142,7 +142,7 @@ The endpoint is fixed in code; inherited endpoints and credentials cannot overri
 
 The model name passes through unchanged: use an OpenRouter model ID such as `anthropic/<model>`. Environment tests cover construction and stripping; a post-landing operator run against the pinned Claude Code version remains the integration proof.
 
-A Claude Code run on OpenRouter stores the OpenRouter cost measured by the stage executor's loopback meter, not Claude Code's own reported session cost. The meter reads the real per-call cost from OpenRouter's replies and sums it; zero calls, or any call without a cost, gives `null` / `unavailable`. This applies to the recorded attribution and to the returned or thrown telemetry alike; tokens, cache tokens and outcome are unchanged. Claude runs on Anthropic or Bedrock are unaffected.
+A Claude Code run on OpenRouter stores the OpenRouter cost measured by the stage executor's loopback meter, not Claude Code's own reported session cost. When the reply body gives no call id, the meter takes it from the `x-generation-id` reply header; a body id always wins. In a stream with no terminal Responses event that carries a cost, the cost comes from the last event whose root (no `response` envelope) carries `usage.cost`; a terminal Responses cost wins over a root cost. The meter reads the real per-call cost from OpenRouter's replies and sums it; zero calls, or any call without a cost, gives `null` / `unavailable`. This applies to the recorded attribution and to the returned or thrown telemetry alike; tokens, cache tokens and outcome are unchanged. Claude runs on Anthropic or Bedrock are unaffected.
 
 ### API keys and Codex stages
 

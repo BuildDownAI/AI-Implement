@@ -365,7 +365,6 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           }
           if (reachedExecutor) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
           const carried = (err as { telemetry?: RunTelemetry }).telemetry;
-          if (carried && carried !== (err as { telemetry?: RunTelemetry }).telemetry) Object.assign(err, { telemetry: carried });
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
