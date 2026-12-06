@@ -24,7 +24,15 @@ import {
   type LogLevel,
   type RunTelemetry,
 } from "./types.js";
-import type { OpenRouterMeterCall } from "./openrouter-meter.js";
+import { startOpenRouterMeter, meteredCostUsd, type OpenRouterMeter, type OpenRouterMeterCall, type StartOpenRouterMeterOptions } from "./openrouter-meter.js";
+
+/** One fixed warning when the loopback meter cannot start; the run then reaches OpenRouter directly. */
+const OPENROUTER_METER_START_WARNING = "[codex] OpenRouter meter could not start; sending calls straight to OpenRouter";
+
+/** Complete telemetry with no observed usage; the metered cost fills `costUsd` at the call site. */
+function emptyTelemetry(outcome: RunTelemetry["outcome"]): RunTelemetry {
+  return { outcome, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
+}
 
 /**
  * Stage map (AII-959). Callers pass the explicit `agentStage`; the diagnostic `stage` label
@@ -60,6 +68,8 @@ export class AgentRecoveryRequiredError extends Error {
 type ClaudeLike = { invoke(params: InvokeParams, options?: ClaudeInvokeOptions): Promise<LLMResult> };
 
 export interface StageExecutorOptions {
+  /** Meter startup seam; a rejection falls back to the fixed OpenRouter endpoint. */
+  startMeter?: (options?: StartOpenRouterMeterOptions) => Promise<OpenRouterMeter>;
   accountFallbacks?: AccountFallbacks;
   fallbackModels?: Partial<Record<StageName, string>>;
   workspaceDir: string;
@@ -259,11 +269,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
 
       // Snapshot values always win; caller and repository model/timeout values are discarded.
       const call: InvokeParams = { ...params, model: selection.model, invocationTimeoutMs: selection.invocationTimeoutMs };
+      delete call.openrouterBaseUrl;
       // Codex has a timeout, not a native turn cap: never forward one.
       if (selection.agent === "codex") delete call.maxTurns;
 
       // False until the guards pass: a hold rejection never reached an executor, so it is not a model call.
       let reachedExecutor = false;
+      let meter: OpenRouterMeter | undefined;
+      let meterAttempted = false;
+      let calls: OpenRouterMeterCall[] | undefined;
       try {
         const profileId = selection.accountProfileId;
         const heldBy = heldProfiles.get(profileId);
@@ -273,6 +287,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             : new AgentRecoveryRequiredError("held", profileId);
         }
         if (selection.agent === "claude" && claudeHeld) throw claudeHeld;
+        if (selection.agent === "codex" && selection.provider === "openrouter") {
+          meterAttempted = true;
+          try {
+            meter = await (options.startMeter ?? startOpenRouterMeter)();
+            call.openrouterBaseUrl = meter.baseUrl;
+          } catch {
+            console.warn(OPENROUTER_METER_START_WARNING);
+          }
+        }
         reachedExecutor = true;
         let result: LLMResult;
         if (selection.agent === "claude") {
@@ -301,11 +324,18 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         } else {
           result = await getCodex(profileId, stage, implementationFullAccess).invoke(call);
         }
+        if (meterAttempted) {
+          calls = meter?.calls();
+          result = { ...result, telemetry: {
+            ...(result.telemetry ?? emptyTelemetry(result.exitCode === 0 ? "success" : "error")),
+            costUsd: meter ? meteredCostUsd(calls!) : null,
+          } };
+        }
         const telemetry = normalizeCost(result.telemetry);
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
         recordInvocationOf(attribution, telemetry, result.attempts);
-        recordGenerationsOf(invocationId, result.openrouterCalls);
+        recordGenerationsOf(invocationId, calls);
         return withAttribution(telemetry === result.telemetry ? result : { ...result, telemetry }, attribution);
       } catch (err) {
         // A Codex executor that holds (child not terminated, auth sync or checkpoint uncertain) holds the
@@ -324,6 +354,13 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           } satisfies FailureRecord });
         }
         if (err instanceof Error || (typeof err === "object" && err !== null)) {
+          if (meterAttempted) {
+            calls = meter?.calls();
+            Object.assign(err, { telemetry: {
+              ...((err as { telemetry?: RunTelemetry }).telemetry ?? emptyTelemetry("error")),
+              costUsd: meter ? meteredCostUsd(calls!) : null,
+            } });
+          }
           if (reachedExecutor) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
           const carried = normalizeCost((err as { telemetry?: RunTelemetry }).telemetry);
           if (carried && carried !== (err as { telemetry?: RunTelemetry }).telemetry) Object.assign(err, { telemetry: carried });
@@ -331,9 +368,11 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
           if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts);
-          recordGenerationsOf(invocationId, (err as { openrouterCalls?: OpenRouterMeterCall[] }).openrouterCalls);
+          recordGenerationsOf(invocationId, calls);
         }
         throw err;
+      } finally {
+        try { await meter?.close(); } catch { /* Best-effort: preserve the invocation outcome. */ }
       }
     },
   };
@@ -353,7 +392,7 @@ function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: Run
 /**
  * Appends this invocation's non-null OpenRouter generation ids to the run-scoped collector, tagged with
  * the invocation id. Calls without an id (a reply that never reported one) are skipped; no ids means no
- * entry, so the result field stays absent when nothing was metered.
+ * entry in the collector when nothing was metered.
  */
 function recordGenerationsOf(invocationId: string, calls: readonly OpenRouterMeterCall[] | undefined): void {
   const generationIds = (calls ?? [])

@@ -320,7 +320,7 @@ The driver receives only the child's `stdin`/`stdout` and a `halt` signal, never
 
 ## OpenRouter usage meter
 
-`src/pipeline/openrouter-meter.ts` starts a loopback Responses-API meter with `startOpenRouterMeter()`. The meter listens on `127.0.0.1` at an OS-selected port and exposes `http://127.0.0.1:<port>/api/v1` as `baseUrl`; `close()` stops listening and ends open connections. `CodexExecutor.invoke()` starts one meter when an attempt selects OpenRouter, shares it across internal retries, and closes it in `finally`. See [Codex metering and cost for OpenRouter](stage-agent-configuration.md#codex-metering-and-cost-for-openrouter) for routing, cost reporting and startup fallback.
+`src/pipeline/openrouter-meter.ts` starts a loopback Responses-API meter with `startOpenRouterMeter()`. The meter listens on `127.0.0.1` at an OS-selected port and exposes `http://127.0.0.1:<port>/api/v1` as `baseUrl`; `close()` stops listening and ends open connections. The stage executor starts one meter for a Codex + OpenRouter call, shares it across internal retries, and closes it in `finally`. See [Codex metering and cost for OpenRouter](stage-agent-configuration.md#codex-metering-and-cost-for-openrouter) for routing, cost reporting and startup fallback.
 
 The meter forwards each request's method, path, query, body and headers to the fixed `https://openrouter.ai/api/v1` destination. A test-only `upstream` option overrides that origin. The destination is never derived from the request's `Host`, and neither the original headers nor bodies are logged or retained. Hop-by-hop headers are dropped; `Authorization` and `x-session-id` pass through unchanged. Reply bytes stream back as they arrive, unchanged and undelayed, while a detached copy is observed.
 
