@@ -6,11 +6,11 @@ import type { Transform } from "node:stream";
 import zlib from "node:zlib";
 
 /**
- * A loopback meter for OpenRouter calls, shared by every harness. It forwards every request byte for
- * byte to the fixed OpenRouter endpoint and reads cost and the generation id from a transient copy of
- * the reply, using rules that do not depend on the API form. The account key travels in
- * `Authorization`; no header value, request body or reply body is ever logged or retained after
- * parsing.
+ * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body byte
+ * for byte to the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the
+ * caller sent none, and reads cost and the generation id from a transient copy of the reply, using
+ * rules that do not depend on the API form. The account key travels in `Authorization`; no header
+ * value, request body or reply body is ever logged or retained after parsing.
  */
 
 export interface OpenRouterMeterCall {
@@ -24,6 +24,11 @@ export interface StartOpenRouterMeterOptions {
    * meter always forwards the request target it received, and never derives this from Host.
    */
   upstream?: string;
+  /**
+   * Run-scoped sticky-routing id added as `x-session-id` to a forwarded request that lacks one. An
+   * invalid value is ignored so it can never turn successful calls into forwarding failures.
+   */
+  sessionId?: string;
 }
 
 export interface OpenRouterMeter {
@@ -41,6 +46,7 @@ const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
 const MAX_JSON_COPY_BYTES = 16 * 1024 * 1024;
 
 const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
+const SESSION_ID_MAX_LENGTH = 256;
 const DECIMAL_TEXT = /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 /** Guard only exponent-driven zero insertion; literal precision is already bounded by the reply copy. */
 const MAX_EXPONENT_ZEROS = 1_000_000;
@@ -92,6 +98,16 @@ const hasOwn = (record: JsonRecord, key: string): boolean => Object.prototype.ha
 
 const headerText = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? value.join(",") : (value ?? "");
+
+/** 1 to 256 characters, each in the non-space printable ASCII range `\x21`-`\x7e`. */
+function validSessionId(value: string): boolean {
+  if (value.length < 1 || value.length > SESSION_ID_MAX_LENGTH) return false;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 0x21 || code > 0x7e) return false;
+  }
+  return true;
+}
 
 /** A reply header's generation id, accepted only when it has the same shape as a body id. */
 function headerGenerationId(value: string | string[] | undefined): string | null {
@@ -480,6 +496,8 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   if (upstream.protocol !== "http:" && upstream.protocol !== "https:") {
     throw new Error("OpenRouter meter upstream must be http or https");
   }
+  // Validate once before Node constructs upstream headers: a rejected value is simply not forwarded.
+  const sessionId = options.sessionId !== undefined && validSessionId(options.sessionId) ? options.sessionId : null;
   const transport = upstream.protocol === "https:" ? https : http;
   // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
   // This is separate from the model child's loopback NO_PROXY exemption.
@@ -500,6 +518,9 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     try {
       const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
       const headers = dropHopByHop(req.headers, "request");
+      if (sessionId !== null && !Object.prototype.hasOwnProperty.call(req.headers, "x-session-id")) {
+        headers["x-session-id"] = sessionId;
+      }
       const proxyReq = transport.request(
         {
           protocol: upstream.protocol,

@@ -1,5 +1,5 @@
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
-import type { OpenRouterMeterCall } from "../pipeline/openrouter-meter.js";
+import type { OpenRouterMeterCall, StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -1375,6 +1375,26 @@ describe("stage-owned OpenRouter meter", () => {
     const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeSnapshot, auth: fakeAuth(), createClaude: () => fakeExec() as never, startMeter });
     await ex.invoke({ ...base, agentStage: "implementation" });
     expect(startMeter).toHaveBeenCalledOnce();
+  });
+
+  it.each(["claude", "codex"] as const)("passes the run session id to every %s + OpenRouter meter start", async (agent) => {
+    const runId = "run-scoped-33333333-3333-4333-8333-333333333333";
+    const selected: ResolvedAgentSnapshotV1 = {
+      ...meteredSnapshot,
+      stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent } },
+      profiles: { ...meteredSnapshot.profiles, implementation: { ...meteredSnapshot.profiles.implementation, agent } },
+    };
+    const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected, auth: fakeAuth(), openrouterSessionId: runId, startMeter,
+      ...(agent === "claude" ? { createClaude: () => fakeExec() as never } : { createCodex: () => fakeExec() }),
+    });
+
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    await ex.invoke({ ...base, agentStage: "implementation" });
+
+    expect(startMeter).toHaveBeenCalledTimes(2);
+    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId });
   });
 
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {

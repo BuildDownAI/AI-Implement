@@ -287,7 +287,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         if (selection.provider === "openrouter") {
           meterAttempted = true;
           try {
-            meter = await (options.startMeter ?? startOpenRouterMeter)();
+            meter = await (options.startMeter ?? startOpenRouterMeter)({ sessionId: openrouterSessionId });
             call.openrouterBaseUrl = meter.baseUrl;
           } catch {
             console.warn(OPENROUTER_METER_START_WARNING);
