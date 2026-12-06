@@ -634,7 +634,7 @@ describe("runAutonomous", () => {
     it("fetches once and stores the guarded block for an implementation run with callTool", async () => {
       const { data, callTool } = await runCapturing();
       expect(callTool).toHaveBeenCalledTimes(1);
-      expect(callTool).toHaveBeenCalledWith("kg_hybrid_search", { query: "Test issue", limit: 30 });
+      expect(callTool).toHaveBeenCalledWith("kg_hybrid_search", { query: "build-down learnings Test issue", limit: 30 });
       expect(data.pastLessons).toBe(PAST_LESSON_BLOCK);
     });
 

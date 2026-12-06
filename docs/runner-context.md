@@ -166,7 +166,7 @@ A missing repository never fails the run or changes its classification. That is 
 
 **What it gives a run.** Learnings recorded when earlier issues were merged, so an agent can avoid repeating an error an older run already found. The content is reference only; it does not change the task, the acceptance criteria, or the review rules.
 
-**The source.** The runner reads `structuredContent` and does not parse tool text. A serve-mode runner makes one `kg_hybrid_search` call for the issue title through its own Restate service's tool request, before any repository hook runs. The runner service forwards the call to the orchestrator's tool handler; the runner itself holds no knowledge-graph credential. The query uses `limit: 30` because the answer mixes `Issue`, `Decision` and `Learning` rows, and only `Learning` rows are kept.
+**The source.** The runner reads `structuredContent` and does not parse tool text. A serve-mode runner makes one `kg_hybrid_search` call with the fixed text `build-down learnings ` followed by the issue title through its own Restate service's tool request, before any repository hook runs. The runner service forwards the call to the orchestrator's tool handler; the runner itself holds no knowledge-graph credential. Learnings rows have that text in their titles, and the search has no type argument. The query uses `limit: 30` because the answer mixes `Issue`, `Decision` and `Learning` rows, and only `Learning` rows are kept.
 
 **The block.** The helper in `src/pipeline/past-lessons.ts` renders at most five whole entries, one per learning, joined by one empty line:
 
@@ -180,7 +180,7 @@ Source: <iri>
 </past_lessons>
 ```
 
-Each entry is exactly three lines. Line breaks inside a title or snippet become spaces, and the guard tag is stripped from the title, the IRI and the snippet so a tracker comment cannot close the block. The joined entries stop before the one that would pass 6,000 characters; the block ends at `</past_lessons>` with no trailing line break.
+Each entry is exactly three lines. Line breaks inside a title, IRI or snippet become spaces. Each tag whose name starts with `past_lessons` is replaced in those fields, and the replacement runs until no such tag remains, so a tracker comment cannot close the block. The joined entries stop before the one that would pass 6,000 characters; the block ends at `</past_lessons>` with no trailing line break.
 
 The runner drops a `Learning` row when its title starts with the issue identifier and a space, because that row is the issue's own learnings comment.
 
@@ -194,7 +194,7 @@ The runner drops a `Learning` row when its title starts with the issue identifie
 | the issue title is empty, equals the issue identifier, or equals the issue id | no |
 | any other implementation or gap-fill run with `options.callTool` | yes, one time |
 
-**Storage.** The guarded block lands on the pipeline context as `pastLessons`, beside `planningContext`, and stays there for the run. It is not a step input, so it is not reported to the orchestrator with each step. The first implement prompt of iteration 1 and the built-in post-push code-review prompt consume it; later implement iterations and the in-loop review do not.
+**Storage.** The guarded block lands on the pipeline context as `pastLessons`, beside `planningContext`, and stays there for the run. It is not a declared step input. It is part of the first implement prompt, and the `implement.1` step reports that prompt to the orchestrator as `inputs.prompt`. Thus the graph text is stored where the implement prompt is stored. The first implement prompt of iteration 1 and the built-in post-push code-review prompt consume it; later implement iterations and the in-loop review do not.
 
 **Limits.** The text comes from tracker comments of each project in the orchestrator's scope, so a project can see another project's merged learnings. The guard text is the only control: the content is never executed, and the type filter, the entry cap and the tag stripping only bound what reaches the prompt. A failed or slow call does not fail or slow the run past the tool-call timeout; the helper resolves `undefined` and the run proceeds without the block. A `degraded: true` answer is used as it is.
 
