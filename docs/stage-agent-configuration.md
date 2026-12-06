@@ -265,6 +265,14 @@ OpenAI and ChatGPT plan providers get no header, and `provider.order` is never
 set, because a manual provider order turns sticky routing off. There is no new
 setting or environment variable.
 
+Harnesses that send no `x-session-id` get the same routing through the shared
+OpenRouter usage meter. The stage executor passes the run's id to the meter, and
+the meter adds `x-session-id` to each forwarded call that lacks one. A request
+that already carries the header is forwarded with its own value, so Codex
+behavior is unchanged. The meter ignores an invalid id (empty, longer than 256
+characters, or outside the non-space printable ASCII range `\x21`-`\x7e`)
+rather than forwarding a header value that would fail every call.
+
 Re-run the proof with:
 
 ```bash

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
-import { startOpenRouterMeter, type OpenRouterMeter } from "../pipeline/openrouter-meter.js";
+import { startOpenRouterMeter, type OpenRouterMeter, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 
 const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
 
@@ -105,8 +105,8 @@ describe("startOpenRouterMeter", () => {
   const meters: OpenRouterMeter[] = [];
   const servers: http.Server[] = [];
 
-  const start = async (upstream: string): Promise<OpenRouterMeter> => {
-    const meter = await startOpenRouterMeter({ upstream });
+  const start = async (upstream: string, options: Omit<StartOpenRouterMeterOptions, "upstream"> = {}): Promise<OpenRouterMeter> => {
+    const meter = await startOpenRouterMeter({ upstream, ...options });
     meters.push(meter);
     return meter;
   };
@@ -301,6 +301,88 @@ describe("startOpenRouterMeter", () => {
     expect(hit.headers["x-keep"]).toBe("yes");
     expect(hit.headers["x-hop"]).toBeUndefined();
     expect(hit.headers.connection).not.toContain("x-hop");
+  });
+
+  it("adds the configured session id when the request has no x-session-id", async () => {
+    const sessionId = "run-session-22222222-2222-4222-8222-222222222222";
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-session"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { sessionId });
+
+    const reply = await call(meter, `{"model":"x"}`);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].headers["x-session-id"]).toBe(sessionId);
+    expect(meter.calls()).toEqual([{ generationId: "gen-session", costUsd: null }]);
+  });
+
+  it("keeps a caller's own x-session-id, including a mixed-case header name or an empty value", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-caller-session"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { sessionId: "meter-session" });
+
+    await rawCall(meter, "{}", { "X-Session-Id": "caller-session" });
+    await rawCall(meter, "{}", { "x-session-id": "" });
+
+    expect(upstream.hits[0].headers["x-session-id"]).toBe("caller-session");
+    expect(upstream.hits[1].headers["x-session-id"]).toBe("");
+  });
+
+  it("adds no header when no session id is configured", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-no-session"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    await call(meter, "{}");
+
+    expect(upstream.hits[0].headers["x-session-id"]).toBeUndefined();
+  });
+
+  it.each([
+    ["empty", ""],
+    ["257 characters", "a".repeat(257)],
+    ["a space", "has space"],
+    ["a newline", "line\nbreak"],
+    ["a non-ASCII character", "session-\u2603"],
+  ])("ignores an invalid session id with %s and forwards the call", async (_label, sessionId) => {
+    const body = `{"id":"gen-invalid-session","usage":{"cost":"0.01"}}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, body));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { sessionId });
+
+    const reply = await call(meter, "{}");
+
+    expect(reply.status).toBe(200);
+    expect(reply.bytes.toString("utf8")).toBe(body);
+    expect(upstream.hits[0].headers["x-session-id"]).toBeUndefined();
+    expect(meter.calls()).toEqual([{ generationId: "gen-invalid-session", costUsd: "0.01" }]);
+  });
+
+  it("ignores a session id ending in a newline and forwards the call intact", async () => {
+    const body = `{"id":"gen-trailing-newline","usage":{"cost":"0.02"}}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, body));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { sessionId: "session\n" });
+
+    const reply = await call(meter, "{}");
+
+    expect(reply.status).toBe(200);
+    expect(reply.bytes.toString("utf8")).toBe(body);
+    expect(upstream.hits[0].headers["x-session-id"]).toBeUndefined();
+    expect(meter.calls()).toEqual([{ generationId: "gen-trailing-newline", costUsd: "0.02" }]);
+  });
+
+  it.each([
+    ["1 character", "a"],
+    ["256 characters", "a".repeat(256)],
+  ])("accepts a %s session id", async (_label, sessionId) => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-valid-session"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { sessionId });
+
+    await call(meter, "{}");
+
+    expect(upstream.hits[0].headers["x-session-id"]).toBe(sessionId);
   });
 
   it("never uses Host or an absolute request target to choose the destination", async () => {
