@@ -528,6 +528,80 @@ describe("startOpenRouterMeter", () => {
     ]);
   });
 
+  it("reads a valid x-generation-id header only when no body rule supplies an id", async () => {
+    const replies = [
+      { body: `{"usage":{"cost":"0.01"}}`, header: "gen-abc" },
+      { body: `{"id":"gen-body","usage":{"cost":"0.02"}}`, header: "gen-header" },
+      { body: `{"usage":{"cost":"0.03"}}`, header: "not-a-gen" },
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => {
+      const reply = replies[index++];
+      res.writeHead(200, { "content-type": "application/json", "x-generation-id": reply.header });
+      res.end(reply.body);
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    for (let i = 0; i < replies.length; i++) await call(meter, "{}");
+
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-abc", costUsd: "0.01" },
+      { generationId: "gen-body", costUsd: "0.02" },
+      { generationId: null, costUsd: "0.03" },
+    ]);
+  });
+
+  it("reads a valid x-generation-id header for SSE only when no response.id supplies an id", async () => {
+    const streams = [
+      `event: message_start\ndata: {"type":"message_start","usage":{"cost":"0.11"}}\n\n`,
+      `event: response.created\ndata: {"type":"response.created","response":{"id":"gen-sse-body"}}\n\n`,
+      `event: message_start\ndata: {"type":"message_start","usage":{"cost":"0.13"}}\n\n`,
+    ];
+    const headers = ["gen-sse-header", "gen-sse-header", "not-a-gen"];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream", "x-generation-id": headers[index] });
+      res.end(streams[index++]);
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    for (let i = 0; i < streams.length; i++) await call(meter, "{}");
+
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-sse-header", costUsd: "0.11" },
+      { generationId: "gen-sse-body", costUsd: null },
+      { generationId: null, costUsd: "0.13" },
+    ]);
+  });
+
+  it("takes the last root usage.cost from a non-Responses stream and keeps a terminal Responses cost", async () => {
+    const streams = [
+      `event: message_start\ndata: {"type":"message_start","usage":{"cost":"0.11"}}\n\n` +
+        `event: message_delta\ndata: {"type":"message_delta","usage":{"cost":"0.22"}}\n\n`,
+      `event: message_start\ndata: {"type":"message_start","usage":{}}\n\n` +
+        `event: message_delta\ndata: {"type":"message_delta","usage":{}}\n\n`,
+      `event: message_start\ndata: {"type":"message_start","usage":{"cost":"0.33"}}\n\n` +
+        `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":"0.44"}}}\n\n` +
+        `event: message_delta\ndata: {"type":"message_delta","usage":{"cost":"0.55"}}\n\n`,
+      `event: message_delta\ndata: {"type":"message_delta"}\n\n` +
+        `event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"cost":"0.66"}}}\n\n` +
+        `event: message_stop\ndata: {"type":"message_stop","usage":{"cost":"0.77"}}\n\n`,
+    ];
+    let index = 0;
+    const upstream = await fakeUpstream((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(streams[index++]);
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url);
+
+    for (let i = 0; i < streams.length; i++) await call(meter, "{}");
+
+    expect(meter.calls().map((c) => c.costUsd)).toEqual(["0.22", null, "0.44", "0.66"]);
+  });
+
   it("preserves an unexpected content encoding without parsing it", async () => {
     const compressed = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe]);
     const upstream = await fakeUpstream((_req, res) => {

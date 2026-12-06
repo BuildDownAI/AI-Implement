@@ -24,7 +24,7 @@ import {
   type LogLevel,
   type RunTelemetry,
 } from "./types.js";
-import { startOpenRouterMeter, meteredCostUsd, type OpenRouterMeter, type OpenRouterMeterCall, type StartOpenRouterMeterOptions } from "./openrouter-meter.js";
+import { startOpenRouterMeter, meteredCostUsd, withMeterNoProxy, type OpenRouterMeter, type OpenRouterMeterCall, type StartOpenRouterMeterOptions } from "./openrouter-meter.js";
 
 /** One fixed warning when the loopback meter cannot start; the run then reaches OpenRouter directly. */
 const OPENROUTER_METER_START_WARNING = "[codex] OpenRouter meter could not start; sending calls straight to OpenRouter";
@@ -32,6 +32,11 @@ const OPENROUTER_METER_START_WARNING = "[codex] OpenRouter meter could not start
 /** Complete telemetry with no observed usage; the metered cost fills `costUsd` at the call site. */
 function emptyTelemetry(outcome: RunTelemetry["outcome"]): RunTelemetry {
   return { outcome, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
+}
+
+/** The meter's `/api/v1` origin without that last segment: Claude Code appends its own `/v1/messages`. */
+function claudeMeterBaseUrl(meterBaseUrl: string): string {
+  return meterBaseUrl.replace(/\/v1$/, "");
 }
 
 /**
@@ -259,14 +264,6 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       if (!base) throw new AgentStageError("The stage selection cannot be attributed safely; refusing to run it");
       const attribute = (outcomeHint: InvocationAttributionV1["outcome"], telemetry?: RunTelemetry): InvocationAttributionV1 =>
         withOutcome(base, outcomeHint, telemetry);
-      // Claude Code reports its own `total_cost_usd`, which is not the OpenRouter price. A Claude run on
-      // OpenRouter stores no cost, on both the recorded attribution and the returned/carried telemetry, so
-      // reports estimate it from the tokens and the price table (AII-2228). The captured `selection` is used
-      // because `switchOnFailure` changes `effectiveAccounts` for the next call before attribution happens.
-      const claudeOnOpenRouter = selection.agent === "claude" && selection.provider === "openrouter";
-      const normalizeCost = (telemetry: RunTelemetry | undefined): RunTelemetry | undefined =>
-        claudeOnOpenRouter && telemetry ? { ...telemetry, costUsd: null } : telemetry;
-
       // Snapshot values always win; caller and repository model/timeout values are discarded.
       const call: InvokeParams = { ...params, model: selection.model, invocationTimeoutMs: selection.invocationTimeoutMs };
       delete call.openrouterBaseUrl;
@@ -287,7 +284,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             : new AgentRecoveryRequiredError("held", profileId);
         }
         if (selection.agent === "claude" && claudeHeld) throw claudeHeld;
-        if (selection.agent === "codex" && selection.provider === "openrouter") {
+        if (selection.provider === "openrouter") {
           meterAttempted = true;
           try {
             meter = await (options.startMeter ?? startOpenRouterMeter)();
@@ -307,7 +304,12 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           const recovery = new Promise<never>((_, reject) => (signalRecovery = reject));
           const invocation = auth.invoke(profileId, async (selected) => {
             try {
-              return await getClaude().invoke(call, { env: selected.env });
+              // A started meter serves Claude too: point it at the meter's origin and keep loopback
+              // traffic off any proxy. The meter forwards each path unchanged to the fixed origin.
+              const env = selection.provider === "openrouter" && meter
+                ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: claudeMeterBaseUrl(meter.baseUrl) })
+                : selected.env;
+              return await getClaude().invoke(call, { env });
             } catch (err) {
               if (isPossiblyLiveChild(err)) {
                 const held = new AgentRecoveryRequiredError("child_possibly_live", profileId);
@@ -331,7 +333,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             costUsd: meter ? meteredCostUsd(calls!) : null,
           } };
         }
-        const telemetry = normalizeCost(result.telemetry);
+        const telemetry = result.telemetry;
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
         recordInvocationOf(attribution, telemetry, result.attempts);
@@ -362,7 +364,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             } });
           }
           if (reachedExecutor) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
-          const carried = normalizeCost((err as { telemetry?: RunTelemetry }).telemetry);
+          const carried = (err as { telemetry?: RunTelemetry }).telemetry;
           if (carried && carried !== (err as { telemetry?: RunTelemetry }).telemetry) Object.assign(err, { telemetry: carried });
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });

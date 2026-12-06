@@ -138,11 +138,11 @@ For an `openrouter-api-key` profile, the selected model environment contains the
 | `ANTHROPIC_API_KEY` | Empty string |
 | `OPENROUTER_API_KEY` | The selected API key |
 
-The endpoint is fixed in code; inherited endpoints and credentials cannot override it. Claude Code uses the bearer token, with the Anthropic API key explicitly empty. Codex reads `OPENROUTER_API_KEY` through its dedicated OpenRouter provider. Other auth modes receive neither the OpenRouter key nor the Anthropic base URL. Configured repository processes (install, setup, verify and teardown) receive neither the key nor the endpoint.
+The endpoint is fixed in code; inherited endpoints and credentials cannot override it. During a stage call the stage executor rewrites `ANTHROPIC_BASE_URL` to its loopback meter origin, and the meter forwards every path to that fixed endpoint. Claude Code uses the bearer token, with the Anthropic API key explicitly empty. Codex reads `OPENROUTER_API_KEY` through its dedicated OpenRouter provider. Other auth modes receive neither the OpenRouter key nor the Anthropic base URL. Configured repository processes (install, setup, verify and teardown) receive neither the key nor the endpoint.
 
 The model name passes through unchanged: use an OpenRouter model ID such as `anthropic/<model>`. Environment tests cover construction and stripping; a post-landing operator run against the pinned Claude Code version remains the integration proof.
 
-A Claude Code run on OpenRouter stores no cost. Claude Code reports its own session cost, which is not the OpenRouter price of the model, so the stage executor discards it for the `claude` + `openrouter` selection. The reports estimate the cost from the recorded tokens and the price table instead. This applies to the recorded attribution and to the returned or thrown telemetry alike; tokens, cache tokens and outcome are unchanged. Claude runs on Anthropic or Bedrock, and Codex runs, are unaffected.
+A Claude Code run on OpenRouter stores the OpenRouter cost measured by the stage executor's loopback meter, not Claude Code's own reported session cost. The meter reads the real per-call cost from OpenRouter's replies and sums it; zero calls, or any call without a cost, gives `null` / `unavailable`. This applies to the recorded attribution and to the returned or thrown telemetry alike; tokens, cache tokens and outcome are unchanged. Claude runs on Anthropic or Bedrock are unaffected.
 
 ### API keys and Codex stages
 
@@ -150,7 +150,7 @@ An `openai-api-key` profile works for every Codex stage, including review and pl
 
 An `openrouter-api-key` profile selects the `openrouter` provider (`name = "OpenRouter"`) for both `codex exec` and `codex app-server` (planning and review), including the generated `config.toml` and thread request. Its fixed code endpoint is `https://openrouter.ai/api/v1`, with `env_key = "OPENROUTER_API_KEY"`, `wire_api = "responses"`, `requires_openai_auth = false` and `supports_websockets = false`. The model ID passes unchanged, for example `openai/<model>` or an open model ID. The URL never travels through `OPENAI_BASE_URL`; that variable still permits only the existing local test endpoints. `OPENROUTER_API_KEY` and the shared invocation environment’s `ANTHROPIC_AUTH_TOKEN` alias are excluded from model-run shell commands. Live compatibility with the pinned Codex requires an operator test; the unknown-model metadata warning for non-OpenAI models is accepted.
 
-The stage executor routes Codex + OpenRouter calls through one loopback meter per invocation, shared across internal retries and closed in `finally`. The meter reads usage from Codex's OpenRouter replies; see [pipeline architecture](pipeline-architecture.md#openrouter-usage-meter) for the meter and [Codex metering and cost for OpenRouter](stage-agent-configuration.md#codex-metering-and-cost-for-openrouter) for routing, cost reporting and startup fallback.
+The stage executor routes every OpenRouter call, for both Codex and Claude, through one loopback meter per invocation, shared across internal retries and closed in `finally`. The meter reads usage from OpenRouter's replies; see [pipeline architecture](pipeline-architecture.md#openrouter-usage-meter) for the meter and [OpenRouter metering and cost](stage-agent-configuration.md#codex-metering-and-cost-for-openrouter) for routing, cost reporting and startup fallback.
 
 ## Check which profile a run used
 

@@ -13,6 +13,7 @@ import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
 import { computeBackoffMs } from "./retry-backoff.js";
 import { suspendOriginWriteCredential } from "./executor.js";
 import { CHATGPT_PLAN_ACCESS_TOKEN_ENV, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
+import { withMeterNoProxy } from "./openrouter-meter.js";
 
 /** Default provider; the selected invocation can choose a ChatGPT plan or OpenRouter provider. */
 export const CODEX_PROVIDER = "openai";
@@ -178,9 +179,6 @@ const RESUME_PROMPT = "Continue the task from where you stopped. Your previous t
 const DEFAULT_TERM_WAIT_MS = 5_000;
 const DEFAULT_KILL_WAIT_MS = 5_000;
 const POLL_MS = 10;
-
-/** Added to the Codex child's proxy bypass while a meter is active, so meter traffic never reaches a proxy. */
-const METER_NO_PROXY_HOST = "127.0.0.1";
 
 /** Pinned-CLI rejections of an option or value we pass. Never retried, never falls back. */
 const CONFIG_REJECTION_RE =
@@ -489,20 +487,6 @@ function redactValues(text: string, secrets: readonly string[]): string {
 function sumNullable(a: number | null | undefined, b: number | null | undefined): number | null {
   if (a == null && b == null) return null;
   return (a ?? 0) + (b ?? 0);
-}
-
-/**
- * Adds `127.0.0.1` to the Codex child's `NO_PROXY`/`no_proxy` while a meter is active. `HTTP(S)_PROXY`
- * reaches the model child, so without this the loopback meter traffic would be sent to the proxy.
- * Existing entries are kept; the value is only rewritten when the host is missing.
- */
-function withMeterNoProxy(env: Record<string, string>): Record<string, string> {
-  const add = (value: string | undefined): string => {
-    const tokens = (value ?? "").split(",").map((token) => token.trim()).filter(Boolean);
-    return tokens.includes(METER_NO_PROXY_HOST) ? tokens.join(",") : [...tokens, METER_NO_PROXY_HOST].join(",");
-  };
-  // Always cover both spellings so the child's proxy stack cannot pick the unpatched one.
-  return { ...env, NO_PROXY: add(env.NO_PROXY), no_proxy: add(env.no_proxy) };
 }
 
 /**
