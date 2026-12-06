@@ -1275,7 +1275,7 @@ export class CodexExecutor implements LLMExecutor {
           onDriverDone({
             result: {
               stdout: "",
-              stderr: "codex app-server transport: protocol_error",
+              stderr: "codex app-server transport: protocol_error: driver rejected",
               exitCode: 1,
               tokensUsed: 0,
               terminalStatus: { subtype: "error", isError: true },
