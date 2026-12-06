@@ -87,7 +87,7 @@ the date such litigation is filed.
 ## 4. Right to Relicense and to Offer Under Multiple Licenses
 
 **This Section is the reason this Agreement exists in addition to the Project's
-open source license, and You should read it carefully before signing.**
+license, and You should read it carefully before signing.**
 
 **4.1** You acknowledge and agree that the sublicensing right granted in
 Section 2 expressly includes the right for BuildDown, in its sole discretion, to:

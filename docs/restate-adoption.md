@@ -65,18 +65,19 @@ The refresh grant now needs the sidecar up, a dependency `verifyMcpToken` and ev
 
 ADRs 017, 018, 023, and 025 are all still Proposed. The AII-687 tree built the foundation but no run kind has migrated: the run-kind service set is empty and kg-refresh (AII-683) has not landed. Each migration lands as three slices — add, switch, delete — and the switch slice reverts alone, so a failure is local and reversible (ADR 018 § Decision 6). Each is judged against the six-criterion table in ADR 017 § Decision, and a failure moves the ADR to Rejected with the run kind shipping its pre-Restate design. **Net: contingent adoption is the disciplined way to take on an engine** — the project never bets the pipeline on an unproven dependency, and "not yet proven" is a statement about sequencing, not about risk taken.
 
-### Licensing: no, do not relicense our own code
+### Licensing: the Restate dependency does not set our licence
 
 The concern is that depending on a Business Source License 1.1 component pressures AI-Implement toward BSL. It does not, and the split matters:
 
 | Component | Licence | How we use it |
 |---|---|---|
-| AI-Implement, BuildDownAI/skills | Apache-2.0 | our own source |
+| AI-Implement | BSL 1.1 (see LICENSE) | our own source |
+| BuildDownAI/skills | Apache-2.0 | our own source |
 | `@restatedev/restate-sdk` | MIT | imported into our code, shipped in our image |
 | `@restatedev/restate-sdk-testcontainers` | MIT | removed 2026-10-10 (AII-1195); no longer a dependency |
 | `@restatedev/restate-server` (v1.7.10) | BSL 1.1 | run unmodified as a sidecar binary |
 
-The code we compile and distribute — the SDK — is MIT and imposes nothing. Only the server binary is BSL, and we run it unmodified as a separate process; we do not distribute a modified Restate server, which is what BSL's terms govern. A dependency's licence does not propagate to a project that merely runs it, and BSL 1.1 additionally converts to an open licence at its change date (Apache-2.0 for Restate; read the server's own `LICENSE` for the exact date and the additional-use grant). **Keep AI-Implement and the skills repo Apache-2.0.** There is no legal or practical reason to move our code to BSL, and doing so would give away the permissive terms our own users rely on for no benefit. The one thing worth doing is recording, in a dependency note, that the server binary is BSL and why that is acceptable — which is what ADR 017 already states.
+The code we compile and distribute — the SDK — is MIT and imposes nothing. Only the server binary is BSL, and we run it unmodified as a separate process; we do not distribute a modified Restate server, which is what BSL's terms govern. A dependency's licence does not propagate to a project that merely runs it, and BSL 1.1 additionally converts to an open licence at its change date (Apache-2.0 for Restate; read the server's own `LICENSE` for the exact date and the additional-use grant). AI-Implement moved to BSL 1.1 in December 2026 as a business decision of its own, to stop a third party from selling it as a managed service. The Restate dependency did not cause that change, and the skills repo stays Apache-2.0. The one thing worth doing is recording, in a dependency note, that the server binary is BSL and why that is acceptable — which is what ADR 017 already states.
 
 ## Where to read more
 
