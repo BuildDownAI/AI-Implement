@@ -182,6 +182,8 @@ Source: <iri>
 
 Each entry is exactly three lines. Line breaks inside a title or snippet become spaces, and the guard tag is stripped from the title, the IRI and the snippet so a tracker comment cannot close the block. The joined entries stop before the one that would pass 6,000 characters; the block ends at `</past_lessons>` with no trailing line break.
 
+The runner drops a `Learning` row when its title starts with the issue identifier and a space, because that row is the issue's own learnings comment.
+
 **When it is fetched.** Exactly one fetch per run, and only when the run is eligible:
 
 | State | Fetch |
