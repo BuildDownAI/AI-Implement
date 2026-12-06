@@ -636,3 +636,43 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     },
   };
 }
+
+/**
+ * Exact decimal sum of the meter's per-call costs, converted to a number only at this boundary. The
+ * meter emits plain non-negative decimal text (e.g. `0.00000015`), so no exponent handling is needed.
+ * Zero calls, or any call without a readable cost, yields null — never 0.
+ */
+export function meteredCostUsd(calls: readonly OpenRouterMeterCall[]): number | null {
+  if (calls.length === 0) return null;
+  let total = 0n;
+  let scale = 0;
+  const scaled: Array<{ value: bigint; scale: number }> = [];
+  for (const call of calls) {
+    const parsed = call.costUsd === null ? null : parseDecimal(call.costUsd);
+    if (!parsed) return null;
+    scaled.push(parsed);
+    if (parsed.scale > scale) scale = parsed.scale;
+  }
+  for (const { value, scale: own } of scaled) total += value * 10n ** BigInt(scale - own);
+  // Format the exact integer sum back to plain decimal text and convert that text once. Dividing two
+  // separately converted operands (Number(total) / 10 ** scale) turns a finite cost into NaN when both
+  // overflow, and rounds intermediates for no reason.
+  return Number(formatDecimal(total, scale));
+}
+
+/** Renders a non-negative scaled integer as plain decimal text with no exponent, trailing zeros trimmed. */
+function formatDecimal(value: bigint, scale: number): string {
+  if (scale === 0) return value.toString();
+  const digits = value.toString().padStart(scale + 1, "0");
+  const whole = digits.slice(0, digits.length - scale);
+  const fraction = digits.slice(digits.length - scale).replace(/0+$/, "");
+  return fraction.length > 0 ? `${whole}.${fraction}` : whole;
+}
+
+/** Parses plain decimal text (`123`, `0.0001`) to an integer at its own scale; rejects anything else. */
+function parseDecimal(text: string): { value: bigint; scale: number } | null {
+  const match = /^(0|[1-9]\d*)(?:\.(\d+))?$/.exec(text);
+  if (!match) return null;
+  const fraction = match[2] ?? "";
+  return { value: BigInt(`${match[1]}${fraction}`), scale: fraction.length };
+}

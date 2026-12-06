@@ -5,7 +5,6 @@ import type { ReviewerSelection } from "../config.js";
 import type { RetryPolicy } from "./retry-backoff.js";
 import type { ReviewerDefinition } from "./reviewers/registry.js";
 import type { FailureRecord } from "./failure-classification.js";
-import type { OpenRouterMeterCall } from "./openrouter-meter.js";
 import { STAGE_NAMES, type AccountAuthMode, type StageName } from "../agent-config.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 
@@ -548,14 +547,11 @@ export interface LLMResult {
   failure?: FailureRecord;
   /** Optional diagnostic attribution (AII-946); mirrors `telemetry.attribution` for results without telemetry. */
   attribution?: InvocationAttributionV1;
-  /**
-   * OpenRouter calls this invocation's loopback meter observed, in request order (AII-2189).
-   * Absent for other providers, when metering could not start, or when the call made no request.
-   */
-  openrouterCalls?: OpenRouterMeterCall[];
 }
 
 export interface InvokeParams {
+  /** Stage-owned OpenRouter meter endpoint for this invocation. */
+  openrouterBaseUrl?: string;
   prompt: string;
   model: string;
   maxTurns?: number;

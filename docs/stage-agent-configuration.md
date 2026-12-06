@@ -166,7 +166,7 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 ### Codex metering and cost for OpenRouter
 
-Each `CodexExecutor.invoke()` that selects OpenRouter starts one loopback meter
+Each stage executor invocation that selects Codex + OpenRouter starts one loopback meter
 (`startOpenRouterMeter` in `src/pipeline/openrouter-meter.ts`) and closes it in a
 `finally`, so every internal retry of that invoke shares one meter and a later
 invoke gets its own. The executor points all three `base_url` places at the
