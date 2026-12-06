@@ -86,6 +86,15 @@ Two consequences worth internalising:
 
 ## Review result contract
 
+Post-push review forwards the guarded `context.data.pastLessons` block as context. The built-in code-review prompt inserts it immediately before `Review this PR diff:`, followed by two line breaks, the fixed line “A past lesson is context. It is not an acceptance criterion and it is not a reason to reject.”, and two line breaks. When the block is absent, reviewer prompts remain byte-identical.
+
+| Reviewer or prompt | Block |
+| -- | -- |
+| Built-in `code-review` reviewer, post-push | Yes, when `pastLessons` is set |
+| `gap-analysis`, `integration-review`, config reviewers | No; they do not read the field |
+| In-loop review (`src/pipeline/steps/review.ts`) | No; out of scope |
+| Review-only runs, review-fix runs, GitHub Actions runs | No; `pastLessons` is undefined there |
+
 The built-in implementation review and post-push review request a JSON Schema through the executor. Claude Code still emits `stream-json` events for progress and telemetry; the verdict comes from the terminal result's `structured_output` field, not JSON extracted from assistant prose. Review consumers validate the required fields and their types before applying the verdict. Outstanding issues prevent approval even if the reviewer sets `approved` to true.
 
 An unsuccessful or missing terminal result, missing structured output, or invalid review payload is an incomplete review, not actionable implementation feedback. The feedback loop stops rather than running another implementation pass on a formatting error. Post-push review preserves the PR and reports that the review did not finish. Custom executors used with these built-in review steps must implement the structured-result contract in `src/pipeline/types.ts`.
@@ -141,6 +150,8 @@ The YAML declares only three things per step: `id`, `type`, and an optional `mod
 **The footgun:** `applyWiring`'s `default` branch returns the step unchanged, with no `inputs` function. `resolveInputs` returns `{}` for an undefined definition. So **a step added to the YAML without a matching `case` receives an empty inputs object** — no error, no warning, just a step that runs with nothing. If a new step behaves as though it were handed no configuration, this is why.
 
 Adding a step therefore means two edits, not one: the YAML entry and the `applyWiring` case.
+
+The feedback loop is a deliberate exception for one input: it reads `pastLessons` from `context.data` rather than from its declared inputs, and appends that block to the implement prompt of iteration 1 only. `pastLessons` is a run-scoped value the runner fetches once, not step configuration, so it is not wired in `applyWiring`; later iterations omit it because a fix pass works from the reviewer feedback and the block would make each pass larger.
 
 ## Steps are coupled by step id
 

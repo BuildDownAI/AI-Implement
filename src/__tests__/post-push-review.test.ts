@@ -178,6 +178,23 @@ function reviewerMap(definitions: ReviewerDefinition[]): ReadonlyMap<string, Rev
 }
 
 describe("postPushReviewStep", () => {
+  it("forwards past lessons to the built-in code-review executor prompt", async () => {
+    const pastLessons = "<past_lessons>\nKnown error, guarded as context.\n</past_lessons>";
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: true, findings: [], summary: "lgtm",
+      checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }],
+    }));
+    const out = await runReview(makeCtx(invoke, { pastLessons }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+    expect(out.approved).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invokePrompt(invoke, 0)).toContain(pastLessons);
+  });
+
   it("publishes authenticated inline findings and retains unmapped findings in the body", async () => {
     const comments: string[] = [];
     const gh = vi.fn((args: string[]) => {

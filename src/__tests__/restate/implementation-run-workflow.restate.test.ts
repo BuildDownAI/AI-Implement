@@ -70,6 +70,7 @@ import {
   startRetryEnabled, startVariants, stopAll, waitForStep, type Gate,
 } from "./harness.js";
 import { registerOwnedRunContract, type OwnedRunAdapter, type OwnedRunFaults } from "./owned-run-contract.js";
+import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 
 const SLOW = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 240_000, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100 };
 const WINDOW = { ...SLOW, confirmWindowMs: 400 };
@@ -561,6 +562,8 @@ describe("ImplementationRun durable workflow", () => {
         GITHUB_DEFAULT_BRANCH: "main", GITHUB_OWNER: "o", GITHUB_REPO: w.dispatchId, GITHUB_TOKEN: "synthetic-token",
         RUN_TOKEN: "synthetic-result-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
       const prUrl = `https://github.com/o/${w.dispatchId}/pull/1`;
+      const tools = createFakeOrchestratorTools();
+      tools.setAnswer({ content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ query: "Implement", count: 0, degraded: false, results: [] }) }] }) }] });
       const runner = createRunnerService({ runId: w.dispatchId, runAutonomous: async options => {
         w.sc.runnerOpen = true;
         try {
@@ -583,7 +586,7 @@ describe("ImplementationRun durable workflow", () => {
           });
         } finally { w.sc.runnerOpen = false; }
       } });
-      const server = http2.createServer(createEndpointHandler({ services: [runner] }));
+      const server = http2.createServer(createEndpointHandler({ services: [runner, tools.service] }));
       server.on("session", session => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
       onTestFinished(async () => {
         launchGate.release();
