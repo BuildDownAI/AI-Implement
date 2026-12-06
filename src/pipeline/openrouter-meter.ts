@@ -6,10 +6,11 @@ import type { Transform } from "node:stream";
 import zlib from "node:zlib";
 
 /**
- * A loopback Responses-API meter for OpenRouter calls. It forwards every request byte for byte to
- * the fixed OpenRouter endpoint and reads `usage.cost` and the generation id from a transient copy
- * of the reply. The account key travels in `Authorization`; no header value, request body or reply
- * body is ever logged or retained after parsing.
+ * A loopback meter for OpenRouter calls, shared by every harness. It forwards every request byte for
+ * byte to the fixed OpenRouter endpoint and reads cost and the generation id from a transient copy of
+ * the reply, using rules that do not depend on the API form. The account key travels in
+ * `Authorization`; no header value, request body or reply body is ever logged or retained after
+ * parsing.
  */
 
 export interface OpenRouterMeterCall {
@@ -67,6 +68,8 @@ interface CostCandidate {
 
 interface EventMetadata {
   type: string | null;
+  /** True when the event object carries a `response` envelope; the root-cost rule excludes those. */
+  hasResponseEnvelope: boolean;
   hasId: boolean;
   /** SSE latches the generation id on the first event whose response envelope carries an id key. */
   hasResponseId: boolean;
@@ -89,6 +92,12 @@ const hasOwn = (record: JsonRecord, key: string): boolean => Object.prototype.ha
 
 const headerText = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? value.join(",") : (value ?? "");
+
+/** A reply header's generation id, accepted only when it has the same shape as a body id. */
+function headerGenerationId(value: string | string[] | undefined): string | null {
+  const candidate = headerText(value).trim();
+  return GENERATION_ID.test(candidate) ? candidate : null;
+}
 
 function headerTokens(value: string | string[] | undefined): string[] {
   return headerText(value)
@@ -192,7 +201,7 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
     }
   }
   const type = typeof root.type === "string" ? root.type : eventName || null;
-  return { ok: true, metadata: { type, hasId, hasResponseId, id, hasCost, costUsd } };
+  return { ok: true, metadata: { type, hasResponseEnvelope: response !== null, hasId, hasResponseId, id, hasCost, costUsd } };
 }
 
 class SseObserver implements Observer {
@@ -204,6 +213,8 @@ class SseObserver implements Observer {
   private capped = false;
   private eventName = "";
   private idSeen = false;
+  /** A terminal Responses cost has decided the call; later root costs must not replace it. */
+  private terminalCostSeen = false;
 
   constructor(
     private readonly state: OpenRouterMeterCall,
@@ -302,6 +313,11 @@ class SseObserver implements Observer {
     }
     if (metadata.type !== null && TERMINAL_SSE_EVENTS.has(metadata.type) && metadata.hasCost) {
       // The last terminal event that carries a cost decides, even when that text is unreadable.
+      this.terminalCostSeen = true;
+      this.state.costUsd = metadata.costUsd;
+    } else if (!this.terminalCostSeen && !metadata.hasResponseEnvelope && metadata.hasCost) {
+      // A non-Responses stream reports cost at the root; the last such event decides unless a
+      // terminal Responses event has already supplied one.
       this.state.costUsd = metadata.costUsd;
     }
   }
@@ -501,6 +517,10 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
             if (!res.destroyed) res.destroy();
           });
 
+          // OpenRouter carries the call id on this header for every API form. A body id found by
+          // the existing rules wins because both readers overwrite this value when they find one.
+          if (call.generationId === null) call.generationId = headerGenerationId(proxyRes.headers["x-generation-id"]);
+
           const responseHeaders = dropHopByHop(proxyRes.headers, "response");
           const status = proxyRes.statusCode ?? 502;
           try {
@@ -658,6 +678,23 @@ export function meteredCostUsd(calls: readonly OpenRouterMeterCall[]): number | 
   // separately converted operands (Number(total) / 10 ** scale) turns a finite cost into NaN when both
   // overflow, and rounds intermediates for no reason.
   return Number(formatDecimal(total, scale));
+}
+
+/** Added to a model child's proxy bypass while a meter is active, so meter traffic never reaches a proxy. */
+const METER_NO_PROXY_HOST = "127.0.0.1";
+
+/**
+ * Adds `127.0.0.1` to a model child's `NO_PROXY`/`no_proxy` while a meter is active. `HTTP(S)_PROXY`
+ * reaches the model child, so without this the loopback meter traffic would be sent to the proxy.
+ * Existing entries are kept; the value is only rewritten when the host is missing.
+ */
+export function withMeterNoProxy(env: Record<string, string>): Record<string, string> {
+  const add = (value: string | undefined): string => {
+    const tokens = (value ?? "").split(",").map((token) => token.trim()).filter(Boolean);
+    return tokens.includes(METER_NO_PROXY_HOST) ? tokens.join(",") : [...tokens, METER_NO_PROXY_HOST].join(",");
+  };
+  // Always cover both spellings so the child's proxy stack cannot pick the unpatched one.
+  return { ...env, NO_PROXY: add(env.NO_PROXY), no_proxy: add(env.no_proxy) };
 }
 
 /** Renders a non-negative scaled integer as plain decimal text with no exponent, trailing zeros trimmed. */

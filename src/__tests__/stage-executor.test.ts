@@ -675,7 +675,7 @@ describe("static attribution validation", () => {
     expect(result.attribution?.usage).toBeNull();
   });
 
-  describe("Claude on OpenRouter stores no cost (AII-2228)", () => {
+  describe("Claude on OpenRouter cost and metering", () => {
     const withImpl = (agent: "claude" | "codex", provider: "anthropic" | "bedrock" | "openai" | "openrouter", authMode: ResolvedAgentSnapshotV1["profiles"]["implementation"]["authMode"]): ResolvedAgentSnapshotV1 => ({
       ...snapshot,
       stages: { ...snapshot.stages, implementation: { ...snapshot.stages.implementation, agent, provider } },
@@ -689,16 +689,17 @@ describe("static attribution validation", () => {
     beforeEach(() => resetJobAccounting());
     afterEach(() => resetJobAccounting());
 
-    it("clears a Claude + OpenRouter cost in both the record and the returned telemetry, keeping every other field", async () => {
+    it("uses the meter's cost for a Claude + OpenRouter call and keeps every other reported field", async () => {
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("claude", "openrouter", "openrouter-api-key"),
         auth: fakeAuth(), createClaude: () => fakeExec(priced) as never,
+        startMeter: async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.3" }]),
       });
       const result = await ex.invoke({ ...base, agentStage: "implementation" });
-      expect(result.attribution?.usage).toMatchObject({ costUsd: null, costStatus: "unavailable", tokensIn: 20, tokensOut: 4, availability: "complete" });
-      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable", tokensIn: 20, tokensOut: 4 });
+      expect(result.attribution?.usage).toMatchObject({ costUsd: 0.3, costStatus: "reported", tokensIn: 20, tokensOut: 4, availability: "complete" });
+      expect(collectedInvocations()[0].attribution.usage).toMatchObject({ costUsd: 0.3, costStatus: "reported", tokensIn: 20, tokensOut: 4 });
       expect(collectedInvocations()[0]).toMatchObject({ cacheReadTokens: 12, cacheCreationTokens: 6 });
-      expect(result.telemetry).toMatchObject({ costUsd: null, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12, cacheCreationTokens: 6, outcome: "success", numTurns: 3, durationMs: 42 });
+      expect(result.telemetry).toMatchObject({ costUsd: 0.3, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12, cacheCreationTokens: 6, outcome: "success", numTurns: 3, durationMs: 42 });
       // The executor's own object is not mutated.
       expect(priced.telemetry?.costUsd).toBe(0.25);
     });
@@ -734,11 +735,11 @@ describe("static attribution validation", () => {
       expect(result.telemetry?.costUsd).toBe(0.25);
     });
 
-    it("clears a Claude + OpenRouter cost on a thrown error that carries telemetry", async () => {
+    it("reports null cost for a thrown Claude + OpenRouter error when the meter saw no call", async () => {
       const error = Object.assign(new Error("boom"), { telemetry: { ...priced.telemetry! } });
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withImpl("claude", "openrouter", "openrouter-api-key"),
-        auth: fakeAuth(), createClaude: () => fakeExec(error) as never,
+        auth: fakeAuth(), createClaude: () => fakeExec(error) as never, startMeter: async () => fakeMeter(),
       });
       const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
       expect(err).toBe(error);
@@ -756,6 +757,7 @@ describe("static attribution validation", () => {
       const claude = { invoke: vi.fn(async () => ({ ...priced, failure })) };
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: primary, auth: fakeAuth(), accountFallbacks: { implementation: [fallback] }, createClaude: () => claude as never,
+        startMeter: async () => fakeMeter(),
       });
       const params = { ...base, agentStage: "implementation" as const };
       const first = await ex.invoke(params);
@@ -778,6 +780,7 @@ describe("static attribution validation", () => {
       const claude = { invoke: vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(priced) };
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: primary, auth: fakeAuth(), accountFallbacks: { implementation: [fallback] }, createClaude: () => claude as never,
+        startMeter: async () => fakeMeter(),
       });
       const params = { ...base, agentStage: "implementation" as const };
 
@@ -1192,6 +1195,82 @@ describe("stage-owned OpenRouter meter", () => {
   beforeEach(() => resetJobAccounting());
   afterEach(() => resetJobAccounting());
 
+  function claudeOpenRouterSnapshot(): ResolvedAgentSnapshotV1 {
+    return {
+      ...meteredSnapshot,
+      stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent: "claude" } },
+      profiles: { ...meteredSnapshot.profiles, implementation: { ...meteredSnapshot.profiles.implementation, agent: "claude" } },
+    };
+  }
+
+  /** Auth seam whose selected env already carries proxy-bypass entries, to prove both spellings are retained. */
+  function proxyAwareAuth(env: Record<string, string>) {
+    const invoke = vi.fn(async <T>(_id: string, run: (i: ModelInvocation) => Promise<T>): Promise<T> =>
+      run({ env, strippedKeys: [] }));
+    return { invoke } as unknown as Pick<ModelAuthClient, "invoke"> & { invoke: typeof invoke };
+  }
+
+  it("points a Claude + OpenRouter call at the meter origin, bypasses the proxy and stores metered cost and ids", async () => {
+    const meter = {
+      baseUrl: "http://127.0.0.1:4010/api/v1",
+      calls: vi.fn(() => [{ generationId: "gen-claude", costUsd: "0.0004" }, { generationId: "gen-claude-2", costUsd: "0.0006" }]),
+      close: vi.fn(async () => {}),
+    };
+    const auth = proxyAwareAuth(
+      { PATH: "/bin", ANTHROPIC_BASE_URL: "https://openrouter.ai/api", ANTHROPIC_AUTH_TOKEN: "synthetic-key", NO_PROXY: "corp.example", no_proxy: "cache.example" },
+    );
+    const claude = fakeExec(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth,
+      createClaude: () => claude as never, startMeter: async () => meter,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "implementation" });
+
+    const env = (claude.invoke.mock.calls[0][1] as { env: Record<string, string> }).env;
+    expect(env.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:4010/api");
+    for (const name of ["NO_PROXY", "no_proxy"] as const) {
+      expect(env[name].split(",")).toContain("127.0.0.1");
+      expect(env[name].split(",")).toContain(name === "NO_PROXY" ? "corp.example" : "cache.example");
+    }
+    expect(claude.invoke.mock.calls[0][0].openrouterBaseUrl).toBe(meter.baseUrl);
+    expect(result.telemetry?.costUsd).toBe(0.001);
+    expect(result.attribution?.usage).toMatchObject({ costUsd: 0.001, costStatus: "reported" });
+    expect(collectedOpenRouterGenerations()).toEqual([
+      { invocationId: result.attribution!.invocationId, generationIds: ["gen-claude", "gen-claude-2"] },
+    ]);
+  });
+
+  it.each([
+    { label: "meter start fails", startMeter: async () => { throw new Error("start failed"); }, calls: undefined },
+    { label: "a meter call has a null cost", startMeter: async () => fakeMeter([{ generationId: "gen-null", costUsd: null }]), calls: "meter" as const },
+  ])("stores null cost for a Claude + OpenRouter call when $label", async ({ startMeter, calls }) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const priced: LLMResult = { ...ok, telemetry: { ...ok.telemetry!, costUsd: 0.25 } };
+    const claude = fakeExec(priced);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => claude as never, startMeter,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(result.telemetry?.costUsd).toBeNull();
+    expect(result.attribution?.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+    if (calls) expect(collectedOpenRouterGenerations()).toEqual([{ invocationId: result.attribution!.invocationId, generationIds: ["gen-null"] }]);
+  });
+
+  it("replaces a thrown Claude + OpenRouter telemetry cost with null when the meter start fails", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = Object.assign(new Error("boom"), { telemetry: { ...ok.telemetry!, costUsd: 0.25 } });
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => fakeExec(error) as never,
+      startMeter: async () => { throw new Error("start failed"); },
+    });
+    const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+    expect(err).toBe(error);
+    expect(err.telemetry).toMatchObject({ costUsd: null });
+    expect(err.attribution.usage).toMatchObject({ costUsd: null, costStatus: "unavailable" });
+  });
+
   it.each([false, true])("finalizes cost and generations and closes on object error=%s", async (throws) => {
     const meter = fakeMeter([{ generationId: "gen-a", costUsd: "0.0001" }, { generationId: "gen-b", costUsd: "0.00002" }]);
     meter.close.mockRejectedValueOnce(new Error("close failed"));
@@ -1276,14 +1355,26 @@ describe("stage-owned OpenRouter meter", () => {
     expect(result.telemetry?.costUsd).toBe(expected);
   });
 
-  it.each(["codex", "claude"] as const)("starts no meter for non-metered %s selection and removes caller URL", async agent => {
-    const selected: ResolvedAgentSnapshotV1 = { ...meteredSnapshot, stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent, provider: agent === "codex" ? "openai" : "openrouter" } } };
+  it("starts no meter for a non-OpenRouter selection and removes the caller URL", async () => {
+    const selected: ResolvedAgentSnapshotV1 = { ...meteredSnapshot, stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent: "codex", provider: "openai" } } };
     const invoke = vi.fn(async (_params: InvokeParams) => ok);
     const startMeter = vi.fn(async () => fakeMeter());
     const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected, auth: fakeAuth(), createCodex: () => ({ invoke }), createClaude: () => ({ invoke }), startMeter });
     await ex.invoke({ ...base, agentStage: "implementation", openrouterBaseUrl: "caller" });
     expect(startMeter).not.toHaveBeenCalled();
     expect(invoke.mock.calls[0][0]).not.toHaveProperty("openrouterBaseUrl");
+  });
+
+  it("starts one meter for a Claude + OpenRouter selection", async () => {
+    const claudeSnapshot: ResolvedAgentSnapshotV1 = {
+      ...meteredSnapshot,
+      stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent: "claude" } },
+      profiles: { ...meteredSnapshot.profiles, implementation: { ...meteredSnapshot.profiles.implementation, agent: "claude" } },
+    };
+    const startMeter = vi.fn(async () => fakeMeter());
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeSnapshot, auth: fakeAuth(), createClaude: () => fakeExec() as never, startMeter });
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(startMeter).toHaveBeenCalledOnce();
   });
 
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {
