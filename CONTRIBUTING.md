@@ -11,7 +11,7 @@ Thanks for your interest. This is a small project; most contributions land via P
 | An individual contributing your own work | [Individual CLA](legal/ICLA.md) |
 | Contributing on behalf of an employer, or using employer time or equipment | Your employer signs the [Corporate CLA](legal/CCLA.md), **and** you sign the Individual CLA |
 
-When you open your first PR, the CLA bot will comment with a link. The status check blocks merge until it's signed.
+On your first PR, a maintainer comments `recheck`. The CLA bot then comments with a link and the sentence to sign with. We merge the PR only after you sign.
 
 **You keep ownership of your code.** The CLA is a licence, not an assignment — you can keep using, licensing and distributing your contribution however you like, including in competing projects.
 
@@ -75,6 +75,6 @@ See [SECURITY.md](SECURITY.md). Do not file public issues for security reports.
 
 ## License
 
-The project is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
+The project is licensed under the **Business Source License 1.1** — see [LICENSE](LICENSE). Each version changes to the Apache License 2.0 four years after its release.
 
-By contributing, you agree that your contributions are licensed under Apache 2.0, and that BuildDown AI LLC additionally receives the rights set out in the CLA you signed.
+By contributing, you agree that BuildDown AI LLC receives the rights set out in the CLA you signed, and that your contributions are distributed under the project's license.
