@@ -358,6 +358,64 @@ describe("guardOpenPrBeforeImplementationDispatch", () => {
     expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
   });
 
+  it("dispatches (returns false) when the merged PR is older than a newer planning run", async () => {
+    const issue = makeIssue({ identifier: "ENG-906" });
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", dispatchedAt: 1_000 }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/82");
+    log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", phase: "planning", dispatchedAt: 2_000 }));
+
+    pulls({ 82: pullRequest("closed", true) });
+
+    const consoleLogSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue);
+
+    expect(result).toBe(false);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+    expect(
+      consoleLogSpy.mock.calls.some(
+        ([msg]) => typeof msg === "string"
+          && msg.includes("ENG-906")
+          && msg.includes("#82")
+          && msg.includes("newer planning"),
+      ),
+    ).toBe(true);
+    consoleLogSpy.mockRestore();
+  });
+
+  it("skips dispatch (returns true) when the planning run is older than the merged PR", async () => {
+    const issue = makeIssue();
+    log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", phase: "planning", dispatchedAt: 1_000 }));
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", dispatchedAt: 2_000 }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/83");
+
+    pulls({ 83: pullRequest("closed", true) });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue);
+
+    expect(result).toBe(true);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+  });
+
+  it("still routes an open PR with a newer planning run to a review-fix run", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", dispatchedAt: 1_000 }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/84");
+    log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", phase: "planning", dispatchedAt: 2_000 }));
+
+    pulls({ 84: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue);
+
+    expect(result).toBe(true);
+    const pending = reviewFixQueue.getPendingReviewFixes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.reason).toBe("open_pr");
+    expect(pending[0]!.prNumber).toBe(84);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(true);
+  });
+
   it("skips dispatch (returns true) and logs when the PR state lookup fails", async () => {
     const issue = makeIssue({ identifier: "ENG-905" });
     const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));

@@ -101,6 +101,48 @@ describe("getLatestPrUrlForIssue", () => {
   });
 });
 
+describe("hasPlanningRowNewerThanLatestPr", () => {
+  it("returns false when the issue has no row with a pr_url", () => {
+    log.appendLog({ issueId: "issue-no-pr-row", executionMode: "github-actions", phase: "planning", dispatchedAt: 2_000 });
+
+    expect(log.hasPlanningRowNewerThanLatestPr("issue-no-pr-row")).toBe(false);
+  });
+
+  it("returns false when the planning row is older than the pull request row", () => {
+    log.appendLog({ issueId: "issue-old-plan", executionMode: "github-actions", phase: "planning", dispatchedAt: 1_000 });
+    const pr = log.appendLog({ issueId: "issue-old-plan", executionMode: "github-actions", dispatchedAt: 2_000 });
+    log.updateJobStatus(pr, "completed", "success", "https://github.com/o/r/pull/5");
+
+    expect(log.hasPlanningRowNewerThanLatestPr("issue-old-plan")).toBe(false);
+  });
+
+  it("returns true when the planning row is newer than the pull request row", () => {
+    const pr = log.appendLog({ issueId: "issue-new-plan", executionMode: "github-actions", dispatchedAt: 1_000 });
+    log.updateJobStatus(pr, "completed", "success", "https://github.com/o/r/pull/5");
+    log.appendLog({ issueId: "issue-new-plan", executionMode: "github-actions", phase: "planning", dispatchedAt: 2_000 });
+
+    expect(log.hasPlanningRowNewerThanLatestPr("issue-new-plan")).toBe(true);
+  });
+
+  it("compares against the newest PR-bearing row, not an older PR row", () => {
+    const oldPr = log.appendLog({ issueId: "issue-anchor", executionMode: "github-actions", dispatchedAt: 1_000 });
+    log.updateJobStatus(oldPr, "completed", "success", "https://github.com/o/r/pull/5");
+    const newPr = log.appendLog({ issueId: "issue-anchor", executionMode: "github-actions", dispatchedAt: 1_500 });
+    log.updateJobStatus(newPr, "completed", "success", "https://github.com/o/r/pull/6");
+    log.appendLog({ issueId: "issue-anchor", executionMode: "github-actions", phase: "planning", dispatchedAt: 1_200 });
+
+    expect(log.hasPlanningRowNewerThanLatestPr("issue-anchor")).toBe(false);
+  });
+
+  it("uses id order to break a tie on dispatched_at", () => {
+    const pr = log.appendLog({ issueId: "issue-tie", executionMode: "github-actions", dispatchedAt: 2_000 });
+    log.updateJobStatus(pr, "completed", "success", "https://github.com/o/r/pull/7");
+    log.appendLog({ issueId: "issue-tie", executionMode: "github-actions", phase: "planning", dispatchedAt: 2_000 });
+
+    expect(log.hasPlanningRowNewerThanLatestPr("issue-tie")).toBe(true);
+  });
+});
+
 describe("getRunRecordMergeVerdict", () => {
   it("returns in_flight when a row is running", () => {
     const id = log.appendLog({ issueId: "i1", issueIdentifier: "AII-100", executionMode: "github-actions" });

@@ -979,6 +979,32 @@ export function getLatestPrUrlForIssue(issueId: string): string | null {
   return row?.pr_url ?? null;
 }
 
+/**
+ * True when the issue has a planning row newer than the row `getLatestPrUrlForIssue` selects.
+ * A reopened issue that was planned again carries this signal even when its newest PR is
+ * already merged, so the poll guard can tell a restarted issue from one awaiting
+ * reconciliation. Same order as the PR reader: dispatched_at, then id.
+ */
+export function hasPlanningRowNewerThanLatestPr(issueId: string): boolean {
+  const row = getDb()
+    .prepare(
+      `WITH latest_pr AS (
+         SELECT dispatched_at, id FROM dispatch_log
+         WHERE issue_id = ? AND pr_url IS NOT NULL
+         ORDER BY dispatched_at DESC, id DESC LIMIT 1
+       )
+       SELECT EXISTS (
+         SELECT 1 FROM dispatch_log AS planning, latest_pr
+         WHERE planning.issue_id = ?
+           AND planning.phase = 'planning'
+           AND (planning.dispatched_at > latest_pr.dispatched_at
+             OR (planning.dispatched_at = latest_pr.dispatched_at AND planning.id > latest_pr.id))
+       ) AS found`,
+    )
+    .get(issueId, issueId) as { found: number } | undefined;
+  return row?.found === 1;
+}
+
 /** Newest non-null mapping key recorded for an issue; placement fallback for legacy dedup rows. */
 export function getLatestTeamKeyForIssue(issueId: string): string | null {
   const row = getDb()

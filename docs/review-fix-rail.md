@@ -346,8 +346,11 @@ issue's newest recorded PR (`getLatestPrUrlForIssue`, `src/log.ts`) and checks i
 re-implemented — a fresh run's push would force-overwrite the open PR's branch (see ADR 026,
 decision 4). Instead the issue is routed into this same queue with reason `open_pr`, and
 `markDispatched` is called so the issue is not re-selected and re-enqueued on the next poll tick.
-A **merged** PR gets no dispatch and no queue row — merge reconciliation completes the issue. A
-PR state lookup that fails (network/API error) blocks dispatch for that tick only, so the issue is
+A **merged** PR gets no dispatch and no queue row — merge reconciliation completes the issue.
+The exception is a restarted issue: when the issue has a planning run newer than that merged PR
+(`hasPlanningRowNewerThanLatestPr`, `src/log.ts`), the guard dispatches a fresh implementation
+instead, because the reconciliation it would otherwise wait for already ran. A PR state lookup
+that fails (network/API error) blocks dispatch for that tick only, so the issue is
 re-evaluated on the next poll rather than falling through to a fresh implementation. A **closed,
 unmerged** PR still gets a fresh implementation, on the assumption a human closed it to start over.
 This check only applies to implementation dispatches, never planning.
