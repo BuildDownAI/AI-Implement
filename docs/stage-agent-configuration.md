@@ -164,7 +164,7 @@ and removing the park.
 
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Both harnesses route their requests through this invocation's loopback meter (see below): Claude Code receives the meter origin as `ANTHROPIC_BASE_URL`, and Codex receives its `openrouter` provider base URL, using the selected key.
 
-### Codex metering and cost for OpenRouter
+### OpenRouter metering and cost
 
 Each stage executor invocation that selects a stage with provider `openrouter` starts one
 loopback meter (`startOpenRouterMeter` in `src/pipeline/openrouter-meter.ts`), for
