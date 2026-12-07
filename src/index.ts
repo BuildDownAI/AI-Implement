@@ -45,7 +45,7 @@ import { resolveWorkflowCapabilities, type WorkflowContract } from "./workflow-p
 import { breakerSetupChecks, surfaceDispatchFailure } from "./dispatch-failure.js";
 import { providerConfigFromEnv, ProviderRegistry } from "./providers/index.js";
 import { dispatchLocalGapfill } from "./local-gapfill.js";
-import { getIssueEnrichment, getLatestDispatchForPr, getLatestPrUrlForIssue, getLatestTeamKeyForIssue } from "./log.js";
+import { getIssueEnrichment, getLatestDispatchForPr, getLatestPrUrlForIssue, getLatestTeamKeyForIssue, hasPlanningRowNewerThanLatestPr } from "./log.js";
 import type { TicketingProvider, FeatureNodeRollUp } from "./providers/types.js";
 import type { TicketIssue } from "./providers/types.js";
 import { logSkipReasons, rememberCandidates, mappingForProvider, fetchProviderSnapshots, trackerReadChecks, resolveInFlightSiblings, selectIssuesToDispatch, selectFileOverlapDeferrals, getOrFetchPlanningContexts } from "./poll-selection.js";
@@ -438,6 +438,10 @@ export async function guardOpenPrBeforeImplementationDispatch(
   }
 
   if (prState.merged) {
+    if (hasPlanningRowNewerThanLatestPr(issue.id)) {
+      console.log(`[poll] ${issue.identifier}: PR #${parsed.prNumber} is merged but a newer planning run exists; dispatching a fresh implementation`);
+      return false;
+    }
     console.log(`[poll] ${issue.identifier}: PR #${parsed.prNumber} is merged; skipping dispatch, reconciliation will complete the issue`);
     return true;
   }
