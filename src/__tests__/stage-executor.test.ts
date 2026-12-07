@@ -853,7 +853,7 @@ describe("held profiles across stages", () => {
   it("closes the meter for a possibly-live Claude child on OpenRouter and refuses every later Claude call", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const spawnMock = liveChildSpawn();
-    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn, undefined, undefined, undefined, { termWaitMs: 10, killWaitMs: 10 });
+    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn, undefined, undefined, () => 0, { termWaitMs: 10, killWaitMs: 10 });
     const auth = pendingAuth();
     const meter = fakeMeter();
     const startMeter = vi.fn(async () => meter);
