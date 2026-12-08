@@ -581,12 +581,12 @@ export const getRunDetailsTool = tool(
   },
   async (_ctx, { args }): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
-    if ((args.jobId === undefined) === (args.dispatchId === undefined)) return reply({ error: "give jobId or dispatchId, not both" });
+    if ((args.jobId === undefined) === (args.dispatchId === undefined)) return toolError(JSON.stringify({ error: "give jobId or dispatchId, not both" }));
     const job = args.jobId !== undefined ? getJobById(args.jobId) : getJobByDispatchId(args.dispatchId!);
-    if (!job) return reply({ error: "job not found" });
+    if (!job) return toolError(JSON.stringify({ error: "job not found" }));
     if (args.stepId !== undefined) {
       const step = getStepRecord(job.id, args.stepId);
-      if (!step) return reply({ error: "step not found" });
+      if (!step) return toolError(JSON.stringify({ error: "step not found" }));
       const payload = (text: string) => text.length > 100_000
         ? { value: text.slice(0, 100_000), truncated: true }
         : { value: JSON.parse(text) as unknown, truncated: false };

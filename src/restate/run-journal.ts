@@ -6,7 +6,7 @@ export interface RunCall {
   result: string | null;
   retryCount: number;
   lastFailure: string | null;
-  lastFailureAt: string | null;
+  lastFailureCommand: string | null;
   journal?: Array<{ index: number; type: string; name: string | null; at: string | null }>;
 }
 
@@ -30,7 +30,7 @@ export async function readRunCalls(
     createdAt: text(row.created_at), modifiedAt: text(row.modified_at), completedAt: text(row.completed_at),
     result: text(row.completion_result), retryCount: Number(row.retry_count ?? 0),
     lastFailure: text(row.completion_failure ?? row.last_failure)?.slice(0, 2000) ?? null,
-    lastFailureAt: text(row.last_failure_related_command_name),
+    lastFailureCommand: text(row.last_failure_related_command_name),
     ...(row.target_handler_name === "run" ? { journal: [] } : {}),
   }));
   const runs = calls.filter(call => call.journal !== undefined);

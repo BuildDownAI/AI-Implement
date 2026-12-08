@@ -34,9 +34,15 @@ it("reads workflow and runner command metadata, retries and terminal failure wit
   expect(calls.filter(call => call.journal !== undefined)).toHaveLength(2);
   expect(calls.find(call => call.target === `${workflow.name}/${key}/run`)?.journal).toContainEqual(expect.objectContaining({ type: "Run", name: "workflow-launch" }));
   expect(calls.find(call => call.target === `${runner.name}/run`)?.journal).toContainEqual(expect.objectContaining({ type: "Run", name: "runner-launch" }));
-  expect(calls.find(call => call.target.endsWith("/fail"))).toMatchObject({ lastFailure: expect.stringContaining("retry boom text"), lastFailureAt: "boom" });
+  expect(calls.find(call => call.target.endsWith("/fail"))).toMatchObject({ lastFailure: expect.stringContaining("retry boom text"), lastFailureCommand: "boom" });
+  expect(calls.every(call => !("lastFailureAt" in call))).toBe(true);
   expect(calls.find(call => call.target.endsWith("/terminal"))).toMatchObject({ status: "completed", result: "failure", lastFailure: expect.stringContaining("terminal boom text") });
   expect(calls.some(call => call.target.endsWith("/status"))).toBe(false);
   expect(JSON.stringify(calls)).not.toContain(sentinel);
-  expect(calls.map(call => call.createdAt)).toEqual(calls.map(call => call.createdAt).sort());
+  // Compare parsed times, not the raw strings: Restate may render a whole-second
+  // timestamp without a fractional part, which sorts after the same second's
+  // millisecond-precision form lexicographically but not chronologically.
+  expect(calls.every(call => call.createdAt !== null)).toBe(true);
+  const createdTimes = calls.map(call => Date.parse(call.createdAt!));
+  expect(createdTimes).toEqual(createdTimes.slice().sort((a, b) => a - b));
 });
