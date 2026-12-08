@@ -10,8 +10,10 @@ let report: typeof import("../report-card.js");
 let journal: typeof import("../restate/run-journal.js");
 const admin: Caller = { kind: "human", email: "a@example.com", role: "admin", grants: [] };
 const ctx = { request: () => ({ target: { handler: "get_run_details" } }) } as unknown as restate.Context;
+const respond = async (args: { jobId?: number; dispatchId?: string; stepId?: string }) =>
+  tools.getRunDetailsTool(ctx, { caller: admin, args });
 const call = async (args: { jobId?: number; dispatchId?: string; stepId?: string }) =>
-  JSON.parse((await tools.getRunDetailsTool(ctx, { caller: admin, args })).content[0].text);
+  JSON.parse((await respond(args)).content[0].text);
 let id: number;
 beforeEach(async () => {
   ({ modules: { tools, log, steps, report, journal } } = await testDb({ modules: {
@@ -25,40 +27,57 @@ beforeEach(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 it("requires exactly one lookup", async () => {
-  expect(await call({})).toEqual({ error: "give jobId or dispatchId, not both" });
-  expect(await call({ jobId: id, dispatchId: "dispatch" })).toEqual({ error: "give jobId or dispatchId, not both" });
+  for (const args of [{}, { jobId: id, dispatchId: "dispatch" }]) {
+    const answer = await respond(args);
+    expect(answer.isError).toBe(true);
+    expect(JSON.parse(answer.content[0].text)).toEqual({ error: "give jobId or dispatchId, not both" });
+  }
 });
 it("reports missing jobs for either lookup", async () => {
-  expect(await call({ jobId: id + 1 })).toEqual({ error: "job not found" });
-  expect(await call({ dispatchId: "missing" })).toEqual({ error: "job not found" });
+  for (const args of [{ jobId: id + 1 }, { dispatchId: "missing" }]) {
+    const answer = await respond(args);
+    expect(answer.isError).toBe(true);
+    expect(JSON.parse(answer.content[0].text)).toEqual({ error: "job not found" });
+  }
 });
 it("projects the job and step metadata with null Restate ownership", async () => {
   vi.spyOn(report, "restateRefForJob").mockReturnValue(null);
   const job = log.getJobById(id)!;
   const expected = { job: Object.fromEntries(["id", "dispatchId", "issueIdentifier", "repo", "phase", "status", "conclusion", "dispatchedAt"].map(k => [k, job[k as keyof typeof job]])),
     steps: [{ stepId: "clone", stepType: "clone", status: "passed", startedAt: "2026-12-08", endedAt: null, parentStepId: null }], restate: null };
-  expect(await call({ jobId: id })).toEqual(expected);
-  expect(await call({ dispatchId: "dispatch" })).toEqual(expected);
+  for (const args of [{ jobId: id }, { dispatchId: "dispatch" }]) {
+    const answer = await respond(args);
+    expect(answer.isError).toBeUndefined();
+    expect(JSON.parse(answer.content[0].text)).toEqual(expected);
+  }
   expect(journal.readRunCalls).not.toHaveBeenCalled();
 });
 it("includes calls and preserves steps when Restate fails", async () => {
   vi.spyOn(report, "restateRefForJob").mockReturnValue({ service: "ImplementationRun", key: "dispatch" });
-  expect((await call({ jobId: id })).restate).toEqual({ service: "ImplementationRun", key: "dispatch", calls: [] });
+  const good = await respond({ jobId: id });
+  expect(good.isError).toBeUndefined();
+  expect(JSON.parse(good.content[0].text).restate).toEqual({ service: "ImplementationRun", key: "dispatch", calls: [] });
   vi.mocked(journal.readRunCalls).mockRejectedValue(new Error("offline"));
-  const answer = await call({ jobId: id });
-  expect(answer.restate).toEqual({ service: "ImplementationRun", key: "dispatch", error: "offline" });
-  expect(answer.job.id).toBe(id);
-  expect(answer.steps).toHaveLength(1);
+  const answer = await respond({ jobId: id });
+  expect(answer.isError).toBeUndefined();
+  const parsed = JSON.parse(answer.content[0].text);
+  expect(parsed.restate).toEqual({ service: "ImplementationRun", key: "dispatch", error: "offline" });
+  expect(parsed.job.id).toBe(id);
+  expect(parsed.steps).toHaveLength(1);
 });
 it("returns parsed redacted step data, without Restate", async () => {
-  expect(await call({ jobId: id, stepId: "clone" })).toEqual({ step: { stepId: "clone", stepType: "clone", status: "passed",
+  const answer = await respond({ jobId: id, stepId: "clone" });
+  expect(answer.isError).toBeUndefined();
+  expect(JSON.parse(answer.content[0].text)).toEqual({ step: { stepId: "clone", stepType: "clone", status: "passed",
     startedAt: "2026-12-08", endedAt: null, parentStepId: null, inputs: { prompt: "hello" }, inputsTruncated: false,
     outputs: { ok: true }, outputsTruncated: false } });
   expect(journal.readRunCalls).not.toHaveBeenCalled();
 });
 it("isolates steps by job", async () => {
   const other = log.appendLog({ issueId: "other" });
-  expect(await call({ jobId: other, stepId: "clone" })).toEqual({ error: "step not found" });
+  const answer = await respond({ jobId: other, stepId: "clone" });
+  expect(answer.isError).toBe(true);
+  expect(JSON.parse(answer.content[0].text)).toEqual({ error: "step not found" });
   expect(journal.readRunCalls).not.toHaveBeenCalled();
 });
 it.each(["inputs", "outputs"] as const)("truncates %s independently only above 100000 after redaction", async field => {

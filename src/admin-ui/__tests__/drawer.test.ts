@@ -662,6 +662,8 @@ describe("job drawer prompt and result section", () => {
   });
 });
 
+// ---- Restate review-fix attempt section (AII-808) ----
+
 //
 // AII-806's `/api/review-fix/attempts/:id` and `/:id/activity` contract landed in this
 // tree (see ReviewFixAttemptDetail/ReviewFixActivityPage in src/admin.ts), but nothing

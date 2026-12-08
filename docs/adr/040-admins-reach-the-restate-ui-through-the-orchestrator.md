@@ -43,4 +43,4 @@ The spike (AII-1255, server 1.7.10) found:
 
 ## Amendment — 2026-12-08
 
-`get_run_details` is a second, narrower reader for admins. It uses fixed queries for one run and reads metadata only, never stored values. Decision 2a’s `/query` gate therefore does not apply to this tool.
+`get_run_details` is a second, narrower reader for admins. It uses fixed queries for one run. From Restate it reads call and journal metadata and failure text (cut to 2,000 characters), and never a stored input, result or state value. Failure text has no credential removal, so the rule that a handler never puts a credential in an error also protects this tool. Decision 2a’s `/query` gate therefore does not apply to this tool.

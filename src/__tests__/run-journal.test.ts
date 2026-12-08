@@ -15,14 +15,15 @@ it("quotes query values, selects only metadata, bounds other calls and per-run c
   const fake = fakeFetch({ "POST /query": [{ json: { rows } }, { json: { rows: entries } }] });
   const calls = await readRunCalls({ service: "workflow'", key: "key'" }, { fetchImpl: fake.fetch, adminBaseUrl: "http://admin" });
   expect(calls).toHaveLength(202);
+  expect(calls.every(call => !("lastFailureAt" in call))).toBe(true);
   expect(calls[0]).toMatchObject({ id: "run'1", createdAt: null, modifiedAt: null, completedAt: null, result: "failure", retryCount: 0,
-    lastFailure: "terminal".repeat(500).slice(0, 2000), lastFailureAt: null });
+    lastFailure: "terminal".repeat(500).slice(0, 2000), lastFailureCommand: null });
   expect(calls[1].id).toBe("call-2");
   expect(calls[1]).not.toHaveProperty("journal");
   expect(calls[0].journal).toHaveLength(200);
   expect(calls[0].journal?.[0]).toEqual({ index: 2, type: "Run", name: "command-2", at: "2026-12-08" });
   expect(calls[0].journal?.[199].name).toBeNull();
-  expect(calls.at(-1)).toMatchObject({ retryCount: 2, lastFailure: "retry", lastFailureAt: "launch", journal: [{ index: 0, type: "Call", name: null, at: null }] });
+  expect(calls.at(-1)).toMatchObject({ retryCount: 2, lastFailure: "retry", lastFailureCommand: "launch", journal: [{ index: 0, type: "Call", name: null, at: null }] });
   const queries = fake.calls.map(call => JSON.parse(call.body).query as string);
   expect(queries[0]).toContain("target_service_name = 'workflow''' AND target_service_key = 'key'''");
   expect(queries[0]).toContain("target_service_name = 'Runner_key'''");
