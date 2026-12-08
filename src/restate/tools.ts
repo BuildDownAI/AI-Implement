@@ -1,3 +1,5 @@
+import { getStepsByJobId, getStepRecord, type StepRecord } from "../step-log.js";
+import { readRunCalls } from "./run-journal.js";
 import { kgSearchAnswerFromSidecar } from "../kg-search-answer.js";
 import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import { checkOpenRouterCosts } from "../openrouter-costs.js";
@@ -32,7 +34,7 @@ import type { AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, resolveReviewProcessId, type RepoMapping } from "../config.js";
-import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByMachineId, parseFailureJson, type Job } from "../log.js";
+import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByDispatchId, getJobByMachineId, parseFailureJson, type Job } from "../log.js";
 import {
   classifyFlySecretNames, listAppSecrets, FlyApiError, getMachine, listMachines, fetchMachineLogs, readMachineExit,
   type Machine,
@@ -69,7 +71,7 @@ import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
 import { KG_GRAPH_SOURCE_SWITCH_REPO_KEY, type KgRefreshDefinition, type KgRepoDefinition } from "./kg-refresh-types.js";
 import { getOrchestratorSettings, setOrchestratorSetting, getFlySessionsConfig, getRunnerBackendSource, getLinearPickupLabel } from "../orchestrator-settings.js";
-import { getIssueReportCard, getFleetReport, getReviewerScorecard } from "../report-card.js";
+import { restateRefForJob, getIssueReportCard, getFleetReport, getReviewerScorecard } from "../report-card.js";
 import { getDeployPosture, type DeployPosture } from "../deploy-posture.js";
 import { isActiveSelfDeploy, type SelfDeployDefinition, type SelfDeployRecord } from "./self-deploy.js";
 import {
@@ -556,6 +558,51 @@ export const getSessionMachine = tool(
       }
     }
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
+export const GetRunDetailsArgsSchema = z.object({
+  jobId: z.number().int().positive().optional(),
+  dispatchId: z.string().min(1).optional(),
+  stepId: z.string().min(1).optional(),
+}).strict();
+
+function stepMetadata(step: StepRecord) {
+  const { stepId, stepType, status, startedAt, endedAt, parentStepId } = step;
+  return { stepId, stepType, status, startedAt, endedAt, parentStepId };
+}
+
+export const getRunDetailsTool = tool(
+  {
+    description: "Reads one run's steps and Restate call and journal metadata. Supply jobId or dispatchId; add stepId for stored inputs and outputs. A kg-refresh job has no stored steps (steps is []); use get_kg_status for those.",
+    input: GetRunDetailsArgsSchema,
+    role: "admin",
+    operation: "read",
+  },
+  async (_ctx, { args }): Promise<ToolResponse> => {
+    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+    if ((args.jobId === undefined) === (args.dispatchId === undefined)) return toolError(JSON.stringify({ error: "give jobId or dispatchId, not both" }));
+    const job = args.jobId !== undefined ? getJobById(args.jobId) : getJobByDispatchId(args.dispatchId!);
+    if (!job) return toolError(JSON.stringify({ error: "job not found" }));
+    if (args.stepId !== undefined) {
+      const step = getStepRecord(job.id, args.stepId);
+      if (!step) return toolError(JSON.stringify({ error: "step not found" }));
+      const payload = (text: string) => text.length > 100_000
+        ? { value: text.slice(0, 100_000), truncated: true }
+        : { value: JSON.parse(text) as unknown, truncated: false };
+      const inputs = payload(step.inputsJson), outputs = payload(step.outputsJson);
+      return reply({ step: { ...stepMetadata(step), inputs: inputs.value, inputsTruncated: inputs.truncated,
+        outputs: outputs.value, outputsTruncated: outputs.truncated } });
+    }
+    const steps = getStepsByJobId(job.id).map(stepMetadata);
+    const ref = restateRefForJob(job.dispatchId, job.phase);
+    let restate = null;
+    if (ref) {
+      try { restate = { ...ref, calls: await readRunCalls(ref) }; }
+      catch (error) { restate = { ...ref, error: error instanceof Error ? error.message : String(error) }; }
+    }
+    const { id, dispatchId, issueIdentifier, repo, phase, status, conclusion, dispatchedAt } = job;
+    return reply({ job: { id, dispatchId, issueIdentifier, repo, phase, status, conclusion, dispatchedAt }, steps, restate });
   },
 );
 
@@ -2317,6 +2364,7 @@ export const orchestratorTools = restate.service({
     get_session_machine: getSessionMachine,
     list_session_machines: listSessionMachines,
     get_fly_setup: getFlySetup,
+    get_run_details: getRunDetailsTool,
     deliver_github_webhook: deliverGithubWebhookTool,
     get_issue_dispatch_status: getIssueDispatchStatus,
     get_issue_report_card: getIssueReportCardTool,

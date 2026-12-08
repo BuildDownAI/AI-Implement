@@ -171,12 +171,20 @@ export const drawerScript = `
     return dotTail && dotTail !== stage ? dotTail.replace(/-/g, ' ') : null;
   }
 
-  function parseStepInputs(step) {
+  // A stored JSON null (or any non-object) is not step data: treating it as an empty
+  // object keeps a property read such as outputs.failure from throwing, and keeps a
+  // null record from faking a populated "Prompt and result" section.
+  function parseStepData(json) {
     try {
-      return JSON.parse(step.inputsJson || '{}');
+      const parsed = JSON.parse(json || '{}');
+      return parsed && typeof parsed === 'object' ? parsed : {};
     } catch (e) {
       return {};
     }
+  }
+
+  function parseStepInputs(step) {
+    return parseStepData(step.inputsJson);
   }
 
   function reviewEvidenceFromOutputs(outputs) {
@@ -356,18 +364,14 @@ export const drawerScript = `
   }
 
   function parseStepOutputs(step) {
-    try {
-      return JSON.parse(step.outputsJson || '{}');
-    } catch (e) {
-      return {};
-    }
+    return parseStepData(step.outputsJson);
   }
 
   function captureOpenEvidenceIds() {
     const ids = [];
     const stepsEl = document.getElementById('drawer-steps');
     if (!stepsEl) return ids;
-    const open = stepsEl.querySelectorAll('details.failure-evidence[open]');
+    const open = stepsEl.querySelectorAll('details.failure-evidence[open], details.step-data[open]');
     for (let i = 0; i < open.length; i++) {
       if (open[i].id) ids.push(open[i].id);
     }
@@ -417,6 +421,9 @@ export const drawerScript = `
     // Raw process output (stderrTail/stdoutTail) must land via textContent, never innerHTML —
     // collected here and assigned onto the <pre> placeholders below after stepsEl.innerHTML is set.
     const evidenceTails = [];
+    // The same rule applies to a step's prompt, inputs and result: the prompt in particular
+    // carries issue and agent text, so all three blocks are filled via textContent below.
+    const stepDataText = [];
     for (const step of steps) {
       let badgeKind;
       if (step.status === 'running') badgeKind = 'running';
@@ -437,7 +444,9 @@ export const drawerScript = `
         + '</div>'
         + '</div>';
 
-      const failure = parseStepOutputs(step).failure;
+      const inputs = parseStepInputs(step);
+      const outputs = parseStepOutputs(step);
+      const failure = outputs.failure;
       if (step.status === 'failed' && failure && typeof failure.category === 'string') {
         const incomplete = reviewIncompleteCauseFromFailure(failure);
         const summaryBits = window.esc(failure.category)
@@ -469,8 +478,58 @@ export const drawerScript = `
           stdoutTail: failure.evidence ? failure.evidence.stdoutTail : undefined,
         });
       }
+
+      // "Prompt and result" sits after the row and after any failure evidence, closed at
+      // first. It is keyed on the original records: a step with no keys at all gets no
+      // section, while one with keys but nothing displayable still gets it (empty).
+      const inputKeys = Object.keys(inputs);
+      const outputKeys = Object.keys(outputs);
+      if (inputKeys.length > 0 || outputKeys.length > 0) {
+        const promptText = typeof inputs.prompt === 'string' && inputs.prompt.trim() ? inputs.prompt : null;
+        const otherInputs = {};
+        for (const key of inputKeys) {
+          if (key === 'prompt' && promptText !== null) continue;
+          otherInputs[key] = inputs[key];
+        }
+        const hasOtherInputs = Object.keys(otherInputs).length > 0;
+        html += '<details id="step-data-' + window.escAttr(step.stepId) + '" class="step-data" style="margin:-2px 0 10px;padding:6px 0;border-bottom:1px solid var(--border-subtle)">'
+          + '<summary style="cursor:pointer;font-size:11.5px;color:var(--fg-tertiary)">Prompt and result</summary>'
+          + '<div style="padding:8px 4px;font-size:12px">'
+          + (promptText !== null
+            ? '<div class="text-tertiary" style="margin-top:6px">Prompt</div><pre id="step-prompt-' + window.escAttr(step.stepId) + '" class="mono" style="white-space:pre-wrap;font-size:11px;max-height:240px;overflow:auto"></pre>'
+            : '')
+          + (hasOtherInputs
+            ? '<div class="text-tertiary" style="margin-top:6px">Inputs</div><pre id="step-inputs-' + window.escAttr(step.stepId) + '" class="mono" style="white-space:pre-wrap;font-size:11px;max-height:240px;overflow:auto"></pre>'
+            : '')
+          + (outputKeys.length > 0
+            ? '<div class="text-tertiary" style="margin-top:6px">Result</div><pre id="step-result-' + window.escAttr(step.stepId) + '" class="mono" style="white-space:pre-wrap;font-size:11px;max-height:240px;overflow:auto"></pre>'
+            : '')
+          + '</div>'
+          + '</details>';
+        stepDataText.push({
+          stepId: step.stepId,
+          prompt: promptText,
+          inputs: hasOtherInputs ? JSON.stringify(otherInputs, null, 2) : null,
+          result: outputKeys.length > 0 ? JSON.stringify(outputs, null, 2) : null,
+        });
+      }
     }
     stepsEl.innerHTML = html;
+    // Untrusted step text lands here, after the list is in the page — textContent only.
+    for (const data of stepDataText) {
+      if (data.prompt !== null) {
+        const el = document.getElementById('step-prompt-' + data.stepId);
+        if (el) el.textContent = data.prompt;
+      }
+      if (data.inputs !== null) {
+        const el = document.getElementById('step-inputs-' + data.stepId);
+        if (el) el.textContent = data.inputs;
+      }
+      if (data.result !== null) {
+        const el = document.getElementById('step-result-' + data.stepId);
+        if (el) el.textContent = data.result;
+      }
+    }
     for (const tail of evidenceTails) {
       if (tail.stderrTail) {
         const el = document.getElementById('failure-stderr-' + tail.stepId);

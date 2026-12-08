@@ -47,6 +47,7 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
   switch (name) {
     case "get_fly_setup": return {};
+    case "get_run_details": return { jobId: 1 };
     case "check_openrouter_costs": return { dispatchId: "cost-check" };
     case "get_project_stage_settings": return { teamKey: "BDS" };
     case "unpark_issue": return { identifier: "CON-146" };
@@ -926,10 +927,10 @@ describe("orchestratorTools (Restate)", () => {
       };
       setReviewFixAttemptsFacade(facade);
       try {
-        for (const name of ["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup"]) {
+        for (const name of ["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup", "get_run_details"]) {
           const denied = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
             caller: { kind: "human", email: "reader@example.com", role: "user" },
-            args: name === "get_fly_setup" ? {} : { attemptId: "exact-attempt" },
+            args: name === "get_run_details" ? { jobId: 1 } : name === "get_fly_setup" ? {} : { attemptId: "exact-attempt" },
           });
           expect(denied.isError).toBe(true);
           expect(denied.content?.[0]?.text).toBe(`forbidden: ${name} requires the admin role`);
@@ -971,7 +972,7 @@ describe("orchestratorTools (Restate)", () => {
         const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
         expect(response.ok).toBe(true);
         const catalog = await response.json() as { handlers: Array<{ name: string; metadata?: Record<string, string> }> };
-        for (const name of ["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup"]) {
+        for (const name of ["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup", "get_run_details"]) {
           expect(catalog.handlers.find((h) => h.name === name)?.metadata).toMatchObject({
             "mcp.type": "tool", "mcp.role": "admin",
           });

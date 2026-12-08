@@ -40,3 +40,7 @@ The spike (AII-1255, server 1.7.10) found:
 * **Producers.** The Restate UI playground is a third producer of the `decision` signal in ADR 034.
 * **Logging.** Every ingress request, and non-read requests elsewhere (including `POST /query`, gated or forwarded), log `[restate-ui] <email> <METHOD> <path>`.
 * **Rollback:** revert; this removes the door and the advertised address.
+
+## Amendment — 2026-12-08
+
+`get_run_details` is a second, narrower reader for admins. It uses fixed queries for one run. From Restate it reads call and journal metadata and failure text (cut to 2,000 characters), and never a stored input, result or state value. Failure text has no credential removal, so the rule that a handler never puts a credential in an error also protects this tool. Decision 2a’s `/query` gate therefore does not apply to this tool.
