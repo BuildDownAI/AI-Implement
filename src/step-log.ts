@@ -1,4 +1,5 @@
 import { getDb } from "./dedup.js";
+import { redactStepCredentials } from "./pipeline/step-redaction.js";
 import type { Step } from "./pipeline/types.js";
 
 export interface StepRecord {
@@ -73,7 +74,7 @@ export function cancelRunningSteps(jobId: number): void {
 
 export function getStepsByJobId(jobId: number): StepRecord[] {
   const db = getDb();
-  return db
+  return (db
     .prepare(
       `SELECT id, job_id as jobId, step_id as stepId, step_type as stepType,
               status, started_at as startedAt, ended_at as endedAt,
@@ -81,12 +82,12 @@ export function getStepsByJobId(jobId: number): StepRecord[] {
               outputs_json as outputsJson, logs_url as logsUrl
        FROM step_log WHERE job_id = ? ORDER BY id ASC`,
     )
-    .all(jobId) as StepRecord[];
+    .all(jobId) as StepRecord[]).map(redactRead);
 }
 
 export function getStepRecord(jobId: number, stepId: string): StepRecord | undefined {
   const db = getDb();
-  return db
+  const row = db
     .prepare(
       `SELECT id, job_id as jobId, step_id as stepId, step_type as stepType,
               status, started_at as startedAt, ended_at as endedAt,
@@ -95,4 +96,18 @@ export function getStepRecord(jobId: number, stepId: string): StepRecord | undef
        FROM step_log WHERE job_id = ? AND step_id = ?`,
     )
     .get(jobId, stepId) as StepRecord | undefined;
+  return row ? redactRead(row) : undefined;
+}
+
+function parseRecord(text: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+      ? value as Record<string, unknown> : {};
+  } catch { return {}; }
+}
+
+function redactRead(row: StepRecord): StepRecord {
+  const redacted = redactStepCredentials({ inputs: parseRecord(row.inputsJson), outputs: parseRecord(row.outputsJson) } as Step);
+  return { ...row, inputsJson: JSON.stringify(redacted.inputs), outputsJson: JSON.stringify(redacted.outputs) };
 }
