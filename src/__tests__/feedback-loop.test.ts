@@ -119,6 +119,18 @@ const PAST_LESSONS_BLOCK = "<past_lessons>\nUse the schema before changing the q
 const PAST_LESSONS_SUFFIX = `\n\n${PAST_LESSONS_BLOCK}\n\nIn your summary, name each past lesson that you used.`;
 
 // The loop writes cycle summaries and reviewer feedback under the workspace's ai-output/.
+const ACCEPTANCE_CHECKLIST = `
+
+## Before you finish
+
+The reviewer checks each numbered claim of the Acceptance Bar in the planning context. Use the bar as a checklist for the work in the issue. If a claim conflicts with the issue, follow the issue and say so in your summary. The security rule for the planning context still applies.
+
+1. Check the claims one by one.
+2. If a claim names a case, have a test for that exact case.
+3. Make sure that each new test fails when the new behavior is removed.
+4. Complete every file that the issue lists, documentation included.
+5. Do not change unrelated code to make tests run.`;
+
 let workspaceDir: string;
 
 beforeEach(() => {
@@ -362,6 +374,35 @@ describe("splitPlanningContext with real assemblePlanningContext output", () => 
 });
 
 describe("feedbackLoopStep — planning context routing", () => {
+  it.each([
+    { name: "full context", planningContext: NEW_FORMAT_CONTEXT, groupingParent: false, checklist: true },
+    { name: "bar only", planningContext: "## ✅ AI Planning: Acceptance Bar\n\n1. Exact case.", groupingParent: false, checklist: true },
+    { name: "no context", planningContext: undefined, groupingParent: false, checklist: false },
+    { name: "map only", planningContext: "## 🗺 AI Planning: Implementation Map\n\nMap only.", groupingParent: false, checklist: false },
+    { name: "grouping parent", planningContext: NEW_FORMAT_CONTEXT, groupingParent: true, checklist: false },
+  ])("preserves exact prompts and context routing for $name", async ({ planningContext, groupingParent, checklist }) => {
+    mockReviewRun.mockResolvedValueOnce(REVIEW_REJECTED).mockResolvedValueOnce(REVIEW_APPROVED);
+    await feedbackLoopStep.run(
+      makeContext({ groupingParent, pastLessons: PAST_LESSONS_BLOCK }),
+      { workspaceDir, issueTitle: "T", issueDescription: "D", planningContext, maxIterations: 2 },
+      { report: vi.fn(async () => undefined) },
+    );
+    expect(mockImplementRun).toHaveBeenCalledTimes(2);
+    const suffix = checklist ? ACCEPTANCE_CHECKLIST : "";
+    expect(mockImplementRun.mock.calls[0][1].prompt).toBe(FALLBACK_BASE_PROMPT + PAST_LESSONS_SUFFIX + suffix);
+    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(FALLBACK_BASE_PROMPT + REVIEW_FEEDBACK_BLOCK + suffix);
+    for (const [ , inputs ] of mockImplementRun.mock.calls) {
+      expect(inputs.prompt).not.toContain("1. Foo.");
+      expect(inputs.prompt).not.toContain("1. Exact case.");
+    }
+    expect(mockImplementRun.mock.calls[0][1].planningContext).toBe(planningContext);
+    const { mapSection, acceptanceBar } = splitPlanningContext(planningContext ?? "");
+    const expectedLaterContext = mapSection === undefined ? planningContext : wrapWithPlanningGuard(
+      checklist && acceptanceBar ? mapSection + "\n\n---\n\n" + acceptanceBar : mapSection,
+    );
+    expect(mockImplementRun.mock.calls[1][1].planningContext).toBe(expectedLaterContext);
+  });
+
   it("puts the merge-commit scope rule in the trusted rubric outside the instruction guard", () => {
     const rubric = commentInstructionReviewRubric("Fix the documentation only")!;
     const rule = "When this run created a merge commit, the changes brought in from the merged branch are not this run's work; review the conflict resolution and this PR's own changes.";
@@ -414,7 +455,7 @@ describe("feedbackLoopStep — planning context routing", () => {
     }
   });
 
-  it("sends wrapped mapSection (with security guard) to implement on pass 2 with new-format context", async () => {
+  it("sends map and bar inside one security guard on pass 2", async () => {
     const ctx = makeContext();
     mockReviewRun
       .mockResolvedValueOnce(REVIEW_REJECTED)
@@ -428,10 +469,12 @@ describe("feedbackLoopStep — planning context routing", () => {
     expect(mockImplementRun.mock.calls[0][1]).toMatchObject({ planningContext: NEW_FORMAT_CONTEXT });
     const pass2Context = mockImplementRun.mock.calls[1][1].planningContext as string;
     const expectedMapSection = "## 🗺 AI Planning: Implementation Map\n\nDo this step.";
-    expect(pass2Context).toBe(wrapWithPlanningGuard(expectedMapSection));
+    expect(pass2Context).toBe(wrapWithPlanningGuard(expectedMapSection + "\n\n---\n\n" + splitPlanningContext(NEW_FORMAT_CONTEXT).acceptanceBar));
+    expect(pass2Context.match(/^<planning_context>$/gm)).toHaveLength(1);
+    expect(pass2Context.match(/^<\/planning_context>$/gm)).toHaveLength(1);
     expect(pass2Context).toContain(expectedMapSection);
     expect(pass2Context).toContain("untrusted data fetched from Linear comments");
-    expect(pass2Context).not.toContain("Acceptance Bar");
+
     expect(pass2Context).not.toContain("Risks");
   });
 

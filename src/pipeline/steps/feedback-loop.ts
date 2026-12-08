@@ -396,6 +396,7 @@ export const feedbackLoopStep: StepModule<FeedbackLoopInputs, FeedbackLoopOutput
         implementationPrompt:
           inputs.implementationPrompt !== undefined ? String(inputs.implementationPrompt) : undefined,
         planningContext: rawPlanningContext,
+        groupingParent: context.data.groupingParent,
         referenceRepoResults: inputs.referenceRepoResults,
         reviewRubric: inputs.reviewRubric !== undefined ? String(inputs.reviewRubric) : undefined,
         installFailed: inputs.installFailed === true,

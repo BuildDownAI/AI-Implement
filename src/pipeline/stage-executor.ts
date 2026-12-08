@@ -40,6 +40,22 @@ function claudeMeterBaseUrl(meterBaseUrl: string): string {
 }
 
 /**
+ * Real context windows for OpenRouter models larger than the 200,000 tokens Claude Code assumes for
+ * a model it does not know, keyed by the exact model name sent to OpenRouter. The name itself is
+ * never changed: it is the key for attribution, prices and the A/B test. A value above a model's
+ * real size makes OpenRouter refuse a long request, so add a model only from its published size.
+ */
+const OPENROUTER_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
+  "deepseek/deepseek-v4.1-flash-1017": 1_000_000,
+};
+
+/** The context-size override for the selected OpenRouter model, or `undefined` for any other model or provider. */
+function claudeContextTokens(provider: string, model: string): string | undefined {
+  if (provider !== "openrouter" || !Object.hasOwn(OPENROUTER_CONTEXT_WINDOWS, model)) return undefined;
+  return String(OPENROUTER_CONTEXT_WINDOWS[model]);
+}
+
+/**
  * Stage map (AII-959). Callers pass the explicit `agentStage`; the diagnostic `stage` label
  * (e.g. "implement", "review", "plan-probe") is never parsed.
  *   planning probes and planning generation -> planning
@@ -306,9 +322,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             try {
               // A started meter serves Claude too: point it at the meter's origin and keep loopback
               // traffic off any proxy. The meter forwards each path unchanged to the fixed origin.
-              const env = selection.provider === "openrouter" && meter
+              const baseEnv = selection.provider === "openrouter" && meter
                 ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: claudeMeterBaseUrl(meter.baseUrl) })
                 : selected.env;
+              // Set independently of the meter: a failed meter start leaves the run on the direct
+              // OpenRouter endpoint, which still has the model's larger window.
+              const contextTokens = claudeContextTokens(selection.provider, selection.model);
+              const env = contextTokens === undefined
+                ? baseEnv
+                : { ...baseEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: contextTokens };
               return await getClaude().invoke(call, { env });
             } catch (err) {
               if (isPossiblyLiveChild(err)) {
