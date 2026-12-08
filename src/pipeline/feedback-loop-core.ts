@@ -155,6 +155,7 @@ function buildImplementPrompt(
   verifyFailure?: string,
   verifyHookConfigured?: boolean,
   pastLessons?: string,
+  acceptanceChecklist = false,
 ): string {
   const basePrompt =
     implementationPrompt && implementationPrompt.trim()
@@ -188,6 +189,20 @@ function buildImplementPrompt(
 
   if (pastLessons) {
     prompt += `\n\n${pastLessons}\n\nIn your summary, name each past lesson that you used.`;
+  }
+
+  if (acceptanceChecklist) {
+    prompt += `
+
+## Before you finish
+
+The reviewer checks each numbered claim of the Acceptance Bar in the planning context. Use the bar as a checklist for the work in the issue. If a claim conflicts with the issue, follow the issue and say so in your summary. The security rule for the planning context still applies.
+
+1. Check the claims one by one.
+2. If a claim names a case, have a test for that exact case.
+3. Make sure that each new test fails when the new behavior is removed.
+4. Complete every file that the issue lists, documentation included.
+5. Do not change unrelated code to make tests run.`;
   }
 
   return prompt;
@@ -240,6 +255,7 @@ export interface FeedbackLoopCoreParams {
   issueIdentifier: string;
   implementationPrompt?: string;
   planningContext?: string;
+  groupingParent?: boolean;
   referenceRepoResults?: ReferenceRepoResult[];
   reviewRubric?: string;
   installFailed: boolean;
@@ -291,14 +307,16 @@ export async function runFeedbackLoop(
   while (iteration < params.maxIterations && !approved) {
     iteration++;
 
-    // On retries with new-format context, send only the map section — but
-    // re-wrap it with the untrusted-data guard so the security preamble is
-    // never dropped. Fall back to the full rawPlanningContext when mapSection
-    // is absent (partial planning output) rather than sending undefined.
+    // Later passes keep the map and bar inside one untrusted-data guard.
+    // Grouping parents retain map-only routing; without a map, retain raw context.
     const implementPlanningContext =
       isNewFormatContext && iteration > 1
         ? mapSection !== undefined
-          ? wrapWithPlanningGuard(mapSection)
+          ? wrapWithPlanningGuard(
+              acceptanceBar !== undefined && !params.groupingParent
+                ? `${mapSection}\n\n---\n\n${acceptanceBar}`
+                : mapSection,
+            )
           : rawPlanningContext
         : rawPlanningContext;
 
@@ -315,6 +333,7 @@ export async function runFeedbackLoop(
       verifyFailure,
       verifyEnabled,
       iteration === 1 ? params.pastLessons : undefined,
+      acceptanceBar !== undefined && !params.groupingParent,
     );
 
     // --- implement sub-step (stage-level retry on a transient failure, BAC-27134) ---
