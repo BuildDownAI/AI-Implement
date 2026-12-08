@@ -6,10 +6,11 @@ import type { Transform } from "node:stream";
 import zlib from "node:zlib";
 
 /**
- * A loopback Responses-API meter for OpenRouter calls. It forwards every request byte for byte to
- * the fixed OpenRouter endpoint and reads `usage.cost` and the generation id from a transient copy
- * of the reply. The account key travels in `Authorization`; no header value, request body or reply
- * body is ever logged or retained after parsing.
+ * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body byte
+ * for byte to the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the
+ * caller sent none, and reads cost and the generation id from a transient copy of the reply, using
+ * rules that do not depend on the API form. The account key travels in `Authorization`; no header
+ * value, request body or reply body is ever logged or retained after parsing.
  */
 
 export interface OpenRouterMeterCall {
@@ -23,6 +24,11 @@ export interface StartOpenRouterMeterOptions {
    * meter always forwards the request target it received, and never derives this from Host.
    */
   upstream?: string;
+  /**
+   * Run-scoped sticky-routing id added as `x-session-id` to a forwarded request that lacks one. An
+   * invalid value is ignored so it can never turn successful calls into forwarding failures.
+   */
+  sessionId?: string;
 }
 
 export interface OpenRouterMeter {
@@ -40,6 +46,7 @@ const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
 const MAX_JSON_COPY_BYTES = 16 * 1024 * 1024;
 
 const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
+const SESSION_ID_MAX_LENGTH = 256;
 const DECIMAL_TEXT = /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 /** Guard only exponent-driven zero insertion; literal precision is already bounded by the reply copy. */
 const MAX_EXPONENT_ZEROS = 1_000_000;
@@ -67,6 +74,8 @@ interface CostCandidate {
 
 interface EventMetadata {
   type: string | null;
+  /** True when the event object carries a `response` envelope; the root-cost rule excludes those. */
+  hasResponseEnvelope: boolean;
   hasId: boolean;
   /** SSE latches the generation id on the first event whose response envelope carries an id key. */
   hasResponseId: boolean;
@@ -89,6 +98,22 @@ const hasOwn = (record: JsonRecord, key: string): boolean => Object.prototype.ha
 
 const headerText = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? value.join(",") : (value ?? "");
+
+/** 1 to 256 characters, each in the non-space printable ASCII range `\x21`-`\x7e`. */
+function validSessionId(value: string): boolean {
+  if (value.length < 1 || value.length > SESSION_ID_MAX_LENGTH) return false;
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 0x21 || code > 0x7e) return false;
+  }
+  return true;
+}
+
+/** A reply header's generation id, accepted only when it has the same shape as a body id. */
+function headerGenerationId(value: string | string[] | undefined): string | null {
+  const candidate = headerText(value).trim();
+  return GENERATION_ID.test(candidate) ? candidate : null;
+}
 
 function headerTokens(value: string | string[] | undefined): string[] {
   return headerText(value)
@@ -192,7 +217,7 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
     }
   }
   const type = typeof root.type === "string" ? root.type : eventName || null;
-  return { ok: true, metadata: { type, hasId, hasResponseId, id, hasCost, costUsd } };
+  return { ok: true, metadata: { type, hasResponseEnvelope: response !== null, hasId, hasResponseId, id, hasCost, costUsd } };
 }
 
 class SseObserver implements Observer {
@@ -204,6 +229,8 @@ class SseObserver implements Observer {
   private capped = false;
   private eventName = "";
   private idSeen = false;
+  /** A terminal Responses cost has decided the call; later root costs must not replace it. */
+  private terminalCostSeen = false;
 
   constructor(
     private readonly state: OpenRouterMeterCall,
@@ -302,6 +329,11 @@ class SseObserver implements Observer {
     }
     if (metadata.type !== null && TERMINAL_SSE_EVENTS.has(metadata.type) && metadata.hasCost) {
       // The last terminal event that carries a cost decides, even when that text is unreadable.
+      this.terminalCostSeen = true;
+      this.state.costUsd = metadata.costUsd;
+    } else if (!this.terminalCostSeen && !metadata.hasResponseEnvelope && metadata.hasCost) {
+      // A non-Responses stream reports cost at the root; the last such event decides unless a
+      // terminal Responses event has already supplied one.
       this.state.costUsd = metadata.costUsd;
     }
   }
@@ -464,6 +496,8 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   if (upstream.protocol !== "http:" && upstream.protocol !== "https:") {
     throw new Error("OpenRouter meter upstream must be http or https");
   }
+  // Validate once before Node constructs upstream headers: a rejected value is simply not forwarded.
+  const sessionId = options.sessionId !== undefined && validSessionId(options.sessionId) ? options.sessionId : null;
   const transport = upstream.protocol === "https:" ? https : http;
   // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
   // This is separate from the model child's loopback NO_PROXY exemption.
@@ -484,6 +518,9 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     try {
       const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
       const headers = dropHopByHop(req.headers, "request");
+      if (sessionId !== null && !Object.prototype.hasOwnProperty.call(req.headers, "x-session-id")) {
+        headers["x-session-id"] = sessionId;
+      }
       const proxyReq = transport.request(
         {
           protocol: upstream.protocol,
@@ -500,6 +537,10 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
             if (!clientGone) logFailure();
             if (!res.destroyed) res.destroy();
           });
+
+          // OpenRouter carries the call id on this header for every API form. A body id found by
+          // the existing rules wins because both readers overwrite this value when they find one.
+          if (call.generationId === null) call.generationId = headerGenerationId(proxyRes.headers["x-generation-id"]);
 
           const responseHeaders = dropHopByHop(proxyRes.headers, "response");
           const status = proxyRes.statusCode ?? 502;
@@ -635,4 +676,61 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       return closing;
     },
   };
+}
+
+/**
+ * Exact decimal sum of the meter's per-call costs, converted to a number only at this boundary. The
+ * meter emits plain non-negative decimal text (e.g. `0.00000015`), so no exponent handling is needed.
+ * Zero calls, or any call without a readable cost, yields null — never 0.
+ */
+export function meteredCostUsd(calls: readonly OpenRouterMeterCall[]): number | null {
+  if (calls.length === 0) return null;
+  let total = 0n;
+  let scale = 0;
+  const scaled: Array<{ value: bigint; scale: number }> = [];
+  for (const call of calls) {
+    const parsed = call.costUsd === null ? null : parseDecimal(call.costUsd);
+    if (!parsed) return null;
+    scaled.push(parsed);
+    if (parsed.scale > scale) scale = parsed.scale;
+  }
+  for (const { value, scale: own } of scaled) total += value * 10n ** BigInt(scale - own);
+  // Format the exact integer sum back to plain decimal text and convert that text once. Dividing two
+  // separately converted operands (Number(total) / 10 ** scale) turns a finite cost into NaN when both
+  // overflow, and rounds intermediates for no reason.
+  return Number(formatDecimal(total, scale));
+}
+
+/** Added to a model child's proxy bypass while a meter is active, so meter traffic never reaches a proxy. */
+const METER_NO_PROXY_HOST = "127.0.0.1";
+
+/**
+ * Adds `127.0.0.1` to a model child's `NO_PROXY`/`no_proxy` while a meter is active. `HTTP(S)_PROXY`
+ * reaches the model child, so without this the loopback meter traffic would be sent to the proxy.
+ * Existing entries are kept; the value is only rewritten when the host is missing.
+ */
+export function withMeterNoProxy(env: Record<string, string>): Record<string, string> {
+  const add = (value: string | undefined): string => {
+    const tokens = (value ?? "").split(",").map((token) => token.trim()).filter(Boolean);
+    return tokens.includes(METER_NO_PROXY_HOST) ? tokens.join(",") : [...tokens, METER_NO_PROXY_HOST].join(",");
+  };
+  // Always cover both spellings so the child's proxy stack cannot pick the unpatched one.
+  return { ...env, NO_PROXY: add(env.NO_PROXY), no_proxy: add(env.no_proxy) };
+}
+
+/** Renders a non-negative scaled integer as plain decimal text with no exponent, trailing zeros trimmed. */
+function formatDecimal(value: bigint, scale: number): string {
+  if (scale === 0) return value.toString();
+  const digits = value.toString().padStart(scale + 1, "0");
+  const whole = digits.slice(0, digits.length - scale);
+  const fraction = digits.slice(digits.length - scale).replace(/0+$/, "");
+  return fraction.length > 0 ? `${whole}.${fraction}` : whole;
+}
+
+/** Parses plain decimal text (`123`, `0.0001`) to an integer at its own scale; rejects anything else. */
+function parseDecimal(text: string): { value: bigint; scale: number } | null {
+  const match = /^(0|[1-9]\d*)(?:\.(\d+))?$/.exec(text);
+  if (!match) return null;
+  const fraction = match[2] ?? "";
+  return { value: BigInt(`${match[1]}${fraction}`), scale: fraction.length };
 }

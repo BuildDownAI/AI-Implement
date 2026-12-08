@@ -162,18 +162,23 @@ Repeated refusals count as dispatch failures and park the issue at the limit.
 Recover by setting the project to legacy, or by merging the workflow sync pull request
 and removing the park.
 
-OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Claude Code routes requests through the fixed OpenRouter endpoint using the selected key. Codex routes requests through its `openrouter` model provider, normally at this invocation's loopback meter (see below), using the selected key in `OPENROUTER_API_KEY`.
+OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Both harnesses route their requests through this invocation's loopback meter (see below): Claude Code receives the meter origin as `ANTHROPIC_BASE_URL`, and Codex receives its `openrouter` provider base URL, using the selected key.
 
-### Codex metering and cost for OpenRouter
+### OpenRouter metering and cost
 
-Each `CodexExecutor.invoke()` that selects OpenRouter starts one loopback meter
-(`startOpenRouterMeter` in `src/pipeline/openrouter-meter.ts`) and closes it in a
-`finally`, so every internal retry of that invoke shares one meter and a later
-invoke gets its own. The executor points all three `base_url` places at the
-meter's `http://127.0.0.1:<port>/api/v1`: the `codex exec` `-c` pairs, the
-app-server `-c` pairs, and the app-server's generated `config.toml`. `env_key`,
-`wire_api`, the `x-session-id` header and the model catalog are unchanged, and
-other providers keep today's arguments exactly.
+Each stage executor invocation that selects a stage with provider `openrouter` starts one
+loopback meter (`startOpenRouterMeter` in `src/pipeline/openrouter-meter.ts`), for
+Codex and Claude alike, and closes it in a `finally`, so every internal retry of
+that invoke shares one meter and a later invoke gets its own. For Codex the
+executor points all three `base_url` places at the meter's
+`http://127.0.0.1:<port>/api/v1`: the `codex exec` `-c` pairs, the app-server
+`-c` pairs, and the app-server's generated `config.toml`. `env_key`, `wire_api`,
+the `x-session-id` header and the model catalog are unchanged, and other
+providers keep today's arguments exactly. For Claude Code the executor sets
+`ANTHROPIC_BASE_URL` to the meter's origin without the trailing `/v1`
+(`http://127.0.0.1:<port>/api`); Claude Code appends its own `/v1/messages`, so
+each call reaches the same OpenRouter path as the fixed endpoint, and
+`call.openrouterBaseUrl` is set but unused by `ClaudeCliExecutor`.
 
 Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
 to the child's `NO_PROXY` and `no_proxy` while a meter is active, so meter
@@ -185,18 +190,29 @@ overflow it releases its copy and stops observing that reply, leaving cost
 unavailable and forwarding unchanged.
 
 Cost rule: when the meter saw at least one call and every call reported a
-non-null `usage.cost`, the invocation's `RunTelemetry.costUsd` is the exact
-decimal sum of those calls (converted to a number only at that boundary), and
-the cost status is `reported`. Zero calls, or any call without a cost, gives
-`null` / `unavailable`, never `0`. The metered cost replaces any cost Codex's
-own events carried for an OpenRouter invocation. A call without a generation id
-contributes no id, but the invocation still reports the ids it did see.
+non-null cost, the invocation's `RunTelemetry.costUsd` is the exact decimal sum
+of those calls (converted to a number only at that boundary), and the cost
+status is `reported`. Zero calls, or any call without a cost, gives `null` /
+`unavailable`, never `0`. The metered cost replaces any cost the harness's own
+events carried for an OpenRouter invocation, so a Claude Code run stores the
+OpenRouter cost rather than Claude Code's own session cost. A call without a
+generation id contributes no id, but the invocation still reports the ids it
+did see.
+
+Meter metadata rules that do not depend on the API form: a call's generation id
+comes from the reply body under the existing rules, else from a valid
+`x-generation-id` response header, and a body id wins. Cost comes from a
+terminal Responses event (`response.completed`, `response.incomplete` or
+`response.done`) when present; otherwise the last stream event whose root
+carries `usage.cost` (no `response` envelope) decides, as Messages API streams
+do. A terminal Responses cost wins over a root cost, so Responses behavior is
+unchanged.
 
 If the meter cannot start, the executor logs one fixed warning, points Codex at
-`https://openrouter.ai/api/v1` as before, and reports cost `unavailable`. A
-metering fault never stops a run. The meter closes after success, error, timeout
-and cancel; a child that outlives the meter fails to connect rather than
-blocking the runner.
+`https://openrouter.ai/api/v1` (and leaves Claude's fixed endpoint in place),
+and reports cost `unavailable`. A metering fault never stops a run. The meter
+closes after success, error, timeout and cancel; a child that outlives the meter
+fails to connect rather than blocking the runner.
 
 ### Codex sticky routing for OpenRouter
 
@@ -248,6 +264,14 @@ provider-table entry in the app-server's generated TOML. Nothing else changes:
 OpenAI and ChatGPT plan providers get no header, and `provider.order` is never
 set, because a manual provider order turns sticky routing off. There is no new
 setting or environment variable.
+
+Harnesses that send no `x-session-id` get the same routing through the shared
+OpenRouter usage meter. The stage executor passes the run's id to the meter, and
+the meter adds `x-session-id` to each forwarded call that lacks one. A request
+that already carries the header is forwarded with its own value, so Codex
+behavior is unchanged. The meter ignores an invalid id (empty, longer than 256
+characters, or outside the non-space printable ASCII range `\x21`-`\x7e`)
+rather than forwarding a header value that would fail every call.
 
 Re-run the proof with:
 
