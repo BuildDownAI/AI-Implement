@@ -474,7 +474,194 @@ describe("job drawer failure evidence", () => {
   });
 });
 
-// ---- Restate review-fix attempt section (AII-808) ----
+// ---- Prompt and result section (AII-2265) ----
+//
+// Each step may carry inputsJson/outputsJson, but until now the drawer used them only
+// for failure evidence. These tests pin the closed "Prompt and result" section: the
+// prompt as plain text (never markup), the remaining inputs and the outputs as
+// two-space JSON, and both its open state and scroll across the 5s re-render.
+
+const IMPLEMENT_STEP = {
+  ...PASSED_STEP,
+  id: 30,
+  stepId: "implement.1",
+  stepType: "implement",
+  logsUrl: null,
+};
+
+describe("job drawer prompt and result section", () => {
+  it("adds one closed section with the prompt, the other inputs and the result", async () => {
+    const prompt = "Implement the issue.\nKeep line breaks.\n<not markup>";
+    const step = {
+      ...IMPLEMENT_STEP,
+      inputsJson: JSON.stringify({ prompt, model: "claude-sonnet-5-5" }),
+      outputsJson: JSON.stringify({ summary: "done", turns: 3 }),
+    };
+    const { win, doc } = mountDrawer(BASE_JOB, [step]);
+    await win.openJobDrawer(1);
+
+    const sections = doc.querySelectorAll("#drawer-steps details.step-data");
+    expect(sections.length).toBe(1);
+    const section = sections[0] as HTMLDetailsElement;
+    expect(section.id).toBe("step-data-implement.1");
+    expect(section.classList.contains("failure-evidence")).toBe(false);
+    expect(section.open).toBe(false);
+    expect(section.querySelector("summary")!.textContent).toBe("Prompt and result");
+
+    const headings = Array.from(section.querySelectorAll(".text-tertiary"), (el) => el.textContent);
+    expect(headings).toEqual(["Prompt", "Inputs", "Result"]);
+
+    const promptPre = doc.getElementById("step-prompt-implement.1")!;
+    expect(promptPre.textContent).toBe(prompt);
+    expect(promptPre.tagName).toBe("PRE");
+    expect(promptPre.getAttribute("style")).toContain("white-space:pre-wrap");
+    expect(promptPre.getAttribute("style")).toContain("max-height:240px");
+    expect(promptPre.getAttribute("style")).toContain("overflow:auto");
+
+    const inputsPre = doc.getElementById("step-inputs-implement.1")!;
+    expect(inputsPre.textContent).toBe(JSON.stringify({ model: "claude-sonnet-5-5" }, null, 2));
+    expect(inputsPre.textContent).not.toContain('"prompt"');
+
+    const resultPre = doc.getElementById("step-result-implement.1")!;
+    expect(resultPre.textContent).toBe(JSON.stringify({ summary: "done", turns: 3 }, null, 2));
+
+    win.closeJobDrawer();
+  });
+
+  it("renders an injected prompt and JSON values as literal text, never as elements", async () => {
+    const injected = "<img src=x onerror=alert(1)>";
+    const step = {
+      ...IMPLEMENT_STEP,
+      inputsJson: JSON.stringify({ prompt: "before " + injected + " after", note: injected }),
+      outputsJson: JSON.stringify({ detail: injected }),
+    };
+    const { win, doc } = mountDrawer(BASE_JOB, [step]);
+    await win.openJobDrawer(1);
+
+    expect(doc.querySelector("#drawer-steps img")).toBeNull();
+    expect(doc.getElementById("step-prompt-implement.1")!.textContent).toContain(injected);
+    expect(doc.getElementById("step-inputs-implement.1")!.textContent).toContain(injected);
+    expect(doc.getElementById("step-result-implement.1")!.textContent).toContain(injected);
+
+    win.closeJobDrawer();
+  });
+
+  it.each([
+    ["empty objects", "{}", "{}"],
+    ["JSON null", "null", "null"],
+    ["malformed JSON", "{oops", "also-not-json"],
+  ])("adds no section for %s", async (_label, inputsJson, outputsJson) => {
+    const step = { ...IMPLEMENT_STEP, inputsJson, outputsJson };
+    const { win, doc } = mountDrawer(BASE_JOB, [step]);
+    await win.openJobDrawer(1);
+    expect(doc.querySelectorAll("#drawer-steps details.step-data").length).toBe(0);
+    win.closeJobDrawer();
+  });
+
+  it("omits the Inputs part for a prompt-only step and the Prompt part for an outputs-only step", async () => {
+    const promptOnly = {
+      ...IMPLEMENT_STEP,
+      id: 31,
+      stepId: "prompt-only",
+      inputsJson: JSON.stringify({ prompt: "just the prompt" }),
+      outputsJson: "{}",
+    };
+    const outputsOnly = {
+      ...IMPLEMENT_STEP,
+      id: 32,
+      stepId: "outputs-only",
+      inputsJson: "{}",
+      outputsJson: JSON.stringify({ ok: true }),
+    };
+    const { win, doc } = mountDrawer(BASE_JOB, [promptOnly, outputsOnly]);
+    await win.openJobDrawer(1);
+
+    expect(doc.getElementById("step-prompt-prompt-only")!.textContent).toBe("just the prompt");
+    expect(doc.getElementById("step-inputs-prompt-only")).toBeNull();
+    expect(doc.getElementById("step-result-prompt-only")).toBeNull();
+
+    expect(doc.getElementById("step-prompt-outputs-only")).toBeNull();
+    expect(doc.getElementById("step-inputs-outputs-only")).toBeNull();
+    expect(doc.getElementById("step-result-outputs-only")!.textContent).toBe(JSON.stringify({ ok: true }, null, 2));
+
+    win.closeJobDrawer();
+  });
+
+  it("shows no Prompt part for a blank prompt and keeps its value in Inputs", async () => {
+    const step = {
+      ...IMPLEMENT_STEP,
+      inputsJson: JSON.stringify({ prompt: "   \n  ", model: "m" }),
+      outputsJson: "{}",
+    };
+    const { win, doc } = mountDrawer(BASE_JOB, [step]);
+    await win.openJobDrawer(1);
+
+    expect(doc.querySelectorAll("#drawer-steps details.step-data").length).toBe(1);
+    expect(doc.getElementById("step-prompt-implement.1")).toBeNull();
+    expect(doc.getElementById("step-result-implement.1")).toBeNull();
+    const inputsText = doc.getElementById("step-inputs-implement.1")!.textContent || "";
+    expect(inputsText).toContain('"prompt"');
+    expect(inputsText).toContain('"model"');
+
+    win.closeJobDrawer();
+  });
+
+  it("shows no Prompt part for a non-string prompt and keeps its value in Inputs", async () => {
+    const step = {
+      ...IMPLEMENT_STEP,
+      inputsJson: JSON.stringify({ prompt: 42, model: "m" }),
+      outputsJson: "{}",
+    };
+    const { win, doc } = mountDrawer(BASE_JOB, [step]);
+    await win.openJobDrawer(1);
+
+    expect(doc.querySelectorAll("#drawer-steps details.step-data").length).toBe(1);
+    expect(doc.getElementById("step-prompt-implement.1")).toBeNull();
+    expect(doc.getElementById("step-result-implement.1")).toBeNull();
+    const inputsText = doc.getElementById("step-inputs-implement.1")!.textContent || "";
+    expect(inputsText).toContain('"prompt": 42');
+    expect(inputsText).toContain('"model": "m"');
+
+    win.closeJobDrawer();
+  });
+
+  it("places the section after the failure evidence and keeps the failure-evidence count", async () => {
+    const { win, doc } = mountDrawer(BASE_JOB, [FAILED_STEP, PASSED_STEP]);
+    await win.openJobDrawer(1);
+
+    const details = Array.from(doc.querySelectorAll("#drawer-steps details"));
+    expect(details.length).toBe(2);
+    expect(details[0].classList.contains("failure-evidence")).toBe(true);
+    expect(details[1].classList.contains("step-data")).toBe(true);
+    expect(details[1].id).toBe("step-data-feedback-loop");
+    expect(doc.querySelectorAll("#drawer-steps details.failure-evidence").length).toBe(1);
+
+    win.closeJobDrawer();
+  });
+
+  it("keeps an open section open and its scroll position across a background re-render", async () => {
+    const step = {
+      ...IMPLEMENT_STEP,
+      inputsJson: JSON.stringify({ prompt: "long prompt", model: "m" }),
+      outputsJson: JSON.stringify({ ok: true }),
+    };
+    const { win, doc } = mountDrawer(BASE_JOB, [step]);
+    await win.openJobDrawer(1);
+
+    (doc.getElementById("step-data-implement.1") as unknown as { open: boolean }).open = true;
+    (doc.getElementById("step-prompt-implement.1") as unknown as { scrollTop: number }).scrollTop = 57;
+
+    await win.refreshJobDrawer(1, { background: true });
+
+    const sectionAfter = doc.getElementById("step-data-implement.1") as unknown as { open: boolean } | null;
+    expect(sectionAfter).toBeTruthy();
+    expect(sectionAfter!.open).toBe(true);
+    expect((doc.getElementById("step-prompt-implement.1") as unknown as { scrollTop: number }).scrollTop).toBe(57);
+
+    win.closeJobDrawer();
+  });
+});
+
 //
 // AII-806's `/api/review-fix/attempts/:id` and `/:id/activity` contract landed in this
 // tree (see ReviewFixAttemptDetail/ReviewFixActivityPage in src/admin.ts), but nothing
