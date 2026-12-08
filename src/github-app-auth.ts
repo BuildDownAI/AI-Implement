@@ -460,6 +460,8 @@ function scopedCacheKey(owner: string, options?: ScopedTokenOptions): string {
  * Cache TTL is derived from `expires_at` minus a 5-minute safety margin, so the
  * cache stays accurate regardless of the actual token lifetime.
  * Cached per (owner, permissions, repositories) tuple — distinct option sets never collide.
+ * In BuildDown mode, while the account is unknown, a request that names repositories first
+ * makes a metadata-only request to learn the account, so a different owner answers 404 rather than 503.
  *
  * The cache key is built from the raw requested permissions, not the intersected set: the lookup
  * runs before the installation is resolved, so a cache hit stays free of a network call. Only the

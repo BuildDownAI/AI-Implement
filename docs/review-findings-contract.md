@@ -261,6 +261,8 @@ An older orchestrator may omit `head_sha`; that run uses the current PR head.
 The poll reuses its shared open-PR lists to build one snapshot of repositories,
 trusted refs and non-draft PR numbers and heads. It sends one
 `ClaudeReviewRepair/orchestrator/tick` message each poll, even when no head changed.
+With `GITHUB_TOKEN_SOURCE=builddown`, the poll lists no pull requests and repairs
+nothing, because the Claude review workflow is not used in that mode.
 The send has a 5000 ms HTTP request limit and no idempotency key; the poll logs a
 send failure and continues. This limit bounds acceptance, not the durable work.
 The exclusive `tick` keeps a durable head map and calls `ClaudeReviewStart` inside
