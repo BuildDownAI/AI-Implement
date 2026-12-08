@@ -196,9 +196,10 @@ import { resolveReviewProcess } from "./review-process.js";
 import { createProductionTrackerExportServices, createTrackerExportIngressClient } from "./restate/tracker-export.js";
 import { MAX_PUBLICATION_BYTES, createPostPushReviewPublication, createProductionPostPushReviewPublicationDependencies } from "./restate/post-push-review-publication.js";
 import { createLateExternalReviewIngressClient, createLateExternalReviewSubmitHook, createProductionLateExternalReviewServices } from "./restate/late-external-review.js";
+import { startOpenRouterCostSweep } from "./openrouter-costs.js";
 import { getRestateStatus, restateCanServe, restateCanStartWork, setRestateStatus } from "./restate/status.js";
 import type { RestateStatus, RestateRegistrationStatus } from "./restate/status.js";
-import { setAdmissionTerminationCheck, setProviderRegistry, setReviewFixAttemptsFacade } from "./restate/tools.js";
+import { setAdmissionTerminationCheck, setProviderRegistry, setReviewFixAttemptsFacade, openRouterCostCredentialDeps } from "./restate/tools.js";
 import { callTool, callToolAsSystem, toolOperation } from "./restate/tools-client.js";
 import { makeKgRefresh, migrateLegacyDryRunOutcomes, runKgRefreshPreflight, defaultFetchDefaultBranch, defaultFetchSnapshotCommitSha, defaultMaterialize, defaultMcpToolCall, defaultPersistLastRefresh, defaultLoadLastRefresh } from "./kg-refresh.js";
 import type { KgRefreshHandle } from "./kg-refresh.js";
@@ -1034,6 +1035,10 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     try { await reviewRepairClient.send(reviewRepairInput); }
     catch { console.warn("[claude-review-repair] send failed"); }
   }
+
+  // Fill in OpenRouter's real cost for stored generation ids without waiting: cost data must
+  // never block a dispatch, and a row with no cost is the only work a sweep can find.
+  startOpenRouterCostSweep({ credentials: openRouterCostCredentialDeps });
 
   // Bounded cleanup of Restate review-fix pilot evidence (AII-795): purges activity/cycle
   // rows past the 7-day-since-completion retention floor, skipping any attempt whose
