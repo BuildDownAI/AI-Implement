@@ -214,6 +214,50 @@ and reports cost `unavailable`. A metering fault never stops a run. The meter
 closes after success, error, timeout and cancel; a child that outlives the meter
 fails to connect rather than blocking the runner.
 
+### Claude Code context size for OpenRouter
+
+Claude Code assumes a context window of **200,000 tokens** for a model it does
+not know. OpenRouter serves models with larger windows, so a large issue makes
+Claude Code shorten its history sooner than it needs to. For the models in the
+executor's map, the Claude branch of `createStageExecutor`
+(`src/pipeline/stage-executor.ts`) sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in the
+child environment to the model's real size:
+
+| OpenRouter model | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` |
+|---|---|
+| `deepseek/deepseek-v4.1-flash-1017` | `1000000` |
+
+The map is `OPENROUTER_CONTEXT_WINDOWS` in that file. The override applies only
+when the selected provider is `openrouter` **and** the selected model is in the
+map; every other provider and model keeps Claude Code's own assumption. It is
+set independently of the meter, so a failed meter start (the run then reaches
+OpenRouter directly) still gets the larger window. The model name itself is
+never changed — no `[1m]` suffix — because the name is the key for attribution,
+prices and the A/B test. Only the context size is overridden; the effort level,
+auto-compact window, output limit and time limit are unchanged.
+
+The inherited-environment allowlist in `buildModelInvocationEnv`
+(`src/model-auth-client.ts`) does not carry `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so
+exporting it in the runner would not reach the model child; the executor sets it
+on the selected child environment instead.
+
+Proven on 2026-12-08 with Claude Code **2.1.293** (the version pinned by
+`Dockerfile.session`) in the runner image, as user `coder`, with no network,
+against a loopback server that records each request:
+
+| Environment | `contextWindow` in the result event | Request |
+|---|---|---|
+| As before | 200000 | `effort` `high`, adaptive thinking, `max_tokens` 32000 |
+| `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000` | 1000000 | The same |
+
+To add a model, add one entry to `OPENROUTER_CONTEXT_WINDOWS` keyed by the exact
+OpenRouter name the run sends, with the size the model's publisher lists. Repeat
+the loopback check against the pinned Claude Code version to confirm the value
+appears in the result event, and never set a value above the model's real size:
+OpenRouter refuses a request that exceeds it. OpenRouter lists 1,048,576 tokens
+for `deepseek/deepseek-v4.1-flash-1017`; the map uses the round `1000000`, which
+the proof above verified.
+
 ### Codex sticky routing for OpenRouter
 
 A prompt cache lives at one provider, so OpenRouter's
