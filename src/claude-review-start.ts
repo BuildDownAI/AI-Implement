@@ -1,4 +1,5 @@
 /** Trusted repository selection and SDK-free callers for Claude review starts. */
+import { isBuilddownGithubTokenSource } from "./github-app-auth.js";
 import { getMappings } from "./config.js";
 import { resolveDeployTarget, type SelfDeployTarget } from "./deploy-availability.js";
 import { getDeployPolicy } from "./deploy-policy.js";
@@ -27,6 +28,7 @@ export async function buildClaudeReviewRepairInput(
   selfDeploy: SelfDeployTarget | undefined,
   listRepoPulls: (owner: string, repo: string) => Promise<OpenPullRequest[]>,
 ): Promise<ClaudeReviewRepairInput> {
+  if (isBuilddownGithubTokenSource()) return { repositories: [] };
   const repositories: ClaudeReviewRepairInput["repositories"] = [];
   for (const { owner, repo, ref } of claudeReviewRepositories(selfDeploy)) {
     const repository = `${owner}/${repo}`;

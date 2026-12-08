@@ -11,6 +11,15 @@ const pull: OpenPullRequest = { number: 1, headSha: "head", draft: false, author
 beforeEach(() => { mappings.mockReturnValue({}); policy.mockReturnValue({}); });
 afterEach(() => { vi.unstubAllEnvs(); });
 describe("Claude review repair snapshot", () => {
+  it.each([target, undefined])("skips BuildDown repair lists and logs with target %s", async selfDeploy => {
+    vi.stubEnv("GITHUB_TOKEN_SOURCE", "builddown");
+    mappings.mockReturnValue({ a: { owner: "a", repo: "repo" } });
+    const logs = ["log", "warn", "error"].map(method => vi.spyOn(console, method as "log").mockImplementation(() => {}));
+    const list = vi.fn().mockRejectedValue(new Error("must not list"));
+    expect(await buildClaudeReviewRepairInput(selfDeploy, list)).toEqual({ repositories: [] });
+    expect(list).not.toHaveBeenCalled();
+    for (const log of logs) expect(log).not.toHaveBeenCalled();
+  });
   it("uses the target branch and excludes drafts", async () => {
     const list = vi.fn().mockResolvedValue([pull, { ...pull, number: 2, draft: true }]);
     expect(await buildClaudeReviewRepairInput(target, list)).toEqual({ repositories: [
