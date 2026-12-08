@@ -30,6 +30,7 @@ import { runHookScript } from "./pipeline/steps/hooks.js";
 import { normalizeBranchPrefix } from "./pipeline/branch-name.js";
 import { parseWorkflowMd } from "./workflow-md.js";
 import { buildRunnerResultBody, fetchPlanningContextFromOrchestrator, postRunnerCycleSummary, postRunnerResult } from "./runner-result.js";
+import { fetchPastLessons } from "./pipeline/past-lessons.js";
 import { SensitiveFilesError } from "./pipeline/sensitive-files.js";
 import { OperatorCancelledError } from "./pipeline/operator-cancelled.js";
 import { classifyThrown, isFailureRecord } from "./pipeline/failure-classification.js";
@@ -229,6 +230,11 @@ type RunAutopsyPasses = StatsPass[];
 export interface RunAutonomousOptions {
   /** Serve-mode terminal delivery; absent callers retain HTTP callbacks. */
   resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
+  /**
+   * Serve-mode tool request (AII-2240). The runner service supplies this; the run uses
+   * it once to fetch past lessons from the knowledge graph (AII-2241).
+   */
+  callTool?: RunnerCallTool;
   workspaceDir?: string;
   reporter?: StepReporter;
   llmExecutor?: LLMExecutor;
@@ -245,6 +251,9 @@ export interface RunAutonomousOptions {
    *  fake here instead of exercising the real `ActivityReporter` transport. */
   activityReporting?: RunnerActivityReporting;
 }
+
+export interface RunnerToolAnswer { structuredContent?: Record<string, unknown>; content: { type: string; text: string }[]; isError?: boolean }
+export type RunnerCallTool = (name: string, args: Record<string, unknown>) => Promise<RunnerToolAnswer>;
 
 /** Last pass carrying a valid attribution; projected through `sanitizeAttribution` so no consumer sees a raw claim. */
 function passAttribution(passes: unknown): InvocationAttributionV1 | undefined {
@@ -659,6 +668,16 @@ async function resolveTrustedReviewerDefinitions(
     if (definition) definitions.set(selection.id, definition);
   }
   return definitions;
+}
+
+/**
+ * True when the issue title is a real search query: non-blank and neither the
+ * identifier nor the internal id (a gap-fill launch may carry the id as its
+ * title, which searches the graph for unrelated lessons).
+ */
+function hasDistinctIssueTitle(title: string, identifier: string, id: string): boolean {
+  const trimmed = title.trim();
+  return trimmed !== "" && title !== identifier && title !== id;
 }
 
 function validReviewerSelectionArray(value: unknown): value is ReviewerSelection[] {
@@ -1296,6 +1315,14 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       })
     : "";
 
+  // Past lessons come from the project knowledge graph through the runner's own
+  // tool call. One fetch per run, before any repository hook; every state that
+  // cannot use them (no serve-mode tool call, review-only, review-fix, or a
+  // missing/duplicated title) skips it.
+  const pastLessons = opts.callTool && !reviewOnly && !reviewFix && hasDistinctIssueTitle(issueTitle, issueIdentifier, issueId)
+    ? await fetchPastLessons(opts.callTool, { issueIdentifier, issueTitle })
+    : undefined;
+
   let workflowModel: string | undefined;
   let setupHook: string | undefined;
   let verifyHook: string | undefined;
@@ -1369,6 +1396,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       model,
       workspaceDir,
       planningContext,
+      pastLessons,
       implementationPrompt,
       reviewRubric: commentInstructionReviewRubric(commentInstruction),
       prNumber,

@@ -53,6 +53,7 @@ import {
   VARIANTS,
   callService,
   callWorkflow,
+  cancelInvocation,
   eventually,
   gate,
   journalEntries,
@@ -65,6 +66,7 @@ import {
   type Gate,
   type RestateEnvironment,
 } from "./harness.js";
+import { createFakeOrchestratorTools, waitForToolCalls } from "./fake-orchestrator-tools.js";
 
 const require = createRequire(import.meta.url);
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -531,6 +533,123 @@ describe("runner call diagnostics", () => {
 });
 
 describe("Runner_<runId> Restate service (AII-2034)", () => {
+  it.each(VARIANTS)("a tool call reaches orchestratorTools with the service caller and returns its answer (%s)", async label => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const tools = createFakeOrchestratorTools();
+    const answer = { structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ lessons: ["one"] }) }], isError: false };
+    tools.setAnswer(answer);
+    const args = { query: "past lessons", limit: 3 };
+    let result: unknown;
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      runAutonomous: async options => {
+        result = await options.callTool!("kg_hybrid_search", args);
+        return { exitCode: 0 };
+      },
+    }), tools.service]);
+    endpoints.push(endpoint);
+    expect(await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toBeNull();
+    expect(result).toEqual(answer);
+    expect(tools.callCount()).toBe(1);
+    expect(tools.calls[0]).toEqual({
+      caller: { kind: "service", email: null, role: "user", grants: [] },
+      args,
+    });
+  });
+
+  it.each(VARIANTS)("a held callee answer past the short tool timeout resolves with the error answer and settles (%s)", async label => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const tools = createFakeOrchestratorTools();
+    const held = tools.holdNextCall();
+    let result: unknown;
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      toolTimeoutMs: 2_000,
+      toolLocalGraceMs: 10_000,
+      runAutonomous: async options => {
+        result = await options.callTool!("kg_hybrid_search", { query: "held" });
+        return { exitCode: 0 };
+      },
+    }), tools.service]);
+    endpoints.push(endpoint);
+    const pending = callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+    await held.reached();
+    expect(await pending).toBeNull();
+    const invocation = await waitForInvocation(env, runnerServiceName(runId));
+    expect((await waitForTerminal(env, String(invocation.id))).completion_result).toBe("success");
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "The knowledge graph did not answer." }] });
+    // The test server's two-second invoker timeout would retry a held callee; release it
+    // after the runner has already answered so teardown does not strand the invocation.
+    held.release();
+  }, 60_000);
+
+  it.each(VARIANTS)("cancelling while the callee is held ends the run as cancelled (%s)", async label => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    const tools = createFakeOrchestratorTools();
+    const held = tools.holdNextCall();
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      toolTimeoutMs: 60_000,
+      toolLocalGraceMs: 10_000,
+      runAutonomous: async options => {
+        await options.callTool!("kg_hybrid_search", { query: "held for cancel" });
+        return { exitCode: 0 };
+      },
+    }), tools.service]);
+    endpoints.push(endpoint);
+    const pending = callService<RunAutonomousResult>(env.baseUrl(), service, "run", { workflowKey: runId }).catch(() => undefined);
+    const invocation = await waitForInvocation(env, service);
+    await held.reached();
+    await cancelInvocation(env.adminAPIBaseUrl(), String(invocation.id));
+    await pending;
+    const terminal = await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocation.id}'`),
+      rows => rows.length === 1 && rows[0].completion_result === "failure" && String(rows[0].completion_failure).includes("[409]"),
+      { label: "the runner invocation to end with the cancel code" },
+    );
+    expect(terminal[0].completion_failure).toBe("[409] Cancelled");
+    held.release();
+  }, 60_000);
+
+  it.each(VARIANTS)("a server restart after the answer arrives leaves one callee call and one callTool result (%s)", async label => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    const tools = createFakeOrchestratorTools();
+    const answer = { structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ lessons: ["restart"] }) }] };
+    tools.setAnswer(answer);
+    const finish = gate("settle after the tool answer");
+    const results: unknown[] = [];
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      runAutonomous: async options => {
+        results.push(await options.callTool!("kg_hybrid_search", { query: "restart" }));
+        await finish.wait();
+        return { exitCode: 0 };
+      },
+    }), tools.service]);
+    endpoints.push(endpoint);
+    const call = observeRunnerCall(callService<RunAutonomousResult>(env.baseUrl(), service, "run", { workflowKey: runId }));
+    await call.during(() => waitForToolCalls(tools));
+    await eventually(() => results.length, length => length === 1, { label: "the first callTool answer" });
+    expect(results[0]).toEqual(answer);
+    const invocation = await waitForInvocation(env, service);
+    await env.startedRestateServer.restart();
+    finish.release();
+    await call.pending;
+    await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocation.id}'`),
+      rows => rows.length === 1 && rows[0].status === "completed",
+      { label: "the runner invocation to complete after restart" },
+    );
+    expect(tools.callCount()).toBe(1);
+    expect(results).toEqual([answer]);
+  }, 60_000);
+
   it("scrubs nested queued payloads without changing source objects or formatting", async () => {
     const env: NodeJS.ProcessEnv = {};
     const secret = "tiny";
@@ -616,6 +735,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       const runId = randomUUID();
       seedFinishedDispatch(runId);
       const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "runner-result-"));
+      const tools = createFakeOrchestratorTools();
+      tools.setAnswer({ structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ query: "Implement", count: 0, degraded: false, results: [] }) }] }) }] });
       const recording = fakeFetch({ "GET /runner/planning-context": noPlanningContext });
       for (const [name, value] of Object.entries({ ISSUE_ID: "i", ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
         GITHUB_DEFAULT_BRANCH: "main", GITHUB_OWNER: "acme", GITHUB_REPO: "app", GITHUB_TOKEN: "synthetic-token", RUN_TOKEN: "synthetic-result-token", RUN_PROGRESS_TOKEN: "synthetic-progress-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
@@ -629,7 +750,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
         const endpoint = await registerRunner(env, [implementationWorkflow(), createRunnerService({ runId, runAutonomous: options => runAutonomous({ ...options,
           workspaceDir, fetchImpl: recording.fetch, llmExecutor: makeExecutor(), runner,
           pipeline: { id: "result", steps: ["feedback-loop", "push"].map(id => ({ id, type: "custom", moduleId: id })) },
-        }) })]);
+        }) }), tools.service]);
         endpoints.push(endpoint);
         const result = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
         expect(result)

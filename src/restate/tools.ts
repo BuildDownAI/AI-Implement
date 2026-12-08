@@ -1,3 +1,4 @@
+import { kgSearchAnswerFromSidecar } from "../kg-search-answer.js";
 import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import { checkOpenRouterCosts } from "../openrouter-costs.js";
 import type { ModelCredentialDeps } from "../model-credentials.js";
@@ -96,6 +97,7 @@ const CallerSchema = z.object({
 });
 
 const ToolResponse = z.object({
+  structuredContent: z.record(z.string(), z.unknown()).optional(),
   content: z.array(z.object({ type: z.string(), text: z.string() })),
   isError: z.boolean().optional(),
 });
@@ -1387,7 +1389,11 @@ function kgTool(name: string) {
       if (!outcome.ok) {
         return { isError: true, content: [{ type: "text", text: outcome.error }] };
       }
-      return { content: [{ type: "text", text: JSON.stringify(outcome.result, null, 2) }] };
+      const structuredContent = name === "kg_hybrid_search" ? kgSearchAnswerFromSidecar(outcome.result) : undefined;
+      return {
+        content: [{ type: "text", text: JSON.stringify(outcome.result, null, 2) }],
+        ...(structuredContent === undefined ? {} : { structuredContent }),
+      };
     },
   );
 }

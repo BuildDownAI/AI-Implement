@@ -736,7 +736,7 @@ Only admin HTTP handlers call its timed ingress helpers. Inputs contain a destin
 unavailable; DELETE removes the secret before clearing. See [Stored key safety](key-safety.md)
 for the schema, handler contract, legacy behavior and adoption rules.
 
-Fly and local Docker first-run and gap-fill `ImplementationRun` runners launch in serve mode, exposing the service `Runner_<runId>` (the run id is the dispatch id). The workflow registers the runner deployment, saves its deployment id in the private launch intent, and makes one `run` call. Restate journals the call across server restarts. When the call ends, the workflow saves the sanitized returned result body in the private launch intent in `record-runner-result`, then accepts it in `accept-runner-result` and records usage. It then finalizes the job, removes the machine or container and deployment, and releases admission; cancellation and deadlines stop the runner call before cleanup.
+Fly and local Docker first-run and gap-fill `ImplementationRun` runners launch in serve mode, exposing the service `Runner_<runId>` (the run id is the dispatch id). The workflow registers the runner deployment, saves its deployment id in the private launch intent, and makes one `run` call. Restate journals the call across server restarts. The `run` handler can also call an allowlisted read tool of `orchestratorTools` (`kg_hybrid_search`) for the pipeline, on the same Restate connection, and journals its arguments and answer. When the call ends, the workflow saves the sanitized returned result body in the private launch intent in `record-runner-result`, then accepts it in `accept-runner-result` and records usage. It then finalizes the job, removes the machine or container and deployment, and releases admission; cancellation and deadlines stop the runner call before cleanup.
 
 Serve mode is selected only by the journaled launch result, so runs launched before serve mode keep their polling path on replay.
 
@@ -832,3 +832,5 @@ another token, GitHub request each minute, and a long-step time limit.
 An open tick still holds deploy drain; a hard restart during it retains the
 known registration gap. See [review start limits](review-fix-rail.md#durable-claude-review-starts)
 for sequential-call delays, omitted-list retries, drafts and stale snapshot limits.
+
+Tools called by code provide typed data in `structuredContent` using a shared zod schema. See [A tool that code calls](mcp-server.md#a-tool-that-code-calls) for the handler, caller, and fixture rules.

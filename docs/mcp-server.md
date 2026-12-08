@@ -62,12 +62,13 @@ Skills find the server at session start with a ToolSearch for `get_project_bindi
 
 ## Entry points
 
-Three ways to reach a tool's result, all going through the same handler and the same role assertion (`tool()`'s wrapper, `src/restate/tools.ts`) for a tool bound to the Restate tools service — there is no separate auth mechanism per entry point.
+Four ways to reach a tool's result, all going through the same handler and the same role assertion (`tool()`'s wrapper, `src/restate/tools.ts`) for a tool bound to the Restate tools service — there is no separate auth mechanism per entry point.
 
 | Entry point | Credential | Notes |
 | -- | -- | -- |
 | `/mcp` | OAuth bearer token | `tools/call`, described above. |
 | `POST /api/tools/<name>` | Admin session (the same session every other `/api/` route requires), **or** a BuildDown control-plane token as `Authorization: Bearer` (`src/control-plane-token.ts`) | For a caller with no MCP client, such as CI. Maps the session to `Caller { kind: "human", email, role, grants: [] }` using the session's own resolved role — never defaulted to `admin`. `<name>` must match `^[a-z][a-z0-9_]{0,63}$`; anything else answers `404 { error: "unknown tool" }` before the ingress is reached. A control-plane token is a JWT from `BUILDDOWN_OIDC_ISSUER` (https; keys from the discovery `jwks_uri`, which must be https on the issuer's host) whose `aud` contains this orchestrator's `OAUTH_REDIRECT_BASE_URL` (exact string match, no trailing-slash normalisation), whose `scope` includes at least one of `orchestrator:read`, `orchestrator:deploy`, `orchestrator:projects`, `orchestrator:secrets`, or `orchestrator:webhooks`, and whose `exp` is in the future (60 s leeway). It maps to `Caller { kind: "service", role: "user", grants }`: deploy scope adds `deploy`, projects scope adds `projects`, secrets scope adds `secrets`, webhooks scope adds `webhooks`, independently; read scope adds no grant. Every admin tool without a matching grant is refused by the wrapper. It is accepted on this route only; every other `/api/` route answers 401 to it. Inactive when either env var is unset. A refused token records one `401` auth event (`expired` or `invalid`, no token text). A run capability ([AII-688](https://linear.app/eudoxus/issue/AII-688/run-identity-on-restate-for-kg-refresh-capabilities-mcp-reads-and-the)) is a later, separate entry point. |
+| `Runner_<runId>` Restate service | The runner's existing Restate connection; the `run` handler builds the caller itself | The handler calls an allowlisted read tool of `orchestratorTools` (today `kg_hybrid_search`) for the pipeline, with `serviceCaller()`: `Caller { kind: "service", email: null, role: "user", grants: [] }`. It does not pass the deploy-hold check, the `restateCanServe` check, or the idempotency key of `callTool` in `src/restate/tools-client.ts`; that is acceptable for a read tool. The pipeline never sends to Restate itself. |
 | In-process | None | `callToolAsSystem` (`src/restate/tools-client.ts`) calls the handler directly with `systemCaller()` — for orchestrator code that wants a tool result without an HTTP hop. |
 
 ## Tools
@@ -317,6 +318,18 @@ UPDATE_CONTRACT_FIXTURES=1 npx vitest run src/__tests__/job-accounting-contract.
 ```
 
 Review the fixture diff and coordinate changed contracts with Control-Plane as above.
+
+## A tool that code calls
+
+A model caller reads `content`. A code caller reads only `structuredContent`; code never parses the `content` text of a tool answer.
+
+- The handler fills `structuredContent` from a zod schema in a shared module with no Restate import. The code caller checks the value with the same schema.
+- The schema names only the fields that a caller uses.
+- One bad row is skipped; it does not reject the other rows.
+- The test fixture is a recorded real answer, with the date of the recording. A fixture written by a person from a field list is not sufficient.
+- `/mcp` and `POST /api/tools/<name>` do not pass `structuredContent` today (`callTool` in `src/restate/tools-client.ts`). When a door caller needs it, that is a separate change with its own contract files.
+
+The first case is `kg_hybrid_search`: `src/kg-search-answer.ts` supplies the shared schema and sidecar adapter, used by `src/pipeline/past-lessons.ts`. Its fixture was recorded on 2026-12-04.
 
 ## Run identities
 
