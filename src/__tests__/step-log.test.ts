@@ -210,3 +210,28 @@ describe("closing steps when a job stops without a report", () => {
     expect(stepLog.getStepsByJobId(jobId)).toEqual([]);
   });
 });
+
+describe("legacy step read redaction", () => {
+  it("redacts both reads recursively without modifying storage", async () => {
+    const { getDb } = await import("../dedup.js");
+    const id = log.appendLog({ issueId: "legacy" });
+    stepLog.upsertStepRecord(id, makeStep());
+    const raw = JSON.stringify({ githubToken: "secret", nested: [{ machineNonce: "nonce", keep: 1 }], keep: "yes" });
+    getDb().prepare("UPDATE step_log SET inputs_json = ?, outputs_json = ? WHERE job_id = ?").run(raw, raw, id);
+    for (const row of [stepLog.getStepRecord(id, "clone")!, ...stepLog.getStepsByJobId(id)]) {
+      expect(JSON.parse(row.inputsJson)).toEqual({ nested: [{ keep: 1 }], keep: "yes" });
+      expect(row.outputsJson).toBe(row.inputsJson);
+    }
+    expect(getDb().prepare("SELECT inputs_json FROM step_log WHERE job_id = ?").get(id)).toEqual({ inputs_json: raw });
+  });
+  it.each(["broken", "null", "[]", '"string"', "42", "true"])("normalizes %s to an empty object", async raw => {
+    const { getDb } = await import("../dedup.js");
+    const id = log.appendLog({ issueId: "legacy" });
+    stepLog.upsertStepRecord(id, makeStep());
+    getDb().prepare("UPDATE step_log SET inputs_json = ?, outputs_json = ? WHERE job_id = ?").run(raw, raw, id);
+    for (const row of [stepLog.getStepRecord(id, "clone")!, ...stepLog.getStepsByJobId(id)]) {
+      expect(row.inputsJson).toBe("{}");
+      expect(row.outputsJson).toBe("{}");
+    }
+  });
+});
