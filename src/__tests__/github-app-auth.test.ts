@@ -1076,6 +1076,10 @@ describe("BuildDown GitHub producer answers", () => {
     getAppSlug: () => getAppSlug("", ""),
   };
   it.each(Object.entries(calls))("%s answers from the route with empty App credentials", async (name, call) => {
+    if (name === "getScopedInstallationToken") {
+      githubRecordingFetch(["ok-whole-install.json"]);
+      await getAppSlug("", "");
+    }
     const api = githubRecordingFetch([name === "getScopedInstallationToken" ? "ok-scoped.json" : "ok-whole-install.json"]);
     const result = await call();
     if (["getInstallationToken", "refreshInstallationToken"].includes(name)) expect(result === answer.token).toBe(true);
@@ -1090,6 +1094,39 @@ describe("BuildDown GitHub producer answers", () => {
       if ("repositorySelection" in details) expect(details.repositorySelection).toBe(answer.repositorySelection);
     }
     expect(api.calls).toHaveLength(2);
+  });
+
+  it("learns a mismatched source account before repository scope, including after identity expiry", async () => {
+    const api = githubRecordingFetch(["ok-whole-install.json", "ok-whole-install.json"]);
+    const options = { permissions: { contents: "read" }, repositories: ["AI-Implement"] };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await mintSourceTokenOrJwt("", "", "BuildDownAI", options))
+        .toEqual({ token: null, authMode: "public" });
+      expect(api.calls.filter(call => call.path === "/api/connections/github/token").map(call => JSON.parse(call.body)))
+        .toEqual(Array(attempt + 1).fill({ permissions: { metadata: "read" } }));
+      vi.advanceTimersByTime(5 * 60 * 1000);
+    }
+  });
+
+  it("learns a matching account then caches only the repository token", async () => {
+    const api = githubRecordingFetch(["ok-whole-install.json", "ok-scoped.json", "ok-scoped.json"]);
+    const result = await getScopedInstallationToken("", "", "ACME", scoped);
+    expect(result).toEqual(expect.objectContaining({ token: recording("ok-scoped.json").response.body.token, permissions: recording("ok-scoped.json").response.body.permissions }));
+    expect(await getScopedInstallationToken("", "", "ACME", scoped)).toEqual(result);
+    expect(api.calls).toHaveLength(4);
+    await getScopedInstallationToken("", "", owner, { ...scoped, repositories: ["other"] });
+    expect(api.calls.filter(call => call.path === "/api/connections/github/token").map(call => JSON.parse(call.body)))
+      .toEqual([{ permissions: { metadata: "read" } }, scoped, { ...scoped, repositories: ["other"] }]);
+  });
+
+  it("throws an account discovery 503 without public fallback or a repository request", async () => {
+    const api = githubRecordingFetch(["github-failed.json"]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await expect(mintSourceTokenOrJwt("", "", "BuildDownAI", { repositories: ["AI-Implement"] }))
+      .rejects.toMatchObject({ status: 503 });
+    expect(api.calls).toHaveLength(2);
+    expect(JSON.parse(api.calls[1].body)).toEqual({ permissions: { metadata: "read" } });
+    expect(log).not.toHaveBeenCalled();
   });
 
   it("reuses the BuildDown app slug on repeated calls", async () => {
@@ -1109,7 +1146,7 @@ describe("BuildDown GitHub producer answers", () => {
   });
 
   it("uses the BuildDown installation token when it covers the source owner", async () => {
-    const api = githubRecordingFetch(["ok-scoped.json"]).install();
+    const api = githubRecordingFetch(["ok-whole-install.json", "ok-scoped.json"]).install();
 
     expect(await mintSourceTokenOrJwt("", "", owner, { permissions: { contents: "read" }, repositories: ["AI-Implement"] }))
       .toEqual({ token: answer.token, authMode: "installation" });
@@ -1128,6 +1165,10 @@ describe("BuildDown GitHub producer answers", () => {
   );
 
   it.each(Object.entries(calls).filter(([name]) => name !== "getAppSlug"))("reuses the app slug after %s succeeds", async (name, call) => {
+    if (name === "getScopedInstallationToken") {
+      githubRecordingFetch(["ok-whole-install.json"]);
+      await getAppSlug("", "");
+    }
     const api = githubRecordingFetch([name === "getScopedInstallationToken" ? "ok-scoped.json" : "ok-whole-install.json"]);
     await call();
     expect(await getAppSlug("", "")).toBe(answer.appSlug);
@@ -1160,6 +1201,8 @@ describe("BuildDown GitHub producer answers", () => {
   });
 
   it("isolates repository and permission keys, normalizes ordering, and honors forced refresh", async () => {
+    githubRecordingFetch(["ok-whole-install.json"]);
+    await getAppSlug("", "");
     const api = githubRecordingFetch(Array(6).fill("ok-scoped.json"));
     await getScopedInstallationToken("", "", owner, scoped);
     await getScopedInstallationToken("", "", owner, { ...scoped, permissions: { actions: "read", contents: "write" } });
@@ -1174,7 +1217,7 @@ describe("BuildDown GitHub producer answers", () => {
   });
 
   it("uses the producer's granted installation permissions rather than requested permissions", async () => {
-    githubRecordingFetch(["ok-scoped.json", "ok-scoped.json"]);
+    githubRecordingFetch(["ok-whole-install.json", "ok-scoped.json", "ok-scoped.json"]);
     const result = await getScopedInstallationToken("", "", owner, scoped);
     expect(result.permissions).toEqual(recording("ok-scoped.json").response.body.permissions);
     expect(result.permissions?.contents).toBe("read");
@@ -1250,10 +1293,10 @@ describe("BuildDown GitHub producer answers", () => {
     if (path === "scoped") expect((await getScopedInstallationToken("", "", "new-account", scoped)).token).toBe(reconnected.token);
     if (path === "identity") expect(await getInstallationId("", "", "new-account")).toBe(reconnected.installationId);
     if (path === "installation") expect((await getAppInstallation("", "", "new-account"))?.id).toBe(reconnected.installationId);
-    expect(api.calls).toHaveLength(6);
+    expect(api.calls).toHaveLength(path === "scoped" ? 8 : 6);
     await expect(getInstallationToken("", "", owner)).rejects.toMatchObject({ status: 404 });
     await expect(getScopedInstallationToken("", "", owner, scoped)).rejects.toMatchObject({ status: 404 });
-    expect(api.calls).toHaveLength(6);
+    expect(api.calls).toHaveLength(path === "scoped" ? 8 : 6);
   });
 
   it("replaces the account after reconnect and retires its predecessor's cached tokens", async () => {

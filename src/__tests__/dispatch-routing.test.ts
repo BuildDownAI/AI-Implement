@@ -19,7 +19,8 @@ import { testDb } from "./helpers/test-db.js";
 // dedup.js/log.js/dispatch-breaker.js/dispatch-admission.js/dispatch-gate.js stay real
 // (a test database per test) so the admission release actually being exercised is the
 // real transactional one, not a stub.
-vi.mock("../github-app-auth.js", () => ({
+vi.mock("../github-app-auth.js", async (importOriginal) => ({
+  isBuilddownGithubTokenSource: (await importOriginal<typeof import("../github-app-auth.js")>()).isBuilddownGithubTokenSource,
   getInstallationToken: vi.fn(),
   getScopedInstallationToken: vi.fn(),
   getAppSlug: vi.fn(),

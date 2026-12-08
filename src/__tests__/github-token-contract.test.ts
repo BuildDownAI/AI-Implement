@@ -30,6 +30,10 @@ describe("pinned BuildDown GitHub token contract", () => {
   it.each(scenarios)("replays %s against the real client", async name => {
     const exchange = recording(name);
     const logs = ["log", "warn", "error"].map(method => vi.spyOn(console, method as "log").mockImplementation(() => {}));
+    if (exchange.request.body?.repositories !== undefined) {
+      githubRecordingFetch(["ok-whole-install.json"]);
+      await getScopedInstallationToken("", "", "acme", { permissions: { metadata: "read" } });
+    }
     const api = githubRecordingFetch([name]);
     const outcome: ScopedInstallationToken | GitHubApiError = await getScopedInstallationToken("", "", "acme", exchange.request.body ?? undefined).catch((error: unknown) => {
       expect(error instanceof GitHubApiError).toBe(true);

@@ -482,6 +482,9 @@ export async function getScopedInstallationToken(
   }
 
   if (isBuilddownGithubTokenSource()) {
+    if (builddownAccount === null && options?.repositories !== undefined) {
+      await getBuilddownInstallation(owner, { permissions: { metadata: "read" } });
+    }
     const data = await getBuilddownInstallation(owner, options);
     const result = { token: data.token, expiresAt: data.expiresAt, installationId: data.installationId, permissions: data.permissions };
     scopedTokenCache.set(cacheKey, { ...result, staleAt: Date.parse(data.expiresAt) - 5 * 60 * 1000 });
