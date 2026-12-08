@@ -782,6 +782,11 @@ export function setOpenRouterCostCredentialDeps(deps: ModelCredentialDeps | null
   openRouterCostFetch = fetchImpl;
 }
 
+/** The cost checker and the background store read the same account credential source. */
+export function openRouterCostCredentialDeps(): ModelCredentialDeps {
+  return openRouterCostCredentials ?? modelAdminDeps().agentConfig.credentials;
+}
+
 export const checkOpenRouterCostsTool = tool(
   {
     description: "Operator-only: compare a dispatch's stored invocation costs with OpenRouter generation total_cost in USD. Checks at most 200 ids; differences are OpenRouter minus stored.",
@@ -794,7 +799,7 @@ export const checkOpenRouterCostsTool = tool(
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("check-openrouter-costs", () => checkOpenRouterCosts(
-      input.args.dispatchId, () => openRouterCostCredentials ?? modelAdminDeps().agentConfig.credentials, openRouterCostFetch,
+      input.args.dispatchId, openRouterCostCredentialDeps, openRouterCostFetch,
     ), { maxRetryAttempts: 1 });
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
   },

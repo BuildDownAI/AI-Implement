@@ -25,6 +25,59 @@ function format(d: Decimal): string {
   return sign + value;
 }
 const zero = (): Decimal => ({ units: 0n, scale: 0 });
+const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
+
+/** One OpenRouter generation reply, classified so the checker and the store can share the read. */
+interface GenerationRead {
+  /** The exact `data.total_cost`; null when the body carried no valid cost. */
+  cost: Decimal | null;
+  /** The exact `data.usage`; null when the body carried no valid usage value. */
+  usage: Decimal | null;
+  byok: boolean;
+  /** 404: OpenRouter has no record of this generation id. */
+  missing: boolean;
+  /** A non-404 HTTP error, timeout or thrown request. */
+  failed: boolean;
+  /** A successful reply whose body is not JSON. */
+  unreadable: boolean;
+}
+
+/**
+ * Read one generation by id. The caller owns failure classification: a thrown fetch (including a
+ * timeout or a sweep abort) escapes so the two callers can tell aborts from lookup failures.
+ */
+async function readGeneration(
+  id: string,
+  key: string,
+  fetchImpl: typeof fetch,
+  extraSignal?: AbortSignal,
+): Promise<GenerationRead> {
+  const timeout = AbortSignal.timeout(OPENROUTER_COST_REQUEST_TIMEOUT_MS);
+  const signal = extraSignal ? AbortSignal.any([timeout, extraSignal]) : timeout;
+  const response = await fetchImpl(`https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(id)}`, {
+    headers: { Authorization: `Bearer ${key}` }, signal, redirect: "error",
+  });
+  if (!response.ok) {
+    const missing = response.status === 404;
+    await response.body?.cancel();
+    return { cost: null, usage: null, byok: false, missing, failed: !missing, unreadable: false };
+  }
+  let body: { data?: { total_cost?: unknown; usage?: unknown; is_byok?: unknown } };
+  try {
+    // Node 24 exposes the JSON numeric source, avoiding a float round-trip for both cost fields.
+    body = JSON.parse(await response.text(), (name: string, value: unknown, context?: { source?: string }) =>
+      (name === "total_cost" || name === "usage") && typeof value === "number" ? context?.source ?? value : value,
+    );
+  } catch {
+    return { cost: null, usage: null, byok: false, missing: false, failed: false, unreadable: true };
+  }
+  return {
+    cost: decimal(body?.data?.total_cost),
+    usage: decimal(body?.data?.usage),
+    byok: body?.data?.is_byok === true,
+    missing: false, failed: false, unreadable: false,
+  };
+}
 
 interface AttributionRow {
   invocation_id: string;
@@ -66,7 +119,7 @@ export async function checkOpenRouterCosts(
     try { usage = JSON.parse(row.usage_json); } catch { continue; }
     if (!Array.isArray(usage?.openrouterGenerations) || usage.openrouterGenerations.length === 0) continue;
     const ids = usage.openrouterGenerations as unknown[];
-    const validIds = ids.filter((id): id is string => typeof id === "string" && /^gen-[0-9A-Za-z-]+$/.test(id));
+    const validIds = ids.filter((id): id is string => typeof id === "string" && GENERATION_ID.test(id));
     const selected = validIds.slice(0, remaining);
     remaining -= selected.length;
     const skipped = validIds.length - selected.length;
@@ -100,33 +153,15 @@ export async function checkOpenRouterCosts(
       for (const id of selected) {
         lookups.push(async () => {
           try {
-            const response = await fetchImpl(`https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(id)}`, {
-              headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(OPENROUTER_COST_REQUEST_TIMEOUT_MS), redirect: "error",
-            });
-            if (!response.ok) {
-              if (response.status === 404) missing = true;
-              else failed = true;
-              await response.body?.cancel();
-              return;
-            }
-            let body: { data?: { total_cost?: unknown; usage?: unknown; is_byok?: unknown } };
-            try {
-              // Node 24 exposes the JSON numeric source, avoiding a float round-trip for both cost fields.
-              body = JSON.parse(await response.text(), (name: string, value: unknown, context?: { source?: string }) =>
-                (name === "total_cost" || name === "usage") && typeof value === "number" ? context?.source ?? value : value,
-              );
-            } catch {
-              failed = true;
-              usageMissing = true;
-              return;
-            }
-            const cost = decimal(body?.data?.total_cost);
-            if (!cost) failed = true;
-            else sum = add(sum, cost);
-            const usage = decimal(body?.data?.usage);
-            if (!usage) usageMissing = true;
-            else usageSum = add(usageSum, usage);
-            if (body?.data?.is_byok === true) byok += 1;
+            const read = await readGeneration(id, key, fetchImpl);
+            if (read.missing) { missing = true; return; }
+            if (read.failed) { failed = true; return; }
+            if (read.unreadable) { failed = true; usageMissing = true; return; }
+            if (!read.cost) failed = true;
+            else sum = add(sum, read.cost);
+            if (!read.usage) usageMissing = true;
+            else usageSum = add(usageSum, read.usage);
+            if (read.byok) byok += 1;
           } catch { failed = true; }
         });
       }
@@ -164,4 +199,205 @@ export async function checkOpenRouterCosts(
     differenceUsd: complete ? format(add(openrouterTotal, { ...storedTotal, units: -storedTotal.units })) : null,
     complete,
   } };
+}
+
+// ---- Store OpenRouter costs ----
+
+/** A row young enough that a zero total_cost can still become real. */
+const OPENROUTER_COST_ZERO_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+/** Rows older than this are no longer worth a lookup; reports keep estimating them. */
+const OPENROUTER_COST_ROW_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Abort a whole sweep that runs past this, so it can never overlap the next poll indefinitely. */
+const OPENROUTER_COST_SWEEP_TIMEOUT_MS = 4 * 60 * 1000;
+/** The poll starts at most one sweep in this window. */
+const OPENROUTER_COST_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+
+interface CostRow {
+  invocation_id: string;
+  dispatch_id: string;
+  profile_id: string;
+  profile_revision: number;
+  provider: CredentialRequest["provider"];
+  auth_mode: CredentialRequest["authMode"];
+  completed_at: number;
+  usage_json: string;
+}
+
+export interface StoreOpenRouterCostsDeps {
+  credentials: () => ModelCredentialDeps;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+export interface StoreOpenRouterCostsResult {
+  stored: number;
+  pending: number;
+}
+
+/** Per-row lookup state: a single failed id invalidates the whole row. */
+interface RowRead {
+  status: "complete" | "invalid" | "aborted";
+  sum: Decimal;
+}
+
+async function readRowCosts(
+  ids: readonly string[],
+  key: string,
+  fetchImpl: typeof fetch,
+  sweepSignal: AbortSignal,
+  zeroIsFailure: boolean,
+  deadlineReached: () => boolean,
+): Promise<RowRead> {
+  let cursor = 0;
+  let invalid = false;
+  let aborted = false;
+  let sum = zero();
+  const workers = Array.from({ length: Math.min(OPENROUTER_COST_POOL_SIZE, ids.length) }, async () => {
+    while (!invalid && !aborted && cursor < ids.length) {
+      if (sweepSignal.aborted || deadlineReached()) { aborted = true; return; }
+      const id = ids[cursor++]!;
+      try {
+        const read = await readGeneration(id, key, fetchImpl, sweepSignal);
+        // The clock can cross the limit while the final reply is being read; treat that as a
+        // deadline abort so the completed row is discarded rather than stored.
+        if (sweepSignal.aborted || deadlineReached()) { aborted = true; return; }
+        if (read.missing || read.failed || read.unreadable || !read.cost) { invalid = true; return; }
+        if (read.cost.units === 0n) {
+          // A young row's zero can still become the real charge. Fail the row immediately so no
+          // further id for it starts; a later sweep retries the whole row.
+          if (zeroIsFailure) invalid = true;
+        } else {
+          sum = add(sum, read.cost);
+        }
+      } catch {
+        if (sweepSignal.aborted) aborted = true;
+        else invalid = true;
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  return { status: aborted ? "aborted" : invalid ? "invalid" : "complete", sum };
+}
+
+function writeStoredCost(db: ReturnType<typeof getDb>, row: CostRow, cost: number, now: number): boolean {
+  const store = db.transaction(() => {
+    const updated = db.prepare(`UPDATE model_invocation_attribution
+      SET usage_json = json_set(usage_json, '$.costUsd', ?, '$.costStatus', 'reported', '$.costSource', 'openrouter-generation')
+      WHERE invocation_id = ? AND json_extract(usage_json, '$.costUsd') IS NULL`).run(cost, row.invocation_id);
+    if (updated.changes === 0) return false;
+    db.prepare("UPDATE dispatch_log SET changed_at = ? WHERE dispatch_id = ?").run(now, row.dispatch_id);
+    db.prepare("UPDATE review_fix_attempts SET changed_at = ? WHERE dispatch_id = ?").run(now, row.dispatch_id);
+    return true;
+  });
+  return store();
+}
+
+/**
+ * Fill in OpenRouter's real cost for invocations whose generation ids are stored but whose
+ * `costUsd` is still null. Rows are visited newest first, one at a time; each row's ids use at
+ * most four concurrent requests. Counts only: no key, id, body or exception text leaves here.
+ */
+export async function storeOpenRouterCosts(deps: StoreOpenRouterCostsDeps): Promise<StoreOpenRouterCostsResult> {
+  const db = getDb();
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const sweep = new AbortController();
+  const deadline = setTimeout(() => sweep.abort(), OPENROUTER_COST_SWEEP_TIMEOUT_MS);
+  let stored = 0;
+  let candidates = 0;
+  try {
+    const rows = db.prepare(`SELECT invocation_id, dispatch_id, profile_id, profile_revision, provider, auth_mode, completed_at, usage_json
+      FROM model_invocation_attribution
+      WHERE provider = 'openrouter' AND auth_mode = 'openrouter-api-key'
+        AND profile_id <> 'unconfigured'
+        AND completed_at IS NOT NULL AND completed_at >= ?
+      ORDER BY completed_at DESC, rowid DESC`).all(startedAt - OPENROUTER_COST_ROW_AGE_MS) as CostRow[];
+
+    for (const row of rows) {
+      if (sweep.signal.aborted || now() - startedAt >= OPENROUTER_COST_SWEEP_TIMEOUT_MS) break;
+      let usage: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(row.usage_json);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        usage = parsed as Record<string, unknown>;
+      } catch { continue; }
+      if (usage.costUsd !== null && usage.costUsd !== undefined) continue;
+      const generations = usage.openrouterGenerations;
+      if (!Array.isArray(generations) || generations.length === 0) continue;
+      // A row selected by the issue's conditions is pending until it is stored.
+      candidates++;
+      // Every stored id must be read; an invalid one would let a partial sum masquerade as the charge.
+      if (!generations.every((id): id is string => typeof id === "string" && GENERATION_ID.test(id))) continue;
+
+      let key: string;
+      try {
+        const account = resolveModelCredential({ profileId: row.profile_id, revision: row.profile_revision,
+          provider: row.provider, authMode: row.auth_mode }, deps.credentials());
+        if (!account.ok || account.secret.kind !== "api-key") continue;
+        key = account.secret.apiKey;
+      } catch { continue; }
+
+      const young = row.completed_at > now() - OPENROUTER_COST_ZERO_GRACE_MS;
+      const deadlineReached = () => now() - startedAt >= OPENROUTER_COST_SWEEP_TIMEOUT_MS;
+      const read = await readRowCosts(generations, key, fetchImpl, sweep.signal, young, deadlineReached);
+      // Re-check after the lookup: the abort timer's callback can still be queued while promise
+      // continuations run, so the signal alone does not prove the deadline was not crossed.
+      if (read.status === "aborted" || sweep.signal.aborted || deadlineReached()) {
+        if (!sweep.signal.aborted) sweep.abort();
+        break;
+      }
+      if (read.status === "invalid") continue;
+      if (read.sum.units === 0n) continue;
+      const cost = Number(format(read.sum));
+      if (!Number.isFinite(cost) || cost <= 0) continue;
+      try {
+        if (writeStoredCost(db, row, cost, now())) stored++;
+      } catch { /* a row that cannot be stored stays pending for the next sweep */ }
+    }
+  } catch {
+    // A sweep-level failure is a fixed line: no key, id, body or exception text may leave here.
+    console.warn("[openrouter-costs] sweep failed");
+  } finally {
+    clearTimeout(deadline);
+  }
+  return { stored, pending: candidates - stored };
+}
+
+// ---- Sweep start guard ----
+
+let lastSweepStartAt: number | null = null;
+let sweepRunning = false;
+
+/** Test hook: forget the in-memory start guard so a fresh boot's behavior can be proven. */
+export function __resetOpenRouterCostSweepForTests(): void {
+  lastSweepStartAt = null;
+  sweepRunning = false;
+}
+
+/**
+ * Start one background cost sweep, at most once per ten minutes and never overlapping another.
+ * The poll does not wait; any failure becomes one fixed log line, because cost data must never
+ * stop a dispatch. An empty sweep reads no credential and sends no request.
+ */
+export function startOpenRouterCostSweep(deps: StoreOpenRouterCostsDeps): boolean {
+  if (sweepRunning) return false;
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  if (lastSweepStartAt !== null && startedAt - lastSweepStartAt < OPENROUTER_COST_SWEEP_INTERVAL_MS) return false;
+  lastSweepStartAt = startedAt;
+  sweepRunning = true;
+  try {
+    void storeOpenRouterCosts(deps)
+      .then(result => {
+        if (result.stored > 0) console.log(`[openrouter-costs] stored ${result.stored} cost(s), ${result.pending} pending`);
+      })
+      .catch(() => console.warn("[openrouter-costs] sweep failed"))
+      .finally(() => { sweepRunning = false; });
+  } catch {
+    sweepRunning = false;
+    console.warn("[openrouter-costs] sweep failed");
+  }
+  return true;
 }

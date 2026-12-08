@@ -87,6 +87,21 @@ function insertFeedbackLoopStep(
     .run(jobId, JSON.stringify(outputs));
 }
 
+function insertAttribution(
+  invocationId: string,
+  dispatchId: string,
+  provider: string,
+  usage: Record<string, unknown>,
+): void {
+  dedup.getDb()
+    .prepare(
+      `INSERT INTO model_invocation_attribution
+         (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+       VALUES (?, ?, 'implementation', 'cost-test', 1, 'claude', ?, 'test-model', 'openrouter-api-key', 'succeeded', 1, ?)`,
+    )
+    .run(invocationId, dispatchId, provider, JSON.stringify(usage));
+}
+
 function insertSubStep(
   jobId: number,
   stepId: string,
@@ -299,6 +314,44 @@ describe("getIssueReportCard", () => {
       // 0.10 (implement) + 1.00 (the retried, failed review.1 attempt) + 0.05 (review.1) —
       // the retry row's cost is real spend and now sums in, unlike its pass/approval effect.
       expect(card!.runs[0]!.costUsd).toBeCloseTo(1.15);
+    });
+
+    it("adds a stored OpenRouter generation cost exactly once, with no estimate (AII-2248)", () => {
+      const jobId = insertDispatch({ issueId: "issue-gen", issueIdentifier: "AII-GEN", repo: "org/repo", dispatchId: "dispatch-gen" });
+      insertSubStep(jobId, "implement.1", "implement", { telemetry: { costUsd: 0.10, outcome: "success" } });
+      insertSubStep(jobId, "review.1", "review", { approved: true, telemetry: { costUsd: 0.05 } });
+      // The step telemetry has no cost for this OpenRouter call; only the stored generation sum does.
+      insertAttribution("gen-call", "dispatch-gen", "openrouter", {
+        tokensIn: 1000, tokensOut: 1000, costUsd: 0.02, costStatus: "reported", costSource: "openrouter-generation",
+      });
+      // A second, unavailable call is still estimated; it has no generation source or stored cost.
+      insertAttribution("other-call", "dispatch-gen", "openrouter", { costUsd: 99, costStatus: "unavailable", tokensIn: 1, tokensOut: 1 });
+
+      const card = rc.getIssueReportCard("AII-GEN", [{ model: "test-model", inputUsd: "0.001", outputUsd: "0.001", cacheReadUsd: "0", cacheWriteUsd: "0" }]);
+      expect(card!.runs[0]!.costUsd).toBeCloseTo(0.15 + 0.02);
+      expect(card!.totals.costUsd).toBeCloseTo(0.15 + 0.02);
+      // The generation call is reported, so it is not estimated; the other unreported call is.
+      expect(card!.totals.estimatedCostUsd).toBeCloseTo(0.002);
+      expect(card!.totals.unpricedCalls).toBe(0);
+    });
+
+    it("does not turn a generation-cost-only job into an approval record (AII-2248)", () => {
+      insertDispatch({ issueId: "issue-only", issueIdentifier: "AII-ONLY", repo: "org/repo", dispatchId: "dispatch-only" });
+      insertAttribution("only-call", "dispatch-only", "openrouter", {
+        tokensIn: 1, tokensOut: 1, costUsd: 0.02, costStatus: "reported", costSource: "openrouter-generation",
+      });
+      const card = rc.getIssueReportCard("AII-ONLY");
+      expect(card!.runs[0]!.costUsd).toBeCloseTo(0.02);
+      expect(card!.runs[0]!.approved).toBe(false);
+      expect(card!.approved).toBe(false);
+      // jobPassStats stays null for a job with no step rows, and the generation cost must not
+      // create the synthetic record that would change approvedPct.
+      const report = rc.getFleetReport({ days: 365 });
+      const r = report.byRepo.find((x) => x.repo === "org/repo");
+      expect(r!.costUsd).toBeNull();
+      expect(r!.avgPasses).toBeNull();
+      // The call itself is still a model call; its job gains no approval record.
+      expect(report.byModel[0]).toMatchObject({ costUsd: 0.02, approvedJobs: 0, approvedPct: null });
     });
 
     it("includes post-push-review custom sub-step cost — review and fix passes — in the total (BAC-27201)", () => {
@@ -707,6 +760,63 @@ describe("getFleetReport", () => {
     const r = report.byRepo.find((x) => x.repo === "org/rppr");
     expect(r!.costUsd).toBeCloseTo(0.55);
     expect(r!.avgPasses).toBeCloseTo(1);
+  });
+
+  it("adds a stored generation cost to the feedback-loop fleet cost without changing approval (AII-2248)", () => {
+    const jobId = insertDispatch({
+      issueId: "issue-gen-fl", issueIdentifier: "AII-GEN-FL", repo: "org/rgenfl", dispatchId: "gen-fl", status: "completed",
+    });
+    insertFeedbackLoopStep(jobId, {
+      approved: true, iterations: 1, terminationReason: "approved",
+      passes: [{ iteration: 1, costUsd: 0.10, reviewCostUsd: 0.05, implementOutcome: "success", reviewApproved: true }],
+    });
+    insertAttribution("gen-fl-call", "gen-fl", "openrouter", {
+      costUsd: 0.02, costStatus: "reported", costSource: "openrouter-generation",
+    });
+
+    const report = rc.getFleetReport({ days: 365 });
+    const r = report.byRepo.find((x) => x.repo === "org/rgenfl");
+    expect(r!.costUsd).toBeCloseTo(0.17);
+    expect(r!.avgPasses).toBeCloseTo(1);
+    expect(report.byModel.find((m) => m.model === "test-model")).toMatchObject({
+      costUsd: 0.02, approvedJobs: 1, approvedPct: 1, avgPasses: 1,
+    });
+  });
+
+  it("adds a stored generation cost to the sub-step fleet cost without changing approval (AII-2248)", () => {
+    const jobId = insertDispatch({
+      issueId: "issue-gen-sub", issueIdentifier: "AII-GEN-SUB", repo: "org/rgensub", dispatchId: "gen-sub", status: "completed",
+    });
+    insertSubStep(jobId, "implement.1", "implement", { telemetry: { costUsd: 0.10, outcome: "success" } });
+    insertSubStep(jobId, "review.1", "review", { approved: true, telemetry: { costUsd: 0.20 } });
+    insertAttribution("gen-sub-call", "gen-sub", "openrouter", {
+      costUsd: 0.02, costStatus: "reported", costSource: "openrouter-generation",
+    });
+
+    const report = rc.getFleetReport({ days: 365 });
+    const r = report.byRepo.find((x) => x.repo === "org/rgensub");
+    expect(r!.costUsd).toBeCloseTo(0.32);
+    expect(r!.avgPasses).toBeCloseTo(1);
+    expect(report.byModel.find((m) => m.model === "test-model")).toMatchObject({
+      costUsd: 0.02, approvedJobs: 1, approvedPct: 1, avgPasses: 1,
+    });
+  });
+
+  it("adds a stored generation cost on the extra-only path and keeps post-push approval (AII-2248)", () => {
+    const jobId = insertDispatch({
+      issueId: "issue-gen-extra", issueIdentifier: "AII-GEN-EXTRA", repo: "org/rgenextra", dispatchId: "gen-extra", status: "completed",
+    });
+    insertSubStep(jobId, "post-push-review.1", "custom", { approved: true, telemetry: { costUsd: 0.40 } });
+    insertAttribution("gen-extra-call", "gen-extra", "openrouter", {
+      costUsd: 0.02, costStatus: "reported", costSource: "openrouter-generation",
+    });
+
+    const report = rc.getFleetReport({ days: 365 });
+    const r = report.byRepo.find((x) => x.repo === "org/rgenextra");
+    expect(r!.costUsd).toBeCloseTo(0.42);
+    // The synthetic extra-only record keeps its post-push approval and never invents passes.
+    expect(r!.avgPasses).toBeNull();
+    expect(report.eventualPct).toBeCloseTo(1);
   });
 
   it("uses the final post-push aggregate row for approval while pricing per-reviewer rows once", () => {

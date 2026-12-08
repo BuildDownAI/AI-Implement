@@ -205,6 +205,35 @@ function addCost(a: number | null, b: number | null): number | null {
   return (a ?? 0) + (b ?? 0);
 }
 
+/**
+ * The real OpenRouter charge the orchestrator stored by generation id. Step telemetry has no cost
+ * for these calls, so it is added separately from pass accounting: a job that carries only this
+ * cost has no pass data and must not gain a synthetic approval record (AII-2248).
+ */
+function generationCostUsd(db: Db, jobId: number): number | null {
+  let rows: Array<{ usage_json: string }> = [];
+  try {
+    rows = db
+      .prepare(
+        `SELECT a.usage_json FROM model_invocation_attribution a
+         WHERE EXISTS (SELECT 1 FROM dispatch_log d WHERE d.id = ? AND d.dispatch_id = a.dispatch_id)`,
+      )
+      .all(jobId) as typeof rows;
+  } catch {
+    return null; // attribution table absent
+  }
+  let costUsd: number | null = null;
+  for (const row of rows) {
+    try {
+      const usage = JSON.parse(row.usage_json) as { costUsd?: unknown; costSource?: unknown };
+      if (usage.costSource !== "openrouter-generation") continue;
+      const c = usage.costUsd;
+      if (typeof c === "number" && Number.isFinite(c) && c >= 0) costUsd = (costUsd ?? 0) + c;
+    } catch { /* malformed JSON */ }
+  }
+  return costUsd;
+}
+
 function statsFromFeedbackLoop(outputs: FeedbackLoopOutputs): DerivedRunStats {
   const passes = outputs.passes ?? [];
   let costUsd: number | null = null;
@@ -286,7 +315,7 @@ function derivedStatsForJob(db: Db, jobId: number): DerivedRunStats {
   // only from feedback-loop's own outputs.passes (which never carries retry cost) or from
   // implement/review sub-steps with retry rows explicitly excluded; add it on top here so
   // every job's total agrees regardless of which path derived the base figures.
-  return { ...base, costUsd: addCost(base.costUsd, extraCostUsd(db, jobId)) };
+  return { ...base, costUsd: addCost(addCost(base.costUsd, extraCostUsd(db, jobId)), generationCostUsd(db, jobId)) };
 }
 
 // ---- Restate lookup key ----
@@ -525,8 +554,10 @@ function jobPassStats(db: Db, jobId: number): JobPassStats | null {
   } catch { /* step_log absent */ }
 
   // Neither path below sees retry-attempt or post-push-review cost — add it on top of
-  // whichever base figures get derived, so every job's total agrees (BAC-27201).
+  // whichever base figures get derived, so every job's total agrees (BAC-27201). The
+  // generation cost is kept apart from `extra` so it never creates a record on its own.
   const extra = extraCostUsd(db, jobId);
+  const generationCost = generationCostUsd(db, jobId);
 
   if (flRow) {
     try {
@@ -537,7 +568,7 @@ function jobPassStats(db: Db, jobId: number): JobPassStats | null {
         if (p.costUsd != null) costUsd = (costUsd ?? 0) + p.costUsd;
         if (p.reviewCostUsd != null) costUsd = (costUsd ?? 0) + p.reviewCostUsd;
       }
-      costUsd = addCost(costUsd, extra);
+      costUsd = addCost(addCost(costUsd, extra), generationCost);
       const iterations = out.iterations ?? passes.length;
       const approved = out.approved ?? false;
 
@@ -586,7 +617,7 @@ function jobPassStats(db: Db, jobId: number): JobPassStats | null {
   // post-push-review step's own outcome rather than hardcoded (BAC-27201 round 2).
   if (rows.length === 0) {
     return extra != null
-      ? { passes: 0, oneShot: null, costUsd: extra, approved: postPushReviewOnlyApproved(db, jobId), passesKnown: false }
+      ? { passes: 0, oneShot: null, costUsd: addCost(extra, generationCost), approved: postPushReviewOnlyApproved(db, jobId), passesKnown: false }
       : null;
   }
 
@@ -614,7 +645,7 @@ function jobPassStats(db: Db, jobId: number): JobPassStats | null {
   return {
     passes: iterations,
     oneShot: firstPassApproved,
-    costUsd: addCost(costUsd, extra),
+    costUsd: addCost(addCost(costUsd, extra), generationCost),
     approved: lastApproved,
     passesKnown: true,
   };
