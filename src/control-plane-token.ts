@@ -17,6 +17,7 @@ export const CONTROL_PLANE_PROJECTS_SCOPE = "orchestrator:projects";
 export const CONTROL_PLANE_DEPLOY_SCOPE = "orchestrator:deploy";
 export const CONTROL_PLANE_SECRETS_SCOPE = "orchestrator:secrets";
 export const CONTROL_PLANE_WEBHOOKS_SCOPE = "orchestrator:webhooks";
+export const CONTROL_PLANE_ACCESS_SCOPE = "orchestrator:access";
 const CLOCK_TOLERANCE_SECONDS = 60;
 const DISCOVERY_TIMEOUT_MS = 5000;
 
@@ -120,9 +121,10 @@ export async function verifyControlPlaneToken(authorizationHeader: string | unde
     const deploy = hasScope(payload, CONTROL_PLANE_DEPLOY_SCOPE);
     const projects = hasScope(payload, CONTROL_PLANE_PROJECTS_SCOPE);
     const secrets = hasScope(payload, CONTROL_PLANE_SECRETS_SCOPE);
+    const access = hasScope(payload, CONTROL_PLANE_ACCESS_SCOPE);
     const webhooks = hasScope(payload, CONTROL_PLANE_WEBHOOKS_SCOPE);
-    if (!hasScope(payload, CONTROL_PLANE_SCOPE) && !deploy && !projects && !secrets && !webhooks) return refuse("invalid", started);
-    return serviceCaller({ grants: [...(deploy ? ["deploy" as const] : []), ...(projects ? ["projects" as const] : []), ...(secrets ? ["secrets" as const] : []), ...(webhooks ? ["webhooks" as const] : [])] });
+    if (!hasScope(payload, CONTROL_PLANE_SCOPE) && !deploy && !projects && !secrets && !webhooks && !access) return refuse("invalid", started);
+    return serviceCaller({ grants: [...(deploy ? ["deploy" as const] : []), ...(projects ? ["projects" as const] : []), ...(secrets ? ["secrets" as const] : []), ...(webhooks ? ["webhooks" as const] : []), ...(access ? ["access" as const] : [])] });
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;
     return refuse(code === "ERR_JWT_EXPIRED" ? "expired" : "invalid", started);

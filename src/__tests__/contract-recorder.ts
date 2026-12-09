@@ -123,7 +123,7 @@ export async function recordExchange(tool: string, body: { args: Record<string, 
     callTool: async (name, args, caller) => {
       expect(caller).toEqual({
         kind: "service", email: null, role: "user",
-        grants: ["deploy", "projects", "secrets", "webhooks"].filter((grant) => (opts?.scope ?? "orchestrator:read").split(" ").includes(`orchestrator:${grant}`)),
+        grants: ["deploy", "projects", "secrets", "webhooks", "access"].filter((grant) => (opts?.scope ?? "orchestrator:read").split(" ").includes(`orchestrator:${grant}`)),
       });
       return callTool(name, args, caller, {
         restateReady: () => true,

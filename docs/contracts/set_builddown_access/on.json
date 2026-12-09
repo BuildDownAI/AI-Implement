@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "subject": "u-9",
+      "on": true
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"status\":\"saved\"}"
+      }
+    ]
+  }
+}
