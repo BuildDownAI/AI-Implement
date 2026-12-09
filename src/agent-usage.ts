@@ -413,9 +413,9 @@ export function toRecordedUsage(body: {
   };
 }
 
-/** KG dispatches deliberately have no managed configuration. Keep reported calls without
+/** Eligible legacy dispatches have no stored configuration. Keep reported calls without
  * treating runner-supplied profile or snapshot identifiers as verified configuration. */
-function recordUnconfiguredKgUsage(dispatchId: string, usage: RecordedUsage): void {
+function recordUnconfiguredUsage(dispatchId: string, usage: RecordedUsage): void {
   const store = (claim: InvocationAttributionV1, record?: InvocationRecordV1, timedOut = false): void => {
     const u = claim.usage;
     recordInvocationAttribution(dispatchId, {
@@ -470,10 +470,10 @@ function recordUsageInTransaction(dispatchId: string, usage: RecordedUsage): num
     const managed = getDb().prepare("SELECT 1 FROM review_fix_attempts WHERE dispatch_id = ?").get(dispatchId) !== undefined;
     const snapshot = loadStoredSnapshot(dispatchId);
     if (!snapshot && !managed
-      && getDb().prepare(`SELECT 1 FROM dispatch_log WHERE dispatch_id = ? AND phase = 'kg-refresh'
+      && getDb().prepare(`SELECT 1 FROM dispatch_log WHERE dispatch_id = ? AND phase IN ('implementation', 'gap-analysis', 'kg-refresh')
         AND NOT EXISTS (SELECT 1 FROM run_agent_config_snapshots WHERE dispatch_id = ?)`)
         .get(dispatchId, dispatchId)) {
-      recordUnconfiguredKgUsage(dispatchId, usage);
+      recordUnconfiguredUsage(dispatchId, usage);
       recordOpenRouterGenerations(dispatchId, usage);
       if (usage.listWhole) recordInvocationsComplete(dispatchId);
       return 0;
