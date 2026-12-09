@@ -237,9 +237,14 @@ describe("runAutonomous", () => {
     expect(gh).not.toHaveBeenCalled();
   });
 
-  it.each(["testing", "ai-implement/feature/aii-2271"])("hooks inherit initial PR base %s", async (base) => {
+  it.each([
+    { base: "testing", existing: "" },
+    { base: "ai-implement/feature/aii-2271", existing: "" },
+    { base: "testing", existing: "already-set" },
+  ])("hooks inherit initial PR base $base (existing value: $existing)", async ({ base, existing }) => {
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", implEnvelope({ baseBranch: base }));
     vi.stubEnv("GITHUB_DEFAULT_BRANCH", "conflicting-default");
+    vi.stubEnv("GITHUB_BASE_REF", existing);
     writeFileSync(join(workspaceDir, "observe.sh"), 'printf "%s" "$GITHUB_BASE_REF" > observed-base');
     const observed: string[] = [];
     const { pipeline, runner } = makeSingleStepPipeline("observe", { run: async () => {
@@ -250,7 +255,7 @@ describe("runAutonomous", () => {
       return {};
     } });
     await runAutonomous({ workspaceDir, pipeline, runner, llmExecutor: makeExecutor() });
-    expect(observed).toEqual([base, base, base]);
+    expect(observed).toEqual(Array(3).fill(existing || base));
   });
 
   it.each([false, true])("gap-fill hooks inherit the PR base (existing value: %s)", async (existing) => {
