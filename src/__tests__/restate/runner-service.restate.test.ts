@@ -14,6 +14,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_pr
 import crypto, { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import * as http2 from "node:http2";
+import * as net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -33,11 +34,13 @@ import { initSettingsTable } from "../../runner-mode.js";
 import {
   RunnerFlight,
   sanitizeRunnerFailure,
+  FLY_PRIVATE_IP_ENV,
   RUNNER_IDENTITY_KEY_ENV,
   RUNNER_ID_ENV,
   RUNNER_SERVICE_PORT,
   createRunnerService,
   runnerServiceName,
+  startRunnerServiceServer,
 } from "../../runner-service.js";
 import type { GhSpawn } from "../../pipeline/review-ledger.js";
 import { runAutonomous } from "../../run-autonomous.js";
@@ -1159,6 +1162,62 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
   }, 60_000);
 });
 
+describe("runner-service listen host (AII-2272)", () => {
+  function endpointConfig() {
+    return { runId: randomUUID(), identityKey: envs.get("strict")!.identityKey()! };
+  }
+
+  async function listeningAddress(server: http2.Http2Server): Promise<net.AddressInfo> {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.once("listening", resolve);
+    });
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("expected a TCP listener");
+    return address;
+  }
+
+  function closeTcp(server: net.Server): Promise<void> {
+    return new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  it("binds the Fly private address so a test can bind 127.0.0.1 on that port", async () => {
+    vi.stubEnv(FLY_PRIVATE_IP_ENV, "::1");
+    const server = startRunnerServiceServer(endpointConfig(), {}, 0);
+    const testListener = net.createServer();
+    try {
+      const address = await listeningAddress(server);
+      expect(address.address).toBe("::1");
+      expect(address.family).toBe("IPv6");
+      // The point of the change: while the runner keeps listening, a project's
+      // test can still bind loopback on the same port.
+      await new Promise<void>((resolve, reject) => {
+        testListener.once("error", reject);
+        testListener.listen(address.port, "127.0.0.1", resolve);
+      });
+      expect((testListener.address() as net.AddressInfo).port).toBe(address.port);
+      expect(server.listening).toBe(true);
+    } finally {
+      if (testListener.listening) await closeTcp(testListener);
+      await closeTcp(server);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("falls back to :: when Fly sets no private address", async () => {
+    vi.stubEnv(FLY_PRIVATE_IP_ENV, undefined);
+    const server = startRunnerServiceServer(endpointConfig(), {}, 0);
+    try {
+      const address = await listeningAddress(server);
+      expect(address.address).toBe("::");
+      expect(address.family).toBe("IPv6");
+    } finally {
+      await closeTcp(server);
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe("runner-service process entry (AII-2034)", () => {
   let buildDir: string;
   let entry: string;
@@ -1215,9 +1274,9 @@ describe("runner-service process entry (AII-2034)", () => {
     };
   }
 
-  async function startEntry(runId: string, identityKey: string): Promise<{ proc: ChildProcess; port: number }> {
+  async function startEntry(runId: string, identityKey: string, extra: NodeJS.ProcessEnv = {}): Promise<{ proc: ChildProcess; port: number; host: string }> {
     const proc = spawn(process.execPath, [entry, "--test-port=0"], {
-      env: childEnv({ [RUNNER_ID_ENV]: runId, [RUNNER_IDENTITY_KEY_ENV]: identityKey }),
+      env: childEnv({ [RUNNER_ID_ENV]: runId, [RUNNER_IDENTITY_KEY_ENV]: identityKey, ...extra }),
       stdio: ["ignore", "pipe", "pipe"],
     });
     child = proc;
@@ -1234,10 +1293,13 @@ describe("runner-service process entry (AII-2034)", () => {
       { label: "the runner process entry to listen", timeoutMs: 15_000 },
     );
     if (proc.exitCode !== null) throw new Error(`runner entry exited during startup: ${output}`);
-    const port = Number(output.match(/listening on :::(\d+)/)?.[1]);
+    const match = output.match(/listening on (\S+):(\d+)/);
+    expect(match, output).not.toBeNull();
+    const host = match![1];
+    const port = Number(match![2]);
     expect(port).toBeGreaterThan(0);
     expect(port).not.toBe(RUNNER_SERVICE_PORT);
-    return { proc, port };
+    return { proc, port, host };
   }
 
   it.each(VARIANTS)("serves a signed run through ingress on 127.0.0.1 and signed discovery on ::1 (%s)", async (label) => {
@@ -1317,13 +1379,34 @@ describe("runner-service process entry (AII-2034)", () => {
     }
   });
 
+  it("names the Fly private address in the listening line and leaves 127.0.0.1 free", async () => {
+    const { proc, port, host } = await startEntry(randomUUID(), envs.get("strict")!.identityKey()!, { [FLY_PRIVATE_IP_ENV]: "::1" });
+    expect(host).toBe("::1");
+    const testListener = net.createServer();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        testListener.once("error", reject);
+        testListener.listen(port, "127.0.0.1", resolve);
+      });
+      expect((testListener.address() as net.AddressInfo).port).toBe(port);
+    } finally {
+      if (testListener.listening) await new Promise<void>(resolve => testListener.close(() => resolve()));
+    }
+    expect(proc.exitCode).toBeNull();
+  });
+
   it("reports a failed bind without announcing readiness", async () => {
+    // The entry binds the selected host, so the occupied port must be on that host.
     const occupied = http2.createServer();
-    await new Promise<void>(resolve => occupied.listen(0, "::", resolve));
+    await new Promise<void>(resolve => occupied.listen(0, "::1", resolve));
     const port = (occupied.address() as import("node:net").AddressInfo).port;
     try {
       const proc = spawn(process.execPath, [entry, `--test-port=${port}`], {
-        env: childEnv({ [RUNNER_ID_ENV]: randomUUID(), [RUNNER_IDENTITY_KEY_ENV]: envs.get("strict")!.identityKey()! }),
+        env: childEnv({
+          [RUNNER_ID_ENV]: randomUUID(),
+          [RUNNER_IDENTITY_KEY_ENV]: envs.get("strict")!.identityKey()!,
+          [FLY_PRIVATE_IP_ENV]: "::1",
+        }),
         stdio: "pipe",
       });
       child = proc;
@@ -1332,7 +1415,7 @@ describe("runner-service process entry (AII-2034)", () => {
       proc.stderr!.on("data", chunk => { output += chunk; });
       const code = await new Promise<number | null>(resolve => proc.once("close", resolve));
       expect(code).toBe(1);
-      expect(output).toContain("failed to listen on");
+      expect(output).toContain(`failed to listen on ::1:${port}`);
       expect(output).not.toContain("listening on");
     } finally {
       await new Promise<void>(resolve => occupied.close(() => resolve()));
