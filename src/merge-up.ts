@@ -260,10 +260,11 @@ export async function listRollupReviewChildren(provider: TicketingProvider, mapp
 /** Independent of completed-parent discovery and handled markers: active fix children hide their parent. */
 export async function reconcileRollupReviewChildren(provider: TicketingProvider, mapping: RepoMapping, scopeKey: string, credentials: {
   githubAppId: string; githubAppPrivateKey: string;
-}): Promise<void> {
+}): Promise<{ heldIssueIds: string[] }> {
+  const heldIssueIds: string[] = [];
   const children = (await listRollupReviewChildren(provider, mapping)).filter(c =>
     c.title.startsWith(`${ROLLUP_REVIEW_CHILD_PREFIX} ${mapping.owner}/${mapping.repo}#`));
-  if (!children.length) return;
+  if (!children.length) return { heldIssueIds };
   const states = new Map<string, IssueLifecycleState>();
   // Linear returns at most 250 lifecycle states per call, without pagination.
   // Include historical terminal children without letting them crowd out active fixes.
@@ -275,25 +276,34 @@ export async function reconcileRollupReviewChildren(provider: TicketingProvider,
   }
   const token = await getInstallationToken(credentials.githubAppId, credentials.githubAppPrivateKey, mapping.owner);
   for (const child of children) {
-    if (!states.has(child.id)) throw new Error(`Cannot verify lifecycle for ${child.identifier}`);
-    if (states.get(child.id) !== "active") continue;
-    const identity = child.title.match(/^\[roll-up-review\] ([^ ]+)#(\d+) ([a-f0-9]{40,64}) /);
-    if (!identity || identity[1] !== `${mapping.owner}/${mapping.repo}`) continue;
-    const pr = await getPullRequestState(token, mapping.owner, mapping.repo, Number(identity[2]));
-    if (!pr) throw new Error(`Cannot verify roll-up PR state for ${child.identifier}`);
-    if (!pr.merged && pr.state !== "closed") continue;
-    const marker = "<!-- roll-up-review parked -->";
-    ensureSettingsTable();
-    const parkedKey = `roll-up-review:parked:${provider.id}:${scopeKey}:${child.id}`;
-    const alreadyCommented = getDb().prepare("SELECT 1 FROM settings WHERE key = ?").get(parkedKey) !== undefined ||
-      child.comments.nodes.some(c => c.body.includes(marker));
-    if (alreadyCommented) continue;
-    if (!await provider.parkForHuman(child.id, scopeKey, "implementation")) {
-      throw new Error(`Parking rejected for roll-up review child ${child.identifier}`);
+    try {
+      if (!states.has(child.id)) throw new Error(`Cannot verify lifecycle for ${child.identifier}`);
+      if (states.get(child.id) !== "active") continue;
+      const identity = child.title.match(/^\[roll-up-review\] ([^ ]+)#(\d+) ([a-f0-9]{40,64}) /);
+      if (!identity || identity[1] !== `${mapping.owner}/${mapping.repo}`) continue;
+      const pr = await getPullRequestState(token, mapping.owner, mapping.repo, Number(identity[2]));
+      if (!pr) throw new Error(`Cannot verify roll-up PR state for ${child.identifier}`);
+      if (!pr.merged && pr.state !== "closed") continue;
+      const marker = "<!-- roll-up-review parked -->";
+      ensureSettingsTable();
+      const parkedKey = `roll-up-review:parked:${provider.id}:${scopeKey}:${child.id}`;
+      const alreadyCommented = getDb().prepare("SELECT 1 FROM settings WHERE key = ?").get(parkedKey) !== undefined ||
+        child.comments.nodes.some(c => c.body.includes(marker));
+      if (alreadyCommented) continue;
+      if (!await provider.parkForHuman(child.id, scopeKey, "implementation")) {
+        // A refused park means the issue is already terminal: nothing to hand back.
+        getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(parkedKey, new Date().toISOString());
+        console.log(`[roll-up-review] ${child.identifier} is already finished; nothing to hand back`);
+        continue;
+      }
+      if (provider.id === "linear") parkIssue(child.id, "implementation", "rollup_review_closed", { project: scopeKey, identifier: child.identifier });
+      await provider.postComment(child.id, `${marker}\nThe tree merged first or its roll-up PR was closed. A person should re-file this fix against the base branch \`${mapping.defaultBranch}\`. The feature branch may have been deleted.`);
+      getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(parkedKey, new Date().toISOString());
+      console.log(`[roll-up-review] Parked ${child.identifier}: roll-up #${identity[2]} closed`);
+    } catch (err) {
+      heldIssueIds.push(child.id);
+      console.error(`[roll-up-review] ${provider.id}/${scopeKey} holds ${child.identifier} this cycle:`, err);
     }
-    if (provider.id === "linear") parkIssue(child.id, "implementation", "rollup_review_closed", { project: scopeKey, identifier: child.identifier });
-    await provider.postComment(child.id, `${marker}\nThe tree merged first or its roll-up PR was closed. A person should re-file this fix against the base branch \`${mapping.defaultBranch}\`. The feature branch may have been deleted.`);
-    getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(parkedKey, new Date().toISOString());
-    console.log(`[roll-up-review] Parked ${child.identifier}: roll-up #${identity[2]} closed`);
   }
+  return { heldIssueIds };
 }

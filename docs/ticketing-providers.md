@@ -254,3 +254,14 @@ Cancellation runs for paused projects too. Roll-up links, a grouping parent's ow
 | Filesystem | Sets status `cancelled` and appends the comment in one locked task update | `completed` or `cancelled`, or a task that is not active | Set task status to its pickup value |
 
 The comment reads: “The pull request &lt;prUrl&gt; was closed without a merge. AI-Implement cancelled this issue.” It appends the provider's restart instruction. A person must restart the issue. Linear prefers a canceled workflow state named `Canceled` or `Cancelled` ignoring case, falling back to the first canceled state, and throws if none exists. Jira requires a successful terminal-state read before writing. Linear and Jira update state before commenting; a comment failure does not roll back the state write.
+
+### Jira finished rule
+
+One function in `src/providers/jira.ts` gives a Jira issue's lifecycle state, and the `AI-Implement Status` field wins over the native status. `fetchLifecycleStates`, `isChildTerminal` and `markPrClosedUnmerged` all read it; `isChildTerminal` and `markPrClosedUnmerged` treat any result but `active` as finished. `fetchLifecycleStates` reads the status field of every Jira mapping, so two mappings with different `statusFieldOverride` values both count, and a failed field lookup throws rather than reporting merged issues as active.
+
+| Fields of the issue | State |
+|---|---|
+| A status field reads `Merged`, whatever the native status | `completed` |
+| Native category `done`, resolution contains `won't` or `cancel`, or equals `duplicate` (case-insensitive) | `cancelled` |
+| Native category `done`, any other resolution or none | `completed` |
+| Anything else | `active` |
