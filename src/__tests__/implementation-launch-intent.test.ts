@@ -367,7 +367,7 @@ it.each(["jira", "filesystem"].flatMap(tracker => ["missing", "changed"].flatMap
   input.finalizeImplementation = restarted.finalize.finalizeImplementation;
   const sql = restarted.dedup.getDb();
   if (operation === "no-work") {
-    sql.prepare("UPDATE dispatch_log SET grouping_parent = 1 WHERE id = ?").run(originalJob.id);
+    sql.prepare("UPDATE dispatch_log SET grouping_parent = 1, status = 'completed', conclusion = 'no_work' WHERE id = ?").run(originalJob.id);
   } else {
     sql.prepare("UPDATE dispatch_log SET status = 'failed', conclusion = 'operator_cancelled' WHERE id = ?").run(originalJob.id);
   }

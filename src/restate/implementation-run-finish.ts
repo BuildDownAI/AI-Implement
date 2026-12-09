@@ -12,7 +12,7 @@ import type { Job, JobStatus } from "../log.js";
 import type { ImplementationFinishOutcome, ImplementationFinishResult } from "./implementation-run-workflow.js";
 
 /** Conclusions a callback writes that a deadline must not overwrite (`TTL_STALE_CONCLUSIONS` in `src/index.ts`). */
-const CALLBACK_OWNED_CONCLUSIONS = new Set(["operator_cancelled", "runner_approved", "external_review_pending", "rollup_review"]);
+const CALLBACK_OWNED_CONCLUSIONS = new Set(["operator_cancelled", "runner_approved", "external_review_pending", "rollup_review", "no_work"]);
 
 export interface ImplementationFinishDependencies {
   neverStarted?(job: Job): Promise<boolean>;
@@ -34,16 +34,12 @@ const TERMINAL: ReadonlySet<JobStatus> = new Set<JobStatus>(["completed", "revie
 
 /** What the callback did, read from the row. */
 function callbackFacts(job: Job) {
-  // A `noWork` success writes only the tracker (`markMerged`), never the row: a grouping parent that ended
-  // clean with no PR and no failure is that case, as the Legacy monitors read it (D7).
-  const noWork = job.groupingParent && job.prUrl === null && job.failure === null && job.status !== "failed";
   // Owned gap-fill failures close the row in the callback, even without structured failure.
   // Status alone is sufficient; arbitrary conclusions must not hide a missing callback.
   const reported = job.approved || job.failure !== null || job.failureCommentedAt !== null || job.status === "failed"
     || (job.conclusion !== null && CALLBACK_OWNED_CONCLUSIONS.has(job.conclusion));
   return {
-    reported: reported || noWork,
-    inferredNoWork: noWork && !reported,
+    reported,
     reviewOnly: job.conclusion === "rollup_review",
     operatorCancelled: job.conclusion === "operator_cancelled",
     // The callback's ticket move for an approved run, or one pending its external review.
@@ -88,9 +84,8 @@ export async function finishImplementationJob(
 
   const closeOpts = { skipAdmissionRelease: true };
 
-  // Inferred no-work is not callback evidence: a grouping parent's machine may never have started.
   // Explicit callback outcomes remain authoritative, including on retries of this failure.
-  const unreported = !facts.reported || facts.inferredNoWork;
+  const unreported = !facts.reported;
   const neverStarted = unreported && await deps.neverStarted?.(job);
   const tokenStepFailed = unreported && !neverStarted && await deps.tokenStepFailed?.(job);
   if (!facts.reported || neverStarted || tokenStepFailed) {
@@ -112,7 +107,7 @@ export async function finishImplementationJob(
   // Success, or external review pending. `LateExternalReview` continues on its own and holds no reservation.
   if (!TERMINAL.has(job.status)) deps.closeRow(job, "completed", job.conclusion ?? "success", closeOpts);
   if (job.prUrl === null) {
-    if (job.groupingParent) await deps.finalize({ kind: "no_work" }, job);
+    if (job.conclusion === "no_work" && job.groupingParent) await deps.finalize({ kind: "no_work" }, job);
     return {};
   }
   if (await deps.isPrMerged(job, job.prUrl)) {
