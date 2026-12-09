@@ -31,8 +31,15 @@ export const RUNNER_ID_ENV = "AI_IMPLEMENT_RUNNER_ID";
 export const RUNNER_IDENTITY_KEY_ENV = "RESTATE_IDENTITY_KEY";
 /** The container has no other listener; the orchestrator's server dials this port. */
 export const RUNNER_SERVICE_PORT = 9080;
-/** `::` reaches the container through a Docker published port and the Fly private network (IPv6). */
+/** The fallback host: `::` reaches the container through a Docker published port. */
 export const RUNNER_SERVICE_HOST = "::";
+/**
+ * Fly sets this in every machine to the machine's private IPv6 address, and
+ * `session/entrypoint.sh`'s `su -p` keeps it. Binding that address instead of
+ * `::` leaves `127.0.0.1:9080` free for a project's tests; the orchestrator
+ * dials the same address through the machine's `.internal` hostname.
+ */
+export const FLY_PRIVATE_IP_ENV = "FLY_PRIVATE_IP";
 
 /**
  * The longest configured job timeout is 360 minutes (`MAX_JOB_TIMEOUT_MINUTES`),
@@ -394,18 +401,33 @@ export function resolveRunnerServiceConfig(env: NodeJS.ProcessEnv = process.env)
 }
 
 /**
- * The process entry's listener. `::` is deliberate: the orchestrator endpoint
- * binds `127.0.0.1`, which a Docker published port never reaches from the host;
- * `::` covers both a published IPv4 port and the Fly private network.
+ * The address the listener binds, read once when the server starts. On Fly this
+ * is the machine's private IPv6 address, so a project's tests can bind
+ * `127.0.0.1:9080`; local Docker has no `FLY_PRIVATE_IP` and keeps `::` and its
+ * published port. A test that binds `::` on 9080 still fails on Fly: the
+ * wildcard overlaps the runner's address listener.
+ */
+export function resolveRunnerServiceHost(env: NodeJS.ProcessEnv = process.env): string {
+  return env[FLY_PRIVATE_IP_ENV]?.trim() || RUNNER_SERVICE_HOST;
+}
+
+/**
+ * The process entry's listener. The host is resolved here, once, so the bind
+ * and both listen diagnostics cannot disagree. `::` is the Docker path: the
+ * orchestrator endpoint binds `127.0.0.1`, which a published port never reaches
+ * from the host; `::` covers both a published IPv4 port and the Fly private
+ * network. On Fly `FLY_PRIVATE_IP` narrows the bind to the machine's private
+ * address.
  */
 export function startRunnerServiceServer(
   config: RunnerServiceEndpointConfig,
   deps: Pick<RunnerServiceDeps, "runAutonomous" | "onPipelineActivity"> = {},
   port = RUNNER_SERVICE_PORT,
+  host = resolveRunnerServiceHost(),
 ): http2.Http2Server {
   const service = createRunnerService({ runId: config.runId, ...deps });
   const server = http2.createServer(createEndpointHandler({ services: [service], identityKeys: [config.identityKey] }));
-  server.listen(port, RUNNER_SERVICE_HOST);
+  server.listen(port, host);
   return server;
 }
 
@@ -439,20 +461,22 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         ? process.argv.find(arg => /^--test-port=\d+$/.test(arg))?.split("=")[1]
         : undefined;
       const port = testPort === undefined ? RUNNER_SERVICE_PORT : Number(testPort);
+      // Resolve once so both diagnostics name the address that was actually bound.
+      const host = resolveRunnerServiceHost();
       let activePipelines = 0;
       const server = startRunnerServiceServer(resolved.config, {
         onPipelineActivity: active => { activePipelines += active ? 1 : -1; },
-      }, port);
+      }, port, host);
       const dispose = installRunnerStopDiagnostics(() => activePipelines > 0);
       server.once("close", dispose);
       server.once("error", (err) => {
-        console.error(`[runner-service] failed to listen on ${RUNNER_SERVICE_HOST}:${port}: ${err.message}`);
+        console.error(`[runner-service] failed to listen on ${host}:${port}: ${err.message}`);
         dispose();
         process.exitCode = 1;
       });
       server.once("listening", () => {
         const address = server.address() as import("node:net").AddressInfo;
-        console.log(`[runner-service] ${runnerServiceName(resolved.config.runId)} listening on ${RUNNER_SERVICE_HOST}:${address.port}`);
+        console.log(`[runner-service] ${runnerServiceName(resolved.config.runId)} listening on ${host}:${address.port}`);
       });
     } catch (err) {
       console.error(`[runner-service] failed to start: ${err instanceof Error ? err.message : String(err)}`);
