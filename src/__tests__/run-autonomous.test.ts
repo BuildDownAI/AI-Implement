@@ -15,6 +15,7 @@ import {
   type RunnerToolAnswer,
   type RunnerActivityReporting,
 } from "../run-autonomous.js";
+import { decideCleanExitOutcome } from "../monitor-status.js";
 import { DEFAULT_PIPELINE } from "../pipeline/default-pipeline.js";
 import { PipelineRunner } from "../pipeline/runner.js";
 import { loadPipelineDefinition } from "../pipeline/pipeline-loader.js";
@@ -2195,7 +2196,12 @@ describe("runAutonomous", () => {
       ["feedback-loop", { run: vi.fn().mockResolvedValue({ approved: false, iterations: 2, terminationReason: reason, finalFeedback: "PRIVATE HOOK OUTPUT", passes }) }],
       ["push", { run: vi.fn().mockResolvedValue({ branchPushed: false, prUrl: null }) }],
     ]);
-    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+    const result = await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+    expect(result.exitCode).toBe(code ? 1 : 0);
+    expect(decideCleanExitOutcome(
+      { id: 1968, phase: "implementation", groupingParent: true },
+      result.exitCode, null, false, false, Date.now(),
+    )).toMatchObject({ jobStatus: code ? "failed" : "completed", finalizeGroupingParent: !code });
     const body = resultBody(fake);
     expect(body.prUrl).toBeUndefined();
     if (!code) {
@@ -2209,6 +2215,22 @@ describe("runAutonomous", () => {
         evidence: { truncated: false },
       });
     }
+  });
+
+  it("does not finalize a failed-verify parent when the callback is unavailable", async () => {
+    vi.stubEnv("AI_IMPLEMENT_GROUPING_PARENT", "true");
+    vi.stubEnv("RUNNER_CALLBACK_URL", "");
+    writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nverify: verify.sh\n---\nbody\n");
+    const { pipeline, runner } = makeStepsPipeline([
+      ["feedback-loop", { run: vi.fn().mockResolvedValue({ approved: false, terminationReason: "verify_failed", passes: [{ verifyExitCode: 1 }] }) }],
+      ["push", { run: vi.fn().mockResolvedValue({ branchPushed: false, prUrl: null }) }],
+    ]);
+    const result = await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor() });
+    expect(result.exitCode).toBe(1);
+    expect(decideCleanExitOutcome(
+      { id: 1968, phase: "implementation", groupingParent: true },
+      result.exitCode, null, false, false, Date.now(),
+    )).toEqual({ jobStatus: "failed", finalizeGroupingParent: false, deferForPrRecheck: false });
   });
 
   it("preserves a no-change parent's reviewer failure", async () => {

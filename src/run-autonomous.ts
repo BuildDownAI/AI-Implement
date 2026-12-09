@@ -1824,7 +1824,9 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       retryPolicy,
       fetchImpl: opts.fetchImpl,
     }, opts.resultSink);
-    return { exitCode: 0, ...attributionField(finalAttribution()) };
+    // Without a reachable callback, legacy monitors use exit status to distinguish
+    // a successful no-op parent from a parent whose required verification did not pass.
+    return { exitCode: parentVerifyMissing ? 1 : 0, ...attributionField(finalAttribution()) };
   } catch (err) {
     console.error(`Pipeline failed: ${err}`);
     disposition = `failed: ${err instanceof Error ? err.message : String(err)}`;

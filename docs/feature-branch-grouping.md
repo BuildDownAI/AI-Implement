@@ -595,6 +595,8 @@ target different feature branches are not affected.
   `verify:` hook, a run cannot succeed unless that hook passed: Case B requires
   `verifyExitCode: 0` on the last loop pass. A failed or absent last-pass hook goes to
   failure reporting with the loop reason's failure code and a failure record, with no PR.
+  The runner also exits nonzero in this case, so Fly and local Docker monitors cannot
+  mistake a failed verification for a successful no-op when the callback is unreachable.
   Restate then finalizes as failed and uses its existing bounded cleanup retries or parks
   the issue. A failed first install also prevents an approved review from succeeding:
   the loop returns unapproved with `verify_failed` without another iteration.
