@@ -1588,6 +1588,10 @@ async function handleRunnerResultInternal(
     }
   } else if (input.body.phase === "implementation") {
     if (input.body.noWork) {
+      if (owned) {
+        const job = getJobByDispatchId(claims.dispatchId);
+        if (job) updateJobStatus(job.id, "completed", "no_work", undefined, { skipAdmissionRelease: true });
+      }
       // Grouping-parent no-op: the agent produced no changes. Finalize the issue
       // directly (clearing AI-Working) so fetchFeatureNodeRollUps finds it completed
       // and merge-up.ts can open the feature→base roll-up PR.
