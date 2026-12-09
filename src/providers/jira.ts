@@ -86,12 +86,15 @@ function descriptionText(fields: Record<string, unknown>): string | null {
   return typeof d === "string" ? d : d ? adfToPlainText(d) : null;
 }
 
-/** Native cancellation is independent of the AI-Implement custom status. */
-function nativeLifecycleState(fields: JiraIssue["fields"]): IssueLifecycleState {
+/** The one "finished" rule. The AI-Implement Status field is the pipeline's record and wins:
+ *  any given status field reading Merged is `completed`. A native Done category is a one-way
+ *  override for an issue a person closed by hand: cancelled by resolution, else completed. */
+function jiraLifecycleState(fields: Record<string, unknown>, statusFieldIds: string[]): IssueLifecycleState {
+  if (statusFieldIds.some((id) => readStatusValue(fields, id) === STATUS_VALUES.MERGED)) return "completed";
   const status = fields.status as { statusCategory?: { key?: string } } | null;
+  if (status?.statusCategory?.key !== "done") return "active";
   const resolution = fields.resolution as { name?: string } | null;
-  if (!resolution || status?.statusCategory?.key !== "done") return "active";
-  const resName = (resolution.name ?? "").toLowerCase();
+  const resName = (resolution?.name ?? "").toLowerCase();
   return resName.includes("won't") || resName.includes("cancel") || resName === "duplicate"
     ? "cancelled"
     : "completed";
@@ -174,10 +177,6 @@ function effectiveParentKey(fields: Record<string, unknown>, fieldIds: ResolvedF
   return readParentKey(fields) ?? readEpicLinkKey(fields, fieldIds.epicLinkFieldId);
 }
 
-function isTerminalStatus(fields: Record<string, unknown>): boolean {
-  return ((fields.status as { statusCategory?: { key?: string } } | null)?.statusCategory?.key) === "done";
-}
-
 /** A child is finished when its native status reached the Done category (a human moved
  *  it) OR its AI-Implement Status is "Merged" — the orchestrator's done-on-merge path
  *  (markMerged) only sets the custom field and never transitions native status. This is
@@ -187,7 +186,7 @@ function isTerminalStatus(fields: Record<string, unknown>): boolean {
  *  which additionally races on non-designated children) and the roll-up gate
  *  (fetchFeatureNodeRollUps, via the shared nonTerminalDesignatedChildren). */
 function isChildTerminal(fields: Record<string, unknown>, fieldIds: ResolvedFieldIds): boolean {
-  return isTerminalStatus(fields) || readStatusValue(fields, fieldIds.statusFieldId) === STATUS_VALUES.MERGED;
+  return jiraLifecycleState(fields, [fieldIds.statusFieldId]) !== "active";
 }
 
 /** Preserve a nonblank branch choice so dispatch validation can refuse invalid refs.
@@ -1022,10 +1021,18 @@ export class JiraProvider implements TicketingProvider {
     // Use JQL `id in (...)` to fetch the relevant issues. Jira accepts numeric
     // IDs and keys here; we have IDs from our dispatched table.
     const jql = `id in (${issueIds.map((id) => JSON.stringify(id)).join(",")})`;
-    const issues = await this.client.searchJql(jql, ["resolution", "status"]);
+    // Mappings may carry different status field overrides; read every one so Merged is seen on any.
+    // A lookup failure throws: a read blind to the field would report merged issues as active.
+    const statusFieldIds = new Set<string>();
+    for (const [key, mapping] of Object.entries(this.getMappings())) {
+      if (mapping.ticketingConfig.kind !== "jira") continue;
+      statusFieldIds.add((await this.fields(key)).statusFieldId);
+    }
+    const fieldIds = [...statusFieldIds];
+    const issues = await this.client.searchJql(jql, ["resolution", "status", ...fieldIds]);
     const result = new Map<string, IssueLifecycleState>();
     for (const issue of issues) {
-      result.set(issue.id, nativeLifecycleState(issue.fields));
+      result.set(issue.id, jiraLifecycleState(issue.fields, fieldIds));
     }
     return result;
   }
@@ -1081,7 +1088,7 @@ export class JiraProvider implements TicketingProvider {
   async markPrClosedUnmerged(issueId: string, scopeKey: string, prUrl: string): Promise<boolean> {
     const ids = await this.fields(scopeKey);
     const raw = await this.client.getIssue(issueId, [ids.statusFieldId, "status"]);
-    if (readStatusValue(raw.fields, ids.statusFieldId) === STATUS_VALUES.MERGED || isTerminalStatus(raw.fields)) return false;
+    if (jiraLifecycleState(raw.fields, [ids.statusFieldId]) !== "active") return false;
     await this.client.setField(issueId, ids.statusFieldId, { value: STATUS_VALUES.IMPLEMENTATION_FAILED });
     await this.postComment(issueId, `The pull request ${prUrl} was closed without a merge. AI-Implement cancelled this issue. To run it again, set the AI-Implement status to its pickup value.`);
     return true;

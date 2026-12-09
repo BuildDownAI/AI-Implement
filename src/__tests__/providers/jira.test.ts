@@ -861,6 +861,74 @@ describe("JiraProvider.fetchLifecycleStates", () => {
     expect(states.get("10003")).toBe("active");
   });
 
+  const lfIssue = (id: string, category: string, resolution: string | null, statusField?: [string, string]) => ({
+    id,
+    key: `P-${id}`,
+    fields: {
+      resolution: resolution ? { name: resolution } : null,
+      status: { statusCategory: { key: category } },
+      ...(statusField ? { [statusField[0]]: { value: statusField[1] } } : {}),
+    },
+  });
+
+  it("reads Merged in the AI-Implement Status field over a non-done native status", async () => {
+    const fake = fakeFetch({
+      [SEARCH]: jqlSearch({ when: /^id in/, issues: [lfIssue("1", "new", null, ["customfield_10100", "Merged"])] }),
+    }).install();
+    const p = makeProvider({ cacheScope: "c-lf3", mappings: { m1: jiraMapping(ALL_OVERRIDES) } });
+    const states = await p.fetchLifecycleStates(["1"]);
+    expect(states.get("1")).toBe("completed");
+    expect(fake.calls.some((c) => c.body?.includes("customfield_10100"))).toBe(true);
+  });
+
+  it("maps a done issue by resolution: none is completed, cancel-like is cancelled", async () => {
+    fakeFetch({
+      [SEARCH]: jqlSearch({
+        when: /^id in/,
+        issues: [
+          lfIssue("1", "done", null),
+          lfIssue("2", "done", "Won't Do"),
+          lfIssue("3", "done", "Cancelled"),
+          lfIssue("4", "done", "DUPLICATE"),
+          lfIssue("5", "done", "Fixed"),
+        ],
+      }),
+    }).install();
+    const p = makeProvider({ cacheScope: "c-lf4", mappings: { m1: jiraMapping(ALL_OVERRIDES) } });
+    const states = await p.fetchLifecycleStates(["1", "2", "3", "4", "5"]);
+    expect([1, 2, 3, 4, 5].map((i) => states.get(String(i)))).toEqual([
+      "completed", "cancelled", "cancelled", "cancelled", "completed",
+    ]);
+  });
+
+  it("sees Merged in either mapping's status field when mappings differ", async () => {
+    const fake = fakeFetch({
+      [SEARCH]: jqlSearch({
+        when: /^id in/,
+        issues: [
+          lfIssue("1", "new", null, ["customfield_10100", "Merged"]),
+          lfIssue("2", "new", null, ["customfield_20100", "Merged"]),
+          lfIssue("3", "new", null, ["customfield_20100", "Ready"]),
+        ],
+      }),
+    }).install();
+    const p = makeProvider({
+      cacheScope: "c-lf5",
+      mappings: {
+        m1: jiraMapping(ALL_OVERRIDES),
+        m2: jiraMapping({ ...ALL_OVERRIDES, statusFieldOverride: "customfield_20100" }),
+        m3: jiraMapping(ALL_OVERRIDES),
+      },
+    });
+    const states = await p.fetchLifecycleStates(["1", "2", "3"]);
+    expect(states.get("1")).toBe("completed");
+    expect(states.get("2")).toBe("completed");
+    expect(states.get("3")).toBe("active");
+    const body = JSON.parse(fake.calls.find((c) => c.body?.includes("id in"))!.body!) as { fields: string[] };
+    expect(body.fields.filter((f) => f === "customfield_10100")).toHaveLength(1);
+    expect(body.fields).toContain("customfield_20100");
+  });
+
   it("returns empty map for empty input without making a fetch", async () => {
     const fake = fakeFetch({}).install();
     const p = makeProvider({ cacheScope: "c-lf2", mappings: {} });

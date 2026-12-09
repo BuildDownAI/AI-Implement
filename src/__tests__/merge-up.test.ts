@@ -578,7 +578,7 @@ describe("roll-up review child cleanup", () => {
     const bookkeeping = () => getDb().prepare("SELECT value FROM settings WHERE key = ?")
       .get("roll-up-review:parked:linear:OOL:child");
 
-    await expect(reconcile()).rejects.toThrow("comment unavailable");
+    expect(await reconcile()).toEqual({ heldIssueIds: ["child"] });
     expect(isParked("child", "implementation")).toBe(true);
     expect(getDb().prepare("SELECT phase, last_conclusion, project, issue_identifier FROM dispatch_breaker WHERE issue_id = ?").get("child"))
       .toEqual({ phase: "implementation", last_conclusion: "rollup_review_closed", project: "OOL", issue_identifier: "OOL-108" });
@@ -593,6 +593,57 @@ describe("roll-up review child cleanup", () => {
     await reconcile();
     expect(comment).toHaveBeenCalledTimes(2);
     expect(park).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats a refused park as already finished: records it, posts nothing, holds nothing", async () => {
+    const { reconcileRollupReviewChildren } = await import("../merge-up.js");
+    const { FakeProvider } = await import("./providers/fake.js");
+    const { makeIssue } = await import("./helpers/builders.js");
+    const provider = new FakeProvider({ initialIssues: [makeIssue({ id: "child", identifier: "OOL-108" })] });
+    Object.defineProperty(provider, "id", { value: "linear" });
+    const child: import("../providers/types.js").TrackerIssueRecord = {
+      id: "child", identifier: "OOL-108", title: `[roll-up-review] jodwyer/alpacaWheel#7 ${"a".repeat(40)} Fix blockers`,
+      description: "body", parent: { identifier: "OOL-106" }, state: { name: "Ready", type: "unstarted" },
+      labels: { nodes: [] }, project: null, comments: { nodes: [] }, relations: { nodes: [] },
+    };
+    Object.assign(provider, { listIssuesPage: vi.fn(async () => ({ issues: [child], pageInfo: { hasNextPage: false, endCursor: null } })) });
+    const park = vi.spyOn(provider, "parkForHuman").mockResolvedValue(false);
+    const comment = vi.spyOn(provider, "postComment");
+    vi.mocked(getPullRequestState).mockResolvedValue({ merged: true, state: "closed", headRef: null, headSha: null, baseRef: null });
+    const reconcile = () => reconcileRollupReviewChildren(provider, mapping(), "OOL", deps(() => mapping()));
+
+    expect(await reconcile()).toEqual({ heldIssueIds: [] });
+    expect(getDb().prepare("SELECT value FROM settings WHERE key = ?").get("roll-up-review:parked:linear:OOL:child")).toBeDefined();
+    expect(comment).not.toHaveBeenCalled();
+    expect(isParked("child", "implementation")).toBe(false);
+    expect(await reconcile()).toEqual({ heldIssueIds: [] });
+    expect(park).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds only the child whose roll-up PR state throws", async () => {
+    const { reconcileRollupReviewChildren } = await import("../merge-up.js");
+    const { FakeProvider } = await import("./providers/fake.js");
+    const { makeIssue } = await import("./helpers/builders.js");
+    const provider = new FakeProvider({ initialIssues: [makeIssue({ id: "first", identifier: "OOL-108" }), makeIssue({ id: "second", identifier: "OOL-109" })] });
+    Object.defineProperty(provider, "id", { value: "linear" });
+    const mk = (id: string, identifier: string): import("../providers/types.js").TrackerIssueRecord => ({
+      id, identifier, title: `[roll-up-review] jodwyer/alpacaWheel#7 ${"a".repeat(40)} Fix blockers`,
+      description: "body", parent: { identifier: "OOL-106" }, state: { name: "Ready", type: "unstarted" },
+      labels: { nodes: [] }, project: null, comments: { nodes: [] }, relations: { nodes: [] },
+    });
+    const children = [mk("first", "OOL-108"), mk("second", "OOL-109")];
+    Object.assign(provider, { listIssuesPage: vi.fn(async () => ({ issues: children, pageInfo: { hasNextPage: false, endCursor: null } })) });
+    const park = vi.spyOn(provider, "parkForHuman");
+    const comment = vi.spyOn(provider, "postComment");
+    vi.mocked(getPullRequestState).mockRejectedValueOnce(new Error("github unavailable"))
+      .mockResolvedValue({ merged: false, state: "closed", headRef: null, headSha: null, baseRef: null });
+
+    const result = await reconcileRollupReviewChildren(provider, mapping(), "OOL", deps(() => mapping()));
+    expect(result).toEqual({ heldIssueIds: ["first"] });
+    expect(park).toHaveBeenCalledTimes(1);
+    expect(park.mock.calls[0][0]).toBe("second");
+    expect(comment).toHaveBeenCalledTimes(1);
+    expect(comment.mock.calls[0][0]).toBe("second");
   });
 
   it.each([true, false])("parks an active child beyond Linear's 250-result limit (merged=%s)", async merged => {
