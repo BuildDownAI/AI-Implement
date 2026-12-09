@@ -69,6 +69,7 @@ model: claude-sonnet-5-5
 
   SETUP AND TEARDOWN HOOKS
   ------------------------
+  Hooks receive GITHUB_BASE_REF, the pull request's base branch name.
   Repos that need a database or other services should define scripts instead of
   relying on the workflow-level `services:` block. GitHub-hosted runners have
   Docker available, so start containers with `docker run -d` in your setup script.

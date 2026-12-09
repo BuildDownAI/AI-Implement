@@ -115,6 +115,8 @@ Claude Code documents schema-based output in [programmatic usage](https://code.c
 
 ## Hook environment and forwarded secrets
 
+All project hooks (`setup`, `verify`, and `teardown`) receive `GITHUB_BASE_REF`, the pull request base branch name, as on GitHub Actions pull request runs. Initial runs use the resolved target branch (including grouping feature branches); gap-fill runs read the PR base from GitHub once before the pipeline. An existing non-empty value is preserved. A failed or invalid GitHub read logs a diagnostic and leaves the variable unset; review-only runs skip the read. This branch name is not a secret.
+
 The dispatch side declares which secrets are present by naming them in `AI_IMPLEMENT_FORWARDED_SECRETS` (a comma-separated list of environment variable names). `setup`, `verify`, `teardown`, and `dependency-auth` all run as repo-owned processes that inherit the full runner env and therefore see those values. `modelProcessEnv()` in `src/pipeline/process-env.ts` strips each named key — and the `AI_IMPLEMENT_FORWARDED_SECRETS` list variable itself — before starting Claude Code, so the model and any processes it spawns never see them.
 
 Two producers set `AI_IMPLEMENT_FORWARDED_SECRETS`:
