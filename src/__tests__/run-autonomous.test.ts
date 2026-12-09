@@ -20,6 +20,7 @@ import { DEFAULT_PIPELINE } from "../pipeline/default-pipeline.js";
 import { PipelineRunner } from "../pipeline/runner.js";
 import { loadPipelineDefinition } from "../pipeline/pipeline-loader.js";
 import { verifyStep } from "../pipeline/steps/verify.js";
+import { runHookScript } from "../pipeline/steps/hooks.js";
 import { setupStep } from "../pipeline/steps/setup.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
 import { buildImplRunConfig, encodeRunConfig } from "../run-config.js";
@@ -186,6 +187,7 @@ describe("runAutonomous", () => {
   let workspaceDir: string;
 
   beforeEach(() => {
+    vi.stubEnv("GITHUB_BASE_REF", "");
     __resetPublicationCredentialForTests();
     workspaceDir = testDir("run-autonomous");
     stubRequiredEnv();
@@ -233,6 +235,74 @@ describe("runAutonomous", () => {
     expect(resultBody(fake)).not.toHaveProperty("findingDispositions");
     expect(existsSync(join(workspaceDir, "teardown-ran"))).toBe(false);
     expect(gh).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { base: "testing", existing: "" },
+    { base: "ai-implement/feature/aii-2271", existing: "" },
+    { base: "testing", existing: "already-set" },
+  ])("hooks inherit initial PR base $base (existing value: $existing)", async ({ base, existing }) => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", implEnvelope({ baseBranch: base }));
+    vi.stubEnv("GITHUB_DEFAULT_BRANCH", "conflicting-default");
+    vi.stubEnv("GITHUB_BASE_REF", existing);
+    writeFileSync(join(workspaceDir, "observe.sh"), 'printf "%s" "$GITHUB_BASE_REF" > observed-base');
+    const observed: string[] = [];
+    const { pipeline, runner } = makeSingleStepPipeline("observe", { run: async () => {
+      for (const hook of ["setup", "verify", "teardown"]) {
+        await runHookScript(hook, "observe.sh", workspaceDir);
+        observed.push(readFileSync(join(workspaceDir, "observed-base"), "utf8"));
+      }
+      return {};
+    } });
+    await runAutonomous({ workspaceDir, pipeline, runner, llmExecutor: makeExecutor() });
+    expect(observed).toEqual(Array(3).fill(existing || base));
+  });
+
+  it.each([false, true])("gap-fill hooks inherit the PR base (existing value: %s)", async (existing) => {
+    vi.stubEnv("PR_NUMBER", "42");
+    vi.stubEnv("GITHUB_DEFAULT_BRANCH", "pr-head");
+    if (existing) vi.stubEnv("GITHUB_BASE_REF", "already-set");
+    const base = existing ? "already-set" : "testing";
+    const ghSpawn = vi.fn<GhSpawn>(args => args[0] === "pr"
+      ? { exitCode: 0, stdout: "  testing\n" } : noReviewThreads(args));
+    writeFileSync(join(workspaceDir, "observe.sh"), 'printf "%s" "$GITHUB_BASE_REF" > observed-base');
+    const observed: string[] = [];
+    const { pipeline, runner } = makeSingleStepPipeline("observe", { run: async () => {
+      for (const hook of ["setup", "verify", "teardown"]) {
+        await runHookScript(hook, "observe.sh", workspaceDir);
+        observed.push(readFileSync(join(workspaceDir, "observed-base"), "utf8"));
+      }
+      return {};
+    } });
+    await runAutonomous({ workspaceDir, pipeline, runner, ghSpawn, llmExecutor: makeExecutor() });
+    expect(observed).toEqual([base, base, base]);
+    const lookups = ghSpawn.mock.calls.filter(([args]) => args[0] === "pr");
+    expect(lookups).toEqual(existing ? [] : [[["pr", "view", "42", "--repo", "acme/app", "--json", "baseRefName", "--jq", ".baseRefName"]]]);
+  });
+
+  it.each(["nonzero", "empty", "invalid", "throws"])("failed PR base lookup continues without a base: %s", async (failure) => {
+    vi.stubEnv("PR_NUMBER", "42");
+    vi.stubEnv("GITHUB_DEFAULT_BRANCH", "pr-head");
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const ghSpawn: GhSpawn = args => {
+      if (args[0] !== "pr") return noReviewThreads(args);
+      if (failure === "throws") throw new Error("lookup failed");
+      return { exitCode: failure === "nonzero" ? 1 : 0,
+        stdout: failure === "empty" ? "  " : failure === "invalid" ? "bad branch" : "testing" };
+    };
+    const observe = vi.fn(async () => {
+      expect(process.env.GITHUB_BASE_REF || undefined).toBeUndefined();
+      return {};
+    });
+    const { pipeline, runner } = makeSingleStepPipeline("observe", { run: observe });
+    try {
+      await runAutonomous({ workspaceDir, pipeline, runner, ghSpawn, llmExecutor: makeExecutor() });
+      expect(observe).toHaveBeenCalledOnce();
+      expect(process.env.GITHUB_BASE_REF || undefined).toBeUndefined();
+      expect(warning.mock.calls.filter(([line]) => String(line).includes("GITHUB_BASE_REF"))).toEqual([
+        ["Unable to read pull request base branch; leaving GITHUB_BASE_REF unset."],
+      ]);
+    } finally { warning.mockRestore(); }
   });
 
   it("removes the publication bearer before any pipeline step runs", async () => {
@@ -2093,8 +2163,8 @@ describe("runAutonomous", () => {
       ghSpawn,
     });
 
-    expect(ghSpawn).toHaveBeenCalledTimes(1);
-    expect(ghSpawn.mock.calls[0][0]).toEqual(expect.arrayContaining(["api", "graphql"]));
+    expect(ghSpawn).toHaveBeenCalledTimes(2);
+    expect(ghSpawn.mock.calls[1][0]).toEqual(expect.arrayContaining(["api", "graphql"]));
 
     const body = resultBody(fake) as { failureReason: string };
     expect(body.failureReason).toContain(
@@ -3848,6 +3918,7 @@ describe("runAutonomous", () => {
 
   describe("AI_IMPLEMENT_UNTIL_STEP staged execution", () => {
     beforeEach(() => {
+      vi.stubEnv("GITHUB_BASE_REF", "");
       vi.stubEnv("AI_IMPLEMENT_MODE", "local");
       vi.stubEnv("AI_IMPLEMENT_WORKSPACE_MODE", "mounted");
     });
@@ -4148,7 +4219,7 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(1);
-      expect(calls).toHaveLength(0);
+      expect(calls.filter(args => args[0] !== "pr")).toHaveLength(0);
     });
 
     it("an initial run sends the post-push review step's dispositions on the result callback", async () => {
@@ -4268,6 +4339,7 @@ describe("runAutonomousLocally", () => {
   }
 
   beforeEach(() => {
+    vi.stubEnv("GITHUB_BASE_REF", "");
     workspaceDir = testDir("local-autonomous");
   });
 
@@ -4861,6 +4933,7 @@ describe("configured (opted-in) autonomous runs", () => {
   const snap = makeSnapshot();
 
   beforeEach(() => {
+    vi.stubEnv("GITHUB_BASE_REF", "");
     __resetPublicationCredentialForTests();
     workspaceDir = testDir("run-autonomous-configured");
     stubRequiredEnv();
@@ -5067,6 +5140,7 @@ describe("configured (opted-in) autonomous runs", () => {
     describe(`GHA bootstrap handoff via ${file}`, () => {
       let hook: string;
       beforeEach(() => {
+        vi.stubEnv("GITHUB_BASE_REF", "");
         hook = join(workspaceDir, "setup-ran");
         writeFileSync(join(workspaceDir, "WORKFLOW.md"), `---\nsetup: touch ${hook}\n---\nDo it.\n`);
         for (const k of ["GITHUB_OWNER", "GITHUB_REPO", "GITHUB_TOKEN"]) vi.stubEnv(k, REQUIRED_ENV[k]);

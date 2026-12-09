@@ -558,7 +558,7 @@ describe("ImplementationRun durable workflow", () => {
       seed(w.dispatchId);
       const callbackId = `${w.dispatchId}-callback`;
       seed(callbackId);
-      for (const [name, value] of Object.entries({ ISSUE_ID: `issue-${w.dispatchId}`, ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
+      for (const [name, value] of Object.entries({ GITHUB_BASE_REF: "", ISSUE_ID: `issue-${w.dispatchId}`, ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
         GITHUB_DEFAULT_BRANCH: "main", GITHUB_OWNER: "o", GITHUB_REPO: w.dispatchId, GITHUB_TOKEN: "synthetic-token",
         RUN_TOKEN: "synthetic-result-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
       const prUrl = `https://github.com/o/${w.dispatchId}/pull/1`;
@@ -1468,8 +1468,8 @@ describe("ImplementationRun durable workflow", () => {
       report: true, release: "finalized", close: [["completed", "runner_approved", ENDED]], finalize: [] },
     { name: "callback success whose PR already merged", row: { approved: true, conclusion: "runner_approved", prUrl: PR }, merged: true,
       report: true, release: "finalized", close: [["completed", "runner_approved", ENDED]], finalize: [{ kind: "merged", prUrl: PR }] },
-    { name: "callback success with no work, then the backend ended", row: { groupingParent: true },
-      report: true, release: "finalized", close: [["completed", "success", ENDED]], finalize: [{ kind: "no_work" }] },
+    { name: "callback success with no work, then the backend ended", row: { status: "completed", conclusion: "no_work", groupingParent: true },
+      report: true, release: "finalized", close: [], finalize: [{ kind: "no_work" }] },
     { name: "callback failure with a draft PR, then the backend ended", row: { failure: FAILURE, failureCommentedAt: 1, conclusion: "REVIEW_UNAPPROVED", prUrl: PR },
       report: true, release: "finalized", close: [["failed", "REVIEW_UNAPPROVED", ENDED]], finalize: [] },
     { name: "callback failure with no PR, then the backend ended", row: { status: "failed", failure: FAILURE, failureCommentedAt: 1, conclusion: "boom" },
@@ -1481,6 +1481,8 @@ describe("ImplementationRun durable workflow", () => {
       row: { status, conclusion: "rollup_review", approved: false, prUrl: PR },
       report: true, release: "finalized" as const, close: [], finalize: [],
     })),
+    { name: "grouping parent ended with no callback", row: { groupingParent: true },
+      report: false, release: "finalized", close: [["failed", "ended_without_callback", ENDED]], finalize: [{ kind: "failed", conclusion: "ended_without_callback" }] },
     { name: "backend ended with no callback", row: {},
       report: false, release: "finalized", close: [["failed", "ended_without_callback", ENDED]], finalize: [{ kind: "failed", conclusion: "ended_without_callback" }] },
     { name: "operator cancel", row: { status: "failed", conclusion: "operator_cancelled" },

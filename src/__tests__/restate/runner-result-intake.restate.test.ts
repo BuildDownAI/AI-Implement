@@ -201,7 +201,8 @@ describe("runner result to workflow accounting", () => {
         const steps = (await Promise.all(forwarded.map((row) => journalEntryNames(env.adminAPIBaseUrl(), String(row.id))))).flat();
         expect(steps).toContain("record-usage");
         if (phase === "implementation" && kind !== "review-fix") {
-          expect(getDb().prepare("SELECT status FROM dispatch_log WHERE dispatch_id = ?").get(dispatchId)).toEqual({ status: "dispatched" });
+          expect(getDb().prepare("SELECT status, conclusion FROM dispatch_log WHERE dispatch_id = ?").get(dispatchId)).toEqual(kind === "implementation"
+            ? { status: "completed", conclusion: "no_work" } : { status: "dispatched", conclusion: null });
         }
         const effects = provider.recordedCalls().length;
         expect((await post()).status).toBe(200);

@@ -741,7 +741,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       const tools = createFakeOrchestratorTools();
       tools.setAnswer({ structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ content: [{ type: "text", text: JSON.stringify({ query: "Implement", count: 0, degraded: false, results: [] }) }] }) }] });
       const recording = fakeFetch({ "GET /runner/planning-context": noPlanningContext });
-      for (const [name, value] of Object.entries({ ISSUE_ID: "i", ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
+      for (const [name, value] of Object.entries({ GITHUB_BASE_REF: "", ISSUE_ID: "i", ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
         GITHUB_DEFAULT_BRANCH: "main", GITHUB_OWNER: "acme", GITHUB_REPO: "app", GITHUB_TOKEN: "synthetic-token", RUN_TOKEN: "synthetic-result-token", RUN_PROGRESS_TOKEN: "synthetic-progress-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
       try {
         const runner = new PipelineRunner()
@@ -831,7 +831,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "runner-no-result-"));
     const ghSpawn = vi.fn<GhSpawn>(() => ({ stdout: "", stderr: "", exitCode: 1 }));
     const recording = fakeFetch({ "GET /runner/planning-context": noPlanningContext });
-    for (const [name, value] of Object.entries({ GITHUB_OWNER: "acme", GITHUB_REPO: "app", GITHUB_TOKEN: "synthetic-token", GITHUB_DEFAULT_BRANCH: "main" })) vi.stubEnv(name, value);
+    for (const [name, value] of Object.entries({ GITHUB_BASE_REF: "", GITHUB_OWNER: "acme", GITHUB_REPO: "app", GITHUB_TOKEN: "synthetic-token", GITHUB_DEFAULT_BRANCH: "main" })) vi.stubEnv(name, value);
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({ version: 1,
       attemptId: runId, installationId: 12345, repository: "acme/app", prNumber: 42, deadlineAt: Date.now() + 60_000 })));
     try {
@@ -843,7 +843,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       endpoints.push(endpoint);
       expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toBeNull();
       expect(ghSpawn).toHaveBeenCalled();
-      expect(ghSpawn.mock.calls[0]?.[0].slice(0, 2)).toEqual(["api", "graphql"]);
+      expect(ghSpawn.mock.calls.some(([args]) => args[0] === "api" && args[1] === "graphql")).toBe(true);
       expect(recording.calls.some(call => call.path === "/runner/result")).toBe(false);
       const invocation = await waitForInvocation(env, runnerServiceName(runId));
       expect((await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).filter(name => /^ev-/.test(name))).toEqual(["ev-0"]);

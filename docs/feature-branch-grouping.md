@@ -602,12 +602,15 @@ target different feature branches are not affected.
   the loop returns unapproved with `verify_failed` without another iteration.
   Projects without a hook retain their existing behavior. Most parents
   exist to group, not to code: their closing run often correctly produces no changes, and the
-  runner's push step deliberately no-ops (Case B). All three monitors (GHA, Fly, local Docker)
-  now treat a clean exit with no PR on a `grouping_parent` job as finalize — `markMerged` the
+  runner's push step deliberately no-ops (Case B). The Legacy monitors (GHA, Fly, local Docker)
+  treat a clean exit with no PR on a `grouping_parent` job as finalize — `markMerged` the
   issue so merge-up opens the feature→base roll-up PR (after which the roll-up hold above
   takes over) — instead of `pr_not_found` → reset → re-dispatch (the r5 OOL-175 loop). The
   runner-callback `noWork` path did this already; the monitor path is what fires when the
-  callback is unreachable (every local run).
+  callback is unreachable for a Legacy run. A Restate-owned parent requires the runner's
+  `noWork` callback, recorded as `completed` / `no_work`. A parent run with no reachable
+  callback, for example GitHub Actions with no `RUNNER_CALLBACK_BASE_URL`, now fails
+  instead of opening the roll-up. Grouping already requires a reachable callback.
 - **Children get a grace re-check before `pr_not_found`.** A child job's clean exit with no
   visible PR is usually the monitor racing the PR search index — the monitor defers one cycle
   (2-minute window) and re-checks before declaring `pr_not_found` and resetting the ticket.
