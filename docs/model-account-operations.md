@@ -202,6 +202,8 @@ on the orchestrator with no arguments.
 It reads `CLAUDE_CODE_OAUTH_TOKEN` first, then `ANTHROPIC_API_KEY`. When both are
 present, the token wins and the command reports that the key was ignored. Bedrock
 is outside this migration. `RUNNER_TOKEN_SECRET` must be set before adoption can write.
+The BuildDown control plane applies `stageDefaults` through the admin tool
+`apply_creation_settings`.
 
 The command creates `adopted-env-claude-subscription` or
 `adopted-env-anthropic-api-key`, stores the value encrypted at the matching
