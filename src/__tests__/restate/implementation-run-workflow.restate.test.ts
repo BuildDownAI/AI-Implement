@@ -558,7 +558,7 @@ describe("ImplementationRun durable workflow", () => {
       seed(w.dispatchId);
       const callbackId = `${w.dispatchId}-callback`;
       seed(callbackId);
-      for (const [name, value] of Object.entries({ ISSUE_ID: `issue-${w.dispatchId}`, ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
+      for (const [name, value] of Object.entries({ GITHUB_BASE_REF: "", ISSUE_ID: `issue-${w.dispatchId}`, ISSUE_IDENTIFIER: "ENG-1", ISSUE_TITLE: "Implement", ISSUE_DESCRIPTION: "test",
         GITHUB_DEFAULT_BRANCH: "main", GITHUB_OWNER: "o", GITHUB_REPO: w.dispatchId, GITHUB_TOKEN: "synthetic-token",
         RUN_TOKEN: "synthetic-result-token", RUNNER_CALLBACK_URL: "https://orchestrator.example" })) vi.stubEnv(name, value);
       const prUrl = `https://github.com/o/${w.dispatchId}/pull/1`;
