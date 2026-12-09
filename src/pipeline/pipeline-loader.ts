@@ -362,6 +362,7 @@ function applyNormalWiring(step: YamlStep, options?: LoadPipelineOptions): StepD
         inputs: (ctx: PipelineContext) => ({
           prNumber: String(ctx.getOutputs("push").prNumber ?? ""),
           workspaceDir: ctx.getOutputs("clone").workspaceDir,
+          verifyScriptPath: ctx.data.hooks?.verify,
           reviewProviders: ctx.getOutputs("install").reviewProviders,
           reviewCheckNames: ctx.getOutputs("install").reviewCheckNames,
           reviewers: ctx.data.reviewers,

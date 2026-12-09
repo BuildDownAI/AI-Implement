@@ -67,3 +67,7 @@ The runner can be addressed by the orchestrator's Restate server, which supplies
 ## Amendment 2026-12-05: allowlisted read tools from the runner handler
 
 The `run` handler may call the allowlisted read tools of the orchestrator's `orchestratorTools` service on the runner's existing Restate connection. The pipeline asks the flight for `kg_hybrid_search`; the handler, not the pipeline, makes the Restate call, so the pipeline still never sends to Restate itself. The Runner invocation journal holds the tool arguments and the answer, ordered between the surrounding events. The call is bounded by the durable `orTimeout`; a local timer after it is the backstop for a server outage or a killed handler, when that durable timer cannot run. This adds no orchestrator service import and no new credential.
+
+## Amendment 2026-12-09: Fly listener address
+
+Decision 8’s `:::9080` listener now applies to local Docker. On Fly, the process entry binds to `FLY_PRIVATE_IP`, port 9080, as resolved by `resolveRunnerServiceHost` in `src/runner-service.ts`. Local Docker retains the `::` host.
