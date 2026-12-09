@@ -24,6 +24,7 @@ import { setupStep } from "../pipeline/steps/setup.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
 import { buildImplRunConfig, encodeRunConfig } from "../run-config.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
+import { sanitizeAttribution } from "../pipeline/types.js";
 import type { PipelineContext, PipelineDefinition, StepModule, StepReporter } from "../pipeline/types.js";
 import { __resetPublicationCredentialForTests } from "../publication-credential.js";
 import { DISPOSITIONS_FILE, stableReviewFindingKey, type FindingDisposition } from "../pipeline/finding-dispositions.js";
@@ -840,7 +841,9 @@ describe("runAutonomous", () => {
     const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
     expect(body).not.toHaveProperty("invocationsDropped");
     expect(body.invocations).toHaveLength(1);
-    expect(body.invocations![0].attribution).toMatchObject({
+    const attribution = body.invocations![0].attribution;
+    expect(sanitizeAttribution(attribution)).toEqual(attribution);
+    expect(attribution).toMatchObject({
       version: 1,
       stage: "review",
       snapshotId: "legacy",
@@ -863,7 +866,7 @@ describe("runAutonomous", () => {
     const fake = fakeFetch({ [RESULT]: resultAccepted });
     const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
       run: vi.fn(async (ctx) => {
-        await ctx.llmExecutor.invoke({ prompt: "p", model: "caller-model", agentStage: "implementation" });
+        await ctx.llmExecutor.invoke({ prompt: "p", model: undefined as never, agentStage: "implementation" });
         return {};
       }),
     });
@@ -873,8 +876,30 @@ describe("runAutonomous", () => {
     const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
     expect(body.invocations).toHaveLength(1);
     expect(body.invocations![0].attribution.authMode).toBe(authMode);
-    // The caller's model never replaces the run's resolved model in attribution.
+    // A call with no model is attributed to the run's resolved model.
     expect(body.invocations![0].attribution.model).toBe(DEFAULT_MODEL);
+  });
+
+  it("reports bedrock auth mode for a legacy Bedrock run regardless of the OAuth token", async () => {
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    vi.stubEnv("PROVIDER", "bedrock");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription-token");
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: "caller-model", agentStage: "implementation" });
+        return {};
+      }),
+    });
+
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+
+    const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
+    expect(body.invocations).toHaveLength(1);
+    expect(body.invocations![0].attribution).toMatchObject({ provider: "bedrock", authMode: "bedrock" });
+    // A call's own model (here forwarded from the call site) is what the run charged.
+    expect(body.invocations![0].attribution.model).toBe("caller-model");
   });
 
   it("fetches planning context from the orchestrator using the progress token", async () => {
@@ -5326,7 +5351,7 @@ describe("configured (opted-in) autonomous runs", () => {
   });
 
   it("an absent snapshot preserves legacy delegation while wrapping it for recording", async () => {
-    // Bedrock does not change the required auth-mode selection: no OAuth token means api-key.
+    // A Bedrock run reports bedrock auth mode whatever token is present.
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
     const injected = makeExecutor();
     const c = capture();
@@ -5338,12 +5363,12 @@ describe("configured (opted-in) autonomous runs", () => {
     expect(c.seen.ctx!.data.agentConfig).toBeUndefined();
     expect(c.seen.ctx!.data.model).toBe("env-claude-model");
     expect(c.seen.ctx!.data.provider).toBe("bedrock");
-    // The record reports the run's resolved model, the provider, and the token-selected auth mode.
+    // The record reports the provider and bedrock auth mode; the sent model is the one charged.
     expect(collectedInvocations()).toHaveLength(1);
     expect(collectedInvocations()[0].attribution).toMatchObject({
       provider: "bedrock",
-      authMode: "anthropic-api-key",
-      model: "env-claude-model",
+      authMode: "bedrock",
+      model: "caller-model",
       stage: "implementation",
     });
 

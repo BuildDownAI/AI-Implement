@@ -404,15 +404,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
 export interface LegacyRecordingOptions {
   /**
    * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
-   * Recorded on every invocation, as the issue requires. A call site may pass its own `model`; that is
-   * forwarded to the executor unchanged but does not change what the run is attributed to.
+   * Recorded when the call supplies no `model`; a call's own non-empty `params.model` (a per-phase
+   * override such as `.ai-implement/config.yml` `models.review`) is charged instead.
    */
   model: string;
   /** The legacy subprocess's provider; defaults to `anthropic`. A legacy Bedrock run sets `bedrock`. */
   provider?: "anthropic" | "bedrock";
   /**
-   * The legacy subprocess's credential: `claude-subscription` when `CLAUDE_CODE_OAUTH_TOKEN` is set,
-   * else `anthropic-api-key`.
+   * The legacy subprocess's credential: `bedrock` for a Bedrock run, otherwise `claude-subscription`
+   * when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `anthropic-api-key`.
    */
   authMode: AccountAuthMode;
 }
@@ -428,9 +428,9 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = legacyStage(params.agentStage);
-      // Always the run's resolved model. A call site's own model is forwarded to the executor
-      // unchanged, but attribution stays on the model the run resolved.
-      const model = options.model;
+      // Charge the model the call actually sends: a per-phase override (non-empty `params.model`)
+      // wins, otherwise the run's resolved model. The same value is forwarded to the executor.
+      const model = typeof params.model === "string" && params.model.length > 0 ? params.model : options.model;
       // Sanitized here so a record only exists when the callback would accept it: an invalid
       // attribution is dropped by `postRunnerResult`, which sets `invocationsDropped`.
       const base = sanitizeAttribution({
