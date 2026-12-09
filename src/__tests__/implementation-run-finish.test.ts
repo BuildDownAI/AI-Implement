@@ -32,9 +32,11 @@ describe("finishImplementationJob", () => {
     expect(deps.finalize).toHaveBeenCalledWith({ kind: "merged", prUrl: PR }, expect.anything());
   });
 
-  it("callback success with no work on a grouping parent finalizes no_work", async () => {
-    const deps = setup(makeJob({ status: "running", groupingParent: true, prUrl: null }));
-    await finishImplementationJob(deps, "d", { kind: "run_ended" });
+  it.each(["run_ended", "deadline"] as const)("callback no_work on a grouping parent finalizes no_work after %s", async kind => {
+    const deps = setup(makeJob({ status: "completed", conclusion: "no_work", groupingParent: true, prUrl: null }));
+    await finishImplementationJob(deps, "d", { kind });
+    expect(deps.closeRow).not.toHaveBeenCalled();
+    expect(deps.remediateStuck).not.toHaveBeenCalled();
     expect(deps.finalize).toHaveBeenCalledWith({ kind: "no_work" }, expect.anything());
   });
 
@@ -125,10 +127,11 @@ describe("finishImplementationJob", () => {
     expect(deps.finalize).not.toHaveBeenCalled();
   });
 
-  it("a deadline with no callback runs the bounded stuck cleanup", async () => {
-    const deps = setup(makeJob({ status: "running" }));
+  it("a grouping parent at deadline with no callback runs the bounded stuck cleanup", async () => {
+    const deps = setup(makeJob({ status: "running", groupingParent: true }));
     await finishImplementationJob(deps, "d", { kind: "deadline" });
     expect(deps.remediateStuck).toHaveBeenCalledWith(expect.anything(), "ttl_expired");
+    expect(deps.finalize).not.toHaveBeenCalled();
     expect(deps.closeRow).not.toHaveBeenCalled();
   });
 
@@ -154,12 +157,13 @@ describe("finishImplementationJob", () => {
 });
 
 describe("never-started diagnostic", () => {
-  it("retains inferred grouping-parent no_work when the machine started", async () => {
+  it("fails an unreported grouping parent when the machine started", async () => {
     const job = makeJob({ status: "running", groupingParent: true });
     const deps = { ...setup(job), neverStarted: vi.fn(async () => false) };
     await finishImplementationJob(deps, "d", { kind: "run_ended" });
     expect(deps.neverStarted).toHaveBeenCalledExactlyOnceWith(job);
-    expect(deps.finalize).toHaveBeenCalledExactlyOnceWith({ kind: "no_work" }, job);
+    expect(deps.closeRow).toHaveBeenCalledExactlyOnceWith(job, "failed", "ended_without_callback", { skipAdmissionRelease: true });
+    expect(deps.finalize).toHaveBeenCalledExactlyOnceWith({ kind: "failed", conclusion: "ended_without_callback" }, job);
   });
 
   it.each([

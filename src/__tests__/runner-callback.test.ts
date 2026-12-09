@@ -1267,6 +1267,7 @@ describe("handleRunnerResult — implementation", () => {
       dispatchId,
       executionMode: "github-actions",
     });
+    const before = log.getJobById(jobId);
     const res = await runnerCallback.handleRunnerResult({
       authorization: `Bearer ${token}`,
       body: {
@@ -1279,7 +1280,7 @@ describe("handleRunnerResult — implementation", () => {
       resolveProvider: makeResolve(new FakeProvider({ recordCalls: true })),
     });
     expect(res.status).toBe(200);
-    expect(log.getJobById(jobId)?.conclusion).not.toBe("runner_approved");
+    expect(log.getJobById(jobId)).toEqual(before);
   });
 
   it("does NOT write runner_approved on REVIEW_UNAPPROVED coded failure", async () => {
@@ -6826,6 +6827,31 @@ describe("owned result accounting boundary", () => {
     },
   );
 
+  it("persists owned no_work before tracker completion and retains admission", async () => {
+    const dispatchId = "owned-no-work";
+    const { token } = runnerTokens.mintRunToken({ dispatchId, phase: "implementation", issueId: "i", mappingTeamKey: "ENG", ttlSeconds: 3600, secret: SECRET });
+    dispatchAdmission.acquire({ dispatchId, mappingKey: "ENG", scope: { kind: "issue", issueScope: "ENG", issueId: "i" }, kind: "implementation", backend: "github-actions", lifecycleOwner: { kind: "restate", attemptId: dispatchId }, cap: 1 });
+    log.appendLog({ issueId: "i", repo: "o/r", dispatchId, phase: "implementation", status: "running" });
+    const provider = new FakeProvider();
+    const admission = dispatchAdmission.read(dispatchId);
+    let rowAtMerge: ReturnType<typeof log.getJobByDispatchId>;
+    let admissionAtMerge: ReturnType<typeof dispatchAdmission.read>;
+    const merged = vi.spyOn(provider, "markMerged").mockImplementation(async () => {
+      rowAtMerge = log.getJobByDispatchId(dispatchId);
+      admissionAtMerge = dispatchAdmission.read(dispatchId);
+    });
+    const result = await runnerCallback.handleRunnerResult({ authorization: `Bearer ${token}`, secret: SECRET,
+      body: { phase: "implementation", outcome: "success", noWork: true, comments: [] },
+      resolveProvider: makeResolve(provider), checkImplementationAdmissionTermination: vi.fn(async () => ({ status: "accepted" as const })),
+    });
+    expect(result.status).toBe(200);
+    expect(merged).toHaveBeenCalledOnce();
+    expect(rowAtMerge!).toMatchObject({ status: "completed", conclusion: "no_work" });
+    expect(admissionAtMerge!).toEqual(admission);
+    expect(log.getJobByDispatchId(dispatchId)).toMatchObject({ status: "completed", conclusion: "no_work" });
+    expect(dispatchAdmission.read(dispatchId)).toEqual(admission);
+  });
+
   it.each(["success", "failure"] as const)("does not repeat implementation %s lifecycle work before workflow closure", async (outcome) => {
     const dispatchId = "implementation-replay";
     const { token } = runnerTokens.mintRunToken({
@@ -6846,7 +6872,8 @@ describe("owned result accounting boundary", () => {
       resolveProvider: makeResolve(provider), checkImplementationAdmissionTermination: report,
     };
     expect((await runnerCallback.handleRunnerResult(input)).status).toBe(503);
-    expect(log.getJobByDispatchId(dispatchId)?.status).toBe("running");
+    expect(log.getJobByDispatchId(dispatchId)).toMatchObject(outcome === "success"
+      ? { status: "completed", conclusion: "no_work" } : { status: "running" });
     const effects = provider.recordedCalls().length;
     expect(effects).toBeGreaterThan(0);
     expect((await runnerCallback.handleRunnerResult(input)).status).toBe(200);

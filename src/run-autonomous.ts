@@ -1459,6 +1459,29 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   };
   const ghSpawn: GhSpawn = opts.ghSpawn ?? makeDefaultGhSpawn(workspaceDir);
 
+  // Hooks inherit this through repoProcessEnv. A gap-fill checks out the head,
+  // so its target must come from the PR rather than the checkout or envelope.
+  if (!reviewOnly && !process.env.GITHUB_BASE_REF) {
+    if (!prNumber) {
+      process.env.GITHUB_BASE_REF = branch;
+    } else {
+      try {
+        const result = ghSpawn(["pr", "view", prNumber, "--repo", `${githubOwner}/${githubRepo}`,
+          "--json", "baseRefName", "--jq", ".baseRefName"]);
+        const base = result.stdout.trim();
+        if (result.exitCode !== 0 || !base ||
+            spawnSync("git", ["check-ref-format", "--branch", base], {
+              cwd: workspaceDir, stdio: "ignore",
+            }).status !== 0) {
+          throw new Error("Invalid pull request base");
+        }
+        process.env.GITHUB_BASE_REF = base;
+      } catch {
+        console.warn("Unable to read pull request base branch; leaving GITHUB_BASE_REF unset.");
+      }
+    }
+  }
+
   const devHarnessMode = isLocalDevHarness();
   const untilStep = devHarnessMode ? optionalEnv("AI_IMPLEMENT_UNTIL_STEP") ?? undefined : undefined;
   const shellMode = devHarnessMode && process.env.AI_IMPLEMENT_SHELL_MODE === "true";
