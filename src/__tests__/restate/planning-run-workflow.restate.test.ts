@@ -1,6 +1,3 @@
-import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
-import { renderPastLessons } from "../../pipeline/past-lessons.js";
-import { serviceCaller } from "../../mcp-identity.js";
 // Real Restate coverage for the PlanningRun workflow (AII-1019). Every dependency is an in-process
 // fake keyed by dispatch id; each scenario holds the workflow at a named step with `gate` and
 // `waitForStep` from harness.ts, never a sleep. Three seam sets serve the scenarios: `slow` (long
@@ -8,6 +5,9 @@ import { serviceCaller } from "../../mcp-identity.js";
 //
 // Run with `npm run test:restate`; excluded from `npm test`.
 import { randomUUID } from "node:crypto";
+import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
+import { renderPastLessons } from "../../pipeline/past-lessons.js";
+import { serviceCaller } from "../../mcp-identity.js";
 import { getDb } from "../../dedup.js";
 import { appendLog, initLogTable } from "../../log.js";
 import { toRecordedUsage } from "../../agent-usage.js";
@@ -193,7 +193,7 @@ describe("PlanningRun durable workflow", () => {
       startVariants([createPlanningRunWorkflow(makeDeps(SLOW)), orchestratorTools]),
       startVariants([createPlanningRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createPlanningRunWorkflow(makeDeps(DEADLINE))]),
-      startVariants([createPlanningRunWorkflow(makeDeps(SLOW)), tools.service]),
+      startVariants([createPlanningRunWorkflow({ ...makeDeps(SLOW), lessonsTimeoutMs: 60 * 60 * 1000 }), tools.service]),
       startVariants([createPlanningRunWorkflow({ ...makeDeps(SLOW), lessonsTimeoutMs: 100 }), timeoutTools.service]),
     ]);
   }, 180_000);

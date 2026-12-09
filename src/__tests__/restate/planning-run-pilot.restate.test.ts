@@ -1,4 +1,3 @@
-import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 // Production-composition proof for the `PlanningRun` workflow (AII-1020), against real Restate and the
 // *production* composer `createProductionPlanningRunServices` (src/restate/planning-run-production.ts).
 // Real: the composer and its deps, the `PlanningRun` workflow, the ingress client and termination hook of
@@ -17,6 +16,7 @@ import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 // the tick, confirm and deadline intervals. Each scenario holds the workflow with `gate` and `waitForStep`.
 //
 // Run with `npm run test:restate`; excluded from `npm test`.
+import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 import type { RestateEnvironment } from "./harness.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
