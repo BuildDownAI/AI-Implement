@@ -12,6 +12,7 @@ import { AB_TEST_STAGE_NAMES, STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
+import { applyCreationSettings } from "../creation-settings.js";
 import { modelPrices } from "./model-prices.js";
 // The tools service skeleton (AII-710): a tool() wrapper that attaches a zod input
 // schema, the fixed ToolResponse output shape, and the "mcp.type"/"mcp.role"/"mcp.operation" metadata
@@ -1994,6 +1995,41 @@ export const setProjectAgentModeTool = tool(
   },
 );
 
+const CREATION_SETTING_NAME = /^[a-zA-Z][a-zA-Z0-9]{0,63}$/;
+const CREATION_SETTINGS_MAX_NAMES = 32;
+const CREATION_SETTING_VALUE_MAX = 64;
+
+export const ApplyCreationSettingsArgsSchema = z.object({
+  settings: z.record(
+    z.string().regex(CREATION_SETTING_NAME),
+    z.string().min(1).max(CREATION_SETTING_VALUE_MAX),
+  ).meta({ minProperties: 1, maxProperties: CREATION_SETTINGS_MAX_NAMES }).refine(
+    (settings) => {
+      const count = Object.keys(settings).length;
+      return count >= 1 && count <= CREATION_SETTINGS_MAX_NAMES;
+    },
+    `settings must hold between 1 and ${CREATION_SETTINGS_MAX_NAMES} names`,
+  ),
+}).strict();
+
+export const applyCreationSettingsTool = tool(
+  {
+    description: "Applies creation settings the control plane sends when it creates an orchestrator or an admin presses Apply. Returns one result per sent setting name; an unknown name or bad value is unsupported for that name only. Idempotent: a repeated call reports unchanged where the first applied. Refusals are per name, never for the whole call.",
+    input: ApplyCreationSettingsArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+    auditDetail: (input) => `names=${Object.keys(input.args.settings).join(",")}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const results = await ctx.run("apply-creation-settings", () =>
+      applyCreationSettings(input.args.settings),
+    { maxRetryAttempts: 1 });
+    return { content: [{ type: "text", text: JSON.stringify({ results }) }] };
+  },
+);
+
 export const SetProjectExecutionModeArgsSchema = z.object({
   teamKey: z.string(),
   mode: z.enum(["fly-machines", "github-actions"]),
@@ -2405,6 +2441,7 @@ export const orchestratorTools = restate.service({
     get_project_stage_settings: getProjectStageSettingsTool,
     set_project_stage: setProjectStageTool,
     set_project_agent_mode: setProjectAgentModeTool,
+    apply_creation_settings: applyCreationSettingsTool,
     set_project_execution_mode: setProjectExecutionModeTool,
     trigger_workflow_sync: triggerWorkflowSyncTool,
     clear_dispatch_dedup: clearDispatchDedupTool,
