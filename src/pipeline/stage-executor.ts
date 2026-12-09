@@ -404,15 +404,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
 export interface LegacyRecordingOptions {
   /**
    * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
-   * Used when the call leaves `InvokeParams.model` empty; a per-phase model (repo config's
-   * `models.implement`/`models.review`) arrives on the params and is the model actually sent.
+   * Recorded on every invocation, as the issue requires. A call site may pass its own `model`; that is
+   * forwarded to the executor unchanged but does not change what the run is attributed to.
    */
   model: string;
   /** The legacy subprocess's provider; defaults to `anthropic`. A legacy Bedrock run sets `bedrock`. */
   provider?: "anthropic" | "bedrock";
   /**
    * The legacy subprocess's credential: `claude-subscription` when `CLAUDE_CODE_OAUTH_TOKEN` is set,
-   * `bedrock` for a Bedrock run, else `anthropic-api-key`.
+   * else `anthropic-api-key`.
    */
   authMode: AccountAuthMode;
 }
@@ -428,10 +428,9 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = legacyStage(params.agentStage);
-      // A call site that overrides the model for its phase (repo config's `models.implement` /
-      // `models.review`) sends that model for real; record it, not the run-scoped default. An
-      // absent or empty value falls back to the resolved run model.
-      const model = params.model || options.model;
+      // Always the run's resolved model. A call site's own model is forwarded to the executor
+      // unchanged, but attribution stays on the model the run resolved.
+      const model = options.model;
       // Sanitized here so a record only exists when the callback would accept it: an invalid
       // attribution is dropped by `postRunnerResult`, which sets `invocationsDropped`.
       const base = sanitizeAttribution({

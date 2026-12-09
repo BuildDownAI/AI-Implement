@@ -1253,8 +1253,7 @@ function legacyRecordingProvider(provider: string | undefined): "anthropic" | "b
 }
 
 /** The credential a legacy run's model subprocess uses, reported on its invocation records. */
-function legacyRecordingAuthMode(provider: "anthropic" | "bedrock", env: NodeJS.ProcessEnv = process.env): "claude-subscription" | "anthropic-api-key" | "bedrock" {
-  if (provider === "bedrock") return "bedrock";
+function legacyRecordingAuthMode(env: NodeJS.ProcessEnv = process.env): "claude-subscription" | "anthropic-api-key" {
   return env.CLAUDE_CODE_OAUTH_TOKEN ? "claude-subscription" : "anthropic-api-key";
 }
 
@@ -1380,7 +1379,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel, activityReporting: activityReportingConfig })
     : createLegacyRecordingExecutor(
         opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig),
-        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(recordingProvider) },
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode() },
       );
   const orchestratorUrl = process.env.ORCHESTRATOR_URL;
   const nonce = process.env.MACHINE_NONCE ?? "";
@@ -2069,7 +2068,7 @@ export async function runAutonomousLocally(
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel: "summary" })
     : createLegacyRecordingExecutor(
         opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, "summary"),
-        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(recordingProvider) },
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode() },
       );
   const reporter = opts.reporter ?? new NoopStepReporter();
 

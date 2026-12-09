@@ -873,6 +873,8 @@ describe("runAutonomous", () => {
     const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
     expect(body.invocations).toHaveLength(1);
     expect(body.invocations![0].attribution.authMode).toBe(authMode);
+    // The caller's model never replaces the run's resolved model in attribution.
+    expect(body.invocations![0].attribution.model).toBe(DEFAULT_MODEL);
   });
 
   it("fetches planning context from the orchestrator using the progress token", async () => {
@@ -5324,6 +5326,8 @@ describe("configured (opted-in) autonomous runs", () => {
   });
 
   it("an absent snapshot preserves legacy delegation while wrapping it for recording", async () => {
+    // Bedrock does not change the required auth-mode selection: no OAuth token means api-key.
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
     const injected = makeExecutor();
     const c = capture();
     await runAutonomous({ workspaceDir, ...c, reporter: new NoopStepReporter(), llmExecutor: injected });
@@ -5334,12 +5338,12 @@ describe("configured (opted-in) autonomous runs", () => {
     expect(c.seen.ctx!.data.agentConfig).toBeUndefined();
     expect(c.seen.ctx!.data.model).toBe("env-claude-model");
     expect(c.seen.ctx!.data.provider).toBe("bedrock");
-    // The record reports the provider and credential the legacy subprocess actually used.
+    // The record reports the run's resolved model, the provider, and the token-selected auth mode.
     expect(collectedInvocations()).toHaveLength(1);
     expect(collectedInvocations()[0].attribution).toMatchObject({
       provider: "bedrock",
-      authMode: "bedrock",
-      model: "caller-model",
+      authMode: "anthropic-api-key",
+      model: "env-claude-model",
       stage: "implementation",
     });
 
