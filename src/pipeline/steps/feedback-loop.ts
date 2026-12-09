@@ -12,9 +12,7 @@ import { normalizeRetryPolicy } from "../retry-backoff.js";
 import { writeCycleSummary } from "../cycle-summary.js";
 import { runFeedbackLoop, splitPlanningContext, type FeedbackLoopOutputs, type PassStat, type TerminationReason } from "../feedback-loop-core.js";
 import { DEFAULT_MODEL } from "../default-model.js";
-import { hookOutputTail, runHookScript } from "./hooks.js";
-import { neutralizeFences } from "../../completion-classification.js";
-import { restoreWorkspace, snapshotWorkspace } from "../workspace-guard.js";
+import { runVerifyHook } from "./verify-hook.js";
 
 const DEFAULT_MAX_ITERATIONS = 3;
 
@@ -470,38 +468,18 @@ export const feedbackLoopStep: StepModule<FeedbackLoopInputs, FeedbackLoopOutput
         warn: (message) => console.warn(message),
         ...(verifyScriptPath
           ? {
-              runVerifyHook: async () => {
-                const hookStarted = Date.now();
-                let exitCode: number;
-                let hookOutput: string;
-                let hookSecrets: string[] | undefined;
-                // The hook runs before push, which stages with `git add -A`: whatever it changes in
-                // the tree would ship. Snapshot first and restore after, pass or fail.
-                const workspaceSnapshot = snapshotWorkspace(workspaceDir);
-                let guarded = workspaceSnapshot !== null;
-                try {
-                  const result = await runHookScript("verify", verifyScriptPath, workspaceDir);
-                  exitCode = result.exitCode;
-                  hookOutput = result.output;
-                  hookSecrets = result.secrets;
-                } catch (err) {
-                  // A missing script or spawn failure is a hook failure the agent can act on, not a crash.
-                  exitCode = 1;
-                  hookOutput = String(err instanceof Error ? err.message : err);
-                } finally {
-                  if (!restoreWorkspace(workspaceSnapshot)) guarded = false;
-                }
-                return {
-                  exitCode,
-                  output: neutralizeFences(hookOutputTail(hookOutput, hookSecrets)),
-                  guarded,
-                  durationMs: Date.now() - hookStarted,
-                };
-              },
+              runVerifyHook: () => runVerifyHook(verifyScriptPath, workspaceDir),
             }
           : {}),
       },
     );
+    if (verifyScriptPath !== undefined && inputs.installFailed === true && result.approved) {
+      result.approved = false;
+      result.terminationReason = "verify_failed";
+      result.finalFeedback = `The verify hook did not run because the dependency install failed.
+
+${inputs.installError ?? "No install error was reported."}`;
+    }
     const feedback = result.finalFeedback;
 
     if (feedback) {

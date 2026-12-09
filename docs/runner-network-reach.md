@@ -25,6 +25,11 @@ port on the host loopback only (`-p 127.0.0.1::9080`; Docker picks the host port
 Restate server calls the runner there, signed; the runner refuses unsigned calls. Outside serve
 mode the container publishes no port.
 
+Local Docker sets no `FLY_PRIVATE_IP` (that variable exists only in a Fly machine), so the
+runner keeps binding `::` here and the published port is unchanged. A test inside a local
+container therefore still conflicts with the runner when it binds port 9080; that limitation
+stays on this backend.
+
 The listener and signature check are supplied by AII-2034; this issue only adds the launch
 plumbing that publishes the port and passes the identity key. `--add-host` gives the container a
 hostname for the host gateway; it does not by itself make a loopback-bound host listener
@@ -43,6 +48,17 @@ Restate server 1.7 cannot register a bracketed IPv6 address: its admin returns
 the same machine using the Fly hostname. After a hard stop of the machine, the caller
 received its terminal failure in about 10 seconds; this is a probe observation, not a
 runtime guarantee.
+
+On Fly the runner binds the machine's private IPv6 address, not `::`
+(`resolveRunnerServiceHost`, `src/runner-service.ts`). Fly sets `FLY_PRIVATE_IP` in every
+machine, and `session/entrypoint.sh` starts the runner with `su -p`, which keeps it; the
+value is read when the server starts. The port stays 9080, so the orchestrator's
+`http://<machineId>.vm.<appName>.internal:9080` dial reaches that same private address with no
+change on the orchestrator side, and an older image (bound to `::`) and a newer image work
+together on that address. Because the runner no longer owns the wildcard, a project's tests
+can bind `127.0.0.1:9080` (and likewise `0.0.0.0` or `::1`). The limit: a test that binds
+`::` on port 9080 still fails on Fly, because the wildcard overlaps the runner's address
+listener. The `listening on` and `failed to listen on` lines name the host that was used.
 
 For new pairs, a new orchestrator and its sessions app share their own Fly network
 ([AII-2056](https://linear.app/eudoxus/issue/AII-2056/plan-a-new-orchestrator-and-its-fly-runners-share-their-own-private)).

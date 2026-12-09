@@ -217,9 +217,21 @@ describe("feedbackLoopStep — verify hook", () => {
     expect(readCycleSummaries(inp.workspaceDir)[0]?.verifyHook).toBeUndefined();
   });
 
-  it("installFailed: the hook does not run", async () => {
-    const out = await feedbackLoopStep.run(ctx, inputs({ installFailed: true }), reporter);
+  it("installFailed without a hook retains approval", async () => {
+    const out = await feedbackLoopStep.run(ctx, inputs({ installFailed: true, verifyScriptPath: undefined }), reporter);
     expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+    expect(mockHook).not.toHaveBeenCalled();
+  });
+
+  it("installFailed: the hook does not run", async () => {
+    const out = await feedbackLoopStep.run(ctx, inputs({ installFailed: true, installError: "dependency conflict" }), reporter);
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("verify_failed");
+    expect(out.finalFeedback).toContain("did not run because the dependency install failed");
+    expect(out.finalFeedback).toContain("dependency conflict");
+    expect(mockImplement).toHaveBeenCalledTimes(1);
+    expect(out.iterations).toBe(1);
     expect(mockHook).not.toHaveBeenCalled();
   });
 });

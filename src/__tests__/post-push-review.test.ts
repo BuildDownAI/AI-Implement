@@ -1,3 +1,4 @@
+import * as hookScripts from "../pipeline/steps/hooks.js";
 import { IMPLEMENT_CONTINUATION_NOTE } from "../pipeline/feedback-loop-core.js";
 import pr1546 from "./fixtures/claude-review-pr-1546.json";
 import pr1541 from "./fixtures/claude-review-pr-1541.json";
@@ -8480,5 +8481,106 @@ describe("post-push-review does not re-read its own inline finding as external (
     expect(publicationFetch.calls[0] && JSON.parse(publicationFetch.calls[0].body).comments).toHaveLength(1);
     expect(statusComments.join("\n")).not.toContain("Unresolved external review findings");
     expect(statusComments.join("\n")).toContain("Ready to merge");
+  });
+});
+
+describe("verify hook before post-push fixes", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  it.each(["absent", "unchanged", "passes", "fails", "missing", "refresh-fails"] as const)("handles %s", async (mode) => {
+    const events: string[] = [];
+    const hookSpy = vi.spyOn(hookScripts, "runHookScript");
+    const realGit = (args: string[]) => {
+      const r = spawnSync("git", args, { cwd: workspaceDir, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(r.stderr);
+      return { stdout: r.stdout, exitCode: 0 };
+    };
+    realGit(["init", "-q"]);
+    realGit(["config", "user.name", "Test"]);
+    realGit(["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(workspaceDir, "code.ts"), "before");
+    const failing = mode === "fails" || mode === "refresh-fails";
+    vi.stubEnv("AI_IMPLEMENT_FORWARDED_SECRETS", "DB_PASS");
+    vi.stubEnv("DB_PASS", "forwarded-secret-value");
+    fs.writeFileSync(path.join(workspaceDir, "verify.sh"), [
+      'echo ran > hook-ran',
+      'echo hook-edit > code.ts',
+      'git add code.ts',
+      'mkdir -p ai-output',
+      'echo scratch > ai-output/hook.txt',
+      'git add -f ai-output/hook.txt',
+      'printf "%s\\n" "$DB_PASS"',
+      `printf '%1500s\\n' padding`,
+      'echo DISTINCTIVE_OUTPUT_TAIL',
+      `exit ${failing ? 7 : 0}`,
+    ].join("\n"));
+    realGit(["add", "-A"]);
+    realGit(["commit", "-qm", "base"]);
+    prepareScratchExclusion(workspaceDir);
+    const gitSpawn = vi.fn((args: string[]) => {
+      events.push(args.join(" "));
+      if (args[0] === "push") return { stdout: "", exitCode: 0 };
+      return realGit(args);
+    });
+    const comments: string[] = [];
+    const ghSpawn = (args: string[]) => {
+      if (args[0] === "pr" && args[1] === "comment") comments.push(args[args.indexOf("--body") + 1]!);
+      return { stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 };
+    };
+    let fixCalls = 0;
+    const invoke: LLMExecutor["invoke"] = vi.fn(async (prompt) => {
+      if (prompt.prompt.startsWith("You are fixing reviewer feedback")) {
+        fixCalls++;
+        if (mode !== "unchanged") fs.writeFileSync(path.join(workspaceDir, "code.ts"), "agent-fix");
+      }
+      return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "bug" }], summary: "fix", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected diff." }] });
+    });
+    const refreshCredentials = vi.fn(async () => {
+      events.push("refresh");
+      if (mode !== "absent") expect(hookSpy).toHaveBeenCalledTimes(1);
+      // The workspace restoration proves the hook has ended before refresh.
+      expect(fs.readFileSync(path.join(workspaceDir, "code.ts"), "utf8")).toBe("agent-fix");
+      if (mode === "refresh-fails") throw new Error("refresh unavailable");
+    });
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [], gitSpawn, ghSpawn,
+      verifyScriptPath: mode === "absent" ? undefined : mode === "missing" ? "missing.sh" : "verify.sh",
+      refreshCredentials,
+    }, { report: async () => undefined });
+    const commands = gitSpawn.mock.calls.map(([args]) => args[0]);
+    if (failing || mode === "missing") {
+      expect(out).toMatchObject({ approved: false, terminationReason: "fix_failed", forcePushedRevisions: 0 });
+      expect(commands).not.toContain("commit");
+      expect(commands).not.toContain("push");
+      expect(fixCalls).toBe(1);
+      expect(refreshCredentials).toHaveBeenCalledTimes(1);
+      const failure = comments.find(c => c.includes("fix-failed"))!;
+      expect(failure).toContain(`exit code ${mode === "missing" ? 1 : 7}`);
+      if (failing) {
+        expect(failure).toContain("DISTINCTIVE_OUTPUT_TAIL");
+        expect(failure).toContain("***");
+        expect(failure).not.toContain("forwarded-secret-value");
+      } else expect(failure).toContain("hook script not found");
+    } else if (mode === "unchanged") {
+      expect(out.terminationReason).toBe("no_changes");
+      expect(refreshCredentials).not.toHaveBeenCalled();
+      expect(commands).not.toContain("commit");
+      expect(commands).not.toContain("push");
+      expect(hookSpy).not.toHaveBeenCalled();
+    } else {
+      expect(commands).toContain("commit");
+      expect(commands).toContain("push");
+      expect(realGit(["show", "HEAD:code.ts"]).stdout).toBe("agent-fix");
+      expect(realGit(["ls-tree", "-r", "--name-only", "HEAD"]).stdout).not.toContain("ai-output/");
+      if (mode === "passes") {
+        expect(events.indexOf("refresh")).toBeLessThan(events.findIndex(e => e.startsWith("commit ")));
+        expect(events.filter(e => e === "add -A")).toHaveLength(2);
+        expect(events.filter(e => e.startsWith("rm "))).toHaveLength(2);
+      } else {
+        expect(events.filter(e => e === "add -A")).toHaveLength(1);
+        expect(refreshCredentials).toHaveBeenCalledTimes(1);
+        expect(hookSpy).not.toHaveBeenCalled();
+      }
+    }
   });
 });

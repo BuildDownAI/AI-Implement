@@ -12,6 +12,17 @@ Owner recovery for Fly and local Docker serve runs removes the machine or contai
 
 Session configs omit `services` in both modes, keeping port 9080 off the public Fly proxy. `getMachineRunnerAddress` reads the machine through the Machines API and returns `http://<machineId>.vm.<appName>.internal:9080`, or `null` while no private address is assigned. The Fly hostname is required because Restate server 1.7 cannot register a bracketed IPv6 address. API errors propagate; an address does not establish service readiness.
 
+On Fly the runner service binds the machine's private IPv6 address, not `::`
+(`resolveRunnerServiceHost`, `src/runner-service.ts`). Fly sets `FLY_PRIVATE_IP` in every
+machine and `session/entrypoint.sh` starts the runner with `su -p`, which keeps it; the value
+is read when the server starts and used for the bind and both the `listening on` and
+`failed to listen on` lines. The port stays 9080, so the `.internal:9080` address above needs
+no orchestrator change and old and new images interoperate. Local Docker sets no
+`FLY_PRIVATE_IP`, so it keeps binding `::` and its published port. Binding the private
+address leaves `127.0.0.1:9080` free for a project's tests (as do `0.0.0.0` and `::1`); a test
+that binds `::` on 9080 still fails on Fly, because the wildcard overlaps the runner's
+address listener.
+
 The runner service and the implementation agent run as the same user, so the agent
 and tests it starts can signal the runner service. Production listens on port 9080;
 repository process-entry tests use an ephemeral port and never probe the live runner.

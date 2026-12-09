@@ -1,3 +1,4 @@
+import { runVerifyHook } from "./verify-hook.js";
 import { IMPLEMENT_CONTINUATION_NOTE } from "../feedback-loop-core.js";
 import { MAX_PUBLICATION_BYTES, MAX_PUBLICATION_COMMENTS } from "../review-publication-limits.js";
 import { buildInlineReviewComments, inlineCommentBody } from "../review-inline-comments.js";
@@ -52,6 +53,8 @@ import { reasonCodeTag, terminationReasonSentence } from "../../run-autopsy.js";
 interface PostPushReviewInputs extends Record<string, unknown> {
   prNumber: string;
   workspaceDir: string;
+  /** Project verify hook, run before committing a changed fix pass. */
+  verifyScriptPath?: string;
   model?: string;
   maxIterations?: number;
   reviewProviders?: string[];
@@ -2938,6 +2941,44 @@ ${externalFindingsFixBlock}
           usage: sumUsage(fixResult.telemetry),
         });
         break;
+      }
+
+      if (inputs.verifyScriptPath) {
+        const verification = await runVerifyHook(inputs.verifyScriptPath, inputs.workspaceDir);
+        try {
+          await refreshCredentialsBeforePush(context, inputs);
+        } catch (err) {
+          if (verification.exitCode === 0) throw err;
+          console.warn("[post-push-review] Credential refresh after failed verify hook failed; attempting the PR comment.");
+        }
+        if (verification.exitCode !== 0) {
+          approved = false;
+          terminationReason = "fix_failed";
+          const failure = `Verify hook failed (exit code ${verification.exitCode}).\n\n${verification.output}`;
+          writeCycleSummary(inputs.workspaceDir, {
+            id: `post-push-review.fix-${iteration}`,
+            stage: "post-push-review-fix",
+            cycle: iteration,
+            inputCommit: fixCycleInputCommit,
+            outputCommit: null,
+            outputCommitStatus: "not_applicable",
+            dispositions: [],
+            tests: inferTestResults([failure]),
+            verdict: { approved: false, reason: "fix_failed", summary: failure },
+            usage: sumUsage(fixResult.telemetry),
+          });
+          const marker = `<!-- ai-implement post-push iter=${iteration} fix-failed -->`;
+          postPrComment(
+            ghSpawn, prNumber,
+            `${marker}\n⚠️ Fix pass ${fixPassLabel(iteration, maxIterations)} could not complete.\n\n${failure}\n\nNo automated fix was pushed in this pass.${rejectedCommentBlock()}\n\n**Merge readiness:** Not ready to merge.`,
+            marker,
+          );
+          feedback = failure;
+          break;
+        }
+        const restage = gitSpawn(["add", "-A"]);
+        if (restage.exitCode !== 0) throw new Error(`git add failed: ${resultMessage(restage)}`);
+        removeScratchFromIndex(inputs.workspaceDir, gitSpawn);
       }
 
       const commit = gitSpawn(["commit", "-m", `fix: address review feedback (iter ${iteration})`]);
