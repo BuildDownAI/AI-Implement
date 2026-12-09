@@ -1,3 +1,4 @@
+import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 // Production-composition proof for the `PlanningRun` workflow (AII-1020), against real Restate and the
 // *production* composer `createProductionPlanningRunServices` (src/restate/planning-run-production.ts).
 // Real: the composer and its deps, the `PlanningRun` workflow, the ingress client and termination hook of
@@ -373,9 +374,9 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       afterReserve: async () => { if (reserveGate) await reserveGate.wait(); },
     });
     sim.timing = SLOW;
-    environments = await startVariants(compose().services);
+    environments = await startVariants([...compose().services, createFakeOrchestratorTools().service]);
     sim.timing = DEADLINE;
-    deadlineEnvironments = await startVariants(compose().services);
+    deadlineEnvironments = await startVariants([...compose().services, createFakeOrchestratorTools().service]);
   }, 60_000);
 
   afterAll(async () => {

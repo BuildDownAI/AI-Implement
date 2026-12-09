@@ -179,7 +179,7 @@ export interface RunConfigV1 {
   profiles?: string[];
   /** Issue assignee display name (Jira), used to attribute the opened PR's title. */
   assigneeName?: string;
-  planningContext?: { parent?: string; siblings?: string; dependencies?: string };
+  planningContext?: { parent?: string; siblings?: string; dependencies?: string; pastLessons?: string };
   /** True when this dispatch is a grouping parent's own closing-work run. The runner uses
    *  this to finalize cleanly when the agent produces no changes (Case B). */
   groupingParent?: boolean;
@@ -607,7 +607,7 @@ export interface RunConfigBuildInput {
   prNumber?: string;
   /** Operator instruction forwarded from an /ai-implement PR comment. */
   commentInstruction?: string;
-  planningContext?: { parent?: string; siblings?: string; dependencies?: string };
+  planningContext?: { parent?: string; siblings?: string; dependencies?: string; pastLessons?: string };
   groupingParent?: boolean;
   /** Required (nullable), as in EnvelopeDispatchOpts: every caller states its intent. */
   retryPolicy: RetryPolicy | null;

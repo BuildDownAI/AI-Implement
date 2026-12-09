@@ -119,7 +119,7 @@ interface RunConfigV1 {
   sensitiveFiles?: { add?: string[]; allow?: string[] };
   profiles?: string[];
   assigneeName?: string;
-  planningContext?: { parent?: string; siblings?: string; dependencies?: string };
+  planningContext?: { parent?: string; siblings?: string; dependencies?: string; pastLessons?: string };
   groupingParent?: boolean;
   dependencyTokenScope?: "installation";
   referenceRepos?: Array<{ repo: string; path: string; ref?: string }>;
@@ -162,7 +162,7 @@ Field notes:
 | `sensitiveFiles.allow` | Glob patterns that override the blocklist; allow wins over both built-in and add patterns |
 | `profiles` | Jira AI-Implement Profiles field values (comma-split strings) |
 | `assigneeName` | Jira issue assignee display name; absent for Linear or unassigned Jira issues. `push.ts` appends it as `(Name)` to the opened PR's title. Fly/local mirror it as `AI_IMPLEMENT_ASSIGNEE_NAME`. Envelope-only — unlike `profiles`, `assignee` was never a legacy workflow_dispatch input, so it is not forwarded on the legacy GHA contract. |
-| `planningContext` | Populated for child issues in a feature tree; carries parent and sibling summaries |
+| `planningContext` | Optional parent, sibling and dependency summaries; `pastLessons?: string` carries the guarded lessons and planning guidance fetched by `PlanningRun` for Fly/local Docker, appended after reference repositories |
 | `groupingParent` | True when this dispatch is a grouping parent's own closing-work run |
 | `dependencyTokenScope` | `"installation"` enables the dependency token step in the runner; absent or null disables it. The runner fetches a read-only token covering all App-installation repos and injects it as a git credential helper and `COMPOSER_AUTH`. Requires a publicly reachable orchestrator (`RUNNER_CALLBACK_BASE_URL` + `RUNNER_TOKEN_SECRET`). |
 | `referenceRepos` | Repositories to clone read-only into the workspace before the implement loop, or, on a planning dispatch, before the planning executor starts. Each entry carries `repo` (normalized `https://github.com/owner/repo`), `path` (workspace-relative directory), and an optional `ref` (branch, tag, or commit hash; absent means the default branch). **Absent on kg-refresh dispatches** — the kg-refresh pipeline clones a knowledge-graph source repository as its workspace and has no pipeline step that would consume reference repos. Envelope-only: no dispatch input and no environment variable carry this field, so a target repo on the legacy workflow contract does not receive it. |

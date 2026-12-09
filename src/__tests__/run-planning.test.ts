@@ -1286,6 +1286,19 @@ describe("planning reference repositories", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([false, true])("appends lessons after reference repositories (PLANNING.md: %s)", async (custom) => {
+    if (custom) writeFileSync(join(ws, "PLANNING.md"), "Plan ${ISSUE_IDENTIFIER}");
+    const fetchImpl = fakeFetch({ "POST /runner/result": resultAccepted }).fetch;
+    for (const pastLessons of [undefined, "", "  ", "<past_lessons>lesson</past_lessons>"]) {
+      vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos, planningContext: { pastLessons } }));
+      await runPlanning({ workspaceDir: ws, executor, fetchImpl });
+    }
+    expect(prompts[1]).toBe(prompts[0]);
+    expect(prompts[2]).toBe(prompts[0]);
+    expect(prompts[3]).toBe(prompts[0] + "\n\n<past_lessons>lesson</past_lessons>");
+    expect(prompts[0]).toContain("## Reference Repositories");
+  });
+
   it("runPlanning clones the envelope's repositories before the executor, and appends planning's section to the prompt", async () => {
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
     const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });

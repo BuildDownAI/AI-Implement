@@ -180,7 +180,7 @@ import { findKgMapping, createKgFindRunByTitle, createProductionKgRefreshService
 import { createKgRepo } from "./restate/kg-repo.js";
 import { IMPLEMENTATION_CONTEXT_BASE_BRANCH_KEY, IMPLEMENTATION_CONTEXT_BASE_BRANCH_FIELD_VALUE_KEY, IMPLEMENTATION_CONTEXT_RUNNER_MODE_KEY, IMPLEMENTATION_CONTEXT_GROUPING_PARENT_KEY, IMPLEMENTATION_CONTEXT_ISSUE_MODELS_KEY, createProductionImplementationRunServices } from "./restate/implementation-run-production.js";
 import { createImplementationAdmissionTerminationHook, createImplementationRunIngressClient } from "./restate/implementation-run-client.js";
-import { createProductionPlanningRunServices, PLANNING_CONTEXT_BRANCH_KEY, PLANNING_CONTEXT_FIELD_VALUE_KEY } from "./restate/planning-run-production.js";
+import { createProductionPlanningRunServices, PLANNING_CONTEXT_ISSUE_TITLE_KEY, PLANNING_CONTEXT_BRANCH_KEY, PLANNING_CONTEXT_FIELD_VALUE_KEY } from "./restate/planning-run-production.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "./restate/planning-run-client.js";
 import { setKgRefreshToolDeps, setKgGraphSourceToolDeps, STARDOG_TEST_PAUSE_MS, type KgGraphSourceToolDeps } from "./restate/tools.js";
 import { setGithubWebhookToolDeps } from "./restate/tools.js";
@@ -1685,6 +1685,7 @@ export async function dispatchPlanning(
   });
   if (!decision.ok) return;
   const planningContext: Record<string, string> = { [PLANNING_CONTEXT_BRANCH_KEY]: resolvedPlanningBranch };
+  if (backend !== "github-actions") planningContext[PLANNING_CONTEXT_ISSUE_TITLE_KEY] = issue.title;
   if (planningFieldValue) planningContext[PLANNING_CONTEXT_FIELD_VALUE_KEY] = planningFieldValue;
   const submitted = await createPlanningRunIngressClient().submit(dispatchId, {
     dispatchId,

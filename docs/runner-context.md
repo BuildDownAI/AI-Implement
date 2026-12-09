@@ -42,7 +42,7 @@ Each setting below is documented in the same shape — what it gives a run, the 
 
 Gap-analysis shares the implementation entry module — it is an implementation run with `prNumber` set — so the two columns will agree for any setting added here.
 
-**Planning installs skills and clones reference repositories, and applies nothing else on this page.** `run-planning.js` invokes the agent directly and runs no pipeline, so both planning entry points do those two steps' work themselves before the planning executor starts, through the functions the steps wrap (`installSkills`, `cloneReferenceRepos`). Dependency token scope is guarded out of the planning envelope at dispatch, since planning installs no dependencies. Planning may load these trusted project skills: Claude planning cannot discover user skills (`--setting-sources ""` loads nothing from `~/.claude`), so `setupPlanningWritePolicy` copies the skills the run just installed into a generated plugin in its trusted temp directory (`skills/` only, so no hooks, agents, commands, settings or MCP; symlinks excluded, and a skill whose `SKILL.md` front matter declares `hooks:` is left out because the CLI runs those hooks as commands outside the tool whitelist; removed at cleanup) and passes it with `--plugin-dir`. `Skill` joins the `--tools` whitelist only when that plugin has at least one skill, and `--disable-slash-commands` is never passed (AII-1169). The Codex planning view receives the skill files in its `HOME` (AII-1163), with shell, unified exec, multi-agent, web search and writes still disabled by argv. It reads a reference checkout through its host tools (`repo_read` and `repo_search`, `src/pipeline/codex-planning-adapter.ts`), which root at the workspace the clone lands in. Everything else stays denied for Claude planning: `Bash`, `Edit`, `NotebookEdit`, `Task`, `Agent` and `mcp__*`, and `Write` is limited to `ai-output/comments/` by the write guard. A skill's `allowed-tools` front matter cannot widen that set. Review and post-mortem sessions still deny `Skill`.
+**Planning installs skills, clones reference repositories, and receives past lessons through its envelope.** `run-planning.js` invokes the agent directly and runs no pipeline, so both planning entry points do those two steps' work themselves before the planning executor starts, through the functions the steps wrap (`installSkills`, `cloneReferenceRepos`). Dependency token scope is guarded out of the planning envelope at dispatch, since planning installs no dependencies. Planning may load these trusted project skills: Claude planning cannot discover user skills (`--setting-sources ""` loads nothing from `~/.claude`), so `setupPlanningWritePolicy` copies the skills the run just installed into a generated plugin in its trusted temp directory (`skills/` only, so no hooks, agents, commands, settings or MCP; symlinks excluded, and a skill whose `SKILL.md` front matter declares `hooks:` is left out because the CLI runs those hooks as commands outside the tool whitelist; removed at cleanup) and passes it with `--plugin-dir`. `Skill` joins the `--tools` whitelist only when that plugin has at least one skill, and `--disable-slash-commands` is never passed (AII-1169). The Codex planning view receives the skill files in its `HOME` (AII-1163), with shell, unified exec, multi-agent, web search and writes still disabled by argv. It reads a reference checkout through its host tools (`repo_read` and `repo_search`, `src/pipeline/codex-planning-adapter.ts`), which root at the workspace the clone lands in. Everything else stays denied for Claude planning: `Bash`, `Edit`, `NotebookEdit`, `Task`, `Agent` and `mcp__*`, and `Write` is limited to `ai-output/comments/` by the write guard. A skill's `allowed-tools` front matter cannot widen that set. Review and post-mortem sessions still deny `Skill`.
 
 **kg-refresh runs its own pipeline** (`pipelines/kg-refresh.yml`), which includes `dependency-auth` but neither `install-skills` nor `reference-repos`. Reference repositories are additionally guarded out of its envelope, so that phase never receives the field at all. Its dependency token is not optional in the way the table suggests: a later step depends on it, and `docs/issueless-runs.md` §5 covers that rail.
 
@@ -168,6 +168,8 @@ A missing repository never fails the run or changes its classification. That is 
 
 **The source.** The runner reads `structuredContent` and does not parse tool text. A serve-mode runner makes one `kg_hybrid_search` call with the fixed text `build-down learnings ` followed by the issue title through its own Restate service's tool request, before any repository hook runs. The runner service forwards the call to the orchestrator's tool handler; the runner itself holds no knowledge-graph credential. Learnings rows have that text in their titles, and the search has no type argument. The query uses `limit: 30` because the answer mixes `Issue`, `Decision` and `Learning` rows, and only `Learning` rows are kept.
 
+**Planning path.** For Fly and local Docker, `PlanningRun` searches on the orchestrator as `serviceCaller()` after reservation and before dispatch time, with a 20-second timeout. The submitter supplies `planningContext.issueTitle`; without that key the workflow makes no call, preserving older journals. It uses the same query and renderer as implementation. A successful block plus planning guidance travels as `planningContext.pastLessons` in the container run config. The runner appends it after reference repositories, including with a `PLANNING.md` body. The guidance asks the planner to use lessons to find risks and existing code, avoid adding acceptance criteria solely from lessons, and name the lessons used. Error answers, killed calls and timeouts yield no lessons; workflow cancellation releases the reservation without launching. GitHub Actions planning receives no lessons.
+
 **The block.** The helper in `src/pipeline/past-lessons.ts` renders at most five whole entries, one per learning, joined by one empty line:
 
 ```text
@@ -182,16 +184,18 @@ Source: <iri>
 
 Each entry is exactly three lines. Line breaks inside a title, IRI or snippet become spaces. Each tag whose name starts with `past_lessons` is replaced in those fields, and the replacement runs until no such tag remains, so a tracker comment cannot close the block. The joined entries stop before the one that would pass 6,000 characters; the block ends at `</past_lessons>` with no trailing line break.
 
-The runner drops a `Learning` row when its title starts with the issue identifier and a space, because that row is the issue's own learnings comment.
+The renderer drops a `Learning` row when its title starts with the issue identifier and a space, because that row is the issue's own learnings comment.
 
 **When it is fetched.** Exactly one fetch per run, and only when the run is eligible:
 
 | State | Fetch |
 | -- | -- |
-| `options.callTool` is absent (GitHub Actions, planning, any run not on a serve-mode runner) | no |
-| `reviewOnly` is set | no |
-| `reviewFix` is set | no |
-| the issue title is empty, equals the issue identifier, or equals the issue id | no |
+| Fly/local Docker planning with `planningContext.issueTitle` | yes, on the orchestrator before launch |
+| Planning without the title key (including GitHub Actions) | no |
+| Implementation: `options.callTool` is absent (GitHub Actions or any run not on a serve-mode runner) | no |
+| Implementation: `reviewOnly` is set | no |
+| Implementation: `reviewFix` is set | no |
+| Implementation: the issue title is empty, equals the issue identifier, or equals the issue id | no |
 | any other implementation or gap-fill run with `options.callTool` | yes, one time |
 
 **Storage.** The guarded block lands on the pipeline context as `pastLessons`, beside `planningContext`, and stays there for the run. It is not a declared step input. It is part of the first implement prompt, and the `implement.1` step reports that prompt to the orchestrator as `inputs.prompt`. Thus the graph text is stored where the implement prompt is stored. The first implement prompt of iteration 1 and the built-in post-push code-review prompt consume it; later implement iterations and the in-loop review do not.

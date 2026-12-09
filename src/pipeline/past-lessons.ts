@@ -46,33 +46,50 @@ export async function fetchPastLessons(
 ): Promise<string | undefined> {
   let answer: RunnerToolAnswer;
   try {
-    answer = await callTool("kg_hybrid_search", { query: LESSON_QUERY_PREFIX + issue.issueTitle, limit: RESULT_LIMIT });
+    answer = await callTool("kg_hybrid_search", pastLessonsSearchArgs(issue.issueTitle));
   } catch {
     return undefined;
   }
 
-  if (!answer || typeof answer !== "object") return undefined;
-  if (answer.isError) return undefined;
-  const search = readKgSearchAnswer(answer.structuredContent);
-  if (!search) return undefined;
-  const { results } = search;
+  return renderPastLessons(answer, issue);
+}
 
-  const ownPrefix = `${issue.issueIdentifier} `;
-  const kept = results
-    .filter((result) => result.type === "Learning" && !result.title.startsWith(ownPrefix))
-    .slice(0, MAX_ENTRIES);
-  if (kept.length === 0) return undefined;
+export function pastLessonsSearchArgs(issueTitle: string): { query: string; limit: number } {
+  return { query: LESSON_QUERY_PREFIX + issueTitle, limit: RESULT_LIMIT };
+}
 
-  const entries: string[] = [];
-  let joined = "";
-  for (const result of kept) {
-    const entry = renderEntry(result);
-    const candidate = joined ? `${joined}\n\n${entry}` : entry;
-    if (candidate.length > MAX_ENTRIES_CHARS) break;
-    entries.push(entry);
-    joined = candidate;
+/** Render structured tool data only. Malformed or hostile data never escapes as an error. */
+export function renderPastLessons(
+  answer: unknown,
+  issue: { issueIdentifier: string },
+): string | undefined {
+  try {
+    if (!answer || typeof answer !== "object") return undefined;
+    const toolAnswer = answer as RunnerToolAnswer;
+    if (toolAnswer.isError) return undefined;
+    const search = readKgSearchAnswer(toolAnswer.structuredContent);
+    if (!search) return undefined;
+    const { results } = search;
+
+    const ownPrefix = `${issue.issueIdentifier} `;
+    const kept = results
+      .filter((result) => result.type === "Learning" && !result.title.startsWith(ownPrefix))
+      .slice(0, MAX_ENTRIES);
+    if (kept.length === 0) return undefined;
+
+    const entries: string[] = [];
+    let joined = "";
+    for (const result of kept) {
+      const entry = renderEntry(result);
+      const candidate = joined ? `${joined}\n\n${entry}` : entry;
+      if (candidate.length > MAX_ENTRIES_CHARS) break;
+      entries.push(entry);
+      joined = candidate;
+    }
+    if (entries.length === 0) return undefined;
+
+    return renderBlock(entries);
+  } catch {
+    return undefined;
   }
-  if (entries.length === 0) return undefined;
-
-  return renderBlock(entries);
 }

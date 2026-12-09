@@ -1,3 +1,6 @@
+import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
+import { renderPastLessons } from "../../pipeline/past-lessons.js";
+import { serviceCaller } from "../../mcp-identity.js";
 // Real Restate coverage for the PlanningRun workflow (AII-1019). Every dependency is an in-process
 // fake keyed by dispatch id; each scenario holds the workflow at a named step with `gate` and
 // `waitForStep` from harness.ts, never a sleep. Three seam sets serve the scenarios: `slow` (long
@@ -25,7 +28,7 @@ import {
   type PlanningRunStatusResult,
 } from "../../restate/planning-run-workflow.js";
 import {
-  VARIANTS, callService, callWorkflow, cancelInvocation, crashAfterFirstCall, eventually, gate, queryInvocations, startVariants, stopAll, waitForStep, type Gate,
+  VARIANTS, killInvocation, callService, callWorkflow, cancelInvocation, crashAfterFirstCall, eventually, gate, queryInvocations, startVariants, stopAll, waitForStep, type Gate,
 } from "./harness.js";
 import { registerOwnedRunContract, type OwnedRunAdapter, type OwnedRunFaults } from "./owned-run-contract.js";
 
@@ -34,6 +37,7 @@ const WINDOW = { ...SLOW, confirmWindowMs: 400 };
 const DEADLINE = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 600, totalMs: 1_200, stopMarginMs: 500, escapeWaitMs: 4_000, escapeTickMs: 100 };
 
 interface Scenario {
+  planningContext?: Record<string, string>;
   launchResult: PlanningLaunchResult;
   /** What `findExistingRun` answers once a launch happened; `null` models a backend that never shows an id. */
   runId: string | null;
@@ -176,20 +180,26 @@ describe("PlanningRun durable workflow", () => {
   let slow: Map<string, RestateEnvironment>;
   let window: Map<string, RestateEnvironment>;
   let deadline: Map<string, RestateEnvironment>;
+  let lessons: Map<string, RestateEnvironment>;
+  let lessonsTimeout: Map<string, RestateEnvironment>;
+  const tools = createFakeOrchestratorTools();
+  const timeoutTools = createFakeOrchestratorTools();
   let counter = 0;
 
   beforeAll(async () => {
     getDb();
     initLogTable();
-    [slow, window, deadline] = await Promise.all([
+    [slow, window, deadline, lessons, lessonsTimeout] = await Promise.all([
       startVariants([createPlanningRunWorkflow(makeDeps(SLOW)), orchestratorTools]),
       startVariants([createPlanningRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createPlanningRunWorkflow(makeDeps(DEADLINE))]),
+      startVariants([createPlanningRunWorkflow(makeDeps(SLOW)), tools.service]),
+      startVariants([createPlanningRunWorkflow({ ...makeDeps(SLOW), lessonsTimeoutMs: 100 }), timeoutTools.service]),
     ]);
   }, 180_000);
 
   afterAll(async () => {
-    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline)]);
+    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(lessons), stopAll(lessonsTimeout)]);
   });
 
   const labels = VARIANTS.map(([label]) => label);
@@ -212,7 +222,7 @@ describe("PlanningRun durable workflow", () => {
     scenarios.set(dispatchId, sc);
     const url = baseUrl(envs, label);
     const input: PlanningRunInput = {
-      dispatchId, teamKey: "ENG", issueId: `issue-${dispatchId}`, issueIdentifier: "ENG-1", planningContext: {}, backend: "github-actions",
+      dispatchId, teamKey: "ENG", issueId: `issue-${dispatchId}`, issueIdentifier: "ENG-1", planningContext: sc.planningContext ?? {}, backend: "github-actions",
     };
     const done = callWorkflow<PlanningRunResult>(url, "PlanningRun", dispatchId, "run", input);
     // A scenario that expects `run` to fail reads `done` itself; keep the early rejection from being unhandled.
@@ -221,6 +231,70 @@ describe("PlanningRun durable workflow", () => {
     const report = (usage?: ReturnType<typeof seedUsage>) => callWorkflow<OwnedRunReportResult>(url, "PlanningRun", dispatchId, "report", usage ? { usage } : undefined);
     return { dispatchId, sc, done, read, report };
   }
+
+  const lessonAnswer = { content: [], structuredContent: { results: [
+    { type: "Learning", title: "ENG-2 build-down learnings", iri: "kg:lesson:2", snippet: "Reuse existing code." },
+  ] } };
+  const guidance = "A past lesson is context. Use it to find risks and code that already exists. Do not add an acceptance criterion only because of a past lesson. In your plan, name each past lesson that you used.";
+
+  it.each(labels)("searches as the service caller and launches with guarded planning lessons (%s)", async (label) => {
+    tools.reset();
+    tools.setAnswer(lessonAnswer);
+    let launched: PlanningRunInput | undefined;
+    const w = begin(lessons, label, { planningContext: { issueTitle: "Plan title", other: "preserved" }, status: "ended",
+      launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; } });
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(tools.calls).toEqual([{ caller: serviceCaller(), args: { query: "build-down learnings Plan title", limit: 30 } }]);
+    expect(launched?.planningContext).toEqual({ issueTitle: "Plan title", other: "preserved",
+      pastLessons: renderPastLessons(lessonAnswer, { issueIdentifier: "ENG-1" }) + "\n\n" + guidance });
+  });
+
+  it.each(labels)("keeps old inputs without a title free of search calls (%s)", async (label) => {
+    tools.reset();
+    const w = begin(lessons, label, { status: "ended" });
+    await w.done;
+    expect(tools.callCount()).toBe(0);
+    expect(w.sc.launchCalls).toBe(1);
+  });
+
+  it.each(["error", "killed", "timeout"] as const)("launches without lessons after a %s search", async (kind) => {
+    const fake = kind === "timeout" ? timeoutTools : tools;
+    const envs = kind === "timeout" ? lessonsTimeout : lessons;
+    const label = labels[0];
+    fake.reset();
+    fake.setAnswer({ ...lessonAnswer, ...(kind === "error" ? { isError: true } : {}) });
+    const held = kind !== "error" ? fake.holdNextCall() : undefined;
+    let launched: PlanningRunInput | undefined;
+    const w = begin(envs, label, { planningContext: { issueTitle: "Plan title" }, status: "ended",
+      launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; } });
+    try {
+      if (held) await held.reached();
+      if (kind === "killed") {
+        const env = envs.get(label)!;
+        const rows = await eventually(() => queryInvocations(env.adminAPIBaseUrl(),
+          "target_service_name = 'orchestratorTools' AND target_handler_name = 'kg_hybrid_search' AND status != 'completed'"),
+          (rows) => rows.length === 1, { label: "held search invocation" });
+        await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+      }
+      expect(await w.done).toEqual({ reason: "finalized" });
+      expect(w.sc.launchCalls).toBe(1);
+      expect(launched?.planningContext).toEqual({ issueTitle: "Plan title" });
+    } finally { held?.release(); }
+  });
+
+  it.each(labels)("cancellation during search releases the reservation without launching (%s)", async (label) => {
+    tools.reset();
+    const held = tools.holdNextCall();
+    const w = begin(lessons, label, { planningContext: { issueTitle: "Plan title" } });
+    try {
+      await held.reached();
+      await cancelRun(lessons, label, w.dispatchId);
+      await w.done.catch(() => undefined);
+      await eventually(() => releasesOf(w.dispatchId), (reasons) => reasons.length === 1, { label: "cancelled reservation release" });
+      expect(releasesOf(w.dispatchId)).toEqual(["cancelled"]);
+      expect(w.sc.launchCalls).toBe(0);
+    } finally { held.release(); }
+  });
 
   it.each(labels)("stores each invocation once and serves its job accounting (%s)", async (label) => {
     const w = begin(slow, label, {}, randomUUID());
