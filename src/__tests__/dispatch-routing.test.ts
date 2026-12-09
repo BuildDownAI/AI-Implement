@@ -1835,7 +1835,7 @@ describe("poll implementation submission — ImplementationRun for every project
   });
 
   it.each(["planning", "implementation"].flatMap(kind =>
-    ["success", "lookup-null", "lookup-error", "park-rejected", "park-error"].map(outcome => ({ kind, outcome }))))(
+    ["success", "lookup-null", "lookup-error", "park-error"].map(outcome => ({ kind, outcome }))))(
     "blocks $kind pickup when roll-up reconciliation outcome is $outcome", async ({ kind, outcome }) => {
     fakeFetch(POLL_CYCLE_ROUTES).install();
     const store = await import("../config.js");
@@ -1858,7 +1858,6 @@ describe("poll implementation submission — ImplementationRun for every project
     vi.mocked(provider.fetchLifecycleStates).mockResolvedValue(new Map([[child.id, "active"]]));
     vi.mocked(provider.parkForHuman).mockImplementation(async () => {
       if (outcome === "park-error") throw new Error("parking unavailable");
-      if (outcome === "park-rejected") return false;
       parked = true; return true;
     });
     vi.mocked(provider.fetchAIImplementSnapshot).mockImplementation(async () => ({

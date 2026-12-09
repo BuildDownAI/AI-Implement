@@ -642,11 +642,14 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     // Parking changes pickup eligibility. Reconcile before taking either planning or
     // implementation snapshots so this poll cannot dispatch a child just handed to a person.
     const reconciliationFailedScopes = new Set<string>();
+    // Children the tidy-up could not confirm; they must not dispatch, but the rest of their mapping may.
+    const heldRollupChildIds = new Set<string>();
     for (const provider of providers) {
       for (const [scopeKey, mapping] of Object.entries(getMappings())) {
         if (mapping.ticketingProvider !== provider.id) continue;
         try {
-          await reconcileRollupReviewChildren(provider, { ...mapping, teamKey: scopeKey }, scopeKey, config);
+          const { heldIssueIds } = await reconcileRollupReviewChildren(provider, { ...mapping, teamKey: scopeKey }, scopeKey, config);
+          for (const id of heldIssueIds) heldRollupChildIds.add(id);
         } catch (err) {
           reconciliationFailedScopes.add(scopeKey);
           const pointer = pointAtSetupChecks({ ids: trackerReadChecks(provider.id), project: scopeKey, cause: "tracker-read" });
@@ -681,7 +684,9 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     for (const f of foreign) {
       console.log(`[poll] ${f.issue.identifier} (${f.providerId}) matches ${f.mappingProvider} mapping ${f.issue.scopeKey}; skipped`);
     }
-    const { needsPlanning, readyForImplementation, inProgressCountsByScope } = mergedSnapshot;
+    const { inProgressCountsByScope } = mergedSnapshot;
+    const needsPlanning = mergedSnapshot.needsPlanning.filter((i) => !heldRollupChildIds.has(i.id));
+    const readyForImplementation = mergedSnapshot.readyForImplementation.filter((i) => !heldRollupChildIds.has(i.id));
     // Tracker-label counts are retained as a diagnostic only — see the poll() call to
     // selectIssuesToDispatch below, which now sizes slots from the DB-backed
     // dispatch_admissions count (src/dispatch-admission.ts) rather than this snapshot.
