@@ -404,10 +404,16 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
 export interface LegacyRecordingOptions {
   /**
    * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
-   * `InvokeParams.model` is not used: a legacy call site can leave it undefined.
+   * Used when the call leaves `InvokeParams.model` empty; a per-phase model (repo config's
+   * `models.implement`/`models.review`) arrives on the params and is the model actually sent.
    */
   model: string;
-  /** The legacy subprocess's credential: `claude-subscription` when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `anthropic-api-key`. */
+  /** The legacy subprocess's provider; defaults to `anthropic`. A legacy Bedrock run sets `bedrock`. */
+  provider?: "anthropic" | "bedrock";
+  /**
+   * The legacy subprocess's credential: `claude-subscription` when `CLAUDE_CODE_OAUTH_TOKEN` is set,
+   * `bedrock` for a Bedrock run, else `anthropic-api-key`.
+   */
   authMode: AccountAuthMode;
 }
 
@@ -422,6 +428,10 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = legacyStage(params.agentStage);
+      // A call site that overrides the model for its phase (repo config's `models.implement` /
+      // `models.review`) sends that model for real; record it, not the run-scoped default. An
+      // absent or empty value falls back to the resolved run model.
+      const model = params.model || options.model;
       // Sanitized here so a record only exists when the callback would accept it: an invalid
       // attribution is dropped by `postRunnerResult`, which sets `invocationsDropped`.
       const base = sanitizeAttribution({
@@ -430,8 +440,8 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
         stage,
         snapshotId: "legacy",
         agent: "claude",
-        provider: "anthropic",
-        model: options.model,
+        provider: options.provider ?? "anthropic",
+        model,
         profileId: null,
         authMode: options.authMode,
         limit: params.maxTurns != null ? { kind: "max_turns", value: params.maxTurns } : null,

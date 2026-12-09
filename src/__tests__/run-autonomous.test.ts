@@ -829,7 +829,8 @@ describe("runAutonomous", () => {
     const fake = fakeFetch({ [RESULT]: resultAccepted });
     const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
       run: vi.fn(async (ctx) => {
-        await ctx.llmExecutor.invoke({ prompt: "p", model: "caller-model", agentStage: "review" });
+        // A legacy call site can leave the model undefined; the run's resolved model is recorded.
+        await ctx.llmExecutor.invoke({ prompt: "p", model: undefined as never, agentStage: "review" });
         return {};
       }),
     });
@@ -5333,6 +5334,14 @@ describe("configured (opted-in) autonomous runs", () => {
     expect(c.seen.ctx!.data.agentConfig).toBeUndefined();
     expect(c.seen.ctx!.data.model).toBe("env-claude-model");
     expect(c.seen.ctx!.data.provider).toBe("bedrock");
+    // The record reports the provider and credential the legacy subprocess actually used.
+    expect(collectedInvocations()).toHaveLength(1);
+    expect(collectedInvocations()[0].attribution).toMatchObject({
+      provider: "bedrock",
+      authMode: "bedrock",
+      model: "caller-model",
+      stage: "implementation",
+    });
 
     const built = capture();
     await runAutonomous({ workspaceDir, ...built, reporter: new NoopStepReporter() });

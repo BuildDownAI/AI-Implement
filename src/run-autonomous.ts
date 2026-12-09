@@ -1247,8 +1247,14 @@ function buildConfiguredRun(
   return run;
 }
 
+/** The provider a legacy run's model subprocess uses, reported on its invocation records. */
+function legacyRecordingProvider(provider: string | undefined): "anthropic" | "bedrock" {
+  return provider === "bedrock" ? "bedrock" : "anthropic";
+}
+
 /** The credential a legacy run's model subprocess uses, reported on its invocation records. */
-function legacyRecordingAuthMode(env: NodeJS.ProcessEnv = process.env): "claude-subscription" | "anthropic-api-key" {
+function legacyRecordingAuthMode(provider: "anthropic" | "bedrock", env: NodeJS.ProcessEnv = process.env): "claude-subscription" | "anthropic-api-key" | "bedrock" {
+  if (provider === "bedrock") return "bedrock";
   return env.CLAUDE_CODE_OAUTH_TOKEN ? "claude-subscription" : "anthropic-api-key";
 }
 
@@ -1369,11 +1375,12 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   const activityReportingConfig: ActivityReportingConfig | undefined = activityReporting
     ? { attemptId: activityReporting.attemptId, sink: activityReporting.sink }
     : undefined;
+  const recordingProvider = legacyRecordingProvider(provider);
   const llmExecutor = configured
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel, activityReporting: activityReportingConfig })
     : createLegacyRecordingExecutor(
         opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig),
-        { model, authMode: legacyRecordingAuthMode() },
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(recordingProvider) },
       );
   const orchestratorUrl = process.env.ORCHESTRATOR_URL;
   const nonce = process.env.MACHINE_NONCE ?? "";
@@ -2056,11 +2063,13 @@ export async function runAutonomousLocally(
     appendPipelineOwnedGitInstructions(implementationPrompt, ""),
   );
   const model = configured ? configured.snapshot.stages.implementation.model : opts.model ?? workflowModel ?? DEFAULT_MODEL;
+  // Local Docker always invokes the Anthropic path; it has no `PROVIDER` selection.
+  const recordingProvider = legacyRecordingProvider("anthropic");
   const llmExecutor = configured
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel: "summary" })
     : createLegacyRecordingExecutor(
         opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, "summary"),
-        { model, authMode: legacyRecordingAuthMode() },
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(recordingProvider) },
       );
   const reporter = opts.reporter ?? new NoopStepReporter();
 

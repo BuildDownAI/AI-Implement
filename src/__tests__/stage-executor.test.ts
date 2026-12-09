@@ -1522,10 +1522,12 @@ describe("createLegacyRecordingExecutor", () => {
     const legacy = fakeExec(result);
     const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "anthropic-api-key" });
 
-    const returned = await ex.invoke({ ...legacyParams, agentStage: "review" });
+    // A legacy call site can leave the model undefined; the wrapper falls back to the run's resolved model.
+    const call = { ...legacyParams, model: undefined as never, agentStage: "review" as const };
+    const returned = await ex.invoke(call);
 
     // The legacy executor and its result pass through unchanged.
-    expect(legacy.invoke).toHaveBeenCalledWith({ ...legacyParams, agentStage: "review" });
+    expect(legacy.invoke).toHaveBeenCalledWith(call);
     expect(returned).toBe(result);
 
     const records = collectedInvocations();
@@ -1552,7 +1554,7 @@ describe("createLegacyRecordingExecutor", () => {
     const legacy = fakeExec({ stdout: "", exitCode: 0, tokensUsed: 0 });
     const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "claude-subscription" });
 
-    // `model` is typed required but a legacy call site can leave it undefined; the wrapper ignores it.
+    // `model` is typed required but a legacy call site can leave it undefined; the wrapper falls back.
     await ex.invoke({ prompt: "p", model: undefined as never });
 
     const [record] = collectedInvocations();
@@ -1564,6 +1566,35 @@ describe("createLegacyRecordingExecutor", () => {
       outcome: "success",
       usage: null,
     });
+    expect(sanitizeAttribution(record.attribution)).toEqual(record.attribution);
+  });
+
+  it("records the per-call model a phase override sends instead of the run-scoped model", async () => {
+    const legacy = fakeExec(ok);
+    const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "anthropic-api-key" });
+
+    // The feedback loop sends the repo config's review model on the call itself.
+    await ex.invoke({ prompt: "p", model: "review-model", agentStage: "review" });
+
+    expect(legacy.invoke).toHaveBeenCalledWith({ prompt: "p", model: "review-model", agentStage: "review" });
+    expect(collectedInvocations()[0].attribution).toMatchObject({
+      stage: "review",
+      model: "review-model",
+      provider: "anthropic",
+    });
+  });
+
+  it("reports the provider and auth mode of a legacy Bedrock run", async () => {
+    const ex = createLegacyRecordingExecutor(fakeExec(ok), {
+      model: "claude-bedrock",
+      provider: "bedrock",
+      authMode: "bedrock",
+    });
+
+    await ex.invoke({ prompt: "p", model: undefined as never, agentStage: "implementation" });
+
+    const [record] = collectedInvocations();
+    expect(record.attribution).toMatchObject({ provider: "bedrock", authMode: "bedrock", agent: "claude" });
     expect(sanitizeAttribution(record.attribution)).toEqual(record.attribution);
   });
 
