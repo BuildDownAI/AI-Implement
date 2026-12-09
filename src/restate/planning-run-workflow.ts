@@ -9,6 +9,9 @@
  * `finally` release. Contract: ADR 034 / ADR 035, `docs/restate.md` § "The owned-run wait".
  * No production path calls it yet; a later change supplies the real deps and registers it.
  */
+import { pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
+import { serviceCaller } from "../mcp-identity.js";
+import type { orchestratorTools } from "./tools.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
 import * as restate from "@restatedev/restate-sdk";
 import type { WorkflowContext, WorkflowSharedContext } from "@restatedev/restate-sdk";
@@ -20,6 +23,11 @@ import { recordUsage, type RecordedUsage } from "../agent-usage.js";
 import { acceptOwnedRunReport, cleanupOwnedRun, readBoundedOwnedRun, readOwnedRunStatus, reportOwnedRunOutcome, reserveOwnedRun, type OwnedRunReportResult } from "./owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
 import { restateRetentionMs } from "./retention.js";
+
+export const PLANNING_CONTEXT_ISSUE_TITLE_KEY = "issueTitle";
+export const PLANNING_CONTEXT_PAST_LESSONS_KEY = "pastLessons";
+
+const ORCHESTRATOR_TOOLS: { name: "orchestratorTools" } = { name: "orchestratorTools" };
 
 /** How often the wait reads the run's status. */
 export const PLANNING_RUN_TICK_MS = 30 * 1000;
@@ -76,6 +84,8 @@ export interface PlanningRunResult {
 export interface PlanningRunDependencies {
   /** Test seam; production leaves it unset and reads `restate_retention_days` at build time. */
   retentionMs?: number;
+  /** Test seam; production bounds the search at 20 seconds. */
+  lessonsTimeoutMs?: number;
   /** Takes the reservation for this dispatch id: `true` when held, `false` when refused. Idempotent per dispatch id. */
   reserve(input: PlanningRunInput): boolean | Promise<boolean>;
   /** The run or machine id of a launch that already happened for this dispatch, or `null`.
@@ -230,6 +240,24 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
     }
 
     try {
+      let launchInput = input;
+      const title = input.planningContext[PLANNING_CONTEXT_ISSUE_TITLE_KEY];
+      if (title) {
+        try {
+          const answer = await ctx.serviceClient<typeof orchestratorTools>(ORCHESTRATOR_TOOLS)
+            .kg_hybrid_search({ caller: serviceCaller(), args: pastLessonsSearchArgs(title) })
+            .orTimeout(deps.lessonsTimeoutMs ?? 20_000);
+          const block = renderPastLessons(answer, input);
+          if (block) {
+            launchInput = { ...input, planningContext: {
+              ...input.planningContext,
+              [PLANNING_CONTEXT_PAST_LESSONS_KEY]: `${block}\n\nA past lesson is context. Use it to find risks and code that already exists. Do not add an acceptance criterion only because of a past lesson. In your plan, name each past lesson that you used.`,
+            } };
+          }
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+        }
+      }
       const dispatchedAt = await ctx.date.now();
       dispatchedAtForEscape = dispatchedAt;
       mayHaveLaunched = true;
@@ -239,7 +267,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           // Reconcile first: a retry after a committed-but-unacknowledged launch must adopt that run.
           const existing = await deps.findExistingRun(input, dispatchedAt);
           if (existing !== null) return { outcome: "accepted", jobId: existing };
-          const result = await deps.launch(input);
+          const result = await deps.launch(launchInput);
           return result.jobId === undefined ? { outcome: result.outcome } : { outcome: result.outcome, jobId: result.jobId };
         },
         { maxRetryAttempts: 3 },

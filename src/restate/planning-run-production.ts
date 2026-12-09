@@ -24,6 +24,7 @@ import type { RestateService } from "./endpoint.js";
 import type { OwnedRunStatus } from "./owned-run-wait.js";
 import {
   createPlanningRunWorkflow,
+  PLANNING_CONTEXT_PAST_LESSONS_KEY,
   type PlanningFinishOutcome,
   type PlanningLaunchResult,
   type PlanningRunDependencies,
@@ -34,7 +35,8 @@ import {
  *  in `workflows/claude-plan.yml`; a test reads that file and fails on a drift. */
 export const PLANNING_RUN_TITLE_PREFIX = "Claude AI Planning — ";
 
-/** `planningContext` keys the submitter sets for the launch (both optional). */
+/** Optional `planningContext` keys used by the submitter, workflow and launch. */
+export { PLANNING_CONTEXT_ISSUE_TITLE_KEY, PLANNING_CONTEXT_PAST_LESSONS_KEY } from "./planning-run-workflow.js";
 export const PLANNING_CONTEXT_BRANCH_KEY = "resolvedPlanningBranch";
 export const PLANNING_CONTEXT_FIELD_VALUE_KEY = "planningFieldValue";
 
@@ -145,6 +147,7 @@ export function createProductionPlanningRunServices(input: PlanningRunProduction
       runnerMode: getRunnerMode().mode,
       resolvedPlanningBranch: run.planningContext[PLANNING_CONTEXT_BRANCH_KEY] || ctx.mapping.defaultBranch,
       planningFieldValue: run.planningContext[PLANNING_CONTEXT_FIELD_VALUE_KEY] || null,
+      pastLessons: run.planningContext[PLANNING_CONTEXT_PAST_LESSONS_KEY],
       reservation: ctx.reservation,
       deps: input.sessionDeps,
     });

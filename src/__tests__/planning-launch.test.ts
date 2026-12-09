@@ -394,6 +394,19 @@ describe("launchPlanningSession", () => {
     }
   });
 
+  it.each(["fly-machines", "local-docker"] as const)("carries optional lessons in the %s envelope", async (execPath) => {
+    vi.mocked(docker.startLocalRunnerContainer).mockResolvedValue({ containerId: "c-1", containerName: "n" } as never);
+    vi.mocked(flyMachines.createMachine).mockResolvedValue({ id: "m-1", name: "n" } as never);
+    for (const pastLessons of [undefined, "guarded lessons"]) {
+      await call({ execPath, reservation, pastLessons, config: { ...baseConfig, flySessionsToken: "ft", flySessionsApp: "fa" } });
+      const input = execPath === "fly-machines"
+        ? vi.mocked(flyMachines.buildSessionMachineConfig).mock.calls.at(-1)![0]
+        : vi.mocked(docker.startLocalRunnerContainer).mock.calls.at(-1)![0];
+      const cfg = decodeRunConfig(input.extraEnv!.AI_IMPLEMENT_RUN_CONFIG);
+      expect(cfg.planningContext).toEqual({ parent: "", siblings: "", dependencies: "", ...(pastLessons ? { pastLessons } : {}) });
+    }
+  });
+
   it("accepted result carries no secrets", async () => {
     vi.mocked(auth.getInstallationToken).mockResolvedValue("GH-TOKEN-SECRET");
     vi.mocked(docker.startLocalRunnerContainer).mockResolvedValue({ containerId: "c-1", containerName: "n" } as never);

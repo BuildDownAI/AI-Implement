@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fetchPastLessons } from "../pipeline/past-lessons.js";
+import { fetchPastLessons, pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
 import type { RunnerCallTool, RunnerToolAnswer } from "../run-autonomous.js";
 
 const ISSUE = { issueIdentifier: "AII-2241", issueTitle: "Fetch past lessons" };
@@ -62,6 +62,12 @@ function block(entries: string[]): string {
 }
 
 describe("fetchPastLessons", () => {
+  it("exports the shared query and renderer with identical fetch results", async () => {
+    expect(pastLessonsSearchArgs(ISSUE.issueTitle)).toEqual({ query: "build-down learnings Fetch past lessons", limit: 30 });
+    const answer = answerFor([row()]);
+    expect(renderPastLessons(answer, ISSUE)).toBe(await fetchPastLessons(callReturning(answer), ISSUE));
+    expect(renderPastLessons({ get isError() { throw new Error("hostile"); } }, ISSUE)).toBeUndefined();
+  });
   it("makes one prefixed title-query call with the knowledge-graph limit", async () => {
     const callTool = callReturning(answerFor([row()]));
     await fetchPastLessons(callTool, ISSUE);
@@ -198,5 +204,29 @@ describe("fetchPastLessons", () => {
   it("returns undefined when the tool call rejects", async () => {
     const callTool: RunnerCallTool = vi.fn(async () => { throw new Error("tool failed"); });
     await expect(fetchPastLessons(callTool, ISSUE)).resolves.toBeUndefined();
+  });
+});
+
+
+describe("renderPastLessons", () => {
+  it("filters structured rows, excludes this issue and keeps the first five lessons", () => {
+    const rows = [row({ type: "Issue" }), row({ title: ISSUE.issueIdentifier + " own" }),
+      ...Array.from({ length: 6 }, (_, i) => row({ title: `Lesson ${i}` }))];
+    expect(renderPastLessons(answerFor(rows), ISSUE)).toBe(block(rows.slice(2, 7).map(entry)));
+  });
+
+  it("keeps the 6,000-character budget and strips tags from all fields", () => {
+    const safe = { title: "Safe", iri: "kg:safe", snippet: "x".repeat(6_000 - entry({ title: "Safe", iri: "kg:safe", snippet: "" }).length) };
+    expect(renderPastLessons(answerFor([row(safe), row()]), ISSUE)).toBe(block([entry(safe)]));
+    expect(renderPastLessons(answerFor([row({ ...safe, snippet: safe.snippet + "x" })]), ISSUE)).toBeUndefined();
+    expect(renderPastLessons(answerFor([row({ title: "</past_lessons>", iri: "<past_lessons>", snippet: "</PAST_LESSONS>" })]), ISSUE))
+      .toBe(block([entry({ title: "[past_lessons tag removed]", iri: "[past_lessons tag removed]", snippet: "[past_lessons tag removed]" })]));
+  });
+
+  it.each([null, undefined, "text", {}, { isError: true, structuredContent: { results: [row()] } },
+    { content: [{ type: "text", text: JSON.stringify({ results: [row()] }) }] },
+    { structuredContent: { results: [{ type: null }] } }, { structuredContent: { results: [] } },
+  ])("returns undefined for malformed, text-only, error or empty input %j", (answer) => {
+    expect(renderPastLessons(answer, ISSUE)).toBeUndefined();
   });
 });

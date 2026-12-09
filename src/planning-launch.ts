@@ -370,6 +370,7 @@ export async function launchPlanningRun(args: LaunchPlanningRunArgs): Promise<Pl
 }
 
 export interface LaunchPlanningSessionArgs {
+  pastLessons?: string;
   config: AppConfig;
   provider: TicketingProvider;
   issue: TicketIssue;
@@ -482,7 +483,7 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
           mapping,
           baseBranch: resolvedPlanningBranch !== mapping.defaultBranch ? resolvedPlanningBranch : undefined,
           runnerCallbackUrl: runnerCallbackUrl || undefined,
-          planningContext: planningContextInputs,
+          planningContext: { ...planningContextInputs, ...(args.pastLessons ? { pastLessons: args.pastLessons } : {}) },
           retryPolicy: null,
         }),
         ...managedRunConfigFields(protectedLaunch),

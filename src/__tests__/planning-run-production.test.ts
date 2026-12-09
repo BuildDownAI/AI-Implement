@@ -304,13 +304,19 @@ describe("production deps", () => {
 
   it.each(["fly-machines", "local-docker"] as const)("launch on %s calls launchPlanningSession with the held reservation and returns the machine id", async (backend) => {
     const { input, d } = compose();
-    const result = await d.launch({ ...INPUT, backend, planningContext: { resolvedPlanningBranch: "dev", planningFieldValue: "dev" } });
+    const result = await d.launch({ ...INPUT, backend, planningContext: { resolvedPlanningBranch: "dev", planningFieldValue: "dev", pastLessons: "guarded lessons" } });
     expect(result).toEqual({ outcome: "accepted", jobId: "m-1" });
     const args = vi.mocked(input.launchPlanningSession).mock.calls[0][0];
-    expect(args).toMatchObject({ execPath: backend, resolvedPlanningBranch: "dev", planningFieldValue: "dev" });
+    expect(args).toMatchObject({ execPath: backend, resolvedPlanningBranch: "dev", planningFieldValue: "dev", pastLessons: "guarded lessons" });
     expect(args.reservation).toMatchObject({ dispatchId: "d-1", admission: { ok: true, admissionGeneration: 3 } });
     expect(input.launchPlanningRun).not.toHaveBeenCalled();
     expect(input.preparePlanningLaunch).not.toHaveBeenCalled();
+  });
+
+  it.each(["fly-machines", "local-docker"] as const)("omits lessons when absent on %s", async (backend) => {
+    const { input, d } = compose();
+    await d.launch({ ...INPUT, backend });
+    expect(vi.mocked(input.launchPlanningSession).mock.calls[0][0].pastLessons).toBeUndefined();
   });
 
   it("launch on a container backend passes a rejected or unknown outcome through, with no jobId", async () => {

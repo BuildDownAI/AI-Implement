@@ -1475,7 +1475,7 @@ describe("dispatchPlanning — PlanningRun for every project", () => {
     const [dispatchId, input] = planningIngress.submit.mock.calls[0];
     expect(input).toEqual({
       dispatchId, teamKey: "AII", issueId: issue.id, issueIdentifier: issue.identifier, backend,
-      planningContext: { resolvedPlanningBranch: "release/1.0", planningFieldValue: "release/1.0" },
+      planningContext: { resolvedPlanningBranch: "release/1.0", planningFieldValue: "release/1.0", ...(backend !== "github-actions" ? { issueTitle: issue.title } : {}) },
     });
     // The workflow reserves in its first step; the poll loop holds nothing.
     expect(admission.read(dispatchId)).toBeNull();

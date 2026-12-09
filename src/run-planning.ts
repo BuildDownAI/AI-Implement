@@ -405,7 +405,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   // sets RUNNER_CALLBACK_URL as a plain env var, so without this the orchestrator
   // never learns the run finished and the issue gets stuck mid-planning.
   let envelopeIssue: { id: string; identifier: string; title: string; description: string } | undefined;
-  let envelopePlanningContext: { parent?: string; siblings?: string; dependencies?: string } | undefined;
+  let envelopePlanningContext: { parent?: string; siblings?: string; dependencies?: string; pastLessons?: string } | undefined;
   let envelopeCallbackUrl: string | undefined;
   let agentConfig: ResolvedAgentSnapshotV1 | undefined;
   let skillsRepo: string | undefined;
@@ -479,6 +479,9 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   }
   const skills = installPlanningSkills(skillsRepo, agentConfig);
   ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));
+  if (typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()) {
+    prompt += `\n\n${envelopePlanningContext.pastLessons}`;
+  }
   if (configured) {
     const outcome = await invokeConfiguredPlanning({ workspaceDir, prompt, configured, skills, spawnImpl: opts.spawnImpl, ownsLifecycle: true });
     if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution);
