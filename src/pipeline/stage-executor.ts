@@ -1,6 +1,6 @@
 import type { FailureRecord } from "./failure-classification.js";
 import { randomUUID } from "node:crypto";
-import { STAGE_NAMES, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
+import { STAGE_NAMES, type AccountAuthMode, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
 import type { AccountFallbacks, ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { ModelAuthClientError, type ModelAuthClient } from "../model-auth-client.js";
 import {
@@ -399,6 +399,63 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       }
     },
   };
+}
+
+export interface LegacyRecordingOptions {
+  /**
+   * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
+   * `InvokeParams.model` is not used: a legacy call site can leave it undefined.
+   */
+  model: string;
+  /** The legacy subprocess's credential: `claude-subscription` when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `anthropic-api-key`. */
+  authMode: AccountAuthMode;
+}
+
+/**
+ * Wraps a legacy (no-snapshot) executor so every model call is recorded for the job's result.
+ * The legacy executor's parameters, results and errors pass through unchanged; only the run-scoped
+ * invocation list grows. The identity is a placeholder — `snapshotId` is `"legacy"` and `profileId`
+ * is null — because a legacy run has no snapshot; the orchestrator discards runner identities and
+ * stores its own placeholders (`src/agent-usage.ts`).
+ */
+export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: LegacyRecordingOptions): LLMExecutor {
+  return {
+    async invoke(params: InvokeParams): Promise<LLMResult> {
+      const stage = legacyStage(params.agentStage);
+      // Sanitized here so a record only exists when the callback would accept it: an invalid
+      // attribution is dropped by `postRunnerResult`, which sets `invocationsDropped`.
+      const base = sanitizeAttribution({
+        version: 1,
+        invocationId: `${stage}-${randomUUID()}`,
+        stage,
+        snapshotId: "legacy",
+        agent: "claude",
+        provider: "anthropic",
+        model: options.model,
+        profileId: null,
+        authMode: options.authMode,
+        limit: params.maxTurns != null ? { kind: "max_turns", value: params.maxTurns } : null,
+        outcome: "unknown",
+        usage: null,
+      } satisfies InvocationAttributionV1);
+      try {
+        const result = await legacy.invoke(params);
+        if (base) recordInvocationOf(withOutcome(base, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts);
+        return result;
+      } catch (err) {
+        if (base) {
+          const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
+          recordInvocationOf(withOutcome(base, "error", carried), carried, (err as { attempts?: number } | null)?.attempts);
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+/** A legacy call's stage; every current call passes one, so implementation is only a safety value. */
+function legacyStage(value: unknown): StageName {
+  return typeof value === "string" && (STAGE_NAMES as readonly string[]).includes(value) ? (value as StageName) : "implementation";
 }
 
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */
