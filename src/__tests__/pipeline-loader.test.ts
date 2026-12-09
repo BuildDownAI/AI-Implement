@@ -409,6 +409,9 @@ describe("loadPipelineDefinition", () => {
     const inputs = ctx.resolveInputs(step.inputs);
     expect(inputs.workspaceDir).toBe("/tmp/repo");
     expect(inputs.prNumber).toBe("42");
+    expect(inputs.verifyScriptPath).toBeUndefined();
+    ctx.data.hooks = { verify: "scripts/verify.sh" };
+    expect(ctx.resolveInputs(step.inputs).verifyScriptPath).toBe("scripts/verify.sh");
     expect(inputs.reviewProviders).toEqual(["github-claude-code-review"]);
     expect(inputs.reviewers).toBe(selectedReviewers);
     expect(inputs.reviewProcess).toBe("claude-code-review");
