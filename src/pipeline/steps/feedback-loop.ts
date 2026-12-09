@@ -502,6 +502,13 @@ export const feedbackLoopStep: StepModule<FeedbackLoopInputs, FeedbackLoopOutput
           : {}),
       },
     );
+    if (verifyScriptPath !== undefined && inputs.installFailed === true && result.approved) {
+      result.approved = false;
+      result.terminationReason = "verify_failed";
+      result.finalFeedback = `The verify hook did not run because the dependency install failed.
+
+${inputs.installError ?? "No install error was reported."}`;
+    }
     const feedback = result.finalFeedback;
 
     if (feedback) {

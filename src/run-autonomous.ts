@@ -1512,7 +1512,11 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     // orchestrator finalizes the issue and merge-up.ts opens the feature→base roll-up PR.
     // (Gap-fill runs never set groupingParent, so this cannot collide with the
     // existing-PR update path below.)
-    if (context.data.groupingParent && pushOutputs.branchPushed === false && !prUrl) {
+    const noChangeParent = context.data.groupingParent && pushOutputs.branchPushed === false && !prUrl;
+    const loopPasses = Array.isArray(fbOutputs.passes) ? fbOutputs.passes : [];
+    const parentVerifyMissing = noChangeParent && verifyHook !== undefined
+      && loopPasses.at(-1)?.verifyExitCode !== 0;
+    if (noChangeParent && !parentVerifyMissing) {
       disposition = "no-op (grouping parent: no own work; finalized for roll-up)";
       await reportRunnerResult(reviewFix, outputCommit, process.env, {
         workspaceDir,
@@ -1705,6 +1709,15 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
           : terminationReason === "max_turns"
             ? "MAX_TURNS_EXHAUSTED"
             : "REVIEW_UNAPPROVED";
+    const failure = reviewerFailure ?? (parentVerifyMissing ? {
+      code: failureCode,
+      category: "unknown" as const,
+      stage: "feedback-loop",
+      attempt: 1,
+      retryable: false,
+      message: "The grouping parent did not pass the required verification.",
+      evidence: { truncated: false },
+    } : undefined);
     const reviewMaxTurns = reviewerFailure?.reviewMaxTurns ?? retryPolicy.reviewMaxTurns ?? DEFAULT_RETRY_POLICY.reviewMaxTurns;
     // Names the review stage that stopped the run in plain words, then the reviewer's own
     // notes. The ticket comment for REVIEW_UNAPPROVED is stage-neutral, because the
@@ -1774,7 +1787,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       postMortem: typeof fbOutputs.postMortem === "string" ? fbOutputs.postMortem : undefined,
       prUrl,
       reviewMaxTurns: reviewerTurnsExhausted ? reviewMaxTurns : undefined,
-      failure: reviewerFailure,
+      failure,
       stoppedByPostPushReview: postPushReviewRejected,
       existingPrUrl: prNumber ? `https://github.com/${githubOwner}/${githubRepo}/pull/${prNumber}` : undefined,
     });
@@ -1801,7 +1814,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       outcome: "failure",
       failureCode,
       failureReason,
-      failure: reviewerFailure,
+      failure,
       prUrl,
       referenceRepoResults,
       internalFindings: postPushReviewOutputs.internalFindings as import("./pipeline/review-ledger.js").ReviewLedgerFinding[] | undefined,

@@ -38,6 +38,20 @@ describe("finishImplementationJob", () => {
     expect(deps.finalize).toHaveBeenCalledWith({ kind: "no_work" }, expect.anything());
   });
 
+  it("a grouping parent with a verification failure and no PR finalizes failed", async () => {
+    const failure = {
+      code: "VERIFY_FAILED", category: "unknown" as const, stage: "feedback-loop",
+      attempt: 1, retryable: false,
+      message: "The grouping parent did not pass the required verification.",
+      evidence: { truncated: false },
+    };
+    const job = makeJob({ status: "running", groupingParent: true, prUrl: null, failure, conclusion: "VERIFY_FAILED" });
+    const deps = setup(job);
+    await finishImplementationJob(deps, "d", { kind: "run_ended" });
+    expect(deps.finalize).toHaveBeenCalledExactlyOnceWith({ kind: "failed", conclusion: "VERIFY_FAILED" }, job);
+    expect(deps.finalize).not.toHaveBeenCalledWith({ kind: "no_work" }, expect.anything());
+  });
+
   it("callback failure with a draft PR closes the row and passes no outcome", async () => {
     const deps = setup(makeJob({ status: "running", failure: FAILURE, failureCommentedAt: 1, conclusion: "REVIEW_UNAPPROVED", prUrl: PR }));
     await finishImplementationJob(deps, "d", { kind: "run_ended" });
