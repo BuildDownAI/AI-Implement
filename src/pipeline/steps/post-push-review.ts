@@ -49,6 +49,7 @@ import { inferTestResults, sumUsage, toolTraceLines, writeCycleSummary, type Cyc
 import { DEFAULT_MODEL } from "../default-model.js";
 import { ACCOUNT_FALLBACK_CODES, safeLimitLabel } from "../stage-executor.js";
 import { reasonCodeTag, terminationReasonSentence } from "../../run-autopsy.js";
+import { RUN_LEARNINGS_INSTRUCTION } from "../run-learnings.js";
 
 interface PostPushReviewInputs extends Record<string, unknown> {
   prNumber: string;
@@ -129,6 +130,8 @@ interface PostPushReviewOutputs extends Record<string, unknown> {
   /** Every finding disposition read from the fix agent's dispositions file across every
    *  fix-pass push in this run, deduplicated by findingKey with the last one read winning. */
   findingDispositions: FindingDisposition[];
+  /** True once this step invoked a fix pass, including one that failed or led to no push. */
+  fixPassRan: boolean;
 }
 
 interface SpawnResult {
@@ -1663,7 +1666,7 @@ ${feedback}${rejectedBlock}
 **Merge readiness:** Manual review required; the review did not finish.`,
     marker,
   );
-  return { approved: false, iterations: 0, finalFeedback: feedback, forcePushedRevisions: 0, terminationReason: "invalid_review", costUsd: null, findingDispositions: [] };
+  return { approved: false, iterations: 0, finalFeedback: feedback, forcePushedRevisions: 0, terminationReason: "invalid_review", costUsd: null, findingDispositions: [], fixPassRan: false };
 }
 
 function reviewerReportId(iteration: number, reviewerIndex: number, reviewer: SelectedReviewer): string {
@@ -2085,6 +2088,9 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
     let approved = false;
     let feedback = "";
     let forcePushed = 0;
+    // Retained after any fix invocation, including a failed fix and any later review, so the
+    // run can record that this step fixed review feedback.
+    let fixPassRan = false;
     // Lease for the fix pass's force-with-lease push. Seeded from the push step's own
     // last-pushed SHA (this run's own writes) rather than a fresh `ls-remote`, so a
     // concurrent writer's commits are never adopted as "expected" and then destroyed.
@@ -2794,7 +2800,9 @@ ${issueList}
 Summary:
 ${feedback}
 ${externalFindingsFixBlock}
-</reviewer_feedback>${dispositionFixBlock}${referenceFixBlock}`;
+</reviewer_feedback>${dispositionFixBlock}${referenceFixBlock}
+
+${RUN_LEARNINGS_INSTRUCTION}`;
 
       // Snapshot before this cycle's invoke/commit/push mutate `leaseSha` below — this is the
       // commit the fix pass started from, reported as the cycle summary's `inputCommit`.
@@ -2808,6 +2816,7 @@ ${externalFindingsFixBlock}
         agentStage: "implementation",
         expectsStructuredOutput: false,
       });
+      fixPassRan = true;
       let fixResult = await invokeFix();
       let fixAttempt = 1;
       while (isLlmResultFailure(fixResult, false)
@@ -3093,7 +3102,7 @@ ${externalFindingsFixBlock}
             `[post-push-review] PR #${prNumber} was closed by operator while posting failure comment — ` +
               `genuine failure surfaces as ${terminationReason}`,
           );
-          return { approved, iterations: iteration, finalFeedback: feedback, forcePushedRevisions: forcePushed, terminationReason, costUsd, internalFindings: [...internalFindingsByKey.values()], findingDispositions: finalDispositions(), ...(reviewerFailure ? { failure: reviewerFailure } : {}) };
+          return { approved, iterations: iteration, finalFeedback: feedback, forcePushedRevisions: forcePushed, terminationReason, costUsd, internalFindings: [...internalFindingsByKey.values()], findingDispositions: finalDispositions(), fixPassRan, ...(reviewerFailure ? { failure: reviewerFailure } : {}) };
         }
         // No prior genuine failure — the operator cancel is the sole anomaly.
         terminationReason = "operator_cancelled";
@@ -3108,11 +3117,11 @@ ${externalFindingsFixBlock}
             `[post-push-review] PR #${prNumber} was merged while posting failure comment — ` +
               `genuine failure surfaces as ${terminationReason}`,
           );
-          return { approved, iterations: iteration, finalFeedback: feedback, forcePushedRevisions: forcePushed, terminationReason, costUsd, internalFindings: [...internalFindingsByKey.values()], findingDispositions: finalDispositions(), ...(reviewerFailure ? { failure: reviewerFailure } : {}) };
+          return { approved, iterations: iteration, finalFeedback: feedback, forcePushedRevisions: forcePushed, terminationReason, costUsd, internalFindings: [...internalFindingsByKey.values()], findingDispositions: finalDispositions(), fixPassRan, ...(reviewerFailure ? { failure: reviewerFailure } : {}) };
         }
         terminationReason = "pr_merged";
         console.warn(`[post-push-review] PR #${prNumber} was merged under the run — exiting as pr_merged`);
-        return { approved: true, iterations: iteration, finalFeedback: "", forcePushedRevisions: forcePushed, terminationReason: "pr_merged", costUsd, internalFindings: [...internalFindingsByKey.values()], findingDispositions: finalDispositions() };
+        return { approved: true, iterations: iteration, finalFeedback: "", forcePushedRevisions: forcePushed, terminationReason: "pr_merged", costUsd, internalFindings: [...internalFindingsByKey.values()], findingDispositions: finalDispositions(), fixPassRan };
       }
       throw err;
     }
@@ -3126,6 +3135,7 @@ ${externalFindingsFixBlock}
       costUsd,
       internalFindings: [...internalFindingsByKey.values()],
       findingDispositions: finalDispositions(),
+      fixPassRan,
       ...(reviewerFailure ? { failure: reviewerFailure } : {}),
       ...(terminationReason === "external_review_pending" && reviewedHeadSha ? { reviewedHeadSha } : {}),
     };

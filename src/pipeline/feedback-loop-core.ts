@@ -5,6 +5,7 @@ import { wrapWithPlanningGuard } from "../planning-context-assembly.js";
 import { classifyThrown, type FailureRecord } from "./failure-classification.js";
 import { computeBackoffMs, type RetryPolicy } from "./retry-backoff.js";
 import { inferTestResults, sumUsage, toolTraceLines, type CycleSummaryInput, type CycleVerifyHook } from "./cycle-summary.js";
+import { RUN_LEARNINGS_INSTRUCTION } from "./run-learnings.js";
 
 /**
  * Control flow of the implement/review loop, extracted from `feedbackLoopStep`
@@ -185,6 +186,12 @@ function buildImplementPrompt(
         ? `\n\nReviewer issues:\n${reviewIssues.map((issue, index) => `${index + 1}. ${issue}`).join("\n")}`
         : "";
     prompt += `\n\n## Reviewer Feedback\n\nYou previously attempted to implement ${issueIdentifier}: ${issueTitle}.${issueBlock}\n\nReviewer feedback:\n${reviewFeedback ?? "(none)"}\n\nPlease address every listed issue and use the feedback for context.`;
+  }
+
+  // A pass with reviewer feedback or a verify failure is fixing something. The first pass has
+  // neither, so it has no lesson to record.
+  if (verifyFailure || reviewFeedback || reviewIssues.length > 0) {
+    prompt += `\n\n${RUN_LEARNINGS_INSTRUCTION}`;
   }
 
   if (pastLessons) {

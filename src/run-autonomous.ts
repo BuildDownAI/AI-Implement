@@ -69,6 +69,7 @@ import {
   type StatsPass,
 } from "./run-autopsy.js";
 import { dependenciesMissing, shouldSkipPostPushReview } from "./pipeline/pipeline-loader.js";
+import { writeRunLearnings } from "./pipeline/run-learnings.js";
 import { parsePlanningBlock } from "./planning-block.js";
 import type { LocalRunTokenSummary } from "./local/run-result.js";
 import { prepareScratchExclusionIfGit } from "./pipeline/scratch-exclude.js";
@@ -1598,6 +1599,12 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
           prUrl,
           existingPrUrl: prNumber ? `https://github.com/${githubOwner}/${githubRepo}/pull/${prNumber}` : undefined,
         });
+        writeRunLearnings(workspaceDir, {
+          issueIdentifier,
+          ...attributionField(finalAttribution()),
+          passes: Array.isArray(fbOutputs.passes) ? (fbOutputs.passes as RunAutopsyPasses) : [],
+          postPushReviewFixPassRan: postPushReviewOutputs.fixPassRan === true,
+        });
         await reportRunnerResult(reviewFix, outputCommit, process.env, {
           workspaceDir,
           phase: runnerPhase,
@@ -1645,6 +1652,12 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
         filesChanged,
         extraCostUsd,
         extraCostUnreported,
+      });
+      writeRunLearnings(workspaceDir, {
+        issueIdentifier,
+        ...attributionField(finalAttribution()),
+        passes: statPasses,
+        postPushReviewFixPassRan: postPushReviewOutputs.fixPassRan === true,
       });
       const iterations = typeof fbOutputs.iterations === "number" ? fbOutputs.iterations : "?";
       disposition = prUrl
@@ -1813,6 +1826,12 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       failure,
       stoppedByPostPushReview: postPushReviewRejected,
       existingPrUrl: prNumber ? `https://github.com/${githubOwner}/${githubRepo}/pull/${prNumber}` : undefined,
+    });
+    writeRunLearnings(workspaceDir, {
+      issueIdentifier,
+      ...attributionField(finalAttribution()),
+      passes: Array.isArray(fbOutputs.passes) ? (fbOutputs.passes as RunAutopsyPasses) : [],
+      postPushReviewFixPassRan: postPushReviewOutputs.fixPassRan === true,
     });
     console.warn(
       verifyFailed
