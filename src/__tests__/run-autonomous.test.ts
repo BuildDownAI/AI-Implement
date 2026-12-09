@@ -15,6 +15,7 @@ import {
   type RunnerToolAnswer,
   type RunnerActivityReporting,
 } from "../run-autonomous.js";
+import { decideCleanExitOutcome } from "../monitor-status.js";
 import { DEFAULT_PIPELINE } from "../pipeline/default-pipeline.js";
 import { PipelineRunner } from "../pipeline/runner.js";
 import { loadPipelineDefinition } from "../pipeline/pipeline-loader.js";
@@ -2177,6 +2178,120 @@ describe("runAutonomous", () => {
       failureCode: "REVIEW_UNAPPROVED",
     });
     expect(body.prUrl).toBeUndefined();
+  });
+
+  it.each([
+    { name: "passed", hook: true, passes: [{ verifyExitCode: 0 }], reason: "approved", code: undefined },
+    { name: "last failed after success", hook: true, passes: [{ verifyExitCode: 0 }, { verifyExitCode: 2 }], reason: "verify_failed", code: "VERIFY_FAILED" },
+    { name: "last absent after success", hook: true, passes: [{ verifyExitCode: 0 }, {}], reason: "max_turns", code: "MAX_TURNS_EXHAUSTED" },
+    { name: "empty passes", hook: true, passes: [], reason: "iterations_exhausted", code: "REVIEW_UNAPPROVED" },
+    { name: "no hook", hook: false, passes: [], reason: "verify_failed", code: undefined },
+  ])("no-change grouping parent: $name", async ({ hook, passes, reason, code }) => {
+    vi.stubEnv("AI_IMPLEMENT_GROUPING_PARENT", "true");
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    if (hook) writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nverify: verify.sh\n---\nbody\n");
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeStepsPipeline([
+      ["feedback-loop", { run: vi.fn().mockResolvedValue({ approved: false, iterations: 2, terminationReason: reason, finalFeedback: "PRIVATE HOOK OUTPUT", passes }) }],
+      ["push", { run: vi.fn().mockResolvedValue({ branchPushed: false, prUrl: null }) }],
+    ]);
+    const result = await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+    expect(result.exitCode).toBe(code ? 1 : 0);
+    expect(decideCleanExitOutcome(
+      { id: 1968, phase: "implementation", groupingParent: true },
+      result.exitCode, null, false, false, Date.now(),
+    )).toMatchObject({ jobStatus: code ? "failed" : "completed", finalizeGroupingParent: !code });
+    const body = resultBody(fake);
+    expect(body.prUrl).toBeUndefined();
+    if (!code) {
+      expect(body).toMatchObject({ outcome: "success", noWork: true });
+    } else {
+      expect(body).toMatchObject({ outcome: "failure", failureCode: code });
+      expect(body.noWork).toBeUndefined();
+      expect(body.failure).toEqual({
+        code, category: "unknown", stage: "feedback-loop", attempt: 1, retryable: false,
+        message: "The grouping parent did not pass the required verification.",
+        evidence: { truncated: false },
+      });
+    }
+  });
+
+  it("does not finalize a failed-verify parent when the callback is unavailable", async () => {
+    vi.stubEnv("AI_IMPLEMENT_GROUPING_PARENT", "true");
+    vi.stubEnv("RUNNER_CALLBACK_URL", "");
+    writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nverify: verify.sh\n---\nbody\n");
+    const { pipeline, runner } = makeStepsPipeline([
+      ["feedback-loop", { run: vi.fn().mockResolvedValue({ approved: false, terminationReason: "verify_failed", passes: [{ verifyExitCode: 1 }] }) }],
+      ["push", { run: vi.fn().mockResolvedValue({ branchPushed: false, prUrl: null }) }],
+    ]);
+    const result = await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor() });
+    expect(result.exitCode).toBe(1);
+    expect(decideCleanExitOutcome(
+      { id: 1968, phase: "implementation", groupingParent: true },
+      result.exitCode, null, false, false, Date.now(),
+    )).toEqual({ jobStatus: "failed", finalizeGroupingParent: false, deferForPrRecheck: false });
+  });
+
+  it("preserves a no-change parent's reviewer failure", async () => {
+    vi.stubEnv("AI_IMPLEMENT_GROUPING_PARENT", "true");
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nverify: verify.sh\n---\nbody\n");
+    const failure = { code: "PROVIDER_UNAVAILABLE", category: "transient", stage: "review", attempt: 1, retryable: false, message: "Reviewer unavailable.", evidence: { truncated: false } };
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeStepsPipeline([
+      ["feedback-loop", { run: vi.fn().mockResolvedValue({ approved: false, terminationReason: "provider_unavailable", passes: [], failure }) }],
+      ["push", { run: vi.fn().mockResolvedValue({ branchPushed: false, prUrl: null }) }],
+    ]);
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+    expect(resultBody(fake).failure).toEqual(failure);
+  });
+
+  it.each(["initial", "gap-fill", "review-fix"] as const)("failed first install with approved review: %s", async mode => {
+    const { feedbackLoopStep } = await import("../pipeline/steps/feedback-loop.js");
+    const { implementStep } = await import("../pipeline/steps/implement.js");
+    const { reviewStep } = await import("../pipeline/steps/review.js");
+    const implement = vi.spyOn(implementStep, "run").mockResolvedValue({ filesChanged: [], tokensUsed: 0, exitCode: 0, subagentCount: 0, attempts: 1 });
+    const review = vi.spyOn(reviewStep, "run").mockResolvedValue({ approved: true, issues: [], score: 100, progressDelta: 1, feedback: "ok", tokensUsed: 0, attempts: 1 });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+      vi.stubEnv("RUN_TOKEN", "run-token");
+      if (mode === "gap-fill") vi.stubEnv("PR_NUMBER", "42");
+      if (mode === "review-fix") vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig()));
+      writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nverify: verify.sh\n---\nbody\n");
+      const fake = fakeFetch({ [RESULT]: resultAccepted, [PLANNING_CONTEXT]: noPlanningContext });
+      const push = vi.fn(async (_ctx: PipelineContext, inputs: Record<string, unknown>) => {
+        expect(inputs.draft).toBe(true);
+        return openedPr(9, { draft: inputs.draft });
+      });
+      const runner = new PipelineRunner()
+        .register("install", { run: vi.fn().mockResolvedValue({ installFailed: true, installError: "dependency conflict" }) })
+        .register("feedback-loop", feedbackLoopStep)
+        .register("push", { run: push });
+      const pipeline = { ...DEFAULT_PIPELINE, steps: DEFAULT_PIPELINE.steps.filter(s => ["install", "feedback-loop", "push"].includes(s.id)) };
+      let loop: Record<string, unknown> | undefined;
+      const capture: StepReporter = { report: async () => {} };
+      // Capture the real loop result while retaining the production push skip predicate.
+      const original = feedbackLoopStep.run;
+      runner.register("feedback-loop", { run: async (...args) => { loop = await original(args[0], args[1] as Parameters<typeof original>[1], args[2]); return loop; } });
+      await runAutonomous({ workspaceDir, pipeline, runner, reporter: capture, llmExecutor: makeExecutor(), fetchImpl: fake.fetch, ghSpawn: noReviewThreads });
+      expect(loop).toMatchObject({ approved: false, terminationReason: "verify_failed", iterations: 1 });
+      expect(implement).toHaveBeenCalledTimes(1);
+      expect(review).toHaveBeenCalledTimes(1);
+      if (mode === "initial") {
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(resultBody(fake)).toMatchObject({ outcome: "failure", failureCode: "VERIFY_FAILED", prUrl: "https://github.com/acme/app/pull/9" });
+      } else {
+        expect(push).not.toHaveBeenCalled();
+        if (mode === "gap-fill") expect(resultBody(fake)).toMatchObject({ outcome: "failure", failureCode: "VERIFY_FAILED" });
+        else {
+          expect(routesRequested(fake)).not.toContain(RESULT);
+          expect(log).toHaveBeenCalledWith(expect.stringContaining("pilot result delivery skipped"));
+        }
+      }
+    } finally { implement.mockRestore(); review.mockRestore(); log.mockRestore(); }
   });
 
   it("reports VERIFY_FAILED when the loop ended on a failing verify hook", async () => {

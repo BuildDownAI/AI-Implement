@@ -590,7 +590,17 @@ target different feature branches are not affected.
   `feature → base` PR is open is not dispatchable (the orchestrator probes for the open PR
   before dispatch and holds, dedup untouched) — re-dispatching it produced junk closing PRs /
   pr_not_found churn. The hold releases when the PR merges or closes.
-- **A grouping parent's no-op closing run FINALIZES — it is not a failure.** Most parents
+- **A grouping parent's no-op closing run finalizes only after required verification passes.**
+  The parent's run tests the combined code from its children. When the project has a
+  `verify:` hook, a run cannot succeed unless that hook passed: Case B requires
+  `verifyExitCode: 0` on the last loop pass. A failed or absent last-pass hook goes to
+  failure reporting with the loop reason's failure code and a failure record, with no PR.
+  The runner also exits nonzero in this case, so Fly and local Docker monitors cannot
+  mistake a failed verification for a successful no-op when the callback is unreachable.
+  Restate then finalizes as failed and uses its existing bounded cleanup retries or parks
+  the issue. A failed first install also prevents an approved review from succeeding:
+  the loop returns unapproved with `verify_failed` without another iteration.
+  Projects without a hook retain their existing behavior. Most parents
   exist to group, not to code: their closing run often correctly produces no changes, and the
   runner's push step deliberately no-ops (Case B). All three monitors (GHA, Fly, local Docker)
   now treat a clean exit with no PR on a `grouping_parent` job as finalize — `markMerged` the
