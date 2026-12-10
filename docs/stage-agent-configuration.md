@@ -66,9 +66,20 @@ ModelAbTest ingress client. Every other dispatch gets no row and stores no A/B
 record.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
-ModelAbTest alone assigns the row for the project and issue. If the object does not
-answer, preparation holds with `preparation_failed`; it never guesses a row.
-An issue that started before the toggle was on gets its row at its next run.
+ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
+every stage currently under test: each row is one bit of the issue's mix, taken at the
+stage's position among the stages under test in `AB_TEST_STAGE_NAMES` order. A single
+stage under test therefore reads the lowest bit and alternates every issue; two stages
+under test use two bits and the counter cycles all four mixes. The counter never resets,
+so which row comes first depends on where it stands.
+The assigned rows are stored per issue and stage and reused on every later call, so
+toggling another stage does not move an issue that already has a row. A stage enabled
+after the issue started gets its row at its first run and keeps it from then on. A mix
+stored before rows were persisted is frozen at the fixed-bit rows the earlier code gave
+it (implementation bit 0, planning bit 1, review bit 2), so deployment changes no stored
+assignment. If the object does not answer, preparation holds with `preparation_failed`;
+it never guesses a row. An issue that started before the toggle was on gets its row at
+its next run.
 Preparation receives the assigned row, its stage and the tracker issue id. The stage is
 a value on both the request and the stored record, so the same code serves planning and
 implementation. A record written before the stage became a value is read as

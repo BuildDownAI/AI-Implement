@@ -115,7 +115,7 @@ export async function prepareManagedDispatch(
           ? scope.issueId
           : findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId;
         if (issueId) {
-          const row = await runtime.assignModelAbTestRow(req.projectKey, issueId, stage);
+          const row = await runtime.assignModelAbTestRow(req.projectKey, issueId, stage, underTest);
           abTest = { stage, row, issueId };
         }
       }

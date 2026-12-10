@@ -273,9 +273,12 @@ PATCH the profile, then store the key for its new destination. See [Stored key s
 A project may run the A/B test on `implementation` and `planning` at the same time; each
 stage's toggle is independent. Row assignment and the `abTest` setting are described in
 [A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
-every new issue the next mix of rows for the stages under test, so two stages under test is
-four mixes and each stage still splits its own issues evenly between row 1 and row 2. An
-issue keeps its mix for every later run, and each stage reads its own row from it.
+every new issue the next mix of rows for the stages under test. Each stage reads one bit of
+that mix at its position among the stages currently under test, so a single stage alternates
+every issue and two stages under test give four mixes. Each stage therefore splits its own
+issues evenly between row 1 and row 2, whether one stage or both are under test. An issue
+keeps its mix and its per-stage rows for every later run; toggling another stage does not
+move a row that was already assigned.
 
 `get_fleet_report` returns one `abTest` entry per stored project and stage under test, so a
 project with both stages on has two entries with the same `projectKey` and different `stage`

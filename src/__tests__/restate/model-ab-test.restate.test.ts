@@ -9,7 +9,7 @@ import * as profiles from "../../agent-config-store.js";
 import { acquire, releaseByDispatchId } from "../../dispatch-admission.js";
 import { prepareManagedDispatch } from "../../managed-dispatch-auth.js";
 import { getModelAuthRuntime, __resetModelAuthRuntimeForTests } from "../../model-auth-runtime.js";
-import { VARIANTS, callObject, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+import { VARIANTS, callObject, setObjectStates, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
 
 describe("ModelAbTest project assignments", () => {
   let environments: Map<string, RestateEnvironment>;
@@ -18,8 +18,8 @@ describe("ModelAbTest project assignments", () => {
 
   for (const [variant] of VARIANTS) describe(variant, () => {
     const env = () => environments.get(variant)!;
-    const assign = (project: string, issueId: string, stage: StageName) =>
-      callObject<ModelAbTestRow>(env().baseUrl(), "ModelAbTest", project, "assign", { issueId, stage });
+    const assign = (project: string, issueId: string, stage: StageName, stagesUnderTest: StageName[] = [stage]) =>
+      callObject<ModelAbTestRow>(env().baseUrl(), "ModelAbTest", project, "assign", { issueId, stage, stagesUnderTest });
 
     it("alternates ten sequential issues in strict turn", async () => {
       const project = randomUUID();
@@ -55,23 +55,54 @@ describe("ModelAbTest project assignments", () => {
 
     it("shares four mixes across planning and implementation and advances only once per issue", async () => {
       const project = randomUUID();
+      const active: StageName[] = ["implementation", "planning"];
       const rows = [];
       for (let i = 0; i < 4; i++) {
         const issue = String(i);
-        const planning = await assign(project, issue, "planning");
-        rows.push([await assign(project, issue, "implementation"), planning]);
-        expect(await assign(project, issue, "planning")).toBe(planning);
+        const planning = await assign(project, issue, "planning", active);
+        rows.push([await assign(project, issue, "implementation", active), planning]);
+        expect(await assign(project, issue, "planning", active)).toBe(planning);
       }
       expect(rows).toEqual([["first", "first"], ["second", "first"], ["first", "second"], ["second", "second"]]);
-      expect(await assign(project, "fifth", "review")).toBe("second");
+      // The counter advanced once per issue: the fifth issue's mix is 4, so review's bit 2 is set.
+      expect(await assign(project, "fifth", "review", ["implementation", "planning", "review"])).toBe("second");
+    });
+
+    it("keeps each stage's assigned row when the stages under test change", async () => {
+      const project = randomUUID();
+      expect(await assign(project, "zero", "planning", ["planning"])).toBe("first");
+      // Mix 1 assigned while planning alone is under test reads bit 0: second.
+      expect(await assign(project, "one", "planning", ["planning"])).toBe("second");
+      // Enabling implementation moves planning's position, but its stored row answers.
+      expect(await assign(project, "one", "planning", ["implementation", "planning"])).toBe("second");
+      // Disabling planning again also leaves the stored row alone.
+      expect(await assign(project, "one", "planning", ["planning"])).toBe("second");
+
+      // The same issue gets implementation once; enabling/disabling planning does not change it.
+      const implementation = await assign(project, "one", "implementation", ["implementation", "planning"]);
+      expect(await assign(project, "one", "implementation", ["implementation"])).toBe(implementation);
+      expect(await assign(project, "one", "implementation", ["implementation", "planning"])).toBe(implementation);
+    });
+
+    it("freezes a mix stored before per-issue rows at its old fixed-bit rows", async () => {
+      const project = randomUUID();
+      // A mix written by the fixed-bit implementation: implementation bit 0, planning bit 1, review bit 2.
+      await setObjectStates(env().adminAPIBaseUrl(), "ModelAbTest", project, { "mix:existing": 6, turn: 7 });
+      expect(await assign(project, "existing", "implementation", ["implementation", "planning"])).toBe("first");
+      // Position-based assignment with planning alone would read bit 0 (first); the stored mix keeps bit 1 (second).
+      expect(await assign(project, "existing", "planning", ["planning"])).toBe("second");
+      expect(await assign(project, "existing", "review", ["planning", "review"])).toBe("second");
+      // A later issue still takes the next turn from the counter, unaffected by the migrated record.
+      expect(await assign(project, "next", "planning", ["planning"])).toBe("second");
     });
 
     it("gives eight issues all eight three-stage mixes", async () => {
       const project = randomUUID();
+      const active: StageName[] = ["implementation", "planning", "review"];
       const rows = [];
       for (let mix = 0; mix < 8; mix++) {
         const row = [];
-        for (const stage of STAGE_NAMES) row.push(await assign(project, String(mix), stage));
+        for (const stage of STAGE_NAMES) row.push(await assign(project, String(mix), stage, active));
         expect(row).toEqual([mix & 2 ? "second" : "first", mix & 1 ? "second" : "first", mix & 4 ? "second" : "first"]);
         rows.push(row.join("/"));
       }
@@ -82,7 +113,8 @@ describe("ModelAbTest project assignments", () => {
       const project = randomUUID();
       await assign(project, "zero", "planning");
       expect(await callObject<ModelAbTestRow>(env().baseUrl(), "ModelAbTest", project, "assign", { issueId: "one" })).toBe("second");
-      expect(await assign(project, "one", "planning")).toBe("first");
+      // The same mix (1) read by a lone planning stage's lowest bit is also the second row.
+      expect(await assign(project, "one", "planning")).toBe("second");
     });
 
     it("returns rows through the real ingress client and forwards replacement fetch", async () => {
@@ -93,8 +125,8 @@ describe("ModelAbTest project assignments", () => {
         return fetch(input, init);
       };
       const deps = { baseUrl: env().baseUrl(), fetchImpl };
-      expect(await assignModelAbTestRow(project, "one", "implementation", deps)).toBe("first");
-      expect(await assignModelAbTestRow(project, "two", "implementation", deps)).toBe("second");
+      expect(await assignModelAbTestRow(project, "one", "implementation", ["implementation"], deps)).toBe("first");
+      expect(await assignModelAbTestRow(project, "two", "implementation", ["implementation"], deps)).toBe("second");
       expect(requests).toHaveLength(2);
       expect(requests.every(url => url.startsWith(`${deps.baseUrl}/ModelAbTest/`))).toBe(true);
     });
@@ -122,7 +154,8 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
     }).ok).toBe(true);
     __resetModelAuthRuntimeForTests();
     const runtime = getModelAuthRuntime({ githubAppId: "1", githubAppPrivateKey: "synthetic", sessionImage: "synthetic" });
-    runtime.assignModelAbTestRow = (projectKey, issueId, stage) => assignModelAbTestRow(projectKey, issueId, stage, { baseUrl: environment.baseUrl() });
+    runtime.assignModelAbTestRow = (projectKey, issueId, stage, stagesUnderTest) =>
+      assignModelAbTestRow(projectKey, issueId, stage, stagesUnderTest, { baseUrl: environment.baseUrl() });
     runtime.preparationDeps = () => ({
       ownership: runtime.ownership,
       credentials: { ...runtime.credentials, resolveProtectedSecret: ref => ref.startsWith("model-account:ab-p") ? "synthetic-ab-key" : null },
@@ -137,7 +170,7 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
       workflowFile: "claude-implement.yml" }, runtime);
   }
 
-  it("gives four planning issues rows first, first, second, second, then leaves implementation alone", async () => {
+  it("alternates four planning issues first, second, first, second, then leaves implementation alone", async () => {
     const store = profiles;
     getDb();
     initMappingsTable();
@@ -163,11 +196,11 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
     if (third.kind !== "launch" || fourth.kind !== "launch") throw new Error("expected managed planning launches");
     if (first.kind !== "launch" || second.kind !== "launch") throw new Error("expected managed planning launches");
     expect(stored("plan-1").abTest).toMatchObject({ stage: "planning", row: "first" });
-    expect(stored("plan-2").abTest).toMatchObject({ stage: "planning", row: "first" });
-    expect(stored("plan-3").abTest).toMatchObject({ stage: "planning", row: "second" });
+    expect(stored("plan-2").abTest).toMatchObject({ stage: "planning", row: "second" });
+    expect(stored("plan-3").abTest).toMatchObject({ stage: "planning", row: "first" });
     expect(stored("plan-4").abTest).toMatchObject({ stage: "planning", row: "second" });
-    expect(third.snapshot.stages.planning).toMatchObject({ accountProfileId: "ab-p2", model: "second-model" });
-    expect(stored("plan-3").selection.planning.chosen).toBe(1);
+    expect(second.snapshot.stages.planning).toMatchObject({ accountProfileId: "ab-p2", model: "second-model" });
+    expect(stored("plan-2").selection.planning.chosen).toBe(1);
     expect(third.snapshot.stages.planning.agent).toBe(first.snapshot.stages.planning.agent);
     expect(third.snapshot.stages.planning.invocationTimeoutMs).toBe(first.snapshot.stages.planning.invocationTimeoutMs);
     expect(third.snapshot.sources.planning).toEqual(first.snapshot.sources.planning);

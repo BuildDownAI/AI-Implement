@@ -32,7 +32,7 @@ import { assignModelAbTestRow } from "./restate/model-ab-test.js";
 type RuntimeConfig = Pick<AppConfig, "githubAppId" | "githubAppPrivateKey" | "sessionImage">;
 
 export interface ModelAuthRuntime {
-  assignModelAbTestRow?: (projectKey: string, issueId: string, stage: StageName) => Promise<"first" | "second">;
+  assignModelAbTestRow?: (projectKey: string, issueId: string, stage: StageName, stagesUnderTest: readonly StageName[]) => Promise<"first" | "second">;
   /** Shared with the routes. */
   sessionStore: ModelSessionStore;
   /** Shared with the routes and the adapter. */
