@@ -267,17 +267,29 @@ export function loadStoredFallbackModels(dispatchId: string): Partial<Record<Sta
 
 interface StoredAbTest { stage: AbTestStageName; row: "first" | "second"; issueId: string; reason?: "no-second-row" }
 
-export function loadStoredAbTest(dispatchId: string): (StoredAbTest & { projectKey: string; chosen: number }) | undefined {
+export function loadStoredAbTests(dispatchId: string): Array<StoredAbTest & { projectKey: string; chosen: number }> {
   const row = readSnapshotRow(dispatchId);
-  if (!row) return undefined;
+  if (!row) return [];
   try {
     const parsed = JSON.parse(row.resolved_config_json);
-    const abTest = parsed.abTest;
-    // Records written before the stage became a value carry `implementation`.
-    const stage: AbTestStageName = isAbTestStage(abTest?.stage) ? abTest.stage : "implementation";
-    if (!["first", "second"].includes(abTest?.row) || typeof abTest.issueId !== "string") return undefined;
-    return { stage, row: abTest.row, issueId: abTest.issueId, reason: abTest.reason, projectKey: row.project_key, chosen: parsed.selection?.[stage]?.chosen ?? 0 };
-  } catch { return undefined; }
+    // `abTests` is the current form; the single `abTest` object written before
+    // it is read as a one-record list. An explicit empty list yields no records
+    // and does not revive the legacy key.
+    const records: Array<{ stage?: unknown; row?: unknown; issueId?: unknown; reason?: unknown } | null> = Array.isArray(parsed.abTests)
+      ? parsed.abTests
+      : parsed.abTest ? [parsed.abTest] : [];
+    const stored: Array<StoredAbTest & { projectKey: string; chosen: number }> = [];
+    for (const record of records) {
+      if (!record) continue;
+      // Records written before the stage became a value carry `implementation`.
+      const stage: AbTestStageName = typeof record.stage === "string" && isAbTestStage(record.stage) ? record.stage : "implementation";
+      // Validate each record on its own, so one malformed element cannot discard
+      // the valid ones beside it.
+      if ((record.row !== "first" && record.row !== "second") || typeof record.issueId !== "string") continue;
+      stored.push({ stage, row: record.row, issueId: record.issueId, reason: record.reason as StoredAbTest["reason"], projectKey: row.project_key, chosen: parsed.selection?.[stage]?.chosen ?? 0 });
+    }
+    return stored;
+  } catch { return []; }
 }
 
 type SelectionMetadata = Pick<ConfiguredStageResolution, "selection" | "accountFallbacks"> & { abTest?: StoredAbTest };

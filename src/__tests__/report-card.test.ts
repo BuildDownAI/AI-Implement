@@ -134,16 +134,31 @@ describe("getIssueReportCard", () => {
     insert.run("fallback", "ab", "implementation", "openrouter", "fallback");
     insert.run("other", "fallback", "review", "openai", "reviewer");
     const runs = rc.getIssueReportCard("AII-AB")!.runs;
-    expect(runs.map(run => run.abTest)).toEqual([
-      { stage: "implementation", row: "second" },
-      { stage: "implementation", row: "first", reason: "no-second-row" }, null, null,
+    expect(runs.map(run => run.abTests)).toEqual([
+      [{ stage: "implementation", row: "second" }],
+      [{ stage: "implementation", row: "first", reason: "no-second-row" }], [], [],
     ]);
+    expect(runs.some(run => "abTest" in run)).toBe(false);
     expect(runs.map(run => run.invocations)).toEqual([
       [{ stage: "planning", provider: "openai", model: "planner" },
         { stage: "implementation", provider: "openai", model: "primary" },
         { stage: "implementation", provider: "openrouter", model: "fallback" }],
       [{ stage: "review", provider: "openai", model: "reviewer" }], [], [],
     ]);
+  });
+
+  it("reads every A/B record of one run in order", () => {
+    insertDispatch({ issueIdentifier: "AII-2AB", dispatchId: "two-ab", dispatchedAt: 1 });
+    storeSnapshot("two-ab", "frozen", false, [
+      { row: "first", issueId: "issue", stage: "planning" },
+      { row: "second", issueId: "issue", stage: "implementation" },
+    ]);
+    const runs = rc.getIssueReportCard("AII-2AB")!.runs;
+    expect(runs[0]!.abTests).toEqual([
+      { stage: "planning", row: "first" },
+      { stage: "implementation", row: "second" },
+    ]);
+    expect(runs[0]).not.toHaveProperty("abTest");
   });
 
   it("keeps reported totals separate from estimates across dispatches without storing estimates", () => {
@@ -1255,9 +1270,13 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" | "review" }, provider = "openai", fallbackModel?: string, projectKey = "project") {
+type StoredAbTestFixture = { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" | "review" };
+
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: StoredAbTestFixture | StoredAbTestFixture[], provider = "openai", fallbackModel?: string, projectKey = "project") {
+  const records = abTest === undefined ? [] : Array.isArray(abTest) ? abTest : [abTest];
+  const first = records[0];
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
-    agent: "codex", provider, model: stage === (abTest?.stage ?? "implementation") ? model : stage,
+    agent: "codex", provider, model: stage === (first?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
   }]));
   const sources = Object.fromEntries(Object.entries(stages).map(([stage, selection]) =>
@@ -1266,10 +1285,18 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
     id: "profile", identity: "profile", revision: 1, agent: "codex", provider: "openai", authMode: "openai-api-key",
   }]));
   const revision = { configRevisionId: "revision", revision: 1 };
+  const chosenFor = (record: StoredAbTestFixture) => record.chosen ?? (record.row === "second" && !record.reason ? 1 : 0);
+  const storedAbTest = records.length === 0 ? {} : Array.isArray(abTest) ? {
+    selection: Object.fromEntries(records.map(record => [record.stage ?? "implementation", { chosen: chosenFor(record) }])),
+    abTests: records,
+  } : {
+    selection: { [first!.stage ?? "implementation"]: { chosen: chosenFor(first!) } },
+    abTest: { stage: "implementation", ...first! },
+  };
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, 1)`).run(dispatchId, dispatchId, projectKey,
-      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { [abTest.stage ?? "implementation"]: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
+      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...storedAbTest }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
 
@@ -1470,6 +1497,20 @@ describe("fleet A/B comparison", () => {
     expect(rc.getFleetReport().abTest.find(entry => entry.stage === "review")).toMatchObject({ stage: "review", first: {
       jobs: 1, stageJobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1,
     } });
+  });
+
+  it("adds a run once per stored record, under each record's project and stage", () => {
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "mixed-records", issueId: "dispatch-identity", dispatchedAt: at });
+    storeSnapshot("mixed-records", "mixed-model", false, [
+      { row: "first", issueId: "issue", stage: "implementation" },
+      { row: "second", issueId: "issue", stage: "review", chosen: 1 },
+    ], "openai", undefined, "two-record-project");
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === "two-record-project");
+    expect(entries.map(entry => [entry.stage, entry.first.issues, entry.first.jobs, entry.second.issues, entry.second.jobs]).sort()).toEqual([
+      ["implementation", 1, 1, 0, 0],
+      ["review", 0, 0, 1, 1],
+    ]);
   });
 
   it("includes PR-scoped review-fix outcomes without implementation A/B metadata", async () => {

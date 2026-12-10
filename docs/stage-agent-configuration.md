@@ -104,17 +104,23 @@ the rejected account is not retained as a row-1 fallback. A stored snapshot is n
 rechecked or rewritten. A row 1 that fails the capability check remains a configuration
 error. Operational database failures still fail preparation.
 
-The immutable `resolved_config_json` stores `abTest: { stage, row, issueId }`, always
-retaining the row from ModelAbTest, plus `reason: "no-second-row"`
-when ordinary resolution is used instead. Retries reuse that record;
-`loadStoredAbTest` reads it with the stage, project key and stored selection for that stage
-`chosen` index (defaulting to 0 without a stored selection). A run is moved if that
-index differs from its row (0 for first, 1 for second), or a call for the stage under test
-differs from its stored model or provider. Fleet comparisons exclude every run of
-a moved issue from that row’s figures. Planning comparisons use linked implementation
-and review-fix jobs for outcomes, while usage and stage duration come from planning
-runs. Without an explicit row there is no new key. Managed dispatch omits A/B assignment for an issue-model override on the stage
-under test.
+The immutable `resolved_config_json` records each A/B row as
+`{ stage, row, issueId }`, always retaining the row from ModelAbTest, plus
+`reason: "no-second-row"` when ordinary resolution is used instead. A run's rows are
+read from `abTests`, a list of such records, when present; records written before that
+key was a list carry a single `abTest` object, which readers treat as a one-record list.
+An explicit empty `abTests` list does not fall back to it. A record
+with no valid stage is `implementation`, and one with an unknown row or no issue id is
+dropped on its own. Retries reuse the stored records; `loadStoredAbTests` reads them
+with the stage, project key and stored selection for that stage's `chosen` index
+(defaulting to 0 without a stored selection). A run is moved if that index differs
+from its row (0 for first, 1 for second), or a call for the stage under test differs
+from its stored model or provider. Fleet comparisons exclude every run of a moved
+issue from that row’s figures, and a run with more than one record contributes once per
+record under its stage. Planning comparisons use linked implementation and review-fix
+jobs for outcomes, while usage and stage duration come from planning runs. Without an
+explicit row there is no new key. Managed dispatch omits A/B assignment for an
+issue-model override on the stage under test.
 Historical `preferOpenModel` metadata is discarded on read and omitted on the next save.
 
 Before rolling back this feature, remove the `abTest` key entirely from every
