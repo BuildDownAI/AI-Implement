@@ -143,7 +143,7 @@ export type StageConfigResolution = LegacyStageResolution | ConfiguredStageResol
 
 export interface ResolveStageAgentConfigInput {
   abTestRow?: "first" | "second";
-  /** The stage carrying the A/B row; defaults to the stored project toggle. */
+  /** The stage carrying the A/B row; a call that gives a row but no stage means implementation. */
   abTestStage?: AbTestStageName;
   orchestratorDefaults: StageAgentConfigurationV1;
   projectConfig?: StageAgentConfigurationV1 | null;

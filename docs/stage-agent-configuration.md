@@ -56,8 +56,8 @@ true on both stages at once.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
-legacy projects. Checking one stage disables the other's checkbox and names the stage
-under test until it is turned off.
+legacy projects. Each stage's checkbox is independent, so a project may have both
+stages under test at once.
 The admin-only `set_project_stage` tool can also set `abTest`.
 Managed dispatch asks ModelAbTest for the row of its own stage: a planning dispatch
 for `planning`, an implementation or review-fix dispatch for `implementation`. A

@@ -790,28 +790,31 @@ describe("projects page agents tab", () => {
     expect(checkbox("implementation").checked).toBe(false);
     expect(checkbox("planning").checked).toBe(false);
     expect(m.doc.getElementById("md-agents-save")!.textContent).toBe("Save agent settings");
+    // Each stage's checkbox is independent: turning one on leaves the other usable.
     checkbox("implementation").checked = true;
     fire(m.doc, checkbox("implementation"));
-    expect(checkbox("planning").disabled).toBe(true);
-    expect(m.doc.querySelector('[data-ag-ab-test-hint="planning"]')!.textContent).toContain("implementation");
+    expect(checkbox("planning").disabled).toBe(false);
+    expect(m.doc.querySelector('[data-ag-ab-test-hint="planning"]')).toBeNull();
     stored.stages = { implementation: { abTest: true } };
     await m.win.saveAgentConfig();
     expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: true } } });
     await open(m);
     expect(checkbox("implementation").checked).toBe(true);
-    expect(checkbox("planning").disabled).toBe(true);
-    checkbox("implementation").checked = false;
-    fire(m.doc, checkbox("implementation"));
+    expect(checkbox("planning").checked).toBe(false);
     expect(checkbox("planning").disabled).toBe(false);
+    // Both stages can be under test at once.
     checkbox("planning").checked = true;
     fire(m.doc, checkbox("planning"));
-    expect(checkbox("implementation").disabled).toBe(true);
-    stored.stages = { implementation: { abTest: false }, planning: { abTest: true } };
+    expect(checkbox("implementation").checked).toBe(true);
+    expect(checkbox("implementation").disabled).toBe(false);
+    stored.stages = { implementation: { abTest: true }, planning: { abTest: true } };
     await m.win.saveAgentConfig();
-    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: false }, planning: { abTest: true } } });
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { planning: { abTest: true } } });
     await open(m);
+    expect(checkbox("implementation").checked).toBe(true);
     expect(checkbox("planning").checked).toBe(true);
-    expect(checkbox("implementation").disabled).toBe(true);
+    expect(checkbox("implementation").disabled).toBe(false);
+    expect(checkbox("planning").disabled).toBe(false);
   });
 
   const claudeAccount = (overrides: Mapping = {}) => account({
