@@ -925,6 +925,14 @@ export const projectsScript = `
     return agentState && Array.isArray(agentState.abTestStages) ? agentState.abTestStages : [];
   }
 
+  function agAbTestStage() {
+    var stages = agAbTestStages();
+    for (var i = 0; i < stages.length; i++) {
+      if (agentState.abTest[stages[i]]) return stages[i];
+    }
+    return '';
+  }
+
   function agEffective(stage, field) {
     var d = agDraft(stage, field);
     if (d.mode === 'override' && agText(d.value) !== '') return { value: d.value, source: 'project' };
@@ -1014,9 +1022,12 @@ export const projectsScript = `
           + '<div>' + agValueControl(stage, field) + (field === 'fallbackModel' ? '<div class="field-hint">Without a fallback account: used for the rest of the run after this stage&#39;s model reports it is at capacity. With a fallback account: runs on that account, as the first fallback and as row 2 of the A/B test.</div>' : '') + '<div class="field-hint" data-ag-preview="' + window.escAttr(stage + '.' + field) + '">' + window.esc(agPreviewText(stage, field)) + '</div></div></div>';
       }).join('');
       if (agAbTestStages().indexOf(stage) !== -1) {
+        var underTest = agAbTestStage();
         var checked = !!agentState.abTest[stage];
+        var disabled = underTest && underTest !== stage;
         var checkboxId = stage === 'implementation' ? 'md-agents-ab-test' : 'md-agents-ab-test-' + stage;
-        rows += '<label><input type="checkbox" id="' + window.escAttr(checkboxId) + '" data-ag-ab-test data-stage="' + window.escAttr(stage) + '"' + (checked ? ' checked' : '') + '> A/B test: divide issues between row 1 and row 2 of the account list</label><div class="field-hint">When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.</div>';
+        rows += '<label><input type="checkbox" id="' + window.escAttr(checkboxId) + '" data-ag-ab-test data-stage="' + window.escAttr(stage) + '"' + (checked ? ' checked' : '') + (disabled ? ' disabled' : '') + '> A/B test: divide issues between row 1 and row 2 of the account list</label><div class="field-hint">When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.</div>';
+        if (disabled) rows += '<div class="field-hint" data-ag-ab-test-hint="' + window.escAttr(stage) + '">' + window.esc(underTest) + ' is under test; turn it off there before enabling this stage.</div>';
       }
       var problem = agStageProblem(stage);
       return '<div style="margin-bottom:14px"><div style="font-size:12px;font-weight:500;color:var(--fg-secondary);margin-bottom:8px">' + window.esc(stage) + '</div>' + rows
@@ -1199,6 +1210,11 @@ export const projectsScript = `
       var t = ev.target;
       if (t.hasAttribute && t.hasAttribute('data-ag-ab-test')) {
         agentState.abTest[t.dataset.stage] = t.checked;
+        if (t.checked) {
+          agAbTestStages().forEach(function (stage) {
+            if (stage !== t.dataset.stage) agentState.abTest[stage] = false;
+          });
+        }
         agRender();
         return;
       }

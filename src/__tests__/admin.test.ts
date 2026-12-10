@@ -7540,7 +7540,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect(count("stage_agent_config_revisions")).toBe(revs);
   });
 
-  it.each([false, true])("accepts two stages under test on the merged single-stage path and keeps both toggles (configured=%s)", async (configured) => {
+  it.each([false, true])("accepts two stages under test on the merged save path and keeps both toggles (configured=%s)", async (configured) => {
     const t = await seed();
     modules.agentConfigStore.setProjectConfigured("APP", configured);
     const deps = readyDeps();
