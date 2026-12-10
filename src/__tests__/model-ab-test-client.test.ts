@@ -10,7 +10,7 @@ describe("assignModelAbTestRow failures", () => {
       "POST /ModelAbTest/project/assign": { status: 503, text: "Ingress unavailable" },
     });
 
-    await expect(assignModelAbTestRow("project", "issue", { baseUrl, fetchImpl: ingress.fetch }))
+    await expect(assignModelAbTestRow("project", "issue", "implementation", { baseUrl, fetchImpl: ingress.fetch }))
       .rejects.toMatchObject({ status: 503, message: expect.stringContaining("Ingress unavailable") });
     expect(ingress.calls).toHaveLength(1);
   });
@@ -21,7 +21,7 @@ describe("assignModelAbTestRow failures", () => {
       "POST /ModelAbTest/project/assign": () => { throw error; },
     });
 
-    await expect(assignModelAbTestRow("project", "issue", { baseUrl, fetchImpl: ingress.fetch }))
+    await expect(assignModelAbTestRow("project", "issue", "implementation", { baseUrl, fetchImpl: ingress.fetch }))
       .rejects.toBe(error);
     expect(ingress.calls).toHaveLength(1);
   });
@@ -30,7 +30,7 @@ describe("assignModelAbTestRow failures", () => {
     const timeout = stubAbortTimeout(10_000);
     const ingress = fakeFetch({ "POST /ModelAbTest/project/assign": hangUntilAborted });
 
-    await expect(assignModelAbTestRow("project", "issue", { baseUrl, fetchImpl: ingress.fetch }))
+    await expect(assignModelAbTestRow("project", "issue", "implementation", { baseUrl, fetchImpl: ingress.fetch }))
       .rejects.toMatchObject({ name: "TimeoutError" });
     expect(timeout).toHaveBeenCalledExactlyOnceWith(10_000);
     expect(ingress.calls).toHaveLength(1);
