@@ -54,6 +54,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     case "get_project_stage_settings": return { teamKey: "BDS" };
     case "unpark_issue": return { identifier: "CON-146" };
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
+    case "apply_creation_settings": return { settings: { stageDefaults: "legacy" } };
     case "set_project_execution_mode": return { teamKey: "BDS", mode: "github-actions" };
     case "start_deploy": return { branch: "testing", requestedBy: "test" };
     case "add_model_account": return {
@@ -524,7 +525,7 @@ describe("orchestratorTools (Restate)", () => {
       backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
     // Only the project tools are reachable with the projects grant.
-    for (const { name } of admins.filter((handler) => handler.name !== "set_project_agent_mode" && handler.name !== "set_project_execution_mode")) {
+    for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
@@ -685,6 +686,41 @@ describe("orchestratorTools (Restate)", () => {
     } finally {
       setProjectConfigured("BDS", false);
       setOrchestratorDefaults({ version: 1, mode: "legacy" });
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("apply_creation_settings applies for a projects token and refuses other callers (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const previous = {
+      RUNNER_TOKEN_SECRET: process.env.RUNNER_TOKEN_SECRET,
+      CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.RUNNER_TOKEN_SECRET = "restate-creation-test-secret";
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "restate-creation-test-token";
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      setOrchestratorDefaults({ version: 1, mode: "legacy" });
+      const call = (caller: Caller) => callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "apply_creation_settings", {
+        caller, args: { settings: { stageDefaults: "configured" } },
+      });
+      const projects = serviceCaller({ grants: ["projects"] });
+      const applied = await call(projects);
+      expect(applied.isError).toBeFalsy();
+      expect(JSON.parse(applied.content[0].text)).toEqual({ results: { stageDefaults: { status: "applied" } } });
+      const unchanged = await call(projects);
+      expect(JSON.parse(unchanged.content[0].text)).toEqual({ results: { stageDefaults: { status: "unchanged" } } });
+      for (const caller of [serviceCaller(), serviceCaller({ grants: ["deploy"] }), { kind: "human", email: "u@example.com", role: "user", grants: [] } as Caller]) {
+        const refused = await call(caller);
+        expect(refused.isError).toBe(true);
+        expect(refused.content?.[0]?.text).toBe("forbidden: apply_creation_settings requires the admin role");
+      }
+    } finally {
+      setOrchestratorDefaults({ version: 1, mode: "legacy" });
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
   });
 

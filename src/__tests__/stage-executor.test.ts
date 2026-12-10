@@ -7,7 +7,7 @@ import type { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "../pipeline/steps/install-skills.js";
-import { AgentRecoveryRequiredError, AgentStageError, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel } from "../pipeline/stage-executor.js";
+import { AgentRecoveryRequiredError, AgentStageError, createLegacyRecordingExecutor, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel } from "../pipeline/stage-executor.js";
 import { ClaudeCliExecutor } from "../pipeline/executor.js";
 import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { collectedInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
@@ -16,7 +16,7 @@ import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 import { ModelAuthClientError } from "../model-auth-client.js";
 import type { ModelAuthClient, ModelInvocation } from "../model-auth-client.js";
-import type { InvokeParams, LLMExecutor, LLMResult } from "../pipeline/types.js";
+import { sanitizeAttribution, sanitizeInvocationRecords, type InvokeParams, type LLMExecutor, type LLMResult } from "../pipeline/types.js";
 import { testDir, testTempRoot } from "./helpers/test-dir.js";
 
 const codexCtorOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
@@ -1506,5 +1506,140 @@ describe("stage-owned OpenRouter meter", () => {
     expect(first.close).toHaveBeenCalledOnce();
     expect(second.close).toHaveBeenCalledOnce();
     expect(collectedOpenRouterGenerations().map(g => g.generationIds)).toEqual([["gen-first"], ["gen-second"]]);
+  });
+});
+
+describe("createLegacyRecordingExecutor", () => {
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  const legacyParams: InvokeParams = { prompt: "p", model: "caller-model", maxTurns: 7 };
+
+  it("records one sanitize-ready invocation per call with the legacy identity and resolved model", async () => {
+    const result: LLMResult = {
+      ...ok,
+      attempts: 2,
+      telemetry: { outcome: "success", numTurns: 1, durationMs: 5, costUsd: 0.25, tokensIn: 20, tokensOut: 4, cacheReadTokens: 12, cacheCreationTokens: 6 },
+    };
+    const legacy = fakeExec(result);
+    const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "anthropic-api-key" });
+
+    // A legacy call site can leave the model undefined; the wrapper records the run's resolved model.
+    const call = { ...legacyParams, model: undefined as never, agentStage: "review" as const };
+    const returned = await ex.invoke(call);
+
+    // The resolved model is forwarded too, so the CLI runs the model the attribution charges.
+    expect(legacy.invoke).toHaveBeenCalledWith({ ...call, model: "resolved-model" });
+    expect(returned).toBe(result);
+
+    const records = collectedInvocations();
+    expect(records).toHaveLength(1);
+    const { attribution, ...rest } = records[0];
+    expect(sanitizeAttribution(attribution)).toEqual(attribution);
+    expect(attribution).toMatchObject({
+      version: 1,
+      stage: "review",
+      snapshotId: "legacy",
+      profileId: null,
+      agent: "claude",
+      provider: "anthropic",
+      model: "resolved-model",
+      authMode: "anthropic-api-key",
+      limit: { kind: "max_turns", value: 7 },
+      outcome: "success",
+      usage: { availability: "complete", tokensIn: 20, tokensOut: 4, costUsd: 0.25, costStatus: "reported" },
+    });
+    expect(rest).toEqual({ cacheReadTokens: 12, cacheCreationTokens: 6, attempts: 2 });
+  });
+
+  it("defaults an absent stage to implementation and records a null limit and missing usage", async () => {
+    const legacy = fakeExec({ stdout: "", exitCode: 0, tokensUsed: 0 });
+    const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "claude-subscription" });
+
+    // `model` is typed required but a legacy call site can leave it undefined; the wrapper records the resolved model.
+    await ex.invoke({ prompt: "p", model: undefined as never });
+
+    expect(legacy.invoke).toHaveBeenCalledWith({ prompt: "p", model: "resolved-model" });
+    const [record] = collectedInvocations();
+    expect(record.attribution).toMatchObject({
+      stage: "implementation",
+      model: "resolved-model",
+      authMode: "claude-subscription",
+      limit: null,
+      outcome: "success",
+      usage: null,
+    });
+    expect(sanitizeAttribution(record.attribution)).toEqual(record.attribution);
+  });
+
+  it("records the call's per-phase model when one is sent", async () => {
+    const legacy = fakeExec(ok);
+    const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "anthropic-api-key" });
+
+    // A per-phase override such as `models.review` is what the run actually sends, so it is charged.
+    await ex.invoke({ prompt: "p", model: "review-model", agentStage: "review" });
+
+    expect(legacy.invoke).toHaveBeenCalledWith({ prompt: "p", model: "review-model", agentStage: "review" });
+    const [record] = collectedInvocations();
+    expect(record.attribution).toMatchObject({
+      stage: "review",
+      model: "review-model",
+      provider: "anthropic",
+    });
+    expect(sanitizeAttribution(record.attribution)).toEqual(record.attribution);
+  });
+
+  it("falls back to the resolved run model when the call sends an empty model, and forwards it", async () => {
+    const legacy = fakeExec(ok);
+    const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "anthropic-api-key" });
+
+    await ex.invoke({ prompt: "p", model: "", agentStage: "review" });
+
+    expect(legacy.invoke).toHaveBeenCalledWith({ prompt: "p", model: "resolved-model", agentStage: "review" });
+    expect(collectedInvocations()[0].attribution).toMatchObject({ stage: "review", model: "resolved-model" });
+  });
+
+  it("records a call whose attribution cannot be sanitized, so delivery counts it as dropped", async () => {
+    // An operator-set CLAUDE_MODEL or a WORKFLOW.md model can exceed the attribution bound.
+    const tooLong = "m".repeat(200);
+    const ex = createLegacyRecordingExecutor(fakeExec(ok), { model: tooLong, authMode: "anthropic-api-key" });
+
+    await ex.invoke({ prompt: "p", model: undefined as never, agentStage: "implementation" });
+
+    const records = collectedInvocations();
+    expect(records).toHaveLength(1);
+    expect(sanitizeAttribution(records[0].attribution)).toBeNull();
+    // `postRunnerResult` reports this as `invocationsDropped`, so the orchestrator keeps usage partial.
+    expect(sanitizeInvocationRecords(records)).toEqual({ valid: [], dropped: 1 });
+  });
+
+  it("reports a legacy Bedrock run's provider and bedrock auth mode", async () => {
+    const ex = createLegacyRecordingExecutor(fakeExec(ok), {
+      model: "claude-bedrock",
+      provider: "bedrock",
+      authMode: "bedrock",
+    });
+
+    await ex.invoke({ prompt: "p", model: undefined as never, agentStage: "implementation" });
+
+    const [record] = collectedInvocations();
+    expect(record.attribution).toMatchObject({ provider: "bedrock", authMode: "bedrock", agent: "claude", model: "claude-bedrock" });
+    expect(sanitizeAttribution(record.attribution)).toEqual(record.attribution);
+  });
+
+  it("records one error invocation, with the carried usage, and rethrows the same error", async () => {
+    const err = Object.assign(new Error("boom"), {
+      attempts: 3,
+      telemetry: { outcome: "error", numTurns: null, durationMs: 5, costUsd: null, tokensIn: 1, tokensOut: null },
+    });
+    const ex = createLegacyRecordingExecutor(fakeExec(err), { model: "resolved-model", authMode: "anthropic-api-key" });
+
+    await expect(ex.invoke({ ...legacyParams, agentStage: "implementation" })).rejects.toBe(err);
+
+    expect(collectedInvocations()).toHaveLength(1);
+    expect(collectedInvocations()[0]).toMatchObject({
+      attempts: 3,
+      attribution: { outcome: "error", usage: { availability: "partial", tokensIn: 1, tokensOut: null, costUsd: null } },
+    });
   });
 });

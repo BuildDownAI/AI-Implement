@@ -53,7 +53,7 @@ import {
 } from "./model-auth-client.js";
 import { EXECUTION_POLICY_ENV, MODEL_AUTH_BACKENDS, MODEL_AUTH_ENV, type ModelAuthBackend, type ModelAuthFinishHandling } from "./model-auth-contract.js";
 import { STAGE_NAMES } from "./agent-config.js";
-import { ACCOUNT_FALLBACK_CODES, AgentRecoveryRequiredError, createStageExecutor, type StageExecutorOptions } from "./pipeline/stage-executor.js";
+import { ACCOUNT_FALLBACK_CODES, AgentRecoveryRequiredError, createLegacyRecordingExecutor, createStageExecutor, type StageExecutorOptions } from "./pipeline/stage-executor.js";
 import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
 import type { ReviewFixMetadataV1, ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
 import { ActivityReporter, type ActivityDetailValue } from "./pipeline/activity-reporter.js";
@@ -1247,6 +1247,20 @@ function buildConfiguredRun(
   return run;
 }
 
+/** The provider a legacy run's model subprocess uses, reported on its invocation records. */
+function legacyRecordingProvider(provider: string | undefined): "anthropic" | "bedrock" {
+  return provider === "bedrock" ? "bedrock" : "anthropic";
+}
+
+/** The credential a legacy run's model subprocess uses, reported on its invocation records. */
+function legacyRecordingAuthMode(
+  provider: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): "bedrock" | "claude-subscription" | "anthropic-api-key" {
+  if (provider === "bedrock") return "bedrock";
+  return env.CLAUDE_CODE_OAUTH_TOKEN ? "claude-subscription" : "anthropic-api-key";
+}
+
 export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<RunAutonomousResult> {
   // A runner process reports one job; drop any invocations or SHAs a previous run in this process collected.
   resetJobAccounting();
@@ -1364,9 +1378,13 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   const activityReportingConfig: ActivityReportingConfig | undefined = activityReporting
     ? { attemptId: activityReporting.attemptId, sink: activityReporting.sink }
     : undefined;
+  const recordingProvider = legacyRecordingProvider(provider);
   const llmExecutor = configured
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel, activityReporting: activityReportingConfig })
-    : opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig);
+    : createLegacyRecordingExecutor(
+        opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig),
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(provider) },
+      );
   const orchestratorUrl = process.env.ORCHESTRATOR_URL;
   const nonce = process.env.MACHINE_NONCE ?? "";
   if (orchestratorUrl && !nonce) {
@@ -2071,9 +2089,14 @@ export async function runAutonomousLocally(
     appendPipelineOwnedGitInstructions(implementationPrompt, ""),
   );
   const model = configured ? configured.snapshot.stages.implementation.model : opts.model ?? workflowModel ?? DEFAULT_MODEL;
+  // Local Docker always invokes the Anthropic path; it has no `PROVIDER` selection.
+  const recordingProvider = legacyRecordingProvider("anthropic");
   const llmExecutor = configured
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel: "summary" })
-    : opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, "summary");
+    : createLegacyRecordingExecutor(
+        opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, "summary"),
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode("anthropic") },
+      );
   const reporter = opts.reporter ?? new NoopStepReporter();
 
   const context = new DefaultPipelineContext(

@@ -649,13 +649,13 @@ describe("recorded usage", () => {
     }
   });
 
-  it("stores snapshotless KG calls without trusting claimed configuration, leaving other legacy dispatches unchanged", async () => {
+  it.each(["implementation", "gap-analysis", "kg-refresh"] as const)("stores snapshotless %s calls without trusting claimed configuration", async (phase) => {
     const { testDb } = await import("./helpers/test-db.js");
     const { modules: { usage, dedup, log } } = await testDb({ modules: {
       usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"), log: () => import("../log.js"),
     } });
-    log.appendLog({ dispatchId: "kg-legacy", issueId: "kg-refresh", phase: "kg-refresh" });
-    log.appendLog({ dispatchId: "other-legacy", issueId: "kg-refresh", phase: "implementation" });
+    log.appendLog({ dispatchId: "kg-legacy", issueId: "kg-refresh", phase });
+    log.appendLog({ dispatchId: "other-legacy", issueId: "kg-refresh", phase: "planning" });
     const input = usage.toRecordedUsage({ attribution: claim("implementation"), invocations: [
       { attribution: claim("implementation"), cacheReadTokens: 0, attempts: 2 },
       { attribution: claim("review", { usage: null }) },
@@ -675,6 +675,71 @@ describe("recorded usage", () => {
     expect(dedup.getDb().prepare("SELECT * FROM run_agent_config_snapshots").all()).toEqual([]);
     expect(dedup.getDb().prepare("SELECT invocations_complete FROM dispatch_job_report WHERE dispatch_id = ?").get("kg-legacy"))
       .toEqual({ invocations_complete: 1 });
+  });
+
+  it.each(["implementation", "gap-analysis"] as const)("serves whole and incomplete legacy %s usage", async (phase) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup, accounting } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+      accounting: () => import("../job-accounting.js"),
+    } });
+    const db = dedup.getDb();
+    for (const [index, kind] of ["whole", "dropped", "incremental"].entries()) {
+      const dispatchId = `00000000-0000-0000-0000-00000000000${index}`;
+      db.prepare(`INSERT INTO dispatch_log (issue_id, dispatch_id, phase, dispatched_at, completed_at)
+        VALUES ('legacy', ?, ?, 1, 2)`).run(dispatchId, phase);
+      const input = usage.toRecordedUsage({ invocations: [
+        { attribution: claim("implementation", { invocationId: `call-${index}-a` }) },
+        { attribution: claim("review", { invocationId: `call-${index}-b` }) },
+      ], ...(kind === "dropped" ? { invocationsDropped: 1 } : {}) });
+      if (kind === "incremental") input.listWhole = false;
+      expect(usage.recordUsage(dispatchId, input)).toBe(0);
+      const rows = () => db.prepare("SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY rowid").all(dispatchId);
+      const stored = rows();
+      expect(stored).toHaveLength(2);
+      for (const row of stored as { usage_json: string }[]) {
+        expect(row).toMatchObject({ snapshot_id: null, config_revision_id: null,
+          profile_id: "unconfigured", profile_revision: 1, auth_mode: "unknown" });
+        expect(JSON.parse(row.usage_json)).toMatchObject({ attribution: "absent", mismatches: [] });
+        expect(JSON.stringify(row)).not.toMatch(/snap-1|p-implementation|p-review/);
+      }
+      expect(usage.recordUsage(dispatchId, input)).toBe(0);
+      expect(rows()).toEqual(stored);
+      const record = accounting.listJobAccounting({ includeUnsettled: true }).records.find((r) => r.dispatchId === dispatchId)!;
+      expect(record.usage).toBe(kind === "whole" ? "reported" : "partial");
+      expect(record.invocations).toHaveLength(2);
+    }
+  });
+
+  it.each([
+    { phase: "planning", managed: false, storedSnapshot: false },
+    { phase: "review-fix", managed: false, storedSnapshot: false },
+    { phase: "review-fix", managed: true, storedSnapshot: false },
+    { phase: "implementation", managed: true, storedSnapshot: false },
+    { phase: null, managed: false, storedSnapshot: false },
+    { phase: "implementation", managed: false, storedSnapshot: true },
+  ])("rejects snapshotless usage for $phase (managed=$managed, storedSnapshot=$storedSnapshot)", async ({ phase, managed, storedSnapshot }) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+    } });
+    const db = dedup.getDb();
+    const dispatchId = "rejected-legacy";
+    if (phase) db.prepare(`INSERT INTO dispatch_log (issue_id, dispatch_id, phase, dispatched_at)
+      VALUES ('legacy', ?, ?, 1)`).run(dispatchId, phase);
+    if (managed) db.prepare(`INSERT INTO review_fix_attempts
+      (attempt_id, dispatch_id, mapping_key, installation_id, repository, pr_number, issue_scope,
+       issue_id, owner, state, created_at, deadline_at, task_snapshot_json, finding_versions_json)
+      VALUES ('legacy-attempt', ?, 'ENG', '1', 'acme/widgets', 42, 'pr',
+              'acme/widgets#42', 'legacy-attempt', 'prepared', 1, 60001, '{}', '[]')`).run(dispatchId);
+    if (storedSnapshot) db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES ('broken-snapshot', ?, 'ENG', '{}', '{}', '{}', 1)`).run(dispatchId);
+    expect(usage.recordUsage(dispatchId, usage.toRecordedUsage({
+      invocations: [{ attribution: claim("implementation") }],
+    }))).toBe(1);
+    expect(db.prepare("SELECT * FROM model_invocation_attribution").all()).toEqual([]);
+    expect(db.prepare("SELECT * FROM dispatch_job_report").all()).toEqual([]);
   });
 
   it("marks only whole lists complete, allowing empty lists without a snapshot", async () => {

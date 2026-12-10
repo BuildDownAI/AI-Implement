@@ -1,6 +1,6 @@
 import type { FailureRecord } from "./failure-classification.js";
 import { randomUUID } from "node:crypto";
-import { STAGE_NAMES, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
+import { STAGE_NAMES, type AccountAuthMode, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
 import type { AccountFallbacks, ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { ModelAuthClientError, type ModelAuthClient } from "../model-auth-client.js";
 import {
@@ -401,6 +401,74 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       }
     },
   };
+}
+
+export interface LegacyRecordingOptions {
+  /**
+   * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
+   * Forwarded to the legacy executor when the call supplies no non-empty `model`, so the subprocess runs
+   * the model the attribution charges; a call's own non-empty `params.model` (a per-phase override such
+   * as `.ai-implement/config.yml` `models.review`) is forwarded and charged instead.
+   */
+  model: string;
+  /** The legacy subprocess's provider; defaults to `anthropic`. A legacy Bedrock run sets `bedrock`. */
+  provider?: "anthropic" | "bedrock";
+  /**
+   * The legacy subprocess's credential: `bedrock` for a Bedrock run, otherwise `claude-subscription`
+   * when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `anthropic-api-key`.
+   */
+  authMode: AccountAuthMode;
+}
+
+/**
+ * Wraps a legacy (no-snapshot) executor so every model call is recorded for the job's result.
+ * The legacy executor's parameters, results and errors pass through unchanged; only the run-scoped
+ * invocation list grows. The identity is a placeholder — `snapshotId` is `"legacy"` and `profileId`
+ * is null — because a legacy run has no snapshot; the orchestrator discards runner identities and
+ * stores its own placeholders (`src/agent-usage.ts`).
+ */
+export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: LegacyRecordingOptions): LLMExecutor {
+  return {
+    async invoke(params: InvokeParams): Promise<LLMResult> {
+      const stage = legacyStage(params.agentStage);
+      // Charge the model the call actually sends: a per-phase override (non-empty `params.model`)
+      // wins, otherwise the run's resolved model. Forward the same value, or a call that omitted the
+      // model would make the CLI fall back to its own default while the attribution named another.
+      const model = typeof params.model === "string" && params.model.length > 0 ? params.model : options.model;
+      const forwarded: InvokeParams = { ...params, model };
+      // Record even when the projection is invalid: `postRunnerResult` drops a malformed record and
+      // reports `invocationsDropped`, keeping the job's usage `partial` instead of silently complete.
+      const attribution = {
+        version: 1,
+        invocationId: `${stage}-${randomUUID()}`,
+        stage,
+        snapshotId: "legacy",
+        agent: "claude",
+        provider: options.provider ?? "anthropic",
+        model,
+        profileId: null,
+        authMode: options.authMode,
+        limit: params.maxTurns != null ? { kind: "max_turns", value: params.maxTurns } : null,
+        outcome: "unknown",
+        usage: null,
+      } satisfies InvocationAttributionV1;
+      const recorded = sanitizeAttribution(attribution) ?? attribution;
+      try {
+        const result = await legacy.invoke(forwarded);
+        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts);
+        return result;
+      } catch (err) {
+        const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
+        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts);
+        throw err;
+      }
+    },
+  };
+}
+
+/** A legacy call's stage; every current call passes one, so implementation is only a safety value. */
+function legacyStage(value: unknown): StageName {
+  return typeof value === "string" && (STAGE_NAMES as readonly string[]).includes(value) ? (value as StageName) : "implementation";
 }
 
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */

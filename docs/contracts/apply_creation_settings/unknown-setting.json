@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {
+      "settings": {
+        "stageDefaults": "configured",
+        "futureThing": "x"
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":{\"stageDefaults\":{\"status\":\"applied\"},\"futureThing\":{\"status\":\"unsupported\",\"reason\":\"unknown_setting\"}}}"
+      }
+    ]
+  }
+}
