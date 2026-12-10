@@ -247,6 +247,7 @@ export function createKgRefreshFixture() {
     lastContractCalls: [] as string[],
     pendingContractScenario: null as ((triggerId: string) => RunScenario) | null,
     profileGets: 0,
+    profileReleases: [] as string[],
     ghaProfileGets: 0,
     detailsHold: null as Promise<void> | null,
     cancelTerminalFailure: false,
@@ -467,7 +468,7 @@ export function createKgRefreshFixture() {
         return { machineId: null };
       }),
       attach: restate.handlers.object.exclusive(async (_ctx: restate.ObjectContext, req: { dispatchId: string }): Promise<void> => { attachCalls.push(req.dispatchId); attachRequests.push(req); }),
-      release: restate.handlers.object.exclusive(async (): Promise<void> => {}),
+      release: restate.handlers.object.exclusive(async (_ctx: restate.ObjectContext, req: { dispatchId: string }): Promise<void> => { state.profileReleases.push(req.dispatchId); }),
     },
   });
 
