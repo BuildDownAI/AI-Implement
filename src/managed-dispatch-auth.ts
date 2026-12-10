@@ -14,7 +14,7 @@ import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
 import type { IssueModels } from "./issue-config.js";
 import type { StageName } from "./agent-config.js";
-import { isAbTestStage, stagesUnderTest } from "./agent-config.js";
+import { stagesUnderTest } from "./agent-config.js";
 import { getProjectStageConfig, isProjectConfigured, resolveProjectStageConfig } from "./agent-config-store.js";
 import {
   loadStoredSnapshot,
@@ -38,11 +38,11 @@ export interface ManagedDispatchRequest {
   workflowFile: string;
 }
 
-/** Which stage an admission runs for the A/B test. Review fixes run implementation. */
-function dispatchAbTestStage(admissionKind: "planning" | "implementation" | "gap-fill" | "kg-refresh"): StageName | undefined {
-  if (admissionKind === "planning") return "planning";
-  if (admissionKind === "implementation" || admissionKind === "gap-fill") return "implementation";
-  return undefined;
+/** Which stages an admission runs for the A/B test. An implementation, including a review fix, also runs review. */
+function dispatchAbTestStages(admissionKind: "planning" | "implementation" | "gap-fill" | "kg-refresh"): StageName[] {
+  if (admissionKind === "planning") return ["planning"];
+  if (admissionKind === "implementation" || admissionKind === "gap-fill") return ["implementation", "review"];
+  return [];
 }
 
 export type ManagedDispatchDecision =
@@ -101,22 +101,25 @@ export async function prepareManagedDispatch(
   const repository = `${req.owner}/${req.repo}`;
   let result;
   try {
-    let abTest;
+    let abTests;
     // A frozen dispatch needs no new assignment, including while the assignment service is unavailable.
     const underTest = stagesUnderTest(getProjectStageConfig(req.projectKey)?.config);
     if (loadStoredSnapshot(req.dispatchId) === null
       && runtime.assignModelAbTestRow && underTest.length > 0) {
       const admission = readAdmission(req.dispatchId);
-      const stage = admission ? dispatchAbTestStage(admission.kind) : undefined;
-      if (admission && stage !== undefined && isAbTestStage(stage) && underTest.includes(stage)
-        && req.issueModels?.[stage] === undefined) {
+      if (admission) {
+        const stages = dispatchAbTestStages(admission.kind)
+          .filter(stage => underTest.includes(stage) && req.issueModels?.[stage] === undefined);
         const scope = admission.scope;
-        const issueId = scope.kind === "issue"
+        const issueId = stages.length === 0 ? undefined : scope.kind === "issue"
           ? scope.issueId
           : findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId;
         if (issueId) {
-          const row = await runtime.assignModelAbTestRow(req.projectKey, issueId, stage, underTest);
-          abTest = { stage, row, issueId };
+          abTests = [];
+          for (const stage of stages) {
+            const row = await runtime.assignModelAbTestRow(req.projectKey, issueId, stage, underTest);
+            abTests.push({ stage, row, issueId });
+          }
         }
       }
     }
@@ -128,7 +131,7 @@ export async function prepareManagedDispatch(
         workflowRepository: repository,
         workflowFile: req.workflowFile,
         issueModels: req.issueModels,
-        ...(abTest ? { abTests: [abTest] } : {}),
+        ...(abTests ? { abTests } : {}),
       },
       runtime.preparationDeps({ owner: req.owner, repo: req.repo, projectKey: req.projectKey }),
     );

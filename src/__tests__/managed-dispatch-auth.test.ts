@@ -501,11 +501,11 @@ it("carries preparation fallbacks and pairs managed envelope fields", async () =
 });
 
 describe("managed A/B assignment", () => {
-  /** Which dispatch kinds run each stage under test; review fixes and gap-fills run implementation. */
+  /** Which dispatch kinds run each stage under test; implementation and gap-fill runs also run review. */
   const DISPATCH_KINDS: Record<AbTestStageName, DispatchAdmissionKind[]> = {
     implementation: ["implementation", "gap-fill"],
     planning: ["planning"],
-    review: [],
+    review: ["implementation", "gap-fill"],
   };
   const ALL_DISPATCH_KINDS: DispatchAdmissionKind[] = ["planning", "implementation", "gap-fill"];
 
@@ -636,6 +636,67 @@ describe("managed A/B assignment", () => {
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
     expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage, ["implementation", "planning"]);
     expect(payload(dispatchId).abTests[0]).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
+  });
+
+  it("with implementation and review under test, an implementation dispatch asks for both rows and passes two records", async () => {
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: { abTest: true }, review: { abTest: true },
+    } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("d1", "implementation");
+    const prepare = vi.spyOn(prepMod, "prepareAgentRun");
+    launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(assign.mock.calls).toEqual([
+      ["AII", "tracker-id", "implementation", ["implementation", "review"]],
+      ["AII", "tracker-id", "review", ["implementation", "review"]],
+    ]);
+    expect(prepare.mock.calls[0][0].abTests).toEqual([
+      { stage: "implementation", row: "second", issueId: "tracker-id" },
+      { stage: "review", row: "second", issueId: "tracker-id" },
+    ]);
+    expect(payload().abTests).toEqual([
+      expect.objectContaining({ stage: "implementation", row: "second", issueId: "tracker-id" }),
+      expect.objectContaining({ stage: "review", row: "second", issueId: "tracker-id" }),
+    ]);
+  });
+
+  it("with only review under test, a gap-fill dispatch asks only for the review row", async () => {
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { review: { abTest: true } } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("gap", "gap-fill", false, "tracker-gap");
+    const prepare = vi.spyOn(prepMod, "prepareAgentRun");
+    launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "gap" }), runtime));
+    expect(assign.mock.calls).toEqual([["AII", "tracker-gap", "review", ["review"]]]);
+    expect(prepare.mock.calls[0][0].abTests).toEqual([{ stage: "review", row: "second", issueId: "tracker-gap" }]);
+    expect(payload("gap").abTests).toEqual([expect.objectContaining({ stage: "review", issueId: "tracker-gap" })]);
+  });
+
+  it("with only review under test, a planning dispatch never asks for a review row", async () => {
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { review: { abTest: true } } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("plan", "planning", false, "tracker-plan");
+    launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "plan" }), runtime));
+    expect(assign).not.toHaveBeenCalled();
+    expect(payload("plan")).not.toHaveProperty("abTests");
+  });
+
+  it("with an issue model override on review, the dispatch asks no review row", async () => {
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: { abTest: true }, review: { abTest: true },
+    } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("ov", "implementation");
+    const prepare = vi.spyOn(prepMod, "prepareAgentRun");
+    launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "ov", issueModels: { review: "m" } }), runtime));
+    expect(assign.mock.calls).toEqual([["AII", "tracker-id", "implementation", ["implementation", "review"]]]);
+    expect(prepare.mock.calls[0][0].abTests).toEqual([
+      { stage: "implementation", row: "second", issueId: "tracker-id" },
+    ]);
+    expect(payload("ov").abTests).toEqual([expect.objectContaining({ stage: "implementation" })]);
   });
 
   it("with only implementation under test, a planning dispatch gets no row and stores no A/B record", async () => {
