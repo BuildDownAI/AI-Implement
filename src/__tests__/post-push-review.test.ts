@@ -862,13 +862,13 @@ describe("postPushReviewStep", () => {
       const capacity = "Selected model is at capacity. Please try a different model.";
 
       it.each([
-        { name: "model error", errorMessage: capacity, stderr: warning, stdout: "output", detail: `exit 1: ${capacity}` },
-        { name: "padded model error", errorMessage: `  ${capacity}  `, stderr: warning, stdout: "output", detail: `exit 1: ${capacity}` },
+        { name: "model error", errorMessage: capacity, stderr: warning, stdout: "output", detail: `exit 1: ${capacity} ${warning}` },
+        { name: "padded model error", errorMessage: `  ${capacity}  `, stderr: warning, stdout: "output", detail: `exit 1: ${capacity} ${warning}` },
         { name: "absent model error", stderr: "stderr detail", stdout: "output", detail: "exit 1: stderr detail" },
         { name: "empty model error", errorMessage: "", stderr: "stderr detail", stdout: "output", detail: "exit 1: stderr detail" },
         { name: "stdout fallback", stderr: "", stdout: "  output  ", detail: "exit 1: output" },
         { name: "empty details", stderr: "", stdout: "", detail: "exit 1" },
-        { name: "whitespace model error", errorMessage: "   ", stderr: warning, stdout: "output", detail: "exit 1" },
+        { name: "whitespace model error", errorMessage: "   ", stderr: warning, stdout: "output", detail: `exit 1: ${warning}` },
       ])("reports $name for review and fix failures", async ({ name: _name, detail, ...result }) => {
         for (const stage of ["review", "fix"]) {
           const comments: string[] = [];
@@ -882,8 +882,7 @@ describe("postPushReviewStep", () => {
           await runWith(makeCtx(invoke, { agentConfig: makeSnapshot() }), stage === "fix" ? 2 : 1, {}, gh);
           const message = `${stage === "fix" ? "Fix-pass" : "Reviewer"} LLM failed (${detail})`;
           const report = stage === "fix" ? comments.join("\n") : submittedReview(gh);
-          expect(report).toContain(message);
-          expect(report).not.toContain(warning);
+          expect(report.replace(/\s+/g, " ")).toContain(message.replace(/\s+/g, " "));
         }
       });
     });
@@ -2722,7 +2721,7 @@ describe("postPushReviewStep", () => {
 
     expect(out.approved).toBe(false);
     expect(out.terminationReason).toBe("provider_unavailable");
-    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", stage: "post-push-review" }));
+    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", causeCode: "PROVIDER_OVERLOADED", stage: "post-push-review" }));
     // 1 initial + 1 retry (stageRetries=1), then exhausted.
     expect(invoke).toHaveBeenCalledTimes(4);
     expect(ghComments.some((c) => c.includes(REVIEW_LINK) && c.includes("The second review is not complete"))).toBe(true);
@@ -2798,7 +2797,7 @@ describe("postPushReviewStep", () => {
 
     expect(out.approved).toBe(false);
     expect(out.terminationReason).toBe("provider_unavailable");
-    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", stage: "post-push-review" }));
+    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", causeCode: "CODEX_APP_SERVER_PROTOCOL_ERROR", stage: "post-push-review" }));
     // 1 initial + 1 retry (stageRetries=1), then exhausted.
     expect(invoke).toHaveBeenCalledTimes(4);
     expect(ghComments.some((c) => c.includes(REVIEW_LINK) && c.includes("The second review is not complete"))).toBe(true);

@@ -3,6 +3,7 @@ import {
   parseLine,
   finalText,
   extractErrorMessage,
+  extractSessionId,
   extractTelemetry,
   extractToolTrace,
   formatEvent,
@@ -353,4 +354,12 @@ describe("extractErrorMessage", () => {
     const message = extractErrorMessage([{ type: "result", is_error: true, result: text }]);
     expect(message).toBe(("[redacted] " + "b".repeat(2100)).slice(0, 2000) + "…");
   });
+});
+
+it("extracts init session identity before result, with result fallback", () => {
+  const init = { type: "system", subtype: "init", session_id: "initial" };
+  const result = { type: "result", subtype: "success", is_error: true, result: "API Error: 400 Bad Request", api_error_status: 400, session_id: "terminal" };
+  expect(extractSessionId([init, result])).toBe("initial");
+  expect(extractSessionId([result])).toBe("terminal");
+  expect(extractSessionId([])).toBeUndefined();
 });

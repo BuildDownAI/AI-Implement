@@ -10,7 +10,7 @@ import { CodexStreamParser, redactSecrets } from "./codex-stream.js";
 import type { CodexProtocolDriver, CodexTransportResult } from "./codex-planning-adapter.js";
 import { classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { computeBackoffMs } from "./retry-backoff.js";
+import { MAX_BAD_REQUEST_RESUMES, BAD_REQUEST_RESUME_PROMPT, computeBackoffMs } from "./retry-backoff.js";
 import { suspendOriginWriteCredential } from "./executor.js";
 import { CHATGPT_PLAN_ACCESS_TOKEN_ENV, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
 import { withMeterNoProxy } from "./openrouter-meter.js";
@@ -353,12 +353,14 @@ interface AppServerView {
 type StopReason = "timeout" | "cancel" | "stdin";
 
 interface Attempt {
+  /** Deadline expired before this attempt spawned a child. */
+  notSpawned?: boolean;
   result: LLMResult;
   sawUnsafe: boolean;
   stop: StopReason | null;
   /** ChatGPT plan only: the provider answered 401, so the access token expired. */
   tokenExpired?: boolean;
-  /** Thread id Codex reported, needed to resume after a token expiry. */
+  /** Thread id Codex reported, needed to resume the same session. */
   threadId?: string | null;
 }
 
@@ -366,6 +368,8 @@ interface Attempt {
 interface InvocationState {
   sessionsDir: string | null;
   resumeThreadId: string | null;
+  resumePrompt?: string;
+  provider?: CodexProviderKind;
 }
 
 type SpawnFailure = Error & { codexSpawnFailure: true; sawUnsafe: boolean };
@@ -557,6 +561,8 @@ export class CodexExecutor implements LLMExecutor {
     let totalSleptMs = 0;
     let carried: RunTelemetry | undefined;
     let resumes = 0;
+    let badRequestResumes = 0;
+    let badRequestFailure: FailureRecord | undefined;
     for (;;) {
         let outcome: Attempt;
         // Recheck at loop entry before EVERY spawn: a backoff, scheduler delay or earlier attempt may have
@@ -569,6 +575,7 @@ export class CodexExecutor implements LLMExecutor {
           } catch (err) {
             if (isSpawnFailure(err)) {
               const failure = classifySpawnError(err, { stage, attempt });
+              if (badRequestFailure) throw Object.assign(err, { failure: badRequestFailure, telemetry: carried });
               const decision = this.retryDecision(params, failure, attempt, err.sawUnsafe, totalSleptMs);
               if (!decision.retry) throw Object.assign(err, { failure });
               totalSleptMs += await this.boundedSleep(decision.backoffMs, deadlineAt);
@@ -585,11 +592,11 @@ export class CodexExecutor implements LLMExecutor {
           ...outcome.result,
           telemetry: merged,
           tokensUsed: merged ? (merged.tokensIn ?? 0) + (merged.tokensOut ?? 0) : outcome.result.tokensUsed,
-          attempts: attempt + resumes,
+          attempts: attempt + resumes + badRequestResumes - (outcome.notSpawned ? 1 : 0),
         };
 
         if (outcome.stop === "timeout") {
-          return { ...settled, failure: this.stopFailure("timeout", settled, stage, attempt, startedAt) };
+          return { ...settled, failure: badRequestResumes ? badRequestFailure! : this.stopFailure("timeout", settled, stage, attempt, startedAt) };
         }
         if (outcome.stop === "cancel") {
           return { ...settled, failure: this.stopFailure("cancel", settled, stage, attempt, startedAt) };
@@ -612,6 +619,7 @@ export class CodexExecutor implements LLMExecutor {
             }
             resumes++;
             state.resumeThreadId = threadId;
+            state.resumePrompt = RESUME_PROMPT;
             console.log(`[codex] token expired; resumed thread (${resumes}/${MAX_TOKEN_RESUMES})`);
             continue;
           }
@@ -619,6 +627,19 @@ export class CodexExecutor implements LLMExecutor {
           retryAs = { ...failure, category: "transient" };
           failure = { ...failure, category: "auth", code: "AUTHENTICATION_REQUIRED", retryable: false };
         }
+        if (params.agentStage === "implementation" && failure.code === "PROVIDER_BAD_REQUEST") {
+          badRequestFailure = failure;
+          const threadId = outcome.threadId ?? state.resumeThreadId;
+          if (state.provider === "chatgpt-plan" && threadId && badRequestResumes < MAX_BAD_REQUEST_RESUMES && (deadlineAt === null || this.now() < deadlineAt)) {
+            badRequestResumes++;
+            state.resumeThreadId = threadId;
+            state.resumePrompt = BAD_REQUEST_RESUME_PROMPT;
+            console.log(`[codex] provider 400; resumed thread (${badRequestResumes}/${MAX_BAD_REQUEST_RESUMES})`);
+            continue;
+          }
+          return { ...settled, failure };
+        }
+        if (badRequestResumes) return { ...settled, failure: { ...failure, category: "transient", code: "PROVIDER_BAD_REQUEST", retryable: true } };
         const decision = this.retryDecision(params, retryAs, attempt, outcome.sawUnsafe, totalSleptMs);
         if (!decision.retry) return { ...settled, failure };
         state.resumeThreadId = null;
@@ -947,6 +968,7 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider: CodexProviderKind): Promise<Attempt> {
+    state.provider = provider;
     let env = selectedEnv;
     let view: AppServerView | null = null;
     let restoreOrigin: (() => void) | null = null;
@@ -962,7 +984,7 @@ export class CodexExecutor implements LLMExecutor {
     // The selected provider's URL: the meter's base URL when one is active, otherwise the fixed endpoint.
     const meterBaseUrl = params.openrouterBaseUrl;
     if (meterBaseUrl) env = withMeterNoProxy(env);
-    if (resumeThreadId) params = { ...params, prompt: RESUME_PROMPT };
+    if (resumeThreadId) params = { ...params, prompt: state.resumePrompt ?? RESUME_PROMPT };
     let schemaDir: string | null = null;
     try {
       let schemaPath: string | null = null;
@@ -1231,13 +1253,14 @@ export class CodexExecutor implements LLMExecutor {
     const stop = st.reason === "timeout" || st.reason === "cancel" ? st.reason : null;
     // Only a ChatGPT plan token can be renewed; with an API key a 401 fails as it always has.
     const expired = provider === "chatgpt-plan" && tokenExpired;
-    return { result: clean, sawUnsafe, stop, ...(expired ? { tokenExpired: true, threadId } : {}) };
+    return { result: clean, sawUnsafe, stop, threadId, ...(expired ? { tokenExpired: true } : {}) };
   }
 }
 
 /** A stop-by-timeout attempt for a budget that expired before any child was spawned. */
 function expiredAttempt(): Attempt {
   return {
+    notSpawned: true,
     result: {
       stdout: "",
       stderr: "",

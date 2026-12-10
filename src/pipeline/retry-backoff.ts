@@ -1,3 +1,6 @@
+export const MAX_BAD_REQUEST_RESUMES = 1;
+export const BAD_REQUEST_RESUME_PROMPT = "Continue the task from where you stopped. Your previous request was refused by the model provider. Keep tool output short.";
+
 /**
  * Retry policy shape and backoff math. Runner-safe: no database import, so this
  * module can be pulled into the runner bundle (via run-config.ts / pipeline/types.ts)

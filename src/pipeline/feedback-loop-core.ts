@@ -445,6 +445,7 @@ export async function runFeedbackLoop(
             ...implementFailure,
             stage: "implement",
             code: isTransient ? "PROVIDER_UNAVAILABLE" : implementFailure.code,
+            ...(isTransient ? { causeCode: implementFailure.code } : {}),
             // Exhausted the account list or stage-retry budget: this record is terminal, matching the
             // convention push.ts's GIT_PUSH_RETRIES_EXHAUSTED states — an orchestrator
             // rail keying off `retryable` must not start a run again that already spent
@@ -729,7 +730,7 @@ export async function runFeedbackLoop(
           terminationReason = "provider_unavailable";
           // Terminal: the stage-retry budget is spent (matches push.ts's
           // GIT_PUSH_RETRIES_EXHAUSTED convention) — never retryable.
-          failureForOutputs = { ...reviewFailure, stage: "review", code: "PROVIDER_UNAVAILABLE", retryable: false };
+          failureForOutputs = { ...reviewFailure, stage: "review", code: "PROVIDER_UNAVAILABLE", causeCode: reviewFailure.code, retryable: false };
           feedback = `Tried ${reviewStageAttempt} time(s). ${reviewFailure.message}`;
         } else {
           effects.warn(

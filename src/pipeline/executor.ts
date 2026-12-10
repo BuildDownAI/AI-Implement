@@ -17,6 +17,7 @@ import {
   formatEvent,
   finalText,
   extractErrorMessage,
+  extractSessionId,
   finalStructuredOutput,
   extractTerminalStatus,
   extractTelemetry,
@@ -31,10 +32,11 @@ import {
 } from "./claude-stream.js";
 import { classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
 import { buildRestrictedToolArgs } from "./steps/read-only-tools.js";
-import { computeBackoffMs, type RetryPolicy } from "./retry-backoff.js";
+import { MAX_BAD_REQUEST_RESUMES, BAD_REQUEST_RESUME_PROMPT, computeBackoffMs, type RetryPolicy } from "./retry-backoff.js";
 import { modelProcessEnv, parseForwardedSecrets } from "./process-env.js";
 
 interface AttemptResult extends Omit<LLMResult, "attempts"> {
+  sessionId?: string;
   sawToolUse: boolean;
   sawUnsafeToolUse: boolean;
   /** Set when this attempt's child was stopped by the invocation deadline (death confirmed). */
@@ -438,6 +440,9 @@ export class ClaudeCliExecutor implements LLMExecutor {
   async invoke(params: InvokeParams, options?: ClaudeInvokeOptions): Promise<LLMResult> {
     const invocationId = ++this.invocationSeq;
     let attempt = 1;
+    let badRequestResumes = 0;
+    let resumeSessionId: string | undefined;
+    let badRequestFailure: FailureRecord | undefined;
     let totalSleptMs = 0;
     const invokeStartedAt = Date.now();
     const startedAtMono = this.nowImpl();
@@ -487,7 +492,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
         terminalStatus: { subtype: "error", isError: true },
         signal: null,
         attempts: attempt - 1,
-        failure: timeoutFailure(attempt),
+        failure: badRequestResumes ? badRequestFailure! : timeoutFailure(attempt),
       };
     };
     // Sleeps at most the remaining budget; the loop top then rechecks the deadline before any spawn.
@@ -501,7 +506,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
       if (deadlineAt !== null && this.nowImpl() >= deadlineAt) return expiredResult();
       let attemptResult: AttemptResult;
       try {
-        attemptResult = await this.spawnOnce(params, attempt, invocationId, options?.env, deadlineAt);
+        attemptResult = await this.spawnOnce(resumeSessionId ? { ...params, prompt: BAD_REQUEST_RESUME_PROMPT } : params, attempt, invocationId, options?.env, deadlineAt, resumeSessionId);
       } catch (err) {
         if (err instanceof Error && (err as Error & { deadlineExpired?: boolean }).deadlineExpired) return expiredResult();
         // A spawn-level failure (ENOENT/EAGAIN/ENOMEM from proc.on("error"), or the
@@ -566,6 +571,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
         // Classify on every invocation, not only when `retry` is supplied — the dev
         // harness and any other bare `invoke()` caller should still get a `failure`
         // record on the thrown error, mirroring the settled-LLMResult path below.
+        if (badRequestResumes && !signal) throw spawnFailureError(err, badRequestFailure!);
         if (!params.retry) {
           throw spawnFailureError(err, failure);
         }
@@ -592,14 +598,14 @@ export class ClaudeCliExecutor implements LLMExecutor {
         continue;
       }
 
-      const { sawToolUse: attemptSawAnyToolUse, sawUnsafeToolUse: attemptSawUnsafeToolUse, stopped, ...result } = attemptResult;
+      const { sessionId, sawToolUse: attemptSawAnyToolUse, sawUnsafeToolUse: attemptSawUnsafeToolUse, stopped, ...result } = attemptResult;
       const telemetry = aggregateTelemetry(result.telemetry, runningTelemetry, attempt, invokeStartedAt);
       const tokensUsed = telemetry ? (telemetry.tokensIn ?? 0) + (telemetry.tokensOut ?? 0) : result.tokensUsed;
       const settled: LLMResult = { ...result, telemetry, tokensUsed, attempts: attempt };
 
-      // The deadline stopped this child (death confirmed): a classified, non-retryable timeout that keeps
-      // the accumulated telemetry, whatever the child's own exit looked like.
-      if (stopped === "timeout") return { ...settled, failure: timeoutFailure(attempt) };
+      // The deadline stopped this child (death confirmed). Keep the provider failure after a
+      // selected 400 resume so the stage rail can continue with the tree; otherwise report a timeout.
+      if (stopped === "timeout") return { ...settled, failure: badRequestResumes ? badRequestFailure! : timeoutFailure(attempt) };
 
       // Classify on every invocation, not only when `retry` is supplied — the dev
       // harness and any other bare `invoke()` caller should still get a `failure`
@@ -616,6 +622,18 @@ export class ClaudeCliExecutor implements LLMExecutor {
         elapsedMs: settled.telemetry?.durationMs ?? undefined,
       });
 
+      if (params.agentStage === "implementation" && failure.code === "PROVIDER_BAD_REQUEST") {
+        badRequestFailure = failure;
+        if (sessionId && badRequestResumes < MAX_BAD_REQUEST_RESUMES && (deadlineAt === null || this.nowImpl() < deadlineAt)) {
+          badRequestResumes++;
+          resumeSessionId = sessionId;
+          console.log(`[claude] provider 400; resumed session (${badRequestResumes}/${MAX_BAD_REQUEST_RESUMES})`);
+          attempt++;
+          continue;
+        }
+        return { ...settled, failure };
+      }
+      if (badRequestResumes && !settled.signal) return { ...settled, failure: { ...failure, category: "transient", code: "PROVIDER_BAD_REQUEST", retryable: true } };
       if (!params.retry) {
         return { ...settled, failure };
       }
@@ -640,6 +658,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
     invocationId: number,
     selectedEnv?: Readonly<Record<string, string | undefined>>,
     deadlineAt: number | null = null,
+    resumeSessionId?: string,
   ): Promise<AttemptResult> {
     let restoreOrigin: (() => void) | null = null;
     if (!this.allowRepositoryWrites) {
@@ -666,6 +685,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
         "stream-json",
         "--verbose",
       ];
+      if (resumeSessionId) args.push("--resume", resumeSessionId);
       if (params.model) args.push("--model", params.model);
       if (params.maxTurns != null) args.push("--max-turns", String(params.maxTurns));
       if (params.tools && params.tools.length > 0) {
@@ -1037,6 +1057,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
               return;
             }
             resolve({
+              sessionId: extractSessionId(events),
               stdout: finalText(events),
               errorMessage,
               stderr,
@@ -1060,6 +1081,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
           return;
         }
         resolve({
+          sessionId: extractSessionId(events),
           stdout: finalText(events),
           errorMessage,
           stderr,

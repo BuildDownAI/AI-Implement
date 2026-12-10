@@ -1,3 +1,5 @@
+import { redactSecrets } from "./codex-stream.js";
+import { tailBytes } from "./failure-classification.js";
 import type { LLMResult } from "./types.js";
 
 export const UNAPPROVED_TITLE_PREFIX = "[NEEDS REVIEW — unapproved] ";
@@ -82,8 +84,20 @@ export async function openOrFindPullRequest(
   throw new Error(`PR creation failed with HTTP ${prRes.status}: ${body}`);
 }
 
-/** The stream's own error text outranks stderr, which can carry only CLI warnings (Codex's PATH-alias notice). */
+/** Keep the terminal error and a bounded, redacted CLI error tail together. */
 export function formatLlmResultDetail(result: { stdout?: string; stderr?: string; errorMessage?: string }): string {
+  if (result.errorMessage && result.stderr) {
+    let error = "";
+    let errorBytes = 0;
+    for (const char of redactSecrets(result.errorMessage.trim())) {
+      const bytes = Buffer.byteLength(char);
+      if (errorBytes + bytes > 4093) break; // reserve the prefix and newline
+      error += char;
+      errorBytes += bytes;
+    }
+    const tail = tailBytes(redactSecrets(result.stderr.trim().split("\n").slice(-40).join("\n")), 4093 - errorBytes).text;
+    return `: ${error}\n${tail}`;
+  }
   const detail = (result.errorMessage || result.stderr || result.stdout || "").trim();
   return detail ? `: ${detail}` : "";
 }
