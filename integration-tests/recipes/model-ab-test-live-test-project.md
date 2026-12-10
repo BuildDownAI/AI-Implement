@@ -65,6 +65,34 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
   are those of planning calls.
 - Step 8 is not part of a planning test.
 
+## Two stages under test at once
+
+Planning and implementation can be under test together; each stage keeps its own
+toggle and its own row from the issue's mix.
+
+- Set `abTest: true` on both stages, each with its own row 1 values. In the
+  planned run that is planning on Kimi K3.1 Pro (`moonshotai/kimi-k3.1-pro`)
+  through the `openrouter-claude` OpenRouter account, and implementation on the
+  DeepSeek row 1 already under test on AII and CON. Row 2 is the project default
+  in both stages.
+- File and label four issues as in steps 5–6. One counter per project gives each
+  new issue the next mix, so any four issues labelled in a row have the four
+  planning × implementation mixes, each mix once; the order depends on where the
+  counter starts, because the TEST counter is not 0 after earlier live tests. An
+  issue keeps its mix for both stages.
+- In `get_issue_report_card`, assert that each run's `runs[].abTest.stage` is the
+  stage that ran it and that its row is that stage's row above.
+  `runs[].invocations` shows the planning row 1 model on planning runs and the
+  implementation row 1 model on implementation runs; a row 2 run uses the
+  project default (or its fallback account). A planning run on row 2 keeps its
+  planning tool list and read-only policy.
+- Read `get_fleet_report` with `days: 1`. Assert two entries for the test
+  project, one per stage, each with two issues per group and `movedIssues` 0.
+  The planning entry's result columns are the linked implementation results,
+  while `stageJobs`, stage duration and tokens come from the planning runs.
+- Restore each stage with `abTest: false` as in step 10, then cancel the issues
+  and close the pull requests.
+
 ## Restore and cleanup
 
 10. Call `set_project_stage` for the stage under test with `agent`, `provider`,

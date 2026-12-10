@@ -268,6 +268,39 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 A provider or auth mode change requires removing the stored key first. Delete the credential,
 PATCH the profile, then store the key for its new destination. See [Stored key safety](key-safety.md).
 
+## A/B test comparisons
+
+A project may run the A/B test on `implementation` and `planning` at the same time; each
+stage's toggle is independent. Row assignment and the `abTest` setting are described in
+[A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
+every new issue the next mix of rows for the stages under test, so two stages under test is
+four mixes and each stage still splits its own issues evenly between row 1 and row 2. An
+issue keeps its mix for every later run, and each stage reads its own row from it.
+
+`get_fleet_report` returns one `abTest` entry per stored project and stage under test, so a
+project with both stages on has two entries with the same `projectKey` and different `stage`
+values. The entry shape does not change; the additional stage is another entry, and the
+Reports page renders each as its own heading and pair of `first`/`second` rows.
+
+Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
+`oneShotPct`, `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
+`costUsd`, `estimatedCostUsd`, `tokensIn` and `tokensOut`.
+
+- An implementation entry counts the implementation jobs of the issues in each group.
+- A planning entry counts the downstream implementation and review-fix jobs of the issues in
+  each group for the outcome columns, while `stageJobs`, `stageAvgDurationMs`, cost and token
+  values come from the planning runs. The Reports page labels that distinction.
+
+A group is selected only by its own stage's row, so the row an issue holds in the other stage
+never decides which group it falls in or what that group reports. Because the counter balances
+each stage on its own, both entries stay comparable when two stages run together.
+
+A run whose stored account or model differs from its row, or that fell back to row 1 with
+`reason: "no-second-row"`, is counted in `movedIssues` and excluded from the comparison
+figures. Per-run detail is in `get_issue_report_card`; the exact response shape and counting
+rules are in [Monitor tools](mcp-server.md#monitor-tools-health-and-fleet). The manual live
+procedure on TEST is the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md).
+
 ## Roll back after OpenRouter
 
 Complete these steps in order before deploying code from before OpenRouter support:
