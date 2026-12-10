@@ -110,6 +110,9 @@ interface Scenario {
   /** Parks the `reserve` function after it took the reservation. */
   reserveGate?: Gate;
   reserveTaken?: boolean;
+  /** Parks the `runner-started` step after it marks the row running (before the workflow waits on the runner call). */
+  startedGate?: Gate;
+  startedGateReachedAt?: number;
   /** Parks the first `cleanup` call. */
   cleanupGate?: Gate;
   outcomeGate?: Gate;
@@ -214,7 +217,13 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
       store.recordRunnerResult(input.dispatchId, body);
     },
     recordRunnerDeployment: (input, id) => { scenarioOf(input.dispatchId).savedDeploymentId = id; },
-    markStarted: input => { scenarioOf(input.dispatchId).row.status = "running"; },
+    markStarted: async input => {
+      const sc = scenarioOf(input.dispatchId);
+      sc.row.status = "running";
+      if (!sc.startedGate) return;
+      sc.startedGateReachedAt = Date.now();
+      await sc.startedGate.wait();
+    },
     removeRunnerDeployment: async id => {
       const sc = [...scenarios.values()].find(sc => sc.deploymentId === id);
       if (!sc) throw new Error("missing registered runner");
@@ -342,6 +351,7 @@ describe("ImplementationRun durable workflow", () => {
   let window: Map<string, RestateEnvironment>;
   let deadline: Map<string, RestateEnvironment>;
   let serveRuns: Map<string, RestateEnvironment>;
+  let serveDeadline: Map<string, RestateEnvironment>;
   let counter = 0;
 
   beforeAll(async () => {
@@ -350,16 +360,17 @@ describe("ImplementationRun durable workflow", () => {
     initDispatchBreakerTable();
     initSettingsTable();
     initMappingsTable();
-    [slow, window, deadline, serveRuns] = await Promise.all([
+    [slow, window, deadline, serveRuns, serveDeadline] = await Promise.all([
       startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(DEADLINE))]),
       startVariants([createImplementationRunWorkflow(makeDeps({ ...SLOW, bootstrapMs: 600 }))]),
+      startVariants([createImplementationRunWorkflow(makeDeps({ ...DEADLINE, bootstrapMs: 5_000, totalMs: 5_000, stopMarginMs: 60_000 }))]),
     ]);
   }, 180_000);
 
   afterAll(async () => {
-    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(serveRuns)]);
+    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(serveRuns), stopAll(serveDeadline)]);
   });
 
   const labels = VARIANTS.map(([label]) => label);
@@ -636,8 +647,10 @@ describe("ImplementationRun durable workflow", () => {
     "$backend serve $mode $label waits on one registered call", async ({ label, mode, backend }) => {
       const launchGate = gate("local serve");
       const finishGate = gate("local serve");
-      const envs = mode === "timeout" ? deadline : serveRuns;
-      const w = begin(envs, label, { serve: true, launchGate, row: makeJob({ status: "dispatched", approved: ["success", "restart", "delayed discovery", "long", "confirm"].includes(mode) }) }, { backend });
+      // The deadline run holds `runner-started` so the runner is already started when the total deadline expires.
+      const startedGate = mode === "timeout" ? gate("serve timeout started") : undefined;
+      const envs = mode === "timeout" ? serveDeadline : serveRuns;
+      const w = begin(envs, label, { serve: true, launchGate, startedGate, row: makeJob({ status: "dispatched", approved: ["success", "restart", "delayed discovery", "long", "confirm"].includes(mode) }) }, { backend });
       w.sc.resultIntakeThrows = mode === "intake failure";
       w.sc.resultSaveThrows = mode === "save failure";
       if (mode === "delayed discovery") {
@@ -701,7 +714,7 @@ describe("ImplementationRun durable workflow", () => {
         w.sc.runnerOpen = false;
       };
       onTestFinished(async () => {
-        finishGate.release(); launchGate.release();
+        finishGate.release(); launchGate.release(); startedGate?.release();
         await closeEndpoint();
       });
       const address = server.address();
@@ -715,6 +728,12 @@ describe("ImplementationRun durable workflow", () => {
       }
       await eventually(() => w.sc.runnerStarted && w.sc.row.status === "running", Boolean);
       expect(w.sc.readCalls).toBe(0);
+      if (mode === "timeout") {
+        // Past the total deadline while `runner-started` is gated: the first wait-loop tick sees `total_timeout`.
+        await eventually(() => Date.now(), (now) => now > w.sc.startedGateReachedAt! + 5_000,
+          { label: "wall clock past the total deadline behind the started gate" });
+        startedGate!.release();
+      }
       if (mode === "restart") {
         await finishGate.reached();
         await env.startedRestateServer.restart();

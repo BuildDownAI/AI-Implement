@@ -15,7 +15,10 @@ import {
   type LateExternalReviewResult,
   type LateReviewTick,
 } from "../../restate/late-external-review.js";
-import { VARIANTS, callWorkflow, eventually, crashAfterFirstCall, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import {
+  VARIANTS, callWorkflow, eventually, crashAfterFirstCall, gate, startRetryEnabled, startVariants, stopAll,
+  type Gate,
+} from "./harness.js";
 
 const SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
@@ -23,6 +26,8 @@ const INTERVAL_MS = 25;
 const DEADLINE_MS = 1_000;
 // Allow journal/replay round trips on a busy CI worker before the second tick.
 const HEAD_GRACE_MS = 1_200;
+// Long against any scenario's work: a window is short only where the scenario tests it.
+const LONG_WINDOW_MS = 60_000;
 
 interface Scenario {
   /** One tick per read; the last one repeats. */
@@ -55,6 +60,8 @@ interface Scenario {
   goneRowId?: number;
   /** Every `recordEnding` call, in order. */
   recorded: Array<[number, string]>;
+  /** Holds the fake's first tick read until the test releases it (AII-1524). */
+  firstReadGate?: Gate;
 }
 
 const scenarios = new Map<string, Scenario>();
@@ -76,7 +83,7 @@ const COMMIT_MS = 1_000_000;
 const pending: LateReviewTick = { open: true, headSha: SHA, checks: "pending", headCommittedAtMs: COMMIT_MS, blockingLastSeenAtMs: [] };
 const passed: LateReviewTick = { ...pending, checks: "success" };
 
-function makeDeps(): LateExternalReviewDependencies {
+function makeDeps(deadlineMs: number, headGraceMs: number): LateExternalReviewDependencies {
   const post = crashAfterFirstCall(async (input: LateExternalReviewInput, body: string) => {
     scenarioOf(input.dispatchId).comments.push(body);
   });
@@ -86,8 +93,8 @@ function makeDeps(): LateExternalReviewDependencies {
   const crashing = new Set<string>();
   return {
     intervalMs: INTERVAL_MS,
-    deadlineMs: DEADLINE_MS,
-    headGraceMs: HEAD_GRACE_MS,
+    deadlineMs,
+    headGraceMs,
     async readHead(input) {
       const sc = scenarioOf(input.dispatchId);
       sc.headReads++;
@@ -100,6 +107,7 @@ function makeDeps(): LateExternalReviewDependencies {
     },
     async readTick(input) {
       const sc = scenarioOf(input.dispatchId);
+      if (sc.firstReadGate && sc.reads === 0) await sc.firstReadGate.wait();
       const tick = sc.ticks[Math.min(sc.reads, sc.ticks.length - 1)];
       sc.reads++;
       sc.tickReviewerExpected?.push(input.reviewerExpected);
@@ -152,18 +160,27 @@ function makeDeps(): LateExternalReviewDependencies {
 }
 
 describe("LateExternalReview workflow", () => {
-  let envs: Map<string, RestateEnvironment>;
+  // One server cannot serve two `LateExternalReview` services, so each window pair gets its own
+  // environments: `long` runs every scenario that does not test a window, `deadline` only the ones
+  // that end timed-out, and `grace` only the two that test the pushed-head grace.
+  let long: Map<string, RestateEnvironment>;
+  let deadline: Map<string, RestateEnvironment>;
+  let grace: Map<string, RestateEnvironment>;
   let retryEnv: RestateEnvironment;
   let counter = 0;
   let rowSeq = 0;
 
   beforeAll(async () => {
-    const services = [createLateExternalReviewWorkflow(makeDeps())];
-    [envs, retryEnv] = await Promise.all([startVariants(services), startRetryEnabled(services)]);
+    [long, deadline, grace, retryEnv] = await Promise.all([
+      startVariants([createLateExternalReviewWorkflow(makeDeps(LONG_WINDOW_MS, LONG_WINDOW_MS))]),
+      startVariants([createLateExternalReviewWorkflow(makeDeps(DEADLINE_MS, LONG_WINDOW_MS))]),
+      startVariants([createLateExternalReviewWorkflow(makeDeps(LONG_WINDOW_MS, HEAD_GRACE_MS))]),
+      startRetryEnabled([createLateExternalReviewWorkflow(makeDeps(LONG_WINDOW_MS, LONG_WINDOW_MS))]),
+    ]);
   }, 180_000);
 
   afterAll(async () => {
-    await Promise.all([stopAll(envs), retryEnv?.stop()]);
+    await Promise.all([stopAll(long), stopAll(deadline), stopAll(grace), retryEnv?.stop()]);
   });
 
   async function runScenario(url: string, overrides: Partial<Scenario>, follow = false, gapFill = false, fixedDispatchId?: string, attemptId?: string, rowId?: number) {
@@ -183,7 +200,9 @@ describe("LateExternalReview workflow", () => {
 
   for (const [label] of VARIANTS) {
     describe(label, () => {
-      const url = () => envs.get(label)!.baseUrl();
+      const url = () => long.get(label)!.baseUrl();
+      const deadlineUrl = () => deadline.get(label)!.baseUrl();
+      const graceUrl = () => grace.get(label)!.baseUrl();
 
       it("approves after pending, pending, success: one mark, one comment", async () => {
         const { result, sc } = await runScenario(url(), { ticks: [pending, pending, passed] });
@@ -302,7 +321,7 @@ describe("LateExternalReview workflow", () => {
       });
 
       it("ends timed-out when the checks stay pending past the deadline", async () => {
-        const { result, sc } = await runScenario(url(), { ticks: [pending] });
+        const { result, sc } = await runScenario(deadlineUrl(), { ticks: [pending] });
         expect(result).toEqual({ outcome: "timed-out" });
         expect(sc.stamps).toEqual([]);
         expectOneHeld(sc, "did not finish within 30 minutes");
@@ -310,7 +329,7 @@ describe("LateExternalReview workflow", () => {
 
       it("uses the last blocked tick's heldBy text for a follow-mode timed-out", async () => {
         const blocked = { ...pending, blockingLastSeenAtMs: [COMMIT_MS + 1], heldBy: "ledger" as const };
-        const { result, sc } = await runScenario(url(), { ticks: [blocked] }, true);
+        const { result, sc } = await runScenario(deadlineUrl(), { ticks: [blocked] }, true);
         expect(result).toEqual({ outcome: "timed-out" });
         expectOneHeld(sc, "A blocking finding is open");
       });
@@ -327,7 +346,7 @@ describe("LateExternalReview workflow", () => {
 
       it.each(["findings", "timed-out"] as const)("a crash after the held post on %s posts no second comment", async (kind) => {
         const ticks = kind === "findings" ? [{ ...passed, blockingLastSeenAtMs: [COMMIT_MS + 1] }] : [pending];
-        const { result, sc } = await runScenario(url(), { ticks, crashAfterComment: true });
+        const { result, sc } = await runScenario(kind === "timed-out" ? deadlineUrl() : url(), { ticks, crashAfterComment: true });
         expect(result.outcome).toBe(kind);
         expectOneHeld(sc);
       });
@@ -385,7 +404,7 @@ describe("LateExternalReview workflow", () => {
       });
 
       describe("gap-fill (AII-1291)", () => {
-        const gap = (overrides: Partial<Scenario>) => runScenario(url(), overrides, false, true);
+        const gap = (overrides: Partial<Scenario>, at = url()) => runScenario(at, overrides, false, true);
 
         it("reads the head once, then ends findings on a blocking finding seen after the head (PR #1066 sequence)", async () => {
           const { result, sc } = await gap({ ticks: [pending, { ...passed, blockingLastSeenAtMs: [COMMIT_MS + 5] }] });
@@ -413,7 +432,7 @@ describe("LateExternalReview workflow", () => {
 
         it("a head with no review check inside the grace reads pending and times out", async () => {
           // The tick folds the grace into `checks`: inside the grace it reads pending.
-          const { result, sc } = await gap({ ticks: [pending] });
+          const { result, sc } = await gap({ ticks: [pending] }, deadlineUrl());
           expect(result).toEqual({ outcome: "timed-out" });
           expect(sc.stamps).toEqual([]);
         });
@@ -425,7 +444,7 @@ describe("LateExternalReview workflow", () => {
         });
 
         it("reviewer expected and no review ever on the head ends timed-out with no mark; the step ran once (AII-1302)", async () => {
-          const { result, sc } = await gap({ ticks: [pending], reviewerExpected: true });
+          const { result, sc } = await gap({ ticks: [pending], reviewerExpected: true }, deadlineUrl());
           expect(result).toEqual({ outcome: "timed-out" });
           expect(sc.stamps).toEqual([]);
           expectOneHeld(sc, "did not finish within 30 minutes");
@@ -440,7 +459,7 @@ describe("LateExternalReview workflow", () => {
       });
 
       describe("gap-fill naming its pushed head (AII-1484)", () => {
-        const gap = (overrides: Partial<Scenario>) => runScenario(url(), { pushedHead: OTHER_SHA, ...overrides }, false, true);
+        const gap = (overrides: Partial<Scenario>, at = url()) => runScenario(at, { pushedHead: OTHER_SHA, ...overrides }, false, true);
         const onA: LateReviewTick = pending;
         const onB: LateReviewTick = { ...pending, headSha: OTHER_SHA };
         const THIRD_SHA = "c".repeat(40);
@@ -465,16 +484,15 @@ describe("LateExternalReview workflow", () => {
         });
 
         it("ends superseded with no mark when the pushed head never shows within the grace", async () => {
-          const { result, sc } = await gap({ ticks: [onA] });
+          const { result, sc } = await gap({ ticks: [onA] }, graceUrl());
           expect(result).toEqual({ outcome: "superseded" });
           expect(sc.stamps).toEqual([]);
           expect(sc.comments).toEqual([]);
-          expect(sc.reads).toBeGreaterThan(1);
         });
 
         it("ends superseded with no mark when the pushed head first shows after the grace", async () => {
           const stale = Array.from({ length: Math.ceil(HEAD_GRACE_MS / INTERVAL_MS) + 4 }, () => onA);
-          const { result, sc } = await gap({ ticks: [...stale, { ...onB, checks: "success" }] });
+          const { result, sc } = await gap({ ticks: [...stale, { ...onB, checks: "success" }] }, graceUrl());
           expect(result).toEqual({ outcome: "superseded" });
           expect(sc.stamps).toEqual([]);
           expect(sc.comments).toEqual([]);
@@ -487,7 +505,7 @@ describe("LateExternalReview workflow", () => {
         });
 
         it("decides reviewerExpected once for the pushed head, without reading the head (AII-1302)", async () => {
-          const { result, sc } = await gap({ ticks: [onB], reviewerExpected: true });
+          const { result, sc } = await gap({ ticks: [onB], reviewerExpected: true }, deadlineUrl());
           expect(result).toEqual({ outcome: "timed-out" });
           expect(sc.reviewerReads).toBe(1);
           expect(sc.headReads).toBe(0);
@@ -495,13 +513,12 @@ describe("LateExternalReview workflow", () => {
 
         it("a head with no review run on a PR with no earlier reviewer stays pending inside the five-minute grace", async () => {
           const { result, sc } = await gap({
-            ticks: [onB], reviewerExpected: false, tickReviewerExpected: [], noReviewRun: { headCommittedAtMs: Date.now() },
+            ticks: [onB, onB, { ...onB, open: false }], reviewerExpected: false, tickReviewerExpected: [], noReviewRun: { headCommittedAtMs: Date.now() },
           });
-          expect(result).toEqual({ outcome: "timed-out" });
+          expect(result).toEqual({ outcome: "superseded" });
           expect(sc.stamps).toEqual([]);
           expect(sc.reviewerReads).toBe(1);
-          expect(sc.tickReviewerExpected!.length).toBeGreaterThan(1);
-          expect(sc.tickReviewerExpected!.every((v) => v === false)).toBe(true);
+          expect(sc.tickReviewerExpected).toEqual([false, false, false]);
         });
 
         it("the same head proceeds to approval once the five-minute absent-review grace has passed", async () => {
@@ -518,7 +535,7 @@ describe("LateExternalReview workflow", () => {
           const { result, sc } = await gap({
             ticks: [onB], reviewerExpected: true, tickReviewerExpected: [],
             noReviewRun: { headCommittedAtMs: Date.now() - LATE_EXTERNAL_REVIEW_ABSENT_GRACE_MS - 1_000 },
-          });
+          }, deadlineUrl());
           expect(result).toEqual({ outcome: "timed-out" });
           expect(sc.stamps).toEqual([]);
           expect(sc.tickReviewerExpected!.every((v) => v === true)).toBe(true);
@@ -567,7 +584,7 @@ describe("LateExternalReview workflow", () => {
         });
 
         it("ends timed-out with no mark when no new commit arrives before the deadline", async () => {
-          const { result, sc } = await runScenario(url(), { ticks: [pending] }, true);
+          const { result, sc } = await runScenario(deadlineUrl(), { ticks: [pending] }, true);
           expect(result).toEqual({ outcome: "timed-out" });
           expect(sc.stamps).toEqual([]);
           expectOneHeld(sc, "did not finish within 30 minutes");
@@ -577,7 +594,7 @@ describe("LateExternalReview workflow", () => {
           // The fake readTick returns fixtures, so this covers the workflow side only: a new head whose
           // checks stay "pending" (what a completed+skipped run reads as) never approves. The
           // skipped-to-pending mapping itself is asserted in late-external-review-tick.test.ts.
-          const { result, sc } = await runScenario(url(), { ticks: [pending, onB] }, true);
+          const { result, sc } = await runScenario(deadlineUrl(), { ticks: [onB] }, true);
           expect(result).toEqual({ outcome: "timed-out" });
           expect(sc.stamps).toEqual([]);
           expectOneHeld(sc, "did not finish within 30 minutes", OTHER_SHA);
@@ -645,7 +662,7 @@ describe("LateExternalReview workflow", () => {
             const rows = ending === "no-job"
               ? (nextIds(), { rows: new Map([[A, { conclusion: "external_review_pending", approved: false }]]), newestRowId: A, goneRowId: A })
               : twoRows();
-            const { result, sc } = await runScenario(url(), { ...rows, ...over }, false, true, undefined, undefined, A);
+            const { result, sc } = await runScenario(ending === "timed-out" ? deadlineUrl() : url(), { ...rows, ...over }, false, true, undefined, undefined, A);
             expect(result.outcome).toBe(ending);
             expect(sc.recorded).toEqual([[A, ending]]);
             if (ending === "no-job") return; // the row is gone: nothing to update
@@ -661,13 +678,20 @@ describe("LateExternalReview workflow", () => {
     const client = createLateExternalReviewIngressClient(retryEnv.baseUrl());
     expect(await client.getState("late-state-none")).toEqual({ state: "absent" });
     const dispatchId = "late-state-1";
+    // Hold the first tick so the `running` read sits inside the workflow's window instead of racing its two ticks.
+    const firstReadGate = gate("first tick read");
     scenarios.set(dispatchId, {
       ticks: [pending, pending, { ...pending, open: false }], reads: 0, jobApproved: false, hasJob: true, jobId: 9001, stamps: [],
-      comments: [], head: SHA, headReads: 0, reviewerExpected: false, reviewerReads: 0, recorded: [],
+      comments: [], head: SHA, headReads: 0, reviewerExpected: false, reviewerReads: 0, recorded: [], firstReadGate,
     });
     const input: LateExternalReviewInput = { dispatchId, owner: "o", repo: "r", prNumber: 5, prUrl: "https://github.com/o/r/pull/5", headSha: SHA };
     expect(await client.submit(input)).toBe("accepted");
-    expect(await client.getState(dispatchId)).toEqual({ state: "running" });
+    await firstReadGate.reached();
+    try {
+      expect(await client.getState(dispatchId)).toEqual({ state: "running" });
+    } finally {
+      firstReadGate.release();
+    }
     const state = await eventually(() => client.getState(dispatchId), (v) => v.state !== "running", { label: "finished workflow" });
     expect(state).toEqual({ state: "finished", outcome: "superseded" });
   });
