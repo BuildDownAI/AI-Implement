@@ -1255,7 +1255,7 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" }, provider = "openai", fallbackModel?: string, projectKey = "project") {
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" | "review" }, provider = "openai", fallbackModel?: string, projectKey = "project") {
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
     agent: "codex", provider, model: stage === (abTest?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
@@ -1456,6 +1456,22 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("counts review outcomes from its own jobs rather than linked implementation jobs", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "review-plan", issueId: "shared", phase: "planning", dispatchedAt: Date.now() - 1000 });
+    storeSnapshot("review-plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    const own = insertDispatch({ repo: "acme/repo", dispatchId: "review-own", issueId: "shared" });
+    storeSnapshot("review-own", "reviewer", false, { row: "first", issueId: "shared", stage: "review" });
+    insertFeedbackLoopStep(own, { approved: true, iterations: 1, terminationReason: "approved",
+      passes: [{ iteration: 1, costUsd: null, implementOutcome: "success", reviewApproved: true }] });
+    const linked = insertDispatch({ repo: "acme/repo", dispatchId: "linked", issueId: "shared", status: "timed_out" });
+    storeSnapshot("linked");
+    insertFeedbackLoopStep(linked, { approved: false, iterations: 3, terminationReason: "timeout",
+      passes: [{ iteration: 1, costUsd: null, implementOutcome: "success", reviewApproved: false }] });
+    expect(rc.getFleetReport().abTest.find(entry => entry.stage === "review")).toMatchObject({ stage: "review", first: {
+      jobs: 1, stageJobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1,
+    } });
+  });
+
   it("includes PR-scoped review-fix outcomes without implementation A/B metadata", async () => {
     const admission = await import("../dispatch-admission.js");
     const links = await import("../pr-links.js");

@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { listParked, unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
-import { AB_TEST_STAGE_NAMES, STAGE_NAMES } from "../agent-config.js";
+import { STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
@@ -1973,9 +1973,11 @@ export const getProjectStageSettingsTool = tool(
   },
 );
 
+export const SET_PROJECT_STAGE_DESCRIPTION = "Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the implementation, planning and review stages; a project may have more than one stage under test.";
+
 export const setProjectStageTool = tool(
   {
-    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages; a project may have more than one stage under test.`,
+    description: SET_PROJECT_STAGE_DESCRIPTION,
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",

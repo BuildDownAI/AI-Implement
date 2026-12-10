@@ -1,7 +1,7 @@
 export const STAGE_AGENT_CONFIG_VERSION = 1;
 export const STAGE_NAMES = ["planning", "implementation", "review"] as const;
 /** Project stages that may store the A/B test and its named fallback account. Review joins later. */
-export const AB_TEST_STAGE_NAMES = ["implementation", "planning"] as const;
+export const AB_TEST_STAGE_NAMES = ["implementation", "planning", "review"] as const;
 export const STAGE_SELECTION_FIELDS = ["agent", "provider", "model", "accountProfileId", "invocationTimeoutMs"] as const;
 
 export const STORED_STAGE_SELECTION_FIELDS = [...STAGE_SELECTION_FIELDS, "fallbackModel", "fallbackAccountProfileId", "accounts", "abTest"] as const;

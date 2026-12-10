@@ -254,7 +254,7 @@ After adoption, gap-fill runs read the snapshot, not config.yml at the PR head. 
 
 On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, preserving workspace changes and reporting the account that actually ran. Planning does not switch accounts, even when planning is the stage under test: its optional row 2 picks a different account for the run, but a run never rotates to another account. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
 
-On a project's Agents tab, **Fallback account profile** on the implementation or planning stage
+On a project's Agents tab, **Fallback account profile** on the implementation, planning or review stage
 names a second account paired with **Fallback model**. It becomes entry 2 of that
 project's account list, ahead of the orchestrator defaults, and row 2 of the A/B test.
 Its agent, provider and authentication come from the profile, so the fallback model
@@ -270,7 +270,7 @@ PATCH the profile, then store the key for its new destination. See [Stored key s
 
 ## A/B test comparisons
 
-A project may run the A/B test on `implementation` and `planning` at the same time; each
+A project may run the A/B test on `implementation`, `planning` and `review` at the same time; each
 stage's toggle is independent. Row assignment and the `abTest` setting are described in
 [A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
 every new issue the next mix of rows for the stages under test. Each stage reads one bit of
@@ -308,7 +308,8 @@ procedure on TEST is the [live A/B test recipe](../integration-tests/recipes/mod
 
 Complete these steps in order before deploying code from before OpenRouter support:
 
-1. On each project, clear **A/B test: divide issues between row 1 and row 2 of the account list** and save. The checkbox is on both the implementation and the planning stage; clear it on every stage that has it to turn off the test for the project. Then, before rolling back to code that does not know this key, for every stored project config containing `stages.implementation.abTest` or `stages.planning.abTest`, remove that key entirely: in a maintenance script using the current code and the orchestrator database, call `clearProjectStageField(projectKey, stage, "abTest")` for each stage that has it (`"implementation"` or `"planning"`) from `src/agent-config-store.ts`. Verify with `getProjectStageConfig(projectKey)` that the key is absent. Unchecking saves `false`; neither `false` nor `null` removes the key. Older code rejects the unknown key during shape validation (see [A/B test toggle](stage-agent-configuration.md#ab-test-toggle)).
+1. On each project, clear **A/B test: divide issues between row 1 and row 2 of the account list** and save. The checkbox is on the implementation, planning and review stages; clear it on every stage that has it to turn off the test for the project. Then, before rolling back to code that does not know this key, for every stored project config containing `stages.implementation.abTest` or `stages.planning.abTest`, remove that key entirely: in a maintenance script using the current code and the orchestrator database, call `clearProjectStageField(projectKey, stage, "abTest")` for each stage that has it (`"implementation"` or `"planning"`) from `src/agent-config-store.ts`. Verify with `getProjectStageConfig(projectKey)` that the key is absent. Unchecking saves `false`; neither `false` nor `null` removes the key. Older code rejects the unknown key during shape validation (see [A/B test toggle](stage-agent-configuration.md#ab-test-toggle)).
+   Before reverting this change, remove `stages.review.abTest` and `stages.review.fallbackAccountProfileId` with `clearProjectStageField(projectKey, "review", "abTest")` and `clearProjectStageField(projectKey, "review", "fallbackAccountProfileId")`. Verify both keys are absent: earlier code rejects them during shape validation and refuses the whole project config.
    Also remove `stages.planning.fallbackAccountProfileId` before rolling back to code that supports that field only for implementation. Call `clearProjectStageField(projectKey, "planning", "fallbackAccountProfileId")`; it deletes the key (like `abTest`, not storing `null`), so verify with `getProjectStageConfig(projectKey)` that the key is absent.
 2. Remove each OpenRouter account from the orchestrator stage defaults and from each project.
 3. For each OpenRouter account, including disabled and archived accounts, remove its key with `DELETE /api/model-accounts/:id/credential`.
