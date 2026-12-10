@@ -666,6 +666,32 @@ describe("adopt-env", () => {
   });
 });
 
+describe("importEnvironmentCredentialDefaults", () => {
+  const DEFAULT_ENV = { RUNNER_TOKEN_SECRET: SECRET, CLAUDE_CODE_OAUTH_TOKEN: "SENTINEL-SHARED-OAUTH" };
+  const stages = (id: string) => Object.fromEntries(["planning", "implementation", "review"].map(stage => [
+    stage,
+    { agent: "claude", provider: "anthropic", model: DEFAULT_MODEL, accountProfileId: id, invocationTimeoutMs: 5_400_000 },
+  ]));
+  const secrets = (env: NodeJS.ProcessEnv = DEFAULT_ENV) => protectedSecrets.createModelProtectedSecrets({ env });
+
+  it("imports the credential and stores the three-stage configured defaults", () => {
+    const result = cli.importEnvironmentCredentialDefaults(DEFAULT_ENV, secrets());
+    expect(result.profileId).toBe("adopted-env-claude-subscription");
+    expect(result.keyIgnored).toBe(false);
+    expect(result.config).toStrictEqual({ version: 1, mode: "configured", stages: stages(result.profileId) });
+    expect(accounts.getOrchestratorDefaults()?.config).toStrictEqual(result.config);
+    expect(accounts.getAccountProfile(result.profileId)).toMatchObject({ authMode: "claude-subscription", revision: 1 });
+  });
+
+  it("reports an ignored API key when the OAuth token takes precedence", () => {
+    const env = { ...DEFAULT_ENV, ANTHROPIC_API_KEY: "SENTINEL-SHARED-KEY" };
+    const result = cli.importEnvironmentCredentialDefaults(env, secrets(env));
+    expect(result.keyIgnored).toBe(true);
+    expect(result.profileId).toBe("adopted-env-claude-subscription");
+    expect(JSON.stringify(result)).not.toContain("SENTINEL-SHARED-KEY");
+  });
+});
+
 describe("adopt-projects CLI", () => {
   it("opens production dry-run read-only before startup cleanup or migrations", async () => {
     const stage = { agent: "claude" as const, provider: "anthropic" as const, model: DEFAULT_MODEL, accountProfileId: "active", invocationTimeoutMs: 60000 };

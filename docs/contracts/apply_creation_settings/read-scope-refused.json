@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {
+      "settings": {
+        "stageDefaults": "configured"
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: apply_creation_settings requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

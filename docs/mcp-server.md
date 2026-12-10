@@ -16,11 +16,11 @@ Every caller `/mcp` sees is resolved to one `Caller` (`src/mcp-identity.ts`): `{
 
 A handler declares its required role separately from its mutability. Most reads are `role: "user"` and every allowlisted identity can see and call them. Every handler states its own operation — there is no role-derived default; privileged reads are `role: "admin"` with `operation: "read"`, so they are admin-only reads and opt out of write audit and idempotency behavior. The wrapper publishes that choice as `mcp.operation` next to `mcp.role`. `list_projects` and `get_project_binding` both select their fields explicitly and omit `extraEnv`, so runner environment values never leave through a read.
 
-A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` Restate service that publishes `operation: "write"` in its `mcp.operation` metadata — the door keeps no tool list, it reads each handler's published operation. Both doors ask `toolOperation()` (`src/restate/tools-client.ts`) for that operation only when the caller supplies an idempotency key, and attach the key only for a write. Write handlers declare `role: "admin"` in their `mcp.role` metadata (`tool()`, `src/restate/tools.ts`); the role is asserted inside that wrapper, not by the adapter, so the check holds regardless of which entry point reaches the handler. The twenty-three write handlers are the whole write surface: there is no tool that calls an arbitrary admin route, and every mutation not among them — allowlist edits, secret writes, deploys, page grants — stays on the admin API and its UI.
+A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` Restate service that publishes `operation: "write"` in its `mcp.operation` metadata — the door keeps no tool list, it reads each handler's published operation. Both doors ask `toolOperation()` (`src/restate/tools-client.ts`) for that operation only when the caller supplies an idempotency key, and attach the key only for a write. Write handlers declare `role: "admin"` in their `mcp.role` metadata (`tool()`, `src/restate/tools.ts`); the role is asserted inside that wrapper, not by the adapter, so the check holds regardless of which entry point reaches the handler. The twenty-four write handlers are the whole write surface: there is no tool that calls an arbitrary admin route, and every mutation not among them — allowlist edits, secret writes, deploys, page grants — stays on the admin API and its UI.
 
 A caller's role satisfies a handler's declared role when it equals that role or is `admin` (the same superset rule `docs/access-model.md` § Roles uses). A caller whose role does not satisfy it gets a tool result with `isError: true` and the text `forbidden: <tool> requires the <role> role`; a grant-only tool instead requires `forbidden: <tool> requires the <grant> grant`, so even an admin is refused when `grantOnly` is declared and the grant is absent. `tools/list` also omits the tools the caller's role and grants cannot use, but the check inside `tool()` is the boundary. Each write call, allowed or refused, is logged as one line with the actor's email, the tool, the role, and the result — written by the wrapper itself, so a call that reaches a handler through `POST /api/tools/<name>` or `callToolAsSystem` (see "Entry points" below) is audited too, not just a call through `/mcp`. (Mechanism: [AII-381](https://linear.app/eudoxus/issue/AII-381/mcp-write-tier-admin-role-tools-add-project-set-runner-mode-pause), moved onto the tools service by [AII-713](https://linear.app/eudoxus/issue/AII-713/migrate-the-declared-mcp-writes-into-the-tools-service-as-durable); decision record: ADR 015.)
 
-`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant. Six production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode` and `set_project_execution_mode` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The first four admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` is **grant-only** (`grantOnly: true`): only a control-plane token carrying `orchestrator:webhooks` may call it, because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
+`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant. Seven production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode` and `apply_creation_settings` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other five grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode` and `apply_creation_settings` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
 
 ## Which client holds which token
 
@@ -30,7 +30,7 @@ The client table covers how each kind reaches `/mcp` today:
 | -- | -- | -- | -- |
 | `human` | An OAuth access token (authorization code with PKCE, dynamic client registration; endpoints in [kg-sidecar.md § MCP OAuth](kg-sidecar.md#mcp-oauth)), verified by `verifyMcpToken` (`src/mcp-oauth.ts`) | The OIDC identity's email | The allowlist entry that admits the email, re-checked every request; `null` for an identity with no entry |
 | `system` | Not over HTTP — `systemCaller()` is called by in-process code that needs an unattributed, unrestricted identity | `null` | Always `admin` |
-| `service` | Not over `/mcp`. A machine caller (the BuildDown control plane), reached only through `POST /api/tools/<name>` with a control-plane token ([AII-1514](https://linear.app/eudoxus/issue/AII-1514/accept-a-builddown-control-plane-token-on-post-apitoolsname-as-a-read)) | `null` | Always `user`; only an explicit matching `deploy`, `projects`, or `secrets` tool grant can allow an admin tool |
+| `service` | Not over `/mcp`. A machine caller (the BuildDown control plane), reached only through `POST /api/tools/<name>` with a control-plane token ([AII-1514](https://linear.app/eudoxus/issue/AII-1514/accept-a-builddown-control-plane-token-on-post-apitoolsname-as-a-read)) | `null` | Always `user`; only an explicit matching `deploy`, `projects`, `secrets`, `webhooks`, or `access` tool grant can allow an admin tool |
 
 Access tokens default to one hour (`MCP_ACCESS_TOKEN_TTL` seconds); refresh tokens live 30 days and rotate with reuse detection. The refresh grant runs behind the `RefreshAuthority` seam (`src/mcp-identity.ts`): `SqliteRefreshAuthority` (`src/mcp-oauth.ts`) was its first implementation; `RestateRefreshAuthority` (`src/restate/operator-object.ts`) is the default as of AII-709, serializing concurrent refreshes of one client id through the `Operator` Virtual Object (`docs/restate.md` § "The Operator object"). Its `rotate()` resolves to a `RefreshOutcome`: `ok` (fresh access + refresh tokens), `replay`, `expired`, `denied` (invalid token, `client_id` mismatch, or an identity the allowlist no longer admits), or `unavailable`.
 
@@ -54,7 +54,7 @@ An identity's ability to keep using its current or next token:
 Tools come from two places and are merged into one list:
 
 * **`get_session_identity`**, the one tool the door itself serves, because it reports the door's own state for this request.
-* **Every other tool** is a handler on the `orchestratorTools` Restate service (`src/restate/tools.ts`, `docs/restate.md` § "The tools service"), discovered from Restate's admin API on each `tools/list` and called through the ingress on `tools/call`. Ordinary reads (`get_*`, `list_*`, and the seven `kg_*` tools) are `role: "user"`; privileged reads are `role: "admin"` with explicit read operation semantics; all twenty-three declared write handlers are `role: "admin"` and publish `operation: "write"`, `import_environment_credential` included. Every tool's role and operation live on the handler's own `mcp.role`/`mcp.operation` metadata; alternate grants and grant-only admission are published as `mcp.grant`/`mcp.grantOnly` and discovery applies the same admission rule as the handler, asserted inside the shared `tool()` wrapper; neither door keeps a tool list.
+* **Every other tool** is a handler on the `orchestratorTools` Restate service (`src/restate/tools.ts`, `docs/restate.md` § "The tools service"), discovered from Restate's admin API on each `tools/list` and called through the ingress on `tools/call`. Ordinary reads (`get_*`, `list_*`, and the seven `kg_*` tools) are `role: "user"`; privileged reads are `role: "admin"` with explicit read operation semantics; all twenty-four declared write handlers are `role: "admin"` and publish `operation: "write"`, `import_environment_credential` included. Every tool's role and operation live on the handler's own `mcp.role`/`mcp.operation` metadata; alternate grants and grant-only admission are published as `mcp.grant`/`mcp.grantOnly` and discovery applies the same admission rule as the handler, asserted inside the shared `tool()` wrapper; neither door keeps a tool list.
 
 The `kg_*` handlers call the KG sidecar through `MemoryProvider.callKgTool` (`src/kg-provider.ts`) rather than proxying the HTTP request; absent a provider, or when the provider lacks the tool's capability, the handler answers a tool result with `isError: true` and the same text `/mcp` always used, and `tools/list` omits those tools. When Restate itself is unreachable, a handler call — read or write — answers `503 restate-unavailable` and the discovered tools drop out of `tools/list` until it recovers. A write carries a Restate idempotency key only when the caller supplies one explicitly via the MCP `_meta` extension point — `params._meta.idempotencyKey` on `tools/call`, validated against `^[A-Za-z0-9._:-]{1,128}$` (a key outside that shape answers `-32602` and the tool never runs; the shape is shared with `src/admin.ts` via `IDEMPOTENCY_KEY_SHAPE`, `src/mcp.ts`) — prefixed with the caller's identity (`scopeIdempotencyKey`, `src/mcp.ts`, so two callers that reuse one literal key cannot collide; the caller's own key stays the suffix) and forwarded as `deps.idempotencyKey` to `callTool` (`src/mcp.ts`). Whether the call is a write comes from the handler's published `mcp.operation` through `toolOperation()`; a read, an unknown handler, or a failed discovery ignores the key and the call is still sent. `/mcp` never derives one: it is stateless (no session id, and an MCP client restarts its JSON-RPC ids on every connection), so nothing in the request names "one connection's attempt at this call" except what the caller states. Omitting `_meta.idempotencyKey` means no key at all — the write runs every time, which is correct for a stateless door where a repeat is ordinarily a new intent, not a lost-response retry. Reads ignore the field entirely, valid or not. `POST /api/tools/<name>` (`src/admin.ts`) honours the same contract via an `Idempotency-Key` request header, for a caller such as CI with no MCP client.
 
@@ -131,6 +131,7 @@ Writes, declared:
 | `set_project_stage` | admin | Strict args: teamKey, stage (planning, implementation, review), optional nullable agent, provider, model, fallbackModel, fallbackAccountProfileId, accountProfileId, invocationTimeoutMs, and optional abTest. `abTest` and `fallbackAccountProfileId` are accepted on implementation and planning only, and a project may have more than one stage under test; the fallback account follows the admin route's checks. Overlays one stage, preserving other stages and mode; uses the PUT route's lock, readiness checks and stale_inputs refusal. |
 | `set_project_agent_mode` | admin | Arguments: `{ teamKey: string, mode: "configured" \| "legacy" }` (strict). Changes the project mode without inspection. Success text: JSON `{ teamKey, agentMode }`. Refusals: `isError: true` with bare text `mapping-not-found` or `resolution-failed`. |
 | `set_project_execution_mode` | admin | Arguments: `{ teamKey: string, mode: "fly-machines" \| "github-actions" }` (strict). Changes only the project's `execution_mode`; every other mapping field, Extra Env included, is left as stored. Success text: JSON `{ teamKey, executionMode }`. Refusals: `isError: true` with bare text `mapping-not-found`, or `fly-not-eligible: <reason>` when Fly cannot run the project (no sessions app, a bedrock provider, or the GitHub-Actions-only full-access opt-in). Runs in flight keep their backend; the next dispatch uses the new mode. |
+| `apply_creation_settings` | admin | Arguments: `{ settings: { "<name>": "<value>" } }` (strict; 1 to 32 names, each matching `^[a-zA-Z][a-zA-Z0-9]{0,63}$`, each value 1 to 64 characters). Applies the creation settings the control plane sends when it creates an orchestrator, and again when an admin presses Apply. Success text: JSON `{ results: { "<name>": { status, reason? } } }`, one entry per sent name, `status` one of `applied`, `unchanged`, `skipped`, `unsupported`, and `reason` at most 64 characters. An unknown name or a bad value is `unsupported` for that name only; the call does not fail as a whole. Idempotent: a second call with the same settings reports `unchanged` where the first reported `applied`. |
 | `add_project` | admin | Same as `POST /api/mappings`: create or update a project mapping, the upsert behind the admin UI's New project stepper. |
 | `trigger_workflow_sync` | admin | Same as `POST /api/mappings/<teamKey>/sync-workflows`: re-sync the workflow templates for one project. |
 | `clear_dispatch_dedup` | admin | Same as `DELETE /api/dedup/<issueId>`: clear a dedup entry so the issue can be re-dispatched. |
@@ -173,8 +174,10 @@ With process-level secrets enabled, a global name is passed to each implementati
 
 The control plane uses `set_project_agent_mode` for [CON-137](https://linear.app/eudoxus/issue/CON-137/see-and-change-each-orchestrators-project-agent-modes-on-the-control).
 A token with `orchestrator:projects` receives the `projects` grant and keeps the
-`service` identity's `user` role. This grant authorizes only this tool; it cannot
-start a deploy. A deploy-only or read-only token cannot change project modes.
+`service` identity's `user` role. This grant authorizes the project tools —
+`set_project_agent_mode`, `set_project_execution_mode` and
+`apply_creation_settings` — and nothing else; it cannot start a deploy. A
+deploy-only or read-only token cannot change project modes.
 
 A token with `orchestrator:secrets` receives the `secrets` grant and keeps the
 `service` identity's `user` role. This grant authorizes `get_fly_setup`, which
@@ -200,6 +203,42 @@ Recorded schema and exchanges (`set-configured`, `resolution-failed`,
 `read-scope-refused`) live in [contracts/set_project_agent_mode/](contracts/set_project_agent_mode/).
 `src/__tests__/set-project-agent-mode-contract.test.ts` checks them; regenerate
 with `UPDATE_CONTRACT_FIXTURES=1`. CON-137 takes these files after this repo ships.
+
+### Creation settings
+
+The control plane calls `apply_creation_settings` when it creates an orchestrator,
+and again when an admin presses Apply. It reuses the `projects` grant (the same
+`orchestrator:projects` scope that admits the project tools); no new OIDC scope is
+added. A token without that grant receives the `user` role's refusal —
+`forbidden: apply_creation_settings requires the admin role`.
+
+Request: `POST /api/tools/apply_creation_settings` with
+`{ "args": { "settings": { "<name>": "<value>" } } }`. Arguments must be inside
+`args`, and `settings` is the only argument.
+
+`settings` holds 1 to 32 names. Each name matches
+`^[a-zA-Z][a-zA-Z0-9]{0,63}$`; each value is a string of 1 to 64
+characters. A request outside those rules is refused before the handler runs:
+the strict schema answers HTTP 200 with an MCP envelope whose text is the
+ingress's `400 ...` deserialization error (`isError: true`).
+
+Success is HTTP 200 with MCP text containing JSON
+`{ "results": { "<name>": { "status": "...", "reason"?: "..." } } }`, with one
+entry for each sent name. `status` is `applied`, `unchanged`, `skipped` or
+`unsupported`; `reason` is present only when the function supplies one, and is at
+most 64 characters. An unknown name or a bad value is `unsupported` for that name
+only — the call never fails as a whole, and every other name still reports its
+own result. The tool is idempotent: a second call with the same settings reports
+`unchanged` where the first reported `applied`, so a consumer may retry it. Its
+side effect runs in one journaled `ctx.run` step under the write retry policy
+(`maxAttempts: 1`, killed rather than re-delivered), so a replay of the
+invocation does not apply the settings again.
+
+Recorded schema and exchanges (`applied`, `unchanged`, `no-credential`,
+`unknown-setting`, `invalid-args`, `read-scope-refused`) live in
+[contracts/apply_creation_settings/](contracts/apply_creation_settings/).
+`src/__tests__/apply-creation-settings-contract.test.ts` checks them; regenerate
+with `UPDATE_CONTRACT_FIXTURES=1`. The control-plane consumer copies these files.
 
 ### Monitor tools: health and fleet
 

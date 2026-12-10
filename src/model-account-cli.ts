@@ -257,26 +257,44 @@ export function importEnvironmentCredential(env: NodeJS.ProcessEnv, secrets: Mod
   }
 }
 
+/** A configured defaults selection names an adopted profile that is no longer active. */
+export function hasDisabledAdoptedProfile(config: StageAgentConfigurationV1): boolean {
+  return STAGE_NAMES.some((stage) => {
+    const id = config.stages?.[stage]?.accountProfileId;
+    return Boolean(id && ADOPTED_IDS.includes(id) && getAccountProfile(id)?.status !== "active");
+  });
+}
+
+export interface EnvironmentCredentialDefaults {
+  config: StageAgentConfigurationV1;
+  profileId: string;
+  keyIgnored: boolean;
+}
+
+/**
+ * Imports the environment credential and stores configured three-stage defaults.
+ * Run inside a transaction: a defaults-resolution failure must roll back the import too.
+ * Shared by `adopt-env` and the control plane's creation settings so the two cannot drift.
+ */
+export function importEnvironmentCredentialDefaults(env: NodeJS.ProcessEnv, secrets: ModelProtectedSecrets): EnvironmentCredentialDefaults {
+  const { profileId, keyIgnored } = importEnvironmentCredential(env, secrets);
+  const stage = { agent: "claude" as const, provider: "anthropic" as const, model: DEFAULT_MODEL,
+    accountProfileId: profileId, invocationTimeoutMs: 90 * 60 * 1000 };
+  const config: StageAgentConfigurationV1 = { version: 1, mode: "configured",
+    stages: { planning: stage, implementation: stage, review: stage } };
+  setOrchestratorDefaults(config, OPERATOR);
+  return { config, profileId, keyIgnored };
+}
+
 function adoptEnv(deps: CliDeps): void {
   const config = getDb().transaction((): StageAgentConfigurationV1 => {
     const existing = getOrchestratorDefaults();
     if (existing?.config.mode === "configured") {
-      for (const stage of STAGE_NAMES) {
-        const id = existing.config.stages?.[stage]?.accountProfileId;
-        if (id && ADOPTED_IDS.includes(id) && getAccountProfile(id)?.status !== "active") {
-          throw new CliError("adopted profile is disabled");
-        }
-      }
+      if (hasDisabledAdoptedProfile(existing.config)) throw new CliError("adopted profile is disabled");
       deps.stdout("adopt-env defaults already configured; no changes");
       return existing.config;
     }
-    const secrets = deps.secrets();
-    const { profileId, keyIgnored } = importEnvironmentCredential(deps.env, secrets);
-    const stage = { agent: "claude" as const, provider: "anthropic" as const, model: DEFAULT_MODEL,
-      accountProfileId: profileId, invocationTimeoutMs: 90 * 60 * 1000 };
-    const defaults: StageAgentConfigurationV1 = { version: 1, mode: "configured",
-      stages: { planning: stage, implementation: stage, review: stage } };
-    setOrchestratorDefaults(defaults, OPERATOR);
+    const { config: defaults, keyIgnored } = importEnvironmentCredentialDefaults(deps.env, deps.secrets());
     if (keyIgnored) deps.stdout("ANTHROPIC_API_KEY ignored; CLAUDE_CODE_OAUTH_TOKEN takes precedence");
     return defaults;
   }).immediate();
