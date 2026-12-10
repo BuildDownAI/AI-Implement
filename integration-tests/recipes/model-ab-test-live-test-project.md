@@ -75,10 +75,11 @@ toggle and its own row from the issue's mix.
   through the `openrouter-claude` OpenRouter account, and implementation on the
   DeepSeek row 1 already under test on AII and CON. Row 2 is the project default
   in both stages.
-- File and label four issues as in steps 5–6. One counter per project gives the
-  four mixes, so in label order the planning rows are first, first, second,
-  second and the implementation rows are first, second, first, second. An issue
-  keeps its mix for both stages.
+- File and label four issues as in steps 5–6. One counter per project gives each
+  new issue the next mix, so any four issues labelled in a row have the four
+  planning × implementation mixes, each mix once; the order depends on where the
+  counter starts, because the TEST counter is not 0 after earlier live tests. An
+  issue keeps its mix for both stages.
 - In `get_issue_report_card`, assert that each run's `runs[].abTest.stage` is the
   stage that ran it and that its row is that stage's row above.
   `runs[].invocations` shows the planning row 1 model on planning runs and the
