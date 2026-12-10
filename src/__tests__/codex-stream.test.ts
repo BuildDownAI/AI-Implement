@@ -330,7 +330,7 @@ describe("terminal error message", () => {
     const result = p.toResult({ exitCode: 1 });
     expect(result.errorMessage).toContain("Missing 'location'");
     expect(formatLlmResultDetail(result)).toContain("invalid_json_schema");
-    expect(formatLlmResultDetail(result)).not.toContain("PATH aliases");
+    expect(formatLlmResultDetail(result)).toContain("PATH aliases");
   });
 
   it("takes the turn.failed message when no bare error event precedes it", () => {

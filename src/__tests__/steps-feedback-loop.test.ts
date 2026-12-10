@@ -30,6 +30,7 @@ vi.mock("../pipeline/retry-backoff.js", async (importOriginal) => {
 import { spawnSync } from "node:child_process";
 import { implementStep } from "../pipeline/steps/implement.js";
 import { reviewStep } from "../pipeline/steps/review.js";
+import { IMPLEMENT_CONTINUATION_NOTE } from "../pipeline/feedback-loop-core.js";
 import { feedbackLoopStep, projectStageReport } from "../pipeline/steps/feedback-loop.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
 import { DEFAULT_RETRY_POLICY, computeBackoffMs } from "../pipeline/retry-backoff.js";
@@ -1091,6 +1092,7 @@ describe("feedbackLoopStep stage-level retry (BAC-27134)", () => {
     const outputs = await result;
     expect(run).toHaveBeenCalledTimes(stageRetries + 2);
     expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBe("PROVIDER_OVERLOADED");
   });
 
   it.each(["implementation", "review"] as const)("keeps %s fallback origin across passes without renewing its extra retry", async stage => {
@@ -1118,6 +1120,7 @@ describe("feedbackLoopStep stage-level retry (BAC-27134)", () => {
     expect(outputs.extraCostUnreported).toBe(0);
     expect(outputs.terminationReason).toBe("provider_unavailable");
     expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBe("PROVIDER_OVERLOADED");
     expect(outputs.passes).toHaveLength(3);
     const origin = stage === "implementation" ? "implementFallbackFrom" : "reviewFallbackFrom";
     expect(outputs.passes.map(pass => pass[origin])).toEqual(["primary", "primary", "primary"]);
@@ -1173,6 +1176,7 @@ describe("feedbackLoopStep stage-level retry (BAC-27134)", () => {
     expect(outputs.approved).toBe(false);
     expect(outputs.terminationReason).toBe("provider_unavailable");
     expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBe("PROVIDER_OVERLOADED");
     expect(outputs.finalFeedback).toBe("Tried 2 time(s). upstream returned 529 overloaded_error");
     expect(outputs.failure?.stage).toBe("review");
     expect(outputs.failure?.retryable).toBe(false);
@@ -1276,10 +1280,53 @@ describe("feedbackLoopStep stage-level retry (BAC-27134)", () => {
     expect(outputs.approved).toBe(false);
     expect(outputs.terminationReason).toBe("provider_unavailable");
     expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBe("PROVIDER_OVERLOADED");
     expect(outputs.finalFeedback).toBe("Tried 1 time(s); partial changes were kept. upstream returned 529 overloaded_error");
     expect(outputs.failure?.stage).toBe("implement");
     expect(outputs.failure?.retryable).toBe(false);
     expect(implementStep.run).toHaveBeenCalledTimes(1);
+    expect(reviewStep.run).not.toHaveBeenCalled();
+    // No reset/checkout/clean was ever issued — the partial edit is never discarded.
+    const destructiveGitCalls = vi.mocked(spawnSync).mock.calls.filter(([cmd, args]) => {
+      const argv = (args ?? []) as string[];
+      return cmd === "git" && ["reset", "checkout", "clean"].includes(argv[0]);
+    });
+    expect(destructiveGitCalls).toHaveLength(0);
+  });
+
+  it("implement PROVIDER_BAD_REQUEST, retried and exhausted, dirty tree: stops without throwing, terminationReason=provider_unavailable, draft-eligible", async () => {
+    // The retry keeps the partial edit; exhaustion leaves it eligible for a draft PR.
+    vi.mocked(spawnSync).mockImplementation((_cmd: unknown, args?: readonly string[] | null) => {
+      const argv = (args ?? []) as string[];
+      const isStatus = argv[0] === "status";
+      const stdout = isStatus ? "M src/foo.ts\n" : "diff --git a/foo.ts\n+added line";
+      return {
+        status: 0,
+        stdout: Buffer.from(stdout),
+        stderr: Buffer.from(""),
+        pid: 0,
+        output: [],
+        signal: null,
+        error: undefined,
+      };
+    });
+
+    vi.mocked(implementStep.run).mockRejectedValue(Object.assign(new Error("provider 400"), { failure: { category: "transient", code: "PROVIDER_BAD_REQUEST", stage: "implement", attempt: 1, retryable: true, message: "provider 400", evidence: { truncated: false } } }));
+
+    const outputs = await feedbackLoopStep.run(
+      makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 1 } }),
+      { ...baseInputs, sleep: NO_SLEEP },
+      new NoopStepReporter(),
+    );
+
+    expect(outputs.approved).toBe(false);
+    expect(outputs.terminationReason).toBe("provider_unavailable");
+    expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBe("PROVIDER_BAD_REQUEST");
+    expect(vi.mocked(implementStep.run).mock.calls[1][1].prompt).toBe(`${vi.mocked(implementStep.run).mock.calls[0][1].prompt}\n\n${IMPLEMENT_CONTINUATION_NOTE}`);
+    expect(outputs.failure?.stage).toBe("implement");
+    expect(outputs.failure?.retryable).toBe(false);
+    expect(implementStep.run).toHaveBeenCalledTimes(2);
     expect(reviewStep.run).not.toHaveBeenCalled();
     // No reset/checkout/clean was ever issued — the partial edit is never discarded.
     const destructiveGitCalls = vi.mocked(spawnSync).mock.calls.filter(([cmd, args]) => {
@@ -1344,6 +1391,7 @@ describe("feedbackLoopStep stage-level retry (BAC-27134)", () => {
     expect(outputs.approved).toBe(false);
     expect(outputs.terminationReason).toBe("provider_unavailable");
     expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBeDefined();
     expect(outputs.failure?.stage).toBe("implement");
     expect(implementStep.run).toHaveBeenCalledTimes(2);
     expect(reviewStep.run).toHaveBeenCalledTimes(1);
@@ -1402,6 +1450,7 @@ describe("feedbackLoopStep stage-level retry (BAC-27134)", () => {
     expect(outputs.approved).toBe(false);
     expect(outputs.terminationReason).toBe("provider_unavailable");
     expect(outputs.failure?.code).toBe("PROVIDER_UNAVAILABLE");
+    expect(outputs.failure?.causeCode).toBeDefined();
     expect(outputs.failure?.stage).toBe("implement");
     expect(implementStep.run).toHaveBeenCalledTimes(1);
     expect(reviewStep.run).not.toHaveBeenCalled();

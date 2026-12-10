@@ -1,3 +1,4 @@
+import { BAD_REQUEST_RESUME_PROMPT } from "../pipeline/retry-backoff.js";
 import { parse as parseToml } from "smol-toml";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createServer } from "node:http";
@@ -1596,15 +1597,15 @@ describe("ChatGPT plan token expiry resume", () => {
     t = 1_000;
   });
 
-  const makePlan = (scripts: Script[], opts: { provider?: boolean; advanceMs?: number } & Partial<CodexExecutorOptions> = {}) => {
-    const { provider = true, advanceMs = 0, ...extra } = opts;
+  const makePlan = (scripts: Script[], opts: { provider?: boolean; providerKind?: ModelInvocation["codexProvider"]; advanceMs?: number } & Partial<CodexExecutorOptions> = {}) => {
+    const { provider = true, providerKind, advanceMs = 0, ...extra } = opts;
     const log: Spawned[] = [];
     const auth: Pick<ModelAuthClient, "invoke"> = {
       async invoke<T>(_id: string, cb: (i: ModelInvocation) => Promise<T>, o?: unknown): Promise<T> {
         const token = `plan-token-${++tokenN}-synthetic`;
         calls.push({ opts: o, token });
         try {
-          return await cb({ env: { PATH: "/usr/bin", CHATGPT_PLAN_ACCESS_TOKEN: token }, strippedKeys: [], ...(provider ? { codexProvider: "chatgpt-plan" as const } : {}) });
+          return await cb({ env: { PATH: "/usr/bin", ...(provider ? { CHATGPT_PLAN_ACCESS_TOKEN: token } : { CODEX_API_KEY: "sk-syntheticKey123" }) }, strippedKeys: [], ...(providerKind ? { codexProvider: providerKind } : provider ? { codexProvider: "chatgpt-plan" as const } : {}) });
         } finally {
           t += advanceMs;
         }
@@ -1623,6 +1624,76 @@ describe("ChatGPT plan token expiry resume", () => {
     });
     return { executor, log };
   };
+
+  it("resumes a provider 400 once and settles without a fresh request retry", async () => {
+    const bad = { stdout: [ev({ type: "thread.started", thread_id: "t1" }), ev({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }), ev({ type: "error", message: '{"error":{"message":"Bad Request"},"status":400}' })], exitCode: 1 };
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { executor, log } = makePlan([{ ...bad, stdout: [commandStarted, ...bad.stdout] }, bad]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation", retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } });
+    expect(log).toHaveLength(2);
+    expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(log[1].args.slice(-2)).toEqual(["t1", "-"]);
+    expect(log[1].stdin).toBe(BAD_REQUEST_RESUME_PROMPT);
+    expect(result).toMatchObject({ attempts: 2, tokensUsed: 30, failure: { code: "PROVIDER_BAD_REQUEST" } });
+    expect(logs).toHaveBeenCalledWith("[codex] provider 400; resumed thread (1/1)");
+  });
+
+  const provider400 = (thread = true): Script => ({ exitCode: 1, stdout: [
+    ...(thread ? [ev({ type: "thread.started", thread_id: "t1" })] : []),
+    commandStarted,
+    ev({ type: "error", message: '{"error":{"message":"Bad Request"},"status":400}' }),
+  ] });
+  it.each(["missing id", "expired deadline", "API key", "OpenRouter"])("does not resume: %s", async reason => {
+    const { executor, log } = makePlan([provider400(reason !== "missing id")], {
+      advanceMs: reason === "expired deadline" ? 60_000 : 0,
+      provider: reason !== "API key",
+      providerKind: reason === "OpenRouter" ? "openrouter" : undefined,
+    });
+    const result = await executor.invoke({ ...base, agentStage: "implementation", invocationTimeoutMs: 60_000, retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } });
+    expect(log).toHaveLength(1);
+    expect(result.failure?.code).toBe("PROVIDER_BAD_REQUEST");
+  });
+  it.each(["before spawn", "during child"])("keeps the provider failure when the resume deadline expires %s", async timing => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {
+      if (timing === "before spawn") t += 60_000;
+    });
+    const first = provider400();
+    first.stderr = "original provider diagnostic";
+    first.stdout!.push(ev({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+    const { executor, log } = makePlan([first, {
+      hang: true, dieOn: ["SIGTERM"],
+      stdout: [ev({ type: "turn.completed", usage: { input_tokens: 2, output_tokens: 1 } })],
+    }]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation", invocationTimeoutMs: 100 });
+    expect(log).toHaveLength(timing === "before spawn" ? 1 : 2);
+    expect(result).toMatchObject({ attempts: log.length, tokensUsed: timing === "before spawn" ? 15 : 18,
+      failure: { category: "transient", code: "PROVIDER_BAD_REQUEST", evidence: { stderrTail: "original provider diagnostic" } } });
+    if (timing === "during child") expect(log[1].signals).toContain("SIGTERM");
+    logs.mockRestore();
+  });
+  it.each([0, 1])("settles provider 400 resume with exit %i without starting fresh", async exitCode => {
+    const { executor, log } = makePlan([provider400(), { stdout: exitCode ? [ev({ type: "error", message: "503 service unavailable" })] : message("done"), exitCode }]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation", retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } });
+    expect(log).toHaveLength(2);
+    expect(result.attempts).toBe(2);
+    if (exitCode) expect(result.failure?.code).toBe("PROVIDER_BAD_REQUEST");
+    else expect(result.failure).toBeUndefined();
+  });
+  it("keeps token and provider 400 resume budgets separate", async () => {
+    const { executor, log } = makePlan([{ stdout: expired(), exitCode: 1 }, provider400(), { stdout: expired(), exitCode: 1 }, { stdout: message("done") }]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(log).toHaveLength(4);
+    expect(log[1].stdin).toBe(CONTINUE);
+    expect(log[2].stdin).toBe(BAD_REQUEST_RESUME_PROMPT);
+    expect(log[3].stdin).toBe(CONTINUE);
+    expect(result.attempts).toBe(4);
+    expect(result.failure).toBeUndefined();
+  });
+  it("does not retry a spawn failure after the provider 400 resume", async () => {
+    const { executor, log } = makePlan([provider400(), { error: Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }) }]);
+    await expect(executor.invoke({ ...base, agentStage: "implementation", retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } })).rejects.toMatchObject({ failure: { code: "PROVIDER_BAD_REQUEST" } });
+    expect(log).toHaveLength(2);
+  });
 
   it("success: returns without a renewal or resume", async () => {
     const { executor, log } = makePlan([{ stdout: message("done") }]);
@@ -1767,6 +1838,19 @@ describe("ChatGPT plan token expiry resume", () => {
       const r = result({ tokens: [4, 2], tokenExpired: true, threadId: "th-1" });
       return { ...r, result: { ...r.result, exitCode: 1, terminalStatus: { subtype: "error", isError: true }, stderr: "codex app-server transport: turn_failed" } };
     };
+
+    it.each(["planning", "review"] as const)("provider 400 in %s uses ordinary retries without resuming", async agentStage => {
+      const inputs: CodexTransportRunInput[] = [];
+      const driver: CodexProtocolDriver = { policy: agentStage, run: async input => {
+        inputs.push(input);
+        return { ...result(), threadId: "th-1", result: { ...result().result, exitCode: 1, errorMessage: "API Error: 400 Bad Request" } };
+      } };
+      const { executor } = makePlan([{ hang: true, dieOn: ["SIGTERM"] }], { protocolDriver: driver });
+      const out = await executor.invoke({ ...base, agentStage, retry: { policy: { ...DEFAULT_RETRY_POLICY, requestRetries: 1 }, toolUseIsSafe: true } });
+      expect(inputs).toHaveLength(2);
+      expect(inputs.every(i => i.resumeThreadId === undefined && i.prompt === base.prompt)).toBe(true);
+      expect(out.failure?.code).toBe("PROVIDER_BAD_REQUEST");
+    });
 
     it("starts a new app-server with thread/resume input and the continue prompt, sums usage, keeps one home", async () => {
       const inputs: CodexTransportRunInput[] = [];
