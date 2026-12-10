@@ -3128,8 +3128,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(23);
-    expect(docs).toContain("twenty-three declared write handlers");
+    expect(writes).toBe(24);
+    expect(docs).toContain("twenty-four declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
@@ -3525,6 +3525,7 @@ describe("set_kg_base_settings", () => {
 
 
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  if (name === "set_builddown_access") return { subject: "grant-test", on: true };
   return name === "deliver_github_webhook"
     ? { event: "pull_request", deliveryId: "unit-delivery", payload: {} }
     : fallback;
@@ -3587,5 +3588,31 @@ describe("grant-only discovery", () => {
     expect(tools.filter(t => toolAllowsCaller(t, SYSTEM_ADMIN))).toEqual([]);
     expect(tools.filter(t => toolAllowsCaller(t, HUMAN_USER))).toEqual([]);
     expect(toolAllowsCaller({ ...tools[0], grant: undefined }, SYSTEM_ADMIN)).toBe(false);
+  });
+});
+
+describe("set_builddown_access", () => {
+  it("saves in one named step, audits the opaque subject, and declares access-only write authority", async () => {
+    const { modules: { tools, access } } = await testDb({ modules: {
+      tools: () => import("../restate/tools.js"), access: () => import("../access-entries.js"),
+    } });
+    const calls: RunCall[] = [];
+    const audit = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const result = await tools.setBuilddownAccessTool(fakeContext("set_builddown_access", calls), {
+        caller: serviceCaller({ grants: ["access"] }), args: { subject: "u-9", on: false },
+      });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: "saved" });
+      expect(calls.map(c => c.name)).toEqual(["save builddown access"]);
+      expect(access.isBuilddownAccessOff({ provider: "builddown", sub: "u-9" })).toBe(true);
+      expect(audit.mock.calls.some(c => String(c[0]).includes("subject=u-9 on=false"))).toBe(true);
+      const source = readFileSync("src/restate/tools.ts", "utf8");
+      const block = source.slice(source.indexOf("export const setBuilddownAccessTool"), source.indexOf("export const DeliverGithubWebhookArgsSchema"));
+      expect(block).toContain('role: "admin"');
+      expect(block).toContain('grant: "access"');
+      expect(block).toContain('grantOnly: true');
+      expect(block).toContain('operation: "write"');
+      expect(block).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
+    } finally { audit.mockRestore(); }
   });
 });

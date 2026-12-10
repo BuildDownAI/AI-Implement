@@ -1,3 +1,4 @@
+import { initAccessEntriesTable } from "../../access-entries.js";
 import { kgSearchSidecarFixture, recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
 import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js";
@@ -45,6 +46,7 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 // Supply valid inputs so registry-wide grant checks reach authorization even for
 // strict schemas, which reject unrelated shared fixture fields at ingress.
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  if (name === "set_builddown_access") return { subject: "grant-test", on: true };
   switch (name) {
     case "get_fly_setup": return {};
     case "get_run_details": return { jobId: 1 };
@@ -69,6 +71,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
 // The refusal a caller without authority gets for `name`. Most admin tools require the
 // admin role; `deliver_github_webhook` is grant-only, so its message names the grant.
 function forbiddenText(name: string): string {
+  if (name === "set_builddown_access") return "forbidden: set_builddown_access requires the access grant";
   return name === "deliver_github_webhook"
     ? "forbidden: deliver_github_webhook requires the webhooks grant"
     : `forbidden: ${name} requires the admin role`;
@@ -235,6 +238,7 @@ describe("orchestratorTools (Restate)", () => {
     dedup.getDb();
     // getInFlightJobs (src/log.ts) reads dispatch_log, which getDb() does not create.
     initLogTable();
+    initAccessEntriesTable();
     initKeyBindingsTable();
     initReconciliationTable();
     // get_tenant_health also reads `mappings` (getMappings) and `settings` (getRunnerMode).
@@ -574,6 +578,45 @@ describe("orchestratorTools (Restate)", () => {
     for (const { name } of admins.filter((handler) => handler.name !== "deliver_github_webhook")) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["webhooks"] }), args: adminToolArgs(name, args),
+      });
+      expect(result.isError, name).toBe(true);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("the access grant reaches only set_builddown_access (%s)", async (label) => {
+    const env = environments.get(label)!;
+    // Bootstrap discovery with a harmless read, then select from the actual registry.
+    await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", { caller: SYSTEM, args: {} });
+    const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
+    expect(response.ok).toBe(true);
+    const { handlers } = await response.json() as { handlers: Array<{ name: string; metadata?: Record<string, string> }> };
+    const admins = handlers.filter((handler) => handler.metadata?.["mcp.role"] === "admin");
+    expect(admins.length).toBeGreaterThan(0);
+    const discovered = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+    expect(discovered.find(t => t.name === "set_builddown_access")).toMatchObject({
+      operation: "write", grant: "access", grantOnly: true,
+    });
+    expect(discovered.filter(t => toolAllowsCaller(t, serviceCaller({ grants: ["access"] })))
+      .map(t => t.name)).toContain("set_builddown_access");
+    expect(discovered.filter(t => toolAllowsCaller(t, systemCaller()))
+      .map(t => t.name)).not.toContain("set_builddown_access");
+    const args = { action: "cancel", attemptId: "test-attempt", pipeline: "kg-refresh",
+      backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
+      paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
+    // The access-only caller reaches the real save handler.
+    const delivered = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "set_builddown_access", {
+      caller: serviceCaller({ grants: ["access"] }), args: adminToolArgs("set_builddown_access", args),
+    });
+    expect(delivered.isError, "set_builddown_access").not.toBe(true);
+    expect(JSON.parse(delivered.content?.[0]?.text as string)).toEqual({ status: "saved" });
+    const invocations = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'orchestratorTools' AND target_handler_name = 'set_builddown_access'");
+    const journals = await Promise.all(invocations.map(invocation => journalEntries(env.adminAPIBaseUrl(), String(invocation.id))));
+    expect(journals.map(entries => journalText(entries)).join("\n")).toContain("save builddown access");
+    // Every other admin tool refuses the access grant with its normal refusal text.
+    for (const { name } of admins.filter((handler) => handler.name !== "set_builddown_access")) {
+      const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
+        caller: serviceCaller({ grants: ["access"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
       expect(result.content?.[0]?.text).toBe(forbiddenText(name));

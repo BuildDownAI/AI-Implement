@@ -31,7 +31,7 @@ import { modelPrices } from "./model-prices.js";
 import * as restate from "@restatedev/restate-sdk";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
-import type { AccessRole } from "../access-entries.js";
+import { setBuilddownAccess, type AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, resolveReviewProcessId, type RepoMapping } from "../config.js";
@@ -96,7 +96,7 @@ const CallerSchema = z.object({
   kind: z.enum(["human", "system", "service"]),
   email: z.string().nullable(),
   role: z.enum(["user", "admin"]).nullable(),
-  grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks"])).readonly().default([]),
+  grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks", "access"])).readonly().default([]),
 });
 
 const ToolResponse = z.object({
@@ -118,7 +118,7 @@ interface ToolOptions<I extends z.ZodType> {
   input: I;
   role: AccessRole;
   /** Alternate authority, accepted only by tools that explicitly request it. */
-  grant?: "deploy" | "projects" | "secrets" | "webhooks";
+  grant?: "deploy" | "projects" | "secrets" | "webhooks" | "access";
   /**
    * When true, the grant is the *only* authority: a role (including `admin`) never admits the
    * caller. `deliver_github_webhook` uses this because it forwards an event with no HMAC check,
@@ -878,6 +878,28 @@ export function setGithubWebhookToolDeps(deps: (() => GitHubEventDependencies) |
 
 /** The serialized `args` cap for `deliver_github_webhook`: 1 MiB of UTF-8. */
 export const DELIVER_GITHUB_WEBHOOK_MAX_BYTES = 1024 * 1024;
+
+export const SetBuilddownAccessArgsSchema = z.object({
+  subject: z.string().min(1).max(255),
+  on: z.boolean(),
+}).strict();
+
+export const setBuilddownAccessTool = tool(
+  {
+    description: "Sets a BuildDown subject's access on or off. Only the control plane's access grant may call this tool. Answers { status: saved }.",
+    input: SetBuilddownAccessArgsSchema,
+    role: "admin",
+    grant: "access",
+    grantOnly: true,
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+    auditDetail: (input) => `subject=${input.args.subject} on=${input.args.on}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    await ctx.run("save builddown access", () => setBuilddownAccess(input.args.subject, input.args.on));
+    return { content: [{ type: "text", text: JSON.stringify({ status: "saved" }) }] };
+  },
+);
 
 export const DeliverGithubWebhookArgsSchema = z.object({
   event: z.string().min(1),
@@ -2402,6 +2424,7 @@ export const orchestratorTools = restate.service({
     get_fly_setup: getFlySetup,
     get_run_details: getRunDetailsTool,
     deliver_github_webhook: deliverGithubWebhookTool,
+    set_builddown_access: setBuilddownAccessTool,
     get_issue_dispatch_status: getIssueDispatchStatus,
     get_issue_report_card: getIssueReportCardTool,
     get_fleet_report: getFleetReportTool,
