@@ -226,6 +226,8 @@ child environment to the model's real size:
 | OpenRouter model | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` |
 |---|---|
 | `deepseek/deepseek-v4.1-flash-1017` | `1000000` |
+| `moonshotai/kimi-k3.1-pro` | `1000000` |
+| `z-ai/glm-5.4` | `1000000` |
 
 The map is `OPENROUTER_CONTEXT_WINDOWS` in that file. The override applies only
 when the selected provider is `openrouter` **and** the selected model is in the
