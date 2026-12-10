@@ -906,8 +906,11 @@ describe("runAutonomous", () => {
       }),
     });
 
-    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+    const executor = makeExecutor();
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: executor, fetchImpl: fake.fetch });
 
+    // The resolved model is forwarded too, not only written into the attribution.
+    expect(executor.invoke).toHaveBeenCalledWith({ prompt: "p", model: "claude-legacy-test", agentStage: "review" });
     const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
     expect(body).not.toHaveProperty("invocationsDropped");
     expect(body.invocations).toHaveLength(1);
@@ -924,6 +927,28 @@ describe("runAutonomous", () => {
       authMode: "anthropic-api-key",
       outcome: "success",
     });
+  });
+
+  it("reports a legacy call with an unsanitizable attribution as dropped", async () => {
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    // A model string beyond the attribution's 128-character bound (operator CLAUDE_MODEL or front matter).
+    vi.stubEnv("CLAUDE_MODEL", "m".repeat(200));
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: undefined as never, agentStage: "review" });
+        return {};
+      }),
+    });
+
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+
+    // The call happened, so the result must say the list is incomplete rather than omit it silently.
+    expect(collectedInvocations()).toHaveLength(1);
+    const body = resultBody(fake) as { invocations?: unknown; invocationsDropped?: number };
+    expect(body.invocations).toBeUndefined();
+    expect(body.invocationsDropped).toBe(1);
   });
 
   it.each([

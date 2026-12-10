@@ -16,7 +16,7 @@ import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 import { ModelAuthClientError } from "../model-auth-client.js";
 import type { ModelAuthClient, ModelInvocation } from "../model-auth-client.js";
-import { sanitizeAttribution, type InvokeParams, type LLMExecutor, type LLMResult } from "../pipeline/types.js";
+import { sanitizeAttribution, sanitizeInvocationRecords, type InvokeParams, type LLMExecutor, type LLMResult } from "../pipeline/types.js";
 import { testDir, testTempRoot } from "./helpers/test-dir.js";
 
 const codexCtorOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
@@ -1526,8 +1526,8 @@ describe("createLegacyRecordingExecutor", () => {
     const call = { ...legacyParams, model: undefined as never, agentStage: "review" as const };
     const returned = await ex.invoke(call);
 
-    // The legacy executor and its result pass through unchanged.
-    expect(legacy.invoke).toHaveBeenCalledWith(call);
+    // The resolved model is forwarded too, so the CLI runs the model the attribution charges.
+    expect(legacy.invoke).toHaveBeenCalledWith({ ...call, model: "resolved-model" });
     expect(returned).toBe(result);
 
     const records = collectedInvocations();
@@ -1557,6 +1557,7 @@ describe("createLegacyRecordingExecutor", () => {
     // `model` is typed required but a legacy call site can leave it undefined; the wrapper records the resolved model.
     await ex.invoke({ prompt: "p", model: undefined as never });
 
+    expect(legacy.invoke).toHaveBeenCalledWith({ prompt: "p", model: "resolved-model" });
     const [record] = collectedInvocations();
     expect(record.attribution).toMatchObject({
       stage: "implementation",
@@ -1586,12 +1587,28 @@ describe("createLegacyRecordingExecutor", () => {
     expect(sanitizeAttribution(record.attribution)).toEqual(record.attribution);
   });
 
-  it("falls back to the resolved run model when the call sends an empty model", async () => {
-    const ex = createLegacyRecordingExecutor(fakeExec(ok), { model: "resolved-model", authMode: "anthropic-api-key" });
+  it("falls back to the resolved run model when the call sends an empty model, and forwards it", async () => {
+    const legacy = fakeExec(ok);
+    const ex = createLegacyRecordingExecutor(legacy, { model: "resolved-model", authMode: "anthropic-api-key" });
 
     await ex.invoke({ prompt: "p", model: "", agentStage: "review" });
 
+    expect(legacy.invoke).toHaveBeenCalledWith({ prompt: "p", model: "resolved-model", agentStage: "review" });
     expect(collectedInvocations()[0].attribution).toMatchObject({ stage: "review", model: "resolved-model" });
+  });
+
+  it("records a call whose attribution cannot be sanitized, so delivery counts it as dropped", async () => {
+    // An operator-set CLAUDE_MODEL or a WORKFLOW.md model can exceed the attribution bound.
+    const tooLong = "m".repeat(200);
+    const ex = createLegacyRecordingExecutor(fakeExec(ok), { model: tooLong, authMode: "anthropic-api-key" });
+
+    await ex.invoke({ prompt: "p", model: undefined as never, agentStage: "implementation" });
+
+    const records = collectedInvocations();
+    expect(records).toHaveLength(1);
+    expect(sanitizeAttribution(records[0].attribution)).toBeNull();
+    // `postRunnerResult` reports this as `invocationsDropped`, so the orchestrator keeps usage partial.
+    expect(sanitizeInvocationRecords(records)).toEqual({ valid: [], dropped: 1 });
   });
 
   it("reports a legacy Bedrock run's provider and bedrock auth mode", async () => {

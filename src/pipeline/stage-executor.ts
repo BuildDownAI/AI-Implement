@@ -404,8 +404,9 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
 export interface LegacyRecordingOptions {
   /**
    * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
-   * Recorded when the call supplies no `model`; a call's own non-empty `params.model` (a per-phase
-   * override such as `.ai-implement/config.yml` `models.review`) is charged instead.
+   * Forwarded to the legacy executor when the call supplies no non-empty `model`, so the subprocess runs
+   * the model the attribution charges; a call's own non-empty `params.model` (a per-phase override such
+   * as `.ai-implement/config.yml` `models.review`) is forwarded and charged instead.
    */
   model: string;
   /** The legacy subprocess's provider; defaults to `anthropic`. A legacy Bedrock run sets `bedrock`. */
@@ -429,11 +430,13 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = legacyStage(params.agentStage);
       // Charge the model the call actually sends: a per-phase override (non-empty `params.model`)
-      // wins, otherwise the run's resolved model. The same value is forwarded to the executor.
+      // wins, otherwise the run's resolved model. Forward the same value, or a call that omitted the
+      // model would make the CLI fall back to its own default while the attribution named another.
       const model = typeof params.model === "string" && params.model.length > 0 ? params.model : options.model;
-      // Sanitized here so a record only exists when the callback would accept it: an invalid
-      // attribution is dropped by `postRunnerResult`, which sets `invocationsDropped`.
-      const base = sanitizeAttribution({
+      const forwarded: InvokeParams = { ...params, model };
+      // Record even when the projection is invalid: `postRunnerResult` drops a malformed record and
+      // reports `invocationsDropped`, keeping the job's usage `partial` instead of silently complete.
+      const attribution = {
         version: 1,
         invocationId: `${stage}-${randomUUID()}`,
         stage,
@@ -446,16 +449,15 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
         limit: params.maxTurns != null ? { kind: "max_turns", value: params.maxTurns } : null,
         outcome: "unknown",
         usage: null,
-      } satisfies InvocationAttributionV1);
+      } satisfies InvocationAttributionV1;
+      const recorded = sanitizeAttribution(attribution) ?? attribution;
       try {
-        const result = await legacy.invoke(params);
-        if (base) recordInvocationOf(withOutcome(base, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts);
+        const result = await legacy.invoke(forwarded);
+        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts);
         return result;
       } catch (err) {
-        if (base) {
-          const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
-          recordInvocationOf(withOutcome(base, "error", carried), carried, (err as { attempts?: number } | null)?.attempts);
-        }
+        const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
+        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts);
         throw err;
       }
     },
