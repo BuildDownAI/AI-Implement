@@ -778,40 +778,41 @@ describe("projects page agents tab", () => {
     expect((m.doc.querySelector("#md-tabs [data-md-tab].active") as HTMLElement).dataset.mdTab).toBe("provider");
   });
 
-  it.each(["legacy", "configured"])("saves and reloads the A/B test checkbox in %s mode", async (mode) => {
-    const stored: Mapping = { mode, stages: {} };
-    const m = mountAgents({ stored });
+  it.each(["legacy", "configured"])("keeps each eligible A/B test checkbox enabled in %s mode", async (mode) => {
+    const m = mountAgents({ stored: { mode, stages: { planning: { abTest: true } } } });
     await open(m);
     const checkbox = (stage: string) => m.doc.querySelector<HTMLInputElement>(`[data-ag-ab-test][data-stage="${stage}"]`)!;
     expect(m.doc.querySelectorAll("[data-ag-ab-test]")).toHaveLength(2);
-    expect(checkbox("implementation").closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
-    expect(checkbox("planning").closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
-    expect(checkbox("implementation").parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project go to row 1 and row 2 in turn. Each later run of an issue keeps its row.");
+    for (const stage of ["implementation", "planning"]) {
+      expect(checkbox(stage).closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
+      expect(checkbox(stage).disabled).toBe(false);
+      expect(checkbox(stage).parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project are split evenly between row 1 and row 2. Each later run of an issue keeps its row.");
+    }
+    expect(checkbox("planning").checked).toBe(true);
     expect(checkbox("implementation").checked).toBe(false);
-    expect(checkbox("planning").checked).toBe(false);
+    expect(m.doc.querySelector("[data-ag-ab-test-hint]")).toBeNull();
+  });
+
+  it.each(["legacy", "configured"])("saves and reloads independent A/B test checkboxes in %s mode", async (mode) => {
+    const stored: Mapping = { mode, stages: { planning: { abTest: true } } };
+    const m = mountAgents({ stored });
+    await open(m);
+    const checkbox = (stage: string) => m.doc.querySelector<HTMLInputElement>(`[data-ag-ab-test][data-stage="${stage}"]`)!;
     expect(m.doc.getElementById("md-agents-save")!.textContent).toBe("Save agent settings");
     checkbox("implementation").checked = true;
     fire(m.doc, checkbox("implementation"));
-    expect(checkbox("planning").disabled).toBe(true);
-    expect(m.doc.querySelector('[data-ag-ab-test-hint="planning"]')!.textContent).toContain("implementation");
-    stored.stages = { implementation: { abTest: true } };
+    for (const stage of ["implementation", "planning"]) {
+      expect(checkbox(stage).checked).toBe(true);
+      expect(checkbox(stage).disabled).toBe(false);
+    }
     await m.win.saveAgentConfig();
     expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: true } } });
+    stored.stages = { implementation: { abTest: true }, planning: { abTest: true } };
     await open(m);
-    expect(checkbox("implementation").checked).toBe(true);
-    expect(checkbox("planning").disabled).toBe(true);
-    checkbox("implementation").checked = false;
-    fire(m.doc, checkbox("implementation"));
-    expect(checkbox("planning").disabled).toBe(false);
-    checkbox("planning").checked = true;
-    fire(m.doc, checkbox("planning"));
-    expect(checkbox("implementation").disabled).toBe(true);
-    stored.stages = { implementation: { abTest: false }, planning: { abTest: true } };
-    await m.win.saveAgentConfig();
-    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: false }, planning: { abTest: true } } });
-    await open(m);
-    expect(checkbox("planning").checked).toBe(true);
-    expect(checkbox("implementation").disabled).toBe(true);
+    for (const stage of ["implementation", "planning"]) {
+      expect(checkbox(stage).checked).toBe(true);
+      expect(checkbox(stage).disabled).toBe(false);
+    }
   });
 
   const claudeAccount = (overrides: Mapping = {}) => account({
