@@ -282,9 +282,9 @@ issues evenly between row 1 and row 2, whether one stage or both are under test.
 keeps its mix and its per-stage rows for every later run; toggling another stage does not
 move a row that was already assigned.
 
-`get_fleet_report` returns one `abTest` entry per stored project and stage under test, so a
-project with both stages on has two entries with the same `projectKey` and different `stage`
-values. The entry shape does not change; the additional stage is another entry, and the
+`get_fleet_report` returns one `abTest` entry per stored project and stage under test
+(`planning`, `implementation` or `review`). A project testing multiple stages has entries
+with the same `projectKey` and different `stage` values. The entry shape does not change; the additional stage is another entry, and the
 Reports page renders each as its own heading and pair of `first`/`second` rows.
 
 Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
@@ -292,6 +292,10 @@ Every stage is measured with the same run-outcome columns: `issues`, `movedIssue
 `costUsd`, `estimatedCostUsd`, `tokensIn` and `tokensOut`.
 
 - An implementation entry counts the implementation jobs of the issues in each group.
+- A review entry counts its issues' implementation and review-fix jobs carrying the review
+  record for outcomes, with usage, tokens and cost only from review calls. Review has no job
+  of its own: `stageJobs` and `stageAvgDurationMs` repeat `jobs` and `avgDurationMs`.
+  The Reports page shows the implementation columns and explains the review usage and cost.
 - A planning entry counts the downstream implementation and review-fix jobs of the issues in
   each group for the outcome columns, while `stageJobs`, `stageAvgDurationMs`, cost and token
   values come from the planning runs. The Reports page labels that distinction.
