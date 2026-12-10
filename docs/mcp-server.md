@@ -288,8 +288,8 @@ excludes `test-org/%` repos. The response has:
   `ended_without_callback`/`workflow_cancelled`); these six are `null` for other stages.
   A stopped implementation job with no call rows is counted in `jobs` and `stoppedJobs` of the implementation model in its stored agent snapshot (`loadStoredSnapshot`), and adds no calls, tokens or cost.
   Jobs with multiple implementation models count in each entry. Empty windows return `[]`.
-* `abTest`: one entry per stored A/B project (`projectKey`) and `stage` (`planning` or
-  `implementation`), with `first` and
+* `abTest`: one entry per stored A/B project (`projectKey`) and `stage` (`planning`,
+  `implementation` or `review`), with `first` and
   `second` groups. Each has stored stage `provider` and `model` from runs of issues
   that are not moved (null for empty groups, groups with only moved issues,
   invalid snapshots, or differing eligible selections), distinct `issues`,
@@ -313,10 +313,12 @@ excludes `test-org/%` repos. The response has:
   dispatch that has the stored A/B record of the entry, so a job that ran before the
   test's plan is not counted. **Failed dispatch:** a `dispatch-failed` row is not counted.
   Usage and costs come only from planning calls. For implementation entries, existing
-  values are unchanged.
+  values are unchanged. For review entries, result jobs are the issues' implementation
+  and review-fix jobs carrying the review record; usage, tokens and costs come only
+  from review calls. Review has no job of its own.
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; for a planning entry they are the planning run's
-  values, while for implementation entries they repeat `jobs` and `avgDurationMs`.
+  values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
   Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.

@@ -1483,6 +1483,29 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("counts implementation and review-fix outcomes with review-only usage", () => {
+    const db = dedup.getDb();
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    for (const [index, phase] of ["implementation", "review-fix"].entries()) {
+      const dispatchId = `review-${phase}`;
+      const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: "shared", phase });
+      storeSnapshot(dispatchId, "reviewer", false, { row: "first", issueId: "shared", stage: "review" });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(100 + index * 100, job);
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "approved",
+        passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: true }] });
+      call.run(`${dispatchId}-review`, dispatchId, "review", "reviewer",
+        JSON.stringify({ tokensIn: 10 + index, tokensOut: 2 + index, costUsd: 3 + index, costStatus: "reported" }));
+      call.run(`${dispatchId}-impl`, dispatchId, "implementation", "implementer",
+        JSON.stringify({ tokensIn: 999, tokensOut: 888, costUsd: 99, costStatus: "reported" }));
+    }
+    expect(rc.getFleetReport().abTest).toMatchObject([{ stage: "review", first: {
+      issues: 1, movedIssues: 0, jobs: 2, stageJobs: 2, approvedJobs: 2,
+      avgDurationMs: 150, stageAvgDurationMs: 150, costUsd: 7, tokensIn: 21, tokensOut: 5,
+    } }]);
+  });
+
   it("counts review outcomes from its own jobs rather than linked implementation jobs", () => {
     insertDispatch({ repo: "acme/repo", dispatchId: "review-plan", issueId: "shared", phase: "planning", dispatchedAt: Date.now() - 1000 });
     storeSnapshot("review-plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
