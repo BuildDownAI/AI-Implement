@@ -34,6 +34,7 @@ export interface FailureRecord {
   category: FailureCategory;
   /** Open-ended machine code, UPPER_SNAKE, e.g. PROVIDER_OVERLOADED, GIT_LEASE_REJECTED. */
   code: string;
+  causeCode?: string;
   stage: string; // step id or sub-step id, e.g. "feedback-loop/implement-1"
   attempt: number; // 1 until later issues add retries
   retryable: boolean; // transient and budget not yet spent (GIT_PUSH_RETRIES_EXHAUSTED is transient with retryable: false)
@@ -404,6 +405,7 @@ export function isFailureRecord(value: unknown): value is FailureRecord {
     return false;
   }
   if (typeof value.code !== "string") return false;
+  if (value.causeCode !== undefined && typeof value.causeCode !== "string") return false;
   if (typeof value.stage !== "string") return false;
   if (typeof value.attempt !== "number") return false;
   if (typeof value.retryable !== "boolean") return false;
@@ -438,9 +440,18 @@ export function isFailureRecord(value: unknown): value is FailureRecord {
  */
 export function projectFailureRecord(value: FailureRecord): FailureRecord {
   const { evidence } = value;
+  const fallback = (raw: unknown): ModelFallback | undefined => {
+    if (!isPlainObject(raw) || typeof raw.stage !== "string" || !["planning", "implementation", "review"].includes(raw.stage) || typeof raw.from !== "string" || typeof raw.to !== "string") return undefined;
+    return { stage: raw.stage as ModelFallback["stage"], from: raw.from, to: raw.to };
+  };
+  const modelFallback = fallback(value.modelFallback);
+  const accountFallback = fallback(value.accountFallback);
   return {
     category: value.category,
     code: value.code,
+    ...(value.causeCode !== undefined ? { causeCode: value.causeCode } : {}),
+    ...(modelFallback ? { modelFallback } : {}),
+    ...(accountFallback ? { accountFallback } : {}),
     stage: value.stage,
     attempt: value.attempt,
     retryable: value.retryable,
@@ -572,6 +583,9 @@ export function classifyLlmResult(
       if (matched) {
         category = matched.category;
         code = matched.code;
+      } else if (/"status"\s*:\s*400\b|\bAPI Error: 400\b|\b400 Bad Request\b/.test(errorMessage)) {
+        category = "transient";
+        code = "PROVIDER_BAD_REQUEST";
       } else {
         category = "crash";
         code = "PROCESS_EXIT_NONZERO";

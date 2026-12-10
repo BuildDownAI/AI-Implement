@@ -51,27 +51,35 @@ For the manual live procedure on TEST, see the [live A/B test recipe](../integra
 
 Project settings may store an optional boolean `abTest` on `implementation` and
 `planning` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null),
-`review`, and orchestrator defaults reject this field. A project may have only one
-stage under test: a save that leaves `abTest` true on both is refused, naming the
-stage already under test. Turning one off and the other on in the same save is
-accepted, so the operator can move the test atomically.
+`review`, and orchestrator defaults reject this field. A project may have `abTest`
+true on both stages at once.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
-legacy projects. Checking one stage disables the other's checkbox and names the stage
-under test until it is turned off.
+legacy projects. Each stage's checkbox is set on its own.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed runs participate when the stored project toggle is true, the dispatch runs that
-stage, a tracker issue is found, no issue model override is set for that stage, and the
-runtime provides the ModelAbTest ingress client. A planning dispatch participates only
-when planning is under test; an implementation or review-fix dispatch participates only
-when implementation is under test. Every other dispatch gets no row and stores no A/B
+Managed dispatch asks ModelAbTest for the row of its own stage: a planning dispatch
+for `planning`, an implementation or review-fix dispatch for `implementation`. A
+dispatch participates when its own stage has `abTest: true`, a tracker issue is found,
+no issue model override is set for that stage, and the runtime provides the
+ModelAbTest ingress client. Every other dispatch gets no row and stores no A/B
 record.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
-ModelAbTest alone assigns the row for the project and issue. If the object does not
-answer, preparation holds with `preparation_failed`; it never guesses a row.
-An issue that started before the toggle was on gets its row at its next run.
+ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
+every stage currently under test: each row is one bit of the issue's mix, taken at the
+stage's position among the stages under test in `AB_TEST_STAGE_NAMES` order. A single
+stage under test therefore reads the lowest bit and alternates every issue; two stages
+under test use two bits and the counter cycles all four mixes. The counter never resets,
+so which row comes first depends on where it stands.
+The assigned rows are stored per issue and stage and reused on every later call, so
+toggling another stage does not move an issue that already has a row. A stage enabled
+after the issue started gets its row at its first run and keeps it from then on. A mix
+stored before rows were persisted is frozen at the fixed-bit rows the earlier code gave
+it (implementation bit 0, planning bit 1, review bit 2), so deployment changes no stored
+assignment. If the object does not answer, preparation holds with `preparation_failed`;
+it never guesses a row. An issue that started before the toggle was on gets its row at
+its next run.
 Preparation receives the assigned row, its stage and the tracker issue id. The stage is
 a value on both the request and the stored record, so the same code serves planning and
 implementation. A record written before the stage became a value is read as
@@ -226,6 +234,8 @@ child environment to the model's real size:
 | OpenRouter model | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` |
 |---|---|
 | `deepseek/deepseek-v4.1-flash-1017` | `1000000` |
+| `moonshotai/kimi-k3.1-pro` | `1000000` |
+| `z-ai/glm-5.4` | `1000000` |
 
 The map is `OPENROUTER_CONTEXT_WINDOWS` in that file. The override applies only
 when the selected provider is `openrouter` **and** the selected model is in the
@@ -254,9 +264,14 @@ To add a model, add one entry to `OPENROUTER_CONTEXT_WINDOWS` keyed by the exact
 OpenRouter name the run sends, with the size the model's publisher lists. Repeat
 the loopback check against the pinned Claude Code version to confirm the value
 appears in the result event, and never set a value above the model's real size:
-OpenRouter refuses a request that exceeds it. OpenRouter lists 1,048,576 tokens
-for `deepseek/deepseek-v4.1-flash-1017`; the map uses the round `1000000`, which
-the proof above verified.
+OpenRouter refuses a request that exceeds it. OpenRouter's model list
+(`https://openrouter.ai/api/v1/models`, read 2026-12-10) gives a context length
+of 1,048,576 tokens for `deepseek/deepseek-v4.1-flash-1017`,
+`moonshotai/kimi-k3.1-pro` and `z-ai/glm-5.4`; the map uses the round `1000000`
+for each. The loopback result event reports the value the child environment set,
+not the model's own size, so the single proof of `1000000` above covers every
+model mapped to that value. The rounded `1000000` stays below each model's
+listed 1,048,576, so OpenRouter never receives a request above the real window.
 
 ### Codex sticky routing for OpenRouter
 

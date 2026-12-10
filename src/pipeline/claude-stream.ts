@@ -380,3 +380,10 @@ export function summaryLine(t: RunTelemetry): string {
   }
   return parts.join(" ");
 }
+
+/** Prefer the initial session identity; terminal-only streams can still be resumed. */
+export function extractSessionId(events: StreamEvent[]): string | undefined {
+  const init = events.find(e => e.type === "system" && e.subtype === "init");
+  const id = (init ?? lastResult(events))?.session_id;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
+}
