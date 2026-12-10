@@ -5,7 +5,7 @@
  */
 
 import type { VerifiedIdentity } from "./oidc.js";
-import { matchAccessEntry, type AccessEntry, type AccessRole } from "../access-entries.js";
+import { isBuilddownAccessOff, matchAccessEntry, type AccessEntry, type AccessRole } from "../access-entries.js";
 
 /** The organization role claim the control plane puts in a BuildDown ID token → the role it admits as. */
 const ORG_ROLE_TO_ACCESS_ROLE: Record<string, AccessRole> = { owner: "admin", admin: "admin", member: "user" };
@@ -32,6 +32,7 @@ export function authorize(
   if (!identity.email) {
     return { ok: false, reason: `${identity.provider} returned no email address` };
   }
+  if (isBuilddownAccessOff(identity)) return { ok: false, reason: "BuildDown access is off" };
   const stored = matchAccessEntry(identity, entries);
   const claimRole = orgClaimRole(identity);
   // A stored entry wins unless the claim grants a strictly higher role.
