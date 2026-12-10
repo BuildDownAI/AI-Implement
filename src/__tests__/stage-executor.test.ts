@@ -704,8 +704,9 @@ describe("static attribution validation", () => {
       expect(priced.telemetry?.costUsd).toBe(0.25);
     });
 
-    // OpenRouter models whose published context window is 1,048,576 tokens; Claude Code assumes
-    // 200,000 for a model it does not know, so the executor supplies the round 1,000,000 size.
+    // OpenRouter lists 1,048,576 tokens for each mapped model (api/v1/models, read 2026-12-10);
+    // Claude Code assumes 200,000 for a model it does not know, so the executor supplies the round
+    // 1,000,000 size.
     const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
     const MAPPED_MODELS = [DEEPSEEK, "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4"];
     const selectedEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-selected-key-0000" };
