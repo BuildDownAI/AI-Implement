@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { listParked, unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
-import { AB_TEST_STAGE_NAMES, STAGE_NAMES } from "../agent-config.js";
+import { STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
@@ -780,7 +780,7 @@ export const getIssueDispatchStatus = tool(
 );
 
 export const GET_ISSUE_REPORT_CARD_DESCRIPTION =
-  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Each run adds `abTest: { stage, row, reason? } | null` from its stored dispatch record (null with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
+  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Each run adds `abTests: Array<{ stage, row, reason? }>` from its stored dispatch records (an empty array with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
 
 export const getIssueReportCardTool = tool(
   {
@@ -803,7 +803,7 @@ export const getIssueReportCardTool = tool(
 );
 
 export const GET_FLEET_REPORT_DESCRIPTION =
-  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning or implementation) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. Optional `days` parameter (default 30) controls the look-back window.";
+  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning, implementation or review) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. For a review entry, result jobs are its issues' implementation and review-fix jobs carrying the review record; usage, tokens and cost come only from review calls. Review has no job of its own, so stageJobs and stageAvgDurationMs repeat jobs and avgDurationMs. Optional `days` parameter (default 30) controls the look-back window.";
 
 export const GetFleetReportArgsSchema = z.object({ days: z.number().optional() });
 
@@ -1974,9 +1974,11 @@ export const getProjectStageSettingsTool = tool(
   },
 );
 
+export const SET_PROJECT_STAGE_DESCRIPTION = "Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the implementation, planning and review stages; a project may have more than one stage under test.";
+
 export const setProjectStageTool = tool(
   {
-    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages; a project may have more than one stage under test.`,
+    description: SET_PROJECT_STAGE_DESCRIPTION,
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",

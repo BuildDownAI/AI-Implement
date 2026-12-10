@@ -21,8 +21,8 @@ On Models & providers, the Orchestrator stage defaults card edits this list with
 - Projects do not store a list. A project that overrides `accountProfileId` runs with its project account first, followed by the defaults in order without repeating that profile. Blank default models inherit the first default model, not the project model. Defaults that would move from a subscription to paid API use are omitted. A project that overrides other fields keeps the default's fallbacks.
 - `invocationTimeoutMs` is a stage field, merged field by field. A project `fallbackModel` takes precedence over the default. If a project overrides `provider` or `accountProfileId` without setting its own `fallbackModel`, the stage has no fallback model, even when the override equals the default value. Otherwise, the default `fallbackModel` is inherited, including for model-only overrides. The effective `fallbackModel` must differ from the stage model.
 
-The implementation and planning stages can also store `fallbackAccountProfileId`,
-paired with `fallbackModel`. It is refused in orchestrator defaults and on review.
+The implementation, planning and review stages can also store `fallbackAccountProfileId`,
+paired with `fallbackModel`. It is refused in orchestrator defaults.
 A save is refused when the account is set without a project `fallbackModel`, when it
 equals entry 1's account, or when its profile is unknown, disabled, incompatible or
 unsupported by the backend. `null` clears it. When set, entry 2 is that account with
@@ -49,21 +49,30 @@ The Projects Agents tab has no mode control. It shows the project mode and names
 
 For the manual live procedure on TEST, see the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md), parameterized by the stage under test.
 
-Project settings may store an optional boolean `abTest` on `implementation` and
-`planning` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null),
-`review`, and orchestrator defaults reject this field. A project may have `abTest`
-true on both stages at once.
+Project settings may store an optional boolean `abTest` on `implementation`,
+`planning` and `review` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null)
+and orchestrator defaults reject this field. A project may have `abTest`
+true on any of the three stages at once. Review is assigned in the same dispatch as implementation, and asked for
+by implementation when review has `abTest: true`.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Each stage's checkbox is set on its own.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed dispatch asks ModelAbTest for the row of its own stage: a planning dispatch
-for `planning`, an implementation or review-fix dispatch for `implementation`. A
-dispatch participates when its own stage has `abTest: true`, a tracker issue is found,
+Managed dispatch asks ModelAbTest for the row of each stage the admission runs:
+
+| Admission kind | Stages it asks for |
+| -- | -- |
+| `planning` | planning |
+| `implementation` | implementation, review |
+| `gap-fill` | implementation, review |
+| `kg-refresh` | none |
+
+A dispatch participates for each listed stage that has `abTest: true`, when a tracker issue is found,
 no issue model override is set for that stage, and the runtime provides the
 ModelAbTest ingress client. Every other dispatch gets no row and stores no A/B
-record.
+record. A run whose review process makes no in-loop review call still stores its review record; the
+outcome measure counts it, and it has no review usage.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
 ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
@@ -80,41 +89,48 @@ it (implementation bit 0, planning bit 1, review bit 2), so deployment changes n
 assignment. If the object does not answer, preparation holds with `preparation_failed`;
 it never guesses a row. An issue that started before the toggle was on gets its row at
 its next run.
-Preparation receives the assigned row, its stage and the tracker issue id. The stage is
+Preparation receives `abTests`, one assigned row, stage and tracker issue id per stage, with
+duplicate stages rejected. Issue model overrides drop only the matching stage’s record. The stage is
 a value on both the request and the stored record, so the same code serves planning and
-implementation. A record written before the stage became a value is read as
-`implementation`.
-Row `first` uses ordinary resolution. Row `second` starts the stage under test at entry 2,
-with blank models inherited from entry 1 before selection; entry 1 is excluded from
-selection and fallbacks, and a project account override is not mandatory for this row.
-With a project fallback account, that named entry and its fallback model are row 2.
-The other stages resolve as they do with no test. A planning run on row 2 keeps its
-planning tool list and read-only policy; the row changes only its account and model.
-The second row is usable only when the chosen entry for the stage under test is entry 2
-(stored chosen index 1). If resolution selects any other entry, fails, chooses the same
-provider and model as entry 1
-(including an inherited blank model), or its credential is
-not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
-reason `no-second-row`. This is a moved run in group `second`, never a refusal.
-The same fallback applies when the chosen row-2 account fails the runner capability check
-(`checkSelection`): for example an OpenRouter account on a GitHub Actions project whose
-synced workflow lacks the `openrouter-accounts-v1` marker. The check runs on the fresh
-snapshot before it is stored, so the run prepares on row 1 and records `no-second-row`;
-the rejected account is not retained as a row-1 fallback. A stored snapshot is never
-rechecked or rewritten. A row 1 that fails the capability check remains a configuration
-error. Operational database failures still fail preparation.
+implementation. A record written before the stage became a value is read as `implementation`. Row
+`first` uses ordinary resolution. Row `second` starts the stage under test at entry 2, with blank
+models inherited from entry 1 before selection; entry 1 is excluded from selection and fallbacks,
+and a project account override is not mandatory for this row. With a project fallback account, that
+named entry and its fallback model are row 2. Each stage uses its own requested row; stages with no
+row resolve normally. Named fallback accounts remain active for implementation, project stages with
+`abTest: true`, and stages explicitly named in the row map, including row `first`. A planning run on
+row 2 keeps its planning tool list and read-only policy; the row changes only its account and model.
+The second row is usable only when the chosen entry for the stage under test is entry 2 (stored
+chosen index 1). If resolution selects any other entry, fails, chooses the same provider and model
+as entry 1 (including an inherited blank model), or its credential is not ready, or the account
+requires a reservation, preparation uses ordinary resolution for that stage only and keeps the
+assigned row `second` with reason `no-second-row`. This is a moved run in group `second`, never a
+refusal. The same fallback applies when the chosen row-2 account fails the runner capability check
+(`checkSelection`): for example an OpenRouter account on a GitHub Actions project whose synced
+workflow lacks the `openrouter-accounts-v1` marker. The check runs on the fresh snapshot before it
+is stored. Because the check cannot identify a stage, every still-usable row-2 stage moves to row 1
+and each record gets `no-second-row`; each rejected account is removed from its own stage’s row-1
+fallbacks. Other stages keep their rows. A stored snapshot is never rechecked or rewritten. A row 1
+that fails the capability check remains a configuration error. Operational database failures still
+fail preparation.
 
-The immutable `resolved_config_json` stores `abTest: { stage, row, issueId }`, always
-retaining the row from ModelAbTest, plus `reason: "no-second-row"`
-when ordinary resolution is used instead. Retries reuse that record;
-`loadStoredAbTest` reads it with the stage, project key and stored selection for that stage
-`chosen` index (defaulting to 0 without a stored selection). A run is moved if that
-index differs from its row (0 for first, 1 for second), or a call for the stage under test
-differs from its stored model or provider. Fleet comparisons exclude every run of
-a moved issue from that row’s figures. Planning comparisons use linked implementation
-and review-fix jobs for outcomes, while usage and stage duration come from planning
-runs. Without an explicit row there is no new key. Managed dispatch omits A/B assignment for an issue-model override on the stage
-under test.
+The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
+neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
+retaining the row from ModelAbTest, plus `reason: "no-second-row"` when ordinary resolution is used
+instead. A run's rows are read from `abTests`, a list of such records, when present; records written
+before that key was a list carry a single `abTest` object, which readers treat as a one-record list.
+An explicit empty `abTests` list does not fall back to it. A record with no valid stage is
+`implementation`, and one with an unknown row or no issue id is dropped on its own. Retries reuse
+the stored records; `loadStoredAbTests` reads them
+with the stage, project key and stored selection for that stage's `chosen` index
+(defaulting to 0 without a stored selection). A run is moved if that index differs
+from its row (0 for first, 1 for second), or a call for the stage under test differs
+from its stored model or provider. Fleet comparisons exclude every run of a moved
+issue from that row’s figures, and a run with more than one record contributes once per
+record under its stage. Planning comparisons use linked implementation and review-fix
+jobs for outcomes, while usage and stage duration come from planning runs. Without an
+explicit row there is no new key. Managed dispatch omits A/B assignment for an
+issue-model override on the stage under test.
 Historical `preferOpenModel` metadata is discarded on read and omitted on the next save.
 
 Before rolling back this feature, remove the `abTest` key entirely from every

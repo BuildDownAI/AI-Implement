@@ -782,14 +782,15 @@ describe("projects page agents tab", () => {
     const m = mountAgents({ stored: { mode, stages: { planning: { abTest: true } } } });
     await open(m);
     const checkbox = (stage: string) => m.doc.querySelector<HTMLInputElement>(`[data-ag-ab-test][data-stage="${stage}"]`)!;
-    expect(m.doc.querySelectorAll("[data-ag-ab-test]")).toHaveLength(2);
-    for (const stage of ["implementation", "planning"]) {
+    expect(m.doc.querySelectorAll("[data-ag-ab-test]")).toHaveLength(3);
+    for (const stage of ["implementation", "planning", "review"]) {
       expect(checkbox(stage).closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
       expect(checkbox(stage).disabled).toBe(false);
       expect(checkbox(stage).parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project are split evenly between row 1 and row 2. Each later run of an issue keeps its row.");
     }
     expect(checkbox("planning").checked).toBe(true);
     expect(checkbox("implementation").checked).toBe(false);
+    expect(checkbox("review").checked).toBe(false);
     expect(m.doc.querySelector("[data-ag-ab-test-hint]")).toBeNull();
   });
 
@@ -799,17 +800,19 @@ describe("projects page agents tab", () => {
     await open(m);
     const checkbox = (stage: string) => m.doc.querySelector<HTMLInputElement>(`[data-ag-ab-test][data-stage="${stage}"]`)!;
     expect(m.doc.getElementById("md-agents-save")!.textContent).toBe("Save agent settings");
+    checkbox("review").checked = true;
+    fire(m.doc, checkbox("review"));
     checkbox("implementation").checked = true;
     fire(m.doc, checkbox("implementation"));
-    for (const stage of ["implementation", "planning"]) {
+    for (const stage of ["implementation", "planning", "review"]) {
       expect(checkbox(stage).checked).toBe(true);
       expect(checkbox(stage).disabled).toBe(false);
     }
     await m.win.saveAgentConfig();
-    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: true } } });
-    stored.stages = { implementation: { abTest: true }, planning: { abTest: true } };
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: true }, review: { abTest: true } } });
+    stored.stages = { implementation: { abTest: true }, planning: { abTest: true }, review: { abTest: true } };
     await open(m);
-    for (const stage of ["implementation", "planning"]) {
+    for (const stage of ["implementation", "planning", "review"]) {
       expect(checkbox(stage).checked).toBe(true);
       expect(checkbox(stage).disabled).toBe(false);
     }
@@ -947,12 +950,14 @@ describe("projects page agents tab", () => {
     expect(puts(m)[0].body).toEqual({ stages: { review: { fallbackModel: null } } });
   });
 
-  it("shows the fallback account row on implementation and planning, below fallback model", async () => {
+  it("shows the fallback account row on implementation, planning and review, below fallback model", async () => {
     const fallback = account({ profileId: "acct-fallback", identity: "Fallback <img src=x onerror=alert(1)>" });
     const m = mountAgents({ accounts: [account(), fallback] });
     await open(m);
-    for (const stage of ["review"]) {
-      expect(field(m.doc, "mode", stage, "fallbackAccountProfileId")).toBeNull();
+    for (const stage of ["planning", "implementation", "review"]) {
+      const control = field(m.doc, "mode", stage, "fallbackAccountProfileId");
+      expect(control).not.toBeNull();
+      expect(control.closest("div")!.previousElementSibling).toBe(field(m.doc, "mode", stage, "fallbackModel").closest("div"));
     }
     expect(field(m.doc, "mode", "planning", "fallbackAccountProfileId")).not.toBeNull();
     const implementation = m.doc.querySelector<HTMLElement>('[data-ag-mode][data-stage="implementation"][data-field="fallbackAccountProfileId"]')!;

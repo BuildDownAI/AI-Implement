@@ -95,7 +95,9 @@ function seedFleet() {
     dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
       (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
       VALUES (?, ?, 'experiment', ?, ?, ?, ?)`)
-      .run(dispatchId, dispatchId, JSON.stringify({ stages, profiles, selection: { implementation: { chosen: row === "first" ? 0 : 1 } }, abTest: { stage: "implementation", row, issueId: issue } }),
+      .run(dispatchId, dispatchId, JSON.stringify({ stages, profiles,
+        selection: { implementation: { chosen: row === "first" ? 0 : 1 }, ...(issue === "b" ? { review: { chosen: 1 } } : {}) },
+        abTests: [{ stage: "implementation", row, issueId: issue }, ...(issue === "b" ? [{ stage: "review", row, issueId: issue }] : [])] }),
         JSON.stringify(sources), JSON.stringify({ orchestratorDefault: revision, project: revision }), NOW - DAY);
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
@@ -113,7 +115,9 @@ describe("recorded get_fleet_report exchanges", () => {
     seedFleet();
     const recorded = await recordExchange("get_fleet_report", { args }, { objectClient: () => ({ current: async () => ({ prices: [] }) }) });
     expect(payload(recorded).byModel).toHaveLength(3);
-    expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } }]);
+    expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
+      { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
+        second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: null, tokensIn: null, tokensOut: null } }]);
     expect(payload(recorded).byRepo).toEqual([{
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
       merged: 0, avgPasses: null, costUsd: null,

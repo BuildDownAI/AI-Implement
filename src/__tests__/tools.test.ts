@@ -38,6 +38,7 @@ import {
   SetProjectExecutionModeArgsSchema,
   addModelAccountTool,
   setProjectStageTool,
+  SET_PROJECT_STAGE_DESCRIPTION,
   AddModelAccountArgsSchema,
   SetProjectStageArgsSchema,
   addProjectArgsSchema,
@@ -1676,10 +1677,12 @@ describe("get_issue_report_card and get_fleet_report thread their arguments (AII
   const system: Caller = SYSTEM_ADMIN;
 
   it("get_issue_report_card passes `issue` through and returns the card verbatim", async () => {
-    (getIssueReportCard as ReturnType<typeof vi.fn>).mockReturnValue({ issue: "AII-1", dispatches: 2, passes: 3, costUsd: 1.5 });
+    const card = { issue: "AII-1", runs: [{ abTests: [{ stage: "implementation", row: "second" }] }], dispatches: 2, passes: 3, costUsd: 1.5 };
+    (getIssueReportCard as ReturnType<typeof vi.fn>).mockReturnValue(card);
     const result = await getIssueReportCardTool(fakeContext("get_issue_report_card"), { caller: system, args: { issue: "AII-1" } });
     expect(getIssueReportCard).toHaveBeenCalledWith("AII-1", []);
-    expect(JSON.parse(result.content[0].text)).toEqual({ issue: "AII-1", dispatches: 2, passes: 3, costUsd: 1.5 });
+    expect(JSON.parse(result.content[0].text)).toEqual(card);
+    expect(JSON.parse(result.content[0].text).runs[0]).not.toHaveProperty("abTest");
   });
 
   it("get_issue_report_card answers the pre-migration error object when the issue is missing or unknown", async () => {
@@ -3007,7 +3010,11 @@ describe("model administration acceptance through shared actions", () => {
     } } })).status).toBe(400);
   });
 
-  it("stores a planning A/B test and fallback account through set_project_stage", async () => {
+  it("describes all eligible project stages", () => {
+    expect(SET_PROJECT_STAGE_DESCRIPTION).toContain("abTest and fallbackAccountProfileId apply only to the implementation, planning and review stages; a project may have more than one stage under test.");
+  });
+
+  it("stores a review A/B test and fallback account through set_project_stage", async () => {
     const { store, tools } = await setup();
     store.saveAccountProfileRevision(makeStageAgentProfile());
     store.saveAccountProfileRevision({
@@ -3017,10 +3024,10 @@ describe("model administration acceptance through shared actions", () => {
     store.setOrchestratorDefaults(makeStageAgentDefaults());
     store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
     const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
-      teamKey: "AII", stage: "planning", abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
+      teamKey: "AII", stage: "review", abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
     });
     expect(result.isError).toBeUndefined();
-    expect(store.getProjectStageConfig("AII")!.config.stages!.planning).toMatchObject({
+    expect(store.getProjectStageConfig("AII")!.config.stages!.review).toMatchObject({
       abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
     });
   });
@@ -3030,7 +3037,7 @@ describe("model administration acceptance through shared actions", () => {
     { name: "disabled profile", patch: { fallbackAccountProfileId: "disabled", fallbackModel: "m" } },
     { name: "missing model", patch: { fallbackAccountProfileId: "fallback" } },
     { name: "entry 1 account", patch: { fallbackAccountProfileId: "health-test", fallbackModel: "m" } },
-    { name: "review stage", stage: "review", patch: { fallbackAccountProfileId: "fallback", fallbackModel: "m" } },
+    { name: "review missing model", stage: "review", patch: { fallbackAccountProfileId: "fallback" } },
   ])("matches the admin route refusal for $name through set_project_stage", async ({ stage = "implementation", patch }) => {
     const { admin, store, tools, deps } = await setup();
     store.saveAccountProfileRevision(makeStageAgentProfile());
@@ -3068,7 +3075,7 @@ describe("model administration acceptance through shared actions", () => {
 
   it.each([
     { teamKey: "missing", stage: "implementation" },
-    { teamKey: "AII", stage: "review", abTest: true },
+    { teamKey: "AII", stage: "review", fallbackAccountProfileId: "missing", fallbackModel: "m" },
     { teamKey: "AII", stage: "implementation", model: " " },
   ])("matches route validation refusal without writing: %j", async args => {
     const { admin, store, tools, deps } = await setup();

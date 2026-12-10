@@ -497,13 +497,11 @@ describe("stored A/B test toggle", () => {
       expect(store.resolveProjectStageConfig("AII").resolution).toEqual(beforeResolution);
     }
   });
-  it.each(["legacy", "configured"] as const)("rejects clearing metadata in invalid stages atomically in %s mode", (mode) => {
+  it.each(["legacy", "configured"] as const)("clears review metadata and rejects unknown stages in %s mode", (mode) => {
     seed();
     store.setProjectStageConfig("AII", { version: 1, mode, stages: { implementation: { abTest: true } } });
-    const before = dump();
     for (const stage of ["review"] as const) {
-      expect(() => store.clearProjectStageField("AII", stage, "abTest")).toThrow("only supported in project implementation");
-      expect(dump()).toBe(before);
+      expect(() => store.clearProjectStageField("AII", stage, "abTest")).not.toThrow();
     }
     expect(() => store.clearProjectStageField("AII", "planning", "abTest")).not.toThrow();
     expect(() => store.clearProjectStageField("AII", "unknown" as never, "abTest")).toThrow("unknown stage");
@@ -519,7 +517,7 @@ describe("stored A/B test toggle", () => {
   it.each(["legacy", "configured"] as const)("rejects invalid project writes atomically in %s mode", (mode) => {
     seed();
     const before = dump();
-    for (const [stage, value] of [["implementation", null], ["implementation", "true"], ["implementation", 1], ["review", false]]) {
+    for (const [stage, value] of [["implementation", null], ["implementation", "true"], ["implementation", 1], ["review", "true"]]) {
       expect(() => store.setProjectStageConfig("AII", {
         version: 1, mode, stages: { [stage as string]: { abTest: value } },
       } as StageAgentConfigurationV1)).toThrow();
@@ -536,11 +534,11 @@ describe("stored A/B test toggle", () => {
     expect(dump()).toBe(before);
   });
 
-  it.each(["legacy", "configured"] as const)("accepts planning metadata in %s mode", (mode) => {
+  it.each(["legacy", "configured"] as const)("accepts planning and review metadata in %s mode", (mode) => {
     seed();
     store.saveAccountProfileRevision(claudeProfile({ profileId: "claude-fallback" }));
     const config: StageAgentConfigurationV1 = {
-      version: 1, mode, stages: { planning: { abTest: true, fallbackAccountProfileId: "claude-fallback", fallbackModel: "m" } },
+      version: 1, mode, stages: { planning: { abTest: true, fallbackAccountProfileId: "claude-fallback", fallbackModel: "m" }, review: { abTest: true, fallbackAccountProfileId: "claude-fallback", fallbackModel: "m" } },
     };
     expect(() => store.setProjectStageConfig("AII", config)).not.toThrow();
     expect(store.getProjectStageConfig("AII")!.config).toEqual(config);
@@ -594,6 +592,7 @@ describe("stored project fallback account", () => {
 
   it.each([
     { name: "defaults", stage: "implementation", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m" }, defaults: true },
+    { name: "review defaults", stage: "review", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m" }, defaults: true },
     { name: "review", stage: "review", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m" }, defaults: false },
     { name: "missing model", stage: "implementation", patch: { fallbackAccountProfileId: "claude-main" }, defaults: false },
     { name: "entry 1", stage: "implementation", patch: { fallbackAccountProfileId: "codex-main", fallbackModel: "m" }, defaults: false },
@@ -604,7 +603,7 @@ describe("stored project fallback account", () => {
       ? { ...defaults(), stages: { ...defaults().stages, [stage]: { ...defaults().stages![stage as "planning"], ...patch } } }
       : { version: 1 as const, mode: "configured" as const, stages: { [stage]: patch } };
     const before = dump();
-    expect(() => isDefaults ? store.setOrchestratorDefaults(config as StageAgentConfigurationV1) : store.setProjectStageConfig("AII", config as StageAgentConfigurationV1)).toThrow();
+    expect(() => isDefaults ? store.setOrchestratorDefaults(config as StageAgentConfigurationV1) : store.setProjectStageConfig("AII", config as StageAgentConfigurationV1)).toThrow(stage === "review" && !isDefaults ? "must differ from the account of entry 1" : undefined);
     expect(dump()).toBe(before);
   });
 
@@ -714,7 +713,7 @@ describe("stored project fallback account", () => {
     expect(first.accountFallbacks.implementation?.map(entry => entry.accountProfileId)).toEqual(["claude-subscription"]);
     expect(first.fallbackModels).toEqual({});
 
-    const second = store.resolveProjectStageConfig("AII", undefined, undefined, "second").resolution;
+    const second = store.resolveProjectStageConfig("AII", undefined, undefined, { implementation: "second" }).resolution;
     if (second.mode !== "configured") throw new Error("expected configured");
     expect(second.stages.implementation).toMatchObject({ accountProfileId: "claude-subscription", model: "m-2" });
     expect(second.selection.implementation).toMatchObject({ chosen: 2 });

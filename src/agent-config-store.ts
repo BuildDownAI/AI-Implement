@@ -20,13 +20,14 @@ import {
   inspectStageAccounts,
   type ResolveStageAgentConfigInput,
   resolveStageAgentConfig,
+  resolveSecondRowAccount,
+  type AbTestStageName,
   type AccountAuthMode,
   type AccountProfile,
   type ModelProvider,
   type StageAgent,
   type StageAgentConfigurationV1,
   type StageConfigResolution,
-  type AbTestStageName,
   type StageName,
   type StoredStageSelectionField,
 } from "./agent-config.js";
@@ -519,7 +520,7 @@ export function resolveCandidateProjectStageConfig(
   candidate: StageAgentConfigurationV1,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
-  abTestStage?: AbTestStageName,
+  abTestRows?: ResolveStageAgentConfigInput["abTestRows"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
@@ -533,7 +534,7 @@ export function resolveCandidateProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
-      abTestStage,
+      abTestRows,
       requireFallbackAccount: true,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
@@ -629,6 +630,24 @@ export function setProjectConfigured(projectKey: string, configured: boolean, cr
     .immediate();
 }
 
+/** Read a stage-local row-2 candidate from one consistent configuration view. */
+export function resolveProjectSecondRowAccount(
+  projectKey: string,
+  stage: AbTestStageName,
+  remainingJobMs?: number,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+) {
+  assertNonEmptyProjectKey(projectKey);
+  const db = getDb();
+  return db.transaction(() => resolveSecondRowAccount({
+    orchestratorDefaults: parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
+    projectConfig: parseConfig(latestConfigRow(db, "project", projectKey)),
+    accountProfiles: loadProfiles(db),
+    remainingJobMs,
+    checkAccount,
+  }, stage))();
+}
+
 /**
  * Resolves a project's stage configuration from current heads. Legacy (no row or mode=legacy) resolves as such;
  * a disabled, archived, or unknown profile throws.
@@ -637,8 +656,7 @@ export function resolveProjectStageConfig(
   projectKey: string,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
-  abTestRow?: ResolveStageAgentConfigInput["abTestRow"],
-  abTestStage?: AbTestStageName,
+  abTestRows?: ResolveStageAgentConfigInput["abTestRows"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
@@ -651,8 +669,7 @@ export function resolveProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
-      abTestRow,
-      abTestStage,
+      abTestRows,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
     if (!defaultsRow || !projectRow) throw new Error("configured resolution requires orchestrator and project config rows");
