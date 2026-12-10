@@ -713,7 +713,7 @@ describe("stored project fallback account", () => {
     expect(first.accountFallbacks.implementation?.map(entry => entry.accountProfileId)).toEqual(["claude-subscription"]);
     expect(first.fallbackModels).toEqual({});
 
-    const second = store.resolveProjectStageConfig("AII", undefined, undefined, "second").resolution;
+    const second = store.resolveProjectStageConfig("AII", undefined, undefined, { implementation: "second" }).resolution;
     if (second.mode !== "configured") throw new Error("expected configured");
     expect(second.stages.implementation).toMatchObject({ accountProfileId: "claude-subscription", model: "m-2" });
     expect(second.selection.implementation).toMatchObject({ chosen: 2 });

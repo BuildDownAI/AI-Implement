@@ -195,10 +195,10 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
     const fourth = await dispatch(project, "plan-4", "planning");
     if (third.kind !== "launch" || fourth.kind !== "launch") throw new Error("expected managed planning launches");
     if (first.kind !== "launch" || second.kind !== "launch") throw new Error("expected managed planning launches");
-    expect(stored("plan-1").abTest).toMatchObject({ stage: "planning", row: "first" });
-    expect(stored("plan-2").abTest).toMatchObject({ stage: "planning", row: "second" });
-    expect(stored("plan-3").abTest).toMatchObject({ stage: "planning", row: "first" });
-    expect(stored("plan-4").abTest).toMatchObject({ stage: "planning", row: "second" });
+    expect(stored("plan-1").abTests[0]).toMatchObject({ stage: "planning", row: "first" });
+    expect(stored("plan-2").abTests[0]).toMatchObject({ stage: "planning", row: "second" });
+    expect(stored("plan-3").abTests[0]).toMatchObject({ stage: "planning", row: "first" });
+    expect(stored("plan-4").abTests[0]).toMatchObject({ stage: "planning", row: "second" });
     expect(second.snapshot.stages.planning).toMatchObject({ accountProfileId: "ab-p2", model: "second-model" });
     expect(stored("plan-2").selection.planning.chosen).toBe(1);
     expect(third.snapshot.stages.planning.agent).toBe(first.snapshot.stages.planning.agent);
@@ -211,8 +211,8 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
     const impl1 = await dispatch(project, "impl-1", "implementation", "issue-plan-1");
     const impl2 = await dispatch(project, "impl-2", "implementation", "issue-plan-2");
     if (impl1.kind !== "launch" || impl2.kind !== "launch") throw new Error("expected managed implementation launches");
-    expect(stored("impl-1")).not.toHaveProperty("abTest");
-    expect(stored("impl-2")).not.toHaveProperty("abTest");
+    expect(stored("impl-1")).not.toHaveProperty("abTests");
+    expect(stored("impl-2")).not.toHaveProperty("abTests");
     expect(impl1.snapshot.stages.implementation).toMatchObject({ accountProfileId: "ab-p1", model: "impl-first" });
     expect(impl2.snapshot.stages.implementation).toMatchObject({ accountProfileId: "ab-p1", model: "impl-first" });
     expect(stored("impl-1").selection.implementation ?? { chosen: 0 }).toMatchObject({ chosen: 0 });
@@ -249,14 +249,14 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
       const issueId = `issue-${i}`;
       const plan = await dispatch(project, `both-plan-${i}`, "planning", issueId);
       if (plan.kind !== "launch") throw new Error("expected managed planning launch");
-      expect(stored(`both-plan-${i}`).abTest).toMatchObject({ stage: "planning" });
-      planningRows.push(stored(`both-plan-${i}`).abTest.row);
+      expect(stored(`both-plan-${i}`).abTests[0]).toMatchObject({ stage: "planning" });
+      planningRows.push(stored(`both-plan-${i}`).abTests[0].row);
       // The same tracker issue must be released before its implementation dispatch can admit.
       expect(releaseByDispatchId(`both-plan-${i}`, "finalized").status).toBe("released");
       const impl = await dispatch(project, `both-impl-${i}`, "implementation", issueId);
       if (impl.kind !== "launch") throw new Error("expected managed implementation launch");
-      expect(stored(`both-impl-${i}`).abTest).toMatchObject({ stage: "implementation" });
-      implementationRows.push(stored(`both-impl-${i}`).abTest.row);
+      expect(stored(`both-impl-${i}`).abTests[0]).toMatchObject({ stage: "implementation" });
+      implementationRows.push(stored(`both-impl-${i}`).abTests[0].row);
     }
     // Each stage uses its own bit of the issue's shared mix.
     expect(planningRows).toEqual(["first", "first", "second", "second"]);

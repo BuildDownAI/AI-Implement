@@ -48,8 +48,9 @@ import {
   type ConfiguredStageResolution,
   type StageAgentConfigurationV1,
   type StageName,
+  type StageAccount,
 } from "./agent-config.js";
-import { getAccountProfile, isProjectConfigured, resolveCandidateProjectStageConfig, resolveProjectStageConfig } from "./agent-config-store.js";
+import { isProjectConfigured, resolveCandidateProjectStageConfig, resolveProjectSecondRowAccount, resolveProjectStageConfig } from "./agent-config-store.js";
 import type { ExecutionBackend } from "./runner-mode.js";
 import {
   MODEL_AUTH_AUDIENCE,
@@ -126,7 +127,7 @@ export interface AgentRunPreparationDeps extends AgentReadinessDeps {
 
 export interface AgentRunRequest {
   issueModels?: IssueModels | null;
-  abTest?: { stage: AbTestStageName; row: "first" | "second"; issueId: string };
+  abTests?: Array<{ stage: AbTestStageName; row: "first" | "second"; issueId: string }>;
   /** Stable identity of this attempt. A replacement attempt must use a new one. */
   dispatchId: string;
   projectKey: string;
@@ -292,7 +293,7 @@ export function loadStoredAbTests(dispatchId: string): Array<StoredAbTest & { pr
   } catch { return []; }
 }
 
-type SelectionMetadata = Pick<ConfiguredStageResolution, "selection" | "accountFallbacks"> & { abTest?: StoredAbTest };
+type SelectionMetadata = Pick<ConfiguredStageResolution, "selection" | "accountFallbacks"> & { abTests?: StoredAbTest[] };
 function metadataFromRow(row: SnapshotRow): SelectionMetadata {
   const parsed = JSON.parse(row.resolved_config_json);
   return { selection: parsed.selection ?? {}, accountFallbacks: parsed.accountFallbacks ?? {} };
@@ -320,40 +321,31 @@ function resolutionFailure(err: unknown): ConfigurationErrorCode {
 
 function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, candidate?: StageAgentConfigurationV1): Resolved {
   // An issue model set for the stage under test means no row, even if a caller passes one.
-  let abTest: StoredAbTest | undefined = request.abTest && request.issueModels?.[request.abTest.stage] === undefined
-    ? { ...request.abTest } : undefined;
+  const abTests: StoredAbTest[] = (request.abTests ?? [])
+    .filter(record => request.issueModels?.[record.stage] === undefined)
+    .map(record => ({ ...record }));
+  const rows: Partial<Record<AbTestStageName, "first" | "second">> = {};
+  for (const record of abTests) rows[record.stage] = "first";
   let projection;
+  const checkAccount = (entry: StageAccount) => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" as const : null;
   try {
-    if (abTest?.row === "second" && !candidate) {
+    for (const record of abTests) {
+      if (record.row !== "second" || candidate) continue;
       let usable = false;
       try {
-        const stage = abTest.stage;
-        projection = resolveProjectStageConfig(request.projectKey, request.remainingJobMs,
-          entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null,
-          "second", stage);
-        if (projection.resolution.mode === "configured") {
-          const resolution = projection.resolution;
-          const chosen = resolution.stages[stage];
-          const first = resolution.accountEntries?.[stage]?.[0];
-          const profile = resolution.profiles[stage];
-          // Managed dispatch cannot launch profiles that require an account reservation.
-          if (resolution.selection[stage]?.chosen === 1 && !reservesModelAccount(profile.authMode) && first && (chosen.model !== first.model || chosen.provider !== getAccountProfile(first.accountProfileId)?.provider)) {
-            const credential = { profileId: profile.id, revision: profile.revision, provider: profile.provider, authMode: profile.authMode };
-            const result = resolveModelCredential(credential, deps.credentials);
-            usable = result.ok;
-          }
+        const entry = resolveProjectSecondRowAccount(request.projectKey, record.stage, request.remainingJobMs, checkAccount);
+        if (entry && !reservesModelAccount(entry.authMode)) {
+          usable = resolveModelCredential({ profileId: entry.accountProfileId, revision: entry.profileRevision, provider: entry.provider, authMode: entry.authMode }, deps.credentials).ok;
         }
       } catch (err) {
         if (isOperationalFault(err)) throw err;
       }
-      if (!usable) {
-        projection = undefined;
-        abTest = { ...abTest, reason: "no-second-row" };
-      }
+      if (usable) rows[record.stage] = "second";
+      else record.reason = "no-second-row";
     }
-    projection ??= candidate
-      ? resolveCandidateProjectStageConfig(request.projectKey, candidate, request.remainingJobMs, entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null, abTest?.stage)
-      : resolveProjectStageConfig(request.projectKey, request.remainingJobMs, entry => request.backend !== "github-actions" && entry.authMode === "bedrock" ? "unsupported_combination" : null, undefined, abTest?.stage);
+    projection = candidate
+      ? resolveCandidateProjectStageConfig(request.projectKey, candidate, request.remainingJobMs, checkAccount, rows)
+      : resolveProjectStageConfig(request.projectKey, request.remainingJobMs, checkAccount, rows);
   } catch (err) {
     return { kind: "error", code: resolutionFailure(err) };
   }
@@ -385,7 +377,7 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
       sources: resolution.sources,
       profiles: resolution.profiles,
     });
-    return { kind: "snapshot", snapshot, stored: false, fallbackModels: resolution.fallbackModels, metadata: { selection: resolution.selection, accountFallbacks: resolution.accountFallbacks, ...(abTest ? { abTest } : {}) } };
+    return { kind: "snapshot", snapshot, stored: false, fallbackModels: resolution.fallbackModels, metadata: { selection: resolution.selection, accountFallbacks: resolution.accountFallbacks, ...(abTests.length ? { abTests } : {}) } };
   } catch {
     return { kind: "error", code: "snapshot_invalid" };
   }
@@ -458,7 +450,7 @@ function persistSnapshot(request: AgentRunRequest, snapshot: ResolvedAgentSnapsh
     snapshot.snapshotId,
     request.dispatchId,
     request.projectKey,
-    JSON.stringify({ stages: snapshot.stages, profiles: snapshot.profiles, ...(Object.keys(metadata.selection).length ? metadata : {}), ...(metadata.abTest ? { abTest: metadata.abTest } : {}), ...(Object.keys(fallbackModels).length ? { fallbackModels } : {}), ...(dropped.length ? { droppedAccountFallbacks: dropped.map(entry => ({ ...entry, reason: entry.reason ?? "binding_budget_full" })) } : {}) }),
+    JSON.stringify({ stages: snapshot.stages, profiles: snapshot.profiles, ...(Object.keys(metadata.selection).length ? metadata : {}), ...(metadata.abTests?.length ? { abTests: metadata.abTests } : {}), ...(Object.keys(fallbackModels).length ? { fallbackModels } : {}), ...(dropped.length ? { droppedAccountFallbacks: dropped.map(entry => ({ ...entry, reason: entry.reason ?? "binding_budget_full" })) } : {}) }),
     JSON.stringify(snapshot.sources),
     JSON.stringify(snapshot.configRevisions),
     Date.now(),
@@ -472,6 +464,7 @@ function persistSnapshot(request: AgentRunRequest, snapshot: ResolvedAgentSnapsh
 // --- checks shared by preparation and inspection ---
 
 function validRequest(request: AgentRunRequest): boolean {
+  if (request?.abTests && new Set(request.abTests.map(record => record.stage)).size !== request.abTests.length) return false;
   return !!request && ID_PATTERN.test(String(request.dispatchId)) && typeof request.projectKey === "string" &&
     request.projectKey.length > 0 && request.projectKey.length <= 128 &&
     Object.keys(GRANT_BACKENDS).includes(request.backend) &&
@@ -735,23 +728,22 @@ function releaseAll(ownership: ModelSessionOwnership, dispatchId: string, reserv
  */
 async function resolveFreshSecondRow(request: AgentRunRequest, deps: AgentRunPreparationDeps, resolved: Resolved): Promise<Resolved> {
   if (resolved.kind !== "snapshot" || resolved.stored) return resolved;
-  const abTest = resolved.metadata.abTest;
-  if (!abTest || abTest.row !== "second" || abTest.reason === "no-second-row") return resolved;
-  // A snapshot that selected no second-row account (ordinary resolution already
-  // recorded `no-second-row` in resolution) has nothing new to preflight.
-  if (resolved.metadata.selection[abTest.stage]?.chosen !== 1) return resolved;
+  const records = resolved.metadata.abTests ?? [];
+  const secondRows = records.filter(record => record.row === "second" && record.reason !== "no-second-row" && resolved.metadata.selection[record.stage]?.chosen === 1);
+  if (!secondRows.length) return resolved;
   const { accountFallbacks: storedFallbacks } = pruneAccountFallbacks(resolved.metadata.accountFallbacks, deps);
   const failure = await checkSelection(resolved.snapshot, request, deps, storedFallbacks);
   if (!failure) return resolved;
-  const unavailableProfileId = resolved.snapshot.profiles[abTest.stage].id;
-  const rowOne = resolveCurrent({ ...request, abTest: { ...request.abTest!, row: "first" } }, deps);
+  const rowOne = resolveCurrent({ ...request, abTests: records.map(record => ({ ...record, row: "first" })) }, deps);
   if (rowOne.kind !== "snapshot") return rowOne;
   const accountFallbacks = { ...rowOne.metadata.accountFallbacks };
-  const entries = accountFallbacks[abTest.stage];
-  if (entries) accountFallbacks[abTest.stage] = entries.filter(entry => entry.accountProfileId !== unavailableProfileId);
+  for (const record of secondRows) {
+    const rejected = resolved.snapshot.profiles[record.stage].id;
+    accountFallbacks[record.stage] = accountFallbacks[record.stage]?.filter(entry => entry.accountProfileId !== rejected);
+  }
   return {
     ...rowOne,
-    metadata: { ...rowOne.metadata, accountFallbacks, abTest: { ...abTest, reason: "no-second-row" } },
+    metadata: { ...rowOne.metadata, accountFallbacks, abTests: records.map(record => secondRows.includes(record) ? { ...record, reason: "no-second-row" } : record) },
   };
 }
 
