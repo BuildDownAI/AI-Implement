@@ -52,18 +52,27 @@ For the manual live procedure on TEST, see the [live A/B test recipe](../integra
 Project settings may store an optional boolean `abTest` on `implementation`,
 `planning` and `review` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null)
 and orchestrator defaults reject this field. A project may have `abTest`
-true on any of the three stages at once. Review settings are accepted now; review row assignment is added separately.
+true on any of the three stages at once. Review is assigned in the same dispatch as implementation, and asked for
+by implementation when review has `abTest: true`.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Each stage's checkbox is set on its own.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed dispatch asks ModelAbTest for the row of its own stage: a planning dispatch
-for `planning`, an implementation or review-fix dispatch for `implementation`. A
-dispatch participates when its own stage has `abTest: true`, a tracker issue is found,
+Managed dispatch asks ModelAbTest for the row of each stage the admission runs:
+
+| Admission kind | Stages it asks for |
+| -- | -- |
+| `planning` | planning |
+| `implementation` | implementation, review |
+| `gap-fill` | implementation, review |
+| `kg-refresh` | none |
+
+A dispatch participates for each listed stage that has `abTest: true`, when a tracker issue is found,
 no issue model override is set for that stage, and the runtime provides the
 ModelAbTest ingress client. Every other dispatch gets no row and stores no A/B
-record.
+record. A run whose review process makes no in-loop review call still stores its review record; the
+outcome measure counts it, and it has no review usage.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
 ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
