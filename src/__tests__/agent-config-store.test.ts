@@ -546,18 +546,15 @@ describe("stored A/B test toggle", () => {
     expect(store.getProjectStageConfig("AII")!.config).toEqual(config);
   });
 
-  it.each(["legacy", "configured"] as const)("refuses two stages under test on the full document in %s mode and names the active stage", (mode) => {
+  it.each(["legacy", "configured"] as const)("accepts and retains two stages under test in %s mode", (mode) => {
     seed();
     store.saveAccountProfileRevision(claudeProfile({ profileId: "claude-fallback" }));
     store.setProjectStageConfig("AII", { version: 1, mode, stages: { implementation: { abTest: true } } });
-    const before = dump();
-    expect(() => store.setProjectStageConfig("AII", {
+    const saved = store.setProjectStageConfig("AII", {
       version: 1, mode, stages: { implementation: { abTest: true }, planning: { abTest: true } },
-    })).toThrow("implementation is already under test");
-    expect(dump()).toBe(before);
-    expect(() => store.setProjectStageConfig("AII", {
-      version: 1, mode, stages: { planning: { abTest: true } },
-    })).not.toThrow();
+    });
+    expect(saved.config.stages).toEqual({ implementation: { abTest: true }, planning: { abTest: true } });
+    expect(store.getProjectStageConfig("AII")!.config.stages).toEqual({ implementation: { abTest: true }, planning: { abTest: true } });
   });
 
   it.each(["legacy", "configured"] as const)("accepts moving the test from implementation to planning in one request in %s mode", (mode) => {

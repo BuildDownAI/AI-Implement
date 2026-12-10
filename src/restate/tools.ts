@@ -1975,7 +1975,7 @@ export const getProjectStageSettingsTool = tool(
 
 export const setProjectStageTool = tool(
   {
-    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages, and a project may have only one stage under test.`,
+    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages; a project may have more than one stage under test.`,
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",

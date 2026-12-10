@@ -14,7 +14,6 @@ import {
   validateFallbackAccountProfileId,
   validateProjectFallbackAccount,
   validateAbTest,
-  validateAbTestStage,
   validateDefaultAccounts,
   validateAccounts,
   isAbTestStage,
@@ -189,7 +188,6 @@ function validateProfileInput(input: SaveAccountProfileRevisionInput): void {
 function assertConfigShape(
   config: StageAgentConfigurationV1,
   name: string,
-  projectKey?: string,
   db?: Database.Database,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
 ): void {
@@ -220,7 +218,6 @@ function assertConfigShape(
     }
   }
   if (name === "projectConfig" && db) {
-    validateAbTestStage(config, projectKey ? parseConfig(latestConfigRow(db, "project", projectKey)) : undefined);
     validateProjectFallbackAccount(
       config,
       parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
@@ -464,7 +461,7 @@ function assertNonEmptyProjectKey(projectKey: string): void {
 
 export function setOrchestratorDefaults(config: StageAgentConfigurationV1, createdBy: string | null = null): StoredStageConfig {
   const db = getDb();
-  assertConfigShape(config, "orchestratorDefaults", undefined, db);
+  assertConfigShape(config, "orchestratorDefaults", db);
   return db
     .transaction(() => {
       config = validateDefaultAccounts(config, loadProfiles(db));
@@ -526,7 +523,7 @@ export function resolveCandidateProjectStageConfig(
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(candidate, "projectConfig", projectKey, db, checkAccount);
+  assertConfigShape(candidate, "projectConfig", db, checkAccount);
   return db.transaction(() => {
     const projectRow = latestConfigRow(db, "project", projectKey);
     const defaultsRow = currentDefaults(db);
@@ -562,7 +559,7 @@ export function setProjectStageConfig(
 ): StoredStageConfig {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(config, "projectConfig", projectKey, db, checkAccount);
+  assertConfigShape(config, "projectConfig", db, checkAccount);
   return db
     .transaction(() => {
       if (expectedInputs !== undefined && inputsFingerprint(db, projectKey) !== expectedInputs) throw new StaleStageInputsError();
@@ -603,7 +600,7 @@ export function clearProjectStageField(
         stages: { ...current.stages, [stage]: { ...current.stages?.[stage], [field]: null } },
       };
       if (field === "abTest" || field === "fallbackAccountProfileId") delete next.stages![stage]![field];
-      assertConfigShape(next, "projectConfig", projectKey, db);
+      assertConfigShape(next, "projectConfig", db);
       if (next.mode === "configured") assertProjectResolves(db, next);
       return appendConfig(db, "project", projectKey, next, createdBy);
     })

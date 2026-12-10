@@ -14,7 +14,7 @@ import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
 import type { IssueModels } from "./issue-config.js";
 import type { StageName } from "./agent-config.js";
-import { abTestStage } from "./agent-config.js";
+import { isAbTestStage, stagesUnderTest } from "./agent-config.js";
 import { getProjectStageConfig, isProjectConfigured, resolveProjectStageConfig } from "./agent-config-store.js";
 import {
   loadStoredSnapshot,
@@ -103,19 +103,20 @@ export async function prepareManagedDispatch(
   try {
     let abTest;
     // A frozen dispatch needs no new assignment, including while the assignment service is unavailable.
-    const stageUnderTest = abTestStage(getProjectStageConfig(req.projectKey)?.config);
+    const underTest = stagesUnderTest(getProjectStageConfig(req.projectKey)?.config);
     if (loadStoredSnapshot(req.dispatchId) === null
-      && runtime.assignModelAbTestRow && stageUnderTest !== undefined) {
+      && runtime.assignModelAbTestRow && underTest.length > 0) {
       const admission = readAdmission(req.dispatchId);
-      if (admission && dispatchAbTestStage(admission.kind) === stageUnderTest
-        && req.issueModels?.[stageUnderTest] === undefined) {
+      const stage = admission ? dispatchAbTestStage(admission.kind) : undefined;
+      if (admission && stage !== undefined && isAbTestStage(stage) && underTest.includes(stage)
+        && req.issueModels?.[stage] === undefined) {
         const scope = admission.scope;
         const issueId = scope.kind === "issue"
           ? scope.issueId
           : findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId;
         if (issueId) {
-          const row = await runtime.assignModelAbTestRow(req.projectKey, issueId);
-          abTest = { stage: stageUnderTest, row, issueId };
+          const row = await runtime.assignModelAbTestRow(req.projectKey, issueId, stage, underTest);
+          abTest = { stage, row, issueId };
         }
       }
     }

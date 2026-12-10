@@ -1535,6 +1535,65 @@ describe("fleet A/B comparison", () => {
     for (const entry of entries) expect(entry.first).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1 });
   });
 
+  it("gives one A/B entry per stage when one project stores a planning row and an implementation row", () => {
+    const at = Date.now() - 10000;
+    for (const [dispatchId, phase, stage, row] of [
+      ["plan", "planning", "planning", "first"],
+      ["impl", "implementation", "implementation", "second"],
+    ] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, phase, issueId: "shared", dispatchedAt: at });
+      storeSnapshot(dispatchId, `${stage}-model`, false, { row, issueId: "shared", stage }, "openai", undefined, "two-stage-project");
+    }
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === "two-stage-project");
+    expect(entries).toHaveLength(2);
+    expect(new Set(entries.map(entry => entry.stage))).toEqual(new Set(["planning", "implementation"]));
+  });
+
+  it("compares both stages of one project on balanced cohorts without letting either stage's row decide the other's result", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10000;
+    const projectKey = "two-stage-project";
+    // Four new issues receive the four mixes: planning rows first, first, second,
+    // second and implementation rows first, second, first, second. Outcomes follow
+    // the planning row, so a planning group that wrongly grouped by the
+    // implementation row would report 1/2 approval for both stages instead.
+    for (const [index, { issueId, planRow, implRow, approved }] of ([
+      { issueId: "issue-0", planRow: "first", implRow: "first", approved: true },
+      { issueId: "issue-1", planRow: "first", implRow: "second", approved: true },
+      { issueId: "issue-2", planRow: "second", implRow: "first", approved: false },
+      { issueId: "issue-3", planRow: "second", implRow: "second", approved: false },
+    ] as const).entries()) {
+      const plan = insertDispatch({ repo: "acme/repo", dispatchId: `plan-${index}`, phase: "planning",
+        issueId: `dispatch-${index}`, dispatchedAt: at });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(plan);
+      storeSnapshot(`plan-${index}`, "planner", false,
+        { row: planRow, issueId, stage: "planning" }, "openai", undefined, projectKey);
+      const impl = insertDispatch({ repo: "acme/repo", dispatchId: `impl-${index}`, phase: "implementation",
+        issueId: `dispatch-${index}`, dispatchedAt: at + 100 + index });
+      storeSnapshot(`impl-${index}`, "implementer", false,
+        { row: implRow, issueId, stage: "implementation" }, "openai", undefined, projectKey);
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 200 WHERE id = ?").run(impl);
+      insertFeedbackLoopStep(impl, { approved, iterations: approved ? 1 : 3, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: approved }] });
+    }
+
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === projectKey);
+    expect(entries).toHaveLength(2);
+    const byStage = Object.fromEntries(entries.map(entry => [entry.stage, entry]));
+
+    // Both stages split their own issues evenly and use the same outcome measures.
+    expect(byStage.planning!.first).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2, stageJobs: 2,
+      stageAvgDurationMs: 50, approvedJobs: 2, approvedPct: 1, oneShotPct: 1, avgPasses: 1 });
+    expect(byStage.planning!.second).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2, stageJobs: 2,
+      stageAvgDurationMs: 50, approvedJobs: 0, approvedPct: 0, oneShotPct: 0, avgPasses: 3 });
+    // The implementation groups are chosen by the implementation row alone, so each
+    // contains one issue of each planning row.
+    expect(byStage.implementation!.first).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2,
+      approvedJobs: 1, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 2 });
+    expect(byStage.implementation!.second).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2,
+      approvedJobs: 1, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 2 });
+  });
+
   it("does not count a job whose stored project is unknown", () => {
     const at = Date.now() - 10000;
     insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });

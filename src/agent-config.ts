@@ -72,9 +72,9 @@ export function isAbTestStage(stage: string): stage is AbTestStageName {
   return (AB_TEST_STAGE_NAMES as readonly string[]).includes(stage);
 }
 
-/** The one reader of the project's stored stage-under-test toggle. */
-export function abTestStage(config: StageAgentConfigurationV1 | null | undefined): AbTestStageName | undefined {
-  return AB_TEST_STAGE_NAMES.find(stage => config?.stages?.[stage]?.abTest === true);
+/** Every project stage whose stored A/B toggle is on, in `AB_TEST_STAGE_NAMES` order. */
+export function stagesUnderTest(config: StageAgentConfigurationV1 | null | undefined): AbTestStageName[] {
+  return AB_TEST_STAGE_NAMES.filter(stage => config?.stages?.[stage]?.abTest === true);
 }
 
 export function validateAccounts(value: unknown, stage: string): asserts value is AccountEntry[] {
@@ -143,7 +143,7 @@ export type StageConfigResolution = LegacyStageResolution | ConfiguredStageResol
 
 export interface ResolveStageAgentConfigInput {
   abTestRow?: "first" | "second";
-  /** The stage carrying the A/B row; defaults to the stored project toggle. */
+  /** The stage carrying the A/B row; a call that gives a row but no stage means implementation. */
   abTestStage?: AbTestStageName;
   orchestratorDefaults: StageAgentConfigurationV1;
   projectConfig?: StageAgentConfigurationV1 | null;
@@ -232,7 +232,7 @@ export function validateProjectFallbackAccount(
   }
 }
 
-/** Project toggle of the A/B test; read it through `abTestStage`. */
+/** Project toggle of the A/B test; read it through `stagesUnderTest`. */
 export function validateAbTest(patch: object, stage: string, project: boolean): void {
   if (!Object.prototype.hasOwnProperty.call(patch, "abTest")) return;
   if (!project || !isAbTestStage(stage)) {
@@ -241,14 +241,6 @@ export function validateAbTest(patch: object, stage: string, project: boolean): 
   if (typeof (patch as Record<string, unknown>).abTest !== "boolean") {
     throw new Error(`${stage}.abTest must be a boolean`);
   }
-}
-
-/** A project allows at most one stage under test. A save switching stages in one request has only one true. */
-export function validateAbTestStage(config: StageAgentConfigurationV1, previous?: StageAgentConfigurationV1 | null): void {
-  const underTest = AB_TEST_STAGE_NAMES.filter(stage => config.stages?.[stage]?.abTest === true);
-  if (underTest.length <= 1) return;
-  const alreadyUnderTest = AB_TEST_STAGE_NAMES.find(stage => previous?.stages?.[stage]?.abTest === true && underTest.includes(stage)) ?? underTest[0];
-  throw new Error(`${alreadyUnderTest} is already under test; a project can have only one stage under test`);
 }
 
 function validateConfigShape(config: StageAgentConfigurationV1, name: string): void {
@@ -396,15 +388,19 @@ function resolveStage(
   return { selection, sources };
 }
 
-/** The stage under test, from an explicit request or the stored project toggle. */
+/** The stage an explicit row targets. An unnamed row is the pre-planning caller: it meant implementation. */
 function fallbackAbTestStage(input: ResolveStageAgentConfigInput): AbTestStageName | undefined {
-  // An explicit row with no stage is the pre-planning caller: it meant implementation.
-  return input.abTestStage ?? abTestStage(input.projectConfig) ?? (input.abTestRow ? "implementation" : undefined);
+  return input.abTestStage ?? (input.abTestRow ? "implementation" : undefined);
 }
 
-/** Implementation always honors a named fallback; another A/B stage only while that stage is under test. */
+/**
+ * A stage keeps its named fallback account when it is implementation, when the
+ * project stored `abTest: true` on that stage, or when the call names it.
+ */
 function usesNamedFallbackAccount(input: ResolveStageAgentConfigInput, stage: StageName): boolean {
-  return stage === "implementation" || fallbackAbTestStage(input) === stage;
+  return stage === "implementation"
+    || input.projectConfig?.stages?.[stage]?.abTest === true
+    || input.abTestStage === stage;
 }
 
 /** Shared effective merge and checks for preparation and current diagnostics. */
