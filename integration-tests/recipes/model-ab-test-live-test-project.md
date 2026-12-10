@@ -34,7 +34,7 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
    line, and each uses a different file.
 6. Add the pickup label to the four issues one at a time, in a known order.
    Wait with `get_issue_report_card` until the run of the stage under test shows
-   `abTest`, then label the next issue. Planning dispatch starts about 1 minute
+   a non-empty `abTests`, then label the next issue. Planning dispatch starts about 1 minute
    after the label; implementation dispatch about 3 minutes after it (planning
    runs first).
 7. Read `get_issue_report_card` for each issue. Assert the row in label order:
@@ -44,8 +44,8 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
    planning × implementation mixes. The TEST counter is not 0 after earlier live
    tests, so assert the alternation or the set of mixes rather than a particular
    starting row. Each issue keeps the row it was given: toggling the other stage
-   on or off while the test runs must not change it. `runs[].abTest.stage`
-   is the stage under test; `runs[].invocations` shows the row 1 model for row
+   on or off while the test runs must not change it. Each `runs[].abTests`
+   entry names the stage under test; `runs[].invocations` shows the row 1 model for row
    first and the row 2 model for row second; other stages show their normal model.
    A run's model is visible only after its first call, so read a running issue
    again after it ends.
@@ -58,9 +58,9 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
 
 ## Planning differences
 
-- The row is given at the planning dispatch. The planning run has `abTest` with
-  `stage: "planning"`.
-- Each issue's implementation run has `abTest: null` and uses its normal model.
+- The row is given at the planning dispatch. The planning run has an `abTests`
+  entry with `stage: "planning"`.
+- Each issue's implementation run has `abTests: []` and uses its normal model.
 - With planning under test, a `set_project_stage` call that also sets
   `abTest: true` on implementation is accepted; a project may have more than one
   stage under test at once.
@@ -85,7 +85,7 @@ toggle and its own row from the issue's mix.
   planning × implementation mixes, each mix once; the order depends on where the
   counter starts, because the TEST counter is not 0 after earlier live tests. An
   issue keeps its mix for both stages.
-- In `get_issue_report_card`, assert that each run's `runs[].abTest.stage` is the
+- In `get_issue_report_card`, assert that each run's `runs[].abTests` names the
   stage that ran it and that its row is that stage's row above.
   `runs[].invocations` shows the planning row 1 model on planning runs and the
   implementation row 1 model on implementation runs; a row 2 run uses the

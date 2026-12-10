@@ -1,4 +1,4 @@
-import { loadStoredAbTest, loadStoredSnapshot } from "./agent-run-preparation.js";
+import { loadStoredAbTests, loadStoredSnapshot } from "./agent-run-preparation.js";
 import { estimateCallCostUsd, type ModelPriceRates } from "./model-price-estimate.js";
 import { cut, toInvocation } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
@@ -9,7 +9,7 @@ import type { AbTestStageName } from "./agent-config.js";
 // ---- Types ----
 
 export interface RunEntry {
-  abTest: { stage: string; row: "first" | "second"; reason?: string } | null;
+  abTests: Array<{ stage: string; row: "first" | "second"; reason?: string }>;
   invocations: Array<{ stage: string; provider: string; model: string }>;
   dispatchedAt: number;
   phase: string;
@@ -378,10 +378,8 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
   const repo = dispatches.find((d) => d.repo != null)?.repo ?? null;
 
   const runs: RunEntry[] = dispatches.map((d) => ({
-    abTest: (() => {
-      const stored = d.dispatch_id ? loadStoredAbTest(d.dispatch_id) : undefined;
-      return stored ? { stage: stored.stage, row: stored.row, ...(stored.reason === undefined ? {} : { reason: stored.reason }) } : null;
-    })(),
+    abTests: (d.dispatch_id ? loadStoredAbTests(d.dispatch_id) : [])
+      .map(({ stage, row, reason }) => ({ stage, row, ...(reason === undefined ? {} : { reason }) })),
     invocations: calls.filter(call => call.dispatch_id === d.dispatch_id)
       .map(({ stage, provider, model }) => ({ stage, provider, model })),
     dispatchedAt: d.dispatched_at,
@@ -764,20 +762,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   }
   for (const job of dispatches) {
     if (!job.dispatch_id) continue;
-    const stored = loadStoredAbTest(job.dispatch_id);
-    if (!stored) continue;
-    const key = JSON.stringify([stored.projectKey, stored.stage]);
-    let project = projects.get(key);
-    if (!project) { project = { projectKey: stored.projectKey, stage: stored.stage, rows: { first: [], second: [] } }; projects.set(key, project); }
-    const selection = loadStoredSnapshot(job.dispatch_id)?.stages[stored.stage] ?? null;
-    project.rows[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
+    for (const stored of loadStoredAbTests(job.dispatch_id)) {
+      const key = JSON.stringify([stored.projectKey, stored.stage]);
+      let project = projects.get(key);
+      if (!project) { project = { projectKey: stored.projectKey, stage: stored.stage, rows: { first: [], second: [] } }; projects.set(key, project); }
+      const selection = loadStoredSnapshot(job.dispatch_id)?.stages[stored.stage] ?? null;
+      project.rows[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
+    }
   }
   // Review-fix dispatches use synthetic issue IDs. Their admission scope retains
   // the PR identity even after completion, so resolve it through the tracker link.
   const issueIdForJob = (job: FleetDispatchRow): string => {
     if (!job.dispatch_id) return job.issue_id;
-    const stored = loadStoredAbTest(job.dispatch_id);
-    if (stored) return stored.issueId;
+    // Every record of one run carries the same issue id.
+    const stored = loadStoredAbTests(job.dispatch_id);
+    if (stored.length > 0) return stored[0]!.issueId;
     const scope = readAdmission(job.dispatch_id)?.scope;
     return (scope?.kind === "pr"
       ? findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId

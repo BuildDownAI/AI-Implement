@@ -333,6 +333,15 @@ describe("orchestratorTools (Restate)", () => {
     const dispatchId = `estimate-${label}`;
     dedup.getDb().prepare(`INSERT INTO dispatch_log (issue_id, issue_identifier, dispatched_at, phase, status, dispatch_id)
       VALUES (?, ?, 1, 'implementation', 'completed', ?)`).run(identifier, identifier, dispatchId);
+    dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, 'project', ?, '{}', '{}', 1)`).run(dispatchId, dispatchId, JSON.stringify({
+      selection: { implementation: { chosen: 1 }, review: { chosen: 0 } },
+      abTests: [
+        { stage: "implementation", row: "second", issueId: identifier },
+        { stage: "review", row: "first", issueId: identifier, reason: "no-second-row" },
+      ],
+    }));
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'test', 1, 'codex', 'openai', 'a-dated', 'test', 'succeeded', 1, ?)`)
@@ -346,11 +355,17 @@ describe("orchestratorTools (Restate)", () => {
         caller: systemCaller(), args: { issue: identifier },
       });
       expect(result.isError, JSON.stringify(result)).not.toBe(true);
-      expect(JSON.parse(result.content[0]!.text).totals).toEqual({
+      const card = JSON.parse(result.content[0]!.text);
+      expect(card.totals).toEqual({
         dispatches: 1, passes: 0, costUsd: null,
         estimatedCostUsd: available ? 0.00031234567890123456789 : null,
         unpricedCalls: available ? 0 : 1,
       });
+      expect(card.runs[0].abTests).toEqual([
+        { stage: "implementation", row: "second" },
+        { stage: "review", row: "first", reason: "no-second-row" },
+      ]);
+      expect(card.runs[0]).not.toHaveProperty("abTest");
     }
   });
 

@@ -997,7 +997,7 @@ describe("ordered account preparation", () => {
     try {
       const result = ready(await prep.prepareAgentRun(request(), deps));
       const stored = JSON.parse(rows("run_agent_config_snapshots")[0].resolved_config_json as string);
-      expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 });
+      expect(prep.loadStoredAbTests("d1")).toEqual([{ stage: "implementation", row: "first", issueId: "winner", reason: "no-second-row", projectKey: "AII", chosen: 1 }]);
       expect(stored.selection).toEqual(winnerSelection);
       expect(stored.accountFallbacks).toEqual(winnerFallbacks);
       expect(result.selection).toEqual(stored.selection);
@@ -1057,9 +1057,9 @@ describe("explicit A/B rows", () => {
       backend: "local-docker", abTest: { stage: "implementation", row: "second", issueId: "issue" },
     }), deps));
     expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
-    expect(prep.loadStoredAbTest("d1")).toEqual({
+    expect(prep.loadStoredAbTests("d1")).toEqual([{
       stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0,
-    });
+    }]);
   });
 
   it("selects and freezes the second entry with only later fallbacks", async () => {
@@ -1075,15 +1075,15 @@ describe("explicit A/B rows", () => {
     const frozen = payload("d1");
     ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "first", issueId: "other" } }), deps));
     expect(payload("d1")).toEqual(frozen);
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
-    expect(prep.loadStoredAbTest("base")).toBeUndefined();
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
+    expect(prep.loadStoredAbTests("base")).toEqual([]);
     const legacy = payload("d1");
     delete legacy.selection;
     dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
       (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
       SELECT 'legacy', 'legacy', project_key, ?, source_map_json, config_revision_ids_json, created_at
       FROM run_agent_config_snapshots WHERE dispatch_id = 'd1'`).run(JSON.stringify(legacy));
-    expect(prep.loadStoredAbTest("legacy")?.chosen).toBe(0);
+    expect(prep.loadStoredAbTests("legacy")[0]!.chosen).toBe(0);
   });
   it("first differs only by metadata", async () => {
     configure();
@@ -1108,7 +1108,7 @@ describe("explicit A/B rows", () => {
       accountProfileId: "fallback", provider: "anthropic", model: "project-fallback",
     });
     expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
   });
 
   it("puts the project fallback account first among the first row's stored fallbacks", async () => {
@@ -1122,6 +1122,74 @@ describe("explicit A/B rows", () => {
     const result = ready(await prep.prepareAgentRun(request({ abTest: { stage: "implementation", row: "first", issueId: "issue" } }), deps));
     expect(result.accountFallbacks!.implementation!.map(entry => [entry.accountProfileId, entry.model])).toEqual([
       ["fallback", "project-fallback"], ["brk", "second"], ["sub", "third"],
+    ]);
+  });
+});
+
+describe("loadStoredAbTests", () => {
+  function insert(dispatchId: string, resolved: unknown, projectKey = "AII") {
+    dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, ?, ?, '{}', '{}', 1)`)
+      .run(dispatchId, dispatchId, projectKey, typeof resolved === "string" ? resolved : JSON.stringify(resolved));
+  }
+
+  it("reads a legacy single abTest object as a one-record list", () => {
+    insert("legacy", {
+      selection: { review: { chosen: 1 } },
+      abTest: { stage: "review", row: "second", issueId: "issue", reason: "no-second-row" },
+    });
+    expect(prep.loadStoredAbTests("legacy")).toEqual([{
+      stage: "review", row: "second", issueId: "issue", reason: "no-second-row", projectKey: "AII", chosen: 1,
+    }]);
+  });
+
+  it("reads every record of an abTests list in order with its stage's chosen index", () => {
+    insert("list", {
+      selection: { implementation: { chosen: 1 }, review: { chosen: 0 } },
+      abTests: [
+        { stage: "implementation", row: "second", issueId: "issue" },
+        { stage: "review", row: "first", issueId: "issue", reason: "no-second-row" },
+      ],
+    }, "OTHER");
+    expect(prep.loadStoredAbTests("list")).toEqual([
+      { stage: "implementation", row: "second", issueId: "issue", reason: undefined, projectKey: "OTHER", chosen: 1 },
+      { stage: "review", row: "first", issueId: "issue", reason: "no-second-row", projectKey: "OTHER", chosen: 0 },
+    ]);
+  });
+
+  it("returns an empty list for a snapshot with neither key, a missing snapshot and malformed JSON", () => {
+    insert("neither", { selection: { implementation: { chosen: 1 } } });
+    insert("malformed", "{");
+    expect(prep.loadStoredAbTests("neither")).toEqual([]);
+    expect(prep.loadStoredAbTests("malformed")).toEqual([]);
+    expect(prep.loadStoredAbTests("missing")).toEqual([]);
+  });
+
+  it("lets an explicit empty list override a legacy record", () => {
+    insert("empty-list", {
+      abTest: { stage: "implementation", row: "first", issueId: "issue" },
+      abTests: [],
+    });
+    expect(prep.loadStoredAbTests("empty-list")).toEqual([]);
+  });
+
+  it("drops invalid records individually and defaults a missing or invalid stage to implementation", () => {
+    insert("mixed", {
+      selection: { implementation: { chosen: 1 } },
+      abTests: [
+        { row: "first", issueId: "no-stage" },
+        { stage: "bogus", row: "second", issueId: "bad-stage" },
+        { stage: "review", row: "third", issueId: "bad-row" },
+        null,
+        { stage: "review", row: "first" },
+        { stage: "review", row: "first", issueId: "kept", reason: "no-second-row" },
+      ],
+    });
+    expect(prep.loadStoredAbTests("mixed")).toEqual([
+      { stage: "implementation", row: "first", issueId: "no-stage", reason: undefined, projectKey: "AII", chosen: 1 },
+      { stage: "implementation", row: "second", issueId: "bad-stage", reason: undefined, projectKey: "AII", chosen: 1 },
+      { stage: "review", row: "first", issueId: "kept", reason: "no-second-row", projectKey: "AII", chosen: 0 },
     ]);
   });
 });
@@ -1154,7 +1222,7 @@ describe("A/B stage selection", () => {
       expect(result.snapshot.stages[other]).toEqual(baseline.snapshot.stages[other]);
     }
     expect(payload("d1").abTest).toEqual({ stage, row: "second", issueId: "issue" });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
   });
 
   /** A real managed planning child: captures the guarded argv and the write policy it runs under. */
@@ -1273,7 +1341,7 @@ describe("A/B stage selection", () => {
     }), deps));
     // Ordinary resolution keeps entry 1, never the still-usable entry 3, and records why.
     expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api", model: "first" });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 }]);
   });
 
   it.each(AB_TEST_STAGE_NAMES)("falls back to row 1 on %s when the runner cannot run the OpenRouter row 2", async stage => {
@@ -1290,7 +1358,7 @@ describe("A/B stage selection", () => {
     const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
     expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api", model: "first" });
     expect(result.selection[stage]).toEqual({ chosen: 0, skipped: [] });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 }]);
     // The unusable row-2 account is not carried as a fallback that would refuse the row-1 launch.
     expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
     const stored = payload("d1");
@@ -1313,7 +1381,7 @@ describe("A/B stage selection", () => {
     const result = ready(await prep.prepareAgentRun(request({ abTest: { stage, row: "second", issueId: "issue" } }), deps));
     expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "router", model: "openai/gpt-oss-120b" });
     expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
     // The stored dispatch is frozen: a retry does not re-resolve or rewrite it.
     const frozen = payload("d1");
     store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true, model: "changed" } } });
@@ -1342,7 +1410,7 @@ describe("A/B stage selection", () => {
     expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api2", model: "second" });
     expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
     expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
     expect(payload("d1").droppedAccountFallbacks).toEqual([
       { stage, profileId: "router", reason: expect.any(String) },
     ]);
@@ -1381,7 +1449,7 @@ describe("A/B stage selection", () => {
     const result = ready(await prep.prepareAgentRun(request({ abTest: { stage: "planning", row: "second", issueId: "issue" } }), deps));
     expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "fallback", model: "project-fallback" });
     expect(result.selection.planning).toEqual({ chosen: 1, skipped: [] });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
   });
 
   it("keeps a planning run on row 1 when row 2 cannot be used", async () => {
@@ -1394,7 +1462,7 @@ describe("A/B stage selection", () => {
     deps.checkRunnerCapability = async () => true;
     const result = ready(await prep.prepareAgentRun(request({ backend: "local-docker", abTest: { stage: "planning", row: "second", issueId: "issue" } }), deps));
     expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
-    expect(prep.loadStoredAbTest("d1")).toEqual({ stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 });
+    expect(prep.loadStoredAbTests("d1")).toEqual([{ stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 }]);
   });
 
   it("reads a record stored before the stage was a value as implementation", async () => {
@@ -1407,6 +1475,6 @@ describe("A/B stage selection", () => {
       (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
       SELECT 'legacy-stage', 'legacy-stage', project_key, ?, source_map_json, config_revision_ids_json, created_at
       FROM run_agent_config_snapshots WHERE dispatch_id = 'd1'`).run(JSON.stringify(legacy));
-    expect(prep.loadStoredAbTest("legacy-stage")).toEqual({ stage: "implementation", row: "first", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 0 });
+    expect(prep.loadStoredAbTests("legacy-stage")).toEqual([{ stage: "implementation", row: "first", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 0 }]);
   });
 });

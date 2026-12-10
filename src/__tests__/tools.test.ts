@@ -1677,10 +1677,12 @@ describe("get_issue_report_card and get_fleet_report thread their arguments (AII
   const system: Caller = SYSTEM_ADMIN;
 
   it("get_issue_report_card passes `issue` through and returns the card verbatim", async () => {
-    (getIssueReportCard as ReturnType<typeof vi.fn>).mockReturnValue({ issue: "AII-1", dispatches: 2, passes: 3, costUsd: 1.5 });
+    const card = { issue: "AII-1", runs: [{ abTests: [{ stage: "implementation", row: "second" }] }], dispatches: 2, passes: 3, costUsd: 1.5 };
+    (getIssueReportCard as ReturnType<typeof vi.fn>).mockReturnValue(card);
     const result = await getIssueReportCardTool(fakeContext("get_issue_report_card"), { caller: system, args: { issue: "AII-1" } });
     expect(getIssueReportCard).toHaveBeenCalledWith("AII-1", []);
-    expect(JSON.parse(result.content[0].text)).toEqual({ issue: "AII-1", dispatches: 2, passes: 3, costUsd: 1.5 });
+    expect(JSON.parse(result.content[0].text)).toEqual(card);
+    expect(JSON.parse(result.content[0].text).runs[0]).not.toHaveProperty("abTest");
   });
 
   it("get_issue_report_card answers the pre-migration error object when the issue is missing or unknown", async () => {
