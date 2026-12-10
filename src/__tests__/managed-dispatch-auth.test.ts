@@ -602,7 +602,7 @@ describe("managed A/B assignment", () => {
     });
     await admit("later", "gap-fill", true);
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "later" }), runtime));
-    expect(assign.mock.calls).toEqual(Array(2).fill(["AII", "tracker-id"]));
+    expect(assign.mock.calls).toEqual(Array(2).fill(["AII", "tracker-id", "implementation"]));
     expect(payload("later").abTest).toEqual(frozen.abTest);
   });
 
@@ -615,7 +615,7 @@ describe("managed A/B assignment", () => {
       const dispatchId = `${stage}-${kind}`;
       await admit(dispatchId, kind, false, `tracker-${dispatchId}`);
       launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
-      expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`);
+      expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage);
       expect(payload(dispatchId).abTest).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
     }
   });
