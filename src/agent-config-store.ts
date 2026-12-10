@@ -26,7 +26,6 @@ import {
   type StageAgent,
   type StageAgentConfigurationV1,
   type StageConfigResolution,
-  type AbTestStageName,
   type StageName,
   type StoredStageSelectionField,
 } from "./agent-config.js";
@@ -519,7 +518,7 @@ export function resolveCandidateProjectStageConfig(
   candidate: StageAgentConfigurationV1,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
-  abTestStage?: AbTestStageName,
+  abTestRows?: ResolveStageAgentConfigInput["abTestRows"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
@@ -533,7 +532,7 @@ export function resolveCandidateProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
-      abTestStage,
+      abTestRows,
       requireFallbackAccount: true,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
@@ -637,8 +636,7 @@ export function resolveProjectStageConfig(
   projectKey: string,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
-  abTestRow?: ResolveStageAgentConfigInput["abTestRow"],
-  abTestStage?: AbTestStageName,
+  abTestRows?: ResolveStageAgentConfigInput["abTestRows"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
@@ -651,8 +649,7 @@ export function resolveProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
-      abTestRow,
-      abTestStage,
+      abTestRows,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
     if (!defaultsRow || !projectRow) throw new Error("configured resolution requires orchestrator and project config rows");

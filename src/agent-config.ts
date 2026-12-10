@@ -142,9 +142,7 @@ export interface ConfiguredStageResolution {
 export type StageConfigResolution = LegacyStageResolution | ConfiguredStageResolution;
 
 export interface ResolveStageAgentConfigInput {
-  abTestRow?: "first" | "second";
-  /** The stage carrying the A/B row; a call that gives a row but no stage means implementation. */
-  abTestStage?: AbTestStageName;
+  abTestRows?: Partial<Record<AbTestStageName, "first" | "second">>;
   orchestratorDefaults: StageAgentConfigurationV1;
   projectConfig?: StageAgentConfigurationV1 | null;
   accountProfiles: readonly AccountProfile[];
@@ -221,7 +219,7 @@ export function validateProjectFallbackAccount(
       requireFallbackAccount: true,
     };
     // Validation forms the named entry as row 2 would, before any issue has a row.
-    const { entries, check } = stageAccountCandidates({ ...input, abTestRow: "second", abTestStage: stage }, stage, profileById);
+    const { entries, check } = stageAccountCandidates({ ...input, abTestRows: { [stage]: "second" } }, stage, profileById);
     const primary = entries[0];
     if (primary.accountProfileId === fallbackAccountProfileId) {
       throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
@@ -388,11 +386,6 @@ function resolveStage(
   return { selection, sources };
 }
 
-/** The stage an explicit row targets. An unnamed row is the pre-planning caller: it meant implementation. */
-function fallbackAbTestStage(input: ResolveStageAgentConfigInput): AbTestStageName | undefined {
-  return input.abTestStage ?? (input.abTestRow ? "implementation" : undefined);
-}
-
 /**
  * A stage keeps its named fallback account when it is implementation, when the
  * project stored `abTest: true` on that stage, or when the call names it.
@@ -400,7 +393,7 @@ function fallbackAbTestStage(input: ResolveStageAgentConfigInput): AbTestStageNa
 function usesNamedFallbackAccount(input: ResolveStageAgentConfigInput, stage: StageName): boolean {
   return stage === "implementation"
     || input.projectConfig?.stages?.[stage]?.abTest === true
-    || input.abTestStage === stage;
+    || Object.prototype.hasOwnProperty.call(input.abTestRows ?? {}, stage);
 }
 
 /** Shared effective merge and checks for preparation and current diagnostics. */
@@ -500,7 +493,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
       fallbackModels[stage] = fallback;
       fallbackModelSources[stage] = appliedProjectFallback != null ? "project" : "orchestrator-default";
     }
-    const secondRow = fallbackAbTestStage(input) === stage && input.abTestRow === "second";
+    const secondRow = isAbTestStage(stage) && input.abTestRows?.[stage] === "second";
     const candidates = secondRow
       ? entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model })).slice(1)
       : entries;

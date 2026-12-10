@@ -563,7 +563,7 @@ describe("managed A/B assignment", () => {
     const launch = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
     expect(launch.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first-model" });
     expect(payload().selection.implementation.chosen).toBe(0);
-    expect(payload().abTest).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id", reason: "no-second-row" });
+    expect(payload().abTests[0]).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id", reason: "no-second-row" });
     expect(dedup.getDb().prepare("SELECT * FROM model_profile_reservations WHERE dispatch_id = ?").all("d1")).toEqual([]);
     const bootstrap = launch.takeBootstrap()!;
     expect(bootstrap.bindings.every(binding => binding.ownerGeneration === undefined)).toBe(true);
@@ -590,8 +590,8 @@ describe("managed A/B assignment", () => {
     const prepare = vi.spyOn(prepMod, "prepareAgentRun");
     await admit();
     launchOf(await adapter.prepareManagedDispatch(req(), runtime));
-    expect(prepare.mock.calls[0][0].abTest).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id" });
-    expect(payload().abTest).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id" });
+    expect(prepare.mock.calls[0][0].abTests).toEqual([{ stage: "implementation", row: "second", issueId: "tracker-id" }]);
+    expect(payload().abTests[0]).toEqual({ stage: "implementation", row: "second", issueId: "tracker-id" });
     const frozen = payload();
     expect(await adapter.prepareManagedDispatch(req(), runtime)).toEqual({ kind: "hold", code: "bootstrap_consumed" });
     expect(payload()).toEqual(frozen);
@@ -604,7 +604,7 @@ describe("managed A/B assignment", () => {
     await admit("later", "gap-fill", true);
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "later" }), runtime));
     expect(assign.mock.calls).toEqual(Array(2).fill(["AII", "tracker-id", "implementation", ["implementation"]]));
-    expect(payload("later").abTest).toEqual(frozen.abTest);
+    expect(payload("later").abTests[0]).toEqual(frozen.abTests[0]);
   });
 
   it.each(AB_TEST_STAGE_NAMES)("assigns a %s row to every dispatch that runs that stage", async stage => {
@@ -617,7 +617,7 @@ describe("managed A/B assignment", () => {
       await admit(dispatchId, kind, false, `tracker-${dispatchId}`);
       launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
       expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage, [stage]);
-      expect(payload(dispatchId).abTest).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
+      expect(payload(dispatchId).abTests[0]).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
     }
   });
 
@@ -635,7 +635,7 @@ describe("managed A/B assignment", () => {
     await admit(dispatchId, kind, false, `tracker-${dispatchId}`);
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
     expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage, ["implementation", "planning"]);
-    expect(payload(dispatchId).abTest).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
+    expect(payload(dispatchId).abTests[0]).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
   });
 
   it("with only implementation under test, a planning dispatch gets no row and stores no A/B record", async () => {
@@ -645,7 +645,7 @@ describe("managed A/B assignment", () => {
     await admit("impl-only-planning", "planning", false, "tracker-planning");
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "impl-only-planning" }), runtime));
     expect(assign).not.toHaveBeenCalled();
-    expect(payload("impl-only-planning")).not.toHaveProperty("abTest");
+    expect(payload("impl-only-planning")).not.toHaveProperty("abTests");
   });
 
   // Every (stage under test, dispatch kind that does not run it) pair, so no stage is named in the matrix.
@@ -661,7 +661,7 @@ describe("managed A/B assignment", () => {
     await admit("d1", kind);
     launchOf(await adapter.prepareManagedDispatch(req(), runtime));
     expect(assign).not.toHaveBeenCalled();
-    expect(payload()).not.toHaveProperty("abTest");
+    expect(payload()).not.toHaveProperty("abTests");
   });
 
   it.each(AB_TEST_STAGE_NAMES)("skips a %s issue-model override for the stage under test", async stage => {
@@ -672,7 +672,7 @@ describe("managed A/B assignment", () => {
     await admit("d1", DISPATCH_KINDS[stage][0]!);
     launchOf(await adapter.prepareManagedDispatch(req({ issueModels: { [stage]: "m" } }), runtime));
     expect(assign).not.toHaveBeenCalled();
-    expect(payload()).not.toHaveProperty("abTest");
+    expect(payload()).not.toHaveProperty("abTests");
   });
 
   it.each(["no admission", "unlinked PR", "planning", "toggle off", "override", "no function"])(
@@ -686,7 +686,7 @@ describe("managed A/B assignment", () => {
       const decision = await adapter.prepareManagedDispatch(req(reason === "override" ? { issueModels: { implementation: "m" } } : {}), runtime);
       launchOf(decision);
       expect(assign).not.toHaveBeenCalled();
-      expect(payload()).not.toHaveProperty("abTest");
+      expect(payload()).not.toHaveProperty("abTests");
     },
   );
 
@@ -725,7 +725,7 @@ describe("managed A/B assignment", () => {
       `INSERT INTO run_agent_config_snapshots (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).run("s1", "d1", "AII", JSON.stringify({ stages: resolved.resolution.stages, profiles: resolved.resolution.profiles,
-      abTest: { stage: "implementation", row: "first", issueId: "tracker-id" } }),
+      abTests: [{ stage: "implementation", row: "first", issueId: "tracker-id" }] }),
       JSON.stringify(resolved.resolution.sources), JSON.stringify({ orchestratorDefault: refs.orchestratorDefault, project: refs.project }), Date.now());
     const frozen = payload();
     const assign = vi.fn(async () => { throw new Error("assignment service unavailable"); });

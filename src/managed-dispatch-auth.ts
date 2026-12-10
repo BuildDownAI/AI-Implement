@@ -128,7 +128,7 @@ export async function prepareManagedDispatch(
         workflowRepository: repository,
         workflowFile: req.workflowFile,
         issueModels: req.issueModels,
-        ...(abTest ? { abTest } : {}),
+        ...(abTest ? { abTests: [abTest] } : {}),
       },
       runtime.preparationDeps({ owner: req.owner, repo: req.repo, projectKey: req.projectKey }),
     );

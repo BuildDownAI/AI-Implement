@@ -898,17 +898,17 @@ it("rebases second-row indexes and bypasses mandatory project accounts only in i
       implementation: { agent: "claude" as const, provider: "anthropic" as const, accountProfileId: "claude-api", model: "first" },
     } } };
   const baseline = resolveStageAgentConfig(input);
-  const result = resolveStageAgentConfig({ ...input, abTestRow: "second" });
+  const result = resolveStageAgentConfig({ ...input, abTestRows: { implementation: "second" } });
   if (result.mode !== "configured" || baseline.mode !== "configured") throw new Error("expected configured");
   expect(result.stages.implementation.accountProfileId).toBe("openai-api");
   expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
   expect(result.stages.planning).toEqual(baseline.stages.planning);
   expect(result.stages.review).toEqual(baseline.stages.review);
-  const skipped = resolveStageAgentConfig({ ...input, abTestRow: "second", checkAccount: entry => entry.accountProfileId === "openai-api" ? "unsupported_combination" : null });
+  const skipped = resolveStageAgentConfig({ ...input, abTestRows: { implementation: "second" }, checkAccount: entry => entry.accountProfileId === "openai-api" ? "unsupported_combination" : null });
   if (skipped.mode !== "configured") throw new Error("expected configured");
   expect(skipped.selection.implementation).toEqual({ chosen: 2, skipped: [{ index: 1, accountProfileId: "openai-api", reason: "unsupported_combination" }] });
-  expect(resolveStageAgentConfig({ ...input, abTestRow: "first" })).toEqual(baseline);
-  expect(resolveStageAgentConfig({ ...input, abTestRow: undefined })).toEqual(baseline);
+  expect(resolveStageAgentConfig({ ...input, abTestRows: { implementation: "first" } })).toEqual(baseline);
+  expect(resolveStageAgentConfig({ ...input, abTestRows: undefined })).toEqual(baseline);
 });
 
 describe("stage-under-test resolution", () => {
@@ -928,14 +928,14 @@ describe("stage-under-test resolution", () => {
   it.each(["planning", "implementation"] as const)("applies row 2 and its indexes only to %s", stage => {
     const input = { orchestratorDefaults: secondAccounts(stage), accountProfiles, projectConfig: configWith(stage) };
     const baseline = resolveStageAgentConfig(input);
-    const result = resolveStageAgentConfig({ ...input, abTestRow: "second", abTestStage: stage });
+    const result = resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "second" } });
     if (result.mode !== "configured" || baseline.mode !== "configured") throw new Error("expected configured");
     expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
     const others = (["planning", "implementation"] as const).filter(s => s !== stage);
     for (const other of others) expect(result.stages[other]).toEqual(baseline.stages[other]);
     expect(result.stages.review).toEqual(baseline.stages.review);
-    expect(resolveStageAgentConfig({ ...input, abTestRow: "first" })).toEqual(baseline);
-    expect(resolveStageAgentConfig({ ...input, abTestRow: undefined })).toEqual(baseline);
+    expect(resolveStageAgentConfig({ ...input, abTestRows: { implementation: "first" } })).toEqual(baseline);
+    expect(resolveStageAgentConfig({ ...input, abTestRows: undefined })).toEqual(baseline);
   });
 
   it("applies a planning named fallback account only while planning is under test", () => {
@@ -951,6 +951,13 @@ describe("stage-under-test resolution", () => {
     if (notUnderTest.mode !== "configured") throw new Error("expected configured");
     expect(notUnderTest.accountEntries!.planning!.map(entry => entry.accountProfileId)).toEqual(["claude-api", "claude-subscription"]);
     expect(notUnderTest.fallbackModels).toEqual({});
+    for (const row of ["first", "second"] as const) {
+      const named = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig: project, accountProfiles, abTestRows: { planning: row, implementation: "first" } });
+      if (named.mode !== "configured") throw new Error("expected configured");
+      expect(named.accountEntries!.planning![1]).toMatchObject({ accountProfileId: "claude-bedrock", model: "named" });
+      expect(named.selection.planning?.chosen).toBe(row === "second" ? 1 : 0);
+      expect(named.stages.implementation).toEqual(notUnderTest.stages.implementation);
+    }
   });
 
   it("keeps planning's named fallback account when planning and implementation are both under test", () => {
