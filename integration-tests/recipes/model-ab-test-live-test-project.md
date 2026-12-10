@@ -37,11 +37,13 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
    `abTest`, then label the next issue. Planning dispatch starts about 1 minute
    after the label; implementation dispatch about 3 minutes after it (planning
    runs first).
-7. Read `get_issue_report_card` for each issue. Assert that rows are first,
-   second, first, second in label order; `runs[].abTest.stage` is the stage under
-   test; `runs[].invocations` shows the row 1 model for row first and the row 2
-   model for row second; other stages show their normal model. A run's model is
-   visible only after its first call, so read a running issue again after it ends.
+7. Read `get_issue_report_card` for each issue. Assert the row in label order:
+   with only planning under test, first, first, second, second; with only
+   implementation under test, first, second, first, second. `runs[].abTest.stage`
+   is the stage under test; `runs[].invocations` shows the row 1 model for row
+   first and the row 2 model for row second; other stages show their normal model.
+   A run's model is visible only after its first call, so read a running issue
+   again after it ends.
 8. Implementation only: start one more run of one issue with a request comment
    on its pull request using `gh`. Assert with `get_issue_report_card` that the
    new run has the same row and the same model. Skip this step for planning.
@@ -54,9 +56,9 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
 - The row is given at the planning dispatch. The planning run has `abTest` with
   `stage: "planning"`.
 - Each issue's implementation run has `abTest: null` and uses its normal model.
-- While planning is under test, assert that `set_project_stage` with
-  `abTest: true` for implementation is refused with status 400 and the text
-  "planning is already under test; a project can have only one stage under test".
+- With planning under test, a `set_project_stage` call that also sets
+  `abTest: true` on implementation is accepted; a project may have more than one
+  stage under test at once.
 - The `get_fleet_report` entry has `stage: "planning"`. The report compares
   implementation results by planning row: `jobs` counts the implementation jobs
   of the issues in each group; `stageJobs` counts planning jobs; token values

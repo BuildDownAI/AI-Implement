@@ -7540,23 +7540,23 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect(count("stage_agent_config_revisions")).toBe(revs);
   });
 
-  it.each([false, true])("refuses two stages under test on the merged single-stage path and accepts an atomic switch (configured=%s)", async (configured) => {
+  it.each([false, true])("accepts two stages under test on the merged single-stage path and keeps both toggles (configured=%s)", async (configured) => {
     const t = await seed();
     modules.agentConfigStore.setProjectConfigured("APP", configured);
     const deps = readyDeps();
     expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { implementation: { abTest: true } } }, deps)).status).toBe(200);
-    const revs = count("stage_agent_config_revisions");
     // The caller merges a planning-only patch with the stored implementation settings.
-    const refused = await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { planning: { abTest: true } } }, deps);
-    expect(refused.status).toBe(400);
-    expect(refused.json.error).toContain("implementation is already under test");
-    expect(count("stage_agent_config_revisions")).toBe(revs);
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { planning: { abTest: true } } }, deps)).status).toBe(200);
+    const stored = (await call("/api/mappings/APP/agent-config", "GET", t)).json.stages;
+    expect(stored.implementation.abTest).toBe(true);
+    expect(stored.planning.abTest).toBe(true);
+    // An atomic switch still turns a stage off.
     expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: {
       implementation: { abTest: false }, planning: { abTest: true },
     } }, deps)).status).toBe(200);
-    const stored = (await call("/api/mappings/APP/agent-config", "GET", t)).json.stages;
-    expect(stored.implementation.abTest).toBe(false);
-    expect(stored.planning.abTest).toBe(true);
+    const switched = (await call("/api/mappings/APP/agent-config", "GET", t)).json.stages;
+    expect(switched.implementation.abTest).toBe(false);
+    expect(switched.planning.abTest).toBe(true);
   });
 
   it("saves and resolves fallback models with field provenance", async () => {

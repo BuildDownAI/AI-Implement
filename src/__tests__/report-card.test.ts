@@ -1535,6 +1535,20 @@ describe("fleet A/B comparison", () => {
     for (const entry of entries) expect(entry.first).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1 });
   });
 
+  it("gives one A/B entry per stage when one project stores a planning row and an implementation row", () => {
+    const at = Date.now() - 10000;
+    for (const [dispatchId, phase, stage, row] of [
+      ["plan", "planning", "planning", "first"],
+      ["impl", "implementation", "implementation", "second"],
+    ] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, phase, issueId: "shared", dispatchedAt: at });
+      storeSnapshot(dispatchId, `${stage}-model`, false, { row, issueId: "shared", stage }, "openai", undefined, "two-stage-project");
+    }
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === "two-stage-project");
+    expect(entries).toHaveLength(2);
+    expect(new Set(entries.map(entry => entry.stage))).toEqual(new Set(["planning", "implementation"]));
+  });
+
   it("does not count a job whose stored project is unknown", () => {
     const at = Date.now() - 10000;
     insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });

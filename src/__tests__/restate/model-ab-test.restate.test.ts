@@ -185,4 +185,50 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
     expect(stored("impl-1").selection.implementation ?? { chosen: 0 }).toMatchObject({ chosen: 0 });
     expect(stored("impl-2").selection.implementation ?? { chosen: 0 }).toMatchObject({ chosen: 0 });
   });
+
+  it("gives each dispatch its own stage's row when planning and implementation are both under test", async () => {
+    const store = profiles;
+    getDb();
+    initMappingsTable();
+    initKeyBindingsTable();
+    for (const profileId of ["ab-p3", "ab-p4"]) {
+      store.saveAccountProfileRevision({ profileId, identity: profileId, revision: 1, agent: "claude", provider: "anthropic",
+        authMode: "anthropic-api-key", metadata: { credentialRef: `model-account:${profileId}` } });
+    }
+    const accounts = [
+      { accountProfileId: "ab-p3", model: "first-model" },
+      { accountProfileId: "ab-p4", model: "second-model" },
+    ];
+    store.setOrchestratorDefaults({ version: 1, mode: "configured", stages: {
+      planning: { invocationTimeoutMs: 60_000, accounts },
+      implementation: { invocationTimeoutMs: 60_000, accounts },
+      review: { invocationTimeoutMs: 60_000, accounts },
+    } });
+    const project = `both-${randomUUID()}`;
+    store.setProjectConfigured(project, true);
+    store.setProjectStageConfig(project, { version: 1, mode: "configured", stages: {
+      planning: { abTest: true }, implementation: { abTest: true },
+    } });
+
+    const planningRows: string[] = [];
+    const implementationRows: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const issueId = `issue-${i}`;
+      const plan = await dispatch(project, `both-plan-${i}`, "planning", issueId);
+      if (plan.kind !== "launch") throw new Error("expected managed planning launch");
+      expect(stored(`both-plan-${i}`).abTest).toMatchObject({ stage: "planning" });
+      planningRows.push(stored(`both-plan-${i}`).abTest.row);
+      // The same tracker issue must be released before its implementation dispatch can admit.
+      expect(releaseByDispatchId(`both-plan-${i}`, "finalized").status).toBe("released");
+      const impl = await dispatch(project, `both-impl-${i}`, "implementation", issueId);
+      if (impl.kind !== "launch") throw new Error("expected managed implementation launch");
+      expect(stored(`both-impl-${i}`).abTest).toMatchObject({ stage: "implementation" });
+      implementationRows.push(stored(`both-impl-${i}`).abTest.row);
+    }
+    // Each stage uses its own bit of the issue's shared mix.
+    expect(planningRows).toEqual(["first", "first", "second", "second"]);
+    expect(implementationRows).toEqual(["first", "second", "first", "second"]);
+    expect(stored("both-plan-2").selection.planning.chosen).toBe(1);
+    expect(stored("both-impl-1").selection.implementation.chosen).toBe(1);
+  });
 });

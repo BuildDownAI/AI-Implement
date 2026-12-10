@@ -4,6 +4,7 @@ import {
   describeInvocationLimit,
   StageAccountError,
   resolveStageAgentConfig,
+  stagesUnderTest,
   type AccountProfile,
   type StageAgentConfigurationV1,
 } from "../agent-config.js";
@@ -858,24 +859,21 @@ describe("project fallback account", () => {
   });
 });
 
-describe("one stage under test", () => {
+describe("stagesUnderTest", () => {
   const config = (stages: StageAgentConfigurationV1["stages"]): StageAgentConfigurationV1 => ({ version: 1, mode: "configured", stages });
 
-  it("names the stage already under test when two stages are true", async () => {
-    const { validateAbTestStage } = await import("../agent-config.js");
-    expect(() => validateAbTestStage(config({ implementation: { abTest: true }, planning: { abTest: true } }), config({ implementation: { abTest: true } })))
-      .toThrow("implementation is already under test");
-    expect(() => validateAbTestStage(config({ implementation: { abTest: true }, planning: { abTest: true } }), config({ planning: { abTest: true } })))
-      .toThrow("planning is already under test");
+  it("returns every enabled stage in AB_TEST_STAGE_NAMES order", () => {
+    expect(stagesUnderTest(config({ planning: { abTest: true }, implementation: { abTest: true } })))
+      .toEqual(["implementation", "planning"]);
+    expect(stagesUnderTest(config({ planning: { abTest: true } }))).toEqual(["planning"]);
+    expect(stagesUnderTest(config({ implementation: { abTest: true } }))).toEqual(["implementation"]);
   });
 
-  it("accepts one stage and an atomic switch", async () => {
-    const { validateAbTestStage } = await import("../agent-config.js");
-    expect(() => validateAbTestStage(config({ planning: { abTest: true }, implementation: { abTest: false } }))).not.toThrow();
-    expect(() => validateAbTestStage(
-      config({ planning: { abTest: true }, implementation: { abTest: false } }),
-      config({ implementation: { abTest: true } }),
-    )).not.toThrow();
+  it("returns no stages for absent, false or missing settings", () => {
+    expect(stagesUnderTest(undefined)).toEqual([]);
+    expect(stagesUnderTest(null)).toEqual([]);
+    expect(stagesUnderTest(config({}))).toEqual([]);
+    expect(stagesUnderTest(config({ implementation: { abTest: false }, planning: { abTest: false } }))).toEqual([]);
   });
 });
 
@@ -921,7 +919,7 @@ describe("stage-under-test resolution", () => {
   it.each(["planning", "implementation"] as const)("applies row 2 and its indexes only to %s", stage => {
     const input = { orchestratorDefaults: secondAccounts(stage), accountProfiles, projectConfig: configWith(stage) };
     const baseline = resolveStageAgentConfig(input);
-    const result = resolveStageAgentConfig({ ...input, abTestRow: "second" });
+    const result = resolveStageAgentConfig({ ...input, abTestRow: "second", abTestStage: stage });
     if (result.mode !== "configured" || baseline.mode !== "configured") throw new Error("expected configured");
     expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
     const others = (["planning", "implementation"] as const).filter(s => s !== stage);
@@ -944,5 +942,23 @@ describe("stage-under-test resolution", () => {
     if (notUnderTest.mode !== "configured") throw new Error("expected configured");
     expect(notUnderTest.accountEntries!.planning!.map(entry => entry.accountProfileId)).toEqual(["claude-api", "claude-subscription"]);
     expect(notUnderTest.fallbackModels).toEqual({});
+  });
+
+  it("keeps planning's named fallback account when planning and implementation are both under test", () => {
+    const defaults = structuredClone(orchestratorDefaults);
+    defaults.stages!.planning = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "claude-api", model: "first" },
+      { accountProfileId: "claude-subscription", model: "third" },
+    ] };
+    const project: StageAgentConfigurationV1 = { version: 1, mode: "configured", stages: {
+      implementation: { abTest: true },
+      planning: { abTest: true, fallbackAccountProfileId: "claude-bedrock", fallbackModel: "named" },
+    } };
+    // The readiness check names no stage and no row.
+    const result = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig: project, accountProfiles });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountEntries!.planning!.map(entry => entry.accountProfileId))
+      .toEqual(["claude-api", "claude-bedrock", "claude-subscription"]);
+    expect(result.accountEntries!.planning![1]).toMatchObject({ accountProfileId: "claude-bedrock", model: "named" });
   });
 });
