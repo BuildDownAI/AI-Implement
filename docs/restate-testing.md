@@ -413,7 +413,7 @@ millisecond; compare two values from one clock, or assert the structure of the j
    A longer limit is not a fix for a test that fails on a busy worker.
    A test waiting for a durable command must use the same condition as its assertion on that command, so an earlier command cannot match.
 
-6. **An assertion right after `restart()` does not read the admin `/query` API; it reads what the fake recorded, kept per run.** On 2026-12-10 a `/query` read right after `restart()` answered HTTP 500, although `restart()` had just had one successful query, and the cause is not known. The fakes are shared by every environment in a file, so record the id each call carries (for example its dispatch id) and check only the entries of this scenario. Example: `state.profileReleases` in the restart scenario of `kg-refresh-workflow-hold.restate.test.ts`. The hygiene test does not check this rule.
+6. **An assertion right after `restart()` does not read the admin `/query` API; it reads what the fake recorded, kept per run.** On 2026-12-10 a `/query` read right after `restart()` answered HTTP 500, although `restart()` had just had one successful query, and the cause is not known. The fakes are shared by every environment in a file, so record the id each call carries (for example its dispatch id) and check only the entries of this scenario. The hygiene test does not check this rule.
 
 `settle(ms)` is the only permitted wait, and only before a **negative** assertion ("nothing more happens"). A raw
 `setTimeout(` is allowed only inside a fake dependency that simulates a slow call, carrying a
