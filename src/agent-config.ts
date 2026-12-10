@@ -454,6 +454,20 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
   return { resolved, entries, check };
 }
 
+/** Inspect only this stage's second entry; unrelated stages may have unusable primaries. */
+export function resolveSecondRowAccount(input: ResolveStageAgentConfigInput, stage: AbTestStageName): StageAccount | null {
+  if (input.projectConfig?.mode !== "configured") return null;
+  const profileById = new Map(input.accountProfiles.map(profile => [profile.id, profile]));
+  const { entries, check } = stageAccountCandidates({ ...input, abTestRows: { [stage]: "second" } }, stage, profileById);
+  const first = entries[0];
+  const second = entries[1];
+  if (!second) return null;
+  const entry = { ...second, model: second.model.trim() ? second.model : first.model };
+  if (check(entry, 1)) return null;
+  if (entry.model === first.model && entry.provider === profileById.get(first.accountProfileId)?.provider) return null;
+  return entry;
+}
+
 export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): StageConfigResolution {
   if (input.projectConfig === null || input.projectConfig === undefined) return { mode: "legacy" };
   validateConfigShape(input.projectConfig, "projectConfig");

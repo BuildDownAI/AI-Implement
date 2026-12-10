@@ -65,7 +65,7 @@ let files: Record<string, string | null> | "throw";
 let secrets: Map<string, string | { region: string; accessKeyId: string; secretAccessKey: string }>;
 let secretReads: string[];
 
-function stage(profile: string, agent: "claude" | "codex", provider: "anthropic" | "openai") {
+function stage(profile: string, agent: "claude" | "codex", provider: "anthropic" | "openai" | "bedrock") {
   return { agent, provider, model: "m", accountProfileId: profile, invocationTimeoutMs: 60_000 };
 }
 
@@ -1241,6 +1241,21 @@ describe("A/B stage selection", () => {
     const frozen = payload("d1");
     ready(await prep.prepareAgentRun(request({ abTests: [] }), deps));
     expect(payload("d1")).toEqual(frozen);
+  });
+
+  it("uses both second rows when mandatory Bedrock primaries cannot run locally", async () => {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: { ...stage("brk", "claude", "bedrock"), fallbackAccountProfileId: "api", fallbackModel: "second", abTest: true },
+      review: { ...stage("brk", "claude", "bedrock"), fallbackAccountProfileId: "api", fallbackModel: "second", abTest: true },
+    } });
+    const abTests = (["implementation", "review"] as const).map(stage => ({ stage, row: "second" as const, issueId: stage }));
+    const result = ready(await prep.prepareAgentRun(request({ backend: "local-docker", abTests }), { ...deps, checkRunnerCapability: async () => true }));
+    for (const stage of ["implementation", "review"] as const) {
+      expect(result.snapshot.stages[stage]).toMatchObject({ accountProfileId: "api", model: "second" });
+      expect(result.selection[stage]?.chosen).toBe(1);
+    }
+    expect(payload("d1").abTests).toEqual(abTests);
   });
 
   it("writes neither record key for absent or fully overridden rows", async () => {

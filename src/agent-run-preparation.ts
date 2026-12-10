@@ -50,7 +50,7 @@ import {
   type StageName,
   type StageAccount,
 } from "./agent-config.js";
-import { getAccountProfile, isProjectConfigured, resolveCandidateProjectStageConfig, resolveProjectStageConfig } from "./agent-config-store.js";
+import { isProjectConfigured, resolveCandidateProjectStageConfig, resolveProjectSecondRowAccount, resolveProjectStageConfig } from "./agent-config-store.js";
 import type { ExecutionBackend } from "./runner-mode.js";
 import {
   MODEL_AUTH_AUDIENCE,
@@ -333,16 +333,9 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
       if (record.row !== "second" || candidate) continue;
       let usable = false;
       try {
-        const stage = record.stage;
-        const probe = resolveProjectStageConfig(request.projectKey, request.remainingJobMs, checkAccount, { ...Object.fromEntries(abTests.map(record => [record.stage, "first"])), [stage]: "second" });
-        if (probe.resolution.mode === "configured") {
-          const resolution = probe.resolution;
-          const chosen = resolution.stages[stage];
-          const first = resolution.accountEntries?.[stage]?.[0];
-          const profile = resolution.profiles[stage];
-          if (resolution.selection[stage]?.chosen === 1 && !reservesModelAccount(profile.authMode) && first && (chosen.model !== first.model || chosen.provider !== getAccountProfile(first.accountProfileId)?.provider)) {
-            usable = resolveModelCredential({ profileId: profile.id, revision: profile.revision, provider: profile.provider, authMode: profile.authMode }, deps.credentials).ok;
-          }
+        const entry = resolveProjectSecondRowAccount(request.projectKey, record.stage, request.remainingJobMs, checkAccount);
+        if (entry && !reservesModelAccount(entry.authMode)) {
+          usable = resolveModelCredential({ profileId: entry.accountProfileId, revision: entry.profileRevision, provider: entry.provider, authMode: entry.authMode }, deps.credentials).ok;
         }
       } catch (err) {
         if (isOperationalFault(err)) throw err;

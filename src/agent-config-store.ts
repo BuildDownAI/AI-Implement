@@ -20,6 +20,8 @@ import {
   inspectStageAccounts,
   type ResolveStageAgentConfigInput,
   resolveStageAgentConfig,
+  resolveSecondRowAccount,
+  type AbTestStageName,
   type AccountAuthMode,
   type AccountProfile,
   type ModelProvider,
@@ -626,6 +628,24 @@ export function setProjectConfigured(projectKey: string, configured: boolean, cr
       return configured;
     })
     .immediate();
+}
+
+/** Read a stage-local row-2 candidate from one consistent configuration view. */
+export function resolveProjectSecondRowAccount(
+  projectKey: string,
+  stage: AbTestStageName,
+  remainingJobMs?: number,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+) {
+  assertNonEmptyProjectKey(projectKey);
+  const db = getDb();
+  return db.transaction(() => resolveSecondRowAccount({
+    orchestratorDefaults: parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
+    projectConfig: parseConfig(latestConfigRow(db, "project", projectKey)),
+    accountProfiles: loadProfiles(db),
+    remainingJobMs,
+    checkAccount,
+  }, stage))();
 }
 
 /**
