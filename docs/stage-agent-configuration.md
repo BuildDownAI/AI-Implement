@@ -51,21 +51,19 @@ For the manual live procedure on TEST, see the [live A/B test recipe](../integra
 
 Project settings may store an optional boolean `abTest` on `implementation` and
 `planning` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null),
-`review`, and orchestrator defaults reject this field. A project may have only one
-stage under test: a save that leaves `abTest` true on both is refused, naming the
-stage already under test. Turning one off and the other on in the same save is
-accepted, so the operator can move the test atomically.
+`review`, and orchestrator defaults reject this field. A project may have `abTest`
+true on both stages at once.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Checking one stage disables the other's checkbox and names the stage
 under test until it is turned off.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed runs participate when the stored project toggle is true, the dispatch runs that
-stage, a tracker issue is found, no issue model override is set for that stage, and the
-runtime provides the ModelAbTest ingress client. A planning dispatch participates only
-when planning is under test; an implementation or review-fix dispatch participates only
-when implementation is under test. Every other dispatch gets no row and stores no A/B
+Managed dispatch asks ModelAbTest for the row of its own stage: a planning dispatch
+for `planning`, an implementation or review-fix dispatch for `implementation`. A
+dispatch participates when its own stage has `abTest: true`, a tracker issue is found,
+no issue model override is set for that stage, and the runtime provides the
+ModelAbTest ingress client. Every other dispatch gets no row and stores no A/B
 record.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.

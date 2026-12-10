@@ -620,6 +620,33 @@ describe("managed A/B assignment", () => {
     }
   });
 
+  it.each([
+    ["planning", "planning"],
+    ["implementation", "implementation"],
+    ["gap-fill", "implementation"],
+  ] as const)("with both stages under test, a %s dispatch asks for the %s row", async (kind, stage) => {
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: { abTest: true }, planning: { abTest: true },
+    } });
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    const dispatchId = `both-${kind}`;
+    await admit(dispatchId, kind, false, `tracker-${dispatchId}`);
+    launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
+    expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage);
+    expect(payload(dispatchId).abTest).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
+  });
+
+  it("with only implementation under test, a planning dispatch gets no row and stores no A/B record", async () => {
+    toggle();
+    const assign = vi.fn(async () => "second" as const);
+    runtime.assignModelAbTestRow = assign;
+    await admit("impl-only-planning", "planning", false, "tracker-planning");
+    launchOf(await adapter.prepareManagedDispatch(req({ dispatchId: "impl-only-planning" }), runtime));
+    expect(assign).not.toHaveBeenCalled();
+    expect(payload("impl-only-planning")).not.toHaveProperty("abTest");
+  });
+
   // Every (stage under test, dispatch kind that does not run it) pair, so no stage is named in the matrix.
   const NON_MATCHING = AB_TEST_STAGE_NAMES.flatMap(stage => ALL_DISPATCH_KINDS
     .filter(kind => !DISPATCH_KINDS[stage].includes(kind))
