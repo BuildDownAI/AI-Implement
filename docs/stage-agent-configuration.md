@@ -226,6 +226,8 @@ child environment to the model's real size:
 | OpenRouter model | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` |
 |---|---|
 | `deepseek/deepseek-v4.1-flash-1017` | `1000000` |
+| `moonshotai/kimi-k3.1-pro` | `1000000` |
+| `z-ai/glm-5.4` | `1000000` |
 
 The map is `OPENROUTER_CONTEXT_WINDOWS` in that file. The override applies only
 when the selected provider is `openrouter` **and** the selected model is in the
@@ -254,9 +256,14 @@ To add a model, add one entry to `OPENROUTER_CONTEXT_WINDOWS` keyed by the exact
 OpenRouter name the run sends, with the size the model's publisher lists. Repeat
 the loopback check against the pinned Claude Code version to confirm the value
 appears in the result event, and never set a value above the model's real size:
-OpenRouter refuses a request that exceeds it. OpenRouter lists 1,048,576 tokens
-for `deepseek/deepseek-v4.1-flash-1017`; the map uses the round `1000000`, which
-the proof above verified.
+OpenRouter refuses a request that exceeds it. OpenRouter's model list
+(`https://openrouter.ai/api/v1/models`, read 2026-12-10) gives a context length
+of 1,048,576 tokens for `deepseek/deepseek-v4.1-flash-1017`,
+`moonshotai/kimi-k3.1-pro` and `z-ai/glm-5.4`; the map uses the round `1000000`
+for each. The loopback result event reports the value the child environment set,
+not the model's own size, so the single proof of `1000000` above covers every
+model mapped to that value. The rounded `1000000` stays below each model's
+listed 1,048,576, so OpenRouter never receives a request above the real window.
 
 ### Codex sticky routing for OpenRouter
 

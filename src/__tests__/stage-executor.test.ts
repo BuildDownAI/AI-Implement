@@ -704,9 +704,11 @@ describe("static attribution validation", () => {
       expect(priced.telemetry?.costUsd).toBe(0.25);
     });
 
-    // The DeepSeek model OpenRouter serves with a 1,048,576-token window; Claude Code assumes 200,000
-    // for a model it does not know, so the executor supplies the size it was given.
+    // OpenRouter lists 1,048,576 tokens for each mapped model (api/v1/models, read 2026-12-10);
+    // Claude Code assumes 200,000 for a model it does not know, so the executor supplies the round
+    // 1,000,000 size.
     const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
+    const MAPPED_MODELS = [DEEPSEEK, "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4"];
     const selectedEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-selected-key-0000" };
     const withModel = (snap: ResolvedAgentSnapshotV1, model: string): ResolvedAgentSnapshotV1 => ({
       ...snap,
@@ -725,9 +727,9 @@ describe("static attribution validation", () => {
       return { env: options.env, model: params.model, attributionModel: result.attribution?.model };
     }
 
-    it("gives Claude Code the DeepSeek model's 1M context on OpenRouter with a started meter", async () => {
+    it.each(MAPPED_MODELS)("gives Claude Code %s its 1M context on OpenRouter with a started meter", async (mappedModel) => {
       const { env, model, attributionModel } = await claudeChild(
-        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), DEEPSEEK),
+        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), mappedModel),
         async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.3" }]),
       );
       expect(env).toEqual({
@@ -738,18 +740,18 @@ describe("static attribution validation", () => {
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000",
       });
       // The model name is the key for attribution, prices and the A/B test: it must not change.
-      expect(model).toBe(DEEPSEEK);
-      expect(attributionModel).toBe(DEEPSEEK);
+      expect(model).toBe(mappedModel);
+      expect(attributionModel).toBe(mappedModel);
     });
 
-    it("keeps the DeepSeek 1M context when the meter cannot start", async () => {
+    it.each(MAPPED_MODELS)("keeps %s's 1M context when the meter cannot start", async (mappedModel) => {
       vi.spyOn(console, "warn").mockImplementation(() => {});
       const { env, model } = await claudeChild(
-        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), DEEPSEEK),
+        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), mappedModel),
         async () => { throw new Error("meter unavailable"); },
       );
       expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000" });
-      expect(model).toBe(DEEPSEEK);
+      expect(model).toBe(mappedModel);
     });
 
     it("sets no context override for an OpenRouter model outside the map", async () => {

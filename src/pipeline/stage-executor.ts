@@ -47,6 +47,8 @@ function claudeMeterBaseUrl(meterBaseUrl: string): string {
  */
 const OPENROUTER_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
   "deepseek/deepseek-v4.1-flash-1017": 1_000_000,
+  "moonshotai/kimi-k3.1-pro": 1_000_000,
+  "z-ai/glm-5.4": 1_000_000,
 };
 
 /** The context-size override for the selected OpenRouter model, or `undefined` for any other model or provider. */
