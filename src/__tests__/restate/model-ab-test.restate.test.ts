@@ -262,6 +262,13 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
       expect(implRecords).toHaveLength(2);
       expect(implRecords[0]).toMatchObject({ stage: "implementation", issueId });
       expect(implRecords[1]).toMatchObject({ stage: "review", issueId });
+      // Each stage's model follows its own assigned row, so a review on row 1 uses the
+      // row-1 model. Mix uniqueness alone does not prove that.
+      const modelForRow = (row: "first" | "second") => row === "first" ? "first-model" : "second-model";
+      expect(plan.snapshot.stages.planning.model).toBe(modelForRow(planRecords[0].row));
+      expect(impl.snapshot.stages.implementation.model).toBe(modelForRow(implRecords[0].row));
+      expect(impl.snapshot.stages.review.model).toBe(modelForRow(implRecords[1].row));
+      expect(stored(`all3-impl-${i}`).selection.review.chosen).toBe(implRecords[1].row === "first" ? 0 : 1);
       mixes.push([planRecords[0].row, implRecords[0].row, implRecords[1].row].join("/"));
     }
     // Every issue's mix is one bit per stage, and eight issues cover all eight mixes.
