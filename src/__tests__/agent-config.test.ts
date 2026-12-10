@@ -711,15 +711,15 @@ describe("A/B test stored toggle", () => {
   it.each([null, "true", 1, {}, []])("rejects nonboolean %s", (value) => {
     expect(() => resolve({ abTest: value })).toThrow("must be a boolean");
   });
-  it("accepts project planning presence and rejects review", () => {
+  it("accepts project planning and review presence", () => {
     expect(() => resolveStageAgentConfig({
       orchestratorDefaults, accountProfiles,
       projectConfig: { version: 1, mode: "configured", stages: { planning: { abTest: false } } },
     })).not.toThrow();
     expect(() => resolveStageAgentConfig({
       orchestratorDefaults, accountProfiles,
-      projectConfig: { version: 1, mode: "configured", stages: { review: { abTest: false } } },
-    })).toThrow("only supported");
+      projectConfig: { version: 1, mode: "configured", stages: { review: { abTest: true } } },
+    })).not.toThrow();
   });
   it.each(["planning", "implementation", "review"] as const)("rejects defaults %s presence", (stage) => {
     expect(() => resolveStageAgentConfig({
@@ -793,6 +793,15 @@ describe("project fallback account", () => {
     });
   });
 
+  it("accepts review fallback settings and rejects a missing model", () => {
+    const resolveReview = (patch: Record<string, unknown>) => resolveStageAgentConfig({
+      orchestratorDefaults: defaults, accountProfiles, requireFallbackAccount: true,
+      projectConfig: configuredProject({ review: patch }),
+    });
+    expect(() => resolveReview({ fallbackAccountProfileId: "claude-api", fallbackModel: "m" })).not.toThrow();
+    expect(() => resolveReview({ fallbackAccountProfileId: "claude-api" })).toThrow();
+  });
+
   it("keeps the model fallback when no fallback account is set", () => {
     const withModel = structuredClone(defaults);
     withModel.stages!.implementation!.fallbackModel = "model-fallback";
@@ -822,7 +831,7 @@ describe("project fallback account", () => {
 
   it.each([
     { name: "orchestrator defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, implementation: { ...defaults.stages!.implementation!, fallbackAccountProfileId: "claude-api" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
-    { name: "review stage", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ review: { fallbackAccountProfileId: "claude-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "review defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, review: { ...defaults.stages!.review!, fallbackAccountProfileId: "claude-api", fallbackModel: "m" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
     { name: "missing fallback model", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "claude-api" }), accountProfiles, requireFallbackAccount: true }) },
     { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
     { name: "inherited entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },

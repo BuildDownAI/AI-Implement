@@ -505,6 +505,7 @@ describe("managed A/B assignment", () => {
   const DISPATCH_KINDS: Record<AbTestStageName, DispatchAdmissionKind[]> = {
     implementation: ["implementation", "gap-fill"],
     planning: ["planning"],
+    review: [],
   };
   const ALL_DISPATCH_KINDS: DispatchAdmissionKind[] = ["planning", "implementation", "gap-fill"];
 
@@ -633,7 +634,7 @@ describe("managed A/B assignment", () => {
     const dispatchId = `both-${kind}`;
     await admit(dispatchId, kind, false, `tracker-${dispatchId}`);
     launchOf(await adapter.prepareManagedDispatch(req({ dispatchId }), runtime));
-    expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage, [...AB_TEST_STAGE_NAMES]);
+    expect(assign).toHaveBeenCalledWith("AII", `tracker-${dispatchId}`, stage, ["implementation", "planning"]);
     expect(payload(dispatchId).abTest).toMatchObject({ stage, row: "second", issueId: `tracker-${dispatchId}` });
   });
 

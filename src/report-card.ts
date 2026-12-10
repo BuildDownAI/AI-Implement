@@ -4,6 +4,7 @@ import { cut, toInvocation } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
+import type { AbTestStageName } from "./agent-config.js";
 
 // ---- Types ----
 
@@ -92,7 +93,7 @@ export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" 
 }
 
 export interface FleetReport {
-  abTest: Array<{ projectKey: string; stage: "planning" | "implementation"; first: AbTestGroup; second: AbTestGroup }>;
+  abTest: Array<{ projectKey: string; stage: AbTestStageName; first: AbTestGroup; second: AbTestGroup }>;
   byRepo: RepoAggregate[];
   byModel: ModelAggregate[];
   oneShotPct: number | null;
@@ -752,7 +753,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     return entry;
   });
 
-  const projects = new Map<string, { projectKey: string; stage: "planning" | "implementation"; rows: Record<"first" | "second", Array<{
+  const projects = new Map<string, { projectKey: string; stage: AbTestStageName; rows: Record<"first" | "second", Array<{
     job: FleetDispatchRow; issueId: string; chosen: number; reason?: string; selection: { provider: string; model: string } | null;
   }>> }>();
   const callsByDispatch = new Map<string, typeof calls>();
@@ -811,14 +812,14 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       // project, dispatched no earlier than the issue's first plan for this entry,
       // and never a row that failed before it started.
       const planStarts = planStartsByProject.get(projectKey);
-      const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job => {
+      const jobs = stage === "planning" ? dispatches.filter(job => {
         if (job.phase === "planning" || job.status === "dispatch-failed") return false;
         if (storedProjectKey(job) !== projectKey) return false;
         const issueId = issueIdForJob(job);
         const start = planStarts?.get(issueId);
         return start !== undefined && eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo) &&
           job.dispatched_at >= start;
-      });
+      }) : stageJobs;
       const completed = stageJobs.filter(job => job.completed_at !== null);
       const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
       const ids = new Set(stageJobs.map(job => job.dispatch_id));

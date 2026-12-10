@@ -1127,7 +1127,7 @@ describe("explicit A/B rows", () => {
 });
 
 describe("A/B stage selection", () => {
-  function configureStage(stage: "planning" | "implementation", accounts = [
+  function configureStage(stage: "planning" | "implementation" | "review", accounts = [
     { accountProfileId: "api", model: "first" },
     { accountProfileId: "brk", model: "second" },
     { accountProfileId: "sub2", model: "third" },
