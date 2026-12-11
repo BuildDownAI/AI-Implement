@@ -426,6 +426,7 @@ describe("postRunnerResult", () => {
           authMode: "openai-api-key" as const, limit: null, outcome: "success" as const,
           usage: { availability: "complete" as const, tokensIn: 10, tokensOut: 5, costUsd: 0.01, costStatus: "reported" as const },
         }, attempts: 1, cacheReadTokens: null, cacheCreationTokens: null,
+        details: { kind: "implement", turns: 2, durationMs: 15, requestUsage: [[10, 0, 0, 5]] as Array<[number, number, number, number]> },
       }];
       await postRunnerResult({ ...base(), phase, invocations, fetchImpl: endpoint.fetch, sleepImpl });
       expect(endpoint.calls).toHaveLength(4);

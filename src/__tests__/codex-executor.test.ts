@@ -2826,3 +2826,15 @@ describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNE
     }
   }, 120_000);
 });
+
+describe("attempt request usage merging", () => {
+  it("joins ordered rows and preserves usage-less siblings, but poisons missing usage rows", () => {
+    const executor = new CodexExecutor("/tmp", { auth: {} as ModelAuthClient, profileId: "p" });
+    const merge = (executor as unknown as { mergeTelemetry(a: unknown, b: unknown, start: number): import("../pipeline/types.js").RunTelemetry }).mergeTelemetry.bind(executor);
+    const first = { outcome: "success", numTurns: null, durationMs: 1, costUsd: null, tokensIn: 3, tokensOut: 3, requestUsage: [[1, 0, 0, 1], [2, 0, 0, 2]] };
+    const second = { ...first, requestUsage: [[3, 0, 0, 3], [4, 0, 0, 4]] };
+    expect(merge(first, second, 0).requestUsage).toEqual([...first.requestUsage, ...second.requestUsage]);
+    expect(merge(first, { ...second, requestUsage: undefined }, 0).requestUsage).toBeNull();
+    expect(merge(first, { ...second, tokensIn: null, tokensOut: null, requestUsage: undefined }, 0).requestUsage).toEqual(first.requestUsage);
+  });
+});

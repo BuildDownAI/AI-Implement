@@ -336,7 +336,7 @@ function onlyKeys(v: Record<string, unknown>, allowed: string[]): boolean {
   return Object.keys(v).every((k) => allowed.includes(k));
 }
 
-function attrId(v: unknown): v is string {
+export function attrId(v: unknown): v is string {
   return typeof v === "string" && ATTRIBUTION_ID_RE.test(v) && !ATTRIBUTION_SECRET_RE.test(v);
 }
 
@@ -579,6 +579,10 @@ export interface RunTelemetry {
   /** Total input tokens, including prompt-cache creation and cache reads. */
   tokensIn: number | null;
   tokensOut: number | null;
+  /** One row for each model request of this invocation, in order:
+   * [inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens].
+   * inputTokens includes cached tokens, as tokensIn does. Absent/null: the harness gave no rows. */
+  requestUsage?: Array<[number, number, number, number]> | null;
   cacheReadTokens?: number | null;
   cacheCreationTokens?: number | null;
   /** Compact per-call tool trace ("ToolName input-summary"), capped; last entry may be a truncation marker. */
@@ -646,6 +650,7 @@ export interface InvokeParams {
    * `stage` label above. No built-in executor reads it yet; absent = legacy behavior.
    */
   agentStage?: StageName;
+  callKind?: string;
   /**
    * Elapsed-time limit for this one invocation, from the resolved snapshot (AII-944).
    * Separate from native Claude `maxTurns`; turns are never translated into time.

@@ -893,6 +893,38 @@ describe("runAutonomous", () => {
     expect(vi.mocked(executor.invoke).mock.calls[0][0].model).toBe(DEFAULT_MODEL);
   });
 
+  it.each([true, undefined])("propagates envelope callDetails to the managed legacy executor (callDetails=%s)", async (callDetails) => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig({
+      v: 1,
+      issue: { id: "issue-abc", identifier: "AII-1", title: "Test issue", description: "Issue description" },
+      ...(callDetails ? { callDetails } : {}),
+    }));
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: ctx.data.model!, agentStage: "review", callKind: "in-loop-review" });
+        return {};
+      }),
+    });
+    const executor = makeExecutor({ telemetry: {
+      outcome: "success", tokensIn: 10, tokensOut: 4, cacheReadTokens: 2, cacheCreationTokens: 1,
+      numTurns: 3, durationMs: 12.6, costUsd: null,
+      requestUsage: [[10, 2, 1, 4]],
+    } });
+    try {
+      await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: executor });
+      expect(executor.invoke).toHaveBeenCalledOnce();
+      expect(collectedInvocations()).toHaveLength(1);
+      const record = collectedInvocations()[0];
+      if (callDetails) {
+        expect(record.details).toEqual({ kind: "in-loop-review", turns: 3, durationMs: 13, requestUsage: [[10, 2, 1, 4]] });
+      } else {
+        expect(Object.keys(record).sort()).toEqual(["attempts", "attribution", "cacheCreationTokens", "cacheReadTokens"]);
+      }
+    } finally {
+      resetJobAccounting();
+    }
+  });
+
   it("records each legacy model call and reports it on the result callback", async () => {
     vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
     vi.stubEnv("RUN_TOKEN", "run-token");
@@ -4491,6 +4523,7 @@ describe("runAutonomousLocally", () => {
 
     expect(injected.invoke).toHaveBeenCalledOnce();
     expect(collectedInvocations()).toHaveLength(1);
+    expect(Object.keys(collectedInvocations()[0]).sort()).toEqual(["attempts", "attribution", "cacheCreationTokens", "cacheReadTokens"]);
     expect(collectedInvocations()[0].attribution).toMatchObject({
       snapshotId: "legacy",
       profileId: null,

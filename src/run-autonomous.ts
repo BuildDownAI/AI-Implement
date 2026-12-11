@@ -459,6 +459,7 @@ function writeShellEnvFile(dest: string, before: Record<string, string | undefin
 }
 
 export interface ResolvedRunnerInputs {
+  callDetails?: boolean;
   modelPrices?: RunModelPrices;
   issueId: string;
   issueIdentifier: string;
@@ -708,6 +709,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
   if (!githubToken) throw new Error("Missing required env var: GITHUB_TOKEN");
   const prNumber = cfg.prNumber ?? "";
   return {
+    callDetails: cfg.callDetails,
     issueId: cfg.issue.id,
     issueIdentifier: cfg.issue.identifier,
     issueTitle: cfg.issue.title,
@@ -859,6 +861,7 @@ export class ConfiguredRunError extends Error {
 export { MODEL_AUTH_ENV };
 
 export interface ConfiguredRunOptions {
+  callDetails?: boolean;
   modelFallbacks?: StageExecutorOptions["fallbackModels"];
   accountFallbacks?: StageExecutorOptions["accountFallbacks"];
   /** Local runs: the resolved snapshot. Managed runs read it from the envelope. */
@@ -1123,12 +1126,14 @@ export async function prepareConfiguredRun(input: {
       onDiagnostic: (d) => console.log(`[model-auth] ${JSON.stringify(d)}`),
     });
   }
+  const callDetails = options.callDetails ?? (env.AI_IMPLEMENT_RUN_CONFIG
+    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).callDetails : undefined);
   const modelFallbacks = options.modelFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
     ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).modelFallbacks
     : undefined);
   const accountFallbacks = options.accountFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
     ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).accountFallbacks : undefined);
-  return buildConfiguredRun(snapshot, client, { ...options, modelFallbacks, accountFallbacks }, syntheticProvider, implementationFullAccess);
+  return buildConfiguredRun(snapshot, client, { ...options, callDetails, modelFallbacks, accountFallbacks }, syntheticProvider, implementationFullAccess);
 }
 
 function buildConfiguredRun(
@@ -1185,6 +1190,7 @@ function buildConfiguredRun(
         },
         snapshot,
         openrouterSessionId,
+        callDetails: options.callDetails,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
         auth,
@@ -1305,6 +1311,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     reviewFix,
     agentConfig,
     modelPrices,
+    callDetails,
   } = resolveRunnerInputs(process.env);
   // An opted-in run is validated here, before the branch, planning fetch, hooks, clone or any model work.
   // Injection (opts.llmExecutor) never bypasses this; absent a snapshot the run is exactly the legacy one.
@@ -1383,7 +1390,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel, activityReporting: activityReportingConfig })
     : createLegacyRecordingExecutor(
         opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig),
-        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(provider) },
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(provider), callDetails },
       );
   const orchestratorUrl = process.env.ORCHESTRATOR_URL;
   const nonce = process.env.MACHINE_NONCE ?? "";
