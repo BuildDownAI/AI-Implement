@@ -29,6 +29,11 @@ beforeEach(async () => {
       review_escape INTEGER NOT NULL DEFAULT 0,
       captured_at INTEGER NOT NULL,
       capture_rule INTEGER,
+      merge_commit_sha TEXT,
+      head_sha TEXT,
+      additions INTEGER,
+      deletions INTEGER,
+      changed_files INTEGER,
       PRIMARY KEY (repo, pr_number)
     )
   `);
@@ -117,9 +122,62 @@ function insertSubStep(
     .run(jobId, stepId, stepType, JSON.stringify(outputs));
 }
 
+describe("sizeClass", () => {
+  it.each([
+    [45, 45, 4, "small"],
+    [45, 46, 4, "medium"],
+    [45, 45, 5, "medium"],
+    [130, 130, 8, "medium"],
+    [130, 131, 1, "large"],
+    [5, 5, 9, "large"],
+    [null, 5, 1, null],
+    [5, null, 1, null],
+    [5, 5, null, null],
+  ] as const)("classifies additions=%s deletions=%s files=%s as %s", (additions, deletions, files, expected) => {
+    expect(rc.sizeClass(additions, deletions, files)).toBe(expected);
+  });
+});
+
 // ---- getIssueReportCard tests ----
 
 describe("getIssueReportCard", () => {
+  describe("merge metadata", () => {
+    it("returns explicit null without a capture or the lazy-created table", () => {
+      insertDispatch({ issueIdentifier: "AII-MERGE" });
+      expect(rc.getIssueReportCard("AII-MERGE")!.merge).toBeNull();
+      dedup.getDb().exec("DROP TABLE pr_merge_capture");
+      expect(rc.getIssueReportCard("AII-MERGE")!.merge).toBeNull();
+    });
+
+    it("retains a legacy capture with all five nullable columns null", () => {
+      insertDispatch({ issueIdentifier: "AII-MERGE" });
+      dedup.getDb().prepare(`INSERT INTO pr_merge_capture
+        (repo, pr_number, issue_id, merged_at, captured_at) VALUES ('org/r', 1, 'issue-default', 100, 100)`
+      ).run();
+      expect(rc.getIssueReportCard("AII-MERGE")!.merge).toEqual({
+        prNumber: 1, mergeCommitSha: null, headSha: null,
+        additions: null, deletions: null, changedFiles: null, size: null,
+      });
+    });
+
+    it("uses the newest own capture even when unmeasured and inserted before older captures", () => {
+      insertDispatch({ issueIdentifier: "AII-MERGE", issueId: "own" });
+      const insert = dedup.getDb().prepare(`INSERT INTO pr_merge_capture
+        (repo, pr_number, issue_id, merged_at, captured_at, capture_rule, approval_ts,
+         merge_commit_sha, head_sha, additions, deletions, changed_files)
+        VALUES ('org/r', ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?)`);
+      insert.run(2009, "own", 300, null, null, "82962468merge", "head-sha", 200, 52, 15);
+      insert.run(2008, "own", 200, 2, 150, "older-merge", "older-head", 10, 10, 1);
+      insert.run(2010, "other", 400, 2, 350, "other-merge", "other-head", 1, 1, 1);
+      const card = rc.getIssueReportCard("AII-MERGE")!;
+      expect(card.merge).toEqual({
+        prNumber: 2009, mergeCommitSha: "82962468merge", headSha: "head-sha",
+        additions: 200, deletions: 52, changedFiles: 15, size: "large",
+      });
+      expect(card.escape).toEqual({ commitsHuman: 0, commitsBot: 0, findings: {}, reviewEscape: false });
+    });
+  });
+
   describe("post-push review result", () => {
     it("projects the parent result separately from feedback-loop stats and child costs", () => {
       const job = insertDispatch({ issueIdentifier: "AII-PPR" });

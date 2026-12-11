@@ -39,6 +39,15 @@ export interface IssueReportCard {
   approved: boolean;
   planned: boolean;
   merged: boolean;
+  merge: {
+    prNumber: number;
+    mergeCommitSha: string | null;
+    headSha: string | null;
+    additions: number | null;
+    deletions: number | null;
+    changedFiles: number | null;
+    size: "small" | "medium" | "large" | null;
+  } | null;
   escape: {
     commitsHuman: number;
     commitsBot: number;
@@ -382,6 +391,19 @@ export function restateRefForJob(dispatchId: string | null, phase: string): RunE
   return { service: phase === "planning" ? "PlanningRun" : "ReviewFixAttempt", key: dispatchId };
 }
 
+/** Fixed size boundaries derived from 245 merged AII pull requests. */
+export function sizeClass(
+  additions: number | null,
+  deletions: number | null,
+  changedFiles: number | null,
+): "small" | "medium" | "large" | null {
+  if (additions === null || deletions === null || changedFiles === null) return null;
+  const lines = additions + deletions;
+  if (lines <= 90 && changedFiles <= 4) return "small";
+  if (lines > 260 || changedFiles > 8) return "large";
+  return "medium";
+}
+
 // ---- getIssueReportCard ----
 
 export function getIssueReportCard(identifier: string, prices: readonly ModelPriceRates[] = []): IssueReportCard | null {
@@ -445,9 +467,38 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     .get(identifier);
   const merged = mergedRow !== undefined;
 
+  // Merge metadata includes unmeasured captures, independently of escape eligibility.
+  let merge: IssueReportCard["merge"] = null;
+  const issueId = dispatches[0]?.issue_id ?? null;
+  if (issueId) {
+    try {
+      const row = db.prepare(`
+        SELECT pr_number, merge_commit_sha, head_sha, additions, deletions, changed_files
+        FROM pr_merge_capture WHERE issue_id = ? ORDER BY merged_at DESC LIMIT 1
+      `).get(issueId) as {
+        pr_number: number;
+        merge_commit_sha: string | null;
+        head_sha: string | null;
+        additions: number | null;
+        deletions: number | null;
+        changed_files: number | null;
+      } | undefined;
+      if (row) {
+        merge = {
+          prNumber: row.pr_number,
+          mergeCommitSha: row.merge_commit_sha,
+          headSha: row.head_sha,
+          additions: row.additions,
+          deletions: row.deletions,
+          changedFiles: row.changed_files,
+          size: sizeClass(row.additions, row.deletions, row.changed_files),
+        };
+      }
+    } catch { /* pr_merge_capture is lazily initialised and may be absent. */ }
+  }
+
   // pr_merge_capture is lazily initialised; return null escape if table absent
   let escape: IssueReportCard["escape"] = null;
-  const issueId = dispatches[0]?.issue_id ?? null;
   if (issueId) {
     try {
       const captureRow = db
@@ -522,6 +573,7 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     approved,
     planned,
     merged,
+    merge,
     escape,
     gapfillRounds,
     reviewFixRounds,
