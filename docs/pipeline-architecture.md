@@ -478,6 +478,29 @@ rows in the call record's `details`, then removes rows from returned or thrown
 telemetry so step outputs do not retain them. Turns comes from Claude Code only;
 the request count is the number of rows, not turns.
 
+### Call kinds
+
+Each call site sets `callKind`, which the stage executor copies into the call
+record's `details.kind`. A value that does not satisfy the `attrId` rule (letters,
+digits and `_ . : / @ -`, at most 128 characters) is stored as `null`; the call
+is still kept.
+
+| Call site | Condition | `callKind` |
+| -- | -- | -- |
+| configured planning | always | `plan` |
+| implement step | always (first pass, fix pass, retry) | `implement` |
+| in-loop review step | always (also a retry) | `in-loop-review` |
+| feedback-loop post-mortem | always | `post-mortem` |
+| post-push reviewer | `context.data.reviewOnly` is not set | `post-push:<reviewer id>` |
+| post-push reviewer | `context.data.reviewOnly` is set (roll-up review) | `roll-up:<reviewer id>` |
+| post-push fix pass | always (also the retry after an account fallback) | `post-push-fix` |
+| a caller that sets no `callKind` | | the record has `kind: null` |
+
+`<reviewer id>` is the selected reviewer's `selection.id`, for example
+`post-push:gap-analysis`, `post-push:code-review` or
+`roll-up:integration-review`. A branch-advisory reviewer uses its id the same
+way.
+
 The runner accepts at most 2,000 rows per call and 20,000 recorded rows per run.
 Input and output totals must exist and match the corresponding column sums;
 cache read and write totals must match when available. A rejected list becomes

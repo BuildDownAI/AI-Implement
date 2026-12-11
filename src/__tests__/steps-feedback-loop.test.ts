@@ -1682,6 +1682,7 @@ describe("feedbackLoopStep — configured stage reports (AII-964)", () => {
     expect(outputs.terminationReason).toBe("max_turns");
     const call = vi.mocked(invoke).mock.calls[0][0];
     expect(call.agentStage).toBe("review");
+    expect(call.callKind).toBe("post-mortem");
     expect(call.stage).toBe("feedback-loop/post-mortem-1");
     expect(call.expectsStructuredOutput).toBe(false);
     expect(call.tools).toEqual(["Read", "Glob", "Grep"]);
@@ -1710,6 +1711,7 @@ describe("feedbackLoopStep — configured stage reports (AII-964)", () => {
     await feedbackLoopStep.run(makeContext({}, executor), { ...baseInputs, maxTurns: 40 }, reporter);
 
     expect(vi.mocked(executor.invoke).mock.calls[0][0].agentStage).toBe("review");
+    expect(vi.mocked(executor.invoke).mock.calls[0][0].callKind).toBe("post-mortem");
     expect(steps.find((s) => s.id === "post-mortem.1")!.inputs).toEqual({ iteration: 1, maxTurns: 40 });
   });
 });

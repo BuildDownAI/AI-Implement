@@ -308,6 +308,7 @@ async function runPostMortem(
       ...READ_ONLY_TOOL_PARAMS,
       stage: `feedback-loop/post-mortem-${params.iteration}`,
       agentStage: "review",
+      callKind: "post-mortem",
       expectsStructuredOutput: false,
       cycle: params.iteration,
     });

@@ -1820,6 +1820,7 @@ async function runSelectedInternalReviewers(params: {
       jsonSchema: definition.outputSchema,
       stage,
       agentStage: "review",
+      callKind: `${params.context.data.reviewOnly ? "roll-up" : "post-push"}:${selection.id}`,
       expectsStructuredOutput: true,
     });
     let reviewResult: LLMResult;
@@ -2806,6 +2807,7 @@ ${externalFindingsFixBlock}
         maxTurns: FIX_MAX_TURNS,
         stage: `post-push-review/fix-${iteration}`,
         agentStage: "implementation",
+        callKind: "post-push-fix",
         expectsStructuredOutput: false,
       });
       let fixResult = await invokeFix();

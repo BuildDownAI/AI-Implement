@@ -132,6 +132,7 @@ export const reviewStep: StepModule<ReviewInputs, ReviewOutputs> = {
       jsonSchema: REVIEW_VERDICT_JSON_SCHEMA,
       stage: "review",
       agentStage: "review",
+      callKind: "in-loop-review",
       expectsStructuredOutput: true,
       retry: retryPolicy ? { policy: retryPolicy, toolUseIsSafe: true } : undefined,
       cycle: iteration,
