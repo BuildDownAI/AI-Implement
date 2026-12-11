@@ -64,6 +64,32 @@ export interface FailureRecord {
 
 export const EVIDENCE_TAIL_BYTES = 8 * 1024;
 
+/**
+ * A model call whose saved settings could not be applied. Shared by `stage-executor.ts` and
+ * `codex-executor.ts` (which cannot import the former: that import is a cycle).
+ *
+ * Both parts are required. Planning reports only the `code` property (`describeConfiguredFailure`);
+ * implementation and review take the code from the attached `failure` record (`classifyThrown`),
+ * which classifies an error as `UNKNOWN` when the record is absent.
+ */
+export function modelSettingsNotApplied(
+  stage: string,
+  message: string,
+): Error & { code: "MODEL_SETTINGS_NOT_APPLIED"; failure: FailureRecord } {
+  return Object.assign(new Error(message), {
+    code: "MODEL_SETTINGS_NOT_APPLIED" as const,
+    failure: {
+      category: "config",
+      code: "MODEL_SETTINGS_NOT_APPLIED",
+      stage,
+      attempt: 1,
+      retryable: false,
+      message,
+      evidence: { truncated: false },
+    } satisfies FailureRecord,
+  });
+}
+
 /** The closed set `RunTelemetry["outcome"]` accepts — mirrored here so `isFailureRecord` can
  *  validate `evidence.llmOutcome` against the real union instead of merely `typeof === "string"`,
  *  which would let a runner-callback body persist an arbitrary string into `failure_json`.

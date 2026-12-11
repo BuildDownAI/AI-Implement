@@ -1,4 +1,5 @@
-import type { FailureRecord } from "./failure-classification.js";
+import { modelSettingsNotApplied, type FailureRecord } from "./failure-classification.js";
+import type { ModelSettings } from "../model-settings.js";
 import { randomUUID } from "node:crypto";
 import { STAGE_NAMES, type AccountAuthMode, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
 import type { AccountFallbacks, ResolvedAgentSnapshotV1 } from "../run-config.js";
@@ -37,24 +38,6 @@ function emptyTelemetry(outcome: RunTelemetry["outcome"]): RunTelemetry {
 /** The meter's `/api/v1` origin without that last segment: Claude Code appends its own `/v1/messages`. */
 function claudeMeterBaseUrl(meterBaseUrl: string): string {
   return meterBaseUrl.replace(/\/v1$/, "");
-}
-
-/**
- * Real context windows for OpenRouter models larger than the 200,000 tokens Claude Code assumes for
- * a model it does not know, keyed by the exact model name sent to OpenRouter. The name itself is
- * never changed: it is the key for attribution, prices and the A/B test. A value above a model's
- * real size makes OpenRouter refuse a long request, so add a model only from its published size.
- */
-const OPENROUTER_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
-  "deepseek/deepseek-v4.1-flash-1017": 1_000_000,
-  "moonshotai/kimi-k3.1-pro": 1_000_000,
-  "z-ai/glm-5.4": 1_000_000,
-};
-
-/** The context-size override for the selected OpenRouter model, or `undefined` for any other model or provider. */
-function claudeContextTokens(provider: string, model: string): string | undefined {
-  if (provider !== "openrouter" || !Object.hasOwn(OPENROUTER_CONTEXT_WINDOWS, model)) return undefined;
-  return String(OPENROUTER_CONTEXT_WINDOWS[model]);
 }
 
 /**
@@ -120,6 +103,11 @@ export interface StageExecutorOptions {
    * Stage executors in that process share it; dispatched planning and implementation differ. Absent = a new one.
    */
   openrouterSessionId?: string;
+  /**
+   * Per-model saved body parameters and Claude Code context sizes, keyed by the exact model id of
+   * a call. Absent = no settings: no body is added and no context size is overridden.
+   */
+  modelSettings?: ModelSettings;
 }
 
 /** Provider failures that permit trying the next configured account. Planning uses model fallback only. */
@@ -288,6 +276,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       // Codex has a timeout, not a native turn cap: never forward one.
       if (selection.agent === "codex") delete call.maxTurns;
 
+      // An own-key lookup by the exact model id of this call: a fallback or A/B model uses its own
+      // entry, and an inherited key is ignored. A saved map replaces the default wholesale.
+      const settings = options.modelSettings && Object.hasOwn(options.modelSettings, selection.model)
+        ? options.modelSettings[selection.model]
+        : undefined;
+      // An empty body asks for nothing, so it behaves like no body.
+      const addBody = settings?.body && Object.keys(settings.body).length > 0 ? settings.body : undefined;
+      const contextTokens = settings?.contextTokens;
+
       // False until the guards pass: a hold rejection never reached an executor, so it is not a model call.
       let reachedExecutor = false;
       let meter: OpenRouterMeter | undefined;
@@ -302,12 +299,23 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             : new AgentRecoveryRequiredError("held", profileId);
         }
         if (selection.agent === "claude" && claudeHeld) throw claudeHeld;
+        // A saved body has nowhere to go outside the OpenRouter meter. Fail closed before the model
+        // process starts, so the call never goes out and no account switch or held profile follows.
+        if (addBody && selection.provider !== "openrouter") {
+          throw modelSettingsNotApplied(stage, `model settings cannot be applied: provider ${selection.provider} is not supported`);
+        }
         if (selection.provider === "openrouter") {
           meterAttempted = true;
           try {
-            meter = await (options.startMeter ?? startOpenRouterMeter)({ sessionId: openrouterSessionId });
+            meter = await (options.startMeter ?? startOpenRouterMeter)({
+              sessionId: openrouterSessionId,
+              ...(addBody ? { addBody: { [selection.model]: addBody } } : {}),
+            });
             call.openrouterBaseUrl = meter.baseUrl;
           } catch {
+            // With a saved body the meter is the only place it can be applied, so a start failure
+            // stops the call. Without one the run reaches OpenRouter directly, as before.
+            if (addBody) throw modelSettingsNotApplied(stage, "model settings cannot be applied: the OpenRouter meter did not start");
             console.warn(OPENROUTER_METER_START_WARNING);
           }
         }
@@ -327,12 +335,12 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
               const baseEnv = selection.provider === "openrouter" && meter
                 ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: claudeMeterBaseUrl(meter.baseUrl) })
                 : selected.env;
-              // Set independently of the meter: a failed meter start leaves the run on the direct
-              // OpenRouter endpoint, which still has the model's larger window.
-              const contextTokens = claudeContextTokens(selection.provider, selection.model);
+              // The context size comes only from this model's settings, on any provider. Set
+              // independently of the meter: a failed meter start leaves the run on the direct
+              // endpoint, which still has the model's larger window.
               const env = contextTokens === undefined
                 ? baseEnv
-                : { ...baseEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: contextTokens };
+                : { ...baseEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) };
               return await getClaude().invoke(call, { env });
             } catch (err) {
               if (isPossiblyLiveChild(err)) {
