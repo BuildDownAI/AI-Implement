@@ -92,7 +92,9 @@ function initMergeCaptureTable(): void {
 
 /** Counts the checkbox lines inside the body's `## Acceptance Criteria` section. The section opens
  *  on the exact heading line and closes at the next line that starts with `## `, or at the end of
- *  the text. Checkbox lines outside the section do not count. A body with no such heading has 0. */
+ *  the text. Checkbox lines outside the section do not count. Only `[ ]` and lowercase `[x]`
+ *  markers after a `-` or `*` bullet count; an uppercase `[X]` does not. A body with no such
+ *  heading has 0. */
 function countDeclaredCriteria(description: string): number {
   const lines = description.split("\n");
   const start = lines.findIndex((line) => line.replace(/\r$/, "") === "## Acceptance Criteria");
@@ -101,7 +103,7 @@ function countDeclaredCriteria(description: string): number {
   for (let i = start + 1; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, "");
     if (line.startsWith("## ")) break;
-    if (/^\s*[-*] \[[ xX]\]/.test(line)) count++;
+    if (/^\s*[-*] \[[ x]\]/.test(line)) count++;
   }
   return count;
 }

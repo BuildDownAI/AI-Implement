@@ -876,6 +876,24 @@ describe("recordMergeForCapture — declared size", () => {
     expect(sizes("o/r", 2)).toEqual({ declared_files: 0, declared_criteria: 3 });
   });
 
+  it("counts the four specified checkbox forms and excludes uppercase markers", () => {
+    mod.recordMergeForCapture({
+      repo: "o/r",
+      prNumber: 1,
+      issueId: "i1",
+      issueDescription: [
+        "## Acceptance Criteria",
+        "- [ ] unchecked dash",
+        "- [x] checked dash",
+        "* [ ] unchecked star",
+        "* [x] checked star",
+        "- [X] uppercase dash",
+        "* [X] uppercase star",
+      ].join("\n"),
+    });
+    expect(sizes()).toEqual({ declared_files: 0, declared_criteria: 4 });
+  });
+
   it("does not open the section on a near-match heading", () => {
     mod.recordMergeForCapture({
       repo: "o/r",
