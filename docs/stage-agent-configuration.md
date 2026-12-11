@@ -289,6 +289,37 @@ not the model's own size, so the single proof of `1000000` above covers every
 model mapped to that value. The rounded `1000000` stays below each model's
 listed 1,048,576, so OpenRouter never receives a request above the real window.
 
+### Claude Code review calls skip `CLAUDE.md`
+
+Claude Code loads the repository's `CLAUDE.md` into every request, along with the
+managed and user memory files. On this repository that file is about 49 KB, roughly
+18.6K input tokens — 45% of a small review's first request. A review needs the diff and
+its instructions, not the project guide, so the Claude branch of `createStageExecutor`
+(`src/pipeline/stage-executor.ts`) sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the child
+environment when the validated `agentStage` is `review`. That variable makes the
+managed, user and project memory loaders return an empty list on the pinned Claude Code
+**2.1.293** (`Dockerfile.session`).
+
+It is set per invocation, for every provider of the Claude agent (`anthropic`,
+`bedrock`, `openrouter`), and independently of the meter: an OpenRouter review keeps its
+meter origin, loopback proxy bypass and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` override as
+well. A planning or implementation call — including one after a review on the same
+cached executor — does not get it and still loads `CLAUDE.md`. The `claude` command's
+arguments are unchanged; `--bare` is not used, because it changes the sign-in rules and
+sets `CLAUDE_CODE_SIMPLE`. Codex reads `AGENTS.md` rather than `CLAUDE.md`, so no Codex
+environment changes.
+
+Proven on 2026-12-11 with the pinned 2.1.293 CLI, prompt caching disabled, and two
+otherwise identical sessions in a directory holding this repository's `CLAUDE.md`:
+
+| Environment | Provider-reported input tokens | First request body |
+|---|---|---|
+| As before | 41159 | 112892 bytes, contains `CLAUDE.md` |
+| `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` | 22552 | 63878 bytes, no `CLAUDE.md` |
+
+The operator accepted the resulting loss of the review rules in `CLAUDE.md` (AII-2358):
+a count of stored review findings found none that depended on a rule only in that file.
+
 ### Codex sticky routing for OpenRouter
 
 A prompt cache lives at one provider, so OpenRouter's
