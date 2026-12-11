@@ -101,11 +101,26 @@ export interface ModelAggregate {
   stoppedJobs: number | null;
 }
 
+export interface AbTestKind extends Omit<CallTotals, "estimatedCostUsd"> {
+  kind: string | null;
+  jobs: number;
+  calls: number;
+  failedCalls: number;
+  timedOutCalls: number;
+  cacheReadTokens: number | null;
+  cacheCreationTokens: number | null;
+  requests: number | null;
+  durationMs: number | null;
+}
+
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
   issues: number;
   movedIssues: number;
+  cacheReadTokens: number | null;
+  cacheCreationTokens: number | null;
+  byKind: AbTestKind[];
   stageJobs: number;
   stageAvgDurationMs: number | null;
 }
@@ -875,14 +890,53 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         tokensIn: null, tokensOut: null,
       };
       const ids = new Set(stageJobs.map(job => job.dispatch_id));
-      for (const id of ids) for (const call of stageCalls(id!)) addCallTotals(totals, call, prices);
+      const kinds = new Map<string | null, { entry: AbTestKind & Pick<CallTotals, "estimatedCostUsd">; ids: Set<string> }>();
+      for (const id of ids) for (const row of stageCalls(id!)) {
+        const call = toInvocation(row);
+        const kind = call.kind;
+        let bucket = kinds.get(kind);
+        if (!bucket) {
+          bucket = { ids: new Set(), entry: {
+            kind, jobs: 0, calls: 0, failedCalls: 0, timedOutCalls: 0,
+            tokensIn: null, tokensOut: null, cacheReadTokens: null, cacheCreationTokens: null,
+            costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null,
+            listPriceMissingCalls: 0, tierUnknownCalls: 0, requests: null, durationMs: null,
+          } };
+          kinds.set(kind, bucket);
+        }
+        bucket.ids.add(row.dispatch_id);
+        const entry = bucket.entry;
+        entry.calls++;
+        if (row.status === "failed") entry.failedCalls++;
+        if (row.status === "timed_out") entry.timedOutCalls++;
+        addCallTotals(entry, row, prices);
+        entry.cacheReadTokens = addCost(entry.cacheReadTokens, call.cacheReadTokens);
+        entry.cacheCreationTokens = addCost(entry.cacheCreationTokens, call.cacheCreationTokens);
+        entry.durationMs = addCost(entry.durationMs, call.durationMs);
+        entry.requests = addCost(entry.requests, call.requests === 0 ? null : call.requests);
+      }
+      const sortedKinds = [...kinds.values()].sort((a, b) =>
+        a.entry.kind === null ? (b.entry.kind === null ? 0 : 1) :
+          b.entry.kind === null ? -1 : a.entry.kind < b.entry.kind ? -1 : a.entry.kind > b.entry.kind ? 1 : 0);
+      const caches = { cacheReadTokens: null as number | null, cacheCreationTokens: null as number | null };
+      const byKind = sortedKinds.map(({ entry, ids }) => {
+        entry.jobs = ids.size;
+        for (const field of ["tokensIn", "tokensOut", "costUsd", "listPriceCostUsd", "estimatedCostUsd"] as const)
+          totals[field] = addCost(totals[field], entry[field]);
+        totals.listPriceMissingCalls += entry.listPriceMissingCalls;
+        totals.tierUnknownCalls += entry.tierUnknownCalls;
+        for (const field of ["cacheReadTokens", "cacheCreationTokens"] as const)
+          caches[field] = addCost(caches[field], entry[field]);
+        const { estimatedCostUsd: _, ...result } = entry;
+        return result;
+      });
       const labels = (field: "provider" | "model") => {
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
       return { provider: labels("provider"), model: labels("model"),
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
-        ...implementationMetrics(db, jobs), ...totals, stageJobs: stageJobs.length,
+        ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, stageJobs: stageJobs.length,
         stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
     };
     return { projectKey, stage, first: aggregate(project.first, 0), second: aggregate(project.second, 1) };

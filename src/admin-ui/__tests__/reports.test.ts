@@ -280,7 +280,7 @@ describe("reports page render", () => {
 
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
   const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
-    stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
+    byKind: [], cacheReadTokens: null, cacheCreationTokens: null, stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
     avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null,
     listPriceCostUsd: 2, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: 10, tokensOut: 2 };
   const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", stage: "planning", first: group, second: group }] };
@@ -336,7 +336,7 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
 
 it("names the stage in planning values and shows absent ones as em dashes", async () => {
   const group = { provider: null, model: null, issues: 0, movedIssues: 0,
-    stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
+    byKind: [], cacheReadTokens: null, cacheCreationTokens: null, stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
     avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
     listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
   const odd = { projectKey: "<p>", stage: "planning" as FleetReport["abTest"][number]["stage"],

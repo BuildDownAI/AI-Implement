@@ -291,6 +291,21 @@ excludes `test-org/%` repos. The response has:
   `ended_without_callback`/`workflow_cancelled`); these six are `null` for other stages.
   A stopped implementation job with no call rows is counted in `jobs` and `stoppedJobs` of the implementation model in its stored agent snapshot (`loadStoredSnapshot`), and adds no calls, tokens or cost.
   Jobs with multiple implementation models count in each entry. Empty windows return `[]`.
+Each A/B group includes cached input counts (`cacheReadTokens` and
+`cacheCreationTokens`) and `byKind`, sorted by kind with `null` last.
+Kinds are `plan`, `implement`, `post-push-fix`, `in-loop-review`,
+`post-mortem`, `post-push:<reviewer id>` and `roll-up:<reviewer id>`.
+A null kind means no valid string kind was stored. Each entry reports distinct
+dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output
+tokens, reported-only `costUsd`, every-call `listPriceCostUsd` and its
+`listPriceMissingCalls` and `tierUnknownCalls` counters, `requests` (total
+request-usage row count), and summed `durationMs`. Nullable measurements are
+null when no call contributes a value; requests are null when no call has rows,
+including empty arrays. Wrong-type metadata contributes null. A dispatch can
+contribute to multiple kinds, so per-kind jobs need not sum to group jobs.
+Group token, cache, reported-cost, list-price and estimate-counter totals are
+summed from these sorted entries, preserving null when all entries are null.
+
 * `abTest`: one entry per stored A/B project (`projectKey`) and `stage` (`planning`,
   `implementation` or `review`), with `first` and
   `second` groups. Each has stored stage `provider` and `model` from runs of issues

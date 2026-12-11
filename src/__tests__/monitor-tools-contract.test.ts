@@ -102,7 +102,11 @@ function seedFleet() {
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'profile', 1, 'codex', 'openai', ?, 'test', 'succeeded', ?, ?)`)
-      .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+      .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ kind: "implement", tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    if (issue === "a") dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('ab-a-fix', 'ab-a', 'implementation', 'profile', 1, 'codex', 'openai', 'model-a', 'test', 'succeeded', ?, ?)`)
+      .run(NOW - DAY, JSON.stringify({ kind: "post-push-fix", tokensIn: 20, tokensOut: 3, cacheReadTokens: 2, cacheCreationTokens: 0 }));
   }
 
 }
