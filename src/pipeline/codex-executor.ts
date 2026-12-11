@@ -554,7 +554,10 @@ export class CodexExecutor implements LLMExecutor {
     } catch (error) {
       if (!this.options.protocolDriver && error instanceof Error) {
         const target = error as Error & { telemetry?: RunTelemetry };
-        target.telemetry = { ...(target.telemetry ?? { outcome: "unknown" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null }), requestUsage: await this.readSessionUsage(state) };
+        // Preserve pre-execution failures without telemetry so accounting retains its error outcome.
+        if (target.telemetry || state.codexHome) {
+          target.telemetry = { ...(target.telemetry ?? { outcome: "unknown" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null }), requestUsage: await this.readSessionUsage(state) };
+        }
       }
       throw error;
     } finally {

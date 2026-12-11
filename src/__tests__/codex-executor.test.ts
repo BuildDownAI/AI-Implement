@@ -2899,6 +2899,23 @@ describe("exec session request usage", () => {
     expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
     expect(result.telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
   });
+  it("leaves auth checkout errors without telemetry when no child was spawned", async () => {
+    const error = new ModelAuthClientError("checkpoint_uncertain", { profileId: "profile-1" });
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor, log } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(log).toHaveLength(0);
+    expect(error).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("enriches carried telemetry even when no child was spawned", async () => {
+    const telemetry = { outcome: "error" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
+    const error = Object.assign(new Error("checkout failed"), { telemetry });
+    const { executor, log } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(log).toHaveLength(0);
+    expect(error.telemetry).toEqual({ ...telemetry, requestUsage: null });
+  });
   it("enriches the original thrown error before temporary home cleanup", async () => {
     const error = new Error("checkpoint failed");
     let home = "";
