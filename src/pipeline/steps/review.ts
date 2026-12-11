@@ -59,6 +59,7 @@ const REVIEW_PROMPT = (
   installFailed?: boolean,
   groupingParent?: boolean,
   referenceRepoResults?: readonly ReferenceRepoResult[],
+  maxTurns?: number,
 ) => {
   let prompt = `Review the implementation against the issue requirements. This is review iteration ${iteration}.`;
 
@@ -78,6 +79,12 @@ const REVIEW_PROMPT = (
     prompt += `\n\n${buildReferenceReposSection(referenceRepoResults, "in-loop-review")}`;
   }
   if (diff) prompt += `\n\n## Implementation Diff\n\`\`\`diff\n${capDiff(diff)}\n\`\`\``;
+
+  // Same budget sentence the post-push reviewers get, when this call is capped.
+  // A context with no retryPolicy sends no maxTurns, so its prompt stays unchanged.
+  if (maxTurns !== undefined) {
+    prompt += `\n\nYou have a maximum of ${maxTurns} turns for this review. Reserve your final turn for the structured report.`;
+  }
 
   prompt += `\n\nRespond with a JSON object only:
 {
@@ -112,6 +119,12 @@ export const reviewStep: StepModule<ReviewInputs, ReviewOutputs> = {
     const iteration = typeof inputs.iteration === "number" ? inputs.iteration : 1;
     const rubric = reviewRubric !== undefined ? String(reviewRubric) : undefined;
 
+    // The same source post-push-review.ts reads its turn cap from. Do NOT normalize
+    // or synthesize a default here: a context with no retryPolicy must send exactly
+    // what it sent before (no cap, no budget sentence).
+    const { retryPolicy } = context.data;
+    const maxTurns = retryPolicy?.reviewMaxTurns;
+
     const prompt = REVIEW_PROMPT(
       issueTitle,
       issueDescription,
@@ -122,13 +135,14 @@ export const reviewStep: StepModule<ReviewInputs, ReviewOutputs> = {
       installFailed === true,
       context.data.groupingParent,
       referenceRepoResults,
+      maxTurns,
     );
 
-    const { retryPolicy } = context.data;
     const result = await context.llmExecutor.invoke({
       prompt,
       model: model ?? DEFAULT_MODEL,
       ...READ_ONLY_TOOL_PARAMS,
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
       jsonSchema: REVIEW_VERDICT_JSON_SCHEMA,
       stage: "review",
       agentStage: "review",
@@ -158,6 +172,36 @@ export const reviewStep: StepModule<ReviewInputs, ReviewOutputs> = {
       withFailure.telemetry = result.telemetry;
       return withFailure;
     };
+
+    // A reviewer that exhausted its turn cap produced no usable verdict on this
+    // diff, so re-invoking it would exhaust again. Checked BEFORE the exit-code
+    // and terminal-status checks (the soft-outcome pattern implement.ts and
+    // post-push-review.ts use) and overriding whatever code the executor
+    // classified: a terminal event can report success alongside a max_turns
+    // telemetry outcome, which would otherwise surface as LLM_OUTCOME_MISMATCH.
+    // `feedback-loop-core.ts` then stops the loop as a non-transient review
+    // failure (`terminationReason: "review_error"`), leaving the implement
+    // pass's work in the tree for the pipeline's existing push path.
+    if (result.telemetry?.outcome === "max_turns") {
+      const failure: FailureRecord = {
+        ...classifyLlmResult(result, {
+          stage: "review",
+          attempt: result.attempts ?? 1,
+          expectsStructuredOutput: true,
+          elapsedMs: result.telemetry?.durationMs ?? undefined,
+        }),
+        category: "invalid_output",
+        code: "REVIEWER_TURNS_EXHAUSTED",
+        retryable: false,
+        ...(maxTurns !== undefined ? { reviewMaxTurns: maxTurns } : {}),
+      };
+      const turnsExhausted = new Error(
+        `Review LLM invocation used all of its permitted turns${maxTurns !== undefined ? ` (${maxTurns})` : ""}${formatLlmResultDetail(result)}`,
+      ) as Error & { failure?: FailureRecord; telemetry?: RunTelemetry };
+      turnsExhausted.failure = failure;
+      turnsExhausted.telemetry = result.telemetry;
+      throw turnsExhausted;
+    }
 
     if (result.exitCode !== 0) {
       throw attachReviewFailure(
