@@ -51,19 +51,28 @@ leave it unchanged. Older orchestrators ignore the column on rollback.
 ### Merge capture rows
 
 `initMergeCaptureTable()` (`src/merge-capture.ts`) creates `pr_merge_capture` lazily, on the first
-capture or store call, and adds two nullable columns when `PRAGMA table_info` shows them missing
-(section 6, rules 1 and 2). Existing rows keep NULL in both. Because the insert names every
+capture or store call, and adds nullable columns when `PRAGMA table_info` shows them missing
+(section 6, rules 1 and 2). Existing rows keep NULL until recaptured. Because the insert names every
 column it writes, an older orchestrator ignores the columns on rollback.
 
 | Column | Type | Meaning |
 |---|---|---|
+| `merge_commit_sha` | TEXT nullable | Pull request response's `merge_commit_sha` |
+| `head_sha` | TEXT nullable | Pull request response's `head.sha`, the head at capture time after merge |
+| `additions` | INTEGER nullable | Pull request response's added line count |
+| `deletions` | INTEGER nullable | Pull request response's deleted line count |
+| `changed_files` | INTEGER nullable | Pull request response's changed file count |
 | `capture_rule` | INTEGER nullable | NULL for a row written before this column existed, or for a merge not captured yet. Below `CAPTURE_RULE` means captured with an older rule and due again. Equal to `CAPTURE_RULE` means captured with the current rule, or marked as a gone pull request |
 | `capture_sent_at` | INTEGER nullable | Epoch milliseconds of the last accepted send; NULL when never sent. A row is not sent again until an hour has passed |
 
-`CAPTURE_RULE` (`src/merge-capture.ts`) starts at `1`. A later change to what the capture stores
-raises it by one, and every row below the new value is captured again with no other code. Only
-`mergesToCapture` reads either column; `markCaptureGone` leaves `merged_at` alone because the
-reviewer scorecard reads it.
+The five metadata values come from the existing GitHub pull request response at capture time
+and are written together in the capture upsert, including on conflict. Absent or wrong-type
+fields are stored as NULL; valid zero counts are preserved. There is no later correction.
+
+`CAPTURE_RULE` (`src/merge-capture.ts`) is `3` for this metadata capture. A later change to what
+the capture stores raises it by one, and every row below the new value is captured again with
+no other code. `mergesToCapture` selects older-rule rows for recapture using the existing send
+cooldown; `markCaptureGone` leaves `merged_at` alone because the reviewer scorecard reads it.
 
 ### Breaker project and identifier
 
