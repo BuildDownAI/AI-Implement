@@ -547,16 +547,16 @@ export class CodexExecutor implements LLMExecutor {
     const state: InvocationState = { sessionsDir: null, resumeThreadId: null, threadIds: new Set() };
     try {
       const result = await this.runInvocation(params, startedAt, deadlineAt, state);
-      if (!this.options.protocolDriver) {
-        result.telemetry = { ...(result.telemetry ?? { outcome: "unknown" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null }), requestUsage: await this.readSessionUsage(state) };
+      if (!this.options.protocolDriver && result.telemetry) {
+        result.telemetry.requestUsage = await this.readSessionUsage(state);
       }
       return result;
     } catch (error) {
       if (!this.options.protocolDriver && error instanceof Error) {
         const target = error as Error & { telemetry?: RunTelemetry };
         // Preserve pre-execution failures without telemetry so accounting retains its error outcome.
-        if (target.telemetry || state.codexHome) {
-          target.telemetry = { ...(target.telemetry ?? { outcome: "unknown" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null }), requestUsage: await this.readSessionUsage(state) };
+        if (target.telemetry) {
+          target.telemetry.requestUsage = await this.readSessionUsage(state);
         }
       }
       throw error;
@@ -1072,7 +1072,7 @@ export class CodexExecutor implements LLMExecutor {
       // Auth acquisition and view setup may have consumed the budget: never spawn with an expired timeout.
       if (deadlineAt !== null && this.now() >= deadlineAt) return expiredAttempt();
       state.codexHome = env.CODEX_HOME || join(env.HOME || os.homedir(), ".codex");
-      const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId);
+      const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId, id => state.threadIds.add(id));
       if (attempt.threadId) state.threadIds.add(attempt.threadId);
       // spawnAndWait throws rather than returning while a child may live; the explicit guard keeps that invariant local.
       return attempt;
@@ -1102,6 +1102,7 @@ export class CodexExecutor implements LLMExecutor {
     deadlineAt: number | null = null,
     provider?: CodexProviderKind,
     resumeThreadId?: string | null,
+    onThreadId?: (id: string) => void,
   ): Promise<Attempt> {
     const termWaitMs = this.options.termWaitMs ?? DEFAULT_TERM_WAIT_MS;
     const killWaitMs = this.options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
@@ -1152,7 +1153,10 @@ export class CodexExecutor implements LLMExecutor {
       wake();
     };
 
-    if (!driver) proc.stdout.on("data", (d: Buffer) => parser.push(d.toString()));
+    if (!driver) proc.stdout.on("data", (d: Buffer) => {
+      parser.push(d.toString());
+      if (parser.threadId) onThreadId?.(parser.threadId);
+    });
     proc.stderr.on("data", (d: Buffer) => {
       parser.pushStderr(d.toString());
       if (driver && stderrText.length < 64_000) stderrText += d.toString().slice(0, 64_000 - stderrText.length);
@@ -1296,6 +1300,7 @@ export class CodexExecutor implements LLMExecutor {
       sawUnsafe = parser.sawUnsafeActivity;
       tokenExpired = parser.tokenExpired;
       threadId = parser.threadId;
+      if (threadId) onThreadId?.(threadId);
       if (st.spawnError && typeof proc.pid !== "number") {
         throw spawnFailure(st.spawnError, sawUnsafe);
       }

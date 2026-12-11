@@ -37,6 +37,7 @@ const verdict = (v: unknown): string[] => message(JSON.stringify(v));
 const commandStarted = ev({ type: "item.started", item: { id: "c1", type: "command_execution", command: "touch x", status: "in_progress" } });
 
 interface Script {
+  stdinError?: boolean;
   writeSession?: (env: Record<string, string>) => void;
   stdout?: string[];
   stderr?: string;
@@ -94,6 +95,7 @@ function makeSpawn(scripts: Script[], log: Spawned[], onSpawn?: () => void): typ
       }
       for (const line of script.stdout ?? []) stdout.write(`${line}\n`);
       if (script.stderr) stderr.write(script.stderr);
+      if (script.stdinError) stdin.emit("error", new Error("EPIPE"));
       if (!script.hang) setImmediate(() => closeWith(script.exitCode === undefined ? 0 : script.exitCode, script.signal ?? null));
     });
     return proc;
@@ -2908,6 +2910,34 @@ describe("exec session request usage", () => {
     expect(error).not.toHaveProperty("telemetry");
     expect(discover).not.toHaveBeenCalled();
   });
+  it("leaves a spawn failure without telemetry or session reads", async () => {
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) }]);
+    const error = await executor.invoke(base).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("returns a result without telemetry unchanged and skips session reads", async () => {
+    const home = testDir("no-telemetry-home");
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ stdout: message("ok"), writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], {}, authWith({ CODEX_HOME: home }));
+    const result = { stdout: "ok", exitCode: 0, tokensUsed: 0 };
+    vi.spyOn(executor as unknown as { runInvocation: () => Promise<typeof result> }, "runInvocation").mockResolvedValue(result);
+    expect(await executor.invoke(base)).toBe(result);
+    expect(result).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("retains a thread from an attempt that throws before returning", async () => {
+    const home = testDir("throwing-attempt-home");
+    const telemetry = { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 };
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], stdinError: true,
+      writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], { auth: { invoke: async (_id, run) => {
+      try { return await run({ env: { CODEX_HOME: home, CODEX_API_KEY: SYNTHETIC_KEY }, strippedKeys: [] }); }
+      catch (error) { throw Object.assign(error as Error, { telemetry }); }
+    } } });
+    await expect(executor.invoke(base)).rejects.toMatchObject({ code: "EPIPE", telemetry: { requestUsage: [[3, 0, 0, 2]] } });
+  });
   it("enriches carried telemetry even when no child was spawned", async () => {
     const telemetry = { outcome: "error" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
     const error = Object.assign(new Error("checkout failed"), { telemetry });
@@ -2917,7 +2947,7 @@ describe("exec session request usage", () => {
     expect(error.telemetry).toEqual({ ...telemetry, requestUsage: null });
   });
   it("enriches the original thrown error before temporary home cleanup", async () => {
-    const error = new Error("checkpoint failed");
+    const error = Object.assign(new Error("checkpoint failed"), { telemetry: { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 } });
     let home = "";
     const { executor } = make([{ stdout: message("ok"), writeSession: env => {
       home = env.CODEX_HOME;
