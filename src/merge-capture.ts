@@ -1,8 +1,11 @@
+import { getMappings } from "./config.js";
+import { classifyReviewIssueComment } from "./pipeline/review-ledger.js";
+import { resolveReviewProcess, isTrustedReviewAuthor, REVIEW_PROCESSES, type ReviewProcessDefinition } from "./review-process.js";
 import { getDb } from "./dedup.js";
 
 /** The capture rule the current code writes. A later change to what the capture stores raises
  *  this by one, and `mergesToCapture` then selects every row captured under an older rule. */
-export const CAPTURE_RULE = 1;
+export const CAPTURE_RULE = 2;
 
 /** The pull request cannot be read: GitHub answered 404 or 410, so the row is marked gone. */
 export class MergeGoneError extends Error {
@@ -120,44 +123,39 @@ export function markCaptureGone(repo: string, prNumber: number): void {
     .run(CAPTURE_RULE, repo, prNumber);
 }
 
-function queryApprovalTs(issueId: string): number | null {
+function queryApprovalTs(prUrl: string): number | null {
+  const db = getDb();
+  const row = db.prepare(`SELECT MIN(completed_at) AS ts FROM dispatch_log
+    WHERE pr_url = ? AND completed_at IS NOT NULL AND
+      (approved = 1 OR conclusion = 'external_review_pending' OR conclusion LIKE 'late_review_%')`)
+    .get(prUrl) as { ts: number | null };
+  let stepTs: number | null = null;
+  // step_log is optional on capture-only databases. Keep the other predicates usable.
   try {
-    const row = getDb()
-      .prepare(
-        `SELECT MAX(sl.ended_at) AS max_ended_at
-         FROM step_log sl
-         JOIN dispatch_log dl ON sl.job_id = dl.id
-         WHERE dl.issue_id = ?
-           AND sl.step_type = 'review'
-           AND json_extract(sl.outputs_json, '$.approved') = 1`,
-      )
-      .get(issueId) as { max_ended_at: string | null } | undefined;
-    const iso = row?.max_ended_at;
-    if (!iso) return null;
-    const ts = new Date(iso).getTime();
-    return isNaN(ts) ? null : ts;
+    stepTs = (db.prepare(`SELECT MIN(dl.completed_at) AS ts FROM dispatch_log dl
+      WHERE dl.pr_url = ? AND dl.completed_at IS NOT NULL AND EXISTS (
+        SELECT 1 FROM step_log sl WHERE sl.job_id = dl.id AND sl.step_id = 'post-push-review'
+        AND json_extract(sl.outputs_json, '$.terminationReason') = 'external_review_pending')`)
+      .get(prUrl) as { ts: number | null }).ts;
   } catch {
-    return null;
+    // No step history available.
   }
+  const times = [row.ts, stepTs].filter((ts): ts is number => ts !== null);
+  return times.length ? Math.min(...times) : null;
 }
 
 function bucketCommit(
   login: string,
   appBotLogin: string | undefined,
 ): "runner" | "bot" | "human" {
-  if (appBotLogin && login === appBotLogin) return "runner";
+  if (login === "ai-implement[bot]" || (appBotLogin && login === appBotLogin)) return "runner";
   if (login.endsWith("[bot]")) return "bot";
   return "human";
 }
 
-function bucketFinding(
-  login: string,
-  body?: string,
-): "claude-review" | "codex" | "human" {
-  // External Claude review posts as github-actions[bot] with a body starting with "Claude finished"
-  if (login === "github-actions[bot]" && body?.includes("Claude finished"))
-    return "claude-review";
-  if (login.toLowerCase().includes("codex")) return "codex";
+function bucketFinding(login: string, process: ReviewProcessDefinition, extraAuthors: readonly string[]): "claude-review" | "codex" | "human" {
+  if (REVIEW_PROCESSES["codex-code-review"].trustedAuthors.includes(login.trim().toLowerCase())) return "codex";
+  if (isTrustedReviewAuthor(login, process, extraAuthors)) return "claude-review";
   return "human";
 }
 
@@ -167,6 +165,7 @@ type GhPullRequest = {
 
 type GhCommit = {
   sha: string;
+  parents?: unknown[];
   author: { login: string } | null;
   commit: { author: { date: string }; committer?: { date: string } };
 };
@@ -182,15 +181,13 @@ type GhReview = {
 };
 
 type GhComment = {
-  user: { login: string } | null;
+  user: { login: string; type?: string } | null;
+  body: string;
+  html_url?: string;
   created_at: string;
 };
 
-type GhIssueComment = {
-  user: { login: string } | null;
-  body: string;
-  created_at: string;
-};
+type GhIssueComment = GhComment;
 
 export async function capturePrMerge(opts: {
   repo: string;
@@ -204,7 +201,11 @@ export async function capturePrMerge(opts: {
 
   initMergeCaptureTable();
 
-  const approvalTs = issueId ? queryApprovalTs(issueId) : null;
+  const approvalTs = queryApprovalTs(`https://github.com/${repo}/pull/${prNumber}`);
+  const [owner, repoName] = repo.split("/");
+  const mapping = Object.values(getMappings()).find((m) => m.owner === owner && m.repo === repoName);
+  const options = { process: resolveReviewProcess(mapping?.reviewProcess), extraAuthors: mapping?.trustedReviewAuthors ?? [] };
+  const { process, extraAuthors } = options;
 
   const base = `https://api.github.com/repos/${repo}`;
   const headers = ghHeaders(token);
@@ -248,13 +249,9 @@ export async function capturePrMerge(opts: {
     const commitDateStr = c.commit.committer?.date ?? c.commit.author.date;
     const commitTs = new Date(commitDateStr).getTime();
 
-    if (approvalTs !== null && commitTs <= approvalTs) continue;
+    if (approvalTs === null || commitTs <= approvalTs || (c.parents?.length ?? 0) >= 2) continue;
 
-    // Only collect SHAs for line-count fetches when an approval timestamp exists,
-    // since "post_approval_lines" is undefined without an approval.
-    if (approvalTs !== null) {
-      postApprovalShas.push(c.sha);
-    }
+    postApprovalShas.push(c.sha);
 
     const bucket = login ? bucketCommit(login, appBotLogin) : "human";
     if (bucket === "runner") commitsRunner++;
@@ -277,32 +274,37 @@ export async function capturePrMerge(opts: {
     const login = comment.user?.login ?? "";
     if (appBotLogin && login === appBotLogin) continue;
     const commentTs = new Date(comment.created_at).getTime();
-    if (approvalTs !== null && commentTs <= approvalTs) continue;
-    findings[bucketFinding(login)]!++;
+    if (approvalTs === null || commentTs <= approvalTs) continue;
+    if (isTrustedReviewAuthor(login, process, extraAuthors) && process.classifyInline?.(comment.body) === "blocking") {
+      findings[bucketFinding(login, process, extraAuthors)]!++;
+    }
   }
 
   for (const comment of issueComments) {
     const login = comment.user?.login ?? "";
     if (appBotLogin && login === appBotLogin) continue;
     const commentTs = new Date(comment.created_at).getTime();
-    if (approvalTs !== null && commentTs <= approvalTs) continue;
-    findings[bucketFinding(login, comment.body)]!++;
+    if (approvalTs === null || commentTs <= approvalTs) continue;
+    const classified = classifyReviewIssueComment(comment, options);
+    if (classified && !classified.findingsUnavailable && (classified.verdict === "changes_requested" || classified.findings.some((f) => f.severity === "blocking"))) {
+      findings[bucketFinding(login, process, extraAuthors)]!++;
+    }
   }
 
   for (const review of reviews) {
-    if (review.state !== "CHANGES_REQUESTED" && review.state !== "COMMENTED") continue;
+    if (review.state !== "CHANGES_REQUESTED") continue;
     const login = review.user?.login ?? "";
     if (appBotLogin && login === appBotLogin) continue;
     const reviewTs = new Date(review.submitted_at).getTime();
-    if (approvalTs !== null && reviewTs <= approvalTs) continue;
-    findings[bucketFinding(login)]!++;
+    if (approvalTs === null || reviewTs <= approvalTs) continue;
+    findings[bucketFinding(login, process, extraAuthors)]!++;
   }
 
   const externalFindings =
     (findings["claude-review"] ?? 0) + (findings["codex"] ?? 0) + (findings["human"] ?? 0);
 
   const reviewEscape =
-    approvalTs !== null && (commitsHuman + commitsBot > 0 || externalFindings > 0) ? 1 : 0;
+    approvalTs !== null && (commitsHuman > 0 || externalFindings > 0) ? 1 : 0;
 
   getDb()
     .prepare(

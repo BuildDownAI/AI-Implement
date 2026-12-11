@@ -1,3 +1,4 @@
+import { makeMapping } from "./helpers/builders.js";
 import { describe, it, expect, beforeEach } from "vitest";
 import { fakeFetch, type FakeFetch, type Routes } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
@@ -26,6 +27,7 @@ const APP_BOT = "my-app[bot]";
 function makeCommit(login: string | null, date: string, sha = "deadbeef") {
   return {
     sha,
+    parents: [{ sha: "parent" }],
     author: login ? { login } : null,
     commit: { author: { date }, committer: { date } },
   };
@@ -36,11 +38,11 @@ function makeReview(login: string, state: string, submittedAt = POST_APPROVAL_DA
 }
 
 function makeComment(login: string, createdAt = POST_APPROVAL_DATE) {
-  return { user: { login }, created_at: createdAt };
+  return { user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" }, body: "", html_url: "https://github.com/o/r/pull/1#discussion_r1", created_at: createdAt };
 }
 
 function makeIssueComment(login: string, body: string, createdAt = POST_APPROVAL_DATE) {
-  return { user: { login }, body, created_at: createdAt };
+  return { user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" }, body, html_url: "https://github.com/o/r/pull/1#issuecomment-1", created_at: createdAt };
 }
 
 interface PrData {
@@ -68,30 +70,19 @@ function github(prNumber: number, data: PrData = {}): FakeFetch {
     [`GET /repos/o/r/pulls/${prNumber}/comments` as const]: { json: data.prComments ?? [] },
     [`GET /repos/o/r/issues/${prNumber}/comments` as const]: { json: data.issueComments ?? [] },
   };
-  for (const [sha, commit] of Object.entries(data.commitStats ?? {})) {
+  for (const [sha, commit] of Object.entries({ deadbeef: { stats: { additions: 0, deletions: 0 } }, ...data.commitStats })) {
     routes[`GET /repos/o/r/commits/${sha}` as const] = { json: commit };
   }
   return fakeFetch(routes);
 }
 
-function insertApproval(issueId: string, endedAt: string): void {
-  const db = dedup.getDb();
-  const result = db
-    .prepare("INSERT INTO dispatch_log (issue_id, dispatched_at) VALUES (?, ?)")
-    .run(issueId, Date.now());
-  const jobId = Number(result.lastInsertRowid);
-  db.prepare(
-    "INSERT INTO step_log (job_id, step_id, step_type, status, started_at, ended_at, outputs_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-  ).run(
-    jobId,
-    "review-1",
-    "review",
-    "completed",
-    "2024-01-10T11:00:00Z",
-    endedAt,
-    JSON.stringify({ approved: true }),
-  );
+function insertApproval(issueId: string, endedAt: string, prNumber: number): number {
+  return Number(dedup.getDb().prepare(`INSERT INTO dispatch_log
+    (issue_id, dispatched_at, pr_url, approved, completed_at) VALUES (?, 1, ?, 1, ?)`)
+    .run(issueId, `https://github.com/o/r/pull/${prNumber}`, Date.parse(endedAt)).lastInsertRowid);
 }
+
+const BLOCKING = '```json review-findings\n{"schema":"review-findings/v1","verdict":"changes_requested","findings":[]}\n```';
 
 function getCapture(repo: string, prNumber: number) {
   return dedup.getDb()
@@ -141,8 +132,27 @@ function columnNames(): string[] {
   ).map((column) => column.name);
 }
 
+describe("PR 2009 regression", () => {
+  it("runner commits and Claude approvals are not escapes", async () => {
+    dedup.getDb().prepare(`INSERT INTO dispatch_log
+      (issue_id, dispatched_at, pr_url, approved, completed_at) VALUES (?, ?, ?, 1, ?)`)
+      .run("issue-2009", 1, "https://github.com/o/r/pull/2009", APPROVAL_TS);
+    const approval = { user: { login: "github-actions[bot]", type: "Bot" },
+      html_url: "https://github.com/o/r/pull/2009#issuecomment-1",
+      created_at: POST_APPROVAL_DATE, body: "## Claude review\n\n**Verdict:** approve" };
+    await mod.capturePrMerge({ repo: "o/r", prNumber: 2009, token: "tok",
+      fetchImpl: github(2009, { commits: [makeCommit("ai-implement[bot]", POST_APPROVAL_DATE),
+        makeCommit("ai-implement[bot]", POST_APPROVAL_DATE)], issueComments: [approval, approval] }).fetch });
+    const row = getCapture("o/r", 2009)!;
+    expect(row.review_escape).toBe(0);
+    expect(JSON.parse(row.findings_json)).toEqual({ "claude-review": 0, codex: 0, human: 0 });
+    expect(row.commits_runner).toBe(2);
+  });
+});
+
 describe("capturePrMerge — commit bucketing", () => {
   it("buckets app slug → runner, x[bot] → bot, other → human", async () => {
+    insertApproval("issue-1", APPROVAL_ISO, 1);
     const api = github(1, {
       commits: [
         makeCommit(APP_BOT, POST_APPROVAL_DATE),
@@ -168,7 +178,7 @@ describe("capturePrMerge — commit bucketing", () => {
 
 describe("capturePrMerge — review_escape", () => {
   it("review_escape=1 for approved PR with one post-approval human commit", async () => {
-    insertApproval("issue-2", APPROVAL_ISO);
+    insertApproval("issue-2", APPROVAL_ISO, 2);
     const api = github(2, {
       commits: [makeCommit("alice", POST_APPROVAL_DATE)],
       // A post-approval commit's lines are read from the single-commit endpoint.
@@ -190,10 +200,10 @@ describe("capturePrMerge — review_escape", () => {
   });
 
   it("review_escape=1 for approved PR with zero post-approval commits but two external findings", async () => {
-    insertApproval("issue-3", APPROVAL_ISO);
+    insertApproval("issue-3", APPROVAL_ISO, 3);
     const api = github(3, {
       commits: [makeCommit("alice", PRE_APPROVAL_DATE)],
-      prComments: [makeComment("bob"), makeComment("carol")],
+      issueComments: [makeIssueComment("github-actions[bot]", BLOCKING), makeIssueComment("github-actions[bot]", BLOCKING)],
     });
 
     await mod.capturePrMerge({
@@ -208,11 +218,11 @@ describe("capturePrMerge — review_escape", () => {
     expect(row?.review_escape).toBe(1);
     expect(row?.commits_human).toBe(0);
     const findings = JSON.parse(row!.findings_json) as Record<string, number>;
-    expect(findings["human"]).toBe(2);
+    expect(findings["claude-review"]).toBe(2);
   });
 
   it("review_escape=1 for approved PR with CHANGES_REQUESTED review from external reviewer", async () => {
-    insertApproval("issue-5", APPROVAL_ISO);
+    insertApproval("issue-5", APPROVAL_ISO, 5);
     const api = github(5, { reviews: [makeReview("external-reviewer", "CHANGES_REQUESTED")] });
 
     await mod.capturePrMerge({
@@ -243,7 +253,11 @@ describe("capturePrMerge — review_escape", () => {
     const row = getCapture("o/r", 4);
     expect(row?.review_escape).toBe(0);
     expect(row?.approval_ts).toBeNull();
-    expect(row?.commits_human).toBe(1);
+    expect(row?.commits_human).toBe(0);
+    expect(row?.commits_runner).toBe(0);
+    expect(row?.commits_bot).toBe(0);
+    expect(row?.post_approval_lines).toBe(0);
+    expect(JSON.parse(row!.findings_json)).toEqual({ "claude-review": 0, codex: 0, human: 0 });
   });
 });
 
@@ -268,7 +282,7 @@ describe("capturePrMerge — upsert", () => {
 
 describe("capturePrMerge — Gap 1: app-bot review excluded from findings", () => {
   it("review_escape=0 when only finding is the app-bot COMMENTED review", async () => {
-    insertApproval("issue-gap1", APPROVAL_ISO);
+    insertApproval("issue-gap1", APPROVAL_ISO, 100);
     const api = github(100, { reviews: [makeReview(APP_BOT, "COMMENTED")] });
 
     await mod.capturePrMerge({
@@ -288,68 +302,9 @@ describe("capturePrMerge — Gap 1: app-bot review excluded from findings", () =
   });
 });
 
-describe("capturePrMerge — Gap 2: external Claude review via issue comment", () => {
-  it("github-actions[bot] issue comment with 'Claude finished' body → claude-review finding and review_escape=1", async () => {
-    insertApproval("issue-gap2", APPROVAL_ISO);
-    const api = github(101, {
-      issueComments: [makeIssueComment("github-actions[bot]", "**Claude finished** reviewing this PR.\n\nFindings: none.")],
-    });
-
-    await mod.capturePrMerge({
-      repo: "o/r",
-      prNumber: 101,
-      issueId: "issue-gap2",
-      token: "tok",
-      fetchImpl: api.fetch,
-    });
-
-    const row = getCapture("o/r", 101);
-    expect(row?.review_escape).toBe(1);
-    const findings = JSON.parse(row!.findings_json) as Record<string, number>;
-    expect(findings["claude-review"]).toBe(1);
-    expect(findings["human"]).toBe(0);
-  });
-
-  it("github-actions[bot] issue comment without 'Claude finished' body is bucketed as human", async () => {
-    insertApproval("issue-gap2b", APPROVAL_ISO);
-    const api = github(102, { issueComments: [makeIssueComment("github-actions[bot]", "Some unrelated automation comment.")] });
-
-    await mod.capturePrMerge({
-      repo: "o/r",
-      prNumber: 102,
-      issueId: "issue-gap2b",
-      token: "tok",
-      fetchImpl: api.fetch,
-    });
-
-    const row = getCapture("o/r", 102);
-    const findings = JSON.parse(row!.findings_json) as Record<string, number>;
-    expect(findings["claude-review"]).toBe(0);
-    expect(findings["human"]).toBe(1);
-  });
-
-  it("human login containing 'claude' is not misbucketed as claude-review", async () => {
-    insertApproval("issue-gap2c", APPROVAL_ISO);
-    const api = github(103, { reviews: [makeReview("claudia", "CHANGES_REQUESTED")] });
-
-    await mod.capturePrMerge({
-      repo: "o/r",
-      prNumber: 103,
-      issueId: "issue-gap2c",
-      token: "tok",
-      fetchImpl: api.fetch,
-    });
-
-    const row = getCapture("o/r", 103);
-    const findings = JSON.parse(row!.findings_json) as Record<string, number>;
-    expect(findings["claude-review"]).toBe(0);
-    expect(findings["human"]).toBe(1);
-  });
-});
-
 describe("capturePrMerge — Gap 4: findings time-filtered by approval_ts", () => {
   it("inline PR comment before approval_ts is not counted", async () => {
-    insertApproval("issue-gap4a", APPROVAL_ISO);
+    insertApproval("issue-gap4a", APPROVAL_ISO, 110);
     const api = github(110, { prComments: [makeComment("bob", PRE_APPROVAL_DATE)] });
 
     await mod.capturePrMerge({
@@ -367,7 +322,7 @@ describe("capturePrMerge — Gap 4: findings time-filtered by approval_ts", () =
   });
 
   it("review before approval_ts is not counted", async () => {
-    insertApproval("issue-gap4b", APPROVAL_ISO);
+    insertApproval("issue-gap4b", APPROVAL_ISO, 111);
     const api = github(111, { reviews: [makeReview("reviewer", "CHANGES_REQUESTED", PRE_APPROVAL_DATE)] });
 
     await mod.capturePrMerge({
@@ -385,9 +340,9 @@ describe("capturePrMerge — Gap 4: findings time-filtered by approval_ts", () =
   });
 
   it("issue comment before approval_ts is not counted", async () => {
-    insertApproval("issue-gap4c", APPROVAL_ISO);
+    insertApproval("issue-gap4c", APPROVAL_ISO, 112);
     const api = github(112, {
-      issueComments: [makeIssueComment("github-actions[bot]", "**Claude finished** with findings.", PRE_APPROVAL_DATE)],
+      issueComments: [makeIssueComment("github-actions[bot]", BLOCKING, PRE_APPROVAL_DATE)],
     });
 
     await mod.capturePrMerge({
@@ -438,7 +393,7 @@ describe("capturePrMerge — Gap 5: merged_at populated", () => {
 
 describe("capturePrMerge — Gap 6: post_approval_lines from single-commit endpoint", () => {
   it("post_approval_lines sums additions+deletions from per-SHA fetch", async () => {
-    insertApproval("issue-gap6", APPROVAL_ISO);
+    insertApproval("issue-gap6", APPROVAL_ISO, 130);
     const sha = "cafebabe";
     const api = github(130, {
       commits: [makeCommit("alice", POST_APPROVAL_DATE, sha)],
@@ -630,5 +585,132 @@ describe("pr_merge_capture — stored outbox", () => {
     expect(row.review_escape).toBe(0);
     expect(row.merged_at).toBe(111);
     expect(mod.mergesToCapture(10, NOW)).toEqual([]);
+  });
+});
+describe("review escape rule 2", () => {
+  async function capture(data: PrData = {}) {
+    await mod.capturePrMerge({ repo: "o/r", prNumber: 500, token: "tok", appBotLogin: APP_BOT,
+      fetchImpl: github(500, data).fetch });
+    return getCapture("o/r", 500)!;
+  }
+
+  it.each(["external_review_pending", "late_review_approved"])("uses %s without the approved mark", async (conclusion) => {
+    const id = insertApproval("issue", APPROVAL_ISO, 500);
+    dedup.getDb().prepare("UPDATE dispatch_log SET approved = 0, conclusion = ? WHERE id = ?").run(conclusion, id);
+    const row = await capture({ issueComments: [makeIssueComment("github-actions[bot]", BLOCKING)] });
+    expect(row.approval_ts).toBe(APPROVAL_TS);
+    expect(row.review_escape).toBe(1);
+  });
+
+  it.each([false, true])("uses first approval, including pending post-push step=%s", async (pendingStep) => {
+    const id = insertApproval("first", APPROVAL_ISO, 500);
+    if (pendingStep) {
+      const { initStepLogTable } = await import("../step-log.js");
+      initStepLogTable();
+      dedup.getDb().prepare("UPDATE dispatch_log SET approved = 0, conclusion = 'failed' WHERE id = ?").run(id);
+      dedup.getDb().prepare(`INSERT INTO step_log
+        (job_id, step_id, step_type, status, started_at, outputs_json) VALUES (?, 'post-push-review', 'post-push-review', 'completed', ?, ?)`)
+        .run(id, APPROVAL_ISO, JSON.stringify({ terminationReason: "external_review_pending" }));
+    }
+    insertApproval("second", "2024-01-18T12:00:00Z", 500);
+    const row = await capture({ issueComments: [makeIssueComment("github-actions[bot]", BLOCKING)] });
+    expect(row.approval_ts).toBe(APPROVAL_TS);
+    expect(row.review_escape).toBe(1);
+  });
+
+  it("keeps dispatch approvals when step_log is absent", async () => {
+    insertApproval("issue", APPROVAL_ISO, 500);
+    dedup.getDb().exec("DROP TABLE step_log");
+    expect((await capture()).approval_ts).toBe(APPROVAL_TS);
+  });
+
+  it.each([1, 2])("classifies Codex P%i under the stored process", async (priority) => {
+    const { upsertMapping } = await import("../config.js");
+    upsertMapping("TEST", makeMapping({ owner: "o", repo: "r", reviewProcess: "codex-code-review" }));
+    insertApproval("issue", APPROVAL_ISO, 500);
+    const comment = { ...makeComment("chatgpt-codex-connector[bot]"),
+      body: `**<sub><sub>![P${priority} Badge](https://img.shields.io/badge/P${priority}-orange?style=flat)</sub></sub> Fix this` };
+    const row = await capture({ prComments: [comment] });
+    expect(row.review_escape).toBe(priority === 1 ? 1 : 0);
+    expect(JSON.parse(row.findings_json).codex).toBe(priority === 1 ? 1 : 0);
+  });
+
+  it("ignores human merge commits entirely", async () => {
+    insertApproval("issue", APPROVAL_ISO, 500);
+    const row = await capture({ commits: [{ ...makeCommit("alice", POST_APPROVAL_DATE), parents: [{ sha: "a" }, { sha: "b" }] }],
+      commitStats: { deadbeef: { stats: { additions: 100, deletions: 20 } } } });
+    expect(row.review_escape).toBe(0);
+    expect(row.commits_human + row.commits_runner + row.commits_bot).toBe(0);
+    expect(row.post_approval_lines).toBe(0);
+  });
+
+  it("bot commits do not cause escapes", async () => {
+    insertApproval("issue", APPROVAL_ISO, 500);
+    const row = await capture({ commits: [makeCommit("dependabot[bot]", POST_APPROVAL_DATE)] });
+    expect(row.commits_bot).toBe(1);
+    expect(row.review_escape).toBe(0);
+  });
+
+  it.each([
+    ["unrecognised", makeIssueComment("alice", BLOCKING)],
+    ["unavailable", makeIssueComment("github-actions[bot]", '```json review-findings\ninvalid\n```')],
+    ["approve", makeIssueComment("github-actions[bot]", '## Claude review\n\n**Verdict:** approve')],
+    ["incomplete", makeIssueComment("github-actions[bot]", '```json review-findings\n{"schema":"review-findings/v1","verdict":"incomplete","findings":[]}\n```')],
+    ["at approval", makeIssueComment("github-actions[bot]", BLOCKING, APPROVAL_ISO)],
+    ["app", makeIssueComment(APP_BOT, BLOCKING)],
+  ])("ignores %s issue comments", async (_label, comment) => {
+    insertApproval("issue", APPROVAL_ISO, 500);
+    const row = await capture({ issueComments: [comment] });
+    expect(row.review_escape).toBe(0);
+    expect(JSON.parse(row.findings_json)).toEqual({ "claude-review": 0, codex: 0, human: 0 });
+  });
+
+  it("ignores untrusted and unclassified inline comments and nonblocking reviews", async () => {
+    insertApproval("issue", APPROVAL_ISO, 500);
+    const row = await capture({ prComments: [ { ...makeComment("alice"), body: "🔴 fix" },
+      { ...makeComment("github-actions[bot]"), body: "🔴 no classifier in default process" } ],
+      reviews: [makeReview("alice", "COMMENTED"), makeReview("alice", "APPROVED"), makeReview(APP_BOT, "CHANGES_REQUESTED"),
+        makeReview("alice", "CHANGES_REQUESTED", APPROVAL_ISO)] });
+    expect(row.review_escape).toBe(0);
+  });
+
+  it("zeros all evidence without a matching dispatch", async () => {
+    insertApproval("other-pr", APPROVAL_ISO, 501);
+    const row = await capture({ commits: [makeCommit("alice", POST_APPROVAL_DATE), makeCommit(APP_BOT, POST_APPROVAL_DATE), makeCommit("other[bot]", POST_APPROVAL_DATE)],
+      issueComments: [makeIssueComment("github-actions[bot]", BLOCKING)], reviews: [makeReview("alice", "CHANGES_REQUESTED")] });
+    expect(row.approval_ts).toBeNull();
+    expect([row.commits_human, row.commits_runner, row.commits_bot, row.post_approval_lines, row.review_escape]).toEqual([0, 0, 0, 0, 0]);
+    expect(JSON.parse(row.findings_json)).toEqual({ "claude-review": 0, codex: 0, human: 0 });
+  });
+});
+
+describe("mapped trust and blocking severity", () => {
+  it.each(["blocking", "minor"])("counts only %s severity from an extra trusted author", async (severity) => {
+    const { upsertMapping } = await import("../config.js");
+    upsertMapping("TEST", makeMapping({ owner: "o", repo: "r", trustedReviewAuthors: ["reviewer[bot]"] }));
+    insertApproval("issue", APPROVAL_ISO, 600);
+    const body = '```json review-findings\n' + JSON.stringify({ schema: "review-findings/v1", verdict: "incomplete",
+      findings: [{ severity, body: "Finding" }] }) + '\n```';
+    await mod.capturePrMerge({ repo: "o/r", prNumber: 600, token: "tok",
+      fetchImpl: github(600, { issueComments: [makeIssueComment("reviewer[bot]", body)] }).fetch });
+    const row = getCapture("o/r", 600)!;
+    expect(row.review_escape).toBe(severity === "blocking" ? 1 : 0);
+    expect(JSON.parse(row.findings_json)["claude-review"]).toBe(severity === "blocking" ? 1 : 0);
+  });
+
+  it("filters inline trust, time, app and severity within a process with a classifier", async () => {
+    const { upsertMapping } = await import("../config.js");
+    upsertMapping("TEST", makeMapping({ owner: "o", repo: "r", reviewProcess: "claude-code-review",
+      trustedReviewAuthors: [APP_BOT] }));
+    insertApproval("issue", APPROVAL_ISO, 601);
+    await mod.capturePrMerge({ repo: "o/r", prNumber: 601, token: "tok", appBotLogin: APP_BOT,
+      fetchImpl: github(601, { prComments: [
+        { ...makeComment("alice"), body: "🔴 blocker" },
+        { ...makeComment("claude[bot]", APPROVAL_ISO), body: "🔴 blocker" },
+        { ...makeComment(APP_BOT), body: "🔴 blocker" },
+        { ...makeComment("claude[bot]"), body: "🟡 minor" },
+        { ...makeComment("claude[bot]"), body: "untagged" },
+      ] }).fetch });
+    expect(getCapture("o/r", 601)?.review_escape).toBe(0);
   });
 });

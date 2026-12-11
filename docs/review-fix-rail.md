@@ -509,3 +509,50 @@ Known limits:
   PR), the gate reads `no-real-verdict`. While no `claude-review` check with a
   verdict exists on that head, a run reaching the gate ends `invalid_review`
   and a person must act; the gate does not approve.
+
+## Review escape
+
+Capture rule 2 uses the first internal approval of the pull request: the smallest
+non-null `dispatch_log.completed_at` for its exact GitHub `pr_url` where
+`approved = 1`, `conclusion = 'external_review_pending'`,
+`conclusion LIKE 'late_review_%'`, or a `post-push-review` step has
+`outputs_json.terminationReason = 'external_review_pending'`. Without such a row,
+`approval_ts` is NULL and all commit, line, finding and escape counts are zero.
+Recapture uses current GitHub and dispatch history; deleted dispatch history can
+therefore leave an old merge with NULL approval.
+
+Only commits with a committer date after approval count (author date is the fallback):
+
+| Commit | Group | Counts as an escape |
+| -- | -- | -- |
+| Two or more parents | None; adds no post-approval lines | No |
+| Author login is the App bot | runner | No |
+| Author login is `ai-implement[bot]` | runner | No |
+| Other author login ending in `[bot]` | bot | No |
+| Other author login, or no login | human | Yes |
+
+Comments and reviews from the App, or created/submitted at or before approval,
+are skipped. The mapped project's review process and extra trusted authors
+configure the existing classifiers; an unmapped repository uses defaults.
+
+| Item after approval | Blocking finding |
+| -- | -- |
+| Issue comment unrecognised by `classifyReviewIssueComment` | No |
+| Issue comment with `findingsUnavailable` | No |
+| Recognised issue comment with `changes_requested` or a blocking finding | Yes, one |
+| Other recognised issue comment (approve, incomplete or no verdict, without a blocking finding) | No |
+| Trusted inline author and process `classifyInline` returns blocking | Yes, one |
+| Other inline comment, including a process without `classifyInline` | No |
+| Review with state `CHANGES_REQUESTED` | Yes, one |
+| Review with any other state | No |
+
+`findings_json` counts only these blockers: `codex` for the Codex process's
+trusted authors, otherwise `claude-review` for a trusted author of the selected
+process, otherwise `human`. `review_escape = 1` exactly when approval exists and
+there is a human commit or at least one blocking finding. Bot commits do not
+cause an escape: they can be fixes for a blocker already counted.
+
+`completed_at` is mutable: terminal status writes, including the GitHub Actions
+monitor, can move it minutes later than the approval callback. Findings in that
+gap are not counted. A blocking outside verdict before the run ends is also
+before the approval time and is not counted by this measure.
