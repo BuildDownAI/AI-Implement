@@ -468,6 +468,7 @@ export function reviewFixAttemptStoreScopeStore(source: ReviewFixWorkerAttemptSc
 export interface ManagedReviewFixLaunch {
   snapshot: ResolvedAgentSnapshotV1;
   fallbackModels?: Extract<ManagedDispatchDecision, { kind: "launch" }>["fallbackModels"];
+  modelSettings?: Extract<ManagedDispatchDecision, { kind: "launch" }>["modelSettings"];
   accountFallbacks?: Extract<ManagedDispatchDecision, { kind: "launch" }>["accountFallbacks"];
   credentials: RunCredentialsV1;
   settle(outcome: "accepted" | "rejected" | "unknown"): void;
