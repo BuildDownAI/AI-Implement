@@ -513,4 +513,10 @@ sums. Missing lists become null without a diagnostic.
 | Codex app-server | `tokenUsage.last` of each `thread/tokenUsage/updated` event |
 | Claude Code | `message_start` and `message_delta` stream events of each request |
 
-These sources are the adapter contract; the harness adapters currently supply no rows.
+These sources are the adapter contract. Codex `exec` reads its invocation’s thread
+session files after all attempts and before temporary home cleanup. Within each
+file, records are ordered by `ordinal` when present, as observed in the
+AII-2322 experiment with Codex 0.159.2; records without an ordinal retain their
+file position. Repeated `response_id` values are counted once across files.
+Missing, unreadable, invalid, or oversized session data yields a null list
+without changing the call result; the default aggregate read limit is 64 MiB.

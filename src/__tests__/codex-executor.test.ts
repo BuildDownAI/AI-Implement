@@ -1,3 +1,5 @@
+import os from "node:os";
+import fsPromises from "node:fs/promises";
 import { BAD_REQUEST_RESUME_PROMPT } from "../pipeline/retry-backoff.js";
 import { parse as parseToml } from "smol-toml";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -35,6 +37,8 @@ const verdict = (v: unknown): string[] => message(JSON.stringify(v));
 const commandStarted = ev({ type: "item.started", item: { id: "c1", type: "command_execution", command: "touch x", status: "in_progress" } });
 
 interface Script {
+  stdinError?: boolean;
+  writeSession?: (env: Record<string, string>) => void;
   stdout?: string[];
   stderr?: string;
   exitCode?: number | null;
@@ -61,6 +65,7 @@ function makeSpawn(scripts: Script[], log: Spawned[], onSpawn?: () => void): typ
     const rec: Spawned = { cmd, args, env: opts.env, cwd: opts.cwd, stdin: "", signals: [] };
     log.push(rec);
     onSpawn?.();
+    script.writeSession?.(opts.env);
     const proc = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
     const stdin = new PassThrough();
     stdin.on("data", (d: Buffer) => (rec.stdin += d.toString()));
@@ -90,6 +95,7 @@ function makeSpawn(scripts: Script[], log: Spawned[], onSpawn?: () => void): typ
       }
       for (const line of script.stdout ?? []) stdout.write(`${line}\n`);
       if (script.stderr) stderr.write(script.stderr);
+      if (script.stdinError) stdin.emit("error", new Error("EPIPE"));
       if (!script.hang) setImmediate(() => closeWith(script.exitCode === undefined ? 0 : script.exitCode, script.signal ?? null));
     });
     return proc;
@@ -2836,5 +2842,151 @@ describe("attempt request usage merging", () => {
     expect(merge(first, second, 0).requestUsage).toEqual([...first.requestUsage, ...second.requestUsage]);
     expect(merge(first, { ...second, requestUsage: undefined }, 0).requestUsage).toBeNull();
     expect(merge(first, { ...second, tokensIn: null, tokensOut: null, requestUsage: undefined }, 0).requestUsage).toEqual(first.requestUsage);
+  });
+});
+
+
+describe("exec session request usage", () => {
+  const row = (n: number, response_id?: string) => JSON.stringify({ type: "token_usage_record", payload: { response_id, usage: { input_tokens: n, output_tokens: 2 } } });
+  function write(home: string, name: string, text: string) {
+    const dir = join(home, "sessions", "2026", "12", "11");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  function authWith(env: Record<string, string>): FakeAuth {
+    return { ...makeAuth(), client: { invoke: async (_id, run) => run({ env: { CODEX_API_KEY: SYNTHETIC_KEY, ...env }, strippedKeys: [] }) } };
+  }
+  it.each(["CODEX_HOME", "HOME"])("reads only its thread under %s in filename order", async key => {
+    const home = testDir("usage-home");
+    const codexHome = key === "HOME" ? join(home, ".codex") : home;
+    const { executor } = make([{ stdout: message("done"), writeSession: () => {
+      write(codexHome, "rollout-b-t1.jsonl", row(2));
+      write(codexHome, "rollout-a-t1.jsonl", row(1));
+      write(codexHome, "rollout-c-other.jsonl", "bad json");
+    } }], {}, authWith({ [key]: home }));
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+  });
+  it("reads subscription files before removing the temporary home", async () => {
+    let home = "";
+    const { executor } = make([{ stdout: message("done"), writeSession: env => {
+      home = env.CODEX_HOME;
+      write(home, "rollout-t1.jsonl", row(1));
+    } }], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[1, 0, 0, 2]]);
+    expect(existsSync(home)).toBe(false);
+  });
+  it("uses os.homedir when the child environment has no home", async () => {
+    const home = testDir("fallback-home");
+    vi.spyOn(os, "homedir").mockReturnValue(home);
+    const { executor } = make([{ stdout: message("ok"), writeSession: () => write(join(home, ".codex"), "rollout-t1.jsonl", row(7)) }], {}, authWith({}));
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[7, 0, 0, 2]]);
+  });
+  it("collects all retry threads and replaces merged usage", async () => {
+    const home = testDir("retry-home");
+    const { executor } = make([
+      { stdout: [ev({ type: "thread.started", thread_id: "first" })], exitCode: 1, stderr: "503 service unavailable", writeSession: () => write(home, "rollout-a-first.jsonl", row(1, "a")) },
+      { stdout: message("ok"), writeSession: () => write(home, "rollout-b-t1.jsonl", row(2, "b")) },
+    ], {}, authWith({ CODEX_HOME: home }));
+    const result = await executor.invoke({ ...base, ...retry });
+    expect(result.attempts).toBe(2);
+    expect(result.telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+  });
+  it("reads a resumed thread once and deduplicates repeated responses", async () => {
+    const { executor, log } = make([
+      { stdout: [ev({ type: "thread.started", thread_id: "t1" }), ev({ type: "error", message: "unexpected status 401 Unauthorized: token expired" })], exitCode: 1,
+        writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", row(1, "a")) },
+      { stdout: message("ok"), writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", [row(1, "a"), row(1, "a"), row(2, "b")].join("\n")) },
+    ], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    const result = await executor.invoke(base);
+    expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(result.telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+  });
+  it("leaves auth checkout errors without telemetry when no child was spawned", async () => {
+    const error = new ModelAuthClientError("checkpoint_uncertain", { profileId: "profile-1" });
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor, log } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(log).toHaveLength(0);
+    expect(error).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("leaves a spawn failure without telemetry or session reads", async () => {
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) }]);
+    const error = await executor.invoke(base).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("returns a result without telemetry unchanged and skips session reads", async () => {
+    const home = testDir("no-telemetry-home");
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ stdout: message("ok"), writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], {}, authWith({ CODEX_HOME: home }));
+    const result = { stdout: "ok", exitCode: 0, tokensUsed: 0 };
+    vi.spyOn(executor as unknown as { runInvocation: () => Promise<typeof result> }, "runInvocation").mockResolvedValue(result);
+    expect(await executor.invoke(base)).toBe(result);
+    expect(result).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("retains a thread from an attempt that throws before returning", async () => {
+    const home = testDir("throwing-attempt-home");
+    const telemetry = { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 };
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], stdinError: true,
+      writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], { auth: { invoke: async (_id, run) => {
+      try { return await run({ env: { CODEX_HOME: home, CODEX_API_KEY: SYNTHETIC_KEY }, strippedKeys: [] }); }
+      catch (error) { throw Object.assign(error as Error, { telemetry }); }
+    } } });
+    await expect(executor.invoke(base)).rejects.toMatchObject({ code: "EPIPE", telemetry: { requestUsage: [[3, 0, 0, 2]] } });
+  });
+  it("enriches carried telemetry even when no child was spawned", async () => {
+    const telemetry = { outcome: "error" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
+    const error = Object.assign(new Error("checkout failed"), { telemetry });
+    const { executor, log } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(log).toHaveLength(0);
+    expect(error.telemetry).toEqual({ ...telemetry, requestUsage: null });
+  });
+  it("enriches the original thrown error before temporary home cleanup", async () => {
+    const error = Object.assign(new Error("checkpoint failed"), { telemetry: { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 } });
+    let home = "";
+    const { executor } = make([{ stdout: message("ok"), writeSession: env => {
+      home = env.CODEX_HOME;
+      write(home, "rollout-t1.jsonl", row(3));
+    } }], { auth: { invoke: async (_id, run) => {
+      await run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] });
+      throw error;
+    } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(error).toMatchObject({ telemetry: { requestUsage: [[3, 0, 0, 2]] } });
+    expect(existsSync(home)).toBe(false);
+  });
+  it("does not discover session files for a protocol driver", async () => {
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ hang: true, dieOn: ["SIGTERM"] }], { protocolDriver: { run: async () => ({
+      result: { stdout: "ok", exitCode: 0, tokensUsed: 0, telemetry: { outcome: "success", numTurns: 1, durationMs: null, costUsd: null, tokensIn: 8, tokensOut: 2, requestUsage: [[8, 0, 0, 2]] } },
+      sawUnsafe: false, stopReason: null, threadId: "t1",
+    }) } });
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[8, 0, 0, 2]]);
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("keeps a failed call's exit and failure when session discovery fails", async () => {
+    const home = testDir("missing-home");
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], exitCode: 1, stderr: "503 service unavailable" }], {}, authWith({ CODEX_HOME: home }));
+    const result = await executor.invoke(base);
+    expect(result.exitCode).toBe(1);
+    expect(result.failure?.category).toBe("transient");
+    expect(result.telemetry?.requestUsage).toBeNull();
+  });
+  it.each(["limit", "missing", "no-thread", "read-error"])("returns null without changing success on %s", async mode => {
+    const home = testDir("usage-home");
+    const { executor } = make([{ stdout: mode === "no-thread" ? message("done").slice(1) : message("done"), writeSession: () => {
+      if (mode === "missing") return;
+      if (mode === "read-error") { vi.spyOn(fsPromises, "readdir").mockRejectedValue(new Error("read failed")); mkdirSync(join(home, "sessions")); return; }
+      write(home, "rollout-a-t1.jsonl", row(1));
+      write(home, "rollout-b-t1.jsonl", row(2));
+    } }], { sessionUsageMaxBytes: mode === "limit" ? Buffer.byteLength(row(1)) + 1 : undefined }, authWith({ CODEX_HOME: home }));
+    const result = await executor.invoke(base);
+    expect(result.exitCode).toBe(0);
+    expect(result.telemetry?.requestUsage).toBeNull();
   });
 });
