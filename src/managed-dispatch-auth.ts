@@ -282,7 +282,7 @@ export function managedRunConfigFields(
   if (decision?.kind !== "launch") return {};
   const modelFallbacks = copyModelFallbacks(decision.fallbackModels);
   const accountFallbacks = copyAccountFallbacks(decision.accountFallbacks);
-  // Read at each launch, so a setting change applies to the next run (and a retry reads the current value).
+  // Read at each managed launch, so a setting change applies from the next dispatch.
   const openrouterProviders = getOpenRouterProviders();
   return {
     ...(accountFallbacks ? { accountFallbacks } : {}),

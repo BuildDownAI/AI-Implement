@@ -247,10 +247,11 @@ one to ten provider slugs) and is edited on **Models & providers** through the
 `set_openrouter_providers` tool. `getOpenRouterProviders` reads it back; an
 unreadable stored value is treated as no limit.
 
-The limit applies by model id, and only to Claude Code calls. Each launch reads
-the setting and stamps it into `run_config.openrouterProviders`; the runner
-decodes it and passes it to the stage executor, which gives it to the OpenRouter
-meter only when the call's agent is `claude`. A Codex call gets no map, because
+The limit applies by model id, and only to Claude Code calls. Each managed
+launch reads the setting and stamps it into
+`run_config.openrouterProviders`; the runner decodes it and passes it to the
+stage executor, which gives it to the OpenRouter meter only when the call's
+agent is `claude`. A Codex call gets no map, because
 no one has proven `provider` on the Responses API that Codex uses. The meter
 itself checks whether the request body names a listed model.
 
@@ -258,8 +259,8 @@ For such a request the meter makes one body change: it appends
 `provider: { only: [<slugs>], sort: "price", allow_fallbacks: false }`, with
 every other byte of the body preserved. Requests for other models, and every
 Codex request, pass through unchanged. Because the setting is read at each
-launch, a change applies to the next run, and a retry reads the current value;
-the frozen stage snapshot is unchanged.
+managed launch, a change applies to the next run; a retry inside a run reuses
+the value stamped into its envelope. The frozen stage snapshot is unchanged.
 
 With `allow_fallbacks: false`, OpenRouter will not substitute an endpoint
 outside the list. When every listed endpoint is down, OpenRouter refuses the

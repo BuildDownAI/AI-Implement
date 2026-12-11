@@ -447,6 +447,13 @@ describe("buildImplRunConfig", () => {
       openrouterProviders: providers,
     });
     expect(decodeRunConfig(encodeRunConfig(runConfig)).openrouterProviders).toEqual(providers);
+    expect("openrouterProviders" in buildImplRunConfig({
+      issue: implBaseIssue,
+      mapping,
+      baseBranch: mapping.defaultBranch,
+      retryPolicy: DEFAULT_RETRY_POLICY,
+      openrouterProviders: {},
+    })).toBe(false);
     expect(() => buildImplRunConfig({
       issue: implBaseIssue,
       mapping,
