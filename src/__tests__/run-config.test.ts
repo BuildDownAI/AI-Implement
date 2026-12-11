@@ -63,6 +63,27 @@ describe("run-config envelope", () => {
     const b64 = Buffer.from(JSON.stringify(withExtra), "utf-8").toString("base64");
     expect(decodeRunConfig(b64).issue.identifier).toBe("AII-1");
   });
+  it("keeps repoPromptFiles: ignore on a raw decode and leaves unrelated issue data intact", () => {
+    const b64 = Buffer.from(JSON.stringify({ ...full, repoPromptFiles: "ignore" }), "utf-8").toString("base64");
+    const decoded = decodeRunConfig(b64);
+    expect(decoded.repoPromptFiles).toBe("ignore");
+    expect(decoded.issue).toEqual(full.issue);
+    expect(decoded.issue.identifier).toBe("AII-1");
+    expect(decoded.prNumber).toBe("42");
+  });
+  it("drops an invalid repoPromptFiles value without throwing and without materializing the key", () => {
+    const b64 = Buffer.from(JSON.stringify({ ...full, repoPromptFiles: "other" }), "utf-8").toString("base64");
+    const decoded = decodeRunConfig(b64);
+    expect("repoPromptFiles" in decoded).toBe(false);
+    expect(decoded.issue.identifier).toBe("AII-1");
+  });
+  it("does not materialize repoPromptFiles when absent", () => {
+    expect("repoPromptFiles" in decodeRunConfig(encodeRunConfig(full))).toBe(false);
+  });
+  it("round-trips repoPromptFiles: ignore through the generic encoder", () => {
+    const cfg: RunConfigV1 = { ...full, repoPromptFiles: "ignore" };
+    expect(decodeRunConfig(encodeRunConfig(cfg)).repoPromptFiles).toBe("ignore");
+  });
   it("throws on unsupported version", () => {
     const b64 = Buffer.from(JSON.stringify({ ...full, v: 2 }), "utf-8").toString("base64");
     expect(() => decodeRunConfig(b64)).toThrow(/unsupported run_config version/i);
