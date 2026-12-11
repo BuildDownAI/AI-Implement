@@ -241,6 +241,13 @@ describe("every declared write handler wraps its side effect in ctx.run under a 
     );
   });
 
+  it("documents exactly the declared write handlers in the Writes table", () => {
+    const table = MCP_DOC.match(/Writes, declared:\n\n(\|[^\n]*\n)+/);
+    expect(table, "could not locate the Writes table in docs/mcp-server.md").not.toBeNull();
+    const names = [...table![0].matchAll(/^\| `([a-z][a-z0-9_]*)` \| admin \|/gm)].map((match) => match[1]);
+    expect(names.sort()).toEqual(writeEntries.map(({ toolName }) => toolName).sort());
+  });
+
   it.each(writeEntries.map(({ toolName, identifier }) => [toolName, identifier] as const))(
     "%s (%s) contains a journaled side effect (ctx.run( or an object client call) and retryPolicy in its definition",
     (_toolName, identifier) => {
