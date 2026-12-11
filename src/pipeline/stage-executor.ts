@@ -94,6 +94,8 @@ export interface StageExecutorOptions {
   /** Meter startup seam; a rejection falls back to the fixed OpenRouter endpoint. */
   startMeter?: (options?: StartOpenRouterMeterOptions) => Promise<OpenRouterMeter>;
   accountFallbacks?: AccountFallbacks;
+  /** Model id to provider endpoint slugs, passed to the meter for Claude Code calls only. */
+  openrouterProviders?: Record<string, string[]>;
   fallbackModels?: Partial<Record<StageName, string>>;
   workspaceDir: string;
   /** The injected legacy executor, returned untouched when no snapshot is supplied. */
@@ -305,7 +307,12 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         if (selection.provider === "openrouter") {
           meterAttempted = true;
           try {
-            meter = await (options.startMeter ?? startOpenRouterMeter)({ sessionId: openrouterSessionId });
+            // A Codex call gets no map: no one has proved `provider` on the Responses API that Codex uses.
+            const providers = selection.agent === "claude" ? options.openrouterProviders : undefined;
+            meter = await (options.startMeter ?? startOpenRouterMeter)({
+              sessionId: openrouterSessionId,
+              ...(providers && Object.keys(providers).length ? { providers } : {}),
+            });
             call.openrouterBaseUrl = meter.baseUrl;
           } catch {
             console.warn(OPENROUTER_METER_START_WARNING);

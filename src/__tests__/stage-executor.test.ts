@@ -1490,6 +1490,54 @@ describe("stage-owned OpenRouter meter", () => {
     for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId });
   });
 
+  it.each(["claude", "codex"] as const)("passes the provider map to a %s + OpenRouter meter only for Claude", async (agent) => {
+    const providers = { "moonshotai/kimi-k2": ["moonshotai", "together"] };
+    const runId = "run-scoped-44444444-4444-4444-8444-444444444444";
+    const selected: ResolvedAgentSnapshotV1 = {
+      ...meteredSnapshot,
+      stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent } },
+      profiles: { ...meteredSnapshot.profiles, implementation: { ...meteredSnapshot.profiles.implementation, agent } },
+    };
+    const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected, auth: fakeAuth(), openrouterSessionId: runId,
+      openrouterProviders: providers, startMeter,
+      ...(agent === "claude" ? { createClaude: () => fakeExec() as never } : { createCodex: () => fakeExec() }),
+    });
+
+    await ex.invoke({ ...base, agentStage: "implementation" });
+
+    expect(startMeter).toHaveBeenCalledOnce();
+    const [options] = startMeter.mock.calls[0];
+    if (agent === "claude") {
+      expect(options).toEqual({ sessionId: runId, providers });
+    } else {
+      expect(options).toEqual({ sessionId: runId });
+      expect(options).not.toHaveProperty("providers");
+    }
+  });
+
+  it("omits the provider map from a Claude + OpenRouter meter when the map is empty", async () => {
+    const runId = "run-scoped-55555555-5555-4555-8555-555555555555";
+    const selected: ResolvedAgentSnapshotV1 = {
+      ...meteredSnapshot,
+      stages: { ...meteredSnapshot.stages, implementation: { ...meteredSnapshot.stages.implementation, agent: "claude" } },
+      profiles: { ...meteredSnapshot.profiles, implementation: { ...meteredSnapshot.profiles.implementation, agent: "claude" } },
+    };
+    const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: selected, auth: fakeAuth(), openrouterSessionId: runId,
+      openrouterProviders: {}, startMeter, createClaude: () => fakeExec() as never,
+    });
+
+    await ex.invoke({ ...base, agentStage: "implementation" });
+
+    expect(startMeter).toHaveBeenCalledOnce();
+    const [options] = startMeter.mock.calls[0];
+    expect(options).toEqual({ sessionId: runId });
+    expect(options).not.toHaveProperty("providers");
+  });
+
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {
     const first = fakeMeter([{ generationId: "gen-first", costUsd: "0.1" }]);
     const second = fakeMeter([{ generationId: "gen-second", costUsd: "0.2" }]);

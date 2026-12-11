@@ -141,6 +141,8 @@ export interface RunConfigV1 {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
   accountFallbacks?: AccountFallbacks;
+  /** Model id to provider endpoint slugs, limiting Claude Code calls on OpenRouter. Absent = no limit. */
+  openrouterProviders?: Record<string, string[]>;
   v: 1;
   issue: { id: string; identifier: string; title: string; description: string };
   reviewOnly?: {
@@ -560,6 +562,7 @@ export interface ImplRunConfigInput {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
   accountFallbacks?: AccountFallbacks;
+  openrouterProviders?: Record<string, string[]>;
   issue: { id: string; identifier: string; title: string; description?: string | null; profiles?: string[]; assigneeName?: string };
   mapping: RepoMapping;
   baseBranch: string;
@@ -583,6 +586,7 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
     modelPrices: input.modelPrices,
     modelFallbacks: input.modelFallbacks,
     accountFallbacks: input.accountFallbacks,
+    openrouterProviders: input.openrouterProviders,
     runnerPhase: "implementation",
     issue,
     mapping,
@@ -598,6 +602,7 @@ export interface RunConfigBuildInput {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
   accountFallbacks?: AccountFallbacks;
+  openrouterProviders?: Record<string, string[]>;
   runnerPhase: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
   issue: { id: string; identifier: string; title: string; description?: string | null; profiles?: string[]; assigneeName?: string };
   mapping: RepoMapping;
@@ -630,10 +635,12 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
   const modelPrices = copyModelPrices(input.modelPrices);
   const modelFallbacks = copyModelFallbacks(input.modelFallbacks);
   const accountFallbacks = copyAccountFallbacks(input.accountFallbacks);
+  const openrouterProviders = copyOpenRouterProviders(input.openrouterProviders);
   return {
     ...(modelPrices ? { modelPrices } : {}),
     ...(modelFallbacks ? { modelFallbacks } : {}),
     ...(accountFallbacks ? { accountFallbacks } : {}),
+    ...(openrouterProviders ? { openrouterProviders } : {}),
     v: 1,
     issue: {
       id: issue.id,
@@ -756,6 +763,8 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (fallbacks) out.modelFallbacks = fallbacks;
   const accounts = copyAccountFallbacks(cfg.accountFallbacks);
   if (accounts) out.accountFallbacks = accounts;
+  const openrouterProviders = copyOpenRouterProviders(cfg.openrouterProviders);
+  if (openrouterProviders) out.openrouterProviders = openrouterProviders;
   if (prNumber !== undefined) out.prNumber = prNumber;
   if (cfg.reviewOnly !== undefined) {
     if (!isRec(cfg.reviewOnly) || !isReviewerSelectionArray(cfg.reviewOnly.reviewers) || cfg.reviewOnly.reviewers.length === 0
@@ -838,4 +847,11 @@ export function checkOpenRouterProviders(value: unknown): Record<string, string[
     }
   }
   return Object.fromEntries(entries) as Record<string, string[]>;
+}
+
+/** Validated endpoint map: malformed present values throw, and an empty map is omitted. */
+export function copyOpenRouterProviders(value: unknown): Record<string, string[]> | undefined {
+  if (value === undefined) return undefined;
+  const providers = checkOpenRouterProviders(value);
+  return Object.keys(providers).length ? providers : undefined;
 }

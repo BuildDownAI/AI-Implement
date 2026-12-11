@@ -10,11 +10,13 @@ import type * as StoreModule from "../agent-config-store.js";
 import type * as OwnershipModule from "../model-session-ownership.js";
 import type * as SessionModule from "../model-session-store.js";
 import type * as PrepModule from "../agent-run-preparation.js";
+import type * as SettingsModule from "../orchestrator-settings.js";
 import type { ModelAuthRuntime } from "../model-auth-runtime.js";
 import { createModelSessionKeyProvider } from "../model-session-keys.js";
 import { AB_TEST_STAGE_NAMES, type AbTestStageName } from "../agent-config.js";
 import type { DispatchAdmissionKind } from "../dispatch-admission.js";
-import { makeChatGptPlanRecord } from "./helpers/builders.js";
+import { makeChatGptPlanRecord, makeMapping } from "./helpers/builders.js";
+import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { testDb } from "./helpers/test-db.js";
 
 const OPERATOR = { synthetic: "operator" };
@@ -24,6 +26,7 @@ let dedup: typeof DedupModule;
 let adapter: typeof AdapterModule;
 let prepMod: typeof PrepModule;
 let store: typeof StoreModule;
+let settings: typeof SettingsModule;
 let own: typeof OwnershipModule;
 let sessions: SessionModule.ModelSessionStore;
 let ownership: OwnershipModule.ModelSessionOwnership;
@@ -103,12 +106,13 @@ beforeEach(async () => {
       dedup: () => import("../dedup.js"),
       adapter: () => import("../managed-dispatch-auth.js"),
       store: () => import("../agent-config-store.js"),
+      settings: () => import("../orchestrator-settings.js"),
       own: () => import("../model-session-ownership.js"),
       sessionMod: () => import("../model-session-store.js"),
       prepMod: () => import("../agent-run-preparation.js"),
     },
   })).modules;
-  ({ dedup, adapter, store, own, prepMod } = modules);
+  ({ dedup, adapter, store, settings, own, prepMod } = modules);
   sessions = modules.sessionMod.createModelSessionStore({
     keys: createModelSessionKeyProvider({ RUNNER_TOKEN_SECRET: "synthetic-managed-secret" }),
     verifyOwner: own.sessionOwnerVerifier,
@@ -496,6 +500,29 @@ it("carries preparation fallbacks and pairs managed envelope fields", async () =
   expect(adapter.managedRunConfigFields(decision)).toEqual({ agentConfig: decision.snapshot, modelFallbacks: { planning: "fallback-model" } });
   expect(adapter.managedRunConfigFields({ ...decision, fallbackModels: {} })).toEqual({ agentConfig: decision.snapshot });
   expect(adapter.managedRunConfigFields({ kind: "launch", snapshot: decision.snapshot })).toEqual({ agentConfig: decision.snapshot });
+  expect(adapter.managedRunConfigFields({ kind: "legacy" })).toEqual({});
+  expect(adapter.managedRunConfigFields(undefined)).toEqual({});
+});
+
+it("carries the stored OpenRouter provider map on launches only, and reads it at each launch", async () => {
+  const providers = { "moonshotai/kimi-k2": ["moonshotai", "together"] };
+  settings.setOpenRouterProviders(providers);
+  const decision = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+  expect(adapter.managedRunConfigFields(decision).openrouterProviders).toEqual(providers);
+
+  // The managed fields merge into both envelope builders and survive the round trip.
+  const rc = await import("../run-config.js");
+  const mapping = makeMapping();
+  const issue = { id: "i", identifier: "AII-1", title: "t", description: "d" };
+  const fields = adapter.managedRunConfigFields(decision);
+  const impl = rc.buildImplRunConfig({ issue, mapping, baseBranch: mapping.defaultBranch, retryPolicy: DEFAULT_RETRY_POLICY, ...fields });
+  expect(rc.decodeRunConfig(rc.encodeRunConfig(impl)).openrouterProviders).toEqual(providers);
+  const generic = rc.buildRunConfig({ runnerPhase: "planning", issue, mapping, retryPolicy: null, ...fields });
+  expect(rc.decodeRunConfig(rc.encodeRunConfig(generic)).openrouterProviders).toEqual(providers);
+
+  // A cleared (or absent) setting produces the exact prior result, and non-launch decisions never read it.
+  settings.setOpenRouterProviders({});
+  expect(adapter.managedRunConfigFields(decision)).toEqual({ agentConfig: decision.snapshot });
   expect(adapter.managedRunConfigFields({ kind: "legacy" })).toEqual({});
   expect(adapter.managedRunConfigFields(undefined)).toEqual({});
 });
