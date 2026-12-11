@@ -1686,6 +1686,8 @@ describe("call details contract", () => {
       { reason: "missing_token_sums", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [null, null, null, 1] }],
     ["missing output", rows(1), { tokensOut: null }, false,
       { reason: "missing_token_sums", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [1, null, null, null] }],
+    ["empty list, missing input", [] as Array<[number, number, number, number]>, { tokensIn: null }, false, null],
+    ["empty list, missing output", [] as Array<[number, number, number, number]>, { tokensOut: null }, false, null],
     ["input mismatch", rows(1), { tokensIn: 2 }, false,
       { reason: "token_sum_mismatch", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [2, null, null, 1] }],
     ["output mismatch", rows(1), { tokensOut: 2 }, false,
