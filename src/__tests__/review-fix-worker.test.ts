@@ -244,6 +244,19 @@ describe("GithubReviewFixWorker.launch private envelope capability", () => {
     expect(dispatched.ref).toBe("release");
   });
 
+  it.each([undefined, "ignore"] as const)("private review-fix forwards stored repo prompt setting %s", async (setting) => {
+    if (setting) {
+      const { getDb } = await import("../dedup.js");
+      getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run("repo_prompt_files", setting);
+    }
+    const { sent } = await run(privateProbe);
+    const { decodeTrustedRunConfig } = await import("../run-config.js");
+    const cfg = decodeTrustedRunConfig(sent!.inputs.run_config);
+    expect(cfg.credentials?.resultToken).toBe("secret-result");
+    if (setting) expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+    else expect(cfg).not.toHaveProperty("repoPromptFiles");
+  });
+
   it("private path: trusted decoder returns bearers, generic omits them, no top-level bearers", async () => {
     const { sent, plan, outcome, scopeStore } = await run(privateProbe);
     const { decodeRunConfig, decodeTrustedRunConfig } = await import("../run-config.js");
@@ -430,6 +443,23 @@ describe("GithubReviewFixWorker.launch", () => {
     const outcome = await worker.launch(await worker.prepare(makeAttempt()));
     expect(outcome).toEqual({ status: "unknown" });
     expect(t.dispatchCalls).toHaveLength(0);
+  });
+
+  it.each([undefined, "ignore"] as const)("review-fix forwards stored repo prompt setting %s", async (setting) => {
+    seedMapping();
+    if (setting) {
+      const { getDb } = await import("../dedup.js");
+      getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run("repo_prompt_files", setting);
+    }
+    const { resolver } = makeCredentials();
+    const t = makeTransport();
+    const worker = new workerModule.GithubReviewFixWorker({ credentials: resolver, transport: t.transport });
+    await worker.launch(await worker.prepare(makeAttempt()));
+    const inputs = (t.dispatchCalls[0] as { inputs: { run_config: string } }).inputs;
+    const { decodeRunConfig } = await import("../run-config.js");
+    const cfg = decodeRunConfig(inputs.run_config);
+    if (setting) expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+    else expect(cfg).not.toHaveProperty("repoPromptFiles");
   });
 
   it("dispatches once, returns accepted with a run_attempt of 1, and carries no secret fields", async () => {

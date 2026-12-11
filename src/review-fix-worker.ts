@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "./orchestrator-settings.js";
 /**
  * Production `ReviewFixWorkerPort` (AII-829) for the Restate review-fix pilot
  * (AII-769/AII-793): the only capability that calls out to GitHub Actions on
@@ -337,6 +338,7 @@ function buildLaunchInputs(
       deadlineAt: plan.deadlineAt,
     },
     retryPolicy,
+    repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
     ...managedRunConfigFields(managed ? { ...managed, kind: "launch" } : undefined),
   });
 
