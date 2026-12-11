@@ -1,4 +1,5 @@
 import { commentInstructionReviewRubric } from "../pipeline/feedback-loop-core.js";
+import { RUN_LEARNINGS_INSTRUCTION } from "../pipeline/run-learnings.js";
 import { createStageExecutor } from "../pipeline/stage-executor.js";
 import { ModelAuthClientError, type ModelInvocation } from "../model-auth-client.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
@@ -114,6 +115,7 @@ const INSTALL_FAILURE_BLOCK = "\n\n## Dependency install failed\n\n`npm ci` fail
 const VERIFY_HOOK_BLOCK = "\n\n## Verify hook\n\nAfter each pass the pipeline runs this repo's verify hook (build and checks) and sends you its output if it fails. You do not need to repeat full builds in a loop; you can still run a build when you want to.";
 
 const REVIEW_FEEDBACK_BLOCK = "\n\n## Reviewer Feedback\n\nYou previously attempted to implement ENG-1: T.\n\nReviewer issues:\n1. fix it\n\nReviewer feedback:\nnot done yet\n\nPlease address every listed issue and use the feedback for context.";
+const LESSON_BLOCK = `\n\n${RUN_LEARNINGS_INSTRUCTION}`;
 
 const PAST_LESSONS_BLOCK = "<past_lessons>\nUse the schema before changing the query.\n</past_lessons>";
 const PAST_LESSONS_SUFFIX = `\n\n${PAST_LESSONS_BLOCK}\n\nIn your summary, name each past lesson that you used.`;
@@ -156,7 +158,7 @@ describe("feedbackLoopStep — past lessons (AII-2242)", () => {
 
     expect(mockImplementRun).toHaveBeenCalledTimes(2);
     expect(mockImplementRun.mock.calls[0][1].prompt).toBe(FALLBACK_BASE_PROMPT);
-    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(FALLBACK_BASE_PROMPT + REVIEW_FEEDBACK_BLOCK);
+    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(FALLBACK_BASE_PROMPT + REVIEW_FEEDBACK_BLOCK + LESSON_BLOCK);
     expect(mockImplementRun.mock.calls[0][1].prompt).not.toContain("<past_lessons>");
     expect(mockImplementRun.mock.calls[1][1].prompt).not.toContain("<past_lessons>");
   });
@@ -184,7 +186,7 @@ describe("feedbackLoopStep — past lessons (AII-2242)", () => {
     expect(mockImplementRun).toHaveBeenCalledTimes(2);
     expect(mockImplementRun.mock.calls[0][1].prompt).toBe("Follow WORKFLOW.md instructions" + INSTALL_FAILURE_BLOCK);
     expect(mockImplementRun.mock.calls[1][1].prompt).toBe(
-      "Follow WORKFLOW.md instructions" + INSTALL_FAILURE_BLOCK + REVIEW_FEEDBACK_BLOCK,
+      "Follow WORKFLOW.md instructions" + INSTALL_FAILURE_BLOCK + REVIEW_FEEDBACK_BLOCK + LESSON_BLOCK,
     );
   });
 
@@ -202,7 +204,7 @@ describe("feedbackLoopStep — past lessons (AII-2242)", () => {
     expect(mockImplementRun).toHaveBeenCalledTimes(2);
     expect(mockImplementRun.mock.calls[0][1].prompt).toBe(FALLBACK_BASE_PROMPT + VERIFY_HOOK_BLOCK);
     expect(mockImplementRun.mock.calls[1][1].prompt).toBe(
-      FALLBACK_BASE_PROMPT + VERIFY_HOOK_BLOCK + REVIEW_FEEDBACK_BLOCK,
+      FALLBACK_BASE_PROMPT + VERIFY_HOOK_BLOCK + REVIEW_FEEDBACK_BLOCK + LESSON_BLOCK,
     );
   });
 
@@ -390,7 +392,7 @@ describe("feedbackLoopStep — planning context routing", () => {
     expect(mockImplementRun).toHaveBeenCalledTimes(2);
     const suffix = checklist ? ACCEPTANCE_CHECKLIST : "";
     expect(mockImplementRun.mock.calls[0][1].prompt).toBe(FALLBACK_BASE_PROMPT + PAST_LESSONS_SUFFIX + suffix);
-    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(FALLBACK_BASE_PROMPT + REVIEW_FEEDBACK_BLOCK + suffix);
+    expect(mockImplementRun.mock.calls[1][1].prompt).toBe(FALLBACK_BASE_PROMPT + REVIEW_FEEDBACK_BLOCK + LESSON_BLOCK + suffix);
     for (const [ , inputs ] of mockImplementRun.mock.calls) {
       expect(inputs.prompt).not.toContain("1. Foo.");
       expect(inputs.prompt).not.toContain("1. Exact case.");

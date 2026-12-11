@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { prepareScratchExclusion } from "../pipeline/scratch-exclude.js";
 import { EXTERNAL_REVIEW_PENDING_NEXT_STEP, isReviewLedgerFindingGating, postPushReviewStep, reportReviewerSelectionFailure } from "../pipeline/steps/post-push-review.js";
+import { RUN_LEARNINGS_INSTRUCTION } from "../pipeline/run-learnings.js";
 import type { LLMExecutor, PipelineContextData } from "../pipeline/types.js";
 import { OperatorCancelledError, PrMergedError } from "../pipeline/operator-cancelled.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
@@ -7047,7 +7048,9 @@ Checks:
 
 - **Diff review — Passed:** Inspected the supplied diff.
 
-</reviewer_feedback>`;
+</reviewer_feedback>
+
+${RUN_LEARNINGS_INSTRUCTION}`;
     expect(fixPrompt).toBe(expectedPrompt);
   });
 
