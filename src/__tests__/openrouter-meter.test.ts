@@ -1263,4 +1263,53 @@ describe("startOpenRouterMeter", () => {
     for (const sentinel of ["body-sentinel", "auth-header-sentinel"]) expect(text).not.toContain(sentinel);
     expect(logs).toEqual([]);
   });
+
+  /**
+   * Makes the meter's own upstream request throw synchronously, as ClientRequest does for a
+   * request target it refuses. The test's client calls a different port, so it still reaches the
+   * meter; a Node server rejects such a target before the handler, which is why the throw lives here.
+   */
+  function refuseUpstreamRequests(upstreamPort: number): void {
+    const genuine = http.request;
+    vi.spyOn(http, "request").mockImplementation(((options: http.RequestOptions, callback?: (res: http.IncomingMessage) => void) => {
+      if (Number(options.port) === upstreamPort) throw new TypeError("Request path contains unescaped characters");
+      return genuine(options, callback);
+    }) as typeof http.request);
+  }
+
+  it("answers 502 Bad gateway when a buffered POST target is refused at end of body", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const logs = captureLogs();
+    refuseUpstreamRequests(Number(new URL(upstream.url).port));
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    const reply = await rawCall(meter, `{"model":"${ROUTED_MODEL}"}`, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(502);
+    expect(reply.bytes.toString("utf8")).toBe("Bad gateway");
+    expect(logs).toEqual([[FIXED_ERROR_LOG]]);
+    // The request never began forwarding, so it leaves no call entry.
+    expect(meter.calls()).toEqual([]);
+  });
+
+  it("answers 502 Bad gateway when a buffered POST target is refused over the copy cap", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const logs = captureLogs();
+    refuseUpstreamRequests(Number(new URL(upstream.url).port));
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    const body = makeCappedBody(1);
+    const reply = await rawChunkedCall(meter, [
+      body.subarray(0, 1024 * 1024),
+      body.subarray(1024 * 1024, 2 * 1024 * 1024),
+      body.subarray(2 * 1024 * 1024),
+    ], MESSAGES_PATH);
+
+    expect(reply.status).toBe(502);
+    expect(reply.bytes.toString("utf8")).toBe("Bad gateway");
+    expect(logs).toEqual([[FIXED_ERROR_LOG]]);
+    expect(meter.calls()).toEqual([]);
+  });
 });

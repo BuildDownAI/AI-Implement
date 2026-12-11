@@ -3,9 +3,34 @@ import type { RepoMapping } from "../config.js";
 
 const startMock = vi.hoisted(() => ({ start: vi.fn() }));
 
+// The local gap-fill builds its envelope internally, so a test injects a decoded map here to
+// model one carried by an older envelope. The current setting comes from the orchestrator.
+const envelopeState = vi.hoisted(() => ({
+  staleProviders: undefined as Record<string, string[]> | undefined,
+  currentProviders: {} as Record<string, string[]>,
+}));
+
 vi.mock("../local-docker.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../local-docker.js")>();
   return { ...actual, startLocalRunnerContainer: startMock.start };
+});
+
+vi.mock("../run-config.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../run-config.js")>();
+  return {
+    ...actual,
+    decodeRunConfig: (encoded: string) => {
+      const decoded = actual.decodeRunConfig(encoded);
+      return envelopeState.staleProviders
+        ? { ...decoded, openrouterProviders: envelopeState.staleProviders }
+        : decoded;
+    },
+  };
+});
+
+vi.mock("../orchestrator-settings.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../orchestrator-settings.js")>();
+  return { ...actual, getOpenRouterProviders: () => envelopeState.currentProviders };
 });
 
 const { dispatchLocalGapfill } = await import("../local-gapfill.js");
@@ -50,6 +75,8 @@ function input(extra: Record<string, unknown> = {}) {
 beforeEach(() => {
   startMock.start.mockReset();
   startMock.start.mockResolvedValue({ containerId: "c", containerName: "c" });
+  envelopeState.staleProviders = undefined;
+  envelopeState.currentProviders = {};
 });
 
 describe("dispatchLocalGapfill managed input (AII-1392)", () => {
@@ -145,4 +172,36 @@ it("carries a supplied baseBranch and omits it when not given", async () => {
   expect(decodeRunConfig(startMock.start.mock.calls.at(-1)![0].extraEnv.AI_IMPLEMENT_RUN_CONFIG).baseBranch).toBe("ai-implement/feature/eng-7");
   await dispatchLocalGapfill(input({ anthropicApiKey: "k" }));
   expect(decodeRunConfig(startMock.start.mock.calls.at(-1)![0].extraEnv.AI_IMPLEMENT_RUN_CONFIG)).not.toHaveProperty("baseBranch");
+});
+
+describe("OpenRouter providers in a local gap-fill envelope (AII-2315)", () => {
+  const stale = { "stale/model": ["stale/endpoint"] };
+
+  it("drops a stale decoded map from a legacy envelope when the setting is empty", async () => {
+    envelopeState.staleProviders = stale;
+    const result = await dispatchLocalGapfill(input({ anthropicApiKey: "k" }));
+    expect(result.runConfig).not.toHaveProperty("openrouterProviders");
+    const encoded = startMock.start.mock.calls.at(-1)![0].extraEnv.AI_IMPLEMENT_RUN_CONFIG;
+    const envelope = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+    expect(envelope).not.toHaveProperty("openrouterProviders");
+  });
+
+  it("drops a stale decoded map from the managed run config when the setting is empty", async () => {
+    envelopeState.staleProviders = stale;
+    const result = await dispatchLocalGapfill(input({ managed: { decision: decision(), modelAuthUrl: "http://host.docker.internal:8080" } }));
+    const arg = startMock.start.mock.calls.at(-1)![0];
+    expect(result.runConfig).not.toHaveProperty("openrouterProviders");
+    expect(arg.protectedModelAuth.runConfig).not.toHaveProperty("openrouterProviders");
+    expect(arg.extraEnv ?? {}).not.toHaveProperty("AI_IMPLEMENT_RUN_CONFIG");
+  });
+
+  it("replaces a stale decoded map with the current setting", async () => {
+    const current = { "current/model": ["current/endpoint"] };
+    envelopeState.staleProviders = stale;
+    envelopeState.currentProviders = current;
+    const result = await dispatchLocalGapfill(input({ managed: { decision: decision(), modelAuthUrl: "http://host.docker.internal:8080" } }));
+    const arg = startMock.start.mock.calls.at(-1)![0];
+    expect(result.runConfig.openrouterProviders).toEqual(current);
+    expect(arg.protectedModelAuth.runConfig.openrouterProviders).toEqual(current);
+  });
 });

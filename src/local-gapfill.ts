@@ -80,7 +80,12 @@ export async function dispatchLocalGapfill(input: DispatchLocalGapfillInput): Pr
     reviewOnly: input.reviewOnly,
     reviewFix: input.reviewFix,
   })));
-  const runConfig: RunConfigV1 = input.managed ? { ...decoded, ...managedRunConfigFields(input.managed.decision) } : decoded;
+  // The decoded envelope can carry an old copy of the orchestrator-wide provider map. Drop it
+  // before merging the current managed fields, which omit an empty setting: otherwise clearing
+  // the setting would leave the stale map (and its provider pins) in the run config.
+  const decodedBase: RunConfigV1 = { ...decoded };
+  delete decodedBase.openrouterProviders;
+  const runConfig: RunConfigV1 = input.managed ? { ...decodedBase, ...managedRunConfigFields(input.managed.decision) } : decodedBase;
 
   let protectedModelAuth: LocalRunnerInput["protectedModelAuth"];
   if (input.managed) {

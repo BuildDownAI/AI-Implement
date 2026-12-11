@@ -1272,4 +1272,12 @@ describe("checkOpenRouterProviders", () => {
   it.each([null, [], 1, "text", true, { "": ["slug"] }, { " ": ["slug"] }, { model: [] }, { model: [""] }, { model: [" "] }, { model: [1] }, { model: "slug" }, { model: Array(11).fill("slug") }, Object.fromEntries(Array.from({ length: 21 }, (_, i) => ["model" + i, ["slug"]]))])("rejects %j", value => {
     expect(() => checkOpenRouterProviders(value)).toThrow();
   });
+  it.each([" model/id", "model/id ", "  model/id  "])("refuses a model id with surrounding whitespace: %j", model => {
+    expect(() => checkOpenRouterProviders({ [model]: ["slug"] })).toThrow(/leading or trailing spaces/);
+    expect(() => checkOpenRouterProviders({ [model]: ["slug"] })).toThrow(model);
+  });
+  it.each([" slug", "slug ", "  slug  "])("refuses a slug with surrounding whitespace and names the model: %j", slug => {
+    expect(() => checkOpenRouterProviders({ "model/id": [slug] })).toThrow(/leading or trailing spaces/);
+    expect(() => checkOpenRouterProviders({ "model/id": [slug] })).toThrow(/model\/id/);
+  });
 });

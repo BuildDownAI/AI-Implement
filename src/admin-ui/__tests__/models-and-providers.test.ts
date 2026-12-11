@@ -524,6 +524,35 @@ describe("OpenRouter providers by model", () => {
     await win.loadModelsAndProviders();
     return { win, api, poll, save: () => win.eval('mpSaveProviders()') as Promise<void> };
   }
+  // A fixture whose provider read fails once, then recovers so a later Refresh reads again.
+  async function failureFixture(failure: 'http' | 'reject' | 'refusal') {
+    const dom = new JSDOM(modelsAndProvidersHtml, { runScripts: 'outside-only' });
+    const win = dom.window;
+    win.isAdmin = () => true;
+    win.esc = win.escAttr = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+    let activate = () => {};
+    win.registerPage = (_route: string, callback: () => void) => { activate = callback; };
+    win.setInterval = (() => 0) as typeof win.setInterval;
+    let failing = true;
+    const recovered = answer({ providers: { 'model/id': ['wafer/us'] } });
+    const api = vi.fn(async (path: string, options?: { method?: string; body?: string }) => {
+      if (path.endsWith('get_openrouter_providers') && failing) {
+        if (failure === 'reject') throw new Error('Connection lost');
+        if (failure === 'http') return { ok: false, status: 503, json: async () => ({ error: 'Restate unavailable' }) };
+        return { ok: true, json: async () => answer({ status: 400, body: { error: 'get refused' } }) };
+      }
+      return { ok: true, json: async () =>
+        path.endsWith('get_openrouter_providers') ? recovered :
+        path.endsWith('set_openrouter_providers') ? answer(JSON.parse(options!.body!).args) :
+        path === '/api/model-accounts' ? { accounts: [] } :
+        path === '/api/agent-defaults' ? { mode: 'legacy', stages: {} } : {} };
+    });
+    win.api = api;
+    win.eval(modelsAndProvidersScript);
+    activate();
+    await win.loadModelsAndProviders();
+    return { win, api, recover: () => { failing = false; } };
+  }
   it("shows stored rows, saves CSV edits, preserves edits on import and polling, and clears all rows", async () => {
     const saved = { providers: { 'model/id': ['relace/fp4', 'fireworks/spot'] } };
     const { win, api, poll, save } = await fixture();
@@ -549,14 +578,44 @@ describe("OpenRouter providers by model", () => {
   it.each([
     answer({ status: 400, body: { error: 'bad <img src=x>' } }),
     { content: [{ type: 'text', text: 'forbidden <img src=x>' }] },
-  ])("shows inner refusal or plain text safely on load and save: %j", async reply => {
-    const { win, save } = await fixture(reply, reply);
+  ])("shows inner refusal or plain text safely on load and refuses Save: %j", async reply => {
+    const { win, api, save } = await fixture(reply, reply);
     try {
       const expected = reply.content[0].text.startsWith('{') ? 'bad <img src=x>' : 'forbidden <img src=x>';
       expect(win.document.getElementById('mp-provider-error')!.textContent).toBe(expected);
       await save();
-      expect(win.document.getElementById('mp-provider-error')!.textContent).toBe(expected);
+      // A failed read leaves no basis for a save: refuse it instead of sending the empty table.
+      expect(win.document.getElementById('mp-provider-error')!.textContent).toMatch(/providers could not be read/i);
+      expect(api.mock.calls.some(([path]) => path.endsWith('set_openrouter_providers'))).toBe(false);
       expect(win.document.querySelector('img')).toBeNull();
+    } finally { win.close(); }
+  });
+  it.each([
+    ['an HTTP failure', 'http'],
+    ['a rejected read', 'reject'],
+    ['a tool refusal', 'refusal'],
+  ] as const)('refuses Save after %s, retries the read, and then saves', async (_label, failure) => {
+    const { win, api, recover } = await failureFixture(failure);
+    try {
+      const errorEl = win.document.getElementById('mp-provider-error')!;
+      expect(errorEl.textContent).not.toBe('');
+      expect(win.document.querySelectorAll('#mp-provider-rows tr')).toHaveLength(0);
+
+      await win.eval('mpSaveProviders()');
+      expect(api.mock.calls.some(([path]) => path.endsWith('set_openrouter_providers'))).toBe(false);
+      expect(errorEl.textContent).toMatch(/providers could not be read/i);
+
+      // Refresh (the call the Refresh button makes) reads the map again after a failure.
+      recover();
+      await win.loadModelsAndProviders();
+      expect(errorEl.textContent).toBe('');
+      expect(win.document.querySelectorAll('#mp-provider-rows tr')).toHaveLength(1);
+      expect((win.document.querySelector('[data-provider-model]') as HTMLInputElement).value).toBe('model/id');
+
+      await win.eval('mpSaveProviders()');
+      const writes = api.mock.calls.filter(([path]) => path.endsWith('set_openrouter_providers'));
+      expect(writes).toHaveLength(1);
+      expect(JSON.parse(writes[0][1]!.body!)).toEqual({ args: { providers: { 'model/id': ['wafer/us'] } } });
     } finally { win.close(); }
   });
   it("treats absent content as an empty map", async () => {

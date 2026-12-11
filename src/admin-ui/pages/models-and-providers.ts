@@ -491,6 +491,9 @@ export const modelsAndProvidersScript = `(function () {
   }
 
   let mpProvidersLoad = null;
+  // True only after the last provider read succeeded. Save is refused while it is false, so a
+  // failed read can never replace the stored map with the (empty) table the page is showing.
+  let mpProvidersLoaded = false;
 
   function mpProviderError(message) {
     document.getElementById('mp-provider-error').textContent = message || '';
@@ -528,8 +531,20 @@ export const modelsAndProvidersScript = `(function () {
 
   async function mpLoadProviders() {
     if (!mpProvidersLoad) {
+      // A fresh read starts after the first open or a failure; drop the previous read error.
+      mpProviderError('');
       mpRenderProviders({});
-      mpProvidersLoad = mpProvidersCall('get_openrouter_providers', {}).then(mpRenderProviders).catch(function (err) { mpProviderError(err.message); });
+      mpProvidersLoad = mpProvidersCall('get_openrouter_providers', {})
+        .then(function (providers) {
+          mpProvidersLoaded = true;
+          mpRenderProviders(providers);
+        })
+        .catch(function (err) {
+          // Forget the settled promise so the next load (Refresh or the poll) reads again.
+          mpProvidersLoaded = false;
+          mpProvidersLoad = null;
+          mpProviderError(err.message);
+        });
     }
     await mpProvidersLoad;
   }
@@ -537,6 +552,10 @@ export const modelsAndProvidersScript = `(function () {
   async function mpSaveProviders() {
     if (!mpCanEdit()) return;
     mpProviderError('');
+    if (!mpProvidersLoaded) {
+      mpProviderError('OpenRouter providers could not be read; refresh and try again.');
+      return;
+    }
     const providers = Object.create(null);
     for (const row of document.querySelectorAll('#mp-provider-rows tr')) {
       const model = row.querySelector('[data-provider-model]').value.trim();

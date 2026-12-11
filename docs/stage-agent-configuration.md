@@ -245,7 +245,11 @@ the same model is served only by endpoints they trust. The limit is stored
 orchestrator-wide under the `openrouter_providers` setting (a map of model id to
 one to ten provider slugs) and is edited on **Models & providers** through the
 `set_openrouter_providers` tool. `getOpenRouterProviders` reads it back; an
-unreadable stored value is treated as no limit.
+unreadable stored value is treated as no limit. The page reads the map once when
+it opens and keeps unsaved edits across refreshes; if that read fails, it shows
+the error and refuses **Save providers** until a later read succeeds, so a
+failed read cannot replace or clear the stored map. A model id or endpoint slug
+with leading or trailing spaces is refused rather than trimmed.
 
 The limit applies by model id, and only to Claude Code calls. Each managed
 launch reads the setting and stamps it into

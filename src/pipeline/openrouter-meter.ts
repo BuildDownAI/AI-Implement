@@ -730,24 +730,36 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       const commitStreaming = (extra?: Buffer): void => {
         if (committed) return;
         committed = true;
-        req.pause();
-        const upstreamRequest = startUpstream(headers);
-        proxyReq = upstreamRequest;
-        let writable = true;
-        if (buffered > 0) {
-          const prefix = Buffer.concat(chunks, buffered);
-          chunks.length = 0;
-          buffered = 0;
-          writable = upstreamRequest.write(prefix);
+        // This runs from a socket listener, outside the request handler's try/catch. A target
+        // ClientRequest refuses throws synchronously here, and an uncaught listener throw would
+        // end the process, so answer exactly as the outer catch does.
+        try {
+          req.pause();
+          const upstreamRequest = startUpstream(headers);
+          proxyReq = upstreamRequest;
+          let writable = true;
+          if (buffered > 0) {
+            const prefix = Buffer.concat(chunks, buffered);
+            chunks.length = 0;
+            buffered = 0;
+            writable = upstreamRequest.write(prefix);
+          }
+          if (extra !== undefined && extra.length > 0) writable = upstreamRequest.write(extra) && writable;
+          const pipe = (): void => {
+            req.on("error", () => upstreamRequest.destroy());
+            req.on("aborted", () => upstreamRequest.destroy());
+            req.pipe(upstreamRequest);
+          };
+          if (writable) pipe();
+          else upstreamRequest.once("drain", pipe);
+        } catch {
+          dropIfUnforwarded();
+          logFailure();
+          if (!res.headersSent) {
+            res.writeHead(502, { "content-type": "text/plain" });
+          }
+          res.end("Bad gateway");
         }
-        if (extra !== undefined && extra.length > 0) writable = upstreamRequest.write(extra) && writable;
-        const pipe = (): void => {
-          req.on("error", () => upstreamRequest.destroy());
-          req.on("aborted", () => upstreamRequest.destroy());
-          req.pipe(upstreamRequest);
-        };
-        if (writable) pipe();
-        else upstreamRequest.once("drain", pipe);
       };
 
       req.on("data", (chunk: Buffer) => {
@@ -762,17 +774,27 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       req.on("end", () => {
         if (committed) return;
         committed = true;
-        const original = buffered > 0 ? Buffer.concat(chunks, buffered) : Buffer.alloc(0);
-        chunks.length = 0;
-        buffered = 0;
-        const rewritten = withProviderRouting(original, providers);
-        const upstreamRequest = startUpstream(
-          rewritten === null ? headers : { ...headers, "content-length": String(rewritten.length) },
-        );
-        proxyReq = upstreamRequest;
-        req.on("error", () => upstreamRequest.destroy());
-        req.on("aborted", () => upstreamRequest.destroy());
-        upstreamRequest.end(rewritten ?? original);
+        // Same reason as commitStreaming: a synchronous throw here is an uncaught listener throw.
+        try {
+          const original = buffered > 0 ? Buffer.concat(chunks, buffered) : Buffer.alloc(0);
+          chunks.length = 0;
+          buffered = 0;
+          const rewritten = withProviderRouting(original, providers);
+          const upstreamRequest = startUpstream(
+            rewritten === null ? headers : { ...headers, "content-length": String(rewritten.length) },
+          );
+          proxyReq = upstreamRequest;
+          req.on("error", () => upstreamRequest.destroy());
+          req.on("aborted", () => upstreamRequest.destroy());
+          upstreamRequest.end(rewritten ?? original);
+        } catch {
+          dropIfUnforwarded();
+          logFailure();
+          if (!res.headersSent) {
+            res.writeHead(502, { "content-type": "text/plain" });
+          }
+          res.end("Bad gateway");
+        }
       });
       req.on("error", () => proxyReq?.destroy());
       req.on("aborted", () => {

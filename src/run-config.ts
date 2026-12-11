@@ -839,11 +839,17 @@ export function checkOpenRouterProviders(value: unknown): Record<string, string[
   if (entries.length > 20) throw new Error("providers must contain at most 20 models");
   for (const [model, slugs] of entries) {
     if (!model.trim()) throw new Error("model id must be non-empty");
+    // A surrounding space would make a key that never matches a request, so refuse it rather than
+    // trimming the caller's value behind its back.
+    if (model !== model.trim()) throw new Error("model id must not have leading or trailing spaces: " + model);
     if (!Array.isArray(slugs) || slugs.length < 1 || slugs.length > 10) {
       throw new Error("providers for " + model + " must be an array of 1 to 10 slugs");
     }
     if (slugs.some(slug => typeof slug !== "string" || !slug.trim())) {
       throw new Error("provider slugs for " + model + " must be non-empty strings");
+    }
+    if (slugs.some(slug => slug !== slug.trim())) {
+      throw new Error("provider slugs for " + model + " must not have leading or trailing spaces");
     }
   }
   return Object.fromEntries(entries) as Record<string, string[]>;
