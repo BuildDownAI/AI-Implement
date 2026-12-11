@@ -813,6 +813,24 @@ provide send idempotency; the record deduplicates webhook and repair tick calls 
 Only the head is stored; tokens are minted inside journaled operations and never
 returned by them. See [review start limits](review-fix-rail.md#durable-claude-review-starts).
 
+### MergeCapture
+
+`MergeCapture` (`src/restate/merge-capture.ts`) is an exclusive object keyed by
+`owner/repo#prNumber`, composed in `src/index.ts` and registered beside
+`ClaudeReviewStart`. Its strict input is `{ issueId: string | null }` and its
+result is `"captured"` or `"failed"`. The one exclusive `capture` handler runs the
+existing merge capture unchanged in a single `ctx.run("capture merge")` step with
+`maxRetryAttempts: 5`, so a capture that throws is tried again outside the poll
+loop. A key that does not parse as `owner/repo#number` answers `"failed"` without
+running the step. An exhausted step (a non-cancellation `TerminalError`) logs
+`[merge-capture] <key> failed` and answers `"failed"`; cancellation and every
+other error propagate. The GitHub token is read inside the step and the step
+returns nothing, so it is never journaled. The poll sends one one-way
+`capture` per reconciliation with the idempotency key `merge-capture:<job.id>`,
+so a merge processed twice captures once; when Restate cannot start work nothing
+is sent and the merge has no capture row (AII-2354). See
+[AII-2342](https://linear.app/eudoxus/issue/AII-2342/correct-the-review-escape-and-capture-the-commit-ids-the-size-and-the).
+
 ### ClaudeReviewRepair
 
 `ClaudeReviewRepair` has production key `orchestrator` and one exclusive `tick`.

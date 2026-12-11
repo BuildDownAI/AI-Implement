@@ -6,7 +6,6 @@ import {
   recordReconciliationFailure,
   updateReconciliationStatus,
 } from "./reconciliation.js";
-import { capturePrMerge } from "./merge-capture.js";
 import { findLinkByPr } from "./pr-links.js";
 
 export function resolvePrMapping(mappings: Record<string, RepoMapping>, repo: string, prNumber: number):
@@ -24,10 +23,8 @@ export interface ReconcileDeps {
    *  markMerged needs the authoritative scopeKey (Jira picks its mapping by it). */
   mappingForRepo: (repo: string, prNumber: number) => { scopeKey: string; mapping: RepoMapping } | undefined;
   resolveProvider: (mapping: RepoMapping) => Promise<TicketingProvider>;
-  /** When provided, a merge-capture record is written after each successful markMerged. */
-  tokenForOwner?: (owner: string) => Promise<string>;
-  /** The GitHub App's bot login (e.g. "my-app[bot]") used to identify runner commits. */
-  appBotLogin?: string;
+  /** When provided, the merge capture is started after each successful markMerged. */
+  captureMerge?: (job: { repo: string; prNumber: number; issueId: string; id: number }) => Promise<void>;
 }
 
 /**
@@ -54,16 +51,13 @@ export async function runReconciliations(deps: ReconcileDeps): Promise<void> {
       updateReconciliationStatus(job.id, "dispatched");
       console.log(`[reconcile] Marked ${job.issueIdentifier ?? job.issueId} Done (PR #${job.prNumber} in ${job.repo})`);
 
-      if (deps.tokenForOwner) {
-        const [owner] = job.repo.split("/");
+      if (deps.captureMerge) {
         try {
-          const ghToken = await deps.tokenForOwner(owner!);
-          await capturePrMerge({
+          await deps.captureMerge({
             repo: job.repo,
             prNumber: job.prNumber,
             issueId: job.issueId,
-            token: ghToken,
-            appBotLogin: deps.appBotLogin,
+            id: job.id,
           });
         } catch (err) {
           console.error(
