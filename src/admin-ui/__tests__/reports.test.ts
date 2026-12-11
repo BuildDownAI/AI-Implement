@@ -256,7 +256,7 @@ describe("reports page render", () => {
   });
 
   it("renders model columns safely and tolerates older reports", async () => {
-    const report = { ...baseReport, byModel: [{ stage: "implementation", agent: "codex", provider: "<provider>", model: "model<x>", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: null, costUsd: 0, estimatedCostUsd: 99, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1, avgDurationMs: 50, stoppedJobs: 0 }] };
+    const report = { ...baseReport, byModel: [{ stage: "implementation", agent: "codex", provider: "<provider>", model: "model<x>", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: null, costUsd: 0, estimatedCostUsd: 99, listPriceCostUsd: 1, listPriceMissingCalls: 0, tierUnknownCalls: 0, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1, avgDurationMs: 50, stoppedJobs: 0 }] };
     const { win, doc } = mountPage(report);
     await win.loadReports();
     const row = doc.querySelector("#reports-model-body tr")!;
@@ -281,7 +281,8 @@ describe("reports page render", () => {
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
   const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
     stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
-    avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null, tokensIn: 10, tokensOut: 2 };
+    avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null,
+    listPriceCostUsd: 2, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: 10, tokensOut: 2 };
   const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", stage: "planning", first: group, second: group }] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
@@ -336,7 +337,8 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
 it("names the stage in planning values and shows absent ones as em dashes", async () => {
   const group = { provider: null, model: null, issues: 0, movedIssues: 0,
     stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
-    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
+    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
+    listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
   const odd = { projectKey: "<p>", stage: "planning" as FleetReport["abTest"][number]["stage"],
     first: { ...group, stageJobs: 3, stageAvgDurationMs: 0 },
     // An older or partial report may omit the values; the page shows its absent marker.

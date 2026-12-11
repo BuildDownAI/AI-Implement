@@ -361,6 +361,9 @@ describe("orchestratorTools (Restate)", () => {
         dispatches: 1, passes: 0, costUsd: null,
         estimatedCostUsd: available ? 0.00031234567890123456789 : null,
         unpricedCalls: available ? 0 : 1,
+        listPriceCostUsd: available ? 0.00031234567890123456789 : null,
+        listPriceMissingCalls: available ? 0 : 1,
+        tierUnknownCalls: 0,
       });
       expect(card.runs[0].abTests).toEqual([
         { stage: "implementation", row: "second" },

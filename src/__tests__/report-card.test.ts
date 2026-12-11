@@ -183,12 +183,36 @@ describe("getIssueReportCard", () => {
     const before = db.prepare("SELECT * FROM model_invocation_attribution").all();
     expect(rc.getIssueReportCard("AII-EST", prices)!.totals).toEqual({
       dispatches: 2, passes: 1, costUsd: 2, estimatedCostUsd: 0.00031234567890123456789, unpricedCalls: 2,
+      // Every call with an estimate counts, including the reported call: 2 × the 100/10 estimate.
+      listPriceCostUsd: 0.00062469135780246913578, listPriceMissingCalls: 2, tierUnknownCalls: 0,
     });
-    expect(rc.getIssueReportCard("AII-EST")!.totals).toMatchObject({ costUsd: 2, estimatedCostUsd: null, unpricedCalls: 4 });
+    expect(rc.getIssueReportCard("AII-EST")!.totals).toMatchObject({
+      costUsd: 2, estimatedCostUsd: null, unpricedCalls: 4, listPriceCostUsd: null, listPriceMissingCalls: 5, tierUnknownCalls: 0,
+    });
     expect(db.prepare("SELECT * FROM model_invocation_attribution").all()).toEqual(before);
     db.prepare("DELETE FROM model_invocation_attribution WHERE invocation_id != 'est-2'").run();
-    expect(rc.getIssueReportCard("AII-EST", prices)!.totals.estimatedCostUsd).toBe(0);
+    expect(rc.getIssueReportCard("AII-EST", prices)!.totals).toMatchObject({ estimatedCostUsd: 0, listPriceCostUsd: 0, listPriceMissingCalls: 0 });
     expect(before.map(row => (row as { usage_json: string }).usage_json)).toEqual(usages.map(usage => JSON.stringify(usage)));
+  });
+
+  it("counts a tier-unknown call without adding it to the estimates", () => {
+    insertDispatch({ issueIdentifier: "AII-TIER", dispatchId: "tier-issue" });
+    insertAttribution("tier-report", "tier-issue", "openai", { tokensIn: 100, tokensOut: 10, costStatus: "unavailable" });
+    insertAttribution("tier-known", "tier-issue", "openai", {
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [[100, 0, 0, 10]],
+    });
+    const prices = [{
+      model: "test-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const totals = rc.getIssueReportCard("AII-TIER", prices)!.totals;
+    expect(totals.tierUnknownCalls).toBe(1);
+    expect(totals.listPriceCostUsd).toBe(1200);
+    expect(totals.listPriceMissingCalls).toBe(0);
+    // Only the request-priced call contributes an estimate; the unknown one is counted as unpriced.
+    expect(totals.estimatedCostUsd).toBe(1200);
+    expect(totals.unpricedCalls).toBe(1);
   });
 
   describe("review-fix rounds", () => {
@@ -348,6 +372,10 @@ describe("getIssueReportCard", () => {
       // The generation call is reported, so it is not estimated; the other unreported call is.
       expect(card!.totals.estimatedCostUsd).toBeCloseTo(0.002);
       expect(card!.totals.unpricedCalls).toBe(0);
+      // Both calls have an estimate; the reported one is 1000*0.001 + 1000*0.001, the other 1*0.001 + 1*0.001.
+      expect(card!.totals.listPriceCostUsd).toBeCloseTo(2.002);
+      expect(card!.totals.listPriceMissingCalls).toBe(0);
+      expect(card!.totals.tierUnknownCalls).toBe(0);
     });
 
     it("does not turn a generation-cost-only job into an approval record (AII-2248)", () => {
@@ -1132,6 +1160,36 @@ describe("getFleetReport", () => {
       expect(r!.avgPasses).toBeCloseTo(1.0);
     });
   });
+
+  it("estimates every call at list price and counts missing and tier-unknown calls", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "list-price" });
+    const insert = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, 'list-price', 'implementation', 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    // A reported call with request usage pays the tier: 100*10 + 10*20.
+    insert.run("reported", "tiered", JSON.stringify({
+      tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported", requestUsage: [[100, 0, 0, 10]],
+    }));
+    // An unavailable call below the minimum pays base rates: 50*1 + 10*2.
+    insert.run("below", "tiered", JSON.stringify({ tokensIn: 50, tokensOut: 10, costStatus: "unavailable" }));
+    // An unavailable call at the minimum with no request usage cannot be priced per request.
+    insert.run("unknown", "tiered", JSON.stringify({ tokensIn: 100, tokensOut: 10, costStatus: "unavailable" }));
+
+    const prices = [{
+      model: "tiered", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+    const model = rc.getFleetReport({}, prices).byModel.find((m) => m.model === "tiered")!;
+    // A reported call contributes to both costUsd and listPriceCostUsd.
+    expect(model.costUsd).toBe(1);
+    expect(model.listPriceCostUsd).toBe(1270);
+    expect(model.estimatedCostUsd).toBe(70);
+    expect(model.listPriceMissingCalls).toBe(0);
+    expect(model.tierUnknownCalls).toBe(1);
+    // No price row at all: no estimates, every call missing, and no measured zero.
+    const without = rc.getFleetReport({}).byModel.find((m) => m.model === "tiered")!;
+    expect(without).toMatchObject({ listPriceCostUsd: null, listPriceMissingCalls: 3, tierUnknownCalls: 0 });
+  });
 });
 
 describe("getIssueReportCard restate (AII-1129)", () => {
@@ -1339,6 +1397,7 @@ describe("fleet model grouping", () => {
       const report = rc.getFleetReport({ repo: "acme/repo" });
       const empty = { stage: "implementation", agent: "codex", provider: "openai", calls: 0, failedCalls: 0,
         timedOutCalls: 0, tokensIn: null, tokensOut: null, costUsd: null, estimatedCostUsd: null,
+        listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
         oneShotPct: null, approvedJobs: 0, approvedPct: null, avgPasses: null, avgDurationMs: 500 };
       expect(report.byModel).toEqual([
         { ...empty, model: "frozen", jobs: 2, stoppedJobs: 2 },
@@ -1413,10 +1472,10 @@ describe("fleet model grouping", () => {
     const report = rc.getFleetReport({}, prices);
     expect({ ...report, byModel: [] }).toEqual(before);
     const [modelA, modelB, modelC, missing] = report.byModel;
-    expect(modelA).toEqual({ stage: "implementation", agent: "codex", provider: "openai", model: "A", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: 1, estimatedCostUsd: null, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 500, stoppedJobs: 0 });
+    expect(modelA).toEqual({ stage: "implementation", agent: "codex", provider: "openai", model: "A", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: 1, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 2, tierUnknownCalls: 0, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 500, stoppedJobs: 0 });
     expect(modelB).toEqual({ ...modelA, model: "B", calls: 2, failedCalls: 0, timedOutCalls: 1, tokensIn: 30, tokensOut: 6, costUsd: 3, jobs: 2, oneShotPct: 0.5, approvedJobs: 1, approvedPct: 0.5, avgPasses: 2, stoppedJobs: 1 });
-    expect(modelC).toEqual({ ...modelA, stage: "planning", model: "C", calls: 1, failedCalls: 0, costUsd: null, estimatedCostUsd: 1.4, approvedJobs: null, approvedPct: null, oneShotPct: null, avgPasses: null, avgDurationMs: null, stoppedJobs: null });
-    expect(missing).toEqual({ ...modelA, model: "missing", calls: 1, failedCalls: 0, tokensIn: null, tokensOut: null, costUsd: null });
+    expect(modelC).toEqual({ ...modelA, stage: "planning", model: "C", calls: 1, failedCalls: 0, costUsd: null, estimatedCostUsd: 1.4, listPriceCostUsd: 1.4, listPriceMissingCalls: 0, approvedJobs: null, approvedPct: null, oneShotPct: null, avgPasses: null, avgDurationMs: null, stoppedJobs: null });
+    expect(missing).toEqual({ ...modelA, model: "missing", calls: 1, failedCalls: 0, listPriceMissingCalls: 1, tokensIn: null, tokensOut: null, costUsd: null });
     expect(rc.getFleetReport().byModel[2].estimatedCostUsd).toBeNull();
     expect(rc.getFleetReport({}, []).byModel[2].estimatedCostUsd).toBeNull();
     expect(rc.getFleetReport({ repo: "other/repo" }).byModel.map(m => m.model)).toEqual(["excluded"]);
@@ -1473,8 +1532,8 @@ describe("fleet model grouping", () => {
       const prices = [{ model: "another-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       const report = rc.getFleetReport({}, prices);
       expect(report.byModel).toEqual([
-        { stage: "implementation", agent: "codex", provider: "openai", model: "zero", calls: 3, failedCalls: 0, timedOutCalls: 0, tokensIn: 0, tokensOut: 0, costUsd: 0, estimatedCostUsd: null, jobs: 3, oneShotPct: 1, approvedJobs: 2, approvedPct: 2 / 3, avgPasses: 2, avgDurationMs: null, stoppedJobs: 2 },
-        { stage: "implementation", agent: "codex", provider: "openai", model: "unpriced", calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: null, estimatedCostUsd: null, jobs: 1, oneShotPct: null, approvedJobs: 0, approvedPct: 0, avgPasses: 3, avgDurationMs: null, stoppedJobs: 1 },
+        { stage: "implementation", agent: "codex", provider: "openai", model: "zero", calls: 3, failedCalls: 0, timedOutCalls: 0, tokensIn: 0, tokensOut: 0, costUsd: 0, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 3, tierUnknownCalls: 0, jobs: 3, oneShotPct: 1, approvedJobs: 2, approvedPct: 2 / 3, avgPasses: 2, avgDurationMs: null, stoppedJobs: 2 },
+        { stage: "implementation", agent: "codex", provider: "openai", model: "unpriced", calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, jobs: 1, oneShotPct: null, approvedJobs: 0, approvedPct: 0, avgPasses: 3, avgDurationMs: null, stoppedJobs: 1 },
       ]);
     } finally {
       clock.mockRestore();
@@ -1483,6 +1542,25 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("adds reported and unavailable stage calls to the group's list price", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "ab-list" });
+    storeSnapshot("ab-list", "ab-model", false, { row: "first", issueId: "ab-issue" });
+    const call = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, 'ab-list', 'implementation', 'test', 1, 'codex', 'openai', 'ab-model', 'test', 'succeeded', 1, ?)`);
+    call.run("ab-reported", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 3, costStatus: "reported" }));
+    call.run("ab-unavailable", JSON.stringify({ tokensIn: 10, tokensOut: 2, costStatus: "unavailable" }));
+    const prices = [{ model: "ab-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    // Both calls are estimated (14 each); the reported one also keeps its real cost.
+    expect(group.costUsd).toBe(3);
+    expect(group.estimatedCostUsd).toBe(14);
+    expect(group.listPriceCostUsd).toBe(28);
+    expect(group.listPriceMissingCalls).toBe(0);
+    expect(group.tierUnknownCalls).toBe(0);
+  });
+
   it("counts implementation and review-fix outcomes with review-only usage", () => {
     const db = dedup.getDb();
     const call = db.prepare(`INSERT INTO model_invocation_attribution
@@ -1726,7 +1804,8 @@ describe("fleet A/B comparison", () => {
       expect(entries[0]![row]).toMatchObject({ issues: 3, movedIssues: 1, provider: "openai", model: "planner",
         jobs: 4, approvedJobs: 2, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 1.5,
         avgDurationMs: 100, stoppedJobs: 2, stageJobs: 2, stageAvgDurationMs: 50,
-        tokensIn: 20, tokensOut: 4, costUsd: 3, estimatedCostUsd: 0.14 });
+        tokensIn: 20, tokensOut: 4, costUsd: 3, estimatedCostUsd: 0.14,
+        listPriceCostUsd: 0.28, listPriceMissingCalls: 0, tierUnknownCalls: 0 });
       expect(entries[1]![row].stageJobs).toBe(entries[1]![row].jobs);
       expect(entries[1]![row].stageAvgDurationMs).toBe(entries[1]![row].avgDurationMs);
     }
@@ -1770,13 +1849,15 @@ describe("fleet A/B comparison", () => {
       const empty = { provider: null, model: null, issues: 0, movedIssues: 0,
         jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
         avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
-        costUsd: null, estimatedCostUsd: null, stageJobs: 0, stageAvgDurationMs: null };
+        costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+        tierUnknownCalls: 0, stageJobs: 0, stageAvgDurationMs: null };
       const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
           jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
           avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
-          costUsd: 3, estimatedCostUsd: null, stageJobs: 1, stageAvgDurationMs: 50 } }]);
+          costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
+          tierUnknownCalls: 0, stageJobs: 1, stageAvgDurationMs: 50 } }]);
       db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { ...empty, issues: 1, movedIssues: 1 } }]);
@@ -1866,6 +1947,8 @@ describe("fleet A/B comparison", () => {
         avgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length,
         stoppedJobs: 0, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0),
         estimatedCostUsd: eligible.filter(f => f.issue === 3).reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
+        listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
+        listPriceMissingCalls: 0, tierUnknownCalls: 0,
         tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2 });
     }
     db.prepare("DELETE FROM run_agent_config_snapshots").run();

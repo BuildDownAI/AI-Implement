@@ -96,7 +96,7 @@ Reads, orchestrator-native:
 | `list_session_machines` | user | Newest session machines (default 10) with state, `memoryMb`, `oomKilled`, and the matching issue |
 | `list_dispatch_reservations` | user | Every held (unreleased) dispatch reservation: dispatch id, team, issue identifier, phase, backend, lifecycle owner, age, and its job row's status and conclusion (null without a job row). The rows a deploy drain waits on. Also `GET /api/dispatch-reservations` (admin session). |
 | `get_issue_dispatch_status` | user | In-flight and dedup state plus recent dispatches for one issue, its dispatch breaker per phase (`breakers`: failures, last conclusion, `parked`, the project; a conclusion a setup fault explains, such as `workflow_dispatch_not_found`, sets `configurationProblem` and names `setupChecks`, the ones the last setup-check run shows failing for the project, otherwise every check that can cause it), and that project's setup-check rows needing attention in the last run (`projectSetupChecks`: id, title, state; `null` with no project or no stored run). The breaker is found by the identifier its writers recorded (`breakersForIssue`), and also by the issue ids its dispatch rows and dedup row name, for rows written before the identifier was kept |
-| `get_issue_report_card` | user | Per-pass telemetry, totals, approval and merge state for one issue. Each run adds `abTests: Array<{ stage, row, reason? }>` from its stored dispatch records (an empty array with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. `totals.costUsd` is reported cost only; `totals.estimatedCostUsd` is the separate estimated cost summed over calls with unavailable reported cost (null when none can be estimated). Estimates use current ModelPrices base rates and token/cache counts. `totals.unpricedCalls` counts unavailable-cost calls that cannot be estimated (missing model price or input/output tokens). Missing legacy invocation rows cannot be counted. Each run carries `restate: { service, key } | null` (`KgRefresh` for a kg-refresh row, `PlanningRun` for planning, `ReviewFixAttempt` for a Restate-owned review-fix row; `null` otherwise or without a dispatch id) — it is the key of the Restate UI link `/ui/workflows/<service>/<key>`. |
+| `get_issue_report_card` | user | Per-pass telemetry, totals, approval and merge state for one issue. Each run adds `abTests: Array<{ stage, row, reason? }>` from its stored dispatch records (an empty array with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. `totals.costUsd` is reported cost only; `totals.estimatedCostUsd` is the separate estimated cost summed over calls with unavailable reported cost (null when none can be estimated), and `totals.unpricedCalls` counts unavailable-cost calls that cannot be estimated (missing model price or input/output tokens). `totals.listPriceCostUsd` is the OpenRouter list-price estimate of every call, reported or not (null when no call has one); `totals.listPriceMissingCalls` counts calls with no price row or no token totals, and `totals.tierUnknownCalls` counts calls that may reach a price tier without per-request usage, with the same meanings as in `get_fleet_report`. Estimates use current ModelPrices rates and token/cache counts, including a price row's tier when the call records per-request usage; see the estimate state table under `get_fleet_report`. Missing legacy invocation rows cannot be counted. Each run carries `restate: { service, key } | null` (`KgRefresh` for a kg-refresh row, `PlanningRun` for planning, `ReviewFixAttempt` for a Restate-owned review-fix row; `null` otherwise or without a dispatch id) — it is the key of the Restate UI link `/ui/workflows/<service>/<key>`. |
 | `get_fleet_report` | user | Per-repo outcomes over a look-back window |
 | `get_reviewer_scorecard` | user | Per-source finding counts: total, fixed (resolved with explicit fixed disposition), rejected, deferred, ignored (resolved without fixed evidence, or open on a PR confirmed merged by merge capture), rejectedRate (rejected / total). Optional `args.days` (non-negative, default 30) and `args.repo` (exact match); inclusive first-seen window through now. Active open findings count only in total. No paging; one JSON text block containing an array, empty when no findings match. Sources are channels, so GitHub thread findings do not distinguish Codex from people. |
 | `get_deploy_posture` | user | Autodeploy, deploy hold, running-vs-head commit, runner-channel state, and `selfDeploy`: the `SelfDeploy.status()` record (`deployId`, `phase` `draining`/`applying`/`verifying`/`succeeded`/`failed`/`cancelled`, `target`, `requestedBy`, `startedAt`, `finishedAt`, `reason` `drain-timeout`/`apply-failed`/`verify-timeout`/null), or `null` when no deploy was recorded or the object could not be read. Every other field, including `deploy.held` and `deploy.lastOutcome`, is unchanged. Recorded exchanges: [contracts/get_deploy_posture/](contracts/get_deploy_posture/) (`draining`, `succeeded`, `failed`). |
@@ -279,7 +279,10 @@ excludes `test-org/%` repos. The response has:
 * `byModel`: one entry per stored `stage`, `agent`, `provider`, `model` combination
   joined to jobs in the same window. Includes `calls`, `failedCalls`, `timedOutCalls`,
   `tokensIn`, `tokensOut`, `costUsd` (reported costs only), `estimatedCostUsd`
-  (estimates only for unavailable costs using the current model price list), and `jobs`.
+  (estimates only for calls with no reported cost), `listPriceCostUsd` (the list-price
+  estimate of every call, reported or not), `listPriceMissingCalls` (calls with no price
+  row or no token totals), `tierUnknownCalls` (calls that may reach a price tier without
+  per-request usage), and `jobs`.
   Missing token/cost measurements and absent estimates are `null`. Implementation entries
   also have `oneShotPct` (eligible jobs), `approvedJobs` (approved jobs with pass statistics),
   `approvedPct` (approved jobs divided by all jobs with pass statistics, including unknown pass counts;
@@ -303,8 +306,8 @@ excludes `test-org/%` repos. The response has:
   A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
   `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
-  `costUsd`, `estimatedCostUsd`, `tokensIn`, `tokensOut`. Calculations match
-  `byModel`. For planning entries, result measures come from the implementation
+  `costUsd`, `estimatedCostUsd`, `listPriceCostUsd`, `listPriceMissingCalls`,
+  `tierUnknownCalls`, `tokensIn`, `tokensOut`. Calculations match `byModel`. For planning entries, result measures come from the implementation
   jobs that used the plan of the test, under these rules. **Project and repository:**
   a job counts only when the stored run snapshot of its dispatch has the entry's
   project key and its repository matches that of the group's planning dispatch; a job
@@ -328,6 +331,36 @@ excludes `test-org/%` repos. The response has:
   `avgPasses`, `avgCostUsd`, and `mergedPct`.
 * `escapeRate`: review escapes among captured merges; `runaways`: ranked entries
   with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
+
+`listPriceCostUsd`, `listPriceMissingCalls` and `tierUnknownCalls` cover every call of
+the entry, including calls that already have a reported cost; `estimatedCostUsd` covers
+only calls with no reported cost. `listPriceCostUsd` is the OpenRouter list-price
+estimate of every call, `null` when no call has one, while an estimate of zero is `0`.
+All three are answered at read time from the current price list; none is stored. An A/B
+comparison uses the open model's `costUsd` against the frontier model's
+`listPriceCostUsd`, so both sides rest on one basis. A group's `costUsd` is complete
+only when its `estimatedCostUsd` is `null`; a reported cost can arrive up to some
+minutes after the call, so a non-null `estimatedCostUsd` means some costs are still
+estimates. The estimate of one call follows this table, where `tier` is the optional
+tier on its price row:
+
+| Price row | Call data | `costUsd` | `reason` |
+| -- | -- | -- | -- |
+| none for the model | any | `null` | `no-price` |
+| any | `tokensIn` or `tokensOut` is `null` | `null` | `no-tokens` |
+| no `tier` | token sums | base rates on the sums | `null` |
+| has `tier` | `requestUsage` present | sum over requests; a request whose `inputTokens` is at least `minPromptTokens` pays the tier rates for all its tokens, each other request pays base rates | `null` |
+| has `tier` | no `requestUsage`, `tokensIn` below `minPromptTokens` | base rates on the sums | `null` |
+| has `tier` | no `requestUsage`, `tokensIn` at or above `minPromptTokens` | `null` | `tier-unknown` |
+
+The per-request calculation uses `usage_json.requestUsage`, one row of
+`[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]` per request where
+`inputTokens` includes the cached tokens; uncached input is `inputTokens -
+cachedInputTokens - cacheWriteInputTokens`, not below zero. Request rows of a wrong shape
+count as absent, and a tier whose `minPromptTokens` is not a safe integer of at least 1
+counts as no tier. A price row gains a tier only after
+[AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run);
+until then every row uses its base rates.
 
 Despite the `Pct` suffix, rates are fractions from 0 to 1. Rates with no eligible
 denominator and missing pass/cost measurements are `null`, not zero; empty

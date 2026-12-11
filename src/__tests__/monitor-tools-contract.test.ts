@@ -113,8 +113,15 @@ describe("recorded get_fleet_report exchanges", () => {
     { scenario: "seven-days", args: { days: 7 }, jobs: 1 },
   ])("$scenario", async ({ scenario, args, jobs }) => {
     seedFleet();
-    const recorded = await recordExchange("get_fleet_report", { args }, { objectClient: () => ({ current: async () => ({ prices: [] }) }) });
+    const recorded = await recordExchange("get_fleet_report", { args }, {
+      objectClient: () => ({
+        current: async () => ({
+          prices: [{ model: "model-a", inputUsd: "0.001", outputUsd: "0.002", cacheReadUsd: "0", cacheWriteUsd: "0" }],
+        }),
+      }),
+    });
     expect(payload(recorded).byModel).toHaveLength(3);
+    expect(payload(recorded).byModel.find((model: { model: string }) => model.model === "model-a").listPriceCostUsd).not.toBeNull();
     expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
       { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
         second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: null, tokensIn: null, tokensOut: null } }]);
