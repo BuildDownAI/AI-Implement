@@ -40,7 +40,7 @@ describe("implementStep", () => {
     await implementStep.run(makeContext({}, executor),{ workspaceDir: "/tmp/test", prompt: "Do it", maxTurns: 7 }, new NoopStepReporter());
 
     expect(executor.invoke).toHaveBeenCalledWith(
-      expect.objectContaining({ stage: "implement", agentStage: "implementation", maxTurns: 7 }),
+      expect.objectContaining({ stage: "implement", agentStage: "implementation", callKind: "implement", maxTurns: 7 }),
     );
   });
 
@@ -263,6 +263,7 @@ describe("implementStep", () => {
     expect(executor.invoke).toHaveBeenCalledWith(
       expect.objectContaining({
         stage: "implement",
+        callKind: "implement",
         expectsStructuredOutput: false,
         retry: {
           policy: DEFAULT_RETRY_POLICY,
