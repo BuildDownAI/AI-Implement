@@ -1,21 +1,16 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { makeMapping, makeProvider } from "./helpers/builders.js";
+import { describe, it, expect, beforeEach } from "vitest";
 import { fakeFetch, type FakeFetch, type Routes } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
 let dedup: typeof import("../dedup.js");
-let recon: typeof import("../reconciliation.js");
 let mod: typeof import("../merge-capture.js");
-let reconcileMod: typeof import("../reconcile-merged.js");
 
 beforeEach(async () => {
-  ({ dedup, recon, mod, reconcileMod } = (
+  ({ dedup, mod } = (
     await testDb({
       modules: {
         dedup: () => import("../dedup.js"),
-        recon: () => import("../reconciliation.js"),
         mod: () => import("../merge-capture.js"),
-        reconcileMod: () => import("../reconcile-merged.js"),
       },
     })
   ).modules);
@@ -232,50 +227,6 @@ describe("capturePrMerge — upsert", () => {
         .get("o/r", 10) as { cnt: number }
     ).cnt;
     expect(count).toBe(1);
-  });
-});
-
-describe("capturePrMerge — error isolation", () => {
-  it("a GitHub fetch that throws logs and leaves reconciliation untouched", async () => {
-    recon.enqueueReconciliation({
-      issueId: "i1",
-      issueIdentifier: "ENG-1",
-      prNumber: 20,
-      repo: "o/r",
-      mergeCommitSha: "sha",
-    });
-
-    const networkError = () => {
-      throw new Error("network error");
-    };
-    fakeFetch({
-      "GET /repos/o/r/pulls/20": networkError,
-      "GET /repos/o/r/pulls/20/commits": networkError,
-      "GET /repos/o/r/pulls/20/reviews": networkError,
-      "GET /repos/o/r/pulls/20/comments": networkError,
-      "GET /repos/o/r/issues/20/comments": networkError,
-    }).install();
-
-    const markMerged = vi.fn(async () => {});
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-
-    try {
-      await reconcileMod.runReconciliations({
-        resolveProvider: async () => makeProvider({ markMerged }),
-        mappingForRepo: () => ({ scopeKey: "team-o", mapping: makeMapping({ owner: "o", repo: "r" }) }),
-        tokenForOwner: async () => "tok",
-        appBotLogin: APP_BOT,
-      });
-
-      expect(markMerged).toHaveBeenCalledOnce();
-      expect(recon.getPendingReconciliations()).toHaveLength(0);
-      expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining("[merge-capture]"),
-        expect.any(Error),
-      );
-    } finally {
-      consoleSpy.mockRestore();
-    }
   });
 });
 
