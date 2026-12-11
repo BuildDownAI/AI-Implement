@@ -23,7 +23,7 @@ export interface OpenRouterMeterCall {
 
 export interface StartOpenRouterMeterOptions {
   /**
-   * Test-only origin override for the fixed OpenRouter destination. Only the origin is used; the
+   * Provider origin override (defaults to OpenRouter). Only the origin is used; the
    * meter always forwards the request target it received, and never derives this from Host.
    */
   upstream?: string;
