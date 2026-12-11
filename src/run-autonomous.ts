@@ -861,6 +861,8 @@ export { MODEL_AUTH_ENV };
 export interface ConfiguredRunOptions {
   modelFallbacks?: StageExecutorOptions["fallbackModels"];
   accountFallbacks?: StageExecutorOptions["accountFallbacks"];
+  /** Model id to provider endpoint slugs for Claude Code OpenRouter calls. Read from the envelope unless injected. */
+  openrouterProviders?: StageExecutorOptions["openrouterProviders"];
   /** Local runs: the resolved snapshot. Managed runs read it from the envelope. */
   agentConfig?: ResolvedAgentSnapshotV1;
   /** Local runs: protected credential source. */
@@ -877,6 +879,7 @@ export interface ConfiguredRunOptions {
   now?: () => number;
   /** Executor construction seams for the selected stage executor (tests). */
   createCodex?: StageExecutorOptions["createCodex"];
+  startMeter?: StageExecutorOptions["startMeter"];
   /** Codex executor seams (spawn, sleep, admission) for composition tests. Never carries the full-access policy. */
   codexOptions?: StageExecutorOptions["codexOptions"];
 }
@@ -1128,7 +1131,15 @@ export async function prepareConfiguredRun(input: {
     : undefined);
   const accountFallbacks = options.accountFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
     ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).accountFallbacks : undefined);
-  return buildConfiguredRun(snapshot, client, { ...options, modelFallbacks, accountFallbacks }, syntheticProvider, implementationFullAccess);
+  const openrouterProviders = options.openrouterProviders ?? (env.AI_IMPLEMENT_RUN_CONFIG
+    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).openrouterProviders : undefined);
+  return buildConfiguredRun(
+    snapshot,
+    client,
+    { ...options, modelFallbacks, accountFallbacks, openrouterProviders },
+    syntheticProvider,
+    implementationFullAccess,
+  );
 }
 
 function buildConfiguredRun(
@@ -1187,11 +1198,13 @@ function buildConfiguredRun(
         openrouterSessionId,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
+        openrouterProviders: options.openrouterProviders,
         auth,
         logLevel: args.logLevel,
         activityReporting: args.activityReporting,
         ...(args.legacy ? { createClaude: () => args.legacy as LLMExecutor } : {}),
         ...(options.createCodex ? { createCodex: options.createCodex } : {}),
+        ...(options.startMeter ? { startMeter: options.startMeter } : {}),
         ...(options.codexOptions ? { codexOptions: options.codexOptions } : {}),
         ...(implementationFullAccess ? { implementationFullAccess: true as const } : {}),
       });

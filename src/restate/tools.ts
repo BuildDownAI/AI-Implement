@@ -1763,7 +1763,7 @@ export const getOpenRouterProvidersTool = tool(
 
 export const setOpenRouterProvidersTool = tool(
   {
-    description: "Save OpenRouter providers by model. An empty map clears the setting; saved values do not affect runs yet.",
+    description: "Save OpenRouter providers by model. An empty map clears the setting. Applies to Claude Code calls on OpenRouter from the next managed launch.",
     input: z.object({ providers: z.record(z.string(), z.unknown()) }),
     role: "admin", operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },

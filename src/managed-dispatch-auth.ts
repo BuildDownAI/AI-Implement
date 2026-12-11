@@ -25,6 +25,7 @@ import type { ExecutionBackend } from "./runner-mode.js";
 import { parseExecutionPolicy, parseModelAuthContext, type ModelAuthGrantBootstrapV1, type SafeGrantMetadata } from "./model-auth-contract.js";
 import type { ModelAuthRuntime } from "./model-auth-runtime.js";
 import { copyAccountFallbacks, type AccountFallbacks, copyModelFallbacks, type ResolvedAgentSnapshotV1, type RunCredentialsV1 } from "./run-config.js";
+import { getOpenRouterProviders } from "./orchestrator-settings.js";
 
 export interface ManagedDispatchRequest {
   issueModels?: IssueModels | null;
@@ -276,9 +277,17 @@ export function managedRunConfigFields(
   agentConfig?: ResolvedAgentSnapshotV1;
   modelFallbacks?: Partial<Record<StageName, string>>;
   accountFallbacks?: AccountFallbacks;
+  openrouterProviders?: Record<string, string[]>;
 } {
   if (decision?.kind !== "launch") return {};
   const modelFallbacks = copyModelFallbacks(decision.fallbackModels);
   const accountFallbacks = copyAccountFallbacks(decision.accountFallbacks);
-  return { ...(accountFallbacks ? { accountFallbacks } : {}), agentConfig: decision.snapshot, ...(modelFallbacks ? { modelFallbacks } : {}) };
+  // Read at each managed launch, so a setting change applies from the next dispatch.
+  const openrouterProviders = getOpenRouterProviders();
+  return {
+    ...(accountFallbacks ? { accountFallbacks } : {}),
+    agentConfig: decision.snapshot,
+    ...(modelFallbacks ? { modelFallbacks } : {}),
+    ...(Object.keys(openrouterProviders).length ? { openrouterProviders } : {}),
+  };
 }

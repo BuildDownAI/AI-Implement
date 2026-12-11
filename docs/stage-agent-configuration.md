@@ -238,6 +238,37 @@ and reports cost `unavailable`. A metering fault never stops a run. The meter
 closes after success, error, timeout and cancel; a child that outlives the meter
 fails to connect rather than blocking the runner.
 
+### Limiting an OpenRouter model to a provider list
+
+An operator can pin a model to a short list of OpenRouter provider endpoints, so
+the same model is served only by endpoints they trust. The limit is stored
+orchestrator-wide under the `openrouter_providers` setting (a map of model id to
+one to ten provider slugs) and is edited on **Models & providers** through the
+`set_openrouter_providers` tool. `getOpenRouterProviders` reads it back; an
+unreadable stored value is treated as no limit.
+
+The limit applies by model id, and only to Claude Code calls. Each managed
+launch reads the setting and stamps it into
+`run_config.openrouterProviders`; the runner decodes it and passes it to the
+stage executor, which gives it to the OpenRouter meter only when the call's
+agent is `claude`. A Codex call gets no map, because
+no one has proven `provider` on the Responses API that Codex uses. The meter
+itself checks whether the request body names a listed model.
+
+For such a request the meter makes one body change: it appends
+`provider: { only: [<slugs>], sort: "price", allow_fallbacks: false }`, with
+every other byte of the body preserved. Requests for other models, and every
+Codex request, pass through unchanged. Because the setting is read at each
+managed launch, a change applies to the next run; a retry inside a run reuses
+the value stamped into its envelope. The frozen stage snapshot is unchanged.
+
+With `allow_fallbacks: false`, OpenRouter will not substitute an endpoint
+outside the list. When every listed endpoint is down, OpenRouter refuses the
+call; the runner handles that refusal like any other provider error (its normal
+retry and failure-classification path). If the meter cannot start at all, the
+run falls back to the direct OpenRouter endpoint, where no provider restriction
+can be applied.
+
 ### Claude Code context size for OpenRouter
 
 Claude Code assumes a context window of **200,000 tokens** for a model it does

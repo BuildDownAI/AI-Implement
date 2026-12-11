@@ -9,6 +9,7 @@ import {
   type ConfiguredRunOptions,
 } from "../run-autonomous.js";
 import { AgentStageError } from "../pipeline/stage-executor.js";
+import type { StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 import type { LLMExecutor } from "../pipeline/types.js";
 import { EXPECTED, NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
 import { makeExecutor } from "./helpers/builders.js";
@@ -859,6 +860,39 @@ describe("prepareConfiguredRun", () => {
     expect(a).not.toMatch(/key|token|secret/i);
     const [c] = await idsFor();
     expect(c).not.toBe(a);
+  });
+
+  it("decodes the envelope's OpenRouter provider map and gives it to a Claude stage's meter", async () => {
+    const snap = makeSnapshot();
+    const providers = { "moonshotai/kimi-k2": ["moonshotai"] };
+    const openrouterSnap = {
+      ...snap,
+      stages: { ...snap.stages, review: { ...snap.stages.review, agent: "claude" as const, provider: "openrouter" as const, model: "moonshotai/kimi-k2" } },
+      profiles: { ...snap.profiles, review: { ...snap.profiles.review, agent: "claude" as const, provider: "openrouter" as const, authMode: "openrouter-api-key" as const } },
+    };
+    const grant = makeGrant(openrouterSnap);
+    const env = {
+      ...envelopeEnv(openrouterSnap, grant),
+      AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
+        v: 1,
+        issue: { id: "i1", identifier: "AII-1", title: "t", description: "d" },
+        agentConfig: openrouterSnap,
+        credentials: { version: 1, modelAuthGrant: grant },
+        openrouterProviders: providers,
+      }),
+    };
+    const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => ({
+      baseUrl: "http://127.0.0.1:39999/api/v1",
+      calls: vi.fn(() => []),
+      close: vi.fn(async () => {}),
+    }));
+    // Only the seam is injected; the map itself must come from the encoded envelope.
+    const run = (await prepare(env, { modelAuthClient: fakeClient(), startMeter }, openrouterSnap))!;
+    const ex = run.createExecutor({ workspaceDir: "/tmp/ws-x", legacy: makeExecutor() });
+    await ex.invoke({ prompt: "p", model: "caller", agentStage: "review" });
+    expect(startMeter).toHaveBeenCalledOnce();
+    expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.any(String), providers });
+    await run.finish("completed");
   });
 
   it("requires an explicit agentStage and never infers one", async () => {

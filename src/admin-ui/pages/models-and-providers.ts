@@ -22,7 +22,7 @@ export const modelsAndProvidersHtml = `
     <div class="card">
       <div class="card-header"><h2 class="card-title">OpenRouter providers by model</h2></div>
       <div class="card-body">
-        <p>Stored for the whole orchestrator. Saved values do not affect runs yet. Remove all rows to clear the setting.</p>
+        <p>Stored for the whole orchestrator. Applies to Claude Code calls on OpenRouter from the next managed run, not to a run already in flight. Remove all rows to clear the setting.</p>
         <table class="tbl"><thead><tr><th>Model id</th><th>Provider endpoint slugs (comma-separated)</th><th></th></tr></thead><tbody id="mp-provider-rows"></tbody></table>
         <div id="mp-provider-actions"><button class="btn btn-sm" onclick="mpAddProviderRow()">Add model</button> <button class="btn btn-primary btn-sm" onclick="mpSaveProviders()">Save providers</button></div>
         <div id="mp-provider-error" class="error" role="alert"></div>

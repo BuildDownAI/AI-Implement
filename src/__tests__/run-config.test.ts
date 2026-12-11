@@ -59,6 +59,16 @@ describe("run-config envelope", () => {
     const min: RunConfigV1 = { v: 1, issue: { id: "i", identifier: "AII-2", title: "t", description: "" } };
     expect(decodeRunConfig(encodeRunConfig(min))).toEqual(min);
   });
+  it("round-trips openrouterProviders and omits an empty map", () => {
+    const providers = { "moonshotai/kimi-k2": ["moonshotai", "together"], "qwen/qwen3": ["alibaba"] };
+    const min: RunConfigV1 = { v: 1, issue: { id: "i", identifier: "AII-2", title: "t", description: "" } };
+    expect(decodeRunConfig(encodeRunConfig({ ...min, openrouterProviders: providers })).openrouterProviders).toEqual(providers);
+    expect("openrouterProviders" in decodeRunConfig(encodeRunConfig({ ...min, openrouterProviders: {} }))).toBe(false);
+  });
+  it("refuses a malformed openrouterProviders value rather than dropping it", () => {
+    const b64 = Buffer.from(JSON.stringify({ ...full, openrouterProviders: { model: [] } }), "utf-8").toString("base64");
+    expect(() => decodeRunConfig(b64)).toThrow(/providers/);
+  });
   it("ignores unknown keys (forward compat)", () => {
     const withExtra = { ...full, futureField: { nested: true } };
     const b64 = Buffer.from(JSON.stringify(withExtra), "utf-8").toString("base64");
@@ -373,6 +383,15 @@ describe("buildRunConfig", () => {
     expect("profiles" in cfg).toBe(false);
     expect("baseBranch" in cfg).toBe(false);
   });
+
+  it("copies openrouterProviders, omits an empty map, and refuses a malformed value", () => {
+    const providers = { "moonshotai/kimi-k2": ["moonshotai"] };
+    const cfg = build("implementation", { openrouterProviders: providers });
+    expect(cfg.openrouterProviders).toEqual(providers);
+    expect(decodeRunConfig(encodeRunConfig(cfg)).openrouterProviders).toEqual(providers);
+    expect("openrouterProviders" in build("implementation", { openrouterProviders: {} })).toBe(false);
+    expect(() => build("implementation", { openrouterProviders: { model: [] } })).toThrow(/providers/);
+  });
 });
 
 // buildImplRunConfig backs both the Fly Machines and local Docker implementation
@@ -415,6 +434,33 @@ describe("buildImplRunConfig", () => {
     expect(decoded.retryPolicy).toEqual(DEFAULT_RETRY_POLICY);
     expect(decoded.runnerPhase).toBe("implementation");
     expect(decoded.issue.identifier).toBe("ENG-42");
+  });
+
+  it("round-trips openrouterProviders and refuses a malformed value", () => {
+    const mapping = makeMapping();
+    const providers = { "moonshotai/kimi-k2": ["moonshotai", "together"] };
+    const runConfig = buildImplRunConfig({
+      issue: implBaseIssue,
+      mapping,
+      baseBranch: mapping.defaultBranch,
+      retryPolicy: DEFAULT_RETRY_POLICY,
+      openrouterProviders: providers,
+    });
+    expect(decodeRunConfig(encodeRunConfig(runConfig)).openrouterProviders).toEqual(providers);
+    expect("openrouterProviders" in buildImplRunConfig({
+      issue: implBaseIssue,
+      mapping,
+      baseBranch: mapping.defaultBranch,
+      retryPolicy: DEFAULT_RETRY_POLICY,
+      openrouterProviders: {},
+    })).toBe(false);
+    expect(() => buildImplRunConfig({
+      issue: implBaseIssue,
+      mapping,
+      baseBranch: mapping.defaultBranch,
+      retryPolicy: DEFAULT_RETRY_POLICY,
+      openrouterProviders: { model: [] },
+    })).toThrow(/providers/);
   });
 
   it("carries the mapping's referenceRepos and dependencyTokenScope like the inline builders it replaced", () => {
