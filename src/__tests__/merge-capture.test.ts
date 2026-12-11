@@ -103,6 +103,8 @@ function getCapture(repo: string, prNumber: number) {
         additions: number | null;
         deletions: number | null;
         changed_files: number | null;
+        declared_files: number | null;
+        declared_criteria: number | null;
         captured_at: number;
         capture_rule: number | null;
         capture_sent_at: number | null;
@@ -461,9 +463,20 @@ describe("pr_merge_capture — stored outbox", () => {
       ]),
     );
     expect(second).toEqual(first);
-    expect(columnNames()).toEqual(expect.arrayContaining(["capture_rule", "capture_sent_at"]));
+    expect(columnNames()).toEqual(
+      expect.arrayContaining(["capture_rule", "capture_sent_at", "declared_files", "declared_criteria"]),
+    );
+    const columns = dedup.getDb().prepare("PRAGMA table_info(pr_merge_capture)").all();
+    expect(columns).toContainEqual(
+      expect.objectContaining({ name: "declared_files", type: "INTEGER", notnull: 0 }),
+    );
+    expect(columns).toContainEqual(
+      expect.objectContaining({ name: "declared_criteria", type: "INTEGER", notnull: 0 }),
+    );
     expect(getCapture("o/old", 1)?.capture_rule).toBeNull();
     expect(getCapture("o/old", 1)?.capture_sent_at).toBeNull();
+    expect(getCapture("o/old", 1)?.declared_files).toBeNull();
+    expect(getCapture("o/old", 1)?.declared_criteria).toBeNull();
   });
 
   it("records the row a capture starts from and ignores a duplicate recording", () => {
@@ -787,5 +800,135 @@ describe("merge capture PR metadata", () => {
       .toEqual([{ repo: "o/r", prNumber: 700, issueId: null }]);
     expect(await capture(metadata)).toMatchObject({ ...stored, capture_rule: 3 });
     expect(mod.mergesToCapture(10, 1_800_000_000_000)).toEqual([]);
+  });
+});
+
+describe("recordMergeForCapture — declared size", () => {
+  const BODY = [
+    "## Files",
+    "- Modify: `src/a.ts`",
+    "- Create: `src/b.ts`",
+    "- Modify: `src/c.ts`",
+    "## Problem / Context",
+    "- [ ] reader one",
+    "- [ ] reader two",
+    "## Acceptance Criteria",
+    "- [ ] one",
+    "* [x] two",
+    "  - [ ] three",
+    "  - [x] four",
+  ].join("\n");
+
+  function sizes(repo = "o/r", prNumber = 1) {
+    const row = getCapture(repo, prNumber)!;
+    return { declared_files: row.declared_files, declared_criteria: row.declared_criteria };
+  }
+
+  it("stores the file and criteria counts and ignores checkboxes outside the section", () => {
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 1, issueId: "i1", issueDescription: BODY });
+    expect(sizes()).toEqual({ declared_files: 3, declared_criteria: 4 });
+  });
+
+  it("stores NULL for an omitted or null description", () => {
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 1, issueId: "i1" });
+    expect(sizes()).toEqual({ declared_files: null, declared_criteria: null });
+
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 2, issueId: "i2", issueDescription: null });
+    expect(sizes("o/r", 2)).toEqual({ declared_files: null, declared_criteria: null });
+  });
+
+  it("stores zeros for empty text and the file count when there is no acceptance heading", () => {
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 1, issueId: "i1", issueDescription: "" });
+    expect(sizes()).toEqual({ declared_files: 0, declared_criteria: 0 });
+
+    mod.recordMergeForCapture({
+      repo: "o/r",
+      prNumber: 2,
+      issueId: "i2",
+      issueDescription: [
+        "## Files",
+        "- Modify: `src/a.ts`",
+        "- Modify: `src/a.ts`",
+        "- Test: `src/b.test.ts`",
+        "## Problem / Context",
+        "- [ ] not a criterion",
+      ].join("\n"),
+    });
+    // Duplicate paths count once.
+    expect(sizes("o/r", 2)).toEqual({ declared_files: 2, declared_criteria: 0 });
+  });
+
+  it("stops at the next heading and runs to the end of the text", () => {
+    mod.recordMergeForCapture({
+      repo: "o/r",
+      prNumber: 1,
+      issueId: "i1",
+      issueDescription: "## Acceptance Criteria\n- [ ] a\n- [x] b\n## Notes\n- [ ] ignored\n",
+    });
+    expect(sizes()).toEqual({ declared_files: 0, declared_criteria: 2 });
+
+    mod.recordMergeForCapture({
+      repo: "o/r",
+      prNumber: 2,
+      issueId: "i2",
+      issueDescription: "## Acceptance Criteria\n- [ ] a\n- [x] b\n* [ ] c",
+    });
+    expect(sizes("o/r", 2)).toEqual({ declared_files: 0, declared_criteria: 3 });
+  });
+
+  it("counts the four specified checkbox forms and excludes uppercase markers", () => {
+    mod.recordMergeForCapture({
+      repo: "o/r",
+      prNumber: 1,
+      issueId: "i1",
+      issueDescription: [
+        "## Acceptance Criteria",
+        "- [ ] unchecked dash",
+        "- [x] checked dash",
+        "* [ ] unchecked star",
+        "* [x] checked star",
+        "- [X] uppercase dash",
+        "* [X] uppercase star",
+      ].join("\n"),
+    });
+    expect(sizes()).toEqual({ declared_files: 0, declared_criteria: 4 });
+  });
+
+  it("does not open the section on a near-match heading", () => {
+    mod.recordMergeForCapture({
+      repo: "o/r",
+      prNumber: 1,
+      issueId: "i1",
+      issueDescription:
+        "### Acceptance Criteria\n- [ ] not counted\n## Acceptance Criteria (draft)\n- [ ] not counted either\n",
+    });
+    expect(sizes()).toEqual({ declared_files: 0, declared_criteria: 0 });
+  });
+
+  it("keeps the first counts on a duplicate recording and through a capture", async () => {
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 1, issueId: "i1", issueDescription: BODY });
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 1, issueId: "i1", issueDescription: "" });
+    expect(sizes()).toEqual({ declared_files: 3, declared_criteria: 4 });
+
+    await mod.capturePrMerge({
+      repo: "o/r",
+      prNumber: 1,
+      issueId: "i1",
+      token: "tok",
+      fetchImpl: github(1).fetch,
+    });
+    expect(sizes()).toEqual({ declared_files: 3, declared_criteria: 4 });
+  });
+
+  it("captures a row recorded without a description as still unknown", async () => {
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 1, issueId: "i1" });
+    await mod.capturePrMerge({
+      repo: "o/r",
+      prNumber: 1,
+      issueId: "i1",
+      token: "tok",
+      fetchImpl: github(1).fetch,
+    });
+    expect(sizes()).toEqual({ declared_files: null, declared_criteria: null });
   });
 });

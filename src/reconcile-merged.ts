@@ -60,12 +60,26 @@ export async function runReconciliations(deps: ReconcileDeps): Promise<void> {
       console.log(`[reconcile] Marked ${job.issueIdentifier ?? job.issueId} Done (PR #${job.prNumber} in ${job.repo})`);
 
       // A recording failure must not become a failed reconciliation: markMerged already
-      // succeeded, so the row stays dispatched and only the capture is lost.
+      // succeeded, so the row stays dispatched and only the capture is lost. The issue body is
+      // read here too: its failure is isolated, because an unknown size is better than no row.
       try {
+        let issueDescription: string | null | undefined;
+        if (job.issueIdentifier) {
+          try {
+            issueDescription =
+              (await provider.findByKey(job.issueIdentifier, resolved.scopeKey))?.description ?? null;
+          } catch (err) {
+            console.error(
+              `[merge-capture] Failed to read ${job.issueIdentifier} for ${job.repo}#${job.prNumber}:`,
+              err,
+            );
+          }
+        }
         recordMergeForCapture({
           repo: job.repo,
           prNumber: job.prNumber,
           issueId: job.issueId,
+          issueDescription,
         });
       } catch (err) {
         console.error(

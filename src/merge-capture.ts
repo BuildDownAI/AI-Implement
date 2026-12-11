@@ -1,4 +1,5 @@
 import { getMappings } from "./config.js";
+import { parseDeclaredFiles } from "./poll-selection.js";
 import { classifyReviewIssueComment } from "./pipeline/review-ledger.js";
 import { resolveReviewProcess, isTrustedReviewAuthor, REVIEW_PROCESSES, type ReviewProcessDefinition } from "./review-process.js";
 import { getDb } from "./dedup.js";
@@ -48,6 +49,8 @@ function initMergeCaptureTable(): void {
       captured_at INTEGER NOT NULL,
       capture_rule INTEGER,
       capture_sent_at INTEGER,
+      declared_files INTEGER,
+      declared_criteria INTEGER,
       PRIMARY KEY (repo, pr_number)
     )
   `);
@@ -79,22 +82,55 @@ function initMergeCaptureTable(): void {
   if (!columns.has("capture_sent_at")) {
     db.exec("ALTER TABLE pr_merge_capture ADD COLUMN capture_sent_at INTEGER");
   }
+  if (!columns.has("declared_files")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN declared_files INTEGER");
+  }
+  if (!columns.has("declared_criteria")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN declared_criteria INTEGER");
+  }
+}
+
+/** Counts the checkbox lines inside the body's `## Acceptance Criteria` section. The section opens
+ *  on the exact heading line and closes at the next line that starts with `## `, or at the end of
+ *  the text. Checkbox lines outside the section do not count. Only `[ ]` and lowercase `[x]`
+ *  markers after a `-` or `*` bullet count; an uppercase `[X]` does not. A body with no such
+ *  heading has 0. */
+function countDeclaredCriteria(description: string): number {
+  const lines = description.split("\n");
+  const start = lines.findIndex((line) => line.replace(/\r$/, "") === "## Acceptance Criteria");
+  if (start === -1) return 0;
+  let count = 0;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i].replace(/\r$/, "");
+    if (line.startsWith("## ")) break;
+    if (/^\s*[-*] \[[ x]\]/.test(line)) count++;
+  }
+  return count;
 }
 
 /** Writes the row a capture starts from. `INSERT OR IGNORE` never disturbs a row that already
- *  exists, so a merge recorded twice keeps its first capture state. */
+ *  exists, so a merge recorded twice keeps its first capture state.
+ *
+ *  `issueDescription` supplies the issue's declared size: the count of distinct file paths
+ *  `parseDeclaredFiles` finds, and the count of checkbox lines in its acceptance section. When it
+ *  is absent or null both counts are NULL, meaning "not known". */
 export function recordMergeForCapture(opts: {
   repo: string;
   prNumber: number;
   issueId: string | null;
+  issueDescription?: string | null;
 }): void {
   initMergeCaptureTable();
+  const description = opts.issueDescription;
+  const declaredFiles = description == null ? null : parseDeclaredFiles(description).size;
+  const declaredCriteria = description == null ? null : countDeclaredCriteria(description);
   getDb()
     .prepare(
-      `INSERT OR IGNORE INTO pr_merge_capture (repo, pr_number, issue_id, captured_at)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO pr_merge_capture
+         (repo, pr_number, issue_id, captured_at, declared_files, declared_criteria)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     )
-    .run(opts.repo, opts.prNumber, opts.issueId, Date.now());
+    .run(opts.repo, opts.prNumber, opts.issueId, Date.now(), declaredFiles, declaredCriteria);
 }
 
 /**
