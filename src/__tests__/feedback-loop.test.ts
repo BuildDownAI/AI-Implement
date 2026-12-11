@@ -748,6 +748,9 @@ it("keeps the implement pass when the review exhausts its turn cap, and records 
   expect(result.approved).toBe(false);
   expect(result.iterations).toBe(1);
   expect(result.terminationReason).toBe("review_error");
+  // The classified record must reach the loop outputs, because the ticket comment, run
+  // autopsy and admin drawer key their REVIEWER_TURNS_EXHAUSTED rendering on it.
+  expect(result.failure).toMatchObject({ code: "REVIEWER_TURNS_EXHAUSTED", reviewMaxTurns: 37 });
   expect(result.passes).toHaveLength(1);
   expect(result.passes[0].iteration).toBe(1);
 

@@ -125,8 +125,10 @@ export interface FeedbackLoopOutputs extends Record<string, unknown> {
   terminationReason: TerminationReason;
   passes: PassStat[];
   postMortem?: string;
-  /** Set only for terminationReason "provider_unavailable" — the classified failure the
-   *  runner callback reports through `postRunnerResult`/`formatFailureComment`. */
+  /** Set for a classified terminal failure the runner callback reports through
+   *  `postRunnerResult`/`formatFailureComment`: the stage-retry `provider_unavailable`
+   *  outcome, or an in-loop review that exhausted its turn cap
+   *  (`REVIEWER_TURNS_EXHAUSTED`, which also carries `reviewMaxTurns`). */
   failure?: FailureRecord;
   /** Sum of every superseded implement/review retry attempt's cost — never reflected in
    *  `passes`, which only carries the attempt that ultimately settled each stage. Mirrors
@@ -738,8 +740,14 @@ export async function runFeedbackLoop(
           effects.warn(
             `[feedback-loop] Review step failed on iteration ${iteration}; stopping the loop — the pipeline will push the working tree as a draft PR: ${String(err)}`,
           );
-          // Preserve terminal usage-limit and checkout failures for the run's notice.
-          if (ACCOUNT_FALLBACK_CODES.has(reviewFailure.code) || reviewFailure.code.startsWith("MODEL_AUTH_")) {
+          // Preserve terminal usage-limit and checkout failures for the run's notice, and a
+          // turn-cap stop: its record carries the limit and evidence, and the ticket, autopsy
+          // and admin drawer all key their REVIEWER_TURNS_EXHAUSTED rendering on it.
+          if (
+            ACCOUNT_FALLBACK_CODES.has(reviewFailure.code) ||
+            reviewFailure.code.startsWith("MODEL_AUTH_") ||
+            reviewFailure.code === "REVIEWER_TURNS_EXHAUSTED"
+          ) {
             failureForOutputs = reviewFailure;
           }
           feedback = `Review step failed and was skipped: ${String(err)}`;
