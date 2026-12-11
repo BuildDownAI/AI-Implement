@@ -98,6 +98,11 @@ function getCapture(repo: string, prNumber: number) {
         review_escape: number;
         approval_ts: number | null;
         merged_at: number | null;
+        merge_commit_sha: string | null;
+        head_sha: string | null;
+        additions: number | null;
+        deletions: number | null;
+        changed_files: number | null;
         captured_at: number;
         capture_rule: number | null;
         capture_sent_at: number | null;
@@ -712,5 +717,75 @@ describe("mapped trust and blocking severity", () => {
         { ...makeComment("claude[bot]"), body: "untagged" },
       ] }).fetch });
     expect(getCapture("o/r", 601)?.review_escape).toBe(0);
+  });
+});
+
+describe("merge capture PR metadata", () => {
+  const metadata = {
+    merge_commit_sha: "merge-sha",
+    head: { sha: "head-sha" },
+    additions: 42,
+    deletions: 7,
+    changed_files: 3,
+  };
+  const stored = {
+    merge_commit_sha: "merge-sha", head_sha: "head-sha",
+    additions: 42, deletions: 7, changed_files: 3,
+  };
+  const empty = {
+    merge_commit_sha: null, head_sha: null,
+    additions: null, deletions: null, changed_files: null,
+  };
+
+  async function capture(pr: Record<string, unknown>) {
+    await mod.capturePrMerge({
+      repo: "o/r", prNumber: 700, token: "tok",
+      fetchImpl: github(700, { pr: { merged_at: null, ...pr } }).fetch,
+    });
+    return getCapture("o/r", 700)!;
+  }
+
+  it("stores exact metadata from the existing PR response", async () => {
+    expect(await capture(metadata)).toMatchObject(stored);
+  });
+
+  it.each([
+    ["absent", {}],
+    ["wrong types", { merge_commit_sha: 123, head: { sha: 123 }, additions: "42", deletions: false, changed_files: {} }],
+    ...[null, "head", 123, [], {}].map((head): [string, Record<string, unknown>] => ["malformed head", { head }]),
+  ])("stores NULL for %s fields, replacing previous values", async (_label, pr) => {
+    await capture(metadata);
+    expect(await capture(pr)).toMatchObject(empty);
+  });
+
+  it("preserves valid zero counts", async () => {
+    expect(await capture({ ...metadata, additions: 0, deletions: 0, changed_files: 0 }))
+      .toMatchObject({ ...stored, additions: 0, deletions: 0, changed_files: 0 });
+  });
+
+  it("boots an old table twice and inserts then updates one row", async () => {
+    createOldShapeTable();
+    expect(await capture(metadata)).toMatchObject(stored);
+    expect(await capture({ ...metadata, additions: 99 })).toMatchObject({ ...stored, additions: 99 });
+    const columns = dedup.getDb().prepare("PRAGMA table_info(pr_merge_capture)").all();
+    for (const [name, type] of Object.entries({
+      merge_commit_sha: "TEXT", head_sha: "TEXT", additions: "INTEGER",
+      deletions: "INTEGER", changed_files: "INTEGER",
+    })) {
+      expect(columns).toContainEqual(expect.objectContaining({ name, type, notnull: 0 }));
+    }
+    expect(dedup.getDb().prepare("SELECT COUNT(*) AS count FROM pr_merge_capture").get())
+      .toEqual({ count: 1 });
+  });
+
+  it("recaptures rule 2 with metadata under rule 3 and stops selecting it", async () => {
+    expect(mod.CAPTURE_RULE).toBe(3);
+    mod.recordMergeForCapture({ repo: "o/r", prNumber: 700, issueId: null });
+    dedup.getDb().prepare("UPDATE pr_merge_capture SET capture_rule = 2").run();
+    expect(getCapture("o/r", 700)?.capture_sent_at).toBeNull();
+    expect(mod.mergesToCapture(10, 1_800_000_000_000))
+      .toEqual([{ repo: "o/r", prNumber: 700, issueId: null }]);
+    expect(await capture(metadata)).toMatchObject({ ...stored, capture_rule: 3 });
+    expect(mod.mergesToCapture(10, 1_800_000_000_000)).toEqual([]);
   });
 });

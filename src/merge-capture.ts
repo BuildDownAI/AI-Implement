@@ -5,7 +5,7 @@ import { getDb } from "./dedup.js";
 
 /** The capture rule the current code writes. A later change to what the capture stores raises
  *  this by one, and `mergesToCapture` then selects every row captured under an older rule. */
-export const CAPTURE_RULE = 2;
+export const CAPTURE_RULE = 3;
 
 /** The pull request cannot be read: GitHub answered 404 or 410, so the row is marked gone. */
 export class MergeGoneError extends Error {
@@ -33,6 +33,11 @@ function initMergeCaptureTable(): void {
       pr_number INTEGER NOT NULL,
       issue_id TEXT,
       merged_at INTEGER,
+      merge_commit_sha TEXT,
+      head_sha TEXT,
+      additions INTEGER,
+      deletions INTEGER,
+      changed_files INTEGER,
       approval_ts INTEGER,
       commits_runner INTEGER NOT NULL DEFAULT 0,
       commits_bot INTEGER NOT NULL DEFAULT 0,
@@ -46,13 +51,28 @@ function initMergeCaptureTable(): void {
       PRIMARY KEY (repo, pr_number)
     )
   `);
-  // Two nullable columns, added only when an older database lacks them (docs/sqlite-schema.md
+  // Nullable columns, added only when an older database lacks them (docs/sqlite-schema.md
   // section 6, rules 1 and 2).
   const columns = new Set(
     (db.prepare("PRAGMA table_info(pr_merge_capture)").all() as Array<{ name: string }>).map(
       (column) => column.name,
     ),
   );
+  if (!columns.has("merge_commit_sha")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN merge_commit_sha TEXT");
+  }
+  if (!columns.has("head_sha")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN head_sha TEXT");
+  }
+  if (!columns.has("additions")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN additions INTEGER");
+  }
+  if (!columns.has("deletions")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN deletions INTEGER");
+  }
+  if (!columns.has("changed_files")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN changed_files INTEGER");
+  }
   if (!columns.has("capture_rule")) {
     db.exec("ALTER TABLE pr_merge_capture ADD COLUMN capture_rule INTEGER");
   }
@@ -161,6 +181,11 @@ function bucketFinding(login: string, process: ReviewProcessDefinition, extraAut
 
 type GhPullRequest = {
   merged_at: string | null;
+  merge_commit_sha?: unknown;
+  head?: unknown;
+  additions?: unknown;
+  deletions?: unknown;
+  changed_files?: unknown;
 };
 
 type GhCommit = {
@@ -306,12 +331,16 @@ export async function capturePrMerge(opts: {
   const reviewEscape =
     approvalTs !== null && (commitsHuman > 0 || externalFindings > 0) ? 1 : 0;
 
+  const headSha = typeof pr.head === "object" && pr.head !== null && "sha" in pr.head
+    ? pr.head.sha : undefined;
+
   getDb()
     .prepare(
       `INSERT INTO pr_merge_capture
          (repo, pr_number, issue_id, merged_at, approval_ts, commits_runner, commits_bot, commits_human,
-          post_approval_lines, findings_json, review_escape, captured_at, capture_rule)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          post_approval_lines, findings_json, review_escape, captured_at, capture_rule,
+          merge_commit_sha, head_sha, additions, deletions, changed_files)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (repo, pr_number) DO UPDATE SET
          issue_id = excluded.issue_id,
          merged_at = excluded.merged_at,
@@ -323,7 +352,12 @@ export async function capturePrMerge(opts: {
          findings_json = excluded.findings_json,
          review_escape = excluded.review_escape,
          captured_at = excluded.captured_at,
-         capture_rule = excluded.capture_rule`,
+         capture_rule = excluded.capture_rule,
+         merge_commit_sha = excluded.merge_commit_sha,
+         head_sha = excluded.head_sha,
+         additions = excluded.additions,
+         deletions = excluded.deletions,
+         changed_files = excluded.changed_files`,
     )
     .run(
       repo,
@@ -339,5 +373,10 @@ export async function capturePrMerge(opts: {
       reviewEscape,
       Date.now(),
       CAPTURE_RULE,
+      typeof pr.merge_commit_sha === "string" ? pr.merge_commit_sha : null,
+      typeof headSha === "string" ? headSha : null,
+      typeof pr.additions === "number" ? pr.additions : null,
+      typeof pr.deletions === "number" ? pr.deletions : null,
+      typeof pr.changed_files === "number" ? pr.changed_files : null,
     );
 }
