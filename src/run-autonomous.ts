@@ -477,6 +477,10 @@ export interface ResolvedRunnerInputs {
   sensitiveFiles: { add?: string[]; allow?: string[] } | undefined;
   dependencyTokenScope: "installation" | undefined;
   referenceRepos: ReferenceRepo[] | undefined;
+  /** Present only when the envelope asked the runner to ignore the prompt text and model line of
+   *  the repo `WORKFLOW.md` (run_config.repoPromptFiles === "ignore"). Absent on legacy env runs
+   *  and on every envelope that does not set it. Hooks are still read from `WORKFLOW.md`. */
+  repoPromptFiles?: "ignore";
   reviewers: ReviewerSelection[];
   reviewProcess: ReviewProcessId;
   trustedReviewAuthors: string[];
@@ -724,6 +728,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
     sensitiveFiles: cfg.sensitiveFiles,
     dependencyTokenScope: cfg.dependencyTokenScope,
     referenceRepos: cfg.referenceRepos,
+    ...(cfg.repoPromptFiles === "ignore" ? { repoPromptFiles: "ignore" as const } : {}),
     reviewOnly: cfg.reviewOnly,
     reviewers: validReviewerSelectionArray(cfg.reviewers) ? cfg.reviewers : DEFAULT_REVIEWER_SELECTION,
     reviewProcess: cfg.reviewProcess ?? "ai-implement",
@@ -1290,6 +1295,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     sensitiveFiles,
     dependencyTokenScope,
     referenceRepos,
+    repoPromptFiles,
     reviewers,
     reviewProcess,
     trustedReviewAuthors,
@@ -1362,11 +1368,17 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       PR_NUMBER: prNumber,
       PLANNING_CONTEXT: planningContext,
     });
-    workflowModel = parsed.frontMatter.model;
     setupHook = parsed.frontMatter.setup;
     verifyHook = parsed.frontMatter.verify;
     teardownHook = parsed.frontMatter.teardown;
-    if (parsed.body.trim()) implementationPrompt = parsed.body;
+    if (repoPromptFiles === "ignore") {
+      // Ignore only the prompt and model; a repo without its setup hook cannot build, so the
+      // hooks stay (no other file can hold them).
+      console.log("[runner] run_config.repoPromptFiles=ignore: skipping the WORKFLOW.md prompt and model; keeping its setup/verify/teardown hooks");
+    } else {
+      workflowModel = parsed.frontMatter.model;
+      if (parsed.body.trim()) implementationPrompt = parsed.body;
+    }
   }
   implementationPrompt = appendValidationCommandDiscipline(
     appendPipelineOwnedGitInstructions(implementationPrompt, prNumber),
