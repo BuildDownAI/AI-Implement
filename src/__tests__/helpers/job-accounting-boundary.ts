@@ -69,11 +69,15 @@ export function seedBoundary(dedup: typeof DedupModule, log: typeof LogModule): 
   log.recordInvocationsComplete(MANY_CALLS, BOUNDARY_T + 2000);
   cases.push({ case: "250 stored invocations: the first 200 are served and usage is partial", dispatchId: MANY_CALLS });
 
-  // 3. A PR number far beyond 32 bits, and token counts beyond 32 bits.
+  // 3. A PR number far beyond 32 bits, and token counts beyond 32 bits; the one call with call metadata
+  //    (kind, turns, duration, two request rows) so the recordings show the four new fields with values.
   logJob(db, log, BIG_PR, BOUNDARY_T + 3000, { title: "Big PR number", prUrl: "https://github.com/acme/widgets/pull/1099511627776" });
-  invocation(db, BIG_PR, 0, { tokensIn: 2 ** 40, tokensOut: 2 ** 40, cacheReadTokens: 2 ** 40, cacheCreationTokens: 2 ** 40, costUsd: 1e6, costStatus: "reported", attempts: 3 });
+  invocation(db, BIG_PR, 0, {
+    kind: "in-loop-review", turns: 7, durationMs: 1234, requestUsage: [[100, 10, 5, 50], [200, 20, 10, 60]],
+    tokensIn: 2 ** 40, tokensOut: 2 ** 40, cacheReadTokens: 2 ** 40, cacheCreationTokens: 2 ** 40, costUsd: 1e6, costStatus: "reported", attempts: 3,
+  });
   log.recordInvocationsComplete(BIG_PR, BOUNDARY_T + 3000);
-  cases.push({ case: "PR number 2^40 and token counts 2^40", dispatchId: BIG_PR });
+  cases.push({ case: "PR number 2^40, token counts 2^40 and a call with kind, turns, duration and two request rows", dispatchId: BIG_PR });
 
   // 4. A legacy row with no dispatch_id: the id is log-<id>.
   const legacyId = logJob(db, log, null, BOUNDARY_T + 4000, { title: "Legacy row", prUrl: "https://github.com/acme/widgets/pull/4" });
