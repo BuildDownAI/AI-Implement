@@ -68,11 +68,30 @@ const prompts = () => mockImplement.mock.calls.map((c) => String((c[1] as { prom
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(spawnSync).mockReturnValue({ status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") } as never);
   mockImplement.mockResolvedValue(IMPLEMENT_OK);
   mockReview.mockResolvedValue(REVIEW_OK);
 });
 
 describe("feedbackLoopStep — verify hook", () => {
+  it("runs the hook on a dirty timeout and stops when it fails", async () => {
+    vi.mocked(spawnSync).mockImplementation(((_c: unknown, args?: readonly string[]) => ({
+      status: 0, stdout: Buffer.from(args?.[0] === "status" ? " M f.ts\n" : ""), stderr: Buffer.from(""),
+    })) as never);
+    mockImplement.mockResolvedValue({ ...IMPLEMENT_OK, exitCode: 1, invocationFailure: {
+      category: "crash", code: "INVOCATION_TIMEOUT", stage: "implement", attempt: 1,
+      retryable: false, message: "Call deadline reached", evidence: { truncated: false },
+    } });
+    mockHook.mockResolvedValue({ exitCode: 2, output: "boom" });
+    const out = await feedbackLoopStep.run(ctx, inputs(), reporter);
+    expect(out).toMatchObject({ approved: false, terminationReason: "verify_failed", iterations: 1 });
+    expect(out.passes).toHaveLength(1);
+    expect(out.passes[0]).toMatchObject({ implementFailureCode: "INVOCATION_TIMEOUT", verifyExitCode: 2 });
+    expect(mockHook).toHaveBeenCalledTimes(1);
+    expect(mockImplement).toHaveBeenCalledTimes(1);
+    expect(mockReview).not.toHaveBeenCalled();
+  });
+
   it("passing hook: review runs and result matches the no-hook case", async () => {
     mockHook.mockResolvedValue({ exitCode: 0, output: "" });
     const inp = inputs();
