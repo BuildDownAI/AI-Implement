@@ -188,6 +188,45 @@ and removing the park.
 
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Both harnesses route their requests through this invocation's loopback meter (see below): Claude Code receives the meter origin as `ANTHROPIC_BASE_URL`, and Codex receives its `openrouter` provider base URL, using the selected key.
 
+### Model settings
+
+The per-model settings are a map from the exact model id a run sends to one entry:
+`{ "body": { ... }, "contextTokens": 1000000 }`. `body` holds request parameters the runner
+adds to a model request, and `contextTokens` is the Claude Code context size (see
+[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Edit the
+map on the Models & providers page; the run config carries it to the runner, and the runner
+applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
+own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
+warning.
+
+The runner adds only the `body` keys a request does not already have; a key the request sets is
+left as it is. It never logs the settings or a request body. The rules are fail-closed: a call
+does not go out when a saved `body` cannot be applied.
+
+| Entry for the model | Agent and provider | Result |
+|---|---|---|
+| None, or no `body` and no `contextTokens` | any | Today's behaviour, with no context size override |
+| `contextTokens` | `claude`, any provider | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the value as a string |
+| `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
+| `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
+| `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
+| `body` with one key or more | any other provider | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
+
+The meter also refuses a request whose body cannot take the saved settings (for example a body
+that is not JSON) with status 400 `invalid_request_error`; that call does not go out and the run
+fails closed. The `MODEL_SETTINGS_NOT_APPLIED` failure is a non-retryable `config` failure, so no
+account switch follows.
+
+The first saved setting is for `moonshotai/kimi-k3.1-pro`, which keeps its requests on the
+`relace/fp4`, `wafer/us` and `fireworks/spot` providers, cheapest first, with no fallback:
+
+```json
+{
+  "body": { "provider": { "only": ["relace/fp4", "wafer/us", "fireworks/spot"], "sort": "price", "allow_fallbacks": false } },
+  "contextTokens": 1000000
+}
+```
+
 ### OpenRouter metering and cost
 
 Each stage executor invocation that selects a stage with provider `openrouter` starts one
@@ -234,33 +273,43 @@ unchanged.
 
 If the meter cannot start, the executor logs one fixed warning, points Codex at
 `https://openrouter.ai/api/v1` (and leaves Claude's fixed endpoint in place),
-and reports cost `unavailable`. A metering fault never stops a run. The meter
-closes after success, error, timeout and cancel; a child that outlives the meter
-fails to connect rather than blocking the runner.
+and reports cost `unavailable`. A metering fault never stops a run **except for
+a model with a saved `body` entry**: that body has nowhere else to go, so the
+call does not go out and the invoke fails with `MODEL_SETTINGS_NOT_APPLIED`
+(see [Model settings](#model-settings)). The meter closes after success, error,
+timeout and cancel; a child that outlives the meter fails to connect rather
+than blocking the runner.
 
 ### Claude Code context size for OpenRouter
 
 Claude Code assumes a context window of **200,000 tokens** for a model it does
 not know. OpenRouter serves models with larger windows, so a large issue makes
-Claude Code shorten its history sooner than it needs to. For the models in the
-executor's map, the Claude branch of `createStageExecutor`
-(`src/pipeline/stage-executor.ts`) sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in the
-child environment to the model's real size:
+Claude Code shorten its history sooner than it needs to. The size comes from
+`contextTokens` in the model settings for the exact model id of the call; the
+Claude branch of `createStageExecutor` (`src/pipeline/stage-executor.ts`) sets
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` in the child environment to that value. The
+override follows the model id on **any** provider, not only `openrouter`. A
+model with no entry keeps Claude Code's own assumption, and Codex ignores the
+value because it takes its context size from its model catalog.
 
-| OpenRouter model | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` |
+The default map holds the three models the runner has always sized:
+
+| Model | `contextTokens` |
 |---|---|
 | `deepseek/deepseek-v4.1-flash-1017` | `1000000` |
 | `moonshotai/kimi-k3.1-pro` | `1000000` |
 | `z-ai/glm-5.4` | `1000000` |
 
-The map is `OPENROUTER_CONTEXT_WINDOWS` in that file. The override applies only
-when the selected provider is `openrouter` **and** the selected model is in the
-map; every other provider and model keeps Claude Code's own assumption. It is
-set independently of the meter, so a failed meter start (the run then reaches
-OpenRouter directly) still gets the larger window. The model name itself is
-never changed — no `[1m]` suffix — because the name is the key for attribution,
-prices and the A/B test. Only the context size is overridden; the effort level,
-auto-compact window, output limit and time limit are unchanged.
+To add a model, add one entry on the Models & providers page keyed by the exact
+model id the run sends, with the size the model's publisher lists. A saved map
+**replaces** the default wholesale, so when the operator saves the map the
+operator keeps these three default entries (with their context sizes) in the
+saved map. The value is set independently of the meter, so a failed meter start
+(the run then reaches OpenRouter directly) still gets the larger window. The
+model name itself is never changed — no `[1m]` suffix — because the name is the
+key for attribution, prices and the A/B test. Only the context size is
+overridden; the effort level, auto-compact window, output limit and time limit
+are unchanged.
 
 The inherited-environment allowlist in `buildModelInvocationEnv`
 (`src/model-auth-client.ts`) does not carry `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so
@@ -276,15 +325,15 @@ against a loopback server that records each request:
 | As before | 200000 | `effort` `high`, adaptive thinking, `max_tokens` 32000 |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000` | 1000000 | The same |
 
-To add a model, add one entry to `OPENROUTER_CONTEXT_WINDOWS` keyed by the exact
-OpenRouter name the run sends, with the size the model's publisher lists. Repeat
+To add a model to the saved settings, add one `contextTokens` entry keyed by the
+exact model id the run sends, with the size the model's publisher lists. Repeat
 the loopback check against the pinned Claude Code version to confirm the value
 appears in the result event, and never set a value above the model's real size:
 OpenRouter refuses a request that exceeds it. OpenRouter's model list
 (`https://openrouter.ai/api/v1/models`, read 2026-12-10) gives a context length
 of 1,048,576 tokens for `deepseek/deepseek-v4.1-flash-1017`,
-`moonshotai/kimi-k3.1-pro` and `z-ai/glm-5.4`; the map uses the round `1000000`
-for each. The loopback result event reports the value the child environment set,
+`moonshotai/kimi-k3.1-pro` and `z-ai/glm-5.4`; the default map uses the round
+`1000000` for each. The loopback result event reports the value the child environment set,
 not the model's own size, so the single proof of `1000000` above covers every
 model mapped to that value. The rounded `1000000` stays below each model's
 listed 1,048,576, so OpenRouter never receives a request above the real window.

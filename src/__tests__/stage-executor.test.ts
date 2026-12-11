@@ -13,7 +13,8 @@ import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { collectedInvocations, collectedTimedOutInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { normalizeInvocation } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
-import { classifyLlmResult } from "../pipeline/failure-classification.js";
+import { classifyLlmResult, classifyThrown } from "../pipeline/failure-classification.js";
+import type { ModelSettings } from "../model-settings.js";
 import { ModelAuthClientError } from "../model-auth-client.js";
 import type { ModelAuthClient, ModelInvocation } from "../model-auth-client.js";
 import { sanitizeAttribution, sanitizeInvocationRecords, type InvokeParams, type LLMExecutor, type LLMResult } from "../pipeline/types.js";
@@ -704,11 +705,9 @@ describe("static attribution validation", () => {
       expect(priced.telemetry?.costUsd).toBe(0.25);
     });
 
-    // OpenRouter lists 1,048,576 tokens for each mapped model (api/v1/models, read 2026-12-10);
-    // Claude Code assumes 200,000 for a model it does not know, so the executor supplies the round
-    // 1,000,000 size.
+    // The context size comes from the model settings, keyed by the exact model id of the call.
     const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
-    const MAPPED_MODELS = [DEEPSEEK, "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4"];
+    const KIMI = "moonshotai/kimi-k3.1-pro";
     const selectedEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-selected-key-0000" };
     const withModel = (snap: ResolvedAgentSnapshotV1, model: string): ResolvedAgentSnapshotV1 => ({
       ...snap,
@@ -716,48 +715,55 @@ describe("static attribution validation", () => {
     });
 
     /** The env the Claude child receives, the model it was invoked with, and the reported attribution. */
-    async function claudeChild(snap: ResolvedAgentSnapshotV1, startMeter?: () => Promise<ReturnType<typeof fakeMeter>>) {
+    async function claudeChild(
+      snap: ResolvedAgentSnapshotV1,
+      startMeter?: () => Promise<ReturnType<typeof fakeMeter>>,
+      modelSettings?: ModelSettings,
+    ) {
       const claude = fakeExec();
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(), createClaude: () => claude as never,
         ...(startMeter ? { startMeter } : {}),
+        ...(modelSettings ? { modelSettings } : {}),
       });
       const result = await ex.invoke({ ...base, agentStage: "implementation" });
       const [params, options] = claude.invoke.mock.calls[0] as unknown as [InvokeParams, { env: Record<string, string> }];
       return { env: options.env, model: params.model, attributionModel: result.attribution?.model };
     }
 
-    it.each(MAPPED_MODELS)("gives Claude Code %s its 1M context on OpenRouter with a started meter", async (mappedModel) => {
+    it.each(["openrouter", "anthropic"] as const)("gives Claude Code the selected model's context size on %s", async (provider) => {
       const { env, model, attributionModel } = await claudeChild(
-        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), mappedModel),
-        async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.3" }]),
+        withModel(withImpl("claude", provider, provider === "openrouter" ? "openrouter-api-key" : "anthropic-api-key"), KIMI),
+        provider === "openrouter" ? async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.3" }]) : undefined,
+        { [KIMI]: { contextTokens: 1_000_000 } },
       );
       expect(env).toEqual({
         ...selectedEnv,
-        ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api",
-        NO_PROXY: "127.0.0.1",
-        no_proxy: "127.0.0.1",
+        ...(provider === "openrouter" ? { ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } : {}),
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000",
       });
       // The model name is the key for attribution, prices and the A/B test: it must not change.
-      expect(model).toBe(mappedModel);
-      expect(attributionModel).toBe(mappedModel);
+      expect(model).toBe(KIMI);
+      expect(attributionModel).toBe(KIMI);
     });
 
-    it.each(MAPPED_MODELS)("keeps %s's 1M context when the meter cannot start", async (mappedModel) => {
-      vi.spyOn(console, "warn").mockImplementation(() => {});
+    it("keeps the context size when the meter cannot start and the entry has no body", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const { env, model } = await claudeChild(
-        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), mappedModel),
+        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), DEEPSEEK),
         async () => { throw new Error("meter unavailable"); },
+        { [DEEPSEEK]: { contextTokens: 1_000_000 } },
       );
       expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000" });
-      expect(model).toBe(mappedModel);
+      expect(model).toBe(DEEPSEEK);
+      expect(warn).toHaveBeenCalledWith("[codex] OpenRouter meter could not start; sending calls straight to OpenRouter");
     });
 
-    it("sets no context override for an OpenRouter model outside the map", async () => {
+    it("sets no context override for a model with no entry", async () => {
       const { env } = await claudeChild(
         withModel(withImpl("claude", "openrouter", "openrouter-api-key"), "deepseek/deepseek-v4.2"),
         async () => fakeMeter(),
+        { [DEEPSEEK]: { contextTokens: 1_000_000 } },
       );
       expect(env).toEqual({
         ...selectedEnv,
@@ -768,10 +774,128 @@ describe("static attribution validation", () => {
       expect(env).not.toHaveProperty("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
     });
 
-    it("sets no context override for Anthropic even with the mapped model name", async () => {
-      const { env } = await claudeChild(withModel(withImpl("claude", "anthropic", "anthropic-api-key"), DEEPSEEK));
+    it("ignores an inherited model-settings key", async () => {
+      const settings = Object.create({ [KIMI]: { contextTokens: 1_000_000 } }) as ModelSettings;
+      const { env } = await claudeChild(
+        withModel(withImpl("claude", "anthropic", "anthropic-api-key"), KIMI),
+        undefined,
+        settings,
+      );
       expect(env).toEqual(selectedEnv);
       expect(env).not.toHaveProperty("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+    });
+
+    it("uses the fallback model's own entry after an overload", async () => {
+      const model = "claude-impl";
+      const fallback = "claude-fallback";
+      const results: LLMResult[] = [
+        { stdout: "overloaded", exitCode: 1, tokensUsed: 0, failure: {
+          category: "transient", code: "PROVIDER_OVERLOADED", stage: "implementation",
+          attempt: 1, retryable: false, message: "overloaded", evidence: { truncated: false },
+        } },
+        ok,
+      ];
+      const claude = { invoke: vi.fn(async (_p: InvokeParams, _o?: { env: Record<string, string> }) => results.shift()!) };
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot,
+        auth: fakeAuth(), createClaude: () => claude as never,
+        fallbackModels: { implementation: fallback },
+        modelSettings: { [model]: { contextTokens: 100_000 }, [fallback]: { contextTokens: 200_000 } },
+      });
+      await ex.invoke({ ...base, agentStage: "implementation" });
+      await ex.invoke({ ...base, agentStage: "implementation" });
+      const envs = claude.invoke.mock.calls.map(([, o]) => (o as { env: Record<string, string> }).env);
+      expect(envs.map((env) => env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)).toEqual(["100000", "200000"]);
+    });
+
+    it("ignores contextTokens for Codex, which takes its size from its model catalog", async () => {
+      const codex = fakeExec();
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: meteredSnapshot,
+        auth: fakeAuth(), createCodex: () => codex,
+        modelSettings: { "gpt-impl": { contextTokens: 1_000_000 } },
+      });
+      await expect(ex.invoke({ ...base, agentStage: "implementation" })).resolves.toBeTruthy();
+      expect(codex.invoke).toHaveBeenCalledOnce();
+    });
+
+    describe("saved body parameters", () => {
+      const BODY = { provider: { only: ["relace/fp4", "wafer/us"], sort: "price", allow_fallbacks: false } };
+
+      it.each(["claude", "codex"] as const)("starts the OpenRouter meter with only the selected model's body for %s", async (agent) => {
+        const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+        const executor = fakeExec();
+        const snap = withModel(
+          agent === "claude" ? withImpl("claude", "openrouter", "openrouter-api-key") : meteredSnapshot,
+          KIMI,
+        );
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(),
+          ...(agent === "claude" ? { createClaude: () => executor as never } : { createCodex: () => executor }),
+          startMeter,
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+        await ex.invoke({ ...base, agentStage: "implementation" });
+        // Exactly the selected model and its body, plus the existing session id.
+        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), addBody: { [KIMI]: BODY } });
+        expect(executor.invoke).toHaveBeenCalledOnce();
+      });
+
+      it("starts no body for an empty body entry", async () => {
+        const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(),
+          snapshot: withModel(withImpl("claude", "openrouter", "openrouter-api-key"), KIMI),
+          auth: fakeAuth(), createClaude: () => fakeExec() as never, startMeter,
+          modelSettings: { [KIMI]: { body: {} } },
+        });
+        await ex.invoke({ ...base, agentStage: "implementation" });
+        expect(startMeter).toHaveBeenCalledOnce();
+        expect(startMeter.mock.calls[0][0]).not.toHaveProperty("addBody");
+      });
+
+      it("throws MODEL_SETTINGS_NOT_APPLIED and starts no model process when the meter cannot start with a body", async () => {
+        const claude = fakeExec();
+        const auth = fakeAuth();
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(),
+          snapshot: withModel(withImpl("claude", "openrouter", "openrouter-api-key"), KIMI),
+          auth, createClaude: () => claude as never,
+          startMeter: async () => { throw new Error("meter unavailable"); },
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+        const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.code).toBe("MODEL_SETTINGS_NOT_APPLIED");
+        const expected = {
+          category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", attempt: 1,
+          retryable: false, message: "model settings cannot be applied: the OpenRouter meter did not start",
+          evidence: { truncated: false },
+        };
+        expect(err.failure).toEqual(expected);
+        // Implementation and review take the code from the attached record, not the message.
+        expect(classifyThrown(err, { stage: "implementation", attempt: 1 })).toEqual(expected);
+        expect(claude.invoke).not.toHaveBeenCalled();
+        expect(auth.invoke).not.toHaveBeenCalled();
+      });
+
+      it("refuses a saved body on a provider other than OpenRouter without starting a model process", async () => {
+        const claude = fakeExec();
+        const auth = fakeAuth();
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(),
+          snapshot: withModel(withImpl("claude", "anthropic", "anthropic-api-key"), KIMI),
+          auth, createClaude: () => claude as never,
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+        const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+        const message = "model settings cannot be applied: provider anthropic is not supported";
+        expect(err.code).toBe("MODEL_SETTINGS_NOT_APPLIED");
+        expect(err.message).toBe(message);
+        expect(err.failure).toMatchObject({ category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message });
+        expect(claude.invoke).not.toHaveBeenCalled();
+        expect(auth.invoke).not.toHaveBeenCalled();
+      });
     });
 
     it("keeps the reported cost for a Claude + Anthropic invocation", async () => {
