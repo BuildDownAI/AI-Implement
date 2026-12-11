@@ -63,6 +63,7 @@ function rawCall(
   body: string,
   headers: Record<string, string> = {},
   path = "/api/v1/responses",
+  method = "POST",
 ): Promise<{ status: number; bytes: Buffer; headers: http.IncomingHttpHeaders }> {
   const target = new URL(meter.baseUrl);
   return new Promise((resolve, reject) => {
@@ -71,7 +72,7 @@ function rawCall(
         hostname: target.hostname,
         port: target.port,
         path,
-        method: "POST",
+        method,
         headers: { "content-type": "application/json", ...headers },
       },
       (response) => {
@@ -88,6 +89,35 @@ function rawCall(
     );
     request.on("error", reject);
     request.end(body);
+  });
+}
+
+/** Writes several chunks with no Content-Length, so Node streams the request chunked. */
+function rawChunkedCall(
+  meter: OpenRouterMeter,
+  chunks: readonly Buffer[],
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; bytes: Buffer }> {
+  const target = new URL(meter.baseUrl);
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path,
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+      },
+      (response) => {
+        const reply: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => reply.push(chunk));
+        response.on("end", () => resolve({ status: response.statusCode ?? 0, bytes: Buffer.concat(reply) }));
+      },
+    );
+    request.on("error", reject);
+    for (const chunk of chunks) request.write(chunk);
+    request.end();
   });
 }
 
@@ -955,5 +985,236 @@ describe("startOpenRouterMeter", () => {
 
     await expect(meter.close()).resolves.toBeUndefined();
     await expect(reader.read()).rejects.toThrow();
+  });
+
+  const ROUTED_MODEL = "anthropic/claude-sonnet-4-6";
+  const PROVIDERS: Readonly<Record<string, readonly string[]>> = {
+    [ROUTED_MODEL]: ["deepinfra/turbo", "fireworks"],
+  };
+  const MESSAGES_PATH = "/api/v1/messages?beta=true";
+  const COPY_CAP = 16 * 1024 * 1024;
+
+  const makeCappedBody = (extraBytes: number): Buffer => {
+    const prefix = `{"model":"${ROUTED_MODEL}","pad":"`;
+    const suffix = `"}`;
+    const padding = COPY_CAP + extraBytes - Buffer.byteLength(prefix) - Buffer.byteLength(suffix);
+    return Buffer.from(`${prefix}${"x".repeat(padding)}${suffix}`, "utf8");
+  };
+
+  it.each([MESSAGES_PATH, "/v1/messages?beta=true", "/api/v1/chat/completions"])(
+    "adds provider routing to a mapped model on %s and recalculates Content-Length",
+    async (path) => {
+      const sent = `{"model":"${ROUTED_MODEL}","max_tokens":64,"stream":true,"note":"keep ✓"}`;
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-route"}`));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { providers: PROVIDERS });
+
+      const reply = await rawCall(meter, sent, {}, path);
+
+      expect(reply.status).toBe(200);
+      expect(upstream.hits).toHaveLength(1);
+      const hit = upstream.hits[0];
+      expect(hit.url).toBe(path);
+      const rewritten = JSON.stringify({
+        model: ROUTED_MODEL,
+        max_tokens: 64,
+        stream: true,
+        note: "keep ✓",
+        provider: { only: ["deepinfra/turbo", "fireworks"], sort: "price", allow_fallbacks: false },
+      });
+      expect(hit.body.toString("utf8")).toBe(rewritten);
+      // The provider object is appended, leaving every other key and value untouched.
+      expect(Object.keys(JSON.parse(hit.body.toString("utf8"))).at(-1)).toBe("provider");
+      expect(hit.headers["content-length"]).toBe(String(Buffer.byteLength(rewritten)));
+      expect(hit.headers["content-length"]).not.toBe(String(Buffer.byteLength(sent)));
+      expect(meter.calls()).toEqual([{ generationId: "gen-route", costUsd: null }]);
+    },
+  );
+
+  it("appends provider without reserializing values JSON cannot round-trip", async () => {
+    // 2^53 + 1 loses its last digit through parse then stringify, and an overflowing exponent
+    // becomes null. Both must reach the upstream exactly as the client sent them.
+    const sent = `{"model":"${ROUTED_MODEL}","tool":{"schema":{"type":"integer","const":9007199254740993,"limit":1e400}}}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-lossless"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    const provider = `{"only":["deepinfra/turbo","fireworks"],"sort":"price","allow_fallbacks":false}`;
+    const expected = sent.replace(/\}$/, `,"provider":${provider}}`);
+    expect(reply.status).toBe(200);
+    const hit = upstream.hits[0];
+    expect(hit.body.toString("utf8")).toBe(expected);
+    expect(hit.body.toString("utf8")).toContain("9007199254740993");
+    expect(hit.body.toString("utf8")).toContain("1e400");
+    expect(hit.headers["content-length"]).toBe(String(Buffer.byteLength(expected)));
+    expect(meter.calls()).toEqual([{ generationId: "gen-lossless", costUsd: null }]);
+  });
+
+  it("inserts provider before the closing brace and keeps whitespace around the body", async () => {
+    const sent = ` {"model":"${ROUTED_MODEL}","x":1} \n\t`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    const provider = `"provider":{"only":["deepinfra/turbo","fireworks"],"sort":"price","allow_fallbacks":false}`;
+    const expected = ` {"model":"${ROUTED_MODEL}","x":1,${provider}} \n\t`;
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.toString("utf8")).toBe(expected);
+    expect(upstream.hits[0].headers["content-length"]).toBe(String(Buffer.byteLength(expected)));
+  });
+
+  it.each<{
+    label: string;
+    providers?: Readonly<Record<string, readonly string[]>>;
+    method?: string;
+    path: string;
+    headers?: Record<string, string>;
+    body: string;
+  }>([
+    { label: "an absent map", path: MESSAGES_PATH, body: `{"model":"${ROUTED_MODEL}"}` },
+    { label: "an empty map", providers: {}, path: MESSAGES_PATH, body: `{"model":"${ROUTED_MODEL}"}` },
+    {
+      label: "a map name inherited from the prototype",
+      providers: Object.create({ [ROUTED_MODEL]: ["x"] }) as Readonly<Record<string, readonly string[]>>,
+      path: MESSAGES_PATH,
+      body: `{"model":"${ROUTED_MODEL}"}`,
+    },
+    {
+      label: "an inherited map name beside an own key",
+      providers: Object.assign(Object.create({ [ROUTED_MODEL]: ["x"] }), {
+        "other/model": ["y"],
+      }) as Readonly<Record<string, readonly string[]>>,
+      path: MESSAGES_PATH,
+      body: `{"model":"${ROUTED_MODEL}"}`,
+    },
+    { label: "another model", providers: PROVIDERS, path: MESSAGES_PATH, body: `{"model":"other/model","x":1}` },
+    { label: "a missing model", providers: PROVIDERS, path: MESSAGES_PATH, body: `{"messages":[]}` },
+    {
+      label: "an existing provider object",
+      providers: PROVIDERS,
+      path: MESSAGES_PATH,
+      body: `{"model":"${ROUTED_MODEL}","provider":{"order":["x"]}}`,
+    },
+    {
+      label: "an existing null provider",
+      providers: PROVIDERS,
+      path: MESSAGES_PATH,
+      body: `{"model":"${ROUTED_MODEL}","provider":null}`,
+    },
+    { label: "a JSON array", providers: PROVIDERS, path: MESSAGES_PATH, body: `[{"model":"${ROUTED_MODEL}"}]` },
+    { label: "a JSON string scalar", providers: PROVIDERS, path: MESSAGES_PATH, body: `"${ROUTED_MODEL}"` },
+    { label: "JSON null", providers: PROVIDERS, path: MESSAGES_PATH, body: `null` },
+    { label: "invalid JSON", providers: PROVIDERS, path: MESSAGES_PATH, body: `{"model":"${ROUTED_MODEL}"` },
+    { label: "a non-JSON body", providers: PROVIDERS, path: MESSAGES_PATH, body: `model=${ROUTED_MODEL}` },
+    {
+      label: "a request Content-Encoding",
+      providers: PROVIDERS,
+      path: MESSAGES_PATH,
+      headers: { "content-encoding": "identity" },
+      body: `{"model":"${ROUTED_MODEL}"}`,
+    },
+    {
+      label: "count_tokens with a query",
+      providers: PROVIDERS,
+      path: "/api/v1/messages/count_tokens?beta=true",
+      body: `{"model":"${ROUTED_MODEL}"}`,
+    },
+    {
+      label: "a non-POST request",
+      providers: PROVIDERS,
+      path: MESSAGES_PATH,
+      method: "PUT",
+      body: `{"model":"${ROUTED_MODEL}"}`,
+    },
+  ])("forwards $label byte for byte unchanged", async ({ providers, method, path, headers, body }) => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, providers === undefined ? {} : { providers });
+
+    const reply = await rawCall(meter, body, headers ?? {}, path, method);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits).toHaveLength(1);
+    expect(upstream.hits[0].method).toBe(method ?? "POST");
+    expect(upstream.hits[0].body.equals(Buffer.from(body, "utf8"))).toBe(true);
+  });
+
+  it("rewrites a chunked request that has no Content-Length", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-chunked"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    const chunks = [Buffer.from(`{"model":"${ROUTED_MODEL}",`), Buffer.from(`"stream":true`), Buffer.from(`}`)];
+    const reply = await rawChunkedCall(meter, chunks, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    const hit = upstream.hits[0];
+    expect(JSON.parse(hit.body.toString("utf8"))).toEqual({
+      model: ROUTED_MODEL,
+      stream: true,
+      provider: { only: ["deepinfra/turbo", "fireworks"], sort: "price", allow_fallbacks: false },
+    });
+    expect(hit.headers["content-length"]).toBe(String(hit.body.length));
+  });
+
+  it("rewrites a chunked body of exactly the copy cap", async () => {
+    const body = makeCappedBody(0);
+    expect(body.length).toBe(COPY_CAP);
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    const chunks = [body.subarray(0, 1024 * 1024), body.subarray(1024 * 1024, 8 * 1024 * 1024), body.subarray(8 * 1024 * 1024)];
+    const reply = await rawChunkedCall(meter, chunks, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    const hit = upstream.hits[0];
+    expect(JSON.parse(hit.body.toString("utf8")).provider).toEqual({
+      only: ["deepinfra/turbo", "fireworks"],
+      sort: "price",
+      allow_fallbacks: false,
+    });
+    expect(hit.headers["content-length"]).toBe(String(hit.body.length));
+  });
+
+  it("forwards a chunked body over the copy cap unchanged, including the buffered prefix", async () => {
+    const body = makeCappedBody(1);
+    expect(body.length).toBe(COPY_CAP + 1);
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    // The first two chunks are buffered; the third overflows the cap and must replay them intact.
+    const chunks = [
+      body.subarray(0, 1024 * 1024),
+      body.subarray(1024 * 1024, 2 * 1024 * 1024),
+      body.subarray(2 * 1024 * 1024),
+    ];
+    const reply = await rawChunkedCall(meter, chunks, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.equals(body)).toBe(true);
+  });
+
+  it("never logs a request body it rewrites", async () => {
+    const logs = captureLogs();
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-silent"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+
+    await rawCall(
+      meter,
+      `{"model":"${ROUTED_MODEL}","secret":"body-sentinel"}`,
+      { authorization: "Bearer auth-header-sentinel" },
+      MESSAGES_PATH,
+    );
+
+    const text = logs.flat().map(String).join("\n");
+    for (const sentinel of ["body-sentinel", "auth-header-sentinel"]) expect(text).not.toContain(sentinel);
+    expect(logs).toEqual([]);
   });
 });
