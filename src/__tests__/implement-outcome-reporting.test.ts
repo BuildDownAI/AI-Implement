@@ -88,4 +88,34 @@ describe("TEST-2 shape: pass 1 success/rejected, pass 2 error/approved", () => {
     const s1 = summaries.find((s) => s.id === "feedback-loop.1")!;
     expect(s1.verdict.summary).not.toContain("Implement invocation failed");
   });
+  it.each([false, true])("reviews a dirty second-pass timeout and stops (approved=%s)", async (approved) => {
+    vi.mocked(spawnSync).mockImplementation(((_c: unknown, args?: readonly string[]) => ({
+      status: 0, stdout: Buffer.from(args?.[0] === "status" ? " M f.ts\n" : "head"), stderr: Buffer.from(""),
+    })) as never);
+    const timeout: LLMResult = { ...CLEAN(), exitCode: 1, failure: {
+      category: "crash", code: "INVOCATION_TIMEOUT", stage: "implement", attempt: 1,
+      retryable: false, message: "Call deadline reached", evidence: { truncated: false },
+    } };
+    const results = [CLEAN(), timeout];
+    const verdicts = [false, approved];
+    const executor: LLMExecutor = { invoke: vi.fn(async (req) => req.stage === "implement" ? results.shift()! : reviewResult(verdicts.shift()!)) };
+    const out = await feedbackLoopStep.run(makeContext({}, executor),
+      { workspaceDir: dir, issueTitle: "t", issueDescription: "d", maxIterations: 3 }, { report: async () => {} });
+    expect(out).toMatchObject({ approved, terminationReason: approved ? "approved" : "iterations_exhausted", iterations: 2 });
+    expect(out.passes[1]).toMatchObject({ implementFailureCode: "INVOCATION_TIMEOUT", implementFailureMessage: "Call deadline reached", reviewApproved: approved });
+    expect(vi.mocked(executor.invoke).mock.calls.filter(([req]) => req.stage === "implement")).toHaveLength(2);
+    expect(vi.mocked(executor.invoke).mock.calls.filter(([req]) => req.stage === "review")).toHaveLength(2);
+  });
+
+  it("fails a clean timed-out run with its timeout code and no review", async () => {
+    const executor: LLMExecutor = { invoke: vi.fn(async (): Promise<LLMResult> => ({ ...CLEAN(), exitCode: 1, failure: {
+      category: "crash", code: "INVOCATION_TIMEOUT", stage: "implement", attempt: 1,
+      retryable: false, message: "Call deadline reached", evidence: { truncated: false },
+    } })) };
+    await expect(feedbackLoopStep.run(makeContext({}, executor),
+      { workspaceDir: dir, issueTitle: "t", issueDescription: "d", maxIterations: 3 }, { report: async () => {} }))
+      .rejects.toMatchObject({ failure: { code: "INVOCATION_TIMEOUT" } });
+    expect(executor.invoke).toHaveBeenCalledTimes(1);
+  });
+
 });

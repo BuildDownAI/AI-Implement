@@ -24,7 +24,7 @@ interface ImplementOutputs extends Record<string, unknown> {
   telemetry?: RunTelemetry;
   attempts: number;
   /**
-   * Set when the invocation exited 0 but its own terminal status or executor
+   * Set when a settled invocation timed out, or exited 0 but its terminal status or executor
    * verdict says it failed (e.g. a fatal/corrupt Codex stream). The step still
    * returns so the workspace can be reviewed, but the real invocation outcome
    * stays on the outputs and must not be overwritten by a later review verdict.
@@ -66,7 +66,9 @@ export const implementStep: StepModule<ImplementInputs, ImplementOutputs> = {
     // A max_turns termination is a completed-but-capped pass, not an invocation
     // failure: the feedback loop needs the partial work + telemetry to run its
     // post-mortem and open a draft PR, so don't discard it by throwing.
-    if (result.exitCode !== 0 && result.telemetry?.outcome !== "max_turns") {
+    const keptTimeout = result.telemetry?.outcome !== "max_turns" && result.failure?.code === "INVOCATION_TIMEOUT"
+      ? result.failure : undefined;
+    if (!keptTimeout && result.exitCode !== 0 && result.telemetry?.outcome !== "max_turns") {
       const err = new Error(
         `LLM invocation failed with exit code ${result.exitCode}${formatLlmResultDetail(result)}`,
       ) as Error & { failure?: FailureRecord; telemetry?: RunTelemetry };
@@ -94,7 +96,7 @@ export const implementStep: StepModule<ImplementInputs, ImplementOutputs> = {
     // Exit 0 does not prove success: a fatal or corrupt stream settles with
     // terminalStatus.isError. Keep that failure visible next to the outputs
     // instead of letting a later review approval stand in for the invocation.
-    const invocationFailure =
+    const invocationFailure = keptTimeout ?? (
       result.exitCode === 0 && result.telemetry?.outcome !== "max_turns" && isLlmResultFailure(result, false)
         ? (result.failure ??
           classifyLlmResult(result, {
@@ -103,7 +105,7 @@ export const implementStep: StepModule<ImplementInputs, ImplementOutputs> = {
             expectsStructuredOutput: false,
             elapsedMs: result.telemetry?.durationMs ?? undefined,
           }))
-        : undefined;
+        : undefined);
 
     return {
       ...(invocationFailure ? { invocationFailure } : {}),

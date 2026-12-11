@@ -375,7 +375,8 @@ export async function runFeedbackLoop(
         const invocationFailure = outputs.invocationFailure as FailureRecord | undefined;
         // Exit-zero fatal results normally retain partial work for review. A capacity
         // switch must instead reach the same retry rail as a thrown invocation failure.
-        if (invocationFailure?.accountFallback || (invocationFailure && ACCOUNT_FALLBACK_CODES.has(invocationFailure.code)) || invocationFailure?.modelFallback || (invocationFailure?.code === "PROVIDER_OVERLOADED" && fallbackOrigins.implementation)) {
+        // A settled timeout needs work to retain; fail a clean run with its original code.
+        if ((invocationFailure?.code === "INVOCATION_TIMEOUT" && !effects.isRunDirty()) || invocationFailure?.accountFallback || (invocationFailure && ACCOUNT_FALLBACK_CODES.has(invocationFailure.code)) || invocationFailure?.modelFallback || (invocationFailure?.code === "PROVIDER_OVERLOADED" && fallbackOrigins.implementation)) {
           throw Object.assign(new Error(invocationFailure.message), { failure: invocationFailure, telemetry: outputs.telemetry });
         }
         implementSubStep.status = "passed";
@@ -597,6 +598,7 @@ export async function runFeedbackLoop(
           usage: sumUsage(implementTelemetry),
           verifyHook,
         });
+        if (pass.implementFailureCode === "INVOCATION_TIMEOUT") break;
         continue;
       }
     }
@@ -760,7 +762,7 @@ export async function runFeedbackLoop(
       }
     }
 
-    if (reviewStageFailed) break;
+    if (reviewStageFailed || pass.implementFailureCode === "INVOCATION_TIMEOUT") break;
   }
 
   // A run that ends on a failing hook reports the hook's output, not the last review's feedback.
