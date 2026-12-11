@@ -12,6 +12,8 @@ import { z } from "zod";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   tool,
+  getOpenRouterProvidersTool,
+  setOpenRouterProvidersTool,
   deliverGithubWebhookTool,
   listProjects,
   getProjectBinding,
@@ -3135,8 +3137,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(24);
-    expect(docs).toContain("twenty-four declared write handlers");
+    expect(writes).toBe(25);
+    expect(docs).toContain("twenty-five declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
@@ -3621,5 +3623,34 @@ describe("set_builddown_access", () => {
       expect(block).toContain('operation: "write"');
       expect(block).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
     } finally { audit.mockRestore(); }
+  });
+});
+
+describe("OpenRouter providers tools", () => {
+  beforeEach(() => { initSettingsTable(); getDb().prepare("DELETE FROM settings WHERE key = 'openrouter_providers'").run(); });
+  const read = async () => JSON.parse((await getOpenRouterProvidersTool(fakeContext("get_openrouter_providers"), { caller: HUMAN_USER, args: {} })).content[0].text);
+  it("stores and reads JSON text, journals the write, and clears", async () => {
+    const providers = { "model/id": ["wafer/us", "relace/fp4"] };
+    const runs: RunCall[] = [];
+    const result = await invokeModelTool(setOpenRouterProvidersTool, "set_openrouter_providers", { providers }, runs);
+    expect(JSON.parse(result.content[0].text)).toEqual({ providers });
+    expect(runs.map(r => r.name)).toEqual(["save OpenRouter providers"]);
+    expect(await read()).toEqual({ providers });
+    await setOpenRouterProvidersTool(fakeContext("set_openrouter_providers"), { caller: SYSTEM_ADMIN, args: { providers: {} } });
+    expect(await read()).toEqual({ providers: {} });
+  });
+  it("refuses non-admin writes", async () => {
+    const result = await setOpenRouterProvidersTool(fakeContext("set_openrouter_providers"), { caller: HUMAN_USER, args: { providers: {} } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("forbidden");
+  });
+  it.each([{ "": ["slug"] }, { model: [] }, { model: [""] }, { model: Array(11).fill("slug") }, Object.fromEntries(Array.from({ length: 21 }, (_, i) => ["model" + i, ["slug"]])), { model: 12 }])("refuses invalid maps without changing storage: %j", async providers => {
+    const saved = { model: ["slug"] };
+    await setOpenRouterProvidersTool(fakeContext("set_openrouter_providers"), { caller: SYSTEM_ADMIN, args: { providers: saved } });
+    const runs: RunCall[] = [];
+    const result = await invokeModelTool(setOpenRouterProvidersTool, "set_openrouter_providers", { providers }, runs);
+    expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: expect.any(String) } });
+    expect(runs).toEqual([]);
+    expect(await read()).toEqual({ providers: saved });
   });
 });

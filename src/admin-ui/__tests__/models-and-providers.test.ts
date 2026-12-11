@@ -502,3 +502,77 @@ describe("Import orchestrator credential", () => {
     } finally { win.close(); }
   });
 });
+
+describe("OpenRouter providers by model", () => {
+  const answer = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+  async function fixture(getReply = answer({ providers: { "model/id": ["wafer/us"] } }), setReply: ReturnType<typeof answer> | undefined = undefined, admin = true) {
+    const dom = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" });
+    const win = dom.window;
+    win.isAdmin = () => admin;
+    win.esc = win.escAttr = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+    let activate = () => {};
+    let poll = () => {};
+    win.registerPage = (_route: string, callback: () => void) => { activate = callback; };
+    win.setInterval = ((fn: () => void) => { poll = fn; return 0; }) as typeof win.setInterval;
+    const api = vi.fn(async (path: string, _options?: { body?: string }) => ({ ok: true, json: async () =>
+      path.endsWith('get_openrouter_providers') ? getReply : path.endsWith('set_openrouter_providers') ? (setReply ?? answer(JSON.parse(_options!.body!).args)) :
+      path.endsWith('import_environment_credential') ? answer({ status: 200, body: { profileId: 'environment' } }) :
+      path === '/api/model-accounts' ? { accounts: [] } : path === '/api/agent-defaults' ? { mode: 'legacy', stages: {} } : {} }));
+    win.api = api;
+    win.eval(modelsAndProvidersScript);
+    activate();
+    await win.loadModelsAndProviders();
+    return { win, api, poll, save: () => win.eval('mpSaveProviders()') as Promise<void> };
+  }
+  it("shows stored rows, saves CSV edits, preserves edits on import and polling, and clears all rows", async () => {
+    const saved = { providers: { 'model/id': ['relace/fp4', 'fireworks/spot'] } };
+    const { win, api, poll, save } = await fixture();
+    try {
+      const model = win.document.querySelector<HTMLInputElement>('[data-provider-model]')!;
+      const slugs = win.document.querySelector<HTMLInputElement>('[data-provider-slugs]')!;
+      expect(model.value).toBe('model/id');
+      expect(slugs.value).toBe('wafer/us');
+      slugs.value = 'relace/fp4, fireworks/spot';
+      await win.eval('mpImportCredential()');
+      await poll();
+      expect(slugs.value).toBe('relace/fp4, fireworks/spot');
+      expect(api.mock.calls.filter(([path]) => path.endsWith('get_openrouter_providers'))).toHaveLength(1);
+      await save();
+      const writes = () => api.mock.calls.filter(([path]) => path.endsWith('set_openrouter_providers'));
+      expect(JSON.parse(writes()[0][1]!.body!)).toEqual({ args: saved });
+      (win.document.querySelector('[data-provider-remove]') as HTMLButtonElement).click();
+      await save();
+      expect(JSON.parse(writes()[1][1]!.body!)).toEqual({ args: { providers: {} } });
+      expect(win.document.querySelectorAll("#mp-provider-rows tr")).toHaveLength(0);
+    } finally { win.close(); }
+  });
+  it.each([
+    answer({ status: 400, body: { error: 'bad <img src=x>' } }),
+    { content: [{ type: 'text', text: 'forbidden <img src=x>' }] },
+  ])("shows inner refusal or plain text safely on load and save: %j", async reply => {
+    const { win, save } = await fixture(reply, reply);
+    try {
+      const expected = reply.content[0].text.startsWith('{') ? 'bad <img src=x>' : 'forbidden <img src=x>';
+      expect(win.document.getElementById('mp-provider-error')!.textContent).toBe(expected);
+      await save();
+      expect(win.document.getElementById('mp-provider-error')!.textContent).toBe(expected);
+      expect(win.document.querySelector('img')).toBeNull();
+    } finally { win.close(); }
+  });
+  it("treats absent content as an empty map", async () => {
+    const { win } = await fixture({} as ReturnType<typeof answer>);
+    try {
+      expect(win.document.querySelectorAll('#mp-provider-rows tr')).toHaveLength(0);
+      expect(win.document.getElementById('mp-provider-error')!.textContent).toBe('');
+    } finally { win.close(); }
+  });
+  it("makes the control read-only for users", async () => {
+    const { win, api, save } = await fixture(undefined, undefined, false);
+    try {
+      expect((win.document.querySelector('[data-provider-model]') as HTMLInputElement).disabled).toBe(true);
+      expect(win.document.getElementById('mp-provider-actions')!.hidden).toBe(true);
+      await save();
+      expect(api.mock.calls.some(([path]) => path.endsWith('set_openrouter_providers'))).toBe(false);
+    } finally { win.close(); }
+  });
+});

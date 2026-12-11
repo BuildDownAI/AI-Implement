@@ -820,3 +820,22 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (agentConfig !== undefined) out.agentConfig = validateResolvedAgentSnapshot(agentConfig);
   return out;
 }
+
+/** Validate orchestrator-wide OpenRouter endpoint limits without database access. */
+export function checkOpenRouterProviders(value: unknown): Record<string, string[]> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("providers must be an object");
+  }
+  const entries = Object.entries(value);
+  if (entries.length > 20) throw new Error("providers must contain at most 20 models");
+  for (const [model, slugs] of entries) {
+    if (!model.trim()) throw new Error("model id must be non-empty");
+    if (!Array.isArray(slugs) || slugs.length < 1 || slugs.length > 10) {
+      throw new Error("providers for " + model + " must be an array of 1 to 10 slugs");
+    }
+    if (slugs.some(slug => typeof slug !== "string" || !slug.trim())) {
+      throw new Error("provider slugs for " + model + " must be non-empty strings");
+    }
+  }
+  return Object.fromEntries(entries) as Record<string, string[]>;
+}

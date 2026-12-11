@@ -1,3 +1,4 @@
+import { checkOpenRouterProviders } from "../run-config.js";
 import { validateKgSourcesDocument } from "../kg-refresh-source.js";
 import { sealModelAuthBootstrap } from "../model-auth-seal.js";
 import { MODEL_AUTH_ENV } from "../model-auth-contract.js";
@@ -1213,5 +1214,16 @@ describe("KG sources document transport", () => {
     expect(validateKgSourcesDocument(kgSourcesYml)).toBe(kgSourcesYml);
     expect(decodeRunConfig(encoded).kgSourcesYml).toBe(kgSourcesYml);
     expect(encoded.length).toBeLessThan(65535);
+  });
+});
+
+describe("checkOpenRouterProviders", () => {
+  it("accepts an empty map and the maximum 20 models with 10 slugs", () => {
+    expect(checkOpenRouterProviders({})).toEqual({});
+    const providers = Object.fromEntries(Array.from({ length: 20 }, (_, i) => ["model/" + i, Array.from({ length: 10 }, (_, j) => "provider/" + j)]));
+    expect(checkOpenRouterProviders(providers)).toEqual(providers);
+  });
+  it.each([null, [], 1, "text", true, { "": ["slug"] }, { " ": ["slug"] }, { model: [] }, { model: [""] }, { model: [" "] }, { model: [1] }, { model: "slug" }, { model: Array(11).fill("slug") }, Object.fromEntries(Array.from({ length: 21 }, (_, i) => ["model" + i, ["slug"]]))])("rejects %j", value => {
+    expect(() => checkOpenRouterProviders(value)).toThrow();
   });
 });

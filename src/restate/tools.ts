@@ -1,3 +1,5 @@
+import { checkOpenRouterProviders } from "../run-config.js";
+import { getOpenRouterProviders, setOpenRouterProviders } from "../orchestrator-settings.js";
 import { getStepsByJobId, getStepRecord, type StepRecord } from "../step-log.js";
 import { readRunCalls } from "./run-journal.js";
 import { kgSearchAnswerFromSidecar } from "../kg-search-answer.js";
@@ -1751,6 +1753,31 @@ export const getRunnerBackendTool = tool(
 export const SET_PIPELINE_SCHEDULE_DESCRIPTION =
   "Set a pipeline's daily schedule (admin role): pipeline (kg-refresh) and patch { enabled, time, zone }. time is HH:MM, zone an IANA zone name such as America/Denver. Given fields merge into the stored schedule; enabling needs both time and zone. A bad time, bad zone, unknown pipeline or unknown field is refused with 400 naming the field. Returns the stored schedule.";
 
+export const getOpenRouterProvidersTool = tool(
+  { description: "Read the orchestrator-wide OpenRouter providers by model.", input: z.object({}), role: "user", operation: "read" },
+  async (ctx): Promise<ToolResponse> => {
+    const providers = await ctx.run("read OpenRouter providers", () => getOpenRouterProviders());
+    return { content: [{ type: "text", text: JSON.stringify({ providers }) }] };
+  },
+);
+
+export const setOpenRouterProvidersTool = tool(
+  {
+    description: "Save OpenRouter providers by model. An empty map clears the setting; saved values do not affect runs yet.",
+    input: z.object({ providers: z.record(z.string(), z.unknown()) }),
+    role: "admin", operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+    let providers: Record<string, string[]>;
+    try { providers = checkOpenRouterProviders(input.args.providers); }
+    catch (err) { return reply({ status: 400, body: { error: (err as Error).message } }); }
+    await ctx.run("save OpenRouter providers", () => setOpenRouterProviders(providers));
+    return reply({ providers });
+  },
+);
+
 export const setPipelineScheduleTool = tool(
   {
     description: SET_PIPELINE_SCHEDULE_DESCRIPTION,
@@ -2456,6 +2483,8 @@ export const orchestratorTools = restate.service({
     set_run_profile: setRunProfileTool,
     set_runner_backend: setRunnerBackendTool,
     get_runner_backend: getRunnerBackendTool,
+    get_openrouter_providers: getOpenRouterProvidersTool,
+    set_openrouter_providers: setOpenRouterProvidersTool,
     set_pipeline_schedule: setPipelineScheduleTool,
     get_pipeline_schedule: getPipelineScheduleTool,
     import_environment_credential: importEnvironmentCredentialTool,

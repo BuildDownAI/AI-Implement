@@ -19,6 +19,16 @@ export const modelsAndProvidersHtml = `
       </div>
     </div>
 
+    <div class="card">
+      <div class="card-header"><h2 class="card-title">OpenRouter providers by model</h2></div>
+      <div class="card-body">
+        <p>Stored for the whole orchestrator. Saved values do not affect runs yet. Remove all rows to clear the setting.</p>
+        <table class="tbl"><thead><tr><th>Model id</th><th>Provider endpoint slugs (comma-separated)</th><th></th></tr></thead><tbody id="mp-provider-rows"></tbody></table>
+        <div id="mp-provider-actions"><button class="btn btn-sm" onclick="mpAddProviderRow()">Add model</button> <button class="btn btn-primary btn-sm" onclick="mpSaveProviders()">Save providers</button></div>
+        <div id="mp-provider-error" class="error" role="alert"></div>
+      </div>
+    </div>
+
     <div class="card" id="mp-stage-card">
       <div class="card-header">
         <h2 class="card-title">Orchestrator stage defaults</h2>
@@ -480,6 +490,63 @@ export const modelsAndProvidersScript = `(function () {
     await loadStageConfig(false);
   }
 
+  let mpProvidersLoad = null;
+
+  function mpProviderError(message) {
+    document.getElementById('mp-provider-error').textContent = message || '';
+  }
+
+  function mpAddProviderRow(model, slugs) {
+    const row = document.createElement('tr');
+    const disabled = mpCanEdit() ? '' : ' disabled';
+    row.innerHTML = '<td><input class="input" aria-label="OpenRouter model id" data-provider-model value="' + window.escAttr(model || '') + '"' + disabled + '></td>' +
+      '<td><input class="input" aria-label="Provider endpoint slugs" data-provider-slugs value="' + window.escAttr(slugs || '') + '"' + disabled + '></td>' +
+      '<td>' + (mpCanEdit() ? '<button class="btn btn-sm" data-provider-remove>Remove</button>' : '') + '</td>';
+    const remove = row.querySelector('[data-provider-remove]');
+    if (remove) remove.onclick = function () { row.remove(); };
+    document.getElementById('mp-provider-rows').appendChild(row);
+  }
+
+  function mpRenderProviders(providers) {
+    document.getElementById('mp-provider-rows').textContent = '';
+    Object.keys(providers).forEach(function (model) { mpAddProviderRow(model, providers[model].join(', ')); });
+    document.getElementById('mp-provider-actions').hidden = !mpCanEdit();
+  }
+
+  async function mpProvidersCall(name, args) {
+    const res = await window.api('/api/tools/' + name, { method: 'POST', body: JSON.stringify({ args: args }) });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'Failed to update OpenRouter providers');
+    if (!body.content) return {};
+    const text = body.content[0] ? body.content[0].text : '';
+    let result;
+    try { result = JSON.parse(text); } catch (_) { throw new Error(text); }
+    if (result && result.status === 400 && result.body) throw new Error(result.body.error);
+    if (!result || typeof result !== 'object' || !result.providers || typeof result.providers !== 'object' || Array.isArray(result.providers)) throw new Error(text);
+    return result.providers;
+  }
+
+  async function mpLoadProviders() {
+    if (!mpProvidersLoad) {
+      mpRenderProviders({});
+      mpProvidersLoad = mpProvidersCall('get_openrouter_providers', {}).then(mpRenderProviders).catch(function (err) { mpProviderError(err.message); });
+    }
+    await mpProvidersLoad;
+  }
+
+  async function mpSaveProviders() {
+    if (!mpCanEdit()) return;
+    mpProviderError('');
+    const providers = Object.create(null);
+    for (const row of document.querySelectorAll('#mp-provider-rows tr')) {
+      const model = row.querySelector('[data-provider-model]').value.trim();
+      if (Object.prototype.hasOwnProperty.call(providers, model)) { mpProviderError('Duplicate model id: ' + model); return; }
+      providers[model] = row.querySelector('[data-provider-slugs]').value.split(',').map(function (slug) { return slug.trim(); });
+    }
+    try { mpRenderProviders(await mpProvidersCall('set_openrouter_providers', { providers: providers })); }
+    catch (err) { mpProviderError(err.message); }
+  }
+
   async function mpImportCredential() {
     if (!mpCanEdit()) return;
     mpAccountError('');
@@ -670,6 +737,7 @@ export const modelsAndProvidersScript = `(function () {
     const subtitleEl = document.getElementById('mp-subtitle');
 
     errorEl.hidden = true;
+    await mpLoadProviders();
     await loadStageConfig(false);
 
     const res = await window.api('/api/mappings');
@@ -756,6 +824,8 @@ export const modelsAndProvidersScript = `(function () {
     subtitleEl.textContent = count + ' project' + (count === 1 ? '' : 's') + ' configured';
   }
 
+  window.mpAddProviderRow = mpAddProviderRow;
+  window.mpSaveProviders = mpSaveProviders;
   window.loadModelsAndProviders = loadModelsAndProviders;
   window.saveStageDefaults = saveStageDefaults;
   window.mpAddAccount = mpAddAccount;

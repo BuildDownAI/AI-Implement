@@ -1,3 +1,4 @@
+import { checkOpenRouterProviders } from "./run-config.js";
 // src/orchestrator-settings.ts
 import * as restateClients from "@restatedev/restate-sdk-clients";
 import { getDb } from "./dedup.js";
@@ -374,4 +375,26 @@ export function setRetryPolicy(p: Partial<RetryPolicy> | null): void {
     RETRY_POLICY_KEY,
     JSON.stringify(toStore),
   );
+}
+
+const OPENROUTER_PROVIDERS_KEY = "openrouter_providers";
+
+export function setOpenRouterProviders(value: unknown): void {
+  const providers = checkOpenRouterProviders(value);
+  const db = getDb();
+  if (!Object.keys(providers).length) {
+    db.prepare("DELETE FROM settings WHERE key = ?").run(OPENROUTER_PROVIDERS_KEY);
+  } else {
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(OPENROUTER_PROVIDERS_KEY, JSON.stringify(providers));
+  }
+}
+
+export function getOpenRouterProviders(): Record<string, string[]> {
+  try {
+    const row = getDb().prepare("SELECT value FROM settings WHERE key = ?").get(OPENROUTER_PROVIDERS_KEY) as { value: string } | undefined;
+    return row ? checkOpenRouterProviders(JSON.parse(row.value)) : {};
+  } catch (err) {
+    console.warn("[orchestrator-settings] Failed to read OpenRouter providers, falling back to no limit:", err);
+    return {};
+  }
 }
