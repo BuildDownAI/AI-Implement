@@ -364,7 +364,10 @@ function recordResultInvocations(
     }, accountFallbacks, fallbackModels);
     // A row with no invocation id cannot be stored, so it counts as unstored; a repeat of a stored row does not.
     if (row && row.invocationId !== null && opts.accepts(row)) {
-      recordInvocationAttribution(dispatchId, row, { timedOut });
+      recordInvocationAttribution(dispatchId, row, {
+        timedOut,
+        ...(record?.details ? { details: record.details } : {}),
+      });
       if (attribution === legacy) promoteInvocationAttribution(dispatchId, row.invocationId);
     }
     else mismatched++;
@@ -439,7 +442,10 @@ function recordUnconfiguredUsage(dispatchId: string, usage: RecordedUsage): void
         cacheCreationTokens: record?.cacheCreationTokens ?? null,
       },
       attempts: record?.attempts ?? 1, attribution: "absent", mismatches: [],
-    }, { timedOut: timedOut || (usage.timedOutInvocations?.includes(claim.invocationId) ?? false) });
+    }, {
+      timedOut: timedOut || (usage.timedOutInvocations?.includes(claim.invocationId) ?? false),
+      ...(record?.details ? { details: record.details } : {}),
+    });
   };
   for (const record of usage.records) {
     if (record.attribution.invocationId !== usage.attribution?.invocationId) store(record.attribution, record);
