@@ -669,6 +669,28 @@ The link is hidden for a `user` session. The Journal page and the drawer's "Rest
 
 For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.0.1:9070/ui/invocations/<id>`.
 
+### ModelSettings
+
+`ModelSettings/orchestrator` stores one map keyed by exact model id:
+`Record<string, { body?: Record<string, unknown>; contextTokens?: number }>`.
+Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
+`moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
+The shared `get` reads the map; the exclusive, ingress-private `set` replaces the
+whole map, including `{}` to clear it. There is no seed handler or environment seed.
+The `get_model_settings` user tool reads it and the `set_model_settings` admin tool
+writes it; both return JSON text.
+
+`checkModelSettings` in the Restate-free `src/model-settings.ts` validates before
+storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
+serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,
+at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
+`body` and `contextTokens`; bodies cannot have an own `__proto__` key.
+`contextTokens` must be an integer from 1 to 10000000. Body parameters have no
+provider-specific rules. Invalid writes throw a terminal 400 without changing
+state. Settings and request bodies are never logged. `readModelSettings` reads
+through ingress with a ten-second timeout and propagates failures; no run uses
+these settings yet.
+
 ### ModelPrices
 
 `ModelPrices/builddown` caches public USD-per-token model prices from

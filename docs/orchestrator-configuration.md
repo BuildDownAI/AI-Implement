@@ -86,7 +86,7 @@ A setting's effective value comes from one of four places:
 - **The environment alone.** Most variables. An operator cannot change `process.env` in a running process (the orchestrator writes only a few keys of its own, such as `KG_SIDECAR_URL`), so whether the code reads a variable once at boot or on every call, an environment change takes effect only after a restart.
 - **A `settings` table row seeded from the environment.** The variable writes the row when no row exists; from then on the row is the authority and the variable is ignored. The pattern and its reasoning are [ADR 022](adr/022-pickup-label-is-a-settings-row-seeded-once-from-the-environment.md).
 - **A `settings` table row that the environment overrides.** The variable, when set to a recognized value, wins over the row on every read.
-- **A Restate object.** The Fly sessions app and region live in the `RunnerBackend/fly-machines` object, seeded from the environment or the old rows ([ADR 039](adr/039-runner-settings-live-in-per-backend-restate-objects-with-one-contract.md)).
+- **A Restate object.** Per-model request parameters and context sizes live in `ModelSettings/orchestrator`, read by `get_model_settings` and replaced by `set_model_settings`, with built-in defaults and no environment seed. The Fly sessions app and region live in the `RunnerBackend/fly-machines` object, seeded from the environment or the old rows ([ADR 039](adr/039-runner-settings-live-in-per-backend-restate-objects-with-one-contract.md)).
 
 The sign-in allowlist is a fifth shape, closest to the second: the environment applies while its table is empty and is read live rather than copied (see "The sign-in allowlist").
 
