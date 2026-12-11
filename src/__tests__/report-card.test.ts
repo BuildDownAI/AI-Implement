@@ -28,6 +28,7 @@ beforeEach(async () => {
       findings_json TEXT NOT NULL DEFAULT '{}',
       review_escape INTEGER NOT NULL DEFAULT 0,
       captured_at INTEGER NOT NULL,
+      capture_rule INTEGER,
       PRIMARY KEY (repo, pr_number)
     )
   `);
@@ -684,15 +685,15 @@ describe("getIssueReportCard", () => {
       expect(card!.escape).toBeNull();
     });
 
-    it("returns capture data when pr_merge_capture row exists", () => {
+    it("returns capture data when the pr_merge_capture row is measured", () => {
       insertDispatch({ issueId: "issue-e2", issueIdentifier: "AII-E2", repo: "org/repo" });
       dedup.getDb()
         .prepare(
           `INSERT INTO pr_merge_capture
-             (repo, pr_number, issue_id, commits_human, commits_bot, findings_json, review_escape, captured_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run("org/repo", 10, "issue-e2", 2, 0, JSON.stringify({ human: 3, "claude-review": 0, codex: 0 }), 1, Date.now());
+        .run("org/repo", 10, "issue-e2", Date.now(), 2, 0, JSON.stringify({ human: 3, "claude-review": 0, codex: 0 }), 1, Date.now(), 2);
 
       const card = rc.getIssueReportCard("AII-E2");
       expect(card!.escape).not.toBeNull();
@@ -700,6 +701,34 @@ describe("getIssueReportCard", () => {
       expect(card!.escape!.commitsBot).toBe(0);
       expect(card!.escape!.findings).toEqual({ human: 3, "claude-review": 0, codex: 0 });
       expect(card!.escape!.reviewEscape).toBe(true);
+    });
+
+    it("is null for a row captured under the old rule", () => {
+      insertDispatch({ issueId: "issue-e3", issueIdentifier: "AII-E3", repo: "org/repo" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO pr_merge_capture
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("org/repo", 11, "issue-e3", Date.now(), 2, 0, JSON.stringify({ human: 3 }), 1, Date.now(), null);
+
+      const card = rc.getIssueReportCard("AII-E3");
+      expect(card!.escape).toBeNull();
+    });
+
+    it("is null for a rule-2 row with no approval", () => {
+      insertDispatch({ issueId: "issue-e4", issueIdentifier: "AII-E4", repo: "org/repo" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO pr_merge_capture
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("org/repo", 12, "issue-e4", null, 2, 0, JSON.stringify({ human: 3 }), 0, Date.now(), 2);
+
+      const card = rc.getIssueReportCard("AII-E4");
+      expect(card!.escape).toBeNull();
     });
   });
 
@@ -1122,22 +1151,69 @@ describe("getFleetReport", () => {
   });
 
   describe("escape rate", () => {
-    it("returns fraction of captured PRs with review_escape=1", () => {
+    function insertCapture(opts: {
+      prNumber: number;
+      issueId: string;
+      reviewEscape: number;
+      captureRule: number | null;
+      approvalTs: number | null;
+    }): void {
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO pr_merge_capture
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("org/r", opts.prNumber, opts.issueId, opts.approvalTs, 0, 0, "{}", opts.reviewEscape, Date.now(), opts.captureRule);
+    }
+
+    it("returns the escape fraction over measured merges only", () => {
       insertDispatch({ issueId: "esc-a", issueIdentifier: "AII-ESCA", repo: "org/r" });
       insertDispatch({ issueId: "esc-b", issueIdentifier: "AII-ESCB", repo: "org/r" });
+      insertDispatch({ issueId: "esc-c", issueIdentifier: "AII-ESCC", repo: "org/r" });
 
-      const db = dedup.getDb();
-      db.prepare(
-        `INSERT INTO pr_merge_capture (repo, pr_number, issue_id, commits_human, commits_bot, findings_json, review_escape, captured_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run("org/r", 1, "esc-a", 1, 0, "{}", 1, Date.now());
-      db.prepare(
-        `INSERT INTO pr_merge_capture (repo, pr_number, issue_id, commits_human, commits_bot, findings_json, review_escape, captured_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run("org/r", 2, "esc-b", 0, 0, "{}", 0, Date.now());
+      insertCapture({ prNumber: 1, issueId: "esc-a", reviewEscape: 1, captureRule: 2, approvalTs: Date.now() });
+      insertCapture({ prNumber: 2, issueId: "esc-b", reviewEscape: 0, captureRule: 2, approvalTs: Date.now() });
+      // Not measured: an old row with no capture rule.
+      insertCapture({ prNumber: 3, issueId: "esc-c", reviewEscape: 1, captureRule: null, approvalTs: Date.now() });
 
       const report = rc.getFleetReport({ days: 365 });
       expect(report.escapeRate).toBeCloseTo(0.5);
+    });
+
+    it("is null when no capture is measured", () => {
+      insertDispatch({ issueId: "esc-n1", issueIdentifier: "AII-ESCN1", repo: "org/r" });
+      insertDispatch({ issueId: "esc-n2", issueIdentifier: "AII-ESCN2", repo: "org/r" });
+      insertDispatch({ issueId: "esc-n3", issueIdentifier: "AII-ESCN3", repo: "org/r" });
+
+      // Old row with no recorded rule.
+      insertCapture({ prNumber: 10, issueId: "esc-n1", reviewEscape: 1, captureRule: null, approvalTs: Date.now() });
+      // Current rule, but no approval to measure from.
+      insertCapture({ prNumber: 11, issueId: "esc-n2", reviewEscape: 1, captureRule: 2, approvalTs: null });
+      // Earlier rule, approved.
+      insertCapture({ prNumber: 12, issueId: "esc-n3", reviewEscape: 0, captureRule: 1, approvalTs: Date.now() });
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.escapeRate).toBeNull();
+    });
+
+    it("counts a later rule as measured", () => {
+      insertDispatch({ issueId: "esc-l1", issueIdentifier: "AII-ESCL1", repo: "org/r" });
+      insertDispatch({ issueId: "esc-l2", issueIdentifier: "AII-ESCL2", repo: "org/r" });
+
+      insertCapture({ prNumber: 1, issueId: "esc-l1", reviewEscape: 1, captureRule: 3, approvalTs: Date.now() });
+      insertCapture({ prNumber: 2, issueId: "esc-l2", reviewEscape: 0, captureRule: 2, approvalTs: Date.now() });
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.escapeRate).toBeCloseTo(0.5);
+    });
+
+    it("returns a measured zero escape as 0", () => {
+      insertDispatch({ issueId: "esc-z", issueIdentifier: "AII-ESCZ", repo: "org/r" });
+      insertCapture({ prNumber: 1, issueId: "esc-z", reviewEscape: 0, captureRule: 2, approvalTs: Date.now() });
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.escapeRate).toBe(0);
     });
   });
 

@@ -326,7 +326,9 @@ excludes `test-org/%` repos. The response has:
   dispatch and eventual approval per distinct implementation issue.
 * `planning`: `planned` and `unplanned` cohorts, each with `jobs`, `oneShotPct`,
   `avgPasses`, `avgCostUsd`, and `mergedPct`.
-* `escapeRate`: review escapes among captured merges; `runaways`: ranked entries
+* `escapeRate`: review escapes among measured merges — only rows captured under
+  rule 2 or later (`capture_rule >= 2`) with an approval (`approval_ts` set) count;
+  `null` when no measured row is in the window; `runaways`: ranked entries
   with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
 
 Despite the `Pct` suffix, rates are fractions from 0 to 1. Rates with no eligible
