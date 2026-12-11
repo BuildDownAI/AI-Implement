@@ -1200,6 +1200,52 @@ describe("startOpenRouterMeter", () => {
     expect(upstream.hits[0].body.equals(body)).toBe(true);
   });
 
+  it("orders calls by request arrival when an earlier eligible body is still uploading", async () => {
+    const upstream = await fakeUpstream((req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-generation-id": req.url.includes("/messages") ? "gen-buffered" : "gen-bypass",
+      });
+      res.end("{}");
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { providers: PROVIDERS });
+    const target = new URL(meter.baseUrl);
+
+    // The first request arrives but holds its body open, so buffering cannot start forwarding it.
+    let firstRequest!: http.ClientRequest;
+    const firstResponse = new Promise<void>((resolve, reject) => {
+      firstRequest = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: MESSAGES_PATH,
+          method: "POST",
+          headers: { "content-type": "application/json" },
+        },
+        (response) => {
+          response.resume();
+          response.on("end", () => resolve());
+          response.on("error", reject);
+        },
+      );
+      firstRequest.on("error", reject);
+      firstRequest.write(`{"model":"${ROUTED_MODEL}"`);
+    });
+
+    // Wait until the meter has registered the first request, then let a later bypass request
+    // forward and finish while the first body is still incomplete.
+    await vi.waitFor(() => expect(meter.calls()).toHaveLength(1));
+    await rawCall(meter, "{}", {}, "/api/v1/responses");
+    firstRequest.end(`}`);
+
+    await firstResponse;
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-buffered", costUsd: null },
+      { generationId: "gen-bypass", costUsd: null },
+    ]);
+  });
+
   it("never logs a request body it rewrites", async () => {
     const logs = captureLogs();
     const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-silent"}`));

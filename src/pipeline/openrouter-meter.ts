@@ -45,7 +45,10 @@ export interface StartOpenRouterMeterOptions {
 export interface OpenRouterMeter {
   /** `http://127.0.0.1:<port>/api/v1`: the port is chosen by the OS. */
   baseUrl: string;
-  /** One entry per forwarded call, in request order. */
+  /**
+   * One entry per forwarded call, in the order the requests arrived. A request that never begins
+   * forwarding is dropped when it closes, so an aborted upload does not distort the list.
+   */
   calls(): OpenRouterMeterCall[];
   /** Stops listening and ends open connections. */
   close(): Promise<void>;
@@ -580,8 +583,18 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   };
 
   const server = http.createServer((req, res) => {
+    const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
+    // Register on arrival, before any body buffering, so calls() keeps request order even when an
+    // earlier eligible body is still uploading while a later request starts and finishes forwarding.
+    calls.push(call);
+    let forwarded = false;
+    const dropIfUnforwarded = (): void => {
+      if (forwarded) return;
+      const index = calls.indexOf(call);
+      if (index !== -1) calls.splice(index, 1);
+    };
+    req.once("close", dropIfUnforwarded);
     try {
-      const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
       const headers = dropHopByHop(req.headers, "request");
       if (sessionId !== null && !Object.prototype.hasOwnProperty.call(req.headers, "x-session-id")) {
         headers["x-session-id"] = sessionId;
@@ -678,7 +691,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           },
           onUpstreamResponse,
         );
-        calls.push(call);
+        forwarded = true;
         activeRequests.add(proxyReq);
         proxyReq.on("close", () => activeRequests.delete(proxyReq));
         proxyReq.on("error", () => {
@@ -767,6 +780,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         proxyReq?.destroy();
       });
     } catch {
+      dropIfUnforwarded();
       logFailure();
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "text/plain" });
