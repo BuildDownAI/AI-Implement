@@ -1542,6 +1542,51 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("splits overlapping review dispatches by kind and folds sorted nullable totals", () => {
+    const db = dedup.getDb();
+    for (const id of ["kind-a", "kind-b"]) {
+      insertDispatch({ repo: "acme/repo", dispatchId: id });
+      storeSnapshot(id, "reviewer", false, { row: "first", issueId: id, stage: "review" });
+    }
+    const insert = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'review', 'test', 1, 'codex', 'openai', 'reviewer', 'test', ?, 1, ?)`);
+    const samples = [
+      ["kind-a", "roll-up:integration-review", "succeeded"],
+      ["kind-a", "in-loop-review", "failed"],
+      ["kind-b", "in-loop-review", "timed_out"],
+      ["kind-a", "post-push:gap-analysis", "succeeded"],
+      ["kind-a", "in-loop-review", "succeeded"],
+    ];
+    samples.forEach(([id, kind, status], index) => insert.run(String(index), id, status,
+      JSON.stringify({ kind, tokensIn: 10, tokensOut: 2, cacheReadTokens: index, cacheCreationTokens: 0,
+        costUsd: (index + 1) / 10, costStatus: index === 0 ? "unavailable" : "reported",
+        requestUsage: index === 0 ? [] : [{}, {}], durationMs: index })));
+    for (const [index, usage] of ["{", "null", "[]", JSON.stringify({ kind: 7, durationMs: "3", requestUsage: {}, cacheReadTokens: "2" })].entries())
+      insert.run("bad-" + index, "kind-b", "succeeded", usage);
+    const prices = [{ model: "reviewer", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+    const { first: group, second: empty } = rc.getFleetReport({}, prices).abTest[0]!;
+    expect(group.jobs).toBe(2);
+    expect(group.stageJobs).toBe(2);
+    expect(group.byKind.map(k => [k.kind, k.calls, k.jobs, k.failedCalls, k.timedOutCalls])).toEqual([
+      ["in-loop-review", 3, 2, 1, 1], ["post-push:gap-analysis", 1, 1, 0, 0],
+      ["roll-up:integration-review", 1, 1, 0, 0], [null, 4, 1, 0, 0],
+    ]);
+    expect(group.byKind[0]).toMatchObject({ tokensIn: 30, tokensOut: 6, cacheReadTokens: 7,
+      cacheCreationTokens: 0, costUsd: 0.2 + 0.3 + 0.5, requests: 6, durationMs: 7 });
+    expect(group.byKind[2]).toMatchObject({ costUsd: null, requests: null, durationMs: 0 });
+    expect(group.byKind[3]).toMatchObject({ tokensIn: null, cacheReadTokens: null, cacheCreationTokens: null,
+      costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 4, tierUnknownCalls: 0, requests: null, durationMs: null });
+    for (const field of ["tokensIn", "tokensOut", "cacheReadTokens", "cacheCreationTokens", "costUsd",
+      "listPriceCostUsd", "listPriceMissingCalls", "tierUnknownCalls"] as const) {
+      const total = group.byKind.reduce<number | null>((sum, entry) =>
+        entry[field] === null ? sum : (sum ?? 0) + entry[field]!, null);
+      expect(group[field]).toBe(total);
+      expect(empty[field]).toBe(field.endsWith("Calls") ? 0 : null);
+    }
+    expect(empty.byKind).toEqual([]);
+  });
+
   it("adds reported and unavailable stage calls to the group's list price", () => {
     insertDispatch({ repo: "acme/repo", dispatchId: "ab-list" });
     storeSnapshot("ab-list", "ab-model", false, { row: "first", issueId: "ab-issue" });
@@ -1850,14 +1895,14 @@ describe("fleet A/B comparison", () => {
         jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
         avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
         costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
-        tierUnknownCalls: 0, stageJobs: 0, stageAvgDurationMs: null };
+        tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [], stageJobs: 0, stageAvgDurationMs: null };
       const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
           jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
           avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
           costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
-          tierUnknownCalls: 0, stageJobs: 1, stageAvgDurationMs: 50 } }]);
+          tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: 1, calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, cacheReadTokens: null, cacheCreationTokens: null, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, requests: null, durationMs: null }], stageJobs: 1, stageAvgDurationMs: 50 } }]);
       db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { ...empty, issues: 1, movedIssues: 1 } }]);
@@ -1939,7 +1984,7 @@ describe("fleet A/B comparison", () => {
       const eligible = fixtures.filter(f => f.row === row && f.issue !== 0);
       const group = baseline.abTest[0]![row];
       expect(baseline.abTest[0]!.stage).toBe("implementation");
-      expect(group).toEqual({ stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
+      expect(group).toEqual({ cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: eligible.length, calls: eligible.length, failedCalls: 0, timedOutCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, requests: null, durationMs: null, tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0), listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0), listPriceMissingCalls: 0, tierUnknownCalls: 0 }], stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
         jobs: eligible.length, oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
         approvedJobs: eligible.filter(f => f.approved).length,
         approvedPct: eligible.filter(f => f.approved).length / eligible.length,

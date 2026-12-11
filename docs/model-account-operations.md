@@ -272,6 +272,22 @@ PATCH the profile, then store the key for its new destination. See [Stored key s
 
 ## A/B test comparisons
 
+Each A/B group includes cached input counts (`cacheReadTokens` and
+`cacheCreationTokens`) and `byKind`, sorted by kind with `null` last.
+Kinds are `plan`, `implement`, `post-push-fix`, `in-loop-review`,
+`post-mortem`, `post-push:<reviewer id>` and `roll-up:<reviewer id>`.
+A null kind means no valid string kind was stored. Each entry reports distinct
+dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output
+tokens, reported-only `costUsd`, every-call `listPriceCostUsd` and its
+`listPriceMissingCalls` and `tierUnknownCalls` counters, `requests` (total
+request-usage row count), and summed `durationMs`. Nullable measurements are
+null when no call contributes a value; requests are null when no call has rows,
+including empty arrays. Wrong-type metadata contributes null. A dispatch can
+contribute to multiple kinds, so per-kind jobs need not sum to group jobs.
+Group token, cache, reported-cost, list-price and estimate-counter totals are
+summed from these sorted entries, preserving null when all entries are null.
+
+
 A project may run the A/B test on `implementation`, `planning` and `review` at the same time; each
 stage's toggle is independent. Row assignment and the `abTest` setting are described in
 [A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
