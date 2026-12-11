@@ -27,6 +27,28 @@ function captureRows(repo = "o/r") {
     capture_sent_at: number | null;
   }>;
 }
+
+/** The two declared-size columns of the row for `prNumber`; undefined when no row exists. */
+function declaredSize(prNumber = 5, repo = "o/r") {
+  return dedup.getDb()
+    .prepare(
+      "SELECT declared_files, declared_criteria FROM pr_merge_capture WHERE repo = ? AND pr_number = ?",
+    )
+    .get(repo, prNumber) as
+    | { declared_files: number | null; declared_criteria: number | null }
+    | undefined;
+}
+
+function issueWithDescription(description: string | null) {
+  return {
+    id: "i1",
+    identifier: "ENG-1",
+    title: "Issue",
+    description,
+    scopeKey: "team-o",
+    nativeStatus: "Ready",
+  };
+}
 describe("runReconciliations", () => {
   it("calls markMerged for a promoted tombstone and marks the row dispatched", async () => {
     recon.recordReconciliationTombstone({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r" });
@@ -110,6 +132,84 @@ describe("runReconciliations", () => {
     } finally {
       consoleSpy.mockRestore();
     }
+    const row = dedup.getDb()
+      .prepare("SELECT status, attempts FROM reconciliation_queue WHERE repo = ? AND pr_number = ?")
+      .get("o/r", 5) as { status: string; attempts: number };
+    expect(row).toEqual({ status: "dispatched", attempts: 0 });
+  });
+
+  it("reads the issue after markMerged and stores its declared size", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    const order: string[] = [];
+    const markMerged = vi.fn(async () => { order.push("markMerged"); });
+    const findByKey = vi.fn(async () => {
+      order.push("findByKey");
+      return issueWithDescription([
+        "## Files",
+        "- Modify: `src/a.ts`",
+        "- Test: `src/b.test.ts`",
+        "## Problem / Context",
+        "- [ ] not counted",
+        "## Acceptance Criteria",
+        "- [ ] one",
+        "- [x] two",
+        "- [ ] three",
+      ].join("\n"));
+    });
+
+    await mod.runReconciliations({
+      resolveProvider: async () => makeProvider({ markMerged, findByKey }),
+      mappingForRepo: noMapping,
+    });
+
+    expect(order).toEqual(["markMerged", "findByKey"]);
+    expect(findByKey).toHaveBeenCalledWith("ENG-1", "team-o");
+    expect(declaredSize()).toEqual({ declared_files: 2, declared_criteria: 3 });
+  });
+
+  it("skips the issue read when the reconciliation has no identifier", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: null, prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    const findByKey = vi.fn(async () => issueWithDescription("## Acceptance Criteria\n- [ ] a"));
+
+    await mod.runReconciliations({
+      resolveProvider: async () => makeProvider({ findByKey }),
+      mappingForRepo: noMapping,
+    });
+
+    expect(findByKey).not.toHaveBeenCalled();
+    expect(declaredSize()).toEqual({ declared_files: null, declared_criteria: null });
+  });
+
+  it("stores NULL counts when the issue read finds nothing", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    const findByKey = vi.fn(async () => null);
+
+    await mod.runReconciliations({
+      resolveProvider: async () => makeProvider({ findByKey }),
+      mappingForRepo: noMapping,
+    });
+
+    expect(declaredSize()).toEqual({ declared_files: null, declared_criteria: null });
+    const row = dedup.getDb()
+      .prepare("SELECT status, attempts FROM reconciliation_queue WHERE repo = ? AND pr_number = ?")
+      .get("o/r", 5) as { status: string; attempts: number };
+    expect(row).toEqual({ status: "dispatched", attempts: 0 });
+  });
+
+  it("keeps the row inserted with NULL counts when the issue read throws", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    const findByKey = vi.fn(async () => { throw new Error("tracker down"); });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await mod.runReconciliations({
+        resolveProvider: async () => makeProvider({ findByKey }),
+        mappingForRepo: noMapping,
+      });
+    } finally {
+      consoleSpy.mockRestore();
+    }
+
+    expect(declaredSize()).toEqual({ declared_files: null, declared_criteria: null });
     const row = dedup.getDb()
       .prepare("SELECT status, attempts FROM reconciliation_queue WHERE repo = ? AND pr_number = ?")
       .get("o/r", 5) as { status: string; attempts: number };
