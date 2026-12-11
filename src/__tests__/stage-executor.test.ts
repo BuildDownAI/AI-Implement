@@ -841,6 +841,68 @@ describe("static attribution validation", () => {
         expect(executor.invoke).toHaveBeenCalledOnce();
       });
 
+      const routes = [
+        { agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", upstream: "https://api.anthropic.com" },
+        { agent: "claude", provider: "anthropic", authMode: "claude-subscription", upstream: "https://api.anthropic.com" },
+        { agent: "codex", provider: "openai", authMode: "openai-api-key", upstream: "https://api.openai.com" },
+        { agent: "codex", provider: "openai", authMode: "codex-subscription", upstream: "https://api.openai.com" },
+      ] as const;
+
+      it.each(routes)("proxies saved body for $authMode and preserves direct cost", async ({ agent, provider, authMode, upstream }) => {
+        const meter = fakeMeter([{ generationId: "gen-direct", costUsd: null }]);
+        const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => meter);
+        const executor = fakeExec(priced);
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
+          auth: fakeAuth(), createClaude: () => executor as never, createCodex: () => executor,
+          startMeter, modelSettings: { [KIMI]: { body: BODY } },
+        });
+        const result = await ex.invoke({ ...base, agentStage: "implementation" });
+        expect(startMeter).toHaveBeenCalledExactlyOnceWith({ upstream, addBody: { [KIMI]: BODY } });
+        const [call, options] = executor.invoke.mock.calls[0];
+        if (agent === "claude") {
+          expect(options).toEqual({ env: { ...selectedEnv, ANTHROPIC_BASE_URL: "http://127.0.0.1:39999", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
+        } else expect(call.openrouterBaseUrl).toBe("http://127.0.0.1:39999/v1");
+        expect(result.telemetry?.costUsd).toBe(0.25);
+        expect(collectedOpenRouterGenerations()).toEqual([]);
+        expect(meter.calls).not.toHaveBeenCalled();
+        expect(meter.close).toHaveBeenCalledOnce();
+      });
+
+      for (const body of [undefined, {}]) {
+        it.each(routes)(`leaves direct $authMode unchanged with ${body ? "empty" : "absent"} body`, async ({ agent, provider, authMode }) => {
+          const startMeter = vi.fn(async () => fakeMeter());
+          const executor = fakeExec();
+          const ex = createStageExecutor({
+            workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
+            auth: fakeAuth(), createClaude: () => executor as never, createCodex: () => executor,
+            startMeter, modelSettings: { [KIMI]: { body } },
+          });
+          await ex.invoke({ ...base, agentStage: "implementation", openrouterBaseUrl: "http://caller.invalid" });
+          expect(startMeter).not.toHaveBeenCalled();
+          const [call, options] = executor.invoke.mock.calls[0];
+          expect(call).toEqual({ ...base, ...(agent === "codex" ? { maxTurns: undefined } : {}), model: KIMI, invocationTimeoutMs: 2000, agentStage: "implementation" });
+          expect(call).not.toHaveProperty("openrouterBaseUrl");
+          expect(options).toEqual(agent === "claude" ? { env: selectedEnv } : undefined);
+        });
+      }
+
+      it.each(routes)("fails before auth or executor when direct $authMode proxy cannot start", async ({ agent, provider, authMode }) => {
+        const executor = fakeExec();
+        const auth = fakeAuth();
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
+          auth, createClaude: () => executor as never, createCodex: () => executor,
+          startMeter: async () => { throw new Error("unavailable"); }, modelSettings: { [KIMI]: { body: BODY } },
+        });
+        await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toMatchObject({
+          code: "MODEL_SETTINGS_NOT_APPLIED", message: "model settings cannot be applied: the proxy did not start",
+          failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message: "model settings cannot be applied: the proxy did not start" },
+        });
+        expect(auth.invoke).not.toHaveBeenCalled();
+        expect(executor.invoke).not.toHaveBeenCalled();
+      });
+
       it("starts no body for an empty body entry", async () => {
         const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
         const ex = createStageExecutor({
@@ -879,17 +941,17 @@ describe("static attribution validation", () => {
         expect(auth.invoke).not.toHaveBeenCalled();
       });
 
-      it("refuses a saved body on a provider other than OpenRouter without starting a model process", async () => {
+      it("refuses a saved body on Bedrock without starting a model process", async () => {
         const claude = fakeExec();
         const auth = fakeAuth();
         const ex = createStageExecutor({
           workspaceDir: "/tmp", legacy: fakeExec(),
-          snapshot: withModel(withImpl("claude", "anthropic", "anthropic-api-key"), KIMI),
+          snapshot: withModel(withImpl("claude", "bedrock", "bedrock"), KIMI),
           auth, createClaude: () => claude as never,
           modelSettings: { [KIMI]: { body: BODY } },
         });
         const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
-        const message = "model settings cannot be applied: provider anthropic is not supported";
+        const message = "model settings cannot be applied: provider bedrock is not supported";
         expect(err.code).toBe("MODEL_SETTINGS_NOT_APPLIED");
         expect(err.message).toBe(message);
         expect(err.failure).toMatchObject({ category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message });

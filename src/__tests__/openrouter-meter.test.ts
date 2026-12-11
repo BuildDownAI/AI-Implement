@@ -147,6 +147,24 @@ describe("startOpenRouterMeter", () => {
     vi.restoreAllMocks();
   });
 
+  it("forwards direct credentials unchanged without a session header or credential logs", async () => {
+    const logs = ["log", "warn", "error", "info", "debug"].map((method) =>
+      vi.spyOn(console, method as "log").mockImplementation(() => {}));
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, '{"usage":{}}'));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: { x: { metadata: { test: "direct" } } } });
+    const authorization = "Bearer synthetic-direct-token-0000";
+    const apiKey = "synthetic-direct-api-key-0000";
+    expect((await call(meter, '{"model":"x"}', { authorization, "x-api-key": apiKey })).status).toBe(200);
+    expect(upstream.hits[0].headers.authorization).toBe(authorization);
+    expect(upstream.hits[0].headers["x-api-key"]).toBe(apiKey);
+    expect(upstream.hits[0].headers).not.toHaveProperty("x-session-id");
+    expect(JSON.parse(upstream.hits[0].body.toString())).toEqual({ model: "x", metadata: { test: "direct" } });
+    const logged = JSON.stringify(logs.flatMap((log) => log.mock.calls));
+    expect(logged).not.toContain(authorization);
+    expect(logged).not.toContain(apiKey);
+  });
+
   it("forwards a JSON reply byte for byte and records cost text and the generation id", async () => {
     const exact = `{"id":"gen-abc-123","object":"response","usage":{"input_tokens":4,"output_tokens":2,"cost":0.00012300},"output":[{"type":"message","content":"keep ✓"}]}`;
     const upstream = await fakeUpstream((_req, res) => replyJson(res, exact));

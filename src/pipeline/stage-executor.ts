@@ -299,9 +299,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             : new AgentRecoveryRequiredError("held", profileId);
         }
         if (selection.agent === "claude" && claudeHeld) throw claudeHeld;
-        // A saved body has nowhere to go outside the OpenRouter meter. Fail closed before the model
-        // process starts, so the call never goes out and no account switch or held profile follows.
-        if (addBody && selection.provider !== "openrouter") {
+        // Bedrock cannot use the HTTP body-parameter proxy. Fail before auth checkout.
+        if (addBody && selection.provider === "bedrock") {
           throw modelSettingsNotApplied(stage, `model settings cannot be applied: provider ${selection.provider} is not supported`);
         }
         if (selection.provider === "openrouter") {
@@ -319,6 +318,17 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             console.warn(OPENROUTER_METER_START_WARNING);
           }
         }
+        if (addBody && selection.provider !== "openrouter") {
+          try {
+            meter = await (options.startMeter ?? startOpenRouterMeter)({
+              upstream: selection.agent === "claude" ? "https://api.anthropic.com" : "https://api.openai.com",
+              addBody: { [selection.model]: addBody },
+            });
+            if (selection.agent === "codex") call.openrouterBaseUrl = `${new URL(meter.baseUrl).origin}/v1`;
+          } catch {
+            throw modelSettingsNotApplied(stage, "model settings cannot be applied: the proxy did not start");
+          }
+        }
         reachedExecutor = true;
         let result: LLMResult;
         if (selection.agent === "claude") {
@@ -332,8 +342,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             try {
               // A started meter serves Claude too: point it at the meter's origin and keep loopback
               // traffic off any proxy. The meter forwards each path unchanged to the fixed origin.
-              const baseEnv = selection.provider === "openrouter" && meter
-                ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: claudeMeterBaseUrl(meter.baseUrl) })
+              const baseEnv = meter
+                ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: selection.provider === "openrouter" ? claudeMeterBaseUrl(meter.baseUrl) : new URL(meter.baseUrl).origin })
                 : selected.env;
               // The context size comes only from this model's settings, on any provider. Set
               // independently of the meter: a failed meter start leaves the run on the direct

@@ -8,7 +8,7 @@ import { join, sep } from "node:path";
 import type { InvokeParams, LLMExecutor, LLMResult, RunTelemetry } from "./types.js";
 import { CodexStreamParser, redactSecrets } from "./codex-stream.js";
 import type { CodexProtocolDriver, CodexTransportResult } from "./codex-planning-adapter.js";
-import { classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
+import { modelSettingsNotApplied, classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
 import { MAX_BAD_REQUEST_RESUMES, BAD_REQUEST_RESUME_PROMPT, computeBackoffMs } from "./retry-backoff.js";
 import { suspendOriginWriteCredential } from "./executor.js";
@@ -22,12 +22,12 @@ export const CODEX_PROVIDER = "openai";
 export const CHATGPT_PLAN_PROVIDER = "chatgpt_plan";
 
 /** The seven `-c key=value` pairs that select the ChatGPT plan provider, as flat argv. */
-export const chatgptPlanProviderArgs = (): string[] => {
+export const chatgptPlanProviderArgs = (baseUrl?: string): string[] => {
   const t = `model_providers.${CHATGPT_PLAN_PROVIDER}`;
   return [
     `model_provider="${CHATGPT_PLAN_PROVIDER}"`,
     `${t}.name="ChatGPT plan"`,
-    `${t}.base_url="https://api.openai.com/v1"`,
+    `${t}.base_url=${JSON.stringify(baseUrl ?? "https://api.openai.com/v1")}`,
     `${t}.env_key=${JSON.stringify(CHATGPT_PLAN_ACCESS_TOKEN_ENV)}`,
     `${t}.wire_api="responses"`,
     `${t}.requires_openai_auth=false`,
@@ -789,7 +789,7 @@ export class CodexExecutor implements LLMExecutor {
       "--ignore-rules",
       "--model",
       params.model,
-      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
+      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs(meterBaseUrl) : meterBaseUrl ? openaiApiKeyProviderArgs(meterBaseUrl) : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
       ...(provider === "openrouter" ? codexModelCatalogArgs(params.model, this.options.codexModelCatalogPaths ?? DEFAULT_CODEX_MODEL_CATALOG_PATHS) : []),
       ...shellEnvPolicyArgs(),
       ...(baseUrl && provider === undefined ? ["-c", `openai_base_url=${JSON.stringify(baseUrl)}`] : []),
@@ -815,9 +815,9 @@ export class CodexExecutor implements LLMExecutor {
       ...(provider === "openrouter"
         ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl)
         : provider === "chatgpt-plan"
-          ? chatgptPlanProviderArgs()
+          ? chatgptPlanProviderArgs(meterBaseUrl)
           : apiKey
-            ? openaiApiKeyProviderArgs(baseUrl)
+            ? openaiApiKeyProviderArgs(meterBaseUrl ?? baseUrl)
             : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
       ...(modelCatalogPath ? ["-c", `model_catalog_json=${JSON.stringify(modelCatalogPath)}`] : []),
       "-c",
@@ -903,7 +903,7 @@ export class CodexExecutor implements LLMExecutor {
               "",
               `[model_providers.${CHATGPT_PLAN_PROVIDER}]`,
               'name = "ChatGPT plan"',
-              'base_url = "https://api.openai.com/v1"',
+              `base_url = ${JSON.stringify(meterBaseUrl ?? "https://api.openai.com/v1")}`,
               `env_key = ${JSON.stringify(CHATGPT_PLAN_ACCESS_TOKEN_ENV)}`,
               'wire_api = "responses"',
               "requires_openai_auth = false",
@@ -931,7 +931,7 @@ export class CodexExecutor implements LLMExecutor {
               "",
               `[model_providers.${OPENAI_API_KEY_PROVIDER}]`,
               'name = "OpenAI API key"',
-              `base_url = ${JSON.stringify(baseUrl ?? OPENAI_DEFAULT_BASE_URL)}`,
+              `base_url = ${JSON.stringify(meterBaseUrl ?? baseUrl ?? OPENAI_DEFAULT_BASE_URL)}`,
               `env_key = ${JSON.stringify(OPENAI_API_KEY_ENV)}`,
               'wire_api = "responses"',
               "requires_openai_auth = false",
@@ -968,6 +968,9 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider: CodexProviderKind): Promise<Attempt> {
+    if (params.openrouterBaseUrl && provider !== "openrouter" && selectedEnv.OPENAI_BASE_URL) {
+      throw modelSettingsNotApplied(params.stage ?? "unknown", "model settings cannot be applied: a selected OPENAI_BASE_URL is not supported");
+    }
     state.provider = provider;
     let env = selectedEnv;
     let view: AppServerView | null = null;
@@ -1002,7 +1005,7 @@ export class CodexExecutor implements LLMExecutor {
         // The plan token arrives as an env var, so there is no selected home: the executor owns one, and
         // `exec resume` finds the thread's session files in it for the whole invocation.
         state.sessionsDir ??= mkdtempSync(join(tmpdir(), "codex-sessions-"));
-        env = { ...selectedEnv, CODEX_HOME: state.sessionsDir };
+        env = { ...env, CODEX_HOME: state.sessionsDir };
       }
       const args = this.options.protocolDriver
         ? this.buildAppServerArgs(params, provider, apiKey, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), view?.modelCatalogPath, meterBaseUrl)

@@ -210,7 +210,34 @@ does not go out when a saved `body` cannot be applied.
 | `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
 | `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
 | `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
-| `body` with one key or more | any other provider | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
+| `body` with one key or more | direct Anthropic or OpenAI | The same proxy adds missing keys, using the routes below |
+| `body` with one key or more | `bedrock` | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
+
+A direct call uses the proxy only when its model has saved body parameters (an empty
+`body` behaves like no body). Without those parameters, its route is unchanged.
+
+| Agent | Account auth mode | Upstream origin | How the call reaches the proxy |
+|---|---|---|---|
+| `claude` | `anthropic-api-key` | `https://api.anthropic.com` | `ANTHROPIC_BASE_URL` = proxy origin, with loopback `NO_PROXY` and `no_proxy` entries |
+| `claude` | `claude-subscription` | `https://api.anthropic.com` | The same |
+| `codex` | `openai-api-key` | `https://api.openai.com` | Provider `base_url` = proxy origin + `/v1` |
+| `codex` | `codex-subscription` | `https://api.openai.com` | Provider `base_url` = proxy origin + `/v1` |
+| `claude` | `bedrock` | none | No call; `MODEL_SETTINGS_NOT_APPLIED`: `model settings cannot be applied: provider bedrock is not supported` |
+
+Direct proxies have no OpenRouter sticky-routing session header. They preserve the
+executor's reported cost and record no OpenRouter generations. If the proxy cannot
+start, the call fails with `MODEL_SETTINGS_NOT_APPLIED` and
+`model settings cannot be applied: the proxy did not start`. A selected
+`OPENAI_BASE_URL` together with a direct Codex proxy is refused before spawn with
+`model settings cannot be applied: a selected OPENAI_BASE_URL is not supported`.
+Both Codex providers set `supports_websockets=false`, keeping requests on HTTP.
+
+Claude Code already sends `metadata`, `thinking`, `max_tokens` and `stream`;
+saved values for these keys have no effect because request keys win. The proxy
+forwards sign-in tokens and API keys unchanged in headers and never logs or stores them.
+Before saving body parameters for a ChatGPT plan model, complete the
+[direct-provider live test](../integration-tests/recipes/model-settings-direct-providers-live-test.md)
+on TEST after deploy. Remove that provider's saved body parameters if the proof fails.
 
 The meter also refuses a request whose body cannot take the saved settings (for example a body
 that is not JSON) with status 400 `invalid_request_error`; that call does not go out and the run
