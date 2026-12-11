@@ -453,7 +453,9 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
       const captureRow = db
         .prepare(
           `SELECT commits_human, commits_bot, findings_json, review_escape
-           FROM pr_merge_capture WHERE issue_id = ? LIMIT 1`,
+           FROM pr_merge_capture
+           WHERE issue_id = ? AND capture_rule >= 2 AND approval_ts IS NOT NULL
+           LIMIT 1`,
         )
         .get(issueId) as {
         commits_human: number;
@@ -1070,6 +1072,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         `SELECT COUNT(*) as total, SUM(review_escape) as escaped
          FROM pr_merge_capture pmc
          WHERE pmc.repo IS NOT NULL AND pmc.repo NOT LIKE 'test-org/%'
+           AND pmc.capture_rule >= 2 AND pmc.approval_ts IS NOT NULL
            AND (? IS NULL OR pmc.repo = ?)
            AND EXISTS (
              SELECT 1 FROM dispatch_log dl
