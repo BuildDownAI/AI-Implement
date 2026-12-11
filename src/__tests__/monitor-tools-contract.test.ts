@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type * as DedupModule from "../dedup.js";
+import type * as MergeCaptureModule from "../merge-capture.js";
 import { GetFleetReportArgsSchema, GetTenantHealthArgsSchema } from "../restate/tools.js";
 import { testDb } from "./helpers/test-db.js";
 import { checkExchange, recordExchange, type Exchange } from "./contract-recorder.js";
@@ -13,9 +14,12 @@ import { makeStageAgentDefaults, makeStageAgentProfile } from "./helpers/builder
 const NOW = 1_700_000_000_000;
 const DAY = 86_400_000;
 let dedup: typeof DedupModule;
+let mergeCapture: typeof MergeCaptureModule;
 
 beforeEach(async () => {
-  ({ modules: { dedup } } = await testDb({ modules: { dedup: () => import("../dedup.js") } }));
+  ({ modules: { dedup, mergeCapture } } = await testDb({
+    modules: { dedup: () => import("../dedup.js"), mergeCapture: () => import("../merge-capture.js") },
+  }));
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
   vi.stubEnv("KG_SOURCE_REPO", "");
@@ -105,13 +109,31 @@ function seedFleet() {
       .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
   }
 
+  // Measured merge captures for the escape rate, plus one unmeasured row whose escape must not
+  // count. recordMergeForCapture writes the row; one UPDATE sets the values the capture would.
+  const captures = [
+    ["issue-2", "acme/widgets", 2, 3, NOW - 2 * DAY, 1],
+    ["issue-14", "acme/widgets", 14, 3, NOW - 14 * DAY, 0],
+    ["a", "acme/experiment", 1, null, null, 1],
+  ] as const;
+  for (const [issueId, repo, prNumber] of captures) {
+    mergeCapture.recordMergeForCapture({ repo, prNumber, issueId });
+  }
+  const updateCapture = dedup.getDb().prepare(
+    `UPDATE pr_merge_capture
+     SET capture_rule = ?, approval_ts = ?, review_escape = ?
+     WHERE repo = ? AND pr_number = ?`,
+  );
+  for (const [, repo, prNumber, captureRule, approvalTs, reviewEscape] of captures) {
+    updateCapture.run(captureRule, approvalTs, reviewEscape, repo, prNumber);
+  }
 }
 
 describe("recorded get_fleet_report exchanges", () => {
   it.each([
-    { scenario: "default-days", args: {}, jobs: 2 },
-    { scenario: "seven-days", args: { days: 7 }, jobs: 1 },
-  ])("$scenario", async ({ scenario, args, jobs }) => {
+    { scenario: "default-days", args: {}, jobs: 2, escapeRate: 0.5 },
+    { scenario: "seven-days", args: { days: 7 }, jobs: 1, escapeRate: 1 },
+  ])("$scenario", async ({ scenario, args, jobs, escapeRate }) => {
     seedFleet();
     const recorded = await recordExchange("get_fleet_report", { args }, { objectClient: () => ({ current: async () => ({ prices: [] }) }) });
     expect(payload(recorded).byModel).toHaveLength(3);
@@ -122,6 +144,7 @@ describe("recorded get_fleet_report exchanges", () => {
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
       merged: 0, avgPasses: null, costUsd: null,
     }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: null }]);
+    expect(payload(recorded).escapeRate).toBe(escapeRate);
     checkExchange("get_fleet_report", scenario, recorded);
   });
 
