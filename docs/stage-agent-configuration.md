@@ -241,8 +241,10 @@ on TEST after deploy. Remove that provider's saved body parameters if the proof 
 
 The meter also refuses a request whose body cannot take the saved settings (for example a body
 that is not JSON) with status 400 `invalid_request_error`; that call does not go out and the run
-fails closed. The `MODEL_SETTINGS_NOT_APPLIED` failure is a non-retryable `config` failure, so no
-account switch follows.
+fails with `MODEL_SETTINGS_NOT_APPLIED`, a non-retryable `config` failure, so no account
+switch follows. A refusal fails the whole invocation even if a later request succeeds.
+Recovery-required errors take precedence so a possibly live child or an uncertain credential
+checkpoint keeps its profile held for recovery.
 
 The first saved setting is for `moonshotai/kimi-k3.1-pro`, which keeps its requests on the
 `relace/fp4`, `wafer/us` and `fireworks/spot` providers, cheapest first, with no fallback:
@@ -318,6 +320,10 @@ Claude branch of `createStageExecutor` (`src/pipeline/stage-executor.ts`) sets
 override follows the model id on **any** provider, not only `openrouter`. A
 model with no entry keeps Claude Code's own assumption, and Codex ignores the
 value because it takes its context size from its model catalog.
+
+Local runs, the dev harness and older envelopes that omit `modelSettings` use the
+default map below. An explicit saved map, including `{}`, replaces these defaults;
+clearing the map removes all context overrides.
 
 The default map holds the three models the runner has always sized:
 

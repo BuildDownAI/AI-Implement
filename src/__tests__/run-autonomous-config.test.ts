@@ -899,6 +899,14 @@ describe("prepareConfiguredRun", () => {
       expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("777777");
     });
 
+    it("keeps a cleared envelope map empty instead of restoring default context sizes", async () => {
+      for (const model of Object.keys(DEFAULT_MODEL_SETTINGS)) {
+        const s = withReviewModel(model);
+        const env = await claudeEnv(s, envelopeWith(s, {}));
+        expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBeUndefined();
+      }
+    });
+
     it("prefers an explicit modelSettings option over the envelope", async () => {
       const s = withReviewModel(KIMI);
       const env = await claudeEnv(

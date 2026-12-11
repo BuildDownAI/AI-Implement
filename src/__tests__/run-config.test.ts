@@ -1132,16 +1132,15 @@ describe("modelSettings", () => {
     expect("modelSettings" in decodeRunConfig(encodeRunConfig(built))).toBe(false);
   });
 
-  it("omits an empty map from the encoded JSON and after decode", () => {
-    // The builder passes a supplied map through unchecked, so encode is what removes `{}`.
+  it("preserves an empty map in the encoded JSON and after decode", () => {
     const built = buildRunConfig({
       issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: {},
     });
     const encodedJson = JSON.parse(Buffer.from(encodeRunConfig(built), "base64").toString());
-    expect(encodedJson).not.toHaveProperty("modelSettings");
-    expect(decodeRunConfig(encodeRunConfig(built))).not.toHaveProperty("modelSettings");
+    expect(encodedJson).toHaveProperty("modelSettings", {});
+    expect(decodeRunConfig(encodeRunConfig(built))).toHaveProperty("modelSettings", {});
     const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: {} })).toString("base64");
-    expect(decodeRunConfig(raw)).not.toHaveProperty("modelSettings");
+    expect(decodeRunConfig(raw)).toHaveProperty("modelSettings", {});
   });
 
   // A bad value must fail closed on every path through pickKnownKeys, including a map

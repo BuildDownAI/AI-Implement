@@ -1,5 +1,6 @@
+import * as http from "node:http";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
-import type { OpenRouterMeterCall, StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
+import { startOpenRouterMeter, type OpenRouterMeterCall, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -90,7 +91,7 @@ afterEach(() => {
 });
 
 function fakeMeter(calls: OpenRouterMeterCall[] = []) {
-  return { baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
+  return { refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
 }
 const meteredSnapshot: ResolvedAgentSnapshotV1 = {
   ...snapshot,
@@ -618,7 +619,7 @@ describe("OpenRouter metered cost through attribution", () => {
       auth: openrouterAuth(),
       allowRepositoryWrites: true,
       startMeter: async () => ({
-        baseUrl: "http://127.0.0.1:39999/api/v1",
+        refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1",
         calls: () => [{ generationId: "gen-a", costUsd: highPrecision }, { generationId: "gen-b", costUsd: highPrecision }],
         close: async () => {},
       }),
@@ -839,6 +840,68 @@ describe("static attribution validation", () => {
         // Exactly the selected model and its body, plus the existing session id.
         expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), addBody: { [KIMI]: BODY } });
         expect(executor.invoke).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        { label: "Codex recovery", error: new CodexRecoveryRequiredError("child_not_terminated") },
+        { label: "agent recovery", error: new AgentRecoveryRequiredError("child_possibly_live", "profile") },
+        { label: "possibly live child", error: Object.assign(new Error("child live"), { possiblyLive: true }) },
+        { label: "uncertain checkpoint", error: Object.assign(new Error("uncertain"), { category: "checkpoint_uncertain" }) },
+        { label: "rejected checkpoint", error: Object.assign(new Error("rejected"), { category: "checkpoint_rejected" }) },
+      ])("preserves $label when the meter also refused a request", async ({ error }) => {
+        const meter = { ...fakeMeter(), refused: () => true };
+        const child = fakeExec(error);
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI),
+          auth: fakeAuth(), createCodex: () => child, startMeter: async () => meter,
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+
+        await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toBe(error);
+        expect(child.invoke).toHaveBeenCalledOnce();
+        expect(meter.close).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        ["malformed", "{", {}],
+        ["encoded", "{}", { "content-encoding": "gzip" }],
+        ["oversized", " ".repeat(16 * 1024 * 1024 + 1), {}],
+      ] as const)("surfaces request refusal as a config failure for a %s body", async (_name, body, headers) => {
+        let upstreamHits = 0;
+        const upstream = http.createServer((_req, res) => { upstreamHits++; res.end("{}"); });
+        await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+        const address = upstream.address() as import("node:net").AddressInfo;
+        try {
+          // Cover both child failure forms: a returned provider error and a thrown one.
+          for (const thrown of [false, true]) {
+            const child = {
+              invoke: async (params: InvokeParams) => {
+                const response = await fetch(`${params.openrouterBaseUrl}/chat/completions`, {
+                  method: "POST", body, headers,
+                });
+                expect(response.status).toBe(400);
+                await response.text();
+                const failure = { category: "config" as const, code: "PROVIDER_CONFIG", stage: "implementation", attempt: 1, retryable: false, message: "invalid_request_error", evidence: { truncated: false } };
+                if (thrown) throw Object.assign(new Error("provider error"), { failure });
+                return { ...ok, exitCode: 1, failure };
+              },
+            };
+            const ex = createStageExecutor({
+              workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI), auth: fakeAuth(),
+              createCodex: () => child,
+              modelSettings: { [KIMI]: { body: BODY } },
+              startMeter: options => startOpenRouterMeter({ ...options, upstream: `http://127.0.0.1:${address.port}/api/v1` }),
+            });
+            await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toMatchObject({
+              code: "MODEL_SETTINGS_NOT_APPLIED",
+              message: "model settings could not be applied to this request",
+              failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false },
+            });
+            expect(upstreamHits).toBe(0);
+          }
+        } finally {
+          await new Promise<void>((resolve, reject) => upstream.close(error => error ? reject(error) : resolve()));
+        }
       });
 
       const routes = [
@@ -1491,7 +1554,7 @@ describe("stage-owned OpenRouter meter", () => {
 
   it("points a Claude + OpenRouter call at the meter origin, bypasses the proxy and stores metered cost and ids", async () => {
     const meter = {
-      baseUrl: "http://127.0.0.1:4010/api/v1",
+      refused: () => false, baseUrl: "http://127.0.0.1:4010/api/v1",
       calls: vi.fn(() => [{ generationId: "gen-claude", costUsd: "0.0004" }, { generationId: "gen-claude-2", costUsd: "0.0006" }]),
       close: vi.fn(async () => {}),
     };

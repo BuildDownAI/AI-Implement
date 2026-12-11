@@ -47,6 +47,8 @@ export interface OpenRouterMeter {
    * that closes before its forward starts is removed, so it leaves no entry.
    */
   calls(): OpenRouterMeterCall[];
+  /** Whether a request was refused because saved settings could not be applied. */
+  refused(): boolean;
   /** Stops listening and ends open connections. */
   close(): Promise<void>;
 }
@@ -576,6 +578,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   const sockets = new Set<Socket>();
   const activeRequests = new Set<ClientRequest>();
   let closed = false;
+  let refused = false;
 
   const logFailure = (): void => {
     if (closed) return;
@@ -731,6 +734,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       };
       // A buffered request that cannot take the saved settings is not forwarded at all.
       const refuse = (): void => {
+        refused = true;
         buffering = false;
         chunks.length = 0;
         buffered = 0;
@@ -856,6 +860,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
 
   return {
     baseUrl: `http://127.0.0.1:${address.port}/api/v1`,
+    refused: () => refused,
     calls: () => calls.map((call) => ({ ...call })),
     close: () => {
       if (closing) return closing;

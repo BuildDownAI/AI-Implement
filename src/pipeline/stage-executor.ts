@@ -368,6 +368,9 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         } else {
           result = await getCodex(profileId, stage, implementationFullAccess).invoke(call);
         }
+        if (addBody && meter?.refused()) {
+          throw modelSettingsNotApplied(stage, "model settings could not be applied to this request");
+        }
         if (meterAttempted) {
           calls = meter?.calls();
           result = { ...result, telemetry: {
@@ -388,6 +391,14 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         const category = (err as { category?: unknown } | null)?.category;
         if (category === "checkpoint_uncertain" || category === "checkpoint_rejected") {
           heldProfiles.set(selection.accountProfileId, err as Error);
+        }
+        // Recovery markers must reach the configured-run owner so it keeps the profile held.
+        const recoveryRequired = err instanceof CodexRecoveryRequiredError
+          || err instanceof AgentRecoveryRequiredError
+          || isPossiblyLiveChild(err)
+          || category === "checkpoint_uncertain" || category === "checkpoint_rejected";
+        if (!recoveryRequired && addBody && meter?.refused()) {
+          err = modelSettingsNotApplied(stage, "model settings could not be applied to this request");
         }
         if (account && err instanceof ModelAuthClientError) {
           // Checkout errors have fixed, public categories, never credential-bearing messages.

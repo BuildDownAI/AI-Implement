@@ -141,8 +141,8 @@ export function copyAccountFallbacks(value: unknown): AccountFallbacks | undefin
 export interface RunConfigV1 {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
-  /** Saved request parameters and context sizes keyed by exact model id (AII-2337). Absent =
-   *  none. An empty map is omitted; a present-but-invalid map fails encode/decode rather than
+  /** Saved request parameters and context sizes keyed by exact model id (AII-2337). Absent uses runner defaults.
+   *  An explicit empty map clears all overrides; a present-but-invalid map fails encode/decode rather than
    *  being dropped, since a run must not start with settings the runner cannot read. */
   modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
@@ -768,7 +768,7 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
     // Fail closed: a run must never start with settings the runner cannot read.
     const checked = checkModelSettings(cfg.modelSettings);
     if (!checked.ok) throw new Error(`invalid run_config.modelSettings: ${checked.error}`);
-    if (Object.keys(checked.value).length > 0) out.modelSettings = checked.value;
+    out.modelSettings = checked.value;
   }
   const accounts = copyAccountFallbacks(cfg.accountFallbacks);
   if (accounts) out.accountFallbacks = accounts;
