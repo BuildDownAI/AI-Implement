@@ -292,13 +292,11 @@ export function managedRunConfigFields(
   if (decision?.kind !== "launch") return {};
   const modelFallbacks = copyModelFallbacks(decision.fallbackModels);
   const accountFallbacks = copyAccountFallbacks(decision.accountFallbacks);
-  const modelSettings = decision.modelSettings && Object.keys(decision.modelSettings).length > 0
-    ? decision.modelSettings
-    : undefined;
+  const modelSettings = decision.modelSettings;
   return {
     ...(accountFallbacks ? { accountFallbacks } : {}),
     agentConfig: decision.snapshot,
     ...(modelFallbacks ? { modelFallbacks } : {}),
-    ...(modelSettings ? { modelSettings } : {}),
+    ...(modelSettings !== undefined ? { modelSettings } : {}),
   };
 }

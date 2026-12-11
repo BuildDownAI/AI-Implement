@@ -309,9 +309,9 @@ describe("model settings read (AII-2338)", () => {
     expect(adapter.managedRunConfigFields(decision)).not.toHaveProperty("modelSettings");
   });
 
-  it("omits an empty map and every non-launch decision from the run config fields", async () => {
+  it("preserves an empty map and omits every non-launch decision from the run config fields", async () => {
     expect(adapter.managedRunConfigFields({ kind: "launch", snapshot: {} as never, modelSettings: {} }))
-      .not.toHaveProperty("modelSettings");
+      .toHaveProperty("modelSettings", {});
     expect(adapter.managedRunConfigFields({ kind: "legacy" })).not.toHaveProperty("modelSettings");
     const hold: AdapterModule.ManagedDispatchDecision = { kind: "hold", code: "x" };
     expect(adapter.managedRunConfigFields(hold)).not.toHaveProperty("modelSettings");
