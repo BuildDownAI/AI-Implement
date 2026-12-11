@@ -569,7 +569,11 @@ jobs:
               echo "::error::AI_IMPLEMENT_FORWARDED_ENV: \"$name\" has an empty value."
               exit 1
             fi
-            echo "::add-mask::$val"
+            # Escape workflow-command data without changing the forwarded value.
+            mask_val="${val//%/%25}"
+            mask_val="${mask_val//$'\r'/%0D}"
+            mask_val="${mask_val//$'\n'/%0A}"
+            printf '::add-mask::%s\n' "$mask_val"
             delim="$(openssl rand -hex 16)"
             printf '%s<<%s\n%s\n%s\n' "$name" "$delim" "$val" "$delim" >> "$GITHUB_ENV"
             validated="${validated:+${validated},}${name}"
