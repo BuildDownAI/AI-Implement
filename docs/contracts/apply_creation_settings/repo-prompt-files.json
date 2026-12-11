@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {
+      "settings": {
+        "stageDefaults": "configured",
+        "repoPromptFiles": "ignore"
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":{\"stageDefaults\":{\"status\":\"applied\"},\"repoPromptFiles\":{\"status\":\"applied\"}}}"
+      }
+    ]
+  }
+}
