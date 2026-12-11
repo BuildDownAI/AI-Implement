@@ -24,7 +24,7 @@ export const overviewHtml = `
         <div style="flex:1">
           <div class="alert-title">Target repos with stale prompt templates</div>
           <div class="alert-desc" id="overview-template-status-desc">
-            These repos have prompt files from an earlier setup. The Setup page's Repo prompt files check names each repo and how to clear it. <a href="#setup">Open Setup</a>
+            These repos have a PLANNING.md or WORKFLOW.md that calls Linear directly, which a run cannot do. Delete the file, or apply the creation setting repoPromptFiles=ignore from the control plane. <a href="#setup">See the Repo prompt files check on the Setup page</a>.
           </div>
           <div id="overview-template-status-list" style="margin-top:8px;font-size:0.9em"></div>
         </div>
