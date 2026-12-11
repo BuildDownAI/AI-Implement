@@ -1,5 +1,17 @@
 import { getDb } from "./dedup.js";
 
+/** The capture rule the current code writes. A later change to what the capture stores raises
+ *  this by one, and `mergesToCapture` then selects every row captured under an older rule. */
+export const CAPTURE_RULE = 1;
+
+/** The pull request cannot be read: GitHub answered 404 or 410, so the row is marked gone. */
+export class MergeGoneError extends Error {
+  constructor(readonly status: number) {
+    super(`PR fetch failed: HTTP ${status}`);
+    this.name = "MergeGoneError";
+  }
+}
+
 const GH_HEADERS = {
   Accept: "application/vnd.github+json",
   "X-GitHub-Api-Version": "2022-11-28",
@@ -11,7 +23,8 @@ function ghHeaders(token: string): Record<string, string> {
 }
 
 function initMergeCaptureTable(): void {
-  getDb().exec(`
+  const db = getDb();
+  db.exec(`
     CREATE TABLE IF NOT EXISTS pr_merge_capture (
       repo TEXT NOT NULL,
       pr_number INTEGER NOT NULL,
@@ -25,9 +38,86 @@ function initMergeCaptureTable(): void {
       findings_json TEXT NOT NULL DEFAULT '{}',
       review_escape INTEGER NOT NULL DEFAULT 0,
       captured_at INTEGER NOT NULL,
+      capture_rule INTEGER,
+      capture_sent_at INTEGER,
       PRIMARY KEY (repo, pr_number)
     )
   `);
+  // Two nullable columns, added only when an older database lacks them (docs/sqlite-schema.md
+  // section 6, rules 1 and 2).
+  const columns = new Set(
+    (db.prepare("PRAGMA table_info(pr_merge_capture)").all() as Array<{ name: string }>).map(
+      (column) => column.name,
+    ),
+  );
+  if (!columns.has("capture_rule")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN capture_rule INTEGER");
+  }
+  if (!columns.has("capture_sent_at")) {
+    db.exec("ALTER TABLE pr_merge_capture ADD COLUMN capture_sent_at INTEGER");
+  }
+}
+
+/** Writes the row a capture starts from. `INSERT OR IGNORE` never disturbs a row that already
+ *  exists, so a merge recorded twice keeps its first capture state. */
+export function recordMergeForCapture(opts: {
+  repo: string;
+  prNumber: number;
+  issueId: string | null;
+}): void {
+  initMergeCaptureTable();
+  getDb()
+    .prepare(
+      `INSERT OR IGNORE INTO pr_merge_capture (repo, pr_number, issue_id, captured_at)
+       VALUES (?, ?, ?, ?)`,
+    )
+    .run(opts.repo, opts.prNumber, opts.issueId, Date.now());
+}
+
+/**
+ * The rows a tick should send: not captured under the current rule, and either never sent or
+ * last sent at least an hour ago. `capture_sent_at` NULL sorts first, then the newest
+ * `captured_at`.
+ */
+export function mergesToCapture(
+  limit: number,
+  now: number,
+): Array<{ repo: string; prNumber: number; issueId: string | null }> {
+  initMergeCaptureTable();
+  return getDb()
+    .prepare(
+      `SELECT repo, pr_number AS prNumber, issue_id AS issueId
+       FROM pr_merge_capture
+       WHERE (capture_rule IS NULL OR capture_rule < ?)
+         AND (capture_sent_at IS NULL OR capture_sent_at < ?)
+       ORDER BY capture_sent_at ASC, captured_at DESC
+       LIMIT ?`,
+    )
+    .all(CAPTURE_RULE, now - 3_600_000, limit) as Array<{
+    repo: string;
+    prNumber: number;
+    issueId: string | null;
+  }>;
+}
+
+export function markCaptureSent(repo: string, prNumber: number, now: number): void {
+  initMergeCaptureTable();
+  getDb()
+    .prepare("UPDATE pr_merge_capture SET capture_sent_at = ? WHERE repo = ? AND pr_number = ?")
+    .run(now, repo, prNumber);
+}
+
+/** Marks a row whose pull request is gone: captured under the current rule, so it is never sent
+ *  again. `merged_at` stays because the reviewer scorecard reads it. */
+export function markCaptureGone(repo: string, prNumber: number): void {
+  initMergeCaptureTable();
+  getDb()
+    .prepare(
+      `UPDATE pr_merge_capture
+       SET capture_rule = ?, approval_ts = NULL, review_escape = 0
+       WHERE repo = ? AND pr_number = ?`,
+    )
+    .run(CAPTURE_RULE, repo, prNumber);
 }
 
 function queryApprovalTs(issueId: string): number | null {
@@ -127,7 +217,10 @@ export async function capturePrMerge(opts: {
     fetchImpl(`${base}/issues/${prNumber}/comments?per_page=100`, { headers }),
   ]);
 
-  if (!prRes.ok) throw new Error(`PR fetch failed: HTTP ${prRes.status}`);
+  if (!prRes.ok) {
+    if (prRes.status === 404 || prRes.status === 410) throw new MergeGoneError(prRes.status);
+    throw new Error(`PR fetch failed: HTTP ${prRes.status}`);
+  }
   if (!commitsRes.ok) throw new Error(`commits fetch failed: HTTP ${commitsRes.status}`);
   if (!reviewsRes.ok) throw new Error(`reviews fetch failed: HTTP ${reviewsRes.status}`);
   if (!prCommentsRes.ok) throw new Error(`PR comments fetch failed: HTTP ${prCommentsRes.status}`);
@@ -213,10 +306,22 @@ export async function capturePrMerge(opts: {
 
   getDb()
     .prepare(
-      `INSERT OR REPLACE INTO pr_merge_capture
+      `INSERT INTO pr_merge_capture
          (repo, pr_number, issue_id, merged_at, approval_ts, commits_runner, commits_bot, commits_human,
-          post_approval_lines, findings_json, review_escape, captured_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          post_approval_lines, findings_json, review_escape, captured_at, capture_rule)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo, pr_number) DO UPDATE SET
+         issue_id = excluded.issue_id,
+         merged_at = excluded.merged_at,
+         approval_ts = excluded.approval_ts,
+         commits_runner = excluded.commits_runner,
+         commits_bot = excluded.commits_bot,
+         commits_human = excluded.commits_human,
+         post_approval_lines = excluded.post_approval_lines,
+         findings_json = excluded.findings_json,
+         review_escape = excluded.review_escape,
+         captured_at = excluded.captured_at,
+         capture_rule = excluded.capture_rule`,
     )
     .run(
       repo,
@@ -231,5 +336,6 @@ export async function capturePrMerge(opts: {
       JSON.stringify(findings),
       reviewEscape,
       Date.now(),
+      CAPTURE_RULE,
     );
 }

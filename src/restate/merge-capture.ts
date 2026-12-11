@@ -4,7 +4,7 @@ import * as clients from "@restatedev/restate-sdk-clients";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
 import { getAppSlug, getInstallationToken } from "../github-app-auth.js";
-import { capturePrMerge } from "../merge-capture.js";
+import { capturePrMerge, markCaptureGone, MergeGoneError } from "../merge-capture.js";
 import { RESTATE_INGRESS_BASE_URL } from "./server.js";
 
 const MERGE_CAPTURE_TIMEOUT_MS = 5000;
@@ -12,7 +12,7 @@ const MERGE_CAPTURE_TIMEOUT_MS = 5000;
 const CAPTURE_MAX_RETRY_ATTEMPTS = 5;
 
 export interface MergeCaptureInput { issueId: string | null }
-export type MergeCaptureResult = "captured" | "failed";
+export type MergeCaptureResult = "captured" | "gone" | "failed";
 
 export interface MergeCaptureDeps {
   appId: string;
@@ -20,6 +20,7 @@ export interface MergeCaptureDeps {
   getInstallationToken: typeof getInstallationToken;
   getAppSlug: typeof getAppSlug;
   capturePrMerge: typeof capturePrMerge;
+  markCaptureGone: typeof markCaptureGone;
 }
 
 export function createMergeCapture(deps: MergeCaptureDeps) {
@@ -29,9 +30,13 @@ export function createMergeCapture(deps: MergeCaptureDeps) {
         const match = /^([^/]+)\/([^/#]+)#(\d+)$/.exec(ctx.key);
         if (!match) return "failed";
         const [, owner, repo, number] = match;
+        const repoFull = `${owner}/${repo}`;
+        const prNumber = Number(number);
+        let outcome: "captured" | "gone";
         try {
-          // The step returns nothing, so the token it reads never reaches the journal.
-          await ctx.run("capture merge", async () => {
+          // The step returns only its outcome, so the token it reads never reaches the journal.
+          // A gone pull request is caught inside the step so the retry policy does not retry it.
+          outcome = await ctx.run("capture merge", async () => {
             const token = await deps.getInstallationToken(deps.appId, deps.privateKey, owner!);
             let appBotLogin: string | undefined;
             try {
@@ -39,13 +44,19 @@ export function createMergeCapture(deps: MergeCaptureDeps) {
             } catch {
               // An unknown App identity only means runner commits are not bucketed separately.
             }
-            await deps.capturePrMerge({
-              repo: `${owner}/${repo}`,
-              prNumber: Number(number),
-              issueId: input.issueId ?? undefined,
-              token,
-              appBotLogin,
-            });
+            try {
+              await deps.capturePrMerge({
+                repo: repoFull,
+                prNumber,
+                issueId: input.issueId ?? undefined,
+                token,
+                appBotLogin,
+              });
+              return "captured";
+            } catch (err) {
+              if (err instanceof MergeGoneError) return "gone";
+              throw err;
+            }
           }, { maxRetryAttempts: CAPTURE_MAX_RETRY_ATTEMPTS });
         } catch (err) {
           // Only exhausted retries may abandon the capture. Runtime suspension and
@@ -53,6 +64,12 @@ export function createMergeCapture(deps: MergeCaptureDeps) {
           if (!(err instanceof restate.TerminalError) || err.code === 409) throw err;
           ctx.console.warn(`[merge-capture] ${ctx.key} failed`);
           return "failed";
+        }
+        if (outcome === "gone") {
+          await ctx.run("mark gone", async () => {
+            deps.markCaptureGone(repoFull, prNumber);
+          });
+          return "gone";
         }
         return "captured";
       }),
@@ -69,7 +86,12 @@ export function mergeCaptureClient() {
   };
 }
 
-export interface MergeCaptureJob { repo: string; prNumber: number; issueId: string; id: number }
+export interface MergeCaptureJob {
+  repo: string;
+  prNumber: number;
+  issueId: string | null;
+  sentAt: number;
+}
 
 export interface MergeCaptureSenderDeps {
   canStartWork: () => boolean;
@@ -77,16 +99,20 @@ export interface MergeCaptureSenderDeps {
 }
 
 /**
- * The poll-loop caller: one one-way send per reconciled merge. A merge processed twice sends
- * with the same idempotency key, so the capture still runs once. When Restate cannot start
- * work nothing is sent and the merge has no capture row (AII-2354 starts it from a stored row).
+ * The poll-loop caller: one one-way send per row selected by `mergesToCapture`. The idempotency
+ * key names the row and the tick's `sentAt`, so a repeated send for the same row in the same
+ * tick still runs the capture once. Returns `true` when the send was accepted and `false` when
+ * Restate cannot start work; a `false` leaves the row's marker unset for a later tick.
  */
 export function createMergeCaptureSender(deps: MergeCaptureSenderDeps) {
-  return async (job: MergeCaptureJob): Promise<void> => {
+  return async (job: MergeCaptureJob): Promise<boolean> => {
     if (!deps.canStartWork()) {
       console.warn("[merge-capture] Restate cannot start work; merge capture skipped");
-      return;
+      return false;
     }
-    await deps.send(`${job.repo}#${job.prNumber}`, { issueId: job.issueId }, { idempotencyKey: `merge-capture:${job.id}` });
+    await deps.send(`${job.repo}#${job.prNumber}`, { issueId: job.issueId }, {
+      idempotencyKey: `merge-capture:${job.repo}#${job.prNumber}:${job.sentAt}`,
+    });
+    return true;
   };
 }

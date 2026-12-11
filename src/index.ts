@@ -4,7 +4,7 @@ import { buildClaudeReviewRepairInput } from "./claude-review-start.js";
 import { createClaudeReviewRepair, claudeReviewRepairClient } from "./restate/claude-review-repair.js";
 import { createClaudeReviewStart, claudeReviewStartClient } from "./restate/claude-review-start.js";
 import { createMergeCapture, createMergeCaptureSender, mergeCaptureClient } from "./restate/merge-capture.js";
-import { capturePrMerge } from "./merge-capture.js";
+import { capturePrMerge, markCaptureGone } from "./merge-capture.js";
 import { handleKgPackageUpload } from "./kg-package-upload.js";
 import { DATA_ROOT as KG_PACKAGE_DATA_ROOT } from "./kg-refresh.js";
 import { resolveKgRefreshSource, setBootKgRefreshSource, kgRefreshRunRepo, getBootKgRefreshSource } from "./kg-refresh-source.js";
@@ -5724,7 +5724,7 @@ async function main(): Promise<void> {
     privateKey: config.githubAppPrivateKey, getInstallationToken,
     getPullRequest: getClaudeReviewPullRequest, postWorkflowDispatch });
   const mergeCapture = createMergeCapture({ appId: config.githubAppId,
-    privateKey: config.githubAppPrivateKey, getInstallationToken, getAppSlug, capturePrMerge });
+    privateKey: config.githubAppPrivateKey, getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone });
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
     startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
     registerRestateEndpoint,

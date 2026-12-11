@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import * as restate from "@restatedev/restate-sdk";
+import { MergeGoneError } from "../merge-capture.js";
 import {
   createMergeCapture,
   createMergeCaptureSender,
@@ -14,13 +15,14 @@ function handler(overrides: Partial<MergeCaptureDeps> = {}) {
   const getInstallationToken = vi.fn(async () => "token");
   const getAppSlug = vi.fn(async () => "my-app");
   const capturePrMerge = vi.fn(async () => {});
+  const markCaptureGone = vi.fn();
   const service = createMergeCapture({ appId: "app", privateKey: "key",
-    getInstallationToken, getAppSlug, capturePrMerge, ...overrides });
+    getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone, ...overrides });
   // The implementation handlers live beside the descriptor at runtime; the public type omits them.
   const capture = (service as unknown as {
     object: { capture: (ctx: never, input: MergeCaptureInput) => Promise<string> };
   }).object.capture;
-  return { capture, getInstallationToken, getAppSlug, capturePrMerge };
+  return { capture, getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone };
 }
 
 function context(objectKey = key) {
@@ -49,6 +51,15 @@ describe("MergeCapture handler", () => {
       token: "token",
       appBotLogin: "my-app[bot]",
     });
+  });
+
+  it("runs the mark gone step and returns gone when the pull request is gone", async () => {
+    const h = handler({ capturePrMerge: vi.fn(async () => { throw new MergeGoneError(404); }) });
+    const ctx = context();
+
+    expect(await h.capture(ctx as never, { issueId: "issue-1" })).toBe("gone");
+    expect(ctx.run.mock.calls.map((call) => call[0])).toEqual(["capture merge", "mark gone"]);
+    expect(h.markCaptureGone).toHaveBeenCalledExactlyOnceWith("org/repo", 42);
   });
 
   it("passes an absent issue id as undefined", async () => {
@@ -85,6 +96,7 @@ describe("MergeCapture handler", () => {
 
     expect(await h.capture(ctx as never, { issueId: "issue-1" })).toBe("failed");
     expect(ctx.console.warn).toHaveBeenCalledExactlyOnceWith(`[merge-capture] ${key} failed`);
+    expect(h.markCaptureGone).not.toHaveBeenCalled();
   });
 
   it("propagates a cancellation terminal error", async () => {
@@ -109,12 +121,14 @@ describe("MergeCapture handler", () => {
 });
 
 describe("createMergeCaptureSender", () => {
-  it("sends nothing and logs one warning when Restate cannot start work", async () => {
+  it("answers false, sends nothing, and logs one warning when Restate cannot start work", async () => {
     const send = vi.fn(async () => ({}));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const captureMerge = createMergeCaptureSender({ canStartWork: () => false, send });
-      await captureMerge({ repo: "o/r", prNumber: 7, issueId: "i1", id: 12 });
+      await expect(
+        captureMerge({ repo: "o/r", prNumber: 7, issueId: "i1", sentAt: 99 }),
+      ).resolves.toBe(false);
       expect(send).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledTimes(1);
     } finally {
@@ -122,12 +136,27 @@ describe("createMergeCaptureSender", () => {
     }
   });
 
-  it("sends the key, the input and the idempotency key when work may start", async () => {
+  it("answers true and sends the key, the input and the row's idempotency key when work may start", async () => {
     const send = vi.fn(async () => ({}));
     const captureMerge = createMergeCaptureSender({ canStartWork: () => true, send });
 
-    await captureMerge({ repo: "o/r", prNumber: 7, issueId: "i1", id: 12 });
+    await expect(
+      captureMerge({ repo: "o/r", prNumber: 7, issueId: "i1", sentAt: 99 }),
+    ).resolves.toBe(true);
 
-    expect(send).toHaveBeenCalledExactlyOnceWith("o/r#7", { issueId: "i1" }, { idempotencyKey: "merge-capture:12" });
+    expect(send).toHaveBeenCalledExactlyOnceWith("o/r#7", { issueId: "i1" }, {
+      idempotencyKey: "merge-capture:o/r#7:99",
+    });
+  });
+
+  it("passes a stored row with no issue id as null", async () => {
+    const send = vi.fn(async () => ({}));
+    const captureMerge = createMergeCaptureSender({ canStartWork: () => true, send });
+
+    await captureMerge({ repo: "o/r", prNumber: 7, issueId: null, sentAt: 99 });
+
+    expect(send).toHaveBeenCalledExactlyOnceWith("o/r#7", { issueId: null }, {
+      idempotencyKey: "merge-capture:o/r#7:99",
+    });
   });
 });

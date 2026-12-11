@@ -4,12 +4,29 @@ import { testDb } from "./helpers/test-db.js";
 let dedup: typeof import("../dedup.js");
 let recon: typeof import("../reconciliation.js");
 let links: typeof import("../pr-links.js");
+let capture: typeof import("../merge-capture.js");
 let mod: typeof import("../reconcile-merged.js");
 beforeEach(async () => {
-  ({ dedup, recon, mod, links } = (
-    await testDb({ modules: { dedup: () => import("../dedup.js"), links: () => import("../pr-links.js"), recon: () => import("../reconciliation.js"), mod: () => import("../reconcile-merged.js") } })
+  ({ dedup, recon, mod, links, capture } = (
+    await testDb({ modules: { dedup: () => import("../dedup.js"), links: () => import("../pr-links.js"), recon: () => import("../reconciliation.js"), capture: () => import("../merge-capture.js"), mod: () => import("../reconcile-merged.js") } })
   ).modules);
 });
+
+const NOW = 1_800_000_000_000;
+const noMapping = () => ({ scopeKey: "team-o", mapping: makeMapping({ owner: "o", repo: "r" }) });
+
+function captureRows(repo = "o/r") {
+  return dedup.getDb()
+    .prepare(
+      "SELECT pr_number, issue_id, capture_rule, capture_sent_at FROM pr_merge_capture WHERE repo = ? ORDER BY pr_number",
+    )
+    .all(repo) as Array<{
+    pr_number: number;
+    issue_id: string | null;
+    capture_rule: number | null;
+    capture_sent_at: number | null;
+  }>;
+}
 describe("runReconciliations", () => {
   it("calls markMerged for a promoted tombstone and marks the row dispatched", async () => {
     recon.recordReconciliationTombstone({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r" });
@@ -39,41 +56,136 @@ describe("runReconciliations", () => {
     expect(pending).toHaveLength(1);
     expect(pending[0]!.attempts).toBe(1);
   });
-  it("starts the merge capture after markMerged with the complete queued job", async () => {
+  it("records the merge and sends it on the same call", async () => {
     recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
-    const job = recon.getPendingReconciliations()[0]!;
     const order: string[] = [];
     const markMerged = vi.fn(async () => { order.push("markMerged"); });
-    const captureMerge = vi.fn(async () => { order.push("captureMerge"); });
+    const captureMerge = vi.fn(async () => { order.push("captureMerge"); return true; });
 
     await mod.runReconciliations({
       resolveProvider: async () => makeProvider({ markMerged }),
-      mappingForRepo: () => ({ scopeKey: "team-o", mapping: makeMapping({ owner: "o", repo: "r" }) }),
+      mappingForRepo: noMapping,
       captureMerge,
+      now: () => NOW,
     });
 
     expect(order).toEqual(["markMerged", "captureMerge"]);
-    expect(captureMerge).toHaveBeenCalledExactlyOnceWith({ repo: "o/r", prNumber: 5, issueId: "i1", id: job.id });
+    expect(captureMerge).toHaveBeenCalledExactlyOnceWith({ repo: "o/r", prNumber: 5, issueId: "i1", sentAt: NOW });
+    expect(captureRows()).toEqual([
+      { pr_number: 5, issue_id: "i1", capture_rule: null, capture_sent_at: NOW },
+    ]);
   });
 
-  it("logs a failed capture and leaves the row dispatched with no attempts", async () => {
+  it("records rows and sends nothing when no sender is injected", async () => {
     recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+
+    await mod.runReconciliations({
+      resolveProvider: async () => makeProvider({ markMerged: async () => {} }),
+      mappingForRepo: noMapping,
+    });
+
+    expect(captureRows()).toEqual([
+      { pr_number: 5, issue_id: "i1", capture_rule: null, capture_sent_at: null },
+    ]);
+  });
+
+  it("leaves the reconciliation dispatched with no attempts when recording the row throws", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    // A trigger makes recordMergeForCapture's INSERT fail while markMerged succeeds.
+    dedup.getDb().exec(`
+      CREATE TABLE pr_merge_capture (
+        repo TEXT NOT NULL, pr_number INTEGER NOT NULL, issue_id TEXT, captured_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, pr_number)
+      );
+      CREATE TRIGGER block_merge_capture BEFORE INSERT ON pr_merge_capture
+      BEGIN SELECT RAISE(ABORT, 'blocked'); END;
+    `);
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await mod.runReconciliations({
         resolveProvider: async () => makeProvider({ markMerged: async () => {} }),
-        mappingForRepo: () => ({ scopeKey: "team-o", mapping: makeMapping({ owner: "o", repo: "r" }) }),
-        captureMerge: async () => { throw new Error("network error"); },
+        mappingForRepo: noMapping,
       });
       expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("[merge-capture]"), expect.any(Error));
     } finally {
       consoleSpy.mockRestore();
     }
-    // A failed capture is not a failed reconciliation: the row stays dispatched, not pending or failed.
     const row = dedup.getDb()
       .prepare("SELECT status, attempts FROM reconciliation_queue WHERE repo = ? AND pr_number = ?")
       .get("o/r", 5) as { status: string; attempts: number };
     expect(row).toEqual({ status: "dispatched", attempts: 0 });
+  });
+
+  it("drains stored rows even when no reconciliation is pending", async () => {
+    capture.recordMergeForCapture({ repo: "o/r", prNumber: 9, issueId: "i9" });
+    const captureMerge = vi.fn(async () => true);
+
+    await mod.runReconciliations({
+      resolveProvider: vi.fn(),
+      mappingForRepo: vi.fn(),
+      captureMerge,
+      now: () => NOW,
+    });
+
+    expect(captureMerge).toHaveBeenCalledExactlyOnceWith({ repo: "o/r", prNumber: 9, issueId: "i9", sentAt: NOW });
+    expect(captureRows()).toEqual([
+      { pr_number: 9, issue_id: "i9", capture_rule: null, capture_sent_at: NOW },
+    ]);
+  });
+
+  it("sends at most five rows per call and marks only the accepted sends", async () => {
+    for (let prNumber = 1; prNumber <= 6; prNumber++) {
+      capture.recordMergeForCapture({ repo: "o/r", prNumber, issueId: `i${prNumber}` });
+    }
+    const captureMerge = vi.fn(async () => true);
+
+    await mod.runReconciliations({
+      resolveProvider: vi.fn(),
+      mappingForRepo: vi.fn(),
+      captureMerge,
+      now: () => NOW,
+    });
+
+    expect(captureMerge).toHaveBeenCalledTimes(5);
+    expect(captureRows().filter((row) => row.capture_sent_at === NOW)).toHaveLength(5);
+    expect(captureRows().filter((row) => row.capture_sent_at === null)).toHaveLength(1);
+  });
+
+  it("stops draining when a send is refused and leaves its marker unset", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    recon.enqueueReconciliation({ issueId: "i2", issueIdentifier: "ENG-2", prNumber: 6, repo: "o/r", mergeCommitSha: "sha2" });
+    const captureMerge = vi.fn(async () => false);
+
+    await mod.runReconciliations({
+      resolveProvider: async () => makeProvider({ markMerged: async () => {} }),
+      mappingForRepo: noMapping,
+      captureMerge,
+      now: () => NOW,
+    });
+
+    expect(captureMerge).toHaveBeenCalledTimes(1);
+    expect(captureRows()).toHaveLength(2);
+    expect(captureRows().every((row) => row.capture_sent_at === null)).toBe(true);
+  });
+
+  it("stops draining and marks nothing when a send throws", async () => {
+    recon.enqueueReconciliation({ issueId: "i1", issueIdentifier: "ENG-1", prNumber: 5, repo: "o/r", mergeCommitSha: "sha" });
+    recon.enqueueReconciliation({ issueId: "i2", issueIdentifier: "ENG-2", prNumber: 6, repo: "o/r", mergeCommitSha: "sha2" });
+    const captureMerge = vi.fn(async () => { throw new Error("network error"); });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await mod.runReconciliations({
+        resolveProvider: async () => makeProvider({ markMerged: async () => {} }),
+        mappingForRepo: noMapping,
+        captureMerge,
+        now: () => NOW,
+      });
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("[merge-capture]"), expect.any(Error));
+    } finally {
+      consoleSpy.mockRestore();
+    }
+    expect(captureMerge).toHaveBeenCalledTimes(1);
+    expect(captureRows().every((row) => row.capture_sent_at === null)).toBe(true);
   });
 
   it("marks the row failed after MAX_RECONCILIATION_ATTEMPTS failures and stops processing it", async () => {
