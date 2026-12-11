@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as clients from "@restatedev/restate-sdk-clients";
+import { MergeGoneError } from "../../merge-capture.js";
 import {
   createMergeCapture,
   type MergeCaptureDefinition,
@@ -25,14 +26,16 @@ describe("MergeCapture durable ownership", () => {
   const token = vi.fn();
   const slug = vi.fn();
   const capture = vi.fn();
+  const markGone = vi.fn();
   beforeEach(() => {
     token.mockReset().mockResolvedValue(SECRET);
     slug.mockReset().mockResolvedValue("my-app");
     capture.mockReset().mockResolvedValue(undefined);
+    markGone.mockReset();
   });
   beforeAll(async () => {
     environments = await startVariants([createMergeCapture({ appId: "app", privateKey: SECRET,
-      getInstallationToken: token, getAppSlug: slug, capturePrMerge: capture })]);
+      getInstallationToken: token, getAppSlug: slug, capturePrMerge: capture, markCaptureGone: markGone })]);
   }, 60_000);
   afterAll(async () => { await stopAll(environments); });
 
@@ -69,11 +72,21 @@ describe("MergeCapture durable ownership", () => {
       });
     });
 
+    it("marks a gone pull request and answers gone after one capture", async () => {
+      capture.mockRejectedValue(new MergeGoneError(404));
+      const objectKey = key();
+
+      expect(await captureOne(objectKey)).toBe("gone");
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(markGone).toHaveBeenCalledExactlyOnceWith(objectKey.split("#")[0], 42);
+    });
+
     it("fails after exactly five attempts when the capture always throws", async () => {
       capture.mockRejectedValue(new Error("capture unavailable"));
 
       expect(await captureOne(key())).toBe("failed");
       expect(capture).toHaveBeenCalledTimes(5);
+      expect(markGone).not.toHaveBeenCalled();
     });
 
     it("deduplicates two sends that share an idempotency key", async () => {

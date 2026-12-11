@@ -7,6 +7,7 @@ import {
   updateReconciliationStatus,
 } from "./reconciliation.js";
 import { findLinkByPr } from "./pr-links.js";
+import { markCaptureSent, mergesToCapture, recordMergeForCapture } from "./merge-capture.js";
 
 export function resolvePrMapping(mappings: Record<string, RepoMapping>, repo: string, prNumber: number):
   { scopeKey: string; mapping: RepoMapping } | undefined {
@@ -23,8 +24,16 @@ export interface ReconcileDeps {
    *  markMerged needs the authoritative scopeKey (Jira picks its mapping by it). */
   mappingForRepo: (repo: string, prNumber: number) => { scopeKey: string; mapping: RepoMapping } | undefined;
   resolveProvider: (mapping: RepoMapping) => Promise<TicketingProvider>;
-  /** When provided, the merge capture is started after each successful markMerged. */
-  captureMerge?: (job: { repo: string; prNumber: number; issueId: string; id: number }) => Promise<void>;
+  /** Starts one stored capture. Returns whether the send was accepted; absent means rows are
+   *  recorded and nothing is sent. */
+  captureMerge?: (job: {
+    repo: string;
+    prNumber: number;
+    issueId: string | null;
+    sentAt: number;
+  }) => Promise<boolean>;
+  /** The clock for a tick, so tests can pass `now` without waiting. Defaults to `Date.now`. */
+  now?: () => number;
 }
 
 /**
@@ -36,8 +45,7 @@ export interface ReconcileDeps {
  */
 export async function runReconciliations(deps: ReconcileDeps): Promise<void> {
   const pending = getPendingReconciliations();
-  if (pending.length === 0) return;
-  console.log(`[reconcile] Processing ${pending.length} pending reconciliation(s)`);
+  if (pending.length > 0) console.log(`[reconcile] Processing ${pending.length} pending reconciliation(s)`);
   for (const job of pending) {
     try {
       const resolved = deps.mappingForRepo(job.repo, job.prNumber);
@@ -51,20 +59,19 @@ export async function runReconciliations(deps: ReconcileDeps): Promise<void> {
       updateReconciliationStatus(job.id, "dispatched");
       console.log(`[reconcile] Marked ${job.issueIdentifier ?? job.issueId} Done (PR #${job.prNumber} in ${job.repo})`);
 
-      if (deps.captureMerge) {
-        try {
-          await deps.captureMerge({
-            repo: job.repo,
-            prNumber: job.prNumber,
-            issueId: job.issueId,
-            id: job.id,
-          });
-        } catch (err) {
-          console.error(
-            `[merge-capture] Failed to capture merge for ${job.repo}#${job.prNumber}:`,
-            err,
-          );
-        }
+      // A recording failure must not become a failed reconciliation: markMerged already
+      // succeeded, so the row stays dispatched and only the capture is lost.
+      try {
+        recordMergeForCapture({
+          repo: job.repo,
+          prNumber: job.prNumber,
+          issueId: job.issueId,
+        });
+      } catch (err) {
+        console.error(
+          `[merge-capture] Failed to record merge for ${job.repo}#${job.prNumber}:`,
+          err,
+        );
       }
     } catch (err) {
       const { attempts, failed } = recordReconciliationFailure(job.id);
@@ -79,6 +86,21 @@ export async function runReconciliations(deps: ReconcileDeps): Promise<void> {
           err,
         );
       }
+    }
+  }
+
+  // The poll tick is also the capture's clock: on every call, send the oldest rows that are
+  // not captured under the current rule. A refused send or a throw stops this tick's drain;
+  // the row keeps its marker and a later tick tries again.
+  if (deps.captureMerge) {
+    const now = deps.now ? deps.now() : Date.now();
+    try {
+      for (const row of mergesToCapture(5, now)) {
+        if (!(await deps.captureMerge({ ...row, sentAt: now }))) break;
+        markCaptureSent(row.repo, row.prNumber, now);
+      }
+    } catch (err) {
+      console.error("[merge-capture] Failed to send merge captures:", err);
     }
   }
 }
