@@ -575,6 +575,7 @@ export interface ImplRunConfigInput {
   retryPolicy: RetryPolicy;
   /** Already-resolved snapshot, validated and copied as-is; the builder never resolves settings. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
 }
 
 /**
@@ -598,6 +599,7 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
     groupingParent,
     retryPolicy,
     agentConfig,
+    repoPromptFiles: input.repoPromptFiles,
   });
 }
 
@@ -621,6 +623,7 @@ export interface RunConfigBuildInput {
   reviewFix?: ReviewFixMetadataV1;
   /** Already-resolved snapshot, validated and copied as-is; the builder never resolves settings. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
   /** Private run credentials (AII-983). Only the GitHub Actions envelope sets this, with private
    *  transport; encode the result with `encodeTrustedRunConfig`, since `encodeRunConfig` drops it. */
   credentials?: RunCredentialsV1;
@@ -676,6 +679,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
       : {}),
     ...(input.reviewFix ? { reviewFix: input.reviewFix } : {}),
     ...(input.agentConfig !== undefined ? { agentConfig: validateResolvedAgentSnapshot(input.agentConfig) } : {}),
+    ...(input.repoPromptFiles === "ignore" ? { repoPromptFiles: "ignore" as const } : {}),
   };
 }
 
