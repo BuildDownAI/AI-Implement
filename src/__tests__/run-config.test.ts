@@ -1105,6 +1105,77 @@ describe("modelFallbacks", () => {
 });
 
 
+describe("modelSettings", () => {
+  const settings = {
+    "openai/gpt-5": { body: { temperature: 0.2, reasoning: { effort: "high" } }, contextTokens: 400_000 },
+    "deepseek/deepseek-v4.1-flash-1017": { contextTokens: 1_000_000 },
+  };
+
+  it("is held by both builders", () => {
+    const input = { issue: full.issue, mapping: makeMapping(), baseBranch: "testing", retryPolicy: DEFAULT_RETRY_POLICY, modelSettings: settings };
+    expect(buildImplRunConfig(input).modelSettings).toEqual(settings);
+    expect(buildRunConfig({ ...input, runnerPhase: "implementation" }).modelSettings).toEqual(settings);
+  });
+
+  it("keeps a valid map through public and trusted encode/decode and diagnostic projection", () => {
+    const input = { issue: full.issue, mapping: makeMapping(), baseBranch: "testing", retryPolicy: DEFAULT_RETRY_POLICY, modelSettings: settings };
+    for (const built of [buildImplRunConfig(input), buildRunConfig({ ...input, runnerPhase: "implementation" })]) {
+      expect(decodeRunConfig(encodeRunConfig(built)).modelSettings).toEqual(settings);
+      expect(decodeTrustedRunConfig(encodeTrustedRunConfig(built)).modelSettings).toEqual(settings);
+      expect(diagnosticProjection(built).modelSettings).toEqual(settings);
+    }
+  });
+
+  it("stays absent when undefined", () => {
+    const built = buildRunConfig({ issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null });
+    expect("modelSettings" in built).toBe(false);
+    expect("modelSettings" in decodeRunConfig(encodeRunConfig(built))).toBe(false);
+  });
+
+  it("omits an empty map from the encoded JSON and after decode", () => {
+    // The builder passes a supplied map through unchecked, so encode is what removes `{}`.
+    const built = buildRunConfig({
+      issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: {},
+    });
+    const encodedJson = JSON.parse(Buffer.from(encodeRunConfig(built), "base64").toString());
+    expect(encodedJson).not.toHaveProperty("modelSettings");
+    expect(decodeRunConfig(encodeRunConfig(built))).not.toHaveProperty("modelSettings");
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: {} })).toString("base64");
+    expect(decodeRunConfig(raw)).not.toHaveProperty("modelSettings");
+  });
+
+  // A bad value must fail closed on every path through pickKnownKeys, including a map
+  // attached to an already-built config and a raw decoder input (so encoder rejection
+  // cannot hide a missing decode check). Construct decoder inputs directly.
+  const badValues: Array<[string, unknown]> = [
+    ["contextTokens zero", { m: { contextTokens: 0 } }],
+    ["wrong map type", null],
+    ["unknown entry key", { m: { contextTokens: 10, cache: true } }],
+    ["body not an object", { m: { body: "temperature=0" } }],
+  ];
+
+  it.each(badValues)("throws on a bad value (%s) from both encoders", (_label, bad) => {
+    const built = buildRunConfig({
+      issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: settings,
+    });
+    const raw = { ...built, modelSettings: bad } as RunConfigV1;
+    expect(() => encodeRunConfig(raw)).toThrow(/modelSettings/);
+    expect(() => encodeTrustedRunConfig(raw)).toThrow(/modelSettings/);
+  });
+
+  it.each(badValues)("throws on a bad value (%s) from both decoders and diagnostics", (_label, bad) => {
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: bad })).toString("base64");
+    expect(() => decodeRunConfig(raw)).toThrow(/modelSettings/);
+    expect(() => decodeTrustedRunConfig(raw)).toThrow(/modelSettings/);
+    expect(() => diagnosticProjection({ ...full, modelSettings: bad } as RunConfigV1)).toThrow(/modelSettings/);
+  });
+
+  it("keeps no-modelSettings envelopes byte-for-byte unchanged", () => {
+    const input = { issue: full.issue, mapping: makeMapping(), retryPolicy: null, runnerPhase: "planning" as const };
+    expect(encodeRunConfig(buildRunConfig({ ...input, modelSettings: undefined }))).toBe(encodeRunConfig(buildRunConfig(input)));
+  });
+});
+
 describe("accountFallbacks", () => {
   const entry = { accountProfileId: "B", profileRevision: 2, agent: "codex" as const, provider: "openai" as const, authMode: "openai-api-key" as const, model: "model-b" };
   const accountFallbacks = { implementation: [entry, { ...entry, accountProfileId: "C", profileRevision: 3, model: "model-c" }] };
