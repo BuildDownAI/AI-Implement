@@ -496,6 +496,22 @@ export function sanitizeOpenRouterGenerations(value: unknown): { valid: OpenRout
   return { valid, dropped };
 }
 
+/** Bounded, ids-only result projection; duplicates do not consume the limit or count as drops. */
+export function sanitizeTimedOutInvocations(value: unknown): { valid: string[]; dropped: number } {
+  if (!Array.isArray(value)) return { valid: [], dropped: value === undefined || value === null ? 0 : 1 };
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const entry of value) {
+    if (!attrId(entry)) { dropped++; continue; }
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    if (valid.length >= 200) { dropped++; continue; }
+    valid.push(entry);
+  }
+  return { valid, dropped };
+}
+
 const COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**

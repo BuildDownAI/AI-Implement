@@ -910,3 +910,12 @@ describe("published value limits are enforced where the record is served (AII-15
     }
   });
 });
+
+
+it("resets the run-scoped timeout invocation collector", async () => {
+  const accounting = await import("../pipeline/job-accounting.js");
+  accounting.recordTimedOutInvocation("inv-timeout");
+  expect(accounting.collectedTimedOutInvocations()).toEqual(["inv-timeout"]);
+  accounting.resetJobAccounting();
+  expect(accounting.collectedTimedOutInvocations()).toEqual([]);
+});

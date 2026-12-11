@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { aggregateUsage, normalizeInvocation, summarizeInvocations, toRecordedUsage } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
-import { sanitizeOpenRouterGenerations, INVOCATION_RECORDS_MAX, type InvocationAttributionV1, type RunTelemetry } from "../pipeline/types.js";
+import { sanitizeTimedOutInvocations, sanitizeOpenRouterGenerations, INVOCATION_RECORDS_MAX, type InvocationAttributionV1, type RunTelemetry } from "../pipeline/types.js";
 
 const mk = (stage: string, agent: "claude" | "codex", provider: "anthropic" | "openai", authMode: string) => ({
   sel: { agent, provider, model: `m-${stage}`, accountProfileId: `p-${stage}`, invocationTimeoutMs: 60_000 },
@@ -423,7 +423,7 @@ describe("recorded usage", () => {
     expect(rows()).toEqual(before);
   });
 
-  it("upgrades an incrementally stored invocation to timed_out without duplicating or replacing its usage", async () => {
+  it.each([false, true])("upgrades an incrementally stored invocation to timed_out without duplicating or replacing its usage (list=%s)", async (byList) => {
     const { testDb } = await import("./helpers/test-db.js");
     const { modules: { usage, dedup } } = await testDb({ modules: {
       usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
@@ -454,9 +454,9 @@ describe("recorded usage", () => {
     const final = usage.toRecordedUsage({
       attribution: { ...attribution, usage: null },
       invocations: [{ attribution: { ...attribution, usage: null }, cacheReadTokens: 7, attempts: 2 }],
-      failureCode: "INVOCATION_TIMEOUT",
+      ...(byList ? { timedOutInvocations: [attribution.invocationId] } : { failureCode: "INVOCATION_TIMEOUT" }),
     });
-    expect(final).toMatchObject({ listWhole: true, timedOut: true });
+    expect(final).toMatchObject({ listWhole: true, timedOut: !byList });
     expect(usage.recordUsage(dispatchId, final)).toBe(0);
 
     const rows = db.prepare("SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY rowid")
@@ -764,4 +764,44 @@ describe("recorded usage", () => {
     warn.mockRestore();
   });
 
+});
+
+
+describe("timeout id result projection", () => {
+  it.each([undefined, null, {}, "secret", [null, "sk-syntheticsecret", "bad id"]].map(value => [value]))("drops malformed input by count: %j", value => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const dropped = value == null ? 0 : Array.isArray(value) ? 3 : 1;
+      expect(sanitizeTimedOutInvocations(value)).toEqual({ valid: [], dropped });
+      expect(toRecordedUsage({ timedOutInvocations: value })).not.toHaveProperty("timedOutInvocations");
+      expect(warn.mock.calls).toEqual(dropped ? [[`[runner-callback] Dropped ${dropped} invalid timed-out invocation id(s)`]] : []);
+    } finally { warn.mockRestore(); }
+  });
+  it("deduplicates before the 200 unique id cap, counting only invalid and overflow entries", () => {
+    const ids = Array.from({ length: 200 }, (_, i) => `inv-${i}`);
+    expect(sanitizeTimedOutInvocations([ids[0], ...ids, ids[0], "inv-overflow", "inv-overflow", null])).toEqual({ valid: ids, dropped: 2 });
+    expect(JSON.parse(JSON.stringify(toRecordedUsage({ timedOutInvocations: ids })))).toMatchObject({ timedOutInvocations: ids });
+  });
+  it.each([[true, false], [false, false], [true, true], [false, true]])("stores only the listed call as timed_out in an approved result (snapshot=%s, legacy=%s)", async (configured, legacy) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup, log } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"), log: () => import("../log.js"),
+    } });
+    const db = dedup.getDb();
+    log.appendLog({ dispatchId: "approved-timeout", issueId: "issue", phase: "implementation" });
+    if (configured) db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, 'ENG', ?, ?, ?, 1)`).run(snap.snapshotId, "approved-timeout",
+      JSON.stringify({ stages: snap.stages, profiles: snap.profiles }), JSON.stringify(snap.sources), JSON.stringify(snap.configRevisions));
+    const input = usage.toRecordedUsage({
+      ...(legacy ? { attribution: claim("implementation", { outcome: "error" }) } : {}),
+      invocations: [
+      { attribution: claim("implementation", { outcome: "error" }) }, { attribution: claim("review") },
+    ], timedOutInvocations: ["inv-implementation", "unmatched-id"] });
+    expect(input.timedOut).toBe(false);
+    expect(usage.recordUsage("approved-timeout", input)).toBe(0);
+    expect(db.prepare("SELECT invocation_id, status FROM model_invocation_attribution ORDER BY invocation_id").all()).toEqual([
+      { invocation_id: "inv-implementation", status: "timed_out" }, { invocation_id: "inv-review", status: "succeeded" },
+    ]);
+  });
 });
