@@ -599,3 +599,34 @@ describe("sources document seed", () => {
     expect(warn).toHaveBeenCalledTimes(kind === "invalid" ? 1 : 0);
   });
 });
+
+describe("OpenRouter providers", () => {
+  it("round-trips and deletes the row when cleared", () => {
+    const value = { "moonshotai/kimi-k3.1-pro": ["relace/fp4", "wafer/us"] };
+    settings.setOpenRouterProviders(value);
+    expect(settings.getOpenRouterProviders()).toEqual(value);
+    settings.setOpenRouterProviders({});
+    expect(settings.getOpenRouterProviders()).toEqual({});
+    expect(dedup.getDb().prepare("SELECT * FROM settings WHERE key = 'openrouter_providers'").get()).toBeUndefined();
+  });
+  it("returns an absent row silently", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    warn.mockClear();
+    expect(settings.getOpenRouterProviders()).toEqual({});
+    expect(warn).not.toHaveBeenCalled();
+  });
+  it.each(["{bad", '{"model":[]}', 'null'])("warns once for an unreadable or invalid row: %s", value => {
+    dedup.getDb().prepare("INSERT INTO settings (key, value) VALUES ('openrouter_providers', ?)").run(value);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    warn.mockClear();
+    expect(settings.getOpenRouterProviders()).toEqual({});
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+  it("warns once on database errors", async () => {
+    const unavailable = await settingsWithoutTable();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    warn.mockClear();
+    expect(unavailable.getOpenRouterProviders()).toEqual({});
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});

@@ -391,7 +391,10 @@ describe("models page stage defaults", () => {
     expect(Array.from(document.querySelectorAll<HTMLButtonElement>('[data-account-action]')).every(button => button.disabled)).toBe(true);
     w.saveStageDefaults();
     await tick();
-    expect(stub.calls.some((c) => c.method !== "GET")).toBe(false);
+    // Read tools use POST at the admin door; all other mutations remain forbidden.
+    expect(stub.calls.filter((c) => c.method !== "GET")).toEqual([
+      { url: "/api/tools/get_openrouter_providers", method: "POST", body: { args: {} } },
+    ]);
   });
 });
 
