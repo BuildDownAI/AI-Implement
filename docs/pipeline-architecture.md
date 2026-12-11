@@ -463,3 +463,31 @@ Review-fix tasks keep all open findings carried by their instruction in scope,
 even when the same task appears in the issue description. Initial runs and bare
 `/ai-implement` comments keep the existing prompt. Post-push and hosted external
 reviews do not use this scope override.
+
+## What a harness returns for each model call
+
+A harness returns `requestUsage` in telemetry: one row per model request, in order,
+`[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]`. Input includes
+cached tokens, as `tokensIn` does. Absent or null means the harness supplied no rows.
+An adapter also joins rows from its own retry attempts; an attempt with token sums
+but no rows makes the combined list unavailable. A caller with a custom executor
+gives no rows.
+
+With `callDetails: true`, the runner records kind, turns, rounded duration and the
+rows in the call record's `details`, then removes rows from returned or thrown
+telemetry so step outputs do not retain them. Turns comes from Claude Code only;
+the request count is the number of rows, not turns.
+
+The runner accepts at most 2,000 rows per call and 20,000 recorded rows per run.
+Input and output totals must exist and match the corresponding column sums;
+cache read and write totals must match when available. A rejected list becomes
+null and produces one diagnostic with its reason, count, column sums and call
+sums. Missing lists become null without a diagnostic.
+
+| Harness path | Source of the rows |
+| -- | -- |
+| Codex `exec` | `token_usage_record` lines of the Codex session file |
+| Codex app-server | `tokenUsage.last` of each `thread/tokenUsage/updated` event |
+| Claude Code | `message_start` and `message_delta` stream events of each request |
+
+These sources are the adapter contract; the harness adapters currently supply no rows.

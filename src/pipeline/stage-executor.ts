@@ -13,10 +13,11 @@ import { CodexExecutor, CodexRecoveryRequiredError, type CodexExecutorOptions } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { recordInvocation, recordTimedOutInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
+import { collectedInvocations, recordInvocation, recordTimedOutInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
 import { createCodexPlanningDriver, createCodexReviewDriver } from "./codex-planning-adapter.js";
 import {
   sanitizeAttribution,
+  attrId,
   type InvocationAttributionV1,
   type InvokeParams,
   type LLMExecutor,
@@ -91,6 +92,7 @@ export class AgentRecoveryRequiredError extends Error {
 type ClaudeLike = { invoke(params: InvokeParams, options?: ClaudeInvokeOptions): Promise<LLMResult> };
 
 export interface StageExecutorOptions {
+  callDetails?: boolean;
   /** Meter startup seam; a rejection falls back to the fixed OpenRouter endpoint. */
   startMeter?: (options?: StartOpenRouterMeterOptions) => Promise<OpenRouterMeter>;
   accountFallbacks?: AccountFallbacks;
@@ -360,9 +362,9 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         const telemetry = result.telemetry;
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
-        recordInvocationOf(attribution, telemetry, result.attempts, result.failure);
+        recordInvocationOf(attribution, telemetry, result.attempts, result.failure, options.callDetails, params);
         recordGenerationsOf(invocationId, calls);
-        return withAttribution(telemetry === result.telemetry ? result : { ...result, telemetry }, attribution);
+        return withAttribution(stripResultRows(result), attribution);
       } catch (err) {
         // A Codex executor that holds (child not terminated, auth sync or checkpoint uncertain) holds the
         // profile for every stage; the error itself propagates unchanged.
@@ -392,7 +394,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
-          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts, (err as { failure?: FailureRecord } | null)?.failure);
+          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts, (err as { failure?: FailureRecord } | null)?.failure, options.callDetails, params);
+          if (carried) Object.assign(err, { telemetry: stripRows(carried) });
           recordGenerationsOf(invocationId, calls);
         }
         throw err;
@@ -404,6 +407,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
 }
 
 export interface LegacyRecordingOptions {
+  callDetails?: boolean;
   /**
    * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
    * Forwarded to the legacy executor when the call supplies no non-empty `model`, so the subprocess runs
@@ -455,11 +459,12 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
       const recorded = sanitizeAttribution(attribution) ?? attribution;
       try {
         const result = await legacy.invoke(forwarded);
-        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts, result.failure);
-        return result;
+        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts, result.failure, options.callDetails, params);
+        return stripResultRows(result);
       } catch (err) {
         const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
-        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts, (err as { failure?: FailureRecord } | null)?.failure);
+        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts, (err as { failure?: FailureRecord } | null)?.failure, options.callDetails, params);
+        if (carried) Object.assign(err as object, { telemetry: stripRows(carried) });
         throw err;
       }
     },
@@ -472,15 +477,49 @@ function legacyStage(value: unknown): StageName {
 }
 
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */
-function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined, failure?: FailureRecord): void {
+function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined, failure?: FailureRecord, callDetails?: boolean, params?: InvokeParams): void {
   if (failure?.code === "INVOCATION_TIMEOUT") recordTimedOutInvocation(attribution.invocationId);
   const count = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
   recordInvocation({
     attribution,
+    ...(callDetails ? { details: {
+      kind: attrId(params?.callKind) ? params.callKind : null,
+      turns: Number.isSafeInteger(telemetry?.numTurns) && telemetry!.numTurns! >= 0 ? telemetry!.numTurns : null,
+      durationMs: count(telemetry?.durationMs) === null ? null : Math.round(telemetry!.durationMs!),
+      requestUsage: checkedRows(telemetry),
+    } } : {}),
     cacheReadTokens: count(telemetry?.cacheReadTokens),
     cacheCreationTokens: count(telemetry?.cacheCreationTokens),
     attempts: Number.isSafeInteger(attempts) && (attempts as number) >= 1 ? (attempts as number) : 1,
   });
+}
+
+function stripRows(telemetry: RunTelemetry): RunTelemetry {
+  if (!("requestUsage" in telemetry)) return telemetry;
+  const { requestUsage: _rows, ...rest } = telemetry;
+  return rest;
+}
+
+function stripResultRows(result: LLMResult): LLMResult {
+  return result.telemetry && "requestUsage" in result.telemetry
+    ? { ...result, telemetry: stripRows(result.telemetry) } : result;
+}
+
+function checkedRows(telemetry: RunTelemetry | undefined): Exclude<RunTelemetry["requestUsage"], undefined> {
+  const rows = telemetry?.requestUsage;
+  if (rows == null) return null;
+  const sums = rows.reduce<number[]>((acc, row) => acc.map((v, i) => v + row[i]!), [0, 0, 0, 0]);
+  const call = [telemetry!.tokensIn, telemetry!.cacheReadTokens ?? null, telemetry!.cacheCreationTokens ?? null, telemetry!.tokensOut];
+  const previous = collectedInvocations().reduce((n, r) => n + (r.details?.requestUsage?.length ?? 0), 0);
+  const reason = rows.length > 2000 ? "call_row_limit"
+    : previous + rows.length > 20000 ? "run_row_limit"
+    : call[0] == null || call[3] == null ? "missing_token_sums"
+    : sums.some((v, i) => call[i] != null && v !== call[i]) ? "token_sum_mismatch" : null;
+  if (reason) {
+    console.warn(`[runner] requestUsage rejected ${JSON.stringify({ reason, rowCount: rows.length, columnSums: sums, callSums: call })}`);
+    return null;
+  }
+  return rows;
 }
 
 /**
