@@ -395,3 +395,32 @@ describe("getModelAuthRuntime", () => {
     expect(mod.getModelAuthRuntime(CONFIG)).not.toBe(a);
   });
 });
+
+describe("readModelSettings composition (AII-2338)", () => {
+  it("has no reader unless one is given", () => {
+    expect(runtime().readModelSettings).toBeUndefined();
+  });
+
+  it("preserves an injected reader", () => {
+    const reader = async () => ({});
+    expect(mod.createModelAuthRuntime({
+      config: CONFIG, env: { RUNNER_TOKEN_SECRET: SECRET }, readModelSettings: reader,
+    }).readModelSettings).toBe(reader);
+  });
+
+  it("binds a freshly reset singleton to the ModelSettings client", async () => {
+    const reader = vi.fn(async () => ({}));
+    vi.doMock("../restate/model-settings.js", async (original) => ({
+      ...await original<typeof import("../restate/model-settings.js")>(),
+      readModelSettings: reader,
+    }));
+    try {
+      vi.resetModules();
+      const fresh = await import("../model-auth-runtime.js");
+      fresh.__resetModelAuthRuntimeForTests();
+      expect(fresh.getModelAuthRuntime(CONFIG).readModelSettings).toBe(reader);
+    } finally {
+      vi.doUnmock("../restate/model-settings.js");
+    }
+  });
+});

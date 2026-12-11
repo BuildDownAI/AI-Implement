@@ -23,6 +23,7 @@ import {
 } from "./agent-run-preparation.js";
 import type { ExecutionBackend } from "./runner-mode.js";
 import { parseExecutionPolicy, parseModelAuthContext, type ModelAuthGrantBootstrapV1, type SafeGrantMetadata } from "./model-auth-contract.js";
+import { checkModelSettings, type ModelSettings } from "./model-settings.js";
 import type { ModelAuthRuntime } from "./model-auth-runtime.js";
 import { copyAccountFallbacks, type AccountFallbacks, copyModelFallbacks, type ResolvedAgentSnapshotV1, type RunCredentialsV1 } from "./run-config.js";
 
@@ -55,6 +56,7 @@ export type ManagedDispatchDecision =
       readonly snapshot: ResolvedAgentSnapshotV1;
       readonly accountFallbacks?: AccountFallbacks;
       readonly fallbackModels: Partial<Record<StageName, string>>;
+      readonly modelSettings?: ModelSettings;
       readonly grant: SafeGrantMetadata;
       readonly takeBootstrap: () => ModelAuthGrantBootstrapV1 | undefined;
     }
@@ -100,6 +102,7 @@ export async function prepareManagedDispatch(
 
   const repository = `${req.owner}/${req.repo}`;
   let result;
+  let modelSettings: ModelSettings | undefined;
   try {
     let abTests;
     // A frozen dispatch needs no new assignment, including while the assignment service is unavailable.
@@ -122,6 +125,13 @@ export async function prepareManagedDispatch(
           }
         }
       }
+    }
+    // Read and check the settings before `prepareAgentRun` stores the snapshot and mints the grant: a read that
+    // fails after it would leave a grant nothing releases. A failed read or bad answer holds the launch (fail closed).
+    if (runtime.readModelSettings) {
+      const checked = checkModelSettings(await runtime.readModelSettings());
+      if (!checked.ok) throw new Error("invalid model settings");
+      modelSettings = checked.value;
     }
     result = await prepareAgentRun(
       {
@@ -156,6 +166,7 @@ export async function prepareManagedDispatch(
         backend: req.backend,
         snapshot: result.snapshot,
         fallbackModels: result.fallbackModels,
+        ...(modelSettings !== undefined ? { modelSettings } : {}),
         ...(result.accountFallbacks ? { accountFallbacks: result.accountFallbacks } : {}),
         grant: result.grant,
         takeBootstrap: result.takeBootstrap,
@@ -269,16 +280,25 @@ export function ghaLaunchOutcome(result: { success: boolean; outcome?: string })
 /** Keep the snapshot and its companion model ids together on every managed transport. */
 export function managedRunConfigFields(
   decision:
-    | { kind: "launch"; snapshot: ResolvedAgentSnapshotV1; accountFallbacks?: AccountFallbacks; fallbackModels?: Partial<Record<StageName, string>> }
+    | { kind: "launch"; snapshot: ResolvedAgentSnapshotV1; accountFallbacks?: AccountFallbacks; fallbackModels?: Partial<Record<StageName, string>>; modelSettings?: ModelSettings }
     | { kind: Exclude<ManagedDispatchDecision["kind"], "launch"> }
     | null | undefined,
 ): {
   agentConfig?: ResolvedAgentSnapshotV1;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
 } {
   if (decision?.kind !== "launch") return {};
   const modelFallbacks = copyModelFallbacks(decision.fallbackModels);
   const accountFallbacks = copyAccountFallbacks(decision.accountFallbacks);
-  return { ...(accountFallbacks ? { accountFallbacks } : {}), agentConfig: decision.snapshot, ...(modelFallbacks ? { modelFallbacks } : {}) };
+  const modelSettings = decision.modelSettings && Object.keys(decision.modelSettings).length > 0
+    ? decision.modelSettings
+    : undefined;
+  return {
+    ...(accountFallbacks ? { accountFallbacks } : {}),
+    agentConfig: decision.snapshot,
+    ...(modelFallbacks ? { modelFallbacks } : {}),
+    ...(modelSettings ? { modelSettings } : {}),
+  };
 }

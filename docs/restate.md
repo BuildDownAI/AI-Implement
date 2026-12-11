@@ -688,8 +688,15 @@ at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
 `contextTokens` must be an integer from 1 to 10000000. Body parameters have no
 provider-specific rules. Invalid writes throw a terminal 400 without changing
 state. Settings and request bodies are never logged. `readModelSettings` reads
-through ingress with a ten-second timeout and propagates failures; no run uses
-these settings yet.
+through ingress with a ten-second timeout and propagates failures.
+
+The launch preparation (`prepareManagedDispatch`) reads the object one time for
+each configured launch — implementation, planning, gap-fill and review-fix — and
+puts the checked map in the run config's `modelSettings` field. A failed read or a
+map that `checkModelSettings` rejects holds the launch with `preparation_failed`,
+so no run starts without its settings. This read makes no `restateCanServe()`
+check, as the A/B assignment call does not: a read that fails gives the same
+hold. A legacy (unconfigured) project returns before the read and gets no field.
 
 ### ModelPrices
 
