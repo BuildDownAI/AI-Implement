@@ -903,6 +903,43 @@ describe.skipIf(isWindows)("ClaudeCliExecutor request-level retry (BAC-27114)", 
     expect(result.telemetry?.requestUsage).toBeNull();
   });
 
+  it("drops the rows of an attempt that reported no token sums, keeping the later attempt's rows", async () => {
+    const { spawnImpl, callCount } = makeFakeSpawn([
+      // Rows from the request stream, but no `result` event: no token sums.
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 10, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 5 }),
+        ],
+        stderr: OVERLOAD_STDERR,
+        exitCode: 1,
+      },
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 20, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 7 }),
+          JSON.stringify({
+            type: "result",
+            subtype: "success",
+            result: "ok",
+            num_turns: 1,
+            duration_ms: 5,
+            usage: { input_tokens: 20, output_tokens: 7 },
+          }),
+        ],
+        exitCode: 0,
+      },
+    ]);
+    const { sleepImpl } = makeFakeSleep();
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, spawnImpl, sleepImpl);
+
+    const result = await exec.invoke({ prompt: "p", model: "m", stage: "implement", expectsStructuredOutput: false, retry: { policy: basePolicy, toolUseIsSafe: false } });
+
+    expect(callCount()).toBe(2);
+    expect(result.attempts).toBe(2);
+    expect(result.telemetry?.requestUsage).toEqual([[20, 0, 0, 7]]);
+  });
+
   it("does not retry once the first attempt already saw a tool_use block, even though the failure is transient", async () => {
     const { spawnImpl, callCount } = makeFakeSpawn([
       { stdoutLines: [TOOL_USE_LINE], stderr: OVERLOAD_STDERR, exitCode: 1 },

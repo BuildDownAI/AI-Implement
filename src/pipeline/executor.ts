@@ -215,9 +215,10 @@ function aggregateTelemetry(
   if (latest.numTurns != null) running.numTurns += latest.numTurns;
   if (latest.cacheReadTokens != null) running.cacheReadTokens += latest.cacheReadTokens;
   if (latest.cacheCreationTokens != null) running.cacheCreationTokens += latest.cacheCreationTokens;
-  if ((latest.tokensIn != null || latest.tokensOut != null) && latest.requestUsage == null) {
+  const hasTokenSums = latest.tokensIn != null || latest.tokensOut != null;
+  if (hasTokenSums && latest.requestUsage == null) {
     running.requestUsageIncomplete = true;
-  } else if (latest.requestUsage != null) {
+  } else if (hasTokenSums && latest.requestUsage != null) {
     running.requestUsage.push(...latest.requestUsage);
   }
   if (attempt === 1) return latest;

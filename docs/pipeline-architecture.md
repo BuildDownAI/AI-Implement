@@ -468,10 +468,11 @@ reviews do not use this scope override.
 
 A harness returns `requestUsage` in telemetry: one row per model request, in order,
 `[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]`. Input includes
-cached tokens, as `tokensIn` does. Absent or null means the harness supplied no rows.
+cached tokens, as `tokensIn` does. The Claude Code path, the Codex app-server path and
+the Codex `exec` path supply these rows; absent or null means a given call supplied none.
 An adapter also joins rows from its own retry attempts; an attempt with token sums
-but no rows makes the combined list unavailable. A caller with a custom executor
-gives no rows.
+but no rows makes the combined list unavailable, while an attempt with no token sums
+contributes no rows. A caller with a custom executor gives no rows.
 
 With `callDetails: true`, the runner records kind, turns, rounded duration and the
 rows in the call record's `details`, then removes rows from returned or thrown
@@ -505,7 +506,8 @@ The runner accepts at most 2,000 rows per call and 20,000 recorded rows per run.
 Input and output totals must exist and match the corresponding column sums;
 cache read and write totals must match when available. A rejected list becomes
 null and produces one diagnostic with its reason, count, column sums and call
-sums. Missing lists become null without a diagnostic.
+sums. Missing lists become null without a diagnostic, and so does an empty list
+when the call has no input or output token total.
 
 | Harness path | Source of the rows |
 | -- | -- |

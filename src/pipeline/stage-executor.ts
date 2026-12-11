@@ -508,6 +508,7 @@ function stripResultRows(result: LLMResult): LLMResult {
 function checkedRows(telemetry: RunTelemetry | undefined): Exclude<RunTelemetry["requestUsage"], undefined> {
   const rows = telemetry?.requestUsage;
   if (rows == null) return null;
+  if (rows.length === 0 && (telemetry!.tokensIn == null || telemetry!.tokensOut == null)) return null;
   const sums = rows.reduce<number[]>((acc, row) => acc.map((v, i) => v + row[i]!), [0, 0, 0, 0]);
   const call = [telemetry!.tokensIn, telemetry!.cacheReadTokens ?? null, telemetry!.cacheCreationTokens ?? null, telemetry!.tokensOut];
   const previous = collectedInvocations().reduce((n, r) => n + (r.details?.requestUsage?.length ?? 0), 0);
