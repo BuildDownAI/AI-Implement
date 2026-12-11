@@ -119,6 +119,65 @@ function insertSubStep(
 // ---- getIssueReportCard tests ----
 
 describe("getIssueReportCard", () => {
+  describe("post-push review result", () => {
+    it("projects the parent result separately from feedback-loop stats and child costs", () => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR" });
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "approved", passes: [
+        { iteration: 1, costUsd: 2, implementOutcome: "success", reviewApproved: true },
+      ] });
+      insertSubStep(job, "post-push-review", "custom", {
+        approved: true, iterations: 2, forcePushedRevisions: 1, terminationReason: "approved",
+        internalFindings: [{ reviewerId: "one", severity: "medium" }, { reviewerId: "two", severity: "minor" }],
+      });
+      insertSubStep(job, "post-push-review.1", "custom", { approved: false, iterations: 99, telemetry: { costUsd: 3 } });
+      const card = rc.getIssueReportCard("AII-PPR")!;
+      expect(card.runs[0]!.postPushReview).toEqual({
+        approved: true, iterations: 2, fixPasses: 1, terminationReason: "approved", findings: { medium: 1, minor: 1 },
+      });
+      expect(card.runs[0]).toMatchObject({ iterations: 1, approved: true, costUsd: 5 });
+      expect(card.totals).toMatchObject({ passes: 1, costUsd: 5 });
+    });
+
+    it.each([
+      undefined, "{broken", "null", "[]", '"text"', "42", "true", "{}",
+      '{"approved":"true","iterations":2}', '{"approved":true,"iterations":"2"}',
+      '{"approved":true}', '{"iterations":2}',
+    ])("returns an explicit null for absent or invalid outputs %s", (raw) => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR", phase: "planning" });
+      // A child row must never substitute for the aggregate parent row.
+      insertSubStep(job, "post-push-review.1", "custom", { approved: true, iterations: 2 });
+      if (raw !== undefined) {
+        insertSubStep(job, "post-push-review", "custom", {});
+        dedup.getDb().prepare("UPDATE step_log SET outputs_json = ? WHERE job_id = ? AND step_id = 'post-push-review'").run(raw, job);
+      }
+      expect(rc.getIssueReportCard("AII-PPR")!.runs[0]).toHaveProperty("postPushReview", null);
+    });
+
+    it.each([undefined, null, {}, "invalid", []])("defaults optional fields with internalFindings %s on a gap-analysis run", (internalFindings) => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR", phase: "gap-analysis" });
+      insertSubStep(job, "post-push-review", "custom", {
+        approved: false, iterations: 0, forcePushedRevisions: "1", terminationReason: 42, internalFindings,
+      });
+      expect(rc.getIssueReportCard("AII-PPR")!.runs[0]!.postPushReview).toEqual({
+        approved: false, iterations: 0, fixPasses: 0, terminationReason: null, findings: {},
+      });
+    });
+
+    it("counts only text severities, including repeated and arbitrary names", () => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR" });
+      insertSubStep(job, "post-push-review", "custom", {
+        approved: true, iterations: 1,
+        internalFindings: [null, false, "medium", {}, { severity: null }, { severity: 2 },
+          { severity: "medium" }, { severity: "medium" }, { severity: "" },
+          { severity: "__proto__" }, { severity: "constructor" }],
+      });
+      expect(rc.getIssueReportCard("AII-PPR")!.runs[0]!.postPushReview).toEqual({
+        approved: true, iterations: 1, fixPasses: 0, terminationReason: null,
+        findings: { medium: 2, "": 1, ["__proto__"]: 1, constructor: 1 },
+      });
+    });
+  });
+
   it("reads each dispatch's A/B row and actual stage invocations", () => {
     const db = dedup.getDb();
     for (const [i, dispatchId] of ["ab", "fallback", "missing", undefined].entries()) {

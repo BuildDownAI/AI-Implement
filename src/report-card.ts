@@ -20,6 +20,13 @@ export interface RunEntry {
   terminationReason: string | null;
   costUsd: number | null;
   maxTurnsHits: number;
+  postPushReview: {
+    approved: boolean;
+    iterations: number;
+    fixPasses: number;
+    terminationReason: string | null;
+    findings: Record<string, number>;
+  } | null;
   /** The Restate workflow/object this run is keyed by, the lookup key for the Restate UI link `/ui/workflows/<service>/<key>`; null when not Restate-owned. */
   restate: { service: "KgRefresh" | "PlanningRun" | "ImplementationRun" | "ReviewFixAttempt"; key: string } | null;
 }
@@ -319,6 +326,38 @@ function derivedStatsForJob(db: Db, jobId: number): DerivedRunStats {
   return { ...base, costUsd: addCost(addCost(base.costUsd, extraCostUsd(db, jobId)), generationCostUsd(db, jobId)) };
 }
 
+/** Project the stored aggregate step result without changing feedback-loop statistics. */
+function postPushReviewForJob(db: Db, jobId: number): RunEntry["postPushReview"] {
+  try {
+    const row = db.prepare(
+      "SELECT outputs_json FROM step_log WHERE job_id = ? AND step_id = 'post-push-review'",
+    ).get(jobId) as { outputs_json: string } | undefined;
+    if (!row) return null;
+    const outputs: unknown = JSON.parse(row.outputs_json);
+    if (outputs === null || typeof outputs !== "object" || Array.isArray(outputs)) return null;
+    const out = outputs as Record<string, unknown>;
+    if (typeof out.approved !== "boolean" || typeof out.iterations !== "number") return null;
+
+    const findings: Record<string, number> = Object.create(null);
+    if (Array.isArray(out.internalFindings)) {
+      for (const finding of out.internalFindings) {
+        if (finding !== null && typeof finding === "object" && typeof finding.severity === "string") {
+          findings[finding.severity] = (findings[finding.severity] ?? 0) + 1;
+        }
+      }
+    }
+    return {
+      approved: out.approved,
+      iterations: out.iterations,
+      fixPasses: typeof out.forcePushedRevisions === "number" ? out.forcePushedRevisions : 0,
+      terminationReason: typeof out.terminationReason === "string" ? out.terminationReason : null,
+      findings,
+    };
+  } catch {
+    return null; // Malformed JSON or step_log absent in an older deployment.
+  }
+}
+
 // ---- Restate lookup key ----
 
 /** Same rule as `isRestateOwnedJob` in index.ts (copied: this module must not import it). */
@@ -387,6 +426,7 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     status: d.status,
     conclusion: d.conclusion,
     ...derivedStatsForJob(db, d.id),
+    postPushReview: postPushReviewForJob(db, d.id),
     restate: restateRefForJob(d.dispatch_id, d.phase),
   }));
 
