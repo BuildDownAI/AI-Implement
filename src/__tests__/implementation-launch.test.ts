@@ -228,6 +228,7 @@ describe("implementation session launches", () => {
           },
           "runnerCallbackUrl": "https://orch.example.test",
           "runnerPhase": "implementation",
+          "callDetails": true,
           "v": 1,
         },
         "ANTHROPIC_API_KEY": "anthropic-key",

@@ -5,6 +5,7 @@ import { collectRunnerComments, fetchPlanningContextFromOrchestrator, postRunner
 import type { ReferenceRepoResult } from "../reference-repos.js";
 import type { FindingDisposition } from "../pipeline/finding-dispositions.js";
 import { recordOpenRouterGenerations, recordTimedOutInvocation, resetJobAccounting } from "../pipeline/job-accounting.js";
+import { sanitizeInvocationRecords } from "../pipeline/types.js";
 import { makeReviewFixResult } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -766,5 +767,97 @@ describe("postRunnerResult openrouterGenerations", () => {
     const body = await post();
     expect(body.openrouterGenerations).toEqual([{ invocationId: "impl-1", generationIds: ["gen-a"] }]);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("invalid OpenRouter generation"));
+  });
+});
+
+describe("sanitizeInvocationRecords details", () => {
+  const attribution = {
+    version: 1 as const, invocationId: "inv-1", stage: "implementation" as const, snapshotId: "snap-1",
+    agent: "claude" as const, provider: "anthropic" as const, model: "claude-x", profileId: "p",
+    authMode: "anthropic-api-key" as const, limit: null, outcome: "success" as const, usage: null,
+  };
+  const record = (over: Record<string, unknown> = {}) => ({
+    attribution, cacheReadTokens: 1, cacheCreationTokens: 2, attempts: 1, ...over,
+  });
+  const sanitizeOne = (entry: Record<string, unknown>) => {
+    const result = sanitizeInvocationRecords([entry]);
+    expect(result.dropped).toBe(0);
+    expect(result.valid).toHaveLength(1);
+    return result.valid[0]!;
+  };
+
+  it("never adds details, and drops a details value that is not an object", () => {
+    for (const entry of [
+      record(),
+      record({ details: null }),
+      record({ details: ["kind", "review"] }),
+      record({ details: "details" }),
+      record({ details: 7 }),
+    ]) {
+      const output = sanitizeOne(entry);
+      expect(Object.keys(output)).toEqual(["attribution", "cacheReadTokens", "cacheCreationTokens", "attempts"]);
+      expect(output).toEqual({ attribution, cacheReadTokens: 1, cacheCreationTokens: 2, attempts: 1 });
+    }
+  });
+
+  it("projects exactly the four inner keys and ignores an unknown inner key", () => {
+    const output = sanitizeOne(record({
+      details: { kind: "in-loop-review", turns: 3, durationMs: 1000, requestUsage: [[100, 20, 5, 10]], extra: "ignored" },
+    }));
+    expect(Object.keys(output.details!)).toEqual(["kind", "turns", "durationMs", "requestUsage"]);
+    expect(output.details).toEqual({
+      kind: "in-loop-review", turns: 3, durationMs: 1000, requestUsage: [[100, 20, 5, 10]],
+    });
+  });
+
+  it("nulls a bad inner value alone, keeping the record and the other values", () => {
+    const allBad = sanitizeOne(record({
+      details: { kind: "sk-abcdefghijklmnop", turns: -1, durationMs: 1.5, requestUsage: [[1, 2, 3]], other: true },
+    }));
+    expect(allBad.details).toEqual({ kind: null, turns: null, durationMs: null, requestUsage: null });
+    expect([allBad.cacheReadTokens, allBad.cacheCreationTokens, allBad.attempts]).toEqual([1, 2, 1]);
+
+    const oneBad = sanitizeOne(record({
+      details: { kind: "review", turns: -1, durationMs: 5, requestUsage: [[1, 0, 0, 2]] },
+    }));
+    expect(oneBad.details).toEqual({ kind: "review", turns: null, durationMs: 5, requestUsage: [[1, 0, 0, 2]] });
+
+    for (const turns of [Number.MAX_SAFE_INTEGER + 1, 2.5, -0.5]) {
+      expect(sanitizeOne(record({ details: { turns } })).details!.turns).toBeNull();
+    }
+    expect(sanitizeOne(record({ details: { kind: 42 } })).details!.kind).toBeNull();
+  });
+
+  it("keeps zero values, empty and 2000-row request lists, and bounds the rest", () => {
+    const zeros = sanitizeOne(record({
+      details: { kind: null, turns: 0, durationMs: 0, requestUsage: [[0, 0, 0, 0]] },
+    }));
+    expect(zeros.details).toEqual({ kind: null, turns: 0, durationMs: 0, requestUsage: [[0, 0, 0, 0]] });
+
+    const empty = sanitizeOne(record({ details: { requestUsage: [] } }));
+    expect(empty.details).toEqual({ kind: null, turns: null, durationMs: null, requestUsage: [] });
+
+    const ordered = [[500, 200, 50, 80], [10, 0, 0, 5]];
+    expect(sanitizeOne(record({ details: { requestUsage: ordered } })).details!.requestUsage).toEqual(ordered);
+
+    const full = Array.from({ length: 2000 }, (_, i) => [i, i + 1, i + 2, i + 3]);
+    expect(sanitizeOne(record({ details: { requestUsage: full } })).details!.requestUsage).toEqual(full);
+
+    for (const requestUsage of [
+      Array.from({ length: 2001 }, () => [1, 2, 3, 4]),
+      [[1, 2, 3]],
+      [[1, 2, 3, -1]],
+      [[1.5, 2, 3, 4]],
+      [[Number.MAX_SAFE_INTEGER + 1, 0, 0, 0]],
+      [[1, 0, 0, 2], [1, 2, 3]],
+    ]) {
+      const output = sanitizeOne(record({ details: { kind: "review", requestUsage } }));
+      expect(output.details).toEqual({ kind: "review", turns: null, durationMs: null, requestUsage: null });
+    }
+  });
+
+  it("drops a record with an unknown outer key, as before", () => {
+    const result = sanitizeInvocationRecords([record({ extra: true })]);
+    expect(result).toEqual({ valid: [], dropped: 1 });
   });
 });

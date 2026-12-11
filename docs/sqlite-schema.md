@@ -281,4 +281,17 @@ can reopen a resolved finding and clear stale fixed credit.
 
 `model_invocation_attribution.usage_json.openrouterGenerations` optionally holds the invocation's ordered OpenRouter generation-id array. Dispatch-scoped updates add it only when absent, in the same transaction as invocation inserts; replays preserve the first array and all other usage keys. This requires no migration or backfill. Accounting readers ignore the key. These updates do not move `changed_at`: attribution triggers cover INSERT and UPDATE OF status only.
 
+## Call details
+
+`model_invocation_attribution.usage_json` also carries the optional call metadata an invocation record may supply in `details` (AII-2323), written by `recordInvocationAttribution` at insert:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `kind` | string or null | Call kind, for example `in-loop-review` |
+| `turns` | number or null | Harness-reported turn count (Claude Code only; Codex reports none) |
+| `durationMs` | number or null | Call duration in milliseconds |
+| `requestUsage` | array of four-number rows or null | One row per model request: `[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]`; `inputTokens` includes the cached tokens |
+
+A record without `details` stores the four keys as explicit `null`. The write is insert-only, like every other usage value: a repeated delivery for the same `invocation_id` changes only the status, so the first values stand, including through the timeout upgrade. `usage_json` is free call data, so this needs no migration or backfill, and a reader ignores a key it does not know. Continuing updates (for example the OpenRouter cost sweep) use `json_set` and leave these keys untouched.
+
 `usage_json.costSource` is `"openrouter-generation"` only when the background sweep in `src/openrouter-costs.ts` stored a cost it read from OpenRouter by those generation ids. That sweep runs one transaction per row: it sets `usage_json.costUsd` (a number), `usage_json.costStatus` to `reported` and `usage_json.costSource` with `json_set`, only while `costUsd` is still null, so a repeat or an already-reported cost is never overwritten. When the update changed the attribution row, the same transaction sets `changed_at` to now in `dispatch_log` and `review_fix_attempts` for that `dispatch_id`, because the attribution triggers fire on INSERT and status changes only; without this write `list_job_accounting` would keep serving the old record with no cost. A sweep that stores nothing moves no `changed_at`.

@@ -83,6 +83,7 @@ it("preserves the previous environment and run config for omitted and explicit a
           "title": "title",
         },
         "prNumber": "7",
+        "callDetails": true,
         "retryPolicy": {
           "backoffInitialMs": 30000,
           "backoffJitter": 0.2,
