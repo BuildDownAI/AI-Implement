@@ -289,7 +289,21 @@ Reports page renders each as its own heading and pair of `first`/`second` rows.
 
 Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
 `oneShotPct`, `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
-`costUsd`, `estimatedCostUsd`, `tokensIn` and `tokensOut`.
+`costUsd`, `estimatedCostUsd`, `listPriceCostUsd`, `listPriceMissingCalls`,
+`tierUnknownCalls`, `tokensIn` and `tokensOut`.
+
+The two rows of a group rarely have a cost on the same basis: a call often has a real
+reported cost on one row and only an estimate on the other. Compare the open model's
+`costUsd` against the frontier model's `listPriceCostUsd`, which estimates every call at
+OpenRouter list price, reported or not, so both sides use one basis. A group's `costUsd` is complete
+only when its `estimatedCostUsd` is `null`; a reported cost can arrive up to some minutes
+after the call, so a non-null `estimatedCostUsd` means some costs are still estimates.
+`listPriceMissingCalls` counts calls with no price row or no token totals, and
+`tierUnknownCalls` counts calls that may reach a price tier whose per-request usage was
+not recorded; neither contributes to `listPriceCostUsd`. A price row gains a tier only
+after
+[AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run),
+so until then the estimate uses base rates.
 
 - An implementation entry counts the implementation jobs of the issues in each group.
 - A review entry counts its issues' implementation and review-fix jobs carrying the review

@@ -1,5 +1,5 @@
 import { loadStoredAbTests, loadStoredSnapshot } from "./agent-run-preparation.js";
-import { estimateCallCostUsd, type ModelPriceRates } from "./model-price-estimate.js";
+import { estimateCallCost, type ModelPriceRates } from "./model-price-estimate.js";
 import { cut, toInvocation } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
@@ -28,7 +28,19 @@ export interface IssueReportCard {
   issue: string;
   repo: string | null;
   runs: RunEntry[];
-  totals: { dispatches: number; passes: number; costUsd: number | null; estimatedCostUsd: number | null; unpricedCalls: number };
+  totals: {
+    dispatches: number;
+    passes: number;
+    costUsd: number | null;
+    estimatedCostUsd: number | null;
+    unpricedCalls: number;
+    /** List-price estimate of every call, reported or not; null when no call has one. */
+    listPriceCostUsd: number | null;
+    /** Calls with no price row or no token totals. */
+    listPriceMissingCalls: number;
+    /** Calls that may reach a price tier without per-request usage. */
+    tierUnknownCalls: number;
+  };
   approved: boolean;
   planned: boolean;
   merged: boolean;
@@ -74,6 +86,12 @@ export interface ModelAggregate {
   tokensOut: number | null;
   costUsd: number | null;
   estimatedCostUsd: number | null;
+  /** List-price estimate of every call, reported or not; null when no call has one. */
+  listPriceCostUsd: number | null;
+  /** Calls with no price row or no token totals. */
+  listPriceMissingCalls: number;
+  /** Calls that may reach a price tier without per-request usage. */
+  tierUnknownCalls: number;
   jobs: number;
   oneShotPct: number | null;
   approvedJobs: number | null;
@@ -83,7 +101,7 @@ export interface ModelAggregate {
   stoppedJobs: number | null;
 }
 
-export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "tokensIn" | "tokensOut"> {
+export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
   issues: number;
@@ -343,6 +361,23 @@ export function restateRefForJob(dispatchId: string | null, phase: string): RunE
   return { service: phase === "planning" ? "PlanningRun" : "ReviewFixAttempt", key: dispatchId };
 }
 
+// ---- Cost estimates ----
+
+/**
+ * `requestUsage` from a call's `usage_json`. A value of a wrong shape is returned as-is;
+ * `estimateCallCost` treats a malformed value as absent.
+ */
+function usageRequestUsage(usageJson: string): unknown {
+  try {
+    const parsed: unknown = JSON.parse(usageJson);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).requestUsage
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ---- getIssueReportCard ----
 
 export function getIssueReportCard(identifier: string, prices: readonly ModelPriceRates[] = []): IssueReportCard | null {
@@ -361,6 +396,9 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
 
   let estimatedCostUsd: number | null = null;
   let unpricedCalls = 0;
+  let listPriceCostUsd: number | null = null;
+  let listPriceMissingCalls = 0;
+  let tierUnknownCalls = 0;
   const calls = db.prepare(`
     SELECT a.* FROM model_invocation_attribution a
     WHERE a.dispatch_id IN (
@@ -369,10 +407,13 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
   `).all(identifier) as Parameters<typeof toInvocation>[0][];
   for (const row of calls) {
     const call = toInvocation(row);
+    const estimate = estimateCallCost({ ...call, requestUsage: usageRequestUsage(row.usage_json) }, prices);
+    if (estimate.costUsd !== null) listPriceCostUsd = (listPriceCostUsd ?? 0) + estimate.costUsd;
+    if (estimate.reason === "no-price" || estimate.reason === "no-tokens") listPriceMissingCalls++;
+    if (estimate.reason === "tier-unknown") tierUnknownCalls++;
     if (call.costStatus !== "unavailable") continue;
-    const estimate = estimateCallCostUsd(call, prices);
-    if (estimate === null) unpricedCalls++;
-    else estimatedCostUsd = (estimatedCostUsd ?? 0) + estimate;
+    if (estimate.costUsd === null) unpricedCalls++;
+    else estimatedCostUsd = (estimatedCostUsd ?? 0) + estimate.costUsd;
   }
 
   const repo = dispatches.find((d) => d.repo != null)?.repo ?? null;
@@ -476,7 +517,10 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     issue: identifier,
     repo,
     runs,
-    totals: { dispatches: dispatches.length, passes: totalPasses, costUsd: totalCostUsd, estimatedCostUsd, unpricedCalls },
+    totals: {
+      dispatches: dispatches.length, passes: totalPasses, costUsd: totalCostUsd, estimatedCostUsd, unpricedCalls,
+      listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls,
+    },
     approved,
     planned,
     merged,
@@ -668,13 +712,18 @@ function implementationMetrics(db: Db, jobs: FleetDispatchRow[]) {
   return result;
 }
 
-type CallTotals = Pick<ModelAggregate, "tokensIn" | "tokensOut" | "costUsd" | "estimatedCostUsd">;
+type CallTotals = Pick<ModelAggregate, "tokensIn" | "tokensOut" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls">;
 function addCallTotals(totals: CallTotals, row: Parameters<typeof toInvocation>[0], prices: readonly ModelPriceRates[]) {
   const call = toInvocation(row);
   totals.tokensIn = addCost(totals.tokensIn, call.tokensIn);
   totals.tokensOut = addCost(totals.tokensOut, call.tokensOut);
+  // Every call, reported or not, contributes to the list-price estimate and its counters.
+  const estimate = estimateCallCost({ ...call, requestUsage: usageRequestUsage(row.usage_json) }, prices);
+  if (estimate.costUsd !== null) totals.listPriceCostUsd = addCost(totals.listPriceCostUsd, estimate.costUsd);
+  if (estimate.reason === "no-price" || estimate.reason === "no-tokens") totals.listPriceMissingCalls++;
+  if (estimate.reason === "tier-unknown") totals.tierUnknownCalls++;
   if (call.costStatus === "reported") totals.costUsd = addCost(totals.costUsd, call.costUsd);
-  else totals.estimatedCostUsd = addCost(totals.estimatedCostUsd, estimateCallCostUsd(call, prices));
+  else totals.estimatedCostUsd = addCost(totals.estimatedCostUsd, estimate.costUsd);
 }
 
 // ---- getFleetReport ----
@@ -715,7 +764,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       group = { dispatchIds: new Set(), entry: {
         stage: selection.stage, agent: selection.agent, provider: selection.provider, model: selection.model,
         calls: 0, failedCalls: 0, timedOutCalls: 0, tokensIn: null, tokensOut: null,
-        costUsd: null, estimatedCostUsd: null, jobs: 0, oneShotPct: null, approvedJobs: null, approvedPct: null,
+        costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
+        jobs: 0, oneShotPct: null, approvedJobs: null, approvedPct: null,
         avgPasses: null, avgDurationMs: null, stoppedJobs: null,
       } };
       groups.set(key, group);
@@ -820,7 +870,10 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
           job.dispatched_at >= start;
       }) : stageJobs;
       const completed = stageJobs.filter(job => job.completed_at !== null);
-      const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
+      const totals: CallTotals = {
+        costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
+        tokensIn: null, tokensOut: null,
+      };
       const ids = new Set(stageJobs.map(job => job.dispatch_id));
       for (const id of ids) for (const call of stageCalls(id!)) addCallTotals(totals, call, prices);
       const labels = (field: "provider" | "model") => {
