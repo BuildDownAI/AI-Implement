@@ -141,3 +141,14 @@ describe("argument schema boundaries", () => {
     expect(ApplyCreationSettingsArgsSchema.safeParse({ settings: { stageDefaults: "configured" }, extra: true }).success).toBe(false);
   });
 });
+it("records repo prompt files alongside stage defaults through the real route", async () => {
+  stubEnvCredential();
+  const recorded = await recordExchange("apply_creation_settings", {
+    args: { settings: { stageDefaults: "configured", repoPromptFiles: "ignore" } },
+  }, { scope: "orchestrator:projects" });
+  expectResults(recorded, {
+    stageDefaults: { status: "applied" },
+    repoPromptFiles: { status: "applied" },
+  });
+  checkExchange("apply_creation_settings", "repo-prompt-files", recorded);
+});
