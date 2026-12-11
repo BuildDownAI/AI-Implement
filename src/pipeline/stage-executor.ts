@@ -13,7 +13,7 @@ import { CodexExecutor, CodexRecoveryRequiredError, type CodexExecutorOptions } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { recordInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
+import { recordInvocation, recordTimedOutInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
 import { createCodexPlanningDriver, createCodexReviewDriver } from "./codex-planning-adapter.js";
 import {
   sanitizeAttribution,
@@ -360,7 +360,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         const telemetry = result.telemetry;
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
-        recordInvocationOf(attribution, telemetry, result.attempts);
+        recordInvocationOf(attribution, telemetry, result.attempts, result.failure);
         recordGenerationsOf(invocationId, calls);
         return withAttribution(telemetry === result.telemetry ? result : { ...result, telemetry }, attribution);
       } catch (err) {
@@ -392,7 +392,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
-          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts);
+          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts, (err as { failure?: FailureRecord } | null)?.failure);
           recordGenerationsOf(invocationId, calls);
         }
         throw err;
@@ -455,11 +455,11 @@ export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: Lega
       const recorded = sanitizeAttribution(attribution) ?? attribution;
       try {
         const result = await legacy.invoke(forwarded);
-        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts);
+        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts, result.failure);
         return result;
       } catch (err) {
         const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
-        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts);
+        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts, (err as { failure?: FailureRecord } | null)?.failure);
         throw err;
       }
     },
@@ -472,7 +472,8 @@ function legacyStage(value: unknown): StageName {
 }
 
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */
-function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined): void {
+function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined, failure?: FailureRecord): void {
+  if (failure?.code === "INVOCATION_TIMEOUT") recordTimedOutInvocation(attribution.invocationId);
   const count = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
   recordInvocation({
     attribution,

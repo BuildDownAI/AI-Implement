@@ -7,6 +7,7 @@ import type { InvocationRecordV1, OpenRouterGenerations } from "./types.js";
  */
 let invocations: InvocationRecordV1[] = [];
 let pushedCommits: string[] | null = null;
+let timedOutInvocations: string[] = [];
 let openrouterGenerations: OpenRouterGenerations[] = [];
 let invocationListener: ((record: InvocationRecordV1) => void) | undefined;
 
@@ -52,8 +53,18 @@ export function collectedOpenRouterGenerations(): readonly OpenRouterGenerations
   return openrouterGenerations;
 }
 
+/** Invocation ids whose recorded calls reached their time limit. */
+export function recordTimedOutInvocation(invocationId: string): void {
+  timedOutInvocations.push(invocationId);
+}
+
+export function collectedTimedOutInvocations(): readonly string[] {
+  return timedOutInvocations;
+}
+
 export function resetJobAccounting(): void {
   invocations = [];
+  timedOutInvocations = [];
   pushedCommits = null;
   openrouterGenerations = [];
 }

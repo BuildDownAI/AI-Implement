@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { collectRunnerComments, fetchPlanningContextFromOrchestrator, postRunnerCycleSummary, postRunnerResult } from "../runner-result.js";
 import type { ReferenceRepoResult } from "../reference-repos.js";
 import type { FindingDisposition } from "../pipeline/finding-dispositions.js";
-import { recordOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
+import { recordOpenRouterGenerations, recordTimedOutInvocation, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { makeReviewFixResult } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -101,6 +101,17 @@ describe("postRunnerResult", () => {
     // vi.spyOn returns the existing spy when a method is already mocked, so an
     // unrestored console spy carries the previous test's calls into the next one.
     vi.restoreAllMocks();
+  });
+
+  it.each([true, false])("includes timeout ids only when non-empty (%s)", async (nonempty) => {
+    resetJobAccounting();
+    try {
+      if (nonempty) recordTimedOutInvocation("inv-timeout");
+      const endpoint = resultEndpoint();
+      await postRunnerResult({ workspaceDir, phase: "implementation", outcome: "success", callbackUrl: "https://cb", fetchImpl: endpoint.fetch });
+      if (nonempty) expect(sentBody(endpoint).timedOutInvocations).toEqual(["inv-timeout"]);
+      else expect(sentBody(endpoint)).not.toHaveProperty("timedOutInvocations");
+    } finally { resetJobAccounting(); }
   });
 
   // Task 4: the runner now always reports an outcome — the caller (run-autonomous.ts)

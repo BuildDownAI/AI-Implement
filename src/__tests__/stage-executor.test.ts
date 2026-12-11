@@ -10,7 +10,7 @@ import { CODEX_SKILLS_SUBDIR } from "../pipeline/steps/install-skills.js";
 import { AgentRecoveryRequiredError, AgentStageError, createLegacyRecordingExecutor, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel } from "../pipeline/stage-executor.js";
 import { ClaudeCliExecutor } from "../pipeline/executor.js";
 import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
-import { collectedInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
+import { collectedInvocations, collectedTimedOutInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { normalizeInvocation } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
@@ -1641,5 +1641,35 @@ describe("createLegacyRecordingExecutor", () => {
       attempts: 3,
       attribution: { outcome: "error", usage: { availability: "partial", tokensIn: 1, tokensOut: null, costUsd: null } },
     });
+  });
+});
+
+
+describe("per-call timeout accounting", () => {
+  it.each([true, false])("records returned and thrown failures (configured=%s)", async (configured) => {
+    resetJobAccounting();
+    try {
+      const expectedIds: string[] = [];
+      for (const thrown of [false, true]) {
+        for (const code of ["INVOCATION_TIMEOUT", "OTHER_FAILURE", undefined]) {
+          const failure = code ? { category: "crash" as const, code, stage: "implementation", attempt: 1, retryable: false, message: "failed", evidence: { truncated: false } } : undefined;
+          const error = Object.assign(new Error("failed"), { failure });
+          const executor = fakeExec(thrown ? error : { ...ok, failure });
+          const ex = configured
+            ? createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), createClaude: () => executor as never })
+            : createLegacyRecordingExecutor(executor, { model: "m", authMode: "anthropic-api-key" });
+          await ex.invoke({ ...base, agentStage: "implementation" }).catch(e => expect(e).toBe(error));
+          if (code === "INVOCATION_TIMEOUT") expectedIds.push(collectedInvocations().at(-1)!.attribution.invocationId);
+          expect(collectedTimedOutInvocations()).toEqual(expectedIds);
+          expect(collectedTimedOutInvocations().includes(collectedInvocations().at(-1)!.attribution.invocationId)).toBe(code === "INVOCATION_TIMEOUT");
+        }
+      }
+      const executor: LLMExecutor = { invoke: async () => { throw null; } };
+      const ex = configured
+        ? createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), createClaude: () => executor as never })
+        : createLegacyRecordingExecutor(executor, { model: "m", authMode: "anthropic-api-key" });
+      await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toBeNull();
+      expect(collectedTimedOutInvocations()).toHaveLength(2);
+    } finally { resetJobAccounting(); }
   });
 });
