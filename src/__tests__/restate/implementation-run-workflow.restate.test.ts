@@ -726,7 +726,12 @@ describe("ImplementationRun durable workflow", () => {
         expect(w.sc.runnerStarted).not.toBe(true);
         w.sc.runId = `job-${w.dispatchId}`;
       }
-      await eventually(() => w.sc.runnerStarted && w.sc.row.status === "running", Boolean);
+      // Deployment registration and the engine's first dispatch to the runner are two
+      // journaled round trips; the 10 s default liveness bound proved too tight for them
+      // on a loaded CI runner. This bound is liveness only — the assertion below proves
+      // the ordering.
+      await eventually(() => w.sc.runnerStarted && w.sc.row.status === "running", Boolean,
+        { timeoutMs: 30_000, label: "the runner deployed and started" });
       expect(w.sc.readCalls).toBe(0);
       if (mode === "timeout") {
         // Past the total deadline while `runner-started` is gated: the first wait-loop tick sees `total_timeout`.
