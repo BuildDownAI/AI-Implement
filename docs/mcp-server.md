@@ -341,8 +341,9 @@ See the [argument schema](contracts/get_fleet_report/args.schema.json),
 The default-window recording includes two measured captures (one escape), yielding
 `escapeRate: 0.5`. The seven-day recording contains only legacy, unapproved or
 unreadable captures and yields `escapeRate: null`; these excluded rows do not
-contribute to either the numerator or denominator. Control-Plane should copy the
-regenerated fleet recordings together when adopting this computation rule.
+contribute to either the numerator or denominator. Control-Plane issue CON-261
+tracks adoption of this computation rule and copying the regenerated fleet
+recordings together, including `docs/contracts/get_fleet_report/default-days.json`.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.
