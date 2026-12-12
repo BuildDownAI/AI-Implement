@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "../orchestrator-settings.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,6 +10,10 @@ import { makeAppConfig, makeIssue, makeMapping, makeProvider, makeScopedInstalla
 import { recordRechecks } from "./helpers/fixtures/setup-checks.js";
 import { testDb } from "./helpers/test-db.js";
 
+vi.mock("../orchestrator-settings.js", async (original) => ({
+  ...await original<typeof import("../orchestrator-settings.js")>(),
+  getRepoPromptFiles: vi.fn(() => "use"),
+}));
 vi.mock("../github.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../github.js")>();
   return { ...actual, postWorkflowDispatch: vi.fn() };
@@ -67,6 +72,7 @@ describe("preparePlanningLaunch", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     ({ githubAuth, workflowProbe, launchModule } = (
       await testDb({
         modules: {
@@ -77,6 +83,20 @@ describe("preparePlanningLaunch", () => {
       })
     ).modules);
     vi.mocked(githubAuth.getInstallationToken).mockResolvedValue("control-token");
+  });
+
+  it.each(["use", "ignore"] as const)("GHA forwards repo prompt setting %s", async (setting) => {
+    vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
+    vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockResolvedValue({
+      contract: "envelope", supportsRunPublicationToken: false, supportsAttemptCorrelation: false,
+    });
+    const launch = await launchModule.preparePlanningLaunch({
+      config, provider, issue, mapping, dispatchId: "prompt-setting", resolvedPlanningBranch: "main",
+      resolveRunnerImage: async () => undefined,
+    });
+    const cfg = decodeRunConfig(launch.planningDispatchInputs.run_config!);
+    if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+    else expect(cfg).not.toHaveProperty("repoPromptFiles");
   });
 
   it("envelope planning probes the planning workflow and carries private result credentials only when supported", async () => {
@@ -192,6 +212,7 @@ describe("launchPlanningRun", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     ({ dedup, log, github, launchModule } = (
       await testDb({
         modules: {
@@ -347,6 +368,7 @@ describe("launchPlanningSession", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     ({ auth, docker, mod, managed, flyMachines, flyKey, repoImage } = (
       await testDb({
         modules: {
@@ -391,6 +413,21 @@ describe("launchPlanningSession", () => {
       await call(over);
       expect(send.mock.calls).toEqual([[{ id: check, project: issue.scopeKey, cause: "launch-refused" }]]);
       expect(error).toHaveBeenCalledWith(expect.stringContaining(check));
+    }
+  });
+
+  it.each(["fly-machines", "local-docker"] as const)("%s forwards repo prompt settings", async (execPath) => {
+    vi.mocked(docker.startLocalRunnerContainer).mockResolvedValue({ containerId: "c", containerName: "n" } as never);
+    vi.mocked(flyMachines.createMachine).mockResolvedValue({ id: "m", name: "n" } as never);
+    for (const setting of ["use", "ignore"] as const) {
+      vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
+      await call({ execPath, reservation, config: { ...baseConfig, flySessionsToken: "ft", flySessionsApp: "fa" } });
+      const input = execPath === "fly-machines"
+        ? vi.mocked(flyMachines.buildSessionMachineConfig).mock.calls.at(-1)![0]
+        : vi.mocked(docker.startLocalRunnerContainer).mock.calls.at(-1)![0];
+      const cfg = decodeRunConfig(input.extraEnv!.AI_IMPLEMENT_RUN_CONFIG);
+      if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+      else expect(cfg).not.toHaveProperty("repoPromptFiles");
     }
   });
 
@@ -601,6 +638,7 @@ describe("preparePlanningLaunch for an opted-in project", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     ({ mod, managed, auth, github, breaker } = (
       await testDb({
         modules: {
@@ -732,6 +770,7 @@ describe("managed planning on GitHub Actions (AII-1420)", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     let auth: typeof import("../github-app-auth.js");
     ({ managed, github, probe, mod, auth } = (
       await testDb({

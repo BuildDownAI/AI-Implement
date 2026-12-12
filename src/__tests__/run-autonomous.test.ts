@@ -96,15 +96,16 @@ function updatedPr(prNumber: number, overrides: Record<string, unknown> = {}): R
 }
 
 /** The envelope the orchestrator dispatches an implementation run of AII-1 with (buildImplRunConfig). */
-function implEnvelope(opts: { baseBranch?: string; runnerCallbackUrl?: string } = {}): string {
+function implEnvelope(opts: { baseBranch?: string; runnerCallbackUrl?: string; repoPromptFiles?: "ignore" } = {}): string {
   const mapping = makeMapping();
-  return encodeRunConfig(buildImplRunConfig({
+  const config = buildImplRunConfig({
     issue: makeIssue({ id: "issue-abc", identifier: "AII-1", title: "Test issue", description: "Issue description" }),
     mapping,
     baseBranch: opts.baseBranch ?? mapping.defaultBranch,
     runnerCallbackUrl: opts.runnerCallbackUrl,
     retryPolicy: DEFAULT_RETRY_POLICY,
-  }));
+  });
+  return encodeRunConfig(opts.repoPromptFiles ? { ...config, repoPromptFiles: opts.repoPromptFiles } : config);
 }
 
 /** `gh` for a gap-fill run's PR with no unresolved review threads; every gap-fill run lists them. */
@@ -551,6 +552,53 @@ describe("runAutonomous", () => {
 
     expect(capturedPrompt).toContain("Custom prompt for AII-1: Test issue");
     expect(capturedPrompt).toContain("Pipeline-owned Git and PR handling");
+  });
+
+  it.skipIf(isWindows)("ignores the WORKFLOW.md prompt and model when the envelope sets repoPromptFiles: ignore, but keeps its hooks", async () => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", implEnvelope({ repoPromptFiles: "ignore" }));
+    writeFileSync(
+      join(workspaceDir, "WORKFLOW.md"),
+      "---\nmodel: workflow-model\nsetup: setup.sh\n---\nCustom prompt that must not run\n",
+    );
+    writeFileSync(join(workspaceDir, "setup.sh"), 'printf "" > setup-ran.marker\n');
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    let capturedPrompt: string | undefined;
+    let capturedModel: string | undefined;
+    let capturedHook: string | undefined;
+    const pipeline: PipelineDefinition = {
+      id: "test-repo-prompt-ignore",
+      steps: [
+        { id: "setup", type: "custom", moduleId: "setup",
+          inputs: (ctx) => ({ workspaceDir, scriptPath: ctx.data.hooks?.setup }),
+          skip: (ctx) => !ctx.data.hooks?.setup },
+        { id: "capture", type: "custom", moduleId: "capture" },
+      ],
+    };
+    const runner = new PipelineRunner()
+      .register("setup", setupStep)
+      .register("capture", { run: vi.fn(async (ctx) => {
+        capturedPrompt = ctx.data.implementationPrompt;
+        capturedModel = ctx.data.model;
+        capturedHook = ctx.data.hooks?.setup;
+        return {};
+      }) });
+
+    await runAutonomous({
+      workspaceDir,
+      pipeline,
+      runner,
+      reporter: new NoopStepReporter(),
+      llmExecutor: makeExecutor(),
+    });
+
+    expect(capturedHook).toBe("setup.sh");
+    expect(existsSync(join(workspaceDir, "setup-ran.marker"))).toBe(true);
+    expect(capturedModel).toBe(DEFAULT_MODEL);
+    expect(capturedPrompt).toContain("## New implementation");
+    expect(capturedPrompt).not.toContain("Custom prompt that must not run");
+    expect(logSpy.mock.calls.filter((args) => args.join(" ").includes("WORKFLOW.md"))).toHaveLength(1);
+    logSpy.mockRestore();
   });
 
   it("appends pipeline-owned git instructions to custom implementation prompts", async () => {

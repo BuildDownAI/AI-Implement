@@ -187,6 +187,13 @@ export interface RunConfigV1 {
   dependencyTokenScope?: "installation";
   /** Reference repositories cloned read-only into the workspace. Absent on planning and kg-refresh dispatches. */
   referenceRepos?: ReferenceRepo[];
+  /** `"ignore"` tells the runner to skip the prompt text and `model` front matter of the repo
+   *  prompt file: `PLANNING.md` on a planning run, `WORKFLOW.md` on an implementation or
+   *  gap-analysis run. The hosted implementation run still reads `WORKFLOW.md` for its
+   *  `setup`/`verify`/`teardown` hooks. Only the exact string `"ignore"` is kept; any other
+   *  value is dropped during decode (a new runner must survive an old orchestrator during a
+   *  deploy) and absence preserves today's behavior. */
+  repoPromptFiles?: "ignore";
   /** Which reviewers run on this project's PRs. Absent = runner uses DEFAULT_REVIEWER_SELECTION. */
   reviewers?: ReviewerSelection[];
   /** The project's review process (ADR 038). Absent = `ai-implement`. */
@@ -568,6 +575,7 @@ export interface ImplRunConfigInput {
   retryPolicy: RetryPolicy;
   /** Already-resolved snapshot, validated and copied as-is; the builder never resolves settings. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
 }
 
 /**
@@ -591,6 +599,7 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
     groupingParent,
     retryPolicy,
     agentConfig,
+    repoPromptFiles: input.repoPromptFiles,
   });
 }
 
@@ -614,6 +623,7 @@ export interface RunConfigBuildInput {
   reviewFix?: ReviewFixMetadataV1;
   /** Already-resolved snapshot, validated and copied as-is; the builder never resolves settings. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
   /** Private run credentials (AII-983). Only the GitHub Actions envelope sets this, with private
    *  transport; encode the result with `encodeTrustedRunConfig`, since `encodeRunConfig` drops it. */
   credentials?: RunCredentialsV1;
@@ -669,6 +679,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
       : {}),
     ...(input.reviewFix ? { reviewFix: input.reviewFix } : {}),
     ...(input.agentConfig !== undefined ? { agentConfig: validateResolvedAgentSnapshot(input.agentConfig) } : {}),
+    ...(input.repoPromptFiles === "ignore" ? { repoPromptFiles: "ignore" as const } : {}),
   };
 }
 
@@ -746,7 +757,7 @@ function validReviewerMaxTurns(value: unknown): value is number {
 function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   const { v, issue, prNumber, baseBranch, runnerPhase, branchPrefix, skillsRepo,
     runnerCallbackUrl, maxTurns, maxIterations, commentInstruction, sensitiveFiles,
-    profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, kgSourceRepo,
+    profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, repoPromptFiles, kgSourceRepo,
     kgDryRun, kgSourceRef, referenceRepos, baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
     reviewers, reviewProcess, trustedReviewAuthors, retryPolicy, reviewFix, agentConfig } = cfg;
   const out: RunConfigV1 = { v, issue };
@@ -782,6 +793,9 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (planningContext !== undefined) out.planningContext = planningContext;
   if (groupingParent !== undefined) out.groupingParent = groupingParent;
   if (dependencyTokenScope !== undefined) out.dependencyTokenScope = dependencyTokenScope;
+  // Drop-on-invalid: only the exact string is meaningful, and an unexpected value must not fail
+  // a run (an old orchestrator and a new runner can meet during a deploy).
+  if (repoPromptFiles === "ignore") out.repoPromptFiles = "ignore";
   if (kgSourceRepo !== undefined) out.kgSourceRepo = kgSourceRepo;
   if (baseline !== undefined) out.baseline = baseline;
   if (kgBaseMode !== undefined) out.kgBaseMode = kgBaseMode;

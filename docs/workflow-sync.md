@@ -9,10 +9,14 @@ A sync opens (or updates) one pull request in the target repo. It touches three 
 | Set | Files | Rule |
 |---|---|---|
 | Always-synced | `workflows/claude-implement.yml` → `.github/workflows/<mapping.workflowFile>`, `workflows/claude-plan.yml` → `.github/workflows/<mapping.planningWorkflowFile>` (defaults `claude-implement.yml`, `claude-plan.yml`) | Overwritten on every sync when the content differs. A workflow file the mapping does not name is never written, changed, or deleted |
-| `SEED_ONCE_FILES` | `workflows/WORKFLOW.md` → `WORKFLOW.md`, `workflows/PLANNING.md` → `PLANNING.md` | Written only when absent on both the base branch and the sync branch; never overwritten |
+| `SEED_ONCE_FILES` | `workflows/WORKFLOW.md` → `WORKFLOW.md`, `workflows/PLANNING.md` → `PLANNING.md` | Written only when absent on both the base branch and the sync branch; never overwritten. Skipped entirely when the creation setting `repoPromptFiles` is `ignore` |
 | `REMOVE_FILES` | `.github/workflows/comment-trigger.yml`, `.github/workflows/claude-kg-refresh.yml` | Deleted from the sync branch when present |
 
 Templates are read from the orchestrator's package root (`templatesRoot` overrides it in tests). A missing always-synced template throws; a missing seed template is skipped.
+
+## Prompt files and the creation setting
+
+`WORKFLOW.md` and `PLANNING.md` are seeded only while the orchestrator's `repoPromptFiles` creation setting (the `repo_prompt_files` settings row) is `use`, its default. A sync whose options set `seedPromptFiles: false` writes neither file and lists neither in the sync pull request body; `runWorkflowSync` in `src/workflow-sync-queue.ts` sets it from `getRepoPromptFiles()`, so the setting `ignore` stops the sync re-adding the files a deleted one would otherwise come back. The setting is read in the queue rather than in `workflow-sync.ts`, so that module keeps no database import. Existing prompt files are untouched either way, and the always-synced workflows are still written. The Setup page's `github.repo-prompt-files` check reports a repository's prompt files and what to do about them.
 
 The dispatcher calls the workflow by the mapping's `workflowFile` (implement) and `planningWorkflowFile` (planning), so the sync delivers the templates under those names (AII-738/AII-739). Two orchestrators can serve one repo during a migration, each with its own names; neither sync touches the other's files. Before any write — before even the initial repo lookup — `syncWorkflowTemplates` checks both names with the exported `isBareWorkflowFileName` and throws when a name is not a bare `.yml`/`.yaml` file name (no `/`, no `\`, no `..`). The thrown message names both the offending field (`workflowFile` or `planningWorkflowFile`) and the rule. It then checks the pair with the exported `workflowFileNamesCollide` and throws when the two names are equal, since both would resolve to the same `.github/workflows/` path.
 

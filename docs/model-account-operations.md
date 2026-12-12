@@ -203,7 +203,14 @@ It reads `CLAUDE_CODE_OAUTH_TOKEN` first, then `ANTHROPIC_API_KEY`. When both ar
 present, the token wins and the command reports that the key was ignored. Bedrock
 is outside this migration. `RUNNER_TOKEN_SECRET` must be set before adoption can write.
 The BuildDown control plane applies `stageDefaults` through the admin tool
-`apply_creation_settings`.
+`apply_creation_settings`. The same call accepts `repoPromptFiles`: `ignore`
+selects ignoring the prompt text and model in repository `PLANNING.md` and
+`WORKFLOW.md`; `use` selects using those files. It is stored as the settings-table
+row `repo_prompt_files`, with no environment seed. `getRepoPromptFiles()` defaults
+to `use` for a missing row, unknown value, or database error. Each name reports
+its own result: `applied` when written, `unchanged` when already stored,
+`unsupported` / `invalid_value` for other values, or `skipped` /
+`resolution_failed` if storage fails, without failing the other names.
 
 The command creates `adopted-env-claude-subscription` or
 `adopted-env-anthropic-api-key`, stores the value encrypted at the matching

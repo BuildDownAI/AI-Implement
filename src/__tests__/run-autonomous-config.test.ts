@@ -42,6 +42,27 @@ describe("resolveRunnerInputs", () => {
       expect(inputs.maxTurns).toBe(7);
     });
 
+    it("sets repoPromptFiles only when the envelope carries the exact value", () => {
+      const base = { v: 1 as const, issue: { id: "e", identifier: "AII-9", title: "t", description: "d" } };
+      const withIgnore = resolveRunnerInputs({
+        AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig({ ...base, repoPromptFiles: "ignore" }),
+        ...BASE_ENV,
+      } as NodeJS.ProcessEnv);
+      expect(withIgnore.repoPromptFiles).toBe("ignore");
+
+      const absent = resolveRunnerInputs({
+        AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(base),
+        ...BASE_ENV,
+      } as NodeJS.ProcessEnv);
+      expect("repoPromptFiles" in absent).toBe(false);
+
+      const invalid = resolveRunnerInputs({
+        AI_IMPLEMENT_RUN_CONFIG: Buffer.from(JSON.stringify({ ...base, repoPromptFiles: "other" }), "utf-8").toString("base64"),
+        ...BASE_ENV,
+      } as NodeJS.ProcessEnv);
+      expect("repoPromptFiles" in invalid).toBe(false);
+    });
+
     it("maps all envelope fields correctly", () => {
       const env = {
         AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig({
