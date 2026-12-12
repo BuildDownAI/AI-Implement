@@ -1841,7 +1841,7 @@ describe("ChatGPT plan token expiry resume", () => {
       };
     };
     const expiredResult = (): CodexTransportResult => {
-      const r = result({ tokens: [4, 2], tokenExpired: true, threadId: "th-1" });
+      const r = result({ tokens: [10020, 100], tokenExpired: true, threadId: "th-1" });
       return { ...r, result: { ...r.result, exitCode: 1, terminalStatus: { subtype: "error", isError: true }, stderr: "codex app-server transport: turn_failed" } };
     };
 
@@ -1864,7 +1864,7 @@ describe("ChatGPT plan token expiry resume", () => {
       const driver: CodexProtocolDriver = {
         run: async (i) => {
           inputs.push(i);
-          return inputs.length === 1 ? expiredResult() : result({ tokens: [6, 3] });
+          return inputs.length === 1 ? expiredResult() : result({ tokens: [26020, 260] });
         },
       };
       const { executor, log } = makePlan([{ hang: true, dieOn: ["SIGTERM"] }], { protocolDriver: driver });
@@ -1880,8 +1880,9 @@ describe("ChatGPT plan token expiry resume", () => {
       expect(log[1].args[0]).toBe("app-server");
       expect(new Set(homes).size).toBe(1);
       expect(existsSync(homes[0])).toBe(false);
-      expect(out.telemetry?.tokensIn).toBe(10);
-      expect(out.telemetry?.tokensOut).toBe(5);
+      // Session-local sums: 10020/100 from the expired attempt plus 26020/260 from the resumed one.
+      expect(out.telemetry?.tokensIn).toBe(36040);
+      expect(out.telemetry?.tokensOut).toBe(360);
     });
 
     it("populates a shared ChatGPT plan view with skills once: the second attempt keeps the copy and the view is removed", async () => {

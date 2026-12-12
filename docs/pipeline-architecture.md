@@ -500,6 +500,22 @@ rows. A resumed thread reports the sums of the whole thread in `turn.completed`
 its requests. Later token and cache sums replace earlier sums for that thread;
 costs remain additive. A caller with a custom executor gives no rows.
 
+For the Codex app-server path, a resumed session (`thread/resume`) is different:
+after a token expiry the app-server replays the previous turn's last usage before
+it answers `turn/start`. In an experiment with Codex 0.159.2 (2026-12-12) the
+replay repeated the earlier turn's `total` 10020 / 1000 / 100 and `last`
+4005 / 400 / 40 under the old turn id; the new turn's messages then continued
+the thread's totals and ended at 36040 / 3600 / 360. The adapter treats that
+deferred old-turn message as the session's **base value**: it adds no request
+row and sets no sums. Every later message reports its `total` minus the base
+for input, cached input and output, so the session reports only its own tokens
+(36040 / 3600 / 360 minus 10020 / 1000 / 100 is 26020 / 2600 / 260). Without a
+replayed copy the base is zero. Absent cached input on either the base or the
+latest message makes `cacheReadTokens` null, and a base greater than a later
+total in any available field is `malformed_message`. Because the sums are now
+session-local, the executor's addition of both attempts recovers the thread's
+total (10020 + 26020 = 36040).
+
 With `callDetails: true`, the runner records kind, turns, rounded duration and the
 rows in the call record's `details`, then removes rows from returned or thrown
 telemetry so step outputs do not retain them. Turns comes from Claude Code only;
