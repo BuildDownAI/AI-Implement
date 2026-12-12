@@ -5,6 +5,7 @@ import type { RepositoryFacts } from "../../github.js";
 import type { WorkflowSyncJob } from "../../workflow-sync-queue.js";
 import { GitHubApiError } from "../../github-errors.js";
 import type { PreflightCheckResult } from "../../kg-refresh.js";
+import { REPO_PROMPT_FILES_KEY } from "../../orchestrator-settings.js";
 import { GITHUB_CONFIG_CHECKS, ownerRepositoryRequests, workflowFileExpression, workflowFiles } from "../../setup-checks/github-config.js";
 import type { GitHubSetupFacts, SetupCheckContext, SetupCheckOutcome } from "../../setup-checks/index.js";
 import type { AppDelivery } from "../../webhook-redelivery.js";
@@ -70,7 +71,7 @@ describe("ownerRepositoryRequests", () => {
 
     expect(ownerRepositoryRequests(mappings, "o")).toEqual([{
       repo: "app",
-      expressions: ["develop", "HEAD:.github/workflows/impl.yml", "develop:.github/workflows/impl.yml", "HEAD:.github/workflows/plan.yml", "develop:.github/workflows/plan.yml"],
+      expressions: ["develop", "HEAD:.github/workflows/impl.yml", "develop:.github/workflows/impl.yml", "HEAD:.github/workflows/plan.yml", "develop:.github/workflows/plan.yml", "HEAD:PLANNING.md", "HEAD:WORKFLOW.md"],
       openPullRequestHeads: ["bot/sync/ai-implement"],
     }]);
   });
@@ -102,7 +103,7 @@ describe("ownerRepositoryRequests", () => {
 
     const [request, ...rest] = ownerRepositoryRequests(mappings, "o");
     expect(rest).toEqual([]);
-    expect(request.expressions).toEqual(["main", "HEAD:.github/workflows/impl.yml", "main:.github/workflows/impl.yml", "HEAD:.github/workflows/ops.yml", "main:.github/workflows/ops.yml"]);
+    expect(request.expressions).toEqual(["main", "HEAD:.github/workflows/impl.yml", "main:.github/workflows/impl.yml", "HEAD:PLANNING.md", "HEAD:WORKFLOW.md", "HEAD:.github/workflows/ops.yml", "main:.github/workflows/ops.yml"]);
     expect(request.openPullRequestHeads).toEqual(["sync/ai-implement"]);
   });
 
@@ -523,6 +524,55 @@ describe("github.workflow-mapping-branch", () => {
     expect(await run("github.workflow-mapping-branch", onBranch(withFiles))).toEqual([expect.objectContaining({ state: "pass" })]);
     const without = repoFacts({ exists: { develop: true } });
     expect(await run("github.workflow-mapping-branch", onBranch(without))).toEqual([expect.objectContaining({ state: "fail", detail: "acme/app's project branch develop differs from its default branch main and lacks claude-implement.yml, so dispatches to it fail" })]);
+  });
+});
+
+describe("github.repo-prompt-files", () => {
+  const PLANNING = "HEAD:PLANNING.md";
+  const WORKFLOW = "HEAD:WORKFLOW.md";
+  const withFiles = (exists: Record<string, boolean>, setting: string | null = null) => context(
+    { repositories: async () => new Map([["app", repoFacts({ exists })]]) },
+    { readSetting: (key) => (key === REPO_PROMPT_FILES_KEY ? setting : null) },
+  );
+
+  it("passes when the repo has neither file", async () => {
+    expect(await run("github.repo-prompt-files", withFiles({}))).toEqual([
+      { state: "pass", project: "ENG", detail: "acme/app has no PLANNING.md or WORKFLOW.md" },
+    ]);
+  });
+
+  it("passes when only WORKFLOW.md exists and the setting is ignore, since its hooks still run", async () => {
+    expect(await run("github.repo-prompt-files", withFiles({ [WORKFLOW]: true }, "ignore"))).toEqual([
+      { state: "pass", project: "ENG", detail: "acme/app has WORKFLOW.md; its prompt text and model are ignored, and its hooks run" },
+    ]);
+  });
+
+  it("warns when PLANNING.md exists and the setting is ignore, with the fix that deletes it", async () => {
+    const [row] = await run("github.repo-prompt-files", withFiles({ [PLANNING]: true }, "ignore"));
+    expect(row).toMatchObject({
+      state: "warn",
+      project: "ENG",
+      detail: "acme/app has PLANNING.md; this orchestrator tells its runs to ignore their prompt text and model. The setup, verify and teardown hooks in WORKFLOW.md still run",
+    });
+    expect(row.fix?.startsWith("Delete PLANNING.md.")).toBe(true);
+  });
+
+  it("warns when only WORKFLOW.md exists with no stored setting, naming repoPromptFiles=ignore", async () => {
+    const [row] = await run("github.repo-prompt-files", withFiles({ [WORKFLOW]: true }));
+    expect(row).toMatchObject({
+      state: "warn",
+      project: "ENG",
+      detail: "acme/app has WORKFLOW.md; they replace the built-in prompts, and an old file can make every planning run fail",
+    });
+    expect(row.fix).toContain("repoPromptFiles=ignore");
+  });
+
+  it("lists both files in order, and any value but ignore counts as use", async () => {
+    const [row] = await run("github.repo-prompt-files", withFiles({ [PLANNING]: true, [WORKFLOW]: true }, "use"));
+    expect(row).toMatchObject({
+      state: "warn",
+      detail: "acme/app has PLANNING.md and WORKFLOW.md; they replace the built-in prompts, and an old file can make every planning run fail",
+    });
   });
 });
 

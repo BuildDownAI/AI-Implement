@@ -77,6 +77,8 @@ export interface WorkflowSyncOptions {
   templatesRoot?: string;
   fetchImpl?: typeof fetch;
   getInstallationTokenImpl?: typeof getInstallationToken;
+  /** Whether the sync may add the seed-once prompt files (`SEED_ONCE_FILES`). Defaults to true. */
+  seedPromptFiles?: boolean;
 }
 
 export interface WorkflowSyncResult {
@@ -346,15 +348,16 @@ async function findSyncPr(
   return prs[0] ?? null;
 }
 
-function syncPrBody(alwaysSynced: AlwaysSyncFile[]): string {
+function syncPrBody(alwaysSynced: AlwaysSyncFile[], seedPromptFiles: boolean): string {
   return [
     "Auto-synced from ai-implement.",
     "",
     "**Always updated:**",
     ...alwaysSynced.map((file) => `- \`${file.remote}\``),
-    "",
-    "**Added once (never overwritten):**",
-    ...SEED_ONCE_FILES.map((file) => `- \`${file.remote}\` — ${file.description}`),
+    // The sync adds no prompt file when the creation setting ignores them, so the body lists none.
+    ...(seedPromptFiles
+      ? ["", "**Added once (never overwritten):**", ...SEED_ONCE_FILES.map((file) => `- \`${file.remote}\` — ${file.description}`)]
+      : []),
     "",
     "**Removed:**",
     ...REMOVE_FILES.map((file) => `- \`${file.remote}\``),
@@ -367,15 +370,16 @@ async function createSyncPr(params: {
   baseBranch: string;
   syncBranch: string;
   alwaysSynced: AlwaysSyncFile[];
+  seedPromptFiles: boolean;
 }): Promise<PullRequest> {
-  const { gh, repo, baseBranch, syncBranch, alwaysSynced } = params;
+  const { gh, repo, baseBranch, syncBranch, alwaysSynced, seedPromptFiles } = params;
   return await gh.request<PullRequest>(`/repos/${repo}/pulls`, {
     method: "POST",
     body: JSON.stringify({
       title: "Sync AI implementation workflow files",
       head: syncBranch,
       base: baseBranch,
-      body: syncPrBody(alwaysSynced),
+      body: syncPrBody(alwaysSynced, seedPromptFiles),
     }),
   });
 }
@@ -414,6 +418,7 @@ export async function syncWorkflowTemplates(
     };
   }
   const templatesRoot = options.templatesRoot ?? packageRoot();
+  const seedPromptFiles = options.seedPromptFiles ?? true;
   const getToken = options.getInstallationTokenImpl ?? getInstallationToken;
   const token = await getToken(options.githubAppId, options.githubAppPrivateKey, mapping.owner);
   const gh = new GitHubClient(token, options.fetchImpl ?? fetch);
@@ -458,19 +463,21 @@ export async function syncWorkflowTemplates(
     if (changed) changedFiles.push(file.remote);
   }
 
-  for (const file of SEED_ONCE_FILES) {
-    const content = readTemplate(templatesRoot, file.local);
-    if (content === null) continue;
-    const changed = await syncMaybeSeedFile({
-      gh,
-      repo: targetRepo,
-      baseBranch,
-      syncBranch,
-      localContent: content,
-      remotePath: file.remote,
-      message: file.message,
-    });
-    if (changed) changedFiles.push(file.remote);
+  if (seedPromptFiles) {
+    for (const file of SEED_ONCE_FILES) {
+      const content = readTemplate(templatesRoot, file.local);
+      if (content === null) continue;
+      const changed = await syncMaybeSeedFile({
+        gh,
+        repo: targetRepo,
+        baseBranch,
+        syncBranch,
+        localContent: content,
+        remotePath: file.remote,
+        message: file.message,
+      });
+      if (changed) changedFiles.push(file.remote);
+    }
   }
 
   for (const file of REMOVE_FILES) {
@@ -498,7 +505,7 @@ export async function syncWorkflowTemplates(
     };
   }
 
-  const finalPr = pr ?? await createSyncPr({ gh, repo: targetRepo, baseBranch, syncBranch, alwaysSynced: syncedFiles });
+  const finalPr = pr ?? await createSyncPr({ gh, repo: targetRepo, baseBranch, syncBranch, alwaysSynced: syncedFiles, seedPromptFiles });
   return {
     status: pr ? "pr-updated" : "pr-opened",
     targetRepo,

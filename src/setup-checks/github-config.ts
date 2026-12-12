@@ -5,6 +5,7 @@ import { appCredentialsProblem, appCredentialsRefused, appInstallUrl, CLOCK_SKEW
 import { GITHUB_APP_EVENTS, GITHUB_APP_PERMISSIONS, permissionLevelCovers } from "../github-app-permissions.js";
 import { GitHubApiError } from "../github-errors.js";
 import type { RepositoryFacts, RepositoryFactsRequest } from "../github.js";
+import { REPO_PROMPT_FILES_KEY } from "../orchestrator-settings.js";
 import { githubRepoParts } from "../reference-repos.js";
 import { resolveReviewProcess } from "../review-process.js";
 import { resolveExecutionPath } from "../runner-mode.js";
@@ -25,6 +26,12 @@ export function workflowFiles(mapping: RepoMapping): string[] {
   return [mapping.workflowFile, ...(mapping.planningEnabled && mapping.planningWorkflowFile ? [mapping.planningWorkflowFile] : [])];
 }
 
+/** The root prompt files the creation setting `repoPromptFiles` decides whether runs read, in the order the checks list them. */
+const REPO_PROMPT_FILES = ["PLANNING.md", "WORKFLOW.md"];
+
+/** The expression naming `file` at a repository's root on GitHub's default branch. */
+const promptFileExpression = (file: string): string => `HEAD:${file}`;
+
 /**
  * Every repository on `owner` that some project's runs read, with what the checks look up in it.
  * Repository names are lowercased, as GitHub matches them, so a repository read by two projects is asked for once.
@@ -41,7 +48,8 @@ export function ownerRepositoryRequests(mappings: Record<string, RepoMapping>, o
   for (const mapping of Object.values(mappings)) {
     const files = workflowFiles(mapping).flatMap((file) => [workflowFileExpression(null, file), workflowFileExpression(mapping.defaultBranch, file)]);
     // The bare branch tells a missing branch from a branch that lacks the files.
-    const expressions = [mapping.defaultBranch, ...files];
+    // The root prompt files are read on GitHub's default branch, as a run resolves them.
+    const expressions = [mapping.defaultBranch, ...files, ...REPO_PROMPT_FILES.map(promptFileExpression)];
     ask(mapping.owner, mapping.repo, expressions, [buildSyncBranchName(mapping.branchPrefix)]);
     for (const reference of mapping.referenceRepos ?? []) {
       const parts = githubRepoParts(reference.repo);
@@ -535,6 +543,47 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
         fix: `Merge the workflow files into ${branch}, or set the project's Default Branch at /admin#projects to ${facts.defaultBranch}.`,
       };
     }, (mapping) => notOnGitHubActions(ctx, mapping, "workflow files")),
+  }),
+  defineCheck({
+    id: "github.repo-prompt-files",
+    title: "Repo prompt files",
+    group: "github",
+    tier: "feature",
+    onAdminPath: false,
+    perProject: true,
+    verifiable: true,
+    contextReaders: ["env", "mappings", "readSetting"],
+    githubReaders: ["app", "installation", "repositories"],
+    settingsRows: [REPO_PROMPT_FILES_KEY],
+    waitsOnChecks: ["env.github-app", "github.app-identity", "github.installation", "github.permissions"],
+    // Warn, never fail: a repo may keep the files on purpose, for their hooks.
+    run: (ctx) => judgeProjects(ctx, "the projects' prompt files", async (_app, mapping) => {
+      const { owner, repo } = mapping;
+      const read = await projectRepository(ctx, mapping);
+      if ("outcome" in read) return read.outcome;
+      const present = REPO_PROMPT_FILES.filter((file) => read.facts.exists[promptFileExpression(file)]);
+      const name = `${owner}/${repo}`;
+      if (present.length === 0) return { state: "pass", detail: `${name} has no PLANNING.md or WORKFLOW.md` };
+      const files = fileList(present);
+      // A row value other than `ignore` counts as `use`, as getRepoPromptFiles reads it.
+      const ignored = ctx.readSetting(REPO_PROMPT_FILES_KEY) === "ignore";
+      // WORKFLOW.md alone may be kept for its hooks, so that case is not a fault while the files are ignored.
+      if (ignored && present.length === 1 && present[0] === "WORKFLOW.md") {
+        return { state: "pass", detail: `${name} has WORKFLOW.md; its prompt text and model are ignored, and its hooks run` };
+      }
+      if (ignored) {
+        return {
+          state: "warn",
+          detail: `${name} has ${files}; this orchestrator tells its runs to ignore their prompt text and model. The setup, verify and teardown hooks in WORKFLOW.md still run`,
+          fix: "Delete PLANNING.md. Delete WORKFLOW.md too, unless it has setup, verify or teardown hooks.",
+        };
+      }
+      return {
+        state: "warn",
+        detail: `${name} has ${files}; they replace the built-in prompts, and an old file can make every planning run fail`,
+        fix: "Delete the files (keep WORKFLOW.md if it has hooks), or apply the creation setting repoPromptFiles=ignore from the control plane.",
+      };
+    }),
   }),
   defineCheck({
     id: "github.reference-repos",
