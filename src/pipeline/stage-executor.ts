@@ -281,7 +281,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       if (selection.agent === "codex") delete call.maxTurns;
 
       // An own-key lookup by the exact model id of this call: a fallback or A/B model uses its own
-      // entry, and an inherited key is ignored. A saved map replaces the default wholesale.
+      // entry, and an inherited key is ignored. A save changes one model entry; the run config
+      // carries the runner's full settings map.
       const settings = options.modelSettings && Object.hasOwn(options.modelSettings, selection.model)
         ? options.modelSettings[selection.model]
         : undefined;
