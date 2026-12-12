@@ -29,8 +29,8 @@ export function workflowFiles(mapping: RepoMapping): string[] {
 /** The root prompt files the creation setting `repoPromptFiles` decides whether runs read, in the order the checks list them. */
 const REPO_PROMPT_FILES = ["PLANNING.md", "WORKFLOW.md"];
 
-/** The expression naming `file` at a repository's root on GitHub's default branch. */
-const promptFileExpression = (file: string): string => `HEAD:${file}`;
+/** The expression naming `file` at a repository's root on `branch`. */
+const promptFileExpression = (branch: string, file: string): string => `${branch}:${file}`;
 
 /**
  * Every repository on `owner` that some project's runs read, with what the checks look up in it.
@@ -48,8 +48,8 @@ export function ownerRepositoryRequests(mappings: Record<string, RepoMapping>, o
   for (const mapping of Object.values(mappings)) {
     const files = workflowFiles(mapping).flatMap((file) => [workflowFileExpression(null, file), workflowFileExpression(mapping.defaultBranch, file)]);
     // The bare branch tells a missing branch from a branch that lacks the files.
-    // The root prompt files are read on GitHub's default branch, as a run resolves them.
-    const expressions = [mapping.defaultBranch, ...files, ...REPO_PROMPT_FILES.map(promptFileExpression)];
+    // The root prompt files are read on the project's branch, as a run resolves them.
+    const expressions = [mapping.defaultBranch, ...files, ...REPO_PROMPT_FILES.map((file) => promptFileExpression(mapping.defaultBranch, file))];
     ask(mapping.owner, mapping.repo, expressions, [buildSyncBranchName(mapping.branchPrefix)]);
     for (const reference of mapping.referenceRepos ?? []) {
       const parts = githubRepoParts(reference.repo);
@@ -561,7 +561,7 @@ export const GITHUB_CONFIG_CHECKS: readonly SetupCheck[] = [
       const { owner, repo } = mapping;
       const read = await projectRepository(ctx, mapping);
       if ("outcome" in read) return read.outcome;
-      const present = REPO_PROMPT_FILES.filter((file) => read.facts.exists[promptFileExpression(file)]);
+      const present = REPO_PROMPT_FILES.filter((file) => read.facts.exists[promptFileExpression(mapping.defaultBranch, file)]);
       const name = `${owner}/${repo}`;
       if (present.length === 0) return { state: "pass", detail: `${name} has no PLANNING.md or WORKFLOW.md` };
       const files = fileList(present);
