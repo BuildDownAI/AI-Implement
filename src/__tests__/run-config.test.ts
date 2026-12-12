@@ -63,6 +63,27 @@ describe("run-config envelope", () => {
     const b64 = Buffer.from(JSON.stringify(withExtra), "utf-8").toString("base64");
     expect(decodeRunConfig(b64).issue.identifier).toBe("AII-1");
   });
+  it("keeps repoPromptFiles: ignore on a raw decode and leaves unrelated issue data intact", () => {
+    const b64 = Buffer.from(JSON.stringify({ ...full, repoPromptFiles: "ignore" }), "utf-8").toString("base64");
+    const decoded = decodeRunConfig(b64);
+    expect(decoded.repoPromptFiles).toBe("ignore");
+    expect(decoded.issue).toEqual(full.issue);
+    expect(decoded.issue.identifier).toBe("AII-1");
+    expect(decoded.prNumber).toBe("42");
+  });
+  it("drops an invalid repoPromptFiles value without throwing and without materializing the key", () => {
+    const b64 = Buffer.from(JSON.stringify({ ...full, repoPromptFiles: "other" }), "utf-8").toString("base64");
+    const decoded = decodeRunConfig(b64);
+    expect("repoPromptFiles" in decoded).toBe(false);
+    expect(decoded.issue.identifier).toBe("AII-1");
+  });
+  it("does not materialize repoPromptFiles when absent", () => {
+    expect("repoPromptFiles" in decodeRunConfig(encodeRunConfig(full))).toBe(false);
+  });
+  it("round-trips repoPromptFiles: ignore through the generic encoder", () => {
+    const cfg: RunConfigV1 = { ...full, repoPromptFiles: "ignore" };
+    expect(decodeRunConfig(encodeRunConfig(cfg)).repoPromptFiles).toBe("ignore");
+  });
   it("throws on unsupported version", () => {
     const b64 = Buffer.from(JSON.stringify({ ...full, v: 2 }), "utf-8").toString("base64");
     expect(() => decodeRunConfig(b64)).toThrow(/unsupported run_config version/i);
@@ -1118,6 +1139,76 @@ describe("modelFallbacks", () => {
 });
 
 
+describe("modelSettings", () => {
+  const settings = {
+    "openai/gpt-5": { body: { temperature: 0.2, reasoning: { effort: "high" } }, contextTokens: 400_000 },
+    "deepseek/deepseek-v4.1-flash-1017": { contextTokens: 1_000_000 },
+  };
+
+  it("is held by both builders", () => {
+    const input = { issue: full.issue, mapping: makeMapping(), baseBranch: "testing", retryPolicy: DEFAULT_RETRY_POLICY, modelSettings: settings };
+    expect(buildImplRunConfig(input).modelSettings).toEqual(settings);
+    expect(buildRunConfig({ ...input, runnerPhase: "implementation" }).modelSettings).toEqual(settings);
+  });
+
+  it("keeps a valid map through public and trusted encode/decode and diagnostic projection", () => {
+    const input = { issue: full.issue, mapping: makeMapping(), baseBranch: "testing", retryPolicy: DEFAULT_RETRY_POLICY, modelSettings: settings };
+    for (const built of [buildImplRunConfig(input), buildRunConfig({ ...input, runnerPhase: "implementation" })]) {
+      expect(decodeRunConfig(encodeRunConfig(built)).modelSettings).toEqual(settings);
+      expect(decodeTrustedRunConfig(encodeTrustedRunConfig(built)).modelSettings).toEqual(settings);
+      expect(diagnosticProjection(built).modelSettings).toEqual(settings);
+    }
+  });
+
+  it("stays absent when undefined", () => {
+    const built = buildRunConfig({ issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null });
+    expect("modelSettings" in built).toBe(false);
+    expect("modelSettings" in decodeRunConfig(encodeRunConfig(built))).toBe(false);
+  });
+
+  it("preserves an empty map in the encoded JSON and after decode", () => {
+    const built = buildRunConfig({
+      issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: {},
+    });
+    const encodedJson = JSON.parse(Buffer.from(encodeRunConfig(built), "base64").toString());
+    expect(encodedJson).toHaveProperty("modelSettings", {});
+    expect(decodeRunConfig(encodeRunConfig(built))).toHaveProperty("modelSettings", {});
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: {} })).toString("base64");
+    expect(decodeRunConfig(raw)).toHaveProperty("modelSettings", {});
+  });
+
+  // A bad value must fail closed on every path through pickKnownKeys, including a map
+  // attached to an already-built config and a raw decoder input (so encoder rejection
+  // cannot hide a missing decode check). Construct decoder inputs directly.
+  const badValues: Array<[string, unknown]> = [
+    ["contextTokens zero", { m: { contextTokens: 0 } }],
+    ["wrong map type", null],
+    ["unknown entry key", { m: { contextTokens: 10, cache: true } }],
+    ["body not an object", { m: { body: "temperature=0" } }],
+  ];
+
+  it.each(badValues)("throws on a bad value (%s) from both encoders", (_label, bad) => {
+    const built = buildRunConfig({
+      issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: settings,
+    });
+    const raw = { ...built, modelSettings: bad } as RunConfigV1;
+    expect(() => encodeRunConfig(raw)).toThrow(/modelSettings/);
+    expect(() => encodeTrustedRunConfig(raw)).toThrow(/modelSettings/);
+  });
+
+  it.each(badValues)("throws on a bad value (%s) from both decoders and diagnostics", (_label, bad) => {
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: bad })).toString("base64");
+    expect(() => decodeRunConfig(raw)).toThrow(/modelSettings/);
+    expect(() => decodeTrustedRunConfig(raw)).toThrow(/modelSettings/);
+    expect(() => diagnosticProjection({ ...full, modelSettings: bad } as RunConfigV1)).toThrow(/modelSettings/);
+  });
+
+  it("keeps no-modelSettings envelopes byte-for-byte unchanged", () => {
+    const input = { issue: full.issue, mapping: makeMapping(), retryPolicy: null, runnerPhase: "planning" as const };
+    expect(encodeRunConfig(buildRunConfig({ ...input, modelSettings: undefined }))).toBe(encodeRunConfig(buildRunConfig(input)));
+  });
+});
+
 describe("accountFallbacks", () => {
   const entry = { accountProfileId: "B", profileRevision: 2, agent: "codex" as const, provider: "openai" as const, authMode: "openai-api-key" as const, model: "model-b" };
   const accountFallbacks = { implementation: [entry, { ...entry, accountProfileId: "C", profileRevision: 3, model: "model-c" }] };
@@ -1226,5 +1317,24 @@ describe("KG sources document transport", () => {
     expect(validateKgSourcesDocument(kgSourcesYml)).toBe(kgSourcesYml);
     expect(decodeRunConfig(encoded).kgSourcesYml).toBe(kgSourcesYml);
     expect(encoded.length).toBeLessThan(65535);
+  });
+});
+
+describe("repo prompt setting builders", () => {
+  const input = { issue: { id: "i", identifier: "AII-1", title: "t", description: "d" }, mapping: makeMapping(), baseBranch: "main", retryPolicy: DEFAULT_RETRY_POLICY };
+  const builders = [
+    (extra: { repoPromptFiles?: "ignore"; agentConfig?: ReturnType<typeof makeSnapshot> }) => buildImplRunConfig({ ...input, ...extra }),
+    (extra: { repoPromptFiles?: "ignore"; agentConfig?: ReturnType<typeof makeSnapshot> }) => buildRunConfig({ ...input, baseBranch: undefined, runnerPhase: "implementation", ...extra }),
+  ];
+  it.each(builders)("conditionally stamps after agentConfig and preserves absent bytes", (build) => {
+    const expected = Buffer.from('{"v":1,"issue":{"id":"i","identifier":"AII-1","title":"t","description":"d"},"runnerPhase":"implementation","callDetails":true,"retryPolicy":{"requestRetries":2,"stageRetries":1,"pushRetries":2,"backoffInitialMs":30000,"backoffMaxMs":300000,"backoffJitter":0.2,"reviewMaxTurns":30}}').toString("base64");
+    for (const extra of [{}, { repoPromptFiles: undefined }]) {
+      expect(build(extra)).not.toHaveProperty("repoPromptFiles");
+      expect(encodeRunConfig(build(extra))).toBe(expected);
+    }
+    const cfg = build({ repoPromptFiles: "ignore", agentConfig: makeSnapshot() });
+    expect(cfg.repoPromptFiles).toBe("ignore");
+    const keys = Object.keys(cfg);
+    expect(keys.indexOf("repoPromptFiles")).toBe(keys.indexOf("agentConfig") + 1);
   });
 });

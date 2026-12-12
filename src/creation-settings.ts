@@ -11,6 +11,7 @@
  */
 import { getOrchestratorDefaults } from "./agent-config-store.js";
 import { getDb } from "./dedup.js";
+import { REPO_PROMPT_FILES_KEY } from "./orchestrator-settings.js";
 import { createModelProtectedSecrets } from "./model-protected-secrets.js";
 import type { ModelProtectedSecrets } from "./model-protected-secrets.js";
 import {
@@ -60,7 +61,9 @@ export function applyCreationSettings(
     name,
     name === "stageDefaults"
       ? applyStageDefaultsSafely(value, deps)
-      : { status: "unsupported", reason: "unknown_setting" },
+      : name === "repoPromptFiles"
+        ? applyRepoPromptFilesSafely(value)
+        : { status: "unsupported", reason: "unknown_setting" },
   ]));
   // Names and statuses only; a credential value never reaches a log line.
   const summary = Object.entries(results).map(([name, result]) => `${name}=${result.status}`).join(" ");
@@ -99,5 +102,20 @@ function applyStageDefaults(value: string, deps: CreationSettingsDeps): Creation
     return error instanceof EnvironmentCredentialError && error.status === 404
       ? { status: "skipped", reason: "no_credential" }
       : { status: "skipped", reason: "resolution_failed" };
+  }
+}
+
+function applyRepoPromptFilesSafely(value: string): CreationSettingResult {
+  if (value !== "ignore" && value !== "use") return { status: "unsupported", reason: "invalid_value" };
+  try {
+    const db = getDb();
+    const row = db.prepare("SELECT value FROM settings WHERE key = ?").get(REPO_PROMPT_FILES_KEY) as
+      | { value: string }
+      | undefined;
+    if (row?.value === value) return { status: "unchanged" };
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(REPO_PROMPT_FILES_KEY, value);
+    return { status: "applied" };
+  } catch {
+    return { status: "skipped", reason: "resolution_failed" };
   }
 }

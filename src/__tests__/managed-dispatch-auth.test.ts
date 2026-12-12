@@ -274,6 +274,50 @@ describe("prepareManagedDispatch", () => {
 
 });
 
+describe("model settings read (AII-2338)", () => {
+  const SETTINGS = { "some/model": { contextTokens: 100_000, body: { temperature: 0.2 } } };
+
+  it("reads once before preparation and carries the checked map onto the decision and run config", async () => {
+    const reader = vi.fn(async () => SETTINGS);
+    runtime.readModelSettings = reader;
+    const prepare = vi.spyOn(prepMod, "prepareAgentRun");
+    const decision = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(reader.mock.invocationCallOrder[0]).toBeLessThan(prepare.mock.invocationCallOrder[0]!);
+    // `checkModelSettings` returns a clean JSON copy; the value is equal, not the same object.
+    expect(decision.modelSettings).toEqual(SETTINGS);
+    expect(adapter.managedRunConfigFields(decision).modelSettings).toEqual(SETTINGS);
+  });
+
+  const failCases: Array<[string, () => Promise<unknown>]> = [
+    ["rejects", async () => { throw new Error("ingress unavailable"); }],
+    ["answers an invalid map", async () => ({ "some/model": { contextTokens: 0 } })],
+  ];
+  it.each(failCases)("holds with preparation_failed and prepares nothing when the reader %s", async (_name, answer) => {
+    runtime.readModelSettings = vi.fn(answer);
+    const prepare = vi.spyOn(prepMod, "prepareAgentRun");
+    expect(await adapter.prepareManagedDispatch(req(), runtime)).toEqual({ kind: "hold", code: "preparation_failed" });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(prepMod.loadStoredSnapshot("d1")).toBeNull();
+    expect(count("model_credential_grants")).toBe(0);
+  });
+
+  it("carries no map when the runtime has no reader", async () => {
+    const decision = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(decision).not.toHaveProperty("modelSettings");
+    expect(adapter.managedRunConfigFields(decision)).not.toHaveProperty("modelSettings");
+  });
+
+  it("preserves an empty map and omits every non-launch decision from the run config fields", async () => {
+    expect(adapter.managedRunConfigFields({ kind: "launch", snapshot: {} as never, modelSettings: {} }))
+      .toHaveProperty("modelSettings", {});
+    expect(adapter.managedRunConfigFields({ kind: "legacy" })).not.toHaveProperty("modelSettings");
+    const hold: AdapterModule.ManagedDispatchDecision = { kind: "hold", code: "x" };
+    expect(adapter.managedRunConfigFields(hold)).not.toHaveProperty("modelSettings");
+  });
+});
+
 const CAPABLE = "name: Implement\n# ai-implement-capability: stage-agent-config-v1\n# ai-implement-capability: stage-agent-launch-context-v1\n";
 const WORKFLOW = ".github/workflows/claude-implement.yml";
 

@@ -48,6 +48,7 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
   if (name === "set_builddown_access") return { subject: "grant-test", on: true };
   switch (name) {
+    case "set_model_settings": return { settings: {} };
     case "get_fly_setup": return {};
     case "get_run_details": return { jobId: 1 };
     case "check_openrouter_costs": return { dispatchId: "cost-check" };

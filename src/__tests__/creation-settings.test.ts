@@ -317,3 +317,38 @@ describe("shared defaults function", () => {
     expect(shared).toHaveBeenCalledWith(env, expect.anything());
   });
 });
+
+describe("repoPromptFiles", () => {
+  it.each(["ignore", "use"])("persists %s, repeats unchanged, and switches values", async (value) => {
+    const { REPO_PROMPT_FILES_KEY } = await import("../orchestrator-settings.js");
+    const stored = () => dedup.getDb().prepare("SELECT value FROM settings WHERE key = ?").get(REPO_PROMPT_FILES_KEY);
+    expect(apply({ repoPromptFiles: value })).toEqual({ repoPromptFiles: applied() });
+    expect(stored()).toEqual({ value });
+    expect(apply({ repoPromptFiles: value })).toEqual({ repoPromptFiles: unchanged() });
+    const next = value === "ignore" ? "use" : "ignore";
+    expect(apply({ repoPromptFiles: next })).toEqual({ repoPromptFiles: applied() });
+    expect(stored()).toEqual({ value: next });
+  });
+
+  it("rejects other without writing", () => {
+    const before = dedup.getDb().prepare("SELECT * FROM settings").all();
+    expect(apply({ repoPromptFiles: "other" })).toEqual({ repoPromptFiles: unsupported("invalid_value") });
+    expect(dedup.getDb().prepare("SELECT * FROM settings").all()).toEqual(before);
+  });
+
+  it("isolates a settings write failure from other names", () => {
+    dedup.getDb().exec(`CREATE TRIGGER fail_repo_prompt_files BEFORE INSERT ON settings
+      WHEN NEW.key = 'repo_prompt_files' BEGIN SELECT RAISE(FAIL, 'write failed'); END`);
+    expect(apply({ repoPromptFiles: "ignore", stageDefaults: "configured", futureThing: "x" })).toEqual({
+      repoPromptFiles: skipped("resolution_failed"),
+      stageDefaults: applied(),
+      futureThing: unsupported("unknown_setting"),
+    });
+  });
+
+  it("still applies repoPromptFiles when stageDefaults fails", () => {
+    expect(apply({ stageDefaults: "configured", repoPromptFiles: "ignore" }, {})).toEqual({
+      stageDefaults: skipped("no_credential"), repoPromptFiles: applied(),
+    });
+  });
+});

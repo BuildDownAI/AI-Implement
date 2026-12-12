@@ -156,6 +156,9 @@ describe("dispatch assigns the stage under test through the real ModelAbTest", (
     const runtime = getModelAuthRuntime({ githubAppId: "1", githubAppPrivateKey: "synthetic", sessionImage: "synthetic" });
     runtime.assignModelAbTestRow = (projectKey, issueId, stage, stagesUnderTest) =>
       assignModelAbTestRow(projectKey, issueId, stage, stagesUnderTest, { baseUrl: environment.baseUrl() });
+    // The production reader targets RESTATE_INGRESS_BASE_URL, not this test server. The real object read is
+    // covered by model-settings.restate.test.ts; an empty map leaves every run config assertion unchanged.
+    runtime.readModelSettings = async () => ({});
     runtime.preparationDeps = () => ({
       ownership: runtime.ownership,
       credentials: { ...runtime.credentials, resolveProtectedSecret: ref => ref.startsWith("model-account:ab-p") ? "synthetic-ab-key" : null },

@@ -67,6 +67,7 @@ import { runKgRefreshPreflight, MIN_FREE_BYTES, type KgRefreshStage, type KgRefr
 import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
+import { ModelSettingsObject } from "./model-settings.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -780,7 +781,7 @@ export const getIssueDispatchStatus = tool(
 );
 
 export const GET_ISSUE_REPORT_CARD_DESCRIPTION =
-  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. listPriceCostUsd estimates every call, reported or not, at the current price list and applies a price tier per request when the call carries request usage; it is null when no call has an estimate. The list-price estimate uses base rates until a price row has a tier. listPriceMissingCalls counts calls with no price row or no token totals. tierUnknownCalls counts calls whose token total may reach a tier whose per-request usage was not recorded. Each run adds `abTests: Array<{ stage, row, reason? }>` from its stored dispatch records (an empty array with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
+  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. listPriceCostUsd estimates every call, reported or not, at the current price list and applies a price tier per request when the call carries request usage; it is null when no call has an estimate. The list-price estimate uses base rates until a price row has a tier. listPriceMissingCalls counts calls with no price row or no token totals. tierUnknownCalls counts calls whose token total may reach a tier whose per-request usage was not recorded. Each run adds `abTests: Array<{ stage, row, reason? }>` from its stored dispatch records (an empty array with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. The issue’s newest merge capture is `merge: { prNumber, mergeCommitSha, headSha, additions, deletions, changedFiles, size }` (null without a capture; metadata and size may be null). Size uses added plus deleted lines: small at <=90 lines and <=4 files, large at >260 lines or >8 files, medium otherwise. Each run includes `postPushReview: { approved, iterations, fixPasses, terminationReason, findings }` or null when the post-push-review step is absent or invalid. Its iterations are separate from feedback-loop passes; fixPasses counts force-pushed revisions and findings counts internal findings by severity. Use this to understand the full history and outcome of an issue.";
 
 export const getIssueReportCardTool = tool(
   {
@@ -1701,6 +1702,37 @@ export const setRunProfileTool = tool(
   },
 );
 
+export const getModelSettingsTool = tool(
+  {
+    description: "Read the saved per-model settings map, or its default before the first save.",
+    input: z.object({}),
+    role: "user",
+    operation: "read",
+  },
+  async (ctx): Promise<ToolResponse> => ({
+    content: [{ type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, "orchestrator").get(), null, 2) }],
+  }),
+);
+
+export const setModelSettingsTool = tool(
+  {
+    description: "Replace the whole per-model settings map; an empty map clears all settings.",
+    input: z.object({ settings: z.unknown() }),
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    try {
+      return reply(await ctx.objectClient(ModelSettingsObject, "orchestrator").set(input.args.settings));
+    } catch (err) {
+      if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
+      throw err;
+    }
+  },
+);
+
 export const SET_RUNNER_BACKEND_DESCRIPTION =
   "Set a runner backend's deployment-wide settings (admin role): backend (fly-machines, github-actions) and patch. fly-machines takes app and region (a string or null); github-actions takes no fields. Given fields merge into the stored state; an unknown backend or field is refused with 400. No secret is accepted. Returns the stored state.";
 
@@ -2454,6 +2486,8 @@ export const orchestratorTools = restate.service({
     set_runner_mode: setRunnerModeTool,
     set_fly_machine_profile: setFlyMachineProfileTool,
     set_run_profile: setRunProfileTool,
+    get_model_settings: getModelSettingsTool,
+    set_model_settings: setModelSettingsTool,
     set_runner_backend: setRunnerBackendTool,
     get_runner_backend: getRunnerBackendTool,
     set_pipeline_schedule: setPipelineScheduleTool,

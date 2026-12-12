@@ -391,7 +391,8 @@ describe("models page stage defaults", () => {
     expect(Array.from(document.querySelectorAll<HTMLButtonElement>('[data-account-action]')).every(button => button.disabled)).toBe(true);
     w.saveStageDefaults();
     await tick();
-    expect(stub.calls.some((c) => c.method !== "GET")).toBe(false);
+    // Tool reads use POST; every other non-GET request is still a mutation.
+    expect(stub.calls.some((c) => c.method !== "GET" && !(c.method === "POST" && c.url === "/api/tools/get_model_settings"))).toBe(false);
   });
 });
 

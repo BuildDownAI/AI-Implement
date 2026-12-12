@@ -79,6 +79,7 @@ export const SETUP_CHECK_IDS = [
   "github.kg-grants",
   "github.workflow-default-branch",
   "github.workflow-mapping-branch",
+  "github.repo-prompt-files",
   "github.reference-repos",
   "github.skills-repo",
   "github.review-process",

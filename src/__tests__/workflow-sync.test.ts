@@ -209,9 +209,38 @@ describe("syncWorkflowTemplates", () => {
     ]);
     expect(fake.branches["sync/ai-implement"].files[".github/workflows/claude-implement.yml"]).toBe("implement-yml\n");
     expect(fake.branches["sync/ai-implement"].files["WORKFLOW.md"]).toBe("workflow-md\n");
+    expect(fake.branches["sync/ai-implement"].files["PLANNING.md"]).toBe("planning-md\n");
     const writeCalls = fake.calls.filter((call) => ["POST", "PUT", "PATCH"].includes(call.method));
     expect(writeCalls.length).toBeGreaterThan(0);
     expect(writeCalls.every((call) => (call.headers as Record<string, string>)["Content-Type"] === "application/json")).toBe(true);
+  });
+
+  it("adds no seed prompt files and lists none when seedPromptFiles is false", async () => {
+    const templatesRoot = makeTemplatesRoot();
+    const fake = makeGithubFetch();
+
+    const result = await syncWorkflowTemplates({
+      mapping,
+      githubAppId: "app-id",
+      githubAppPrivateKey: "private-key",
+      templatesRoot,
+      fetchImpl: fake.fetchImpl,
+      getInstallationTokenImpl: async () => "token",
+      seedPromptFiles: false,
+    });
+
+    expect(result.status).toBe("pr-opened");
+    expect(result.changedFiles).toEqual([
+      ".github/workflows/claude-implement.yml",
+      ".github/workflows/claude-plan.yml",
+    ]);
+    expect(fake.branches["sync/ai-implement"].files["WORKFLOW.md"]).toBeUndefined();
+    expect(fake.branches["sync/ai-implement"].files["PLANNING.md"]).toBeUndefined();
+    const createCall = fake.calls.find((call) => call.method === "POST" && call.path === "/repos/acme/app/pulls");
+    const body = (createCall!.body as { body: string }).body;
+    expect(body).not.toContain("WORKFLOW.md");
+    expect(body).not.toContain("PLANNING.md");
+    expect(body).not.toContain("Added once (never overwritten)");
   });
 
   it("does not overwrite repo-owned prompt templates when they already exist on base", async () => {

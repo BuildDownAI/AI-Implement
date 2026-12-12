@@ -2432,6 +2432,51 @@ describe("OpenRouter loopback meter (AII-2189)", () => {
   });
 });
 
+describe("direct provider body proxy URLs", () => {
+  const url = "http://127.0.0.1:39999/v1";
+  for (const provider of [undefined, "chatgpt-plan"] as const) {
+    const id = provider === "chatgpt-plan" ? "chatgpt_plan" : "openai_api_key";
+    const selected = (baseUrl?: string): Pick<ModelAuthClient, "invoke"> => ({
+      invoke: async (_id, cb) => cb({ codexProvider: provider, strippedKeys: [], env: {
+        PATH: "/usr/bin",
+        ...(provider ? { CHATGPT_PLAN_ACCESS_TOKEN: "synthetic-plan-token-0000" } : { CODEX_API_KEY: SYNTHETIC_KEY }),
+        ...(baseUrl ? { OPENAI_BASE_URL: baseUrl } : {}),
+      } }),
+    });
+    it.each(["implementation", "planning"] as const)(`${id} uses proxy on %s`, async (agentStage) => {
+      let config = "";
+      const app = make([agentStage === "implementation" ? { stdout: message("done") } : { hang: true, dieOn: ["SIGTERM"] }], {
+        auth: selected(),
+        ...(agentStage === "planning" ? { protocolDriver: { policy: "planning" as const, run: async () => {
+          config = readFileSync(join(app.log[0].env.CODEX_HOME, "config.toml"), "utf8");
+          return sessionOkDriver();
+        } } } : {}),
+      });
+      await app.executor.invoke({ ...base, agentStage, openrouterBaseUrl: url });
+      expect(app.log).toHaveLength(1);
+      expect(app.log[0].args).toContain(`model_provider="${id}"`);
+      expect(app.log[0].args).toContain(`model_providers.${id}.base_url=${JSON.stringify(url)}`);
+      expect(app.log[0].args).toContain(`model_providers.${id}.supports_websockets=false`);
+      expect(app.log[0].env.NO_PROXY).toContain("127.0.0.1");
+      expect(app.log[0].env.no_proxy).toContain("127.0.0.1");
+      if (agentStage === "planning") {
+        expect(config).toContain(`[model_providers.${id}]`);
+        expect(config).toContain(`base_url = ${JSON.stringify(url)}`);
+        expect(config).toContain("supports_websockets = false");
+      }
+    });
+    it(`${id} refuses a selected OPENAI_BASE_URL before spawn`, async () => {
+      const app = make([{ stdout: message("done") }], { auth: selected("http://localhost:1234/v1") });
+      const errorMessage = "model settings cannot be applied: a selected OPENAI_BASE_URL is not supported";
+      await expect(app.executor.invoke({ ...base, stage: "implementation", agentStage: "implementation", openrouterBaseUrl: url })).rejects.toMatchObject({
+        code: "MODEL_SETTINGS_NOT_APPLIED", message: errorMessage,
+        failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message: errorMessage },
+      });
+      expect(app.log).toEqual([]);
+    });
+  }
+});
+
 const pinnedVersion = (() => {
   try { return execFileSync("codex", ["--version"], { encoding: "utf8" }).trim(); } catch { return ""; }
 })();

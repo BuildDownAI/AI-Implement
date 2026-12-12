@@ -64,7 +64,7 @@ describe("recorded get_tenant_health exchanges", () => {
   });
 });
 
-function seedFleet() {
+async function seedFleet() {
   const insert = dedup.getDb().prepare(`INSERT INTO dispatch_log
     (issue_id, issue_identifier, repo, dispatched_at, phase, status, dispatch_id, completed_at)
     VALUES (?, ?, 'acme/widgets', ?, 'implementation', ?, ?, ?)`);
@@ -109,14 +109,32 @@ function seedFleet() {
       .run(NOW - DAY, JSON.stringify({ kind: "post-push-fix", tokensIn: 20, tokensOut: 3, cacheReadTokens: 2, cacheCreationTokens: 0 }));
   }
 
+  // Exercise the cross-repo escape-rate rule, including a window with only
+  // excluded captures. The 30-day window measures 1 escape / 2 approvals;
+  // the seven-day window has legacy, unapproved and gone rows only.
+  const { recordMergeForCapture } = await import("../merge-capture.js");
+  for (const [prNumber, issueId, rule, approval, escaped] of [
+    [1, "issue-14", 2, NOW - 14 * DAY, 1],
+    [2, "issue-14", 3, NOW - 14 * DAY, 0],
+    [3, "issue-2", null, NOW - 2 * DAY, 1],
+    [4, "issue-2", 1, NOW - 2 * DAY, 1],
+    [5, "issue-2", 3, null, 1],
+    [6, "issue-2", 3, null, 0],
+    [7, "issue-31", 3, NOW - 31 * DAY, 1],
+  ] as const) {
+    recordMergeForCapture({ repo: "acme/widgets", prNumber, issueId });
+    dedup.getDb().prepare(`UPDATE pr_merge_capture
+      SET capture_rule = ?, approval_ts = ?, review_escape = ?
+      WHERE repo = 'acme/widgets' AND pr_number = ?`).run(rule, approval, escaped, prNumber);
+  }
 }
 
 describe("recorded get_fleet_report exchanges", () => {
   it.each([
-    { scenario: "default-days", args: {}, jobs: 2 },
-    { scenario: "seven-days", args: { days: 7 }, jobs: 1 },
-  ])("$scenario", async ({ scenario, args, jobs }) => {
-    seedFleet();
+    { scenario: "default-days", args: {}, jobs: 2, escapeRate: 0.5 },
+    { scenario: "seven-days", args: { days: 7 }, jobs: 1, escapeRate: null },
+  ])("$scenario", async ({ scenario, args, jobs, escapeRate }) => {
+    await seedFleet();
     const recorded = await recordExchange("get_fleet_report", { args }, {
       objectClient: () => ({
         current: async () => ({
@@ -124,6 +142,7 @@ describe("recorded get_fleet_report exchanges", () => {
         }),
       }),
     });
+    expect(payload(recorded).escapeRate).toBe(escapeRate);
     expect(payload(recorded).byModel).toHaveLength(3);
     expect(payload(recorded).byModel.find((model: { model: string }) => model.model === "model-a").listPriceCostUsd).not.toBeNull();
     expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
