@@ -22,8 +22,10 @@ a real project, and run steps 2 to 5 only while no other project can dispatch.
 
 ## Steps and asserts
 
-1. Call `get_model_settings` and record which keys the test adds or changes.
-   Do not keep the answer to write it back later.
+1. Call `get_model_settings`. Record which keys the test adds. For a key that is
+   already in the map, record the fields that the test changes and the value of
+   each such field before the test (or that the field was absent). Do not keep
+   the full answer to write it back later.
    Call `get_project_stage_settings` for TEST and record the exact planning
    stage overrides, account, model and A/B toggle. Identify one direct Claude
    subscription model and one direct ChatGPT plan model and their signed-in accounts.
@@ -51,7 +53,7 @@ a real project, and run steps 2 to 5 only while no other project can dispatch.
 ## Restore and failure handling
 
 5. Always remove the test entries: call `get_model_settings`, remove only the keys
-   that the test added (or put back only the fields that the test changed), keep
+   that the test added (or put back only the fields that the test changed, with the values recorded in step 1), keep
    every other entry as that read shows it, and save with `set_model_settings`.
    Never write back the map from step 1: an entry that was saved during the test
    would be removed. Restore the recorded TEST planning stage with
