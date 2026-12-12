@@ -317,11 +317,17 @@ export const drawerScript = `
 
   function renderTimeline(job, steps) {
     const latestRunningStep = (Array.isArray(steps) ? steps : []).find(function (s) { return s.status === 'running'; });
+    // AII-2357: an in-loop review that exhausts its turns records failure stage
+    // feedback-loop/review-<n>. Only a post-push reviewer stop is the second review.
+    const failureStage = job && job.failure && typeof job.failure.stage === 'string' ? job.failure.stage : '';
+    const reviewDetail = reviewIncompleteInfo(job, steps)
+      ? (failureStage.indexOf('feedback-loop/review-') === 0 ? 'in-loop review incomplete' : 'second review incomplete')
+      : (job.status === 'review_failed' ? 'second review needs attention' : (latestRunningStep && latestRunningStep.stepId === 'post-push-review' ? 'second review running' : (job.prUrl ? 'PR opened: #' + window.esc(job.prUrl.split('/').pop() || '') : 'awaiting PR')));
     const phases = [
       { label: 'Queued', detail: 'queued in ticketing system' },
       { label: 'Planning', detail: 'claude-plan.yml' },
       { label: 'Implementing', detail: job.executionMode ? window.esc(job.executionMode) + ' run' : 'implementation run' },
-      { label: 'Review', detail: reviewIncompleteInfo(job, steps) ? 'second review incomplete' : (job.status === 'review_failed' ? 'second review needs attention' : (latestRunningStep && latestRunningStep.stepId === 'post-push-review' ? 'second review running' : (job.prUrl ? 'PR opened: #' + window.esc(job.prUrl.split('/').pop() || '') : 'awaiting PR'))) },
+      { label: 'Review', detail: reviewDetail },
       { label: 'Done', detail: 'merged' }
     ];
 
