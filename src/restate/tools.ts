@@ -83,6 +83,7 @@ import {
   setProjectExecutionModeAction,
   setRunnerModeAction,
   pauseProjectAction,
+  setRunLimitAction,
   upsertMappingAction,
   triggerWorkflowSyncAction,
   clearDedupEntryAction,
@@ -1881,6 +1882,34 @@ export const pauseProjectTool = tool(
   },
 );
 
+export const SET_PROJECT_RUN_LIMIT_DESCRIPTION =
+  "Set the run limit of a project mapping (admin role). Same as the maxInProgressAiIssues update of PATCH /api/mappings/<teamKey>.";
+
+export const setProjectRunLimitTool = tool(
+  {
+    description: SET_PROJECT_RUN_LIMIT_DESCRIPTION,
+    input: z.object({
+      teamKey: z.string().optional().describe("Team key of the mapping"),
+      maxInProgressAiIssues: z.number().int().min(1).optional().describe("Maximum parallel AI issues for this project"),
+    }),
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    if (typeof input.args.teamKey !== "string" || !input.args.teamKey) {
+      return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: "teamKey is required" } }, null, 2) }] };
+    }
+    if (input.args.maxInProgressAiIssues === undefined) {
+      return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: "maxInProgressAiIssues is required" } }, null, 2) }] };
+    }
+    const teamKey = input.args.teamKey;
+    const max = input.args.maxInProgressAiIssues;
+    const result = await ctx.run("set-project-run-limit", () => setRunLimitAction(teamKey, max), { maxRetryAttempts: 1 });
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
 export const ADD_PROJECT_DESCRIPTION =
   "Create or update a project mapping (admin role). Same as POST /api/mappings, the mapping upsert behind the admin UI's New project stepper.";
 
@@ -2494,6 +2523,7 @@ export const orchestratorTools = restate.service({
     get_pipeline_schedule: getPipelineScheduleTool,
     import_environment_credential: importEnvironmentCredentialTool,
     pause_project: pauseProjectTool,
+    set_project_run_limit: setProjectRunLimitTool,
     start_deploy: startDeployTool,
     add_project: addProjectTool,
     add_model_account: addModelAccountTool,
