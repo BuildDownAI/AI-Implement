@@ -12,13 +12,25 @@ orchestrator; no laptop sign-in is needed. Unit tests use fake upstreams;
 this procedure proves provider acceptance with real subscription credentials.
 Do not save body parameters for a ChatGPT plan model outside this test until it passes.
 
+**A saved model setting applies to every project on the orchestrator, and a save
+replaces the whole map.** On 2026-12-12 this procedure removed an entry that a
+different session saved during the test, and its test parameter for `gpt-6.1-sol`
+made a review call of project AII fail. Follow
+[Saving the map safely](../../docs/stage-agent-configuration.md#saving-the-map-safely).
+Before step 2, get the operator's decision when a model under test is also used by
+a real project, and run steps 2 to 5 only while no other project can dispatch.
+
 ## Steps and asserts
 
-1. Call `get_model_settings` and keep its complete answer for restoration.
+1. Call `get_model_settings`. Record which keys the test adds. For a key that is
+   already in the map, record the fields that the test changes and the value of
+   each such field before the test (or that the field was absent). Do not keep
+   the full answer to write it back later.
    Call `get_project_stage_settings` for TEST and record the exact planning
    stage overrides, account, model and A/B toggle. Identify one direct Claude
    subscription model and one direct ChatGPT plan model and their signed-in accounts.
-2. With `set_model_settings`, preserve every other model entry and save
+2. Call `get_model_settings` again immediately before the save. With
+   `set_model_settings`, send that map with every other model entry unchanged and save
    `body: { "stop_sequences": ["AII2340_STOP_SENTINEL"] }` for the Claude model
    and `body: { "metadata": { "test": "AII-2340" } }` for the OpenAI model.
    Preserve each entry's other fields. Read back with `get_model_settings`.
@@ -40,14 +52,19 @@ Do not save body parameters for a ChatGPT plan model outside this test until it 
 
 ## Restore and failure handling
 
-5. Always restore the original model settings with `set_model_settings` and
-   the recorded TEST planning stage with `set_project_stage`, including its
-   A/B setting and nullable overrides. Read both back and compare with step 1.
+5. Always remove the test entries: call `get_model_settings`, remove only the keys
+   that the test added (or put back only the fields that the test changed, with the values recorded in step 1), keep
+   every other entry as that read shows it, and save with `set_model_settings`.
+   Never write back the map from step 1: an entry that was saved during the test
+   would be removed. Restore the recorded TEST planning stage with
+   `set_project_stage`, including its A/B setting and nullable overrides. Read both
+   back. List the runs of every project that were dispatched while the test entries
+   were saved, and report each one.
    Remove pickup labels and cancel the test issues after recording evidence.
-6. If either run fails: restore the settings and TEST stage, save no body
+6. If either run fails: remove the test entries as in step 5, restore the TEST stage, save no body
    parameter for that provider (remove any pre-existing body entry for its
    tested model if needed), and file a fix issue with the run link and failure.
-   Report the cleanup delta from the original settings. Do not leave a failed
+   Report the cleanup delta from the settings of step 1. Do not leave a failed
    provider's body parameter enabled. A successful unit test is not a substitute
    for this live proof.
 
