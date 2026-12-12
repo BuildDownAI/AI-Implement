@@ -126,7 +126,11 @@ export function estimateCallCost(call: EstimateCallInput, prices: readonly Model
   const tier = usableTier(price.tier) ? price.tier : null;
   if (tier) {
     const rows = requestRows(call.requestUsage);
-    if (rows) return { costUsd: fromRequests(rows, price, tier), reason: null };
+    // An empty list on a call with token sums is absent, not a measured zero: the call
+    // spent tokens that no stored request accounts for.
+    if (rows && (rows.length > 0 || (call.tokensIn === 0 && call.tokensOut === 0))) {
+      return { costUsd: fromRequests(rows, price, tier), reason: null };
+    }
     // Without request rows, a sum below the minimum cannot have reached the tier.
     if (call.tokensIn >= tier.minPromptTokens) return { costUsd: null, reason: "tier-unknown" };
   }

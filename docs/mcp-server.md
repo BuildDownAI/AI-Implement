@@ -392,6 +392,8 @@ tier on its price row:
 | any | `tokensIn` or `tokensOut` is `null` | `null` | `no-tokens` |
 | no `tier` | token sums | base rates on the sums | `null` |
 | has `tier` | `requestUsage` present | sum over requests; a request whose `inputTokens` is at least `minPromptTokens` pays the tier rates for all its tokens, each other request pays base rates | `null` |
+| has `tier` | `requestUsage` is an empty list, and `tokensIn` or `tokensOut` is above 0 | as if `requestUsage` were absent (the two rows below) | as below |
+| has `tier` | `requestUsage` is an empty list, and `tokensIn` and `tokensOut` are both 0 | `0` | `null` |
 | has `tier` | no `requestUsage`, `tokensIn` below `minPromptTokens` | base rates on the sums | `null` |
 | has `tier` | no `requestUsage`, `tokensIn` at or above `minPromptTokens` | `null` | `tier-unknown` |
 
@@ -399,8 +401,10 @@ The per-request calculation uses `usage_json.requestUsage`, one row of
 `[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]` per request where
 `inputTokens` includes the cached tokens; uncached input is `inputTokens -
 cachedInputTokens - cacheWriteInputTokens`, not below zero. Request rows of a wrong shape
-count as absent, and a tier whose `minPromptTokens` is not a safe integer of at least 1
-counts as no tier. A price row gains a tier only after
+count as absent. An empty request list counts as absent when either token sum is above 0,
+so a call whose tokens no stored request accounts for is never priced as a measured zero;
+an empty list on a call with both sums 0 remains a measured zero. A tier whose
+`minPromptTokens` is not a safe integer of at least 1 counts as no tier. A price row gains a tier only after
 [AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run);
 until then every row uses its base rates.
 
