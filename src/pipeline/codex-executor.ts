@@ -373,6 +373,7 @@ interface InvocationState {
   sessionsDir: string | null;
   codexHome?: string;
   threadIds: Set<string>;
+  pendingThreadId?: string;
   resumeThreadId: string | null;
   resumePrompt?: string;
   provider?: CodexProviderKind;
@@ -555,7 +556,8 @@ export class CodexExecutor implements LLMExecutor {
       if (!this.options.protocolDriver && error instanceof Error) {
         const target = error as Error & { telemetry?: RunTelemetry };
         // Preserve pre-execution failures without telemetry so accounting retains its error outcome.
-        if (target.telemetry) {
+        if (target.telemetry !== null && typeof target.telemetry === "object") {
+          if (state.pendingThreadId && typeof target.telemetry.tokensIn === "number" && typeof target.telemetry.tokensOut === "number") state.threadIds.add(state.pendingThreadId);
           target.telemetry.requestUsage = await this.readSessionUsage(state);
         }
       }
@@ -620,6 +622,7 @@ export class CodexExecutor implements LLMExecutor {
     let attempt = 1;
     let totalSleptMs = 0;
     let carried: RunTelemetry | undefined;
+    const threadUsage = new Map<string, RunTelemetry>();
     let resumes = 0;
     let badRequestResumes = 0;
     let badRequestFailure: FailureRecord | undefined;
@@ -646,7 +649,12 @@ export class CodexExecutor implements LLMExecutor {
           }
         }
 
-        const merged = this.mergeTelemetry(carried, outcome.result.telemetry, startedAt);
+        const latest = outcome.result.telemetry;
+        const threadId = outcome.threadId ?? (!this.options.protocolDriver ? state.resumeThreadId : null);
+        const summed = latest && typeof latest.tokensIn === "number" && typeof latest.tokensOut === "number";
+        const previousThread = !this.options.protocolDriver && threadId && state.resumeThreadId === threadId && summed ? threadUsage.get(threadId) : undefined;
+        const merged = this.mergeTelemetry(carried, latest, startedAt, previousThread);
+        if (!this.options.protocolDriver && threadId && summed) threadUsage.set(threadId, latest);
         carried = merged;
         const settled: LLMResult = {
           ...outcome.result,
@@ -761,19 +769,24 @@ export class CodexExecutor implements LLMExecutor {
     return { retry: true, backoffMs };
   }
 
-  private mergeTelemetry(prev: RunTelemetry | undefined, latest: RunTelemetry | undefined, startedAt: number): RunTelemetry | undefined {
+  private mergeTelemetry(prev: RunTelemetry | undefined, latest: RunTelemetry | undefined, startedAt: number, previousThread?: RunTelemetry): RunTelemetry | undefined {
     if (!latest) return prev;
     const durationMs = this.now() - startedAt;
     if (!prev) return { ...latest, durationMs };
+    const tokens = (key: "tokensIn" | "tokensOut" | "cacheReadTokens" | "cacheCreationTokens") => {
+      const prior = prev[key];
+      const replaced = previousThread?.[key];
+      return sumNullable(prior == null ? prior : prior - (replaced ?? 0), latest[key]);
+    };
     return {
       ...latest,
       requestUsage: [prev, latest].some(t => t.requestUsage == null && (t.tokensIn != null || t.tokensOut != null))
         ? null : [prev, latest].flatMap(t => t.tokensIn != null || t.tokensOut != null ? (t.requestUsage ?? []) : []),
-      tokensIn: sumNullable(prev.tokensIn, latest.tokensIn),
-      tokensOut: sumNullable(prev.tokensOut, latest.tokensOut),
+      tokensIn: tokens("tokensIn"),
+      tokensOut: tokens("tokensOut"),
       costUsd: sumNullable(prev.costUsd, latest.costUsd),
-      cacheReadTokens: sumNullable(prev.cacheReadTokens, latest.cacheReadTokens),
-      cacheCreationTokens: sumNullable(prev.cacheCreationTokens, latest.cacheCreationTokens),
+      cacheReadTokens: tokens("cacheReadTokens"),
+      cacheCreationTokens: tokens("cacheCreationTokens"),
       durationMs,
     };
   }
@@ -1030,6 +1043,7 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider: CodexProviderKind): Promise<Attempt> {
+    state.pendingThreadId = undefined;
     state.provider = provider;
     let env = selectedEnv;
     let view: AppServerView | null = null;
@@ -1072,8 +1086,17 @@ export class CodexExecutor implements LLMExecutor {
       // Auth acquisition and view setup may have consumed the budget: never spawn with an expired timeout.
       if (deadlineAt !== null && this.now() >= deadlineAt) return expiredAttempt();
       state.codexHome = env.CODEX_HOME || join(env.HOME || os.homedir(), ".codex");
-      const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId, id => state.threadIds.add(id));
-      if (attempt.threadId) state.threadIds.add(attempt.threadId);
+      let discoveredThread: string | undefined;
+      let attempt: Attempt;
+      try {
+        attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId, id => { discoveredThread = id; });
+      } catch (error) {
+        // Auth checkpoint errors may attach telemetry after this callback unwinds.
+        state.pendingThreadId = discoveredThread ?? (!this.options.protocolDriver ? resumeThreadId ?? undefined : undefined);
+        throw error;
+      }
+      const threadId = attempt.threadId ?? (!this.options.protocolDriver ? resumeThreadId : null);
+      if (threadId && typeof attempt.result.telemetry?.tokensIn === "number" && typeof attempt.result.telemetry?.tokensOut === "number") state.threadIds.add(threadId);
       // spawnAndWait throws rather than returning while a child may live; the explicit guard keeps that invariant local.
       return attempt;
     } finally {

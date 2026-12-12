@@ -17,7 +17,7 @@ export function parseCodexSessionUsage(files: readonly string[]): RunTelemetry["
         if (record?.type !== "token_usage_record") continue;
         const usage = record.payload?.usage;
         const values = [usage?.input_tokens, usage?.cached_input_tokens === undefined ? 0 : usage.cached_input_tokens, usage?.cache_write_input_tokens === undefined ? 0 : usage.cache_write_input_tokens, usage?.output_tokens];
-        if (!values.every(value => typeof value === "number" && Number.isFinite(value))) return null;
+        if (!values.every(value => typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return null;
         records.push({
           ordinal: typeof record.ordinal === "number" && Number.isFinite(record.ordinal) ? record.ordinal : undefined,
           id: typeof record.payload?.response_id === "string" && record.payload.response_id.trim() ? record.payload.response_id : undefined,

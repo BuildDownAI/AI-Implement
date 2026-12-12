@@ -1640,7 +1640,7 @@ describe("ChatGPT plan token expiry resume", () => {
     expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
     expect(log[1].args.slice(-2)).toEqual(["t1", "-"]);
     expect(log[1].stdin).toBe(BAD_REQUEST_RESUME_PROMPT);
-    expect(result).toMatchObject({ attempts: 2, tokensUsed: 30, failure: { code: "PROVIDER_BAD_REQUEST" } });
+    expect(result).toMatchObject({ attempts: 2, tokensUsed: 15, failure: { code: "PROVIDER_BAD_REQUEST" } });
     expect(logs).toHaveBeenCalledWith("[codex] provider 400; resumed thread (1/1)");
   });
 
@@ -1672,7 +1672,7 @@ describe("ChatGPT plan token expiry resume", () => {
     }]);
     const result = await executor.invoke({ ...base, agentStage: "implementation", invocationTimeoutMs: 100 });
     expect(log).toHaveLength(timing === "before spawn" ? 1 : 2);
-    expect(result).toMatchObject({ attempts: log.length, tokensUsed: timing === "before spawn" ? 15 : 18,
+    expect(result).toMatchObject({ attempts: log.length, tokensUsed: timing === "before spawn" ? 15 : 3,
       failure: { category: "transient", code: "PROVIDER_BAD_REQUEST", evidence: { stderrTail: "original provider diagnostic" } } });
     if (timing === "during child") expect(log[1].signals).toContain("SIGTERM");
     logs.mockRestore();
@@ -1733,10 +1733,10 @@ describe("ChatGPT plan token expiry resume", () => {
     expect(args).not.toContain('model_provider="openai"');
     expect(log[1].stdin).toBe(CONTINUE);
     expect(log[0].stdin).toBe("do the thing");
-    // usage summed
-    expect(out.telemetry?.tokensIn).toBe(20);
-    expect(out.telemetry?.tokensOut).toBe(10);
-    expect(out.tokensUsed).toBe(30);
+    // Resume usage is cumulative for the whole thread.
+    expect(out.telemetry?.tokensIn).toBe(10);
+    expect(out.telemetry?.tokensOut).toBe(5);
+    expect(out.tokensUsed).toBe(15);
     expect(logs).toContain("[codex] token expired; resumed thread (1/2)");
     expect(logs.join("\n")).not.toContain("plan-token");
   });
@@ -1766,7 +1766,7 @@ describe("ChatGPT plan token expiry resume", () => {
     expect(calls).toHaveLength(3);
     expect(out.failure).toMatchObject({ category: "auth", code: "AUTHENTICATION_REQUIRED", retryable: false });
     expect(log[2].args.slice(0, 2)).toEqual(["exec", "resume"]);
-    expect(out.telemetry?.tokensIn).toBe(30);
+    expect(out.telemetry?.tokensIn).toBe(10);
   });
 
   it("401 once the deadline is reached fails authentication_required and does not resume", async () => {
@@ -2834,6 +2834,17 @@ describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNE
 });
 
 describe("attempt request usage merging", () => {
+  it("replaces one thread contribution while preserving other threads and additive cost", () => {
+    const executor = new CodexExecutor("/tmp", { auth: {} as ModelAuthClient, profileId: "p" });
+    type T = import("../pipeline/types.js").RunTelemetry;
+    const merge = (executor as unknown as { mergeTelemetry(a: T, b: T, start: number, previous?: T): T }).mergeTelemetry.bind(executor);
+    const first: T = { outcome: "success", numTurns: null, durationMs: 1, costUsd: 1, tokensIn: 10, tokensOut: 5, cacheReadTokens: 2, cacheCreationTokens: 1 };
+    const other = { ...first, tokensIn: 20, costUsd: 2 };
+    const latest = { ...first, tokensIn: 40, tokensOut: 15, cacheReadTokens: 8, cacheCreationTokens: 4, costUsd: 3 };
+    const combined = merge(first, other, 0);
+    expect(combined).toMatchObject({ tokensIn: 30, tokensOut: 10, costUsd: 3 });
+    expect(merge(combined, latest, 0, first)).toMatchObject({ tokensIn: 60, tokensOut: 20, cacheReadTokens: 10, cacheCreationTokens: 5, costUsd: 6 });
+  });
   it("joins ordered rows and preserves usage-less siblings, but poisons missing usage rows", () => {
     const executor = new CodexExecutor("/tmp", { auth: {} as ModelAuthClient, profileId: "p" });
     const merge = (executor as unknown as { mergeTelemetry(a: unknown, b: unknown, start: number): import("../pipeline/types.js").RunTelemetry }).mergeTelemetry.bind(executor);
@@ -2884,7 +2895,7 @@ describe("exec session request usage", () => {
     const { executor } = make([{ stdout: message("ok"), writeSession: () => write(join(home, ".codex"), "rollout-t1.jsonl", row(7)) }], {}, authWith({}));
     expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[7, 0, 0, 2]]);
   });
-  it("collects all retry threads and replaces merged usage", async () => {
+  it("excludes unsummed retry threads and replaces merged usage", async () => {
     const home = testDir("retry-home");
     const { executor } = make([
       { stdout: [ev({ type: "thread.started", thread_id: "first" })], exitCode: 1, stderr: "503 service unavailable", writeSession: () => write(home, "rollout-a-first.jsonl", row(1, "a")) },
@@ -2892,7 +2903,7 @@ describe("exec session request usage", () => {
     ], {}, authWith({ CODEX_HOME: home }));
     const result = await executor.invoke({ ...base, ...retry });
     expect(result.attempts).toBe(2);
-    expect(result.telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+    expect(result.telemetry?.requestUsage).toEqual([[2, 0, 0, 2]]);
   });
   it("reads a resumed thread once and deduplicates repeated responses", async () => {
     const { executor, log } = make([
@@ -2903,6 +2914,45 @@ describe("exec session request usage", () => {
     const result = await executor.invoke(base);
     expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
     expect(result.telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+  });
+  it.each(["first run", "resume with thread event", "resume without thread event"])("matches experiment totals (%s)", async shape => {
+    const resume = shape !== "first run";
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => [1000 * (i + 1) + 5, 100 * (i + 1), 0, 10 * (i + 1)]);
+    const file = (n: number) => rows(n).map(([input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens]) => ev({ type: "token_usage_record", payload: { usage: { input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens } } })).join("\n");
+    const stream = [...message("ok").slice(shape === "resume without thread event" ? 1 : 0, -1), ev({ type: "turn.completed", usage: { input_tokens: resume ? 36040 : 10020, cached_input_tokens: resume ? 3600 : 1000, cache_write_input_tokens: 0, output_tokens: resume ? 360 : 100 } })];
+    const { executor, log } = make([
+      ...(resume ? [{ stdout: [ev({ type: "thread.started", thread_id: "t1" }), ev({ type: "error", message: "unexpected status 401 Unauthorized: token expired" })], exitCode: 1, writeSession: (env: Record<string, string>) => write(env.CODEX_HOME, "rollout-t1.jsonl", file(4)) }] : []),
+      { stdout: stream, writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", file(resume ? 8 : 4)) },
+    ], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    const t = (await executor.invoke(base)).telemetry!;
+    expect(t.requestUsage).toEqual(rows(resume ? 8 : 4));
+    expect([0, 1, 2, 3].map(i => t.requestUsage!.reduce((sum, row) => sum + row[i], 0))).toEqual([t.tokensIn, t.cacheReadTokens, t.cacheCreationTokens, t.tokensOut]);
+    if (resume) {
+      expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+      expect(log[1].args).toContain("t1");
+    }
+  });
+  it("skips discovery for one unsummed attempt", async () => {
+    const home = testDir("unsummed-home");
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], exitCode: 1, writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], {}, authWith({ CODEX_HOME: home }));
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toBeNull();
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it.each([null, false, true, 1, "usage"])("preserves errors with primitive telemetry %s", async telemetry => {
+    const error = Object.assign(new Error("checkout failed"), { telemetry });
+    const { executor } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(error.telemetry).toBe(telemetry);
+  });
+  it.each([true, false])("replaces summed resumed thread totals and keeps its rows (thread event=%s)", async threadEvent => {
+    const { executor, log } = make([
+      { stdout: [...message("first"), ev({ type: "error", message: "unexpected status 401 Unauthorized: token expired" })], exitCode: 1 },
+      { stdout: [...message("ok").slice(threadEvent ? 0 : 1, -1), ev({ type: "turn.completed", usage: { input_tokens: 30, output_tokens: 10, cached_input_tokens: 4, cache_write_input_tokens: 2 } })], writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", ev({ type: "token_usage_record", payload: { usage: { input_tokens: 30, cached_input_tokens: 4, cache_write_input_tokens: 2, output_tokens: 10 } } })) },
+    ], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    const t = (await executor.invoke(base)).telemetry!;
+    expect(log[1].args).toContain("resume");
+    expect(t).toMatchObject({ tokensIn: 30, tokensOut: 10, cacheReadTokens: 4, cacheCreationTokens: 2, requestUsage: [[30, 4, 2, 10]] });
   });
   it("leaves auth checkout errors without telemetry when no child was spawned", async () => {
     const error = new ModelAuthClientError("checkpoint_uncertain", { profileId: "profile-1" });
@@ -2930,6 +2980,24 @@ describe("exec session request usage", () => {
     expect(await executor.invoke(base)).toBe(result);
     expect(result).not.toHaveProperty("telemetry");
     expect(discover).not.toHaveBeenCalled();
+  });
+  it("clears an unsummed pending thread before a retried spawn failure", async () => {
+    const home = testDir("pending-thread-home");
+    const telemetry = { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 };
+    let calls = 0;
+    const { executor, log } = make([
+      { stdout: [ev({ type: "thread.started", thread_id: "t1" })], stdinError: true,
+        writeSession: () => write(home, "rollout-t1.jsonl", row(3)) },
+      { error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) },
+    ], { auth: { invoke: async (_id, run) => {
+      calls++;
+      try { return await run({ env: { CODEX_HOME: home, CODEX_API_KEY: SYNTHETIC_KEY }, strippedKeys: [] }); }
+      catch (error) {
+        throw Object.assign(error as Error, calls === 1 ? { code: "EAGAIN" } : { telemetry });
+      }
+    } } });
+    await expect(executor.invoke({ ...base, ...retry })).rejects.toMatchObject({ telemetry: { requestUsage: null } });
+    expect(log).toHaveLength(2);
   });
   it("retains a thread from an attempt that throws before returning", async () => {
     const home = testDir("throwing-attempt-home");

@@ -21,6 +21,13 @@ describe("parseCodexSessionUsage", () => {
   it("deduplicates response ids across files", () => {
     expect(parseCodexSessionUsage([record(1, { response_id: "r" }), record(2, { response_id: "r" })])).toEqual([[1, 100, 0, 10]]);
   });
+  it.each(["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"])("rejects invalid integers in %s", column => {
+    for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const usage = { input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 0, [column]: value };
+      expect(parseCodexSessionUsage([record(0, { usage })])).toBeNull();
+    }
+    expect(parseCodexSessionUsage([record(0, { usage: { input_tokens: 0, output_tokens: 0 } })])).toEqual([[0, 0, 0, 0]]);
+  });
   it.each(["bad json", '{}', record(1, { usage: {} }), record(1, { usage: { input_tokens: "1", output_tokens: 2 } }), record(1, { usage: { input_tokens: 1, output_tokens: 2, cached_input_tokens: "bad" } })])("rejects invalid or absent records: %s", text => {
     expect(parseCodexSessionUsage([text])).toBeNull();
   });
