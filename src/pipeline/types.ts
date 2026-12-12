@@ -601,6 +601,8 @@ export interface LLMTerminalStatus {
 }
 
 export interface LLMResult {
+  /** Fixed proxy diagnostic, attached only on failure with saved body settings. */
+  settingsProblem?: string;
   stdout: string;
   stderr?: string;
   exitCode: number;

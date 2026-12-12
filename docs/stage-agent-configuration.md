@@ -562,3 +562,11 @@ not prove compaction behavior or performance. Other published fields are not
 individually isolated by this proof. The operator should compare the DeepSeek
 row in `get_fleet_report.abTest` after deployment for runtime, calls per run, and
 first-pass rate.
+
+Planning failures include a fixed proxy diagnostic when saved body settings encountered a problem:
+`refused.content_encoding`, `refused.too_large`, or `refused.not_json_object` names the first refusal.
+Otherwise `upstream.<status>` names the last HTTP error (400 or above), including the proxy's
+network-failure 502, even if a later retry succeeded. A refusal takes precedence.
+`upstream.<status>` does not prove that a saved parameter caused the error: 401 and 429
+are also errors. No body, header value, or key is included. Recovery errors retain their
+identity and held profiles. With no saved parameters or proxy problem, no settings part is added.

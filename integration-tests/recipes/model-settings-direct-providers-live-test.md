@@ -50,3 +50,8 @@ Do not save body parameters for a ChatGPT plan model outside this test until it 
    Report the cleanup delta from the original settings. Do not leave a failed
    provider's body parameter enabled. A successful unit test is not a substitute
    for this live proof.
+
+After a failed planning run, read the `settings.<value>` part of the failure reason in the
+run's issue comment. A `settings.refused.*` value identifies the proxy refusal;
+`settings.upstream.<status>` reports an HTTP error, including network-failure 502, and does
+not establish that the saved parameter caused it. Record the text for the repeat test.

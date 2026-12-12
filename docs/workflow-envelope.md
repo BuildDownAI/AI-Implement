@@ -545,3 +545,9 @@ The dev harness has no orchestrator document and keeps its local `sources.yml`.
 The document must be at most 32,768 bytes in its JSON-encoded UTF-8 form,
 so the base64-encoded run data stays under GitHub Actions' workflow input limit
 of 65,535 characters.
+
+Configured planning failure reasons may include a Codex recovery reason after the code and
+a saved-settings proxy diagnostic after the category:
+`Configured planning failed (CODEX_RECOVERY_REQUIRED.child_not_terminated; settings.refused.content_encoding)`.
+Each component is independently checked as a bounded safe category. Absent components are
+omitted; no diagnostic field is added to the dispatch envelope or stored state.

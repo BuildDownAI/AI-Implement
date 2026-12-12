@@ -1201,8 +1201,45 @@ describe("startOpenRouterMeter", () => {
     expect(reply.bytes.toString("utf8")).toBe(REFUSAL_BODY);
     expect(reply.headers["content-type"]).toBe("application/json");
     expect(upstream.hits).toHaveLength(0);
+    expect(meter.refused()).toBe(true);
+    expect(meter.settingsProblem()).toBe(headers["content-encoding"] ? "refused.content_encoding" : "refused.not_json_object");
     // A refused request is absent from calls().
     expect(meter.calls()).toEqual([]);
+  });
+
+  it("reports the meter's network-failure 502 for a saved model", async () => {
+    const upstream = await fakeUpstream((_req, res) => { res.destroy(); });
+    servers.push(upstream.server);
+    captureLogs();
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+    const reply = await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(reply.status).toBe(502);
+    expect(meter.settingsProblem()).toBe("upstream.502");
+    expect(meter.refused()).toBe(false);
+  });
+
+  it("keeps the last saved-model error across retries and gives the first refusal precedence", async () => {
+    let status = 400;
+    const upstream = await fakeUpstream((_req, res) => { res.statusCode = status; res.end("{}"); });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+    expect(meter.settingsProblem()).toBeNull();
+    await rawCall(meter, '{"model":"unmatched"}', {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBeNull();
+    for (status of [400, 500]) {
+      await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+      expect(meter.settingsProblem()).toBe(`upstream.${status}`);
+    }
+    status = 200;
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBe("upstream.500");
+    expect(meter.refused()).toBe(false);
+    await rawCall(meter, "{}", { "content-encoding": "identity" }, MESSAGES_PATH);
+    await rawCall(meter, "[ ]", {}, MESSAGES_PATH);
+    status = 500;
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBe("refused.content_encoding");
+    expect(meter.refused()).toBe(true);
   });
 
   it("refuses a model-path body larger than the copy cap and sends nothing upstream", async () => {
@@ -1220,6 +1257,7 @@ describe("startOpenRouterMeter", () => {
 
     expect(reply.status).toBe(400);
     expect(reply.bytes.toString("utf8")).toBe(REFUSAL_BODY);
+    expect(meter.settingsProblem()).toBe("refused.too_large");
     expect(upstream.hits).toHaveLength(0);
     expect(meter.calls()).toEqual([]);
   });
@@ -1353,6 +1391,7 @@ describe("startOpenRouterMeter", () => {
     const reply = await rawCall(meter, `{"model":"${ADDED_MODEL}"}`, {}, MESSAGES_PATH);
 
     expect(reply.status).toBe(502);
+    expect(meter.settingsProblem()).toBe("upstream.502");
     expect(reply.bytes.toString("utf8")).toBe("Bad gateway");
     expect(logs).toEqual([[FIXED_ERROR_LOG]]);
     // The request never began forwarding, so it leaves no call entry.

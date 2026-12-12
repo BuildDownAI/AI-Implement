@@ -5,6 +5,7 @@ import { parseWorkflowMd } from "./workflow-md.js";
 import { postRunnerResult } from "./runner-result.js";
 import { decodeRunConfig, type ResolvedAgentSnapshotV1 } from "./run-config.js";
 import { ConfiguredRunError, hasConfiguredIntent, prepareConfiguredRun, validateBorrowedConfiguredRun, type ConfiguredRun, type ConfiguredRunOptions } from "./run-autonomous.js";
+import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
 import { ClaudeCliExecutor } from "./pipeline/executor.js";
 import type { InvocationAttributionV1, InvokeParams, LLMResult } from "./pipeline/types.js";
 import { DEFAULT_MODEL } from "./pipeline/default-model.js";
@@ -107,7 +108,14 @@ function describeConfiguredFailure(err: unknown): string {
   const e = err as { category?: unknown; code?: unknown; reason?: unknown } | null;
   const category =
     (err instanceof ConfiguredRunError ? safeCategory(e?.reason) : null) ?? safeCategory(e?.category) ?? safeCategory(e?.code) ?? "executor_error";
-  return `Configured planning failed (${category})`;
+  return configuredFailureText(category, err);
+}
+
+function configuredFailureText(category: string, source: unknown): string {
+  const e = source as { settingsProblem?: unknown } | null;
+  const reason = source instanceof CodexRecoveryRequiredError ? safeCategory(source.reason) : null;
+  const settings = safeCategory(e?.settingsProblem);
+  return `Configured planning failed (${category}${reason ? `.${reason}` : ""}${settings ? `; settings.${settings}` : ""})`;
 }
 
 /**
@@ -219,7 +227,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
     const attr = attribution ? { attribution } : {};
     if (result.exitCode !== 0 || result.failure) {
       const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
-      return { ok: false, reason: `Configured planning failed (${category})`, ...attr };
+      return { ok: false, reason: configuredFailureText(category, result), ...attr };
     }
     const planningContext = collectLocalPlanningContext(workspaceDir);
     if (!planningContext.trim()) {
