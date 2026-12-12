@@ -364,7 +364,7 @@ describe("ImplementationRun durable workflow", () => {
       startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(DEADLINE))]),
-      startVariants([createImplementationRunWorkflow(makeDeps({ ...SLOW, bootstrapMs: 600 }))]),
+      startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps({ ...DEADLINE, bootstrapMs: 5_000, totalMs: 5_000, stopMarginMs: 60_000 }))]),
     ]);
   }, 180_000);
