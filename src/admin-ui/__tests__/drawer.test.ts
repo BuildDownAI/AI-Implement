@@ -261,9 +261,134 @@ describe("job drawer failure evidence", () => {
     expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain("code-review");
     expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain("Checked API validation before interruption.");
     expect(doc.getElementById("drawer-timeline")!.textContent).toContain("second review incomplete");
+    expect(doc.getElementById("drawer-timeline")!.textContent).not.toContain("in-loop review incomplete");
     const details = doc.querySelector("#drawer-steps details.failure-evidence")!;
     expect(details.textContent).toContain("Review status: incomplete");
     expect(details.textContent).toContain("limit 45 turns");
+    win.closeJobDrawer();
+  });
+
+  it("shows an in-loop reviewer turn-limit stop as in-loop review incomplete, not the second review", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "REVIEWER_TURNS_EXHAUSTED",
+      prUrl: null,
+      failure: {
+        category: "invalid_output",
+        code: "REVIEWER_TURNS_EXHAUSTED",
+        stage: "feedback-loop/review-2",
+        attempt: 1,
+        retryable: false,
+        reviewMaxTurns: 40,
+        message: "in-loop review ran out of turns",
+        evidence: { truncated: true },
+      },
+    };
+    const reviewStep = {
+      ...FAILED_STEP,
+      stepId: "feedback-loop/review-2.reviewer.0.trusted.code-review",
+      stepType: "custom",
+      inputsJson: JSON.stringify({ reviewerId: "code-review", gates: true }),
+      outputsJson: JSON.stringify({ failure: reviewJob.failure }),
+    };
+    const { win, doc } = mountDrawer(reviewJob, [reviewStep, PASSED_STEP]);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("in-loop review incomplete");
+    expect(timeline).not.toContain("second review incomplete");
+    expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain("The first review (before the pull request) did not finish.");
+    win.closeJobDrawer();
+  });
+
+  it("shows an in-loop provider-unavailable review stop as in-loop review incomplete, not the second review", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "PROVIDER_UNAVAILABLE",
+      prUrl: null,
+      failure: {
+        category: "transient",
+        code: "PROVIDER_UNAVAILABLE",
+        stage: "review",
+        attempt: 1,
+        retryable: false,
+        message: "The AI service was not available",
+        evidence: { truncated: true },
+      },
+    };
+    const { win, doc } = mountDrawer(reviewJob, []);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("in-loop review incomplete");
+    expect(timeline).not.toContain("second review incomplete");
+    expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain("The AI service was not available during the review.");
+    win.closeJobDrawer();
+  });
+
+  it("shows a post-push provider-unavailable review stop as the second review", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "PROVIDER_UNAVAILABLE",
+      prUrl: "https://github.com/org/repo/pull/44",
+      failure: {
+        category: "transient",
+        code: "PROVIDER_UNAVAILABLE",
+        stage: "post-push-review",
+        attempt: 1,
+        retryable: false,
+        message: "The AI service was not available",
+        evidence: { truncated: true },
+      },
+    };
+    const { win, doc } = mountDrawer(reviewJob, []);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("second review incomplete");
+    expect(timeline).not.toContain("in-loop review incomplete");
+    win.closeJobDrawer();
+  });
+
+  it("shows a post-push invalid review output as the second review, not an in-loop stop", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "invalid_review",
+      prUrl: "https://github.com/org/repo/pull/45",
+      failure: null,
+    };
+    const invalidReviewStep = {
+      ...FAILED_STEP,
+      stepId: "post-push-review.1.reviewer.0.trusted.code-review",
+      stepType: "custom",
+      inputsJson: JSON.stringify({ reviewerId: "code-review", gates: true }),
+      outputsJson: JSON.stringify({
+        terminationReason: "invalid_review",
+        feedback: "The reviewer returned no verdict.",
+      }),
+    };
+    const { win, doc } = mountDrawer(reviewJob, [invalidReviewStep, PASSED_STEP]);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("second review incomplete");
+    expect(timeline).not.toContain("in-loop review incomplete");
+    expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain(
+      "Automated review returned invalid output before reaching a verdict.",
+    );
+    win.closeJobDrawer();
+  });
+
+  it("falls back to second review attention when a review_failed job has no failure or stage", async () => {
+    const { win, doc } = mountDrawer({ ...BASE_JOB, status: "review_failed", failure: null }, []);
+    await win.openJobDrawer(1);
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("second review needs attention");
+    expect(timeline).not.toContain("in-loop review incomplete");
     win.closeJobDrawer();
   });
 

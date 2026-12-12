@@ -1,8 +1,8 @@
 <!--
   MAINTAINER NOTE — why this file is short, and how to keep it that way.
 
-  CLAUDE.md is loaded into EVERY Claude invocation: implement and review on each
-  feedback-loop iteration, plus every post-push-review fix pass. Length is a
+  CLAUDE.md is loaded into every planning and implementation Claude call, and every
+  fix pass — but not a [runner review call](docs/stage-agent-configuration.md#claude-code-review-calls-skip-claudemd). Length is a
   correctness lever, not tidiness — Claude Code's own guidance is to target under
   200 lines, because a longer file reduces adherence to what it says.
 
