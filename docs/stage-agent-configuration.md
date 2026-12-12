@@ -378,6 +378,16 @@ Rules for each save, by a person or by an agent:
    run, list the runs that were dispatched while the entry was saved. The list
    of jobs in flight before and after is not sufficient.
 
+Known limit: a body parameter for a model that runs on a ChatGPT plan account
+makes the call fail (TEST-57, 2026-12-12: `CODEX_RECOVERY_REQUIRED`; the same
+model and account with no saved parameter passed). The cause is not known. No
+model on such an account needs a body parameter today, so the repeat of that
+test is not planned. Save no body parameter for such a model. When one is
+needed, run the live test recipe first, with a model id that no real project
+uses; the planning failure text then names the cause (`settings.<value>`,
+AII-2379). The Claude subscription path with a saved body parameter has the
+same status: no live proof on an orchestrator.
+
 The inherited-environment allowlist in `buildModelInvocationEnv`
 (`src/model-auth-client.ts`) does not carry `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so
 exporting it in the runner would not reach the model child; the executor sets it
