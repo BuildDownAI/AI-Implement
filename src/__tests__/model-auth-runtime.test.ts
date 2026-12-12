@@ -419,6 +419,8 @@ describe("readModelSettings composition (AII-2338)", () => {
       const fresh = await import("../model-auth-runtime.js");
       fresh.__resetModelAuthRuntimeForTests();
       expect(fresh.getModelAuthRuntime(CONFIG).readModelSettings).toBe(reader);
+      await fresh.getModelAuthRuntime(CONFIG).readModelSettings!("local-docker");
+      expect(reader).toHaveBeenCalledWith("local-docker");
     } finally {
       vi.doUnmock("../restate/model-settings.js");
     }
