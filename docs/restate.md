@@ -680,6 +680,11 @@ whole map, including `{}` to clear it. There is no seed handler or environment s
 The `get_model_settings` user tool reads it and the `set_model_settings` admin tool
 writes it; both return JSON text.
 
+`set` has no revision check and the object keeps no history, so a save from an old
+read removes an entry that was saved after that read, and an entry applies to every
+project. Follow [Saving the map safely](stage-agent-configuration.md#saving-the-map-safely)
+for each save.
+
 `checkModelSettings` in the Restate-free `src/model-settings.ts` validates before
 storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
 serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,

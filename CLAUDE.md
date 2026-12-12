@@ -68,6 +68,8 @@ A tool the BuildDown control plane calls is a cross-repo contract: arguments arr
 
 A tool that code calls gives its data in `structuredContent` from a shared zod schema, and code never parses tool text. See `docs/mcp-server.md` § "A tool that code calls".
 
+The model settings map (`set_model_settings`) is one value for every project, and a save replaces the whole map with no revision check. Read the map immediately before each save, change only one key, keep each other entry, and read back; never save a test parameter for a model id that a real project uses. See `docs/stage-agent-configuration.md` § "Saving the map safely".
+
 ## Architecture
 
 ```

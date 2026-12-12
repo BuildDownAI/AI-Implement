@@ -344,6 +344,40 @@ key for attribution, prices and the A/B test. Only the context size is
 overridden; the effort level, auto-compact window, output limit and time limit
 are unchanged.
 
+#### Saving the map safely
+
+The map is one value for the whole orchestrator. Two facts follow, and both
+caused a fault in the live test of 2026-12-12 (AII-2317):
+
+- **A save replaces the whole map.** `set_model_settings` and the page editor
+  write the map that the caller sends. An entry that a different person or
+  session saved after the caller's last read is removed. In the live test, a
+  session read the map, a second session saved a `z-ai/glm-5.3` entry, and the
+  first session then saved two times from its old copy. The `z-ai/glm-5.3`
+  entry was removed. Nothing refuses such a save: the object has no revision
+  check and keeps no history.
+- **An entry applies to every project.** The key is the model id, not a
+  project. In the live test, a test body parameter for `gpt-6.1-sol` was saved
+  for about three minutes for a run on project TEST. An implementation run of
+  project AII was dispatched in that time, and its review call on
+  `gpt-6.1-sol` failed.
+
+Rules for each save, by a person or by an agent:
+
+1. Read the map immediately before the save (`get_model_settings`, or reload
+   the page). Do not use a copy from an earlier read.
+2. Change only the key of your model. Keep each other entry as you read it.
+3. Read the map back after the save and compare.
+4. To remove a test entry, do steps 1 to 3 again and remove only that key. Do
+   not write back a copy that you kept from before the test.
+5. Do not save a test parameter for a model id that a real project uses. Use a
+   model id that only the test project uses. If no such model id exists, the
+   operator decides first, and the test runs only while no other project can
+   dispatch.
+6. A run takes the map when it is dispatched. To state that a change touched no
+   run, list the runs that were dispatched while the entry was saved. The list
+   of jobs in flight before and after is not sufficient.
+
 The inherited-environment allowlist in `buildModelInvocationEnv`
 (`src/model-auth-client.ts`) does not carry `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so
 exporting it in the runner would not reach the model child; the executor sets it
