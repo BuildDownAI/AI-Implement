@@ -509,7 +509,14 @@ describe("Model settings card", () => {
     const win = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" }).window;
     win.isAdmin = () => admin;
     win.esc = win.escAttr = (value: unknown) => String(value ?? "");
-    win.registerPage = () => {};
+    let activate!: () => void;
+    let poll!: () => Promise<void>;
+    win.registerPage = (_route: string, callback: () => void) => { activate = callback; };
+    win.setInterval = ((callback: () => Promise<void>, delay: number) => {
+      expect(delay).toBe(60000);
+      poll = callback;
+      return 0;
+    }) as typeof win.setInterval;
     const tool = vi.fn(async (_path: string, _args: unknown): Promise<unknown> => answer({ initial: {} }));
     const api = vi.fn(async (path: string, options?: { method?: string; body?: string }) => ({
       ok: true,
@@ -519,7 +526,8 @@ describe("Model settings card", () => {
     }));
     win.api = api;
     win.eval(modelsAndProvidersScript);
-    await win.loadModelsAndProviders();
+    activate();
+    await vi.waitFor(() => expect(api).toHaveBeenCalledWith('/api/mappings'));
     const doc = win.document;
     const selector = doc.querySelector<HTMLSelectElement>('#mp-settings-backend')!;
     const change = async (backend: string) => {
@@ -530,7 +538,7 @@ describe("Model settings card", () => {
       const button = doc.querySelector<HTMLButtonElement>('#mp-settings-' + action)!;
       await (button.onclick as Function)();
     };
-    return { win, doc, api, tool, selector, change, click,
+    return { win, doc, api, tool, selector, change, click, poll: () => poll(),
       view: () => doc.querySelector('#mp-settings-view')!.textContent,
       status: () => doc.querySelector('#mp-settings-status')!.textContent };
   }
@@ -585,8 +593,8 @@ describe("Model settings card", () => {
         const mutation = h.click(action);
         await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1));
 
-        // The interval and Refresh button both call this page loader.
-        await h.win.loadModelsAndProviders();
+        // Exercise the actual registered interval callback.
+        await h.poll();
         expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1);
         expect(h.status()).toBe('Loading…');
         finish(failed
@@ -595,8 +603,12 @@ describe("Model settings card", () => {
         await mutation;
         expect(JSON.parse(h.view()!)).toEqual({ updated: {} });
         expect(h.status()).toBe(failed ? 'save failed' : 'Saved.');
+        await h.poll();
+        expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1);
+        expect(JSON.parse(h.view()!)).toEqual({ updated: {} });
+        expect(h.status()).toBe(failed ? 'save failed' : 'Saved.');
       }
-      // Polling resumes after either outcome.
+      // An explicit Refresh can still reload the selected runner.
       h.tool.mockResolvedValueOnce(answer({ refreshed: {} }));
       await h.win.loadModelsAndProviders();
       expect(JSON.parse(h.view()!)).toEqual({ refreshed: {} });
@@ -609,11 +621,16 @@ describe("Model settings card", () => {
       for (const action of ['save', 'remove']) {
         await h.click(action);
         expect(h.status()).toContain('Model id is required');
+        await h.poll();
+        expect(h.status()).toContain('Model id is required');
       }
       h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
       h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{';
       await h.click('save');
       expect(h.status()).toContain('valid JSON');
+      await h.poll();
+      expect(h.status()).toContain('valid JSON');
+      expect(JSON.parse(h.view()!)).toEqual({ initial: {} });
       expect(h.tool).toHaveBeenCalledTimes(1);
     } finally { h.win.close(); }
   });

@@ -178,7 +178,7 @@ export const modelsAndProvidersScript = `(function () {
     }
   }
 
-  function mpInitSettings() {
+  function mpInitSettings(refresh) {
     const selector = document.getElementById('mp-settings-backend');
     const controls = document.getElementById('mp-settings-controls');
     if (mpCanEdit() && !controls.firstChild) {
@@ -202,9 +202,9 @@ export const modelsAndProvidersScript = `(function () {
     }
     if (!mpCanEdit()) controls.replaceChildren();
     selector.onchange = function () { return mpSettingsRequest('get_model_settings', { backend: selector.value }); };
-    // Polling must not supersede a pending save/remove result or error.
-    // Explicit runner changes still load immediately and invalidate stale responses.
-    if (!mpSettingsPendingMutations) return selector.onchange();
+    // Background polling leaves the map and status untouched. Explicit runner
+    // changes still load immediately and invalidate stale responses.
+    if (refresh && !mpSettingsPendingMutations) return selector.onchange();
   }
 
   function mpAuthLabel(authMode) {
@@ -737,7 +737,7 @@ export const modelsAndProvidersScript = `(function () {
     await loadStageConfig(true);
   }
 
-  async function loadModelsAndProviders() {
+  async function loadModelsAndProviders(refreshSettings = true) {
     const errorEl = document.getElementById('mp-error');
     const kpisEl = document.getElementById('mp-kpis');
     const emptyEl = document.getElementById('mp-empty');
@@ -745,7 +745,7 @@ export const modelsAndProvidersScript = `(function () {
     const subtitleEl = document.getElementById('mp-subtitle');
 
     errorEl.hidden = true;
-    const settingsLoad = mpInitSettings();
+    const settingsLoad = mpInitSettings(refreshSettings);
     await loadStageConfig(false);
     await settingsLoad;
 
@@ -839,5 +839,5 @@ export const modelsAndProvidersScript = `(function () {
   window.mpImportCredential = mpImportCredential;
   window.mpProfileIdFromName = mpProfileIdFromName;
   window.resetStageDefaults = resetStageDefaults;
-  window.registerPage('models', function () { mpWatchDirty(); mpWatchKeys(); mpWatchImport(); loadModelsAndProviders(); setInterval(loadModelsAndProviders, 60000); });
+  window.registerPage('models', function () { mpWatchDirty(); mpWatchKeys(); mpWatchImport(); loadModelsAndProviders(); setInterval(function () { return loadModelsAndProviders(false); }, 60000); });
 })();`;
