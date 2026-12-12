@@ -314,6 +314,23 @@ describe("Claude selected env isolation", () => {
     expect(argv[1]).toEqual(argv[0]);
   });
 
+  it("spawns a review child with the memory flag and unchanged argv", async () => {
+    const reviewAnthropic: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: { ...snapshot.stages, review: { ...snapshot.stages.review, agent: "claude", provider: "anthropic", model: "claude-rev" } },
+      profiles: { ...snapshot.profiles, review: { ...snapshot.profiles.review, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" } },
+    };
+    const spawnMock = claudeSpawn(0);
+    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn);
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: reviewAnthropic, auth: fakeAuth(), createClaude: () => claude });
+    await ex.invoke({ ...base, agentStage: "review" });
+    const [cmd, args, options] = spawnMock.mock.calls[0] as unknown as [string, string[], { env: Record<string, string> }];
+    expect(cmd).toBe("claude");
+    expect(args).not.toContain("--bare");
+    expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
+    expect(options.env).not.toHaveProperty("CLAUDE_CODE_SIMPLE");
+  });
+
   it("spawns with the selected env only, checkpoints before returning, and leaves process.env untouched", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.stubEnv("ANTHROPIC_API_KEY", "ambient-key-must-not-leak");
@@ -329,6 +346,95 @@ describe("Claude selected env isolation", () => {
     expect(events).toEqual(["invoke:p-impl", "checkpoint"]);
     expect(res.attribution?.agent).toBe("claude");
     expect(process.env).toEqual(before);
+  });
+});
+
+describe("Claude review memory isolation (AII-2358)", () => {
+  const selectedEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-selected-key-0000" };
+  const MAPPED_MODELS = ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4"];
+
+  function reviewSnapshot(provider: "anthropic" | "bedrock" | "openrouter", model: string): ResolvedAgentSnapshotV1 {
+    const authMode = provider === "anthropic" ? "anthropic-api-key" : provider === "bedrock" ? "bedrock" : "openrouter-api-key";
+    return {
+      ...snapshot,
+      stages: { ...snapshot.stages, review: { ...snapshot.stages.review, agent: "claude", provider, model } },
+      profiles: { ...snapshot.profiles, review: { ...snapshot.profiles.review, agent: "claude", provider, authMode } },
+    };
+  }
+
+  async function reviewChild(snap: ResolvedAgentSnapshotV1, startMeter?: () => Promise<ReturnType<typeof fakeMeter>>) {
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(), createClaude: () => claude as never,
+      ...(startMeter ? { startMeter } : {}),
+    });
+    await ex.invoke({ ...base, agentStage: "review" });
+    const [params, options] = claude.invoke.mock.calls[0] as unknown as [InvokeParams, { env: Record<string, string> }];
+    return { env: options.env, model: params.model };
+  }
+
+  it.each(["anthropic", "bedrock"] as const)("sets the flag for a %s review and nothing else", async (provider) => {
+    const { env } = await reviewChild(reviewSnapshot(provider, "claude-rev"));
+    expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
+  });
+
+  it.each(MAPPED_MODELS)("keeps the meter, proxy and 1M context of an OpenRouter review on %s", async (model) => {
+    const { env, model: sent } = await reviewChild(
+      reviewSnapshot("openrouter", model),
+      async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.1" }]),
+    );
+    expect(env).toEqual({
+      ...selectedEnv,
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api",
+      NO_PROXY: "127.0.0.1",
+      no_proxy: "127.0.0.1",
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000",
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+    });
+    expect(sent).toBe(model);
+  });
+
+  it.each(MAPPED_MODELS)("keeps the flag and 1M context when the meter cannot start for %s", async (model) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { env } = await reviewChild(reviewSnapshot("openrouter", model), async () => { throw new Error("meter unavailable"); });
+    expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
+  });
+
+  it("sets the flag but no context override for an OpenRouter review model outside the map", async () => {
+    const { env } = await reviewChild(reviewSnapshot("openrouter", "deepseek/deepseek-v4.2"), async () => fakeMeter());
+    expect(env).toEqual({
+      ...selectedEnv,
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api",
+      NO_PROXY: "127.0.0.1",
+      no_proxy: "127.0.0.1",
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+    });
+  });
+
+  it("sets it only on review across planning, review and a later implementation on one cached executor", async () => {
+    const allClaude: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: {
+        planning: { agent: "claude", provider: "anthropic", model: "claude-plan", accountProfileId: "p-plan", invocationTimeoutMs: 1000 },
+        implementation: { agent: "claude", provider: "anthropic", model: "claude-impl", accountProfileId: "p-impl", invocationTimeoutMs: 2000 },
+        review: { agent: "claude", provider: "anthropic", model: "claude-rev", accountProfileId: "p-rev", invocationTimeoutMs: 3000 },
+      },
+      profiles: {
+        planning: { id: "p-plan", identity: "a", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" },
+        implementation: { id: "p-impl", identity: "b", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" },
+        review: { id: "p-rev", identity: "c", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" },
+      },
+    };
+    const claude = fakeExec();
+    const createClaude = vi.fn(() => claude as never);
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: allClaude, auth: fakeAuth(), createClaude });
+    for (const agentStage of ["planning", "review", "implementation", "review"] as const) {
+      await ex.invoke({ ...base, agentStage });
+    }
+    const envs = claude.invoke.mock.calls.map((call) => (call[1] as unknown as { env: Record<string, string> }).env);
+    expect(createClaude).toHaveBeenCalledOnce();
+    for (const env of [envs[0], envs[2]]) expect(env).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+    for (const env of [envs[1], envs[3]]) expect(env).toMatchObject({ CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
   });
 });
 
@@ -356,9 +462,9 @@ describe("real CodexExecutor behind the selector", () => {
     ev({ type: "turn.completed", usage: { input_tokens: 4, output_tokens: 2 } }),
   ];
 
-  interface Spawned { args: string[]; stdin: string }
+  interface Spawned { args: string[]; stdin: string; env?: Record<string, string> }
   function codexSpawn(opts: { hang?: boolean } = {}, log: Spawned[] = []) {
-    const impl = vi.fn((_cmd: string, args: string[]) => {
+    const impl = vi.fn((_cmd: string, args: string[], options?: { env?: Record<string, string> }) => {
       const proc = Object.assign(new EventEmitter(), {
         stdout: new PassThrough(),
         stderr: new PassThrough(),
@@ -366,7 +472,7 @@ describe("real CodexExecutor behind the selector", () => {
         pid: undefined,
         kill: () => true,
       });
-      const entry: Spawned = { args, stdin: "" };
+      const entry: Spawned = { args, stdin: "", env: options?.env };
       log.push(entry);
       proc.stdin.on("data", (d) => (entry.stdin += String(d)));
       if (!opts.hang) {
@@ -534,6 +640,40 @@ describe("real CodexExecutor behind the selector", () => {
     expect(planArgs).not.toContain("workspace-write");
     expect(planArgs).not.toEqual(reviewArgs);
     expect(planArgs).not.toEqual(implArgs);
+  });
+
+  it("never gives a Claude memory flag to a Codex child, on any stage", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const allCodex: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: {
+        planning: { ...snapshot.stages.review, model: "gpt-plan", accountProfileId: "p-plan" },
+        implementation: { ...snapshot.stages.review, model: "gpt-impl", accountProfileId: "p-impl" },
+        review: { ...snapshot.stages.review, model: "gpt-rev" },
+      },
+      profiles: {
+        ...snapshot.profiles,
+        planning: { ...snapshot.profiles.review, id: "p-plan" },
+        implementation: { ...snapshot.profiles.review, id: "p-impl" },
+      },
+    };
+    const log: Spawned[] = [];
+    const run = vi.fn(async (input: { io: { stdin: { end(): void } } }) => {
+      input.io.stdin.end();
+      return { result: { ...ok, stdout: "stage" }, sawUnsafe: false, stopReason: null as null };
+    });
+    const build = (policy?: "planning" | "review") => createStageExecutor({
+      workspaceDir, legacy: fakeExec(), snapshot: allCodex, auth: checkpointAuth(), allowRepositoryWrites: true,
+      codexOptions: {
+        spawnImpl: codexSpawn({}, log), sleepImpl: async () => {}, termWaitMs: 20, killWaitMs: 20,
+        ...(policy ? { protocolDriver: { policy, run } as never } : {}),
+      },
+    });
+    await build("planning").invoke({ ...base, agentStage: "planning" });
+    await build().invoke({ ...base, agentStage: "implementation" });
+    await build("review").invoke({ ...base, agentStage: "review" });
+    expect(log).toHaveLength(3);
+    for (const entry of log) expect(entry.env ?? {}).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
   });
 });
 
