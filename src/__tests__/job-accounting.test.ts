@@ -745,6 +745,56 @@ describe("listJobAccounting served output meets the published schema", () => {
   });
 });
 
+describe("call kind, turns, duration and request count (AII-2326)", () => {
+  function invocationJob(name: string, usage: unknown, text = "m"): void {
+    finishedJob(name, OLD);
+    dedup.getDb().prepare(
+      `INSERT INTO model_invocation_attribution (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model,
+         auth_mode, status, started_at, completed_at, usage_json)
+       VALUES (?, ?, 'review', 'p', 1, 'claude', 'anthropic', ?, 'api_key', 'succeeded', 1, 2, ?)`,
+    ).run(`${name}-inv`, U(name), text, JSON.stringify(usage));
+  }
+
+  function invocationOf(name: string) {
+    return acc.listJobAccounting({ now: NOW }).records.find((r) => nm(r.dispatchId) === name)!.invocations[0];
+  }
+
+  it("serves the stored kind, turns and durationMs, and requests as the number of request rows", () => {
+    invocationJob("meta", { kind: "in-loop-review", turns: 7, durationMs: 1234, requestUsage: [[1, 2, 3, 4], [5, 6, 7, 8]] });
+    const inv = invocationOf("meta");
+    expect(inv).toMatchObject({ kind: "in-loop-review", turns: 7, durationMs: 1234, requests: 2 });
+    expect(inv).not.toHaveProperty("requestUsage");
+    expect(JSON.stringify(inv)).not.toContain("requestUsage");
+    expect(acc.JobAccountingRecordSchema.safeParse(acc.listJobAccounting({ now: NOW }).records[0]).success).toBe(true);
+  });
+
+  it("serves null for all four when none of the values is stored", () => {
+    invocationJob("none", { tokensIn: 1 });
+    expect(invocationOf("none")).toMatchObject({ kind: null, turns: null, durationMs: null, requests: null });
+  });
+
+  it("serves a wrong stored type as null without discarding a valid sibling", () => {
+    invocationJob("mixed", { kind: "implement", turns: -1, durationMs: 2.5, requestUsage: { rows: [] }, tokensIn: 42, costUsd: 0.5, costStatus: "reported" });
+    expect(invocationOf("mixed")).toMatchObject({
+      kind: "implement", turns: null, durationMs: null, requests: null, tokensIn: 42, costUsd: 0.5, costStatus: "reported",
+    });
+    invocationJob("non-string-kind", { kind: 5, turns: "3", durationMs: "10", requestUsage: "two" });
+    expect(invocationOf("non-string-kind")).toMatchObject({ kind: null, turns: null, durationMs: null, requests: null });
+  });
+
+  it("serves zero turns and duration and an empty request list as real zeros", () => {
+    invocationJob("zeros", { turns: 0, durationMs: 0, requestUsage: [] });
+    expect(invocationOf("zeros")).toMatchObject({ turns: 0, durationMs: 0, requests: 0 });
+  });
+
+  it("removes a NUL and cuts a long kind to RECORD_TEXT_MAX", () => {
+    invocationJob("long-kind", { kind: `a\u0000${"k".repeat(5000)}` });
+    const kind = invocationOf("long-kind").kind as string;
+    expect(kind.includes("\u0000")).toBe(false);
+    expect(kind).toHaveLength(acc.RECORD_TEXT_MAX);
+  });
+});
+
 describe("published value limits are enforced where the record is served (AII-1592)", () => {
   const MAX = 8.64e15;
 

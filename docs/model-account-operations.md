@@ -290,6 +290,23 @@ PATCH the profile, then store the key for its new destination. See [Stored key s
 
 ## A/B test comparisons
 
+Each A/B group includes cached input counts (`cacheReadTokens` and
+`cacheCreationTokens`) and `byKind`, sorted by kind with `null` last.
+Kinds are `plan`, `implement`, `post-push-fix`, `in-loop-review`,
+`post-mortem`, `post-push:<reviewer id>` and `roll-up:<reviewer id>`.
+A null kind means no valid string kind was stored. Each entry reports distinct
+dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output
+tokens, reported-only `costUsd`, every-call `listPriceCostUsd` and its
+`listPriceMissingCalls` and `tierUnknownCalls` counters, `requests` (total
+request-usage row count), and summed `durationMs`. Nullable measurements are
+null when no call contributes a value; requests are null when no call has a
+request-usage array, and an explicit empty array contributes zero. Wrong-type
+metadata contributes null. A dispatch can contribute to multiple kinds, so
+per-kind jobs need not sum to group jobs.
+Group token, cache, reported-cost, list-price and estimate-counter totals are
+summed from these sorted entries, preserving null when all entries are null.
+
+
 A project may run the A/B test on `implementation`, `planning` and `review` at the same time; each
 stage's toggle is independent. Row assignment and the `abTest` setting are described in
 [A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
@@ -304,10 +321,29 @@ move a row that was already assigned.
 (`planning`, `implementation` or `review`). A project testing multiple stages has entries
 with the same `projectKey` and different `stage` values. The entry shape does not change; the additional stage is another entry, and the
 Reports page renders each as its own heading and pair of `first`/`second` rows.
+The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
+`tierUnknownCalls`) and `byKind` breakdown are served only through the
+`get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
+(with `byKind` in fleet A/B groups). The Reports page at `/admin#reports` does
+not show them yet; its cost columns remain `costUsd` and `estimatedCostUsd`.
 
 Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
 `oneShotPct`, `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
-`costUsd`, `estimatedCostUsd`, `tokensIn` and `tokensOut`.
+`costUsd`, `estimatedCostUsd`, `listPriceCostUsd`, `listPriceMissingCalls`,
+`tierUnknownCalls`, `tokensIn` and `tokensOut`.
+
+The two rows of a group rarely have a cost on the same basis: a call often has a real
+reported cost on one row and only an estimate on the other. Compare the open model's
+`costUsd` against the frontier model's `listPriceCostUsd`, which estimates every call at
+OpenRouter list price, reported or not, so both sides use one basis. A group's `costUsd` is complete
+only when its `estimatedCostUsd` is `null`; a reported cost can arrive up to some minutes
+after the call, so a non-null `estimatedCostUsd` means some costs are still estimates.
+`listPriceMissingCalls` counts calls with no price row or no token totals, and
+`tierUnknownCalls` counts calls that may reach a price tier whose per-request usage was
+not recorded; neither contributes to `listPriceCostUsd`. A price row gains a tier only
+after
+[AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run),
+so until then the estimate uses base rates.
 
 - An implementation entry counts the implementation jobs of the issues in each group.
 - A review entry counts its issues' implementation and review-fix jobs carrying the review

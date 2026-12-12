@@ -428,6 +428,7 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
     let tokensIn: number | null = null;
     let tokensOut: number | null = null;
     let cacheReadTokens: number | null = null;
+    let requestUsage: RunTelemetry["requestUsage"] = [];
     let unsafe = false;
     let calls = 0;
     const trace: string[] = [];
@@ -438,8 +439,11 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
       if (threadId !== null) outcome = { ...outcome, threadId };
       if (tokenExpired) {
         outcome = { ...outcome, tokenExpired: true };
-        const t = outcome.result.telemetry;
-        if (t && (tokensIn !== null || tokensOut !== null || cacheReadTokens !== null)) outcome.result = { ...outcome.result, tokensUsed: (tokensIn ?? 0) + (tokensOut ?? 0), telemetry: { ...t, tokensIn, tokensOut, cacheReadTokens, cacheCreationTokens: null } };
+      }
+      // Usage remains billable even when the session fails or is halted.
+      const t = outcome.result.telemetry;
+      if (t && (tokensIn !== null || tokensOut !== null || cacheReadTokens !== null)) {
+        outcome.result = { ...outcome.result, tokensUsed: (tokensIn ?? 0) + (tokensOut ?? 0), telemetry: { ...t, tokensIn, tokensOut, cacheReadTokens, cacheCreationTokens: null, requestUsage } };
       }
       io.stdout.off("data", onData);
       io.stdout.off("end", onEnd);
@@ -624,6 +628,12 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
         tokensIn = used;
         tokensOut = generated;
         cacheReadTokens = count(total.cachedInputTokens);
+        const last = isRecord(params.tokenUsage) && isRecord(params.tokenUsage.last) ? params.tokenUsage.last : null;
+        const lastInput = last ? count(last.inputTokens) : null;
+        const lastOutput = last ? count(last.outputTokens) : null;
+        // One unknown request makes the session list incomplete, even if later events are valid.
+        if (lastInput === null || lastOutput === null) requestUsage = null;
+        else requestUsage?.push([lastInput, count(last?.cachedInputTokens) ?? 0, count(last?.cacheWriteInputTokens) ?? 0, lastOutput]);
         return;
       }
       const turn = params.turn as Record<string, unknown>;
@@ -648,6 +658,7 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
         tokensOut,
         cacheReadTokens,
         cacheCreationTokens: null,
+        requestUsage,
         toolTrace: [...trace],
       };
       let structured: Record<string, unknown> | undefined;

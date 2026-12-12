@@ -8,6 +8,7 @@ import {
   hasConfiguredIntent,
   type ConfiguredRunOptions,
 } from "../run-autonomous.js";
+import { collectedInvocations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { AgentStageError } from "../pipeline/stage-executor.js";
 import type { LLMExecutor } from "../pipeline/types.js";
 import { EXPECTED, NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
@@ -793,6 +794,40 @@ describe("prepareConfiguredRun", () => {
     expect(await reason(prepareConfiguredRun({ env: {}, workspaceDir: "/tmp/ws-x", options: { ...base, syntheticProvider: { version: 1, kind: "local-feedback-provider", port: 8080, profileIds: [] } } }))).toBe("bootstrap_invalid");
     expect(await reason(prepareConfiguredRun({ env: {}, workspaceDir: "/tmp/ws-x", options: { ...base, syntheticProvider: { version: 1, kind: "local-feedback-provider", port: 8080, profileIds: ["p-rev"] } } }))).toBe("bootstrap_invalid");
     expect(await reason(prepareConfiguredRun({ env: {}, workspaceDir: "/tmp/ws-x", options: { ...base, syntheticProvider: { version: 1, kind: "local-feedback-provider", port: 8080, profileIds: ["p-impl", "p-impl"] } } }))).toBe("bootstrap_invalid");
+  });
+
+  it.each([true, undefined])("records call details only when the envelope enables them (callDetails=%s)", async (callDetails) => {
+    resetJobAccounting();
+    const env = {
+      ...envelopeEnv(snap, makeGrant(snap)),
+      AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
+        v: 1,
+        issue: { id: "i1", identifier: "AII-1", title: "t", description: "d" },
+        agentConfig: snap,
+        credentials: { version: 1, modelAuthGrant: makeGrant(snap) },
+        ...(callDetails ? { callDetails } : {}),
+      }),
+    };
+    const run = (await prepare(env, { modelAuthClient: fakeClient() }))!;
+    try {
+      const legacy = makeExecutor({ telemetry: {
+        outcome: "success", tokensIn: 10, tokensOut: 4, cacheReadTokens: 2, cacheCreationTokens: 1,
+        numTurns: 3, durationMs: 12.6, costUsd: null,
+        requestUsage: [[10, 2, 1, 4]],
+      } });
+      const executor = run.createExecutor({ workspaceDir: "/tmp/ws-x", legacy });
+      await executor.invoke({ prompt: "p", model: "caller", agentStage: "review", callKind: "in-loop-review" });
+      expect(collectedInvocations()).toHaveLength(1);
+      const record = collectedInvocations()[0];
+      if (callDetails) {
+        expect(record.details).toEqual({ kind: "in-loop-review", turns: 3, durationMs: 13, requestUsage: [[10, 2, 1, 4]] });
+      } else {
+        expect(Object.keys(record).sort()).toEqual(["attempts", "attribution", "cacheCreationTokens", "cacheReadTokens"]);
+      }
+    } finally {
+      await run.finish("completed");
+      resetJobAccounting();
+    }
   });
 
   it("checks out each profile once, on first use, and finishes then disposes it", async () => {

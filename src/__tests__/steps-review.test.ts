@@ -41,7 +41,7 @@ describe("reviewStep", () => {
     await reviewStep.run(makeContext({}, executor), { diff: "d", iteration: 1 }, new NoopStepReporter());
 
     const params = vi.mocked(executor.invoke).mock.calls[0][0];
-    expect(params).toMatchObject({ stage: "review", agentStage: "review", expectsStructuredOutput: true });
+    expect(params).toMatchObject({ stage: "review", agentStage: "review", callKind: "in-loop-review", expectsStructuredOutput: true });
     expect(params.jsonSchema).toBeDefined();
     expect(params.tools).toEqual(["Read", "Glob", "Grep"]);
   });
@@ -394,6 +394,7 @@ describe("reviewStep", () => {
     expect(executor.invoke).toHaveBeenCalledWith(
       expect.objectContaining({
         stage: "review",
+        callKind: "in-loop-review",
         expectsStructuredOutput: true,
         retry: {
           policy: DEFAULT_RETRY_POLICY,
