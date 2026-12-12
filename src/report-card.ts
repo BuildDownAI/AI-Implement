@@ -129,6 +129,20 @@ export interface AbTestKind extends Omit<CallTotals, "estimatedCostUsd"> {
   durationMs: number | null;
 }
 
+export type AbTestSizeKey = "small" | "medium" | "large" | "unknown";
+
+export interface AbTestSize {
+  issues: number;
+  jobs: number;
+  approvedJobs: number | null;
+  approvedPct: number | null;
+  oneShotPct: number | null;
+  avgPasses: number | null;
+  costUsd: number | null;
+  listPriceCostUsd: number | null;
+  listPriceMissingCalls: number;
+}
+
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
@@ -137,6 +151,7 @@ export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" 
   cacheReadTokens: number | null;
   cacheCreationTokens: number | null;
   byKind: AbTestKind[];
+  bySize: Record<AbTestSizeKey, AbTestSize>;
   stageJobs: number;
   stageAvgDurationMs: number | null;
 }
@@ -861,6 +876,31 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       AND d.dispatched_at >= ? AND d.repo IS NOT NULL AND d.repo NOT LIKE 'test-org/%'
       AND (? IS NULL OR d.repo = ?)) ORDER BY a.rowid
   `).all(since, repoFilter, repoFilter) as Parameters<typeof toInvocation>[0][];
+
+  // Size per issue from its own newest merge capture. pr_merge_capture is lazily
+  // initialised, so an absent table leaves every issue with no size (`unknown`).
+  const issueSizes = new Map<string, "small" | "medium" | "large" | null>();
+  try {
+    const captureRows = db
+      .prepare(
+        `SELECT issue_id, additions, deletions, changed_files
+         FROM pr_merge_capture
+         WHERE issue_id IS NOT NULL
+         ORDER BY merged_at ASC`,
+      )
+      .all() as Array<{
+        issue_id: string;
+        additions: number | null;
+        deletions: number | null;
+        changed_files: number | null;
+      }>;
+    // Ascending merged_at means a later row overwrites an earlier one, so the
+    // newest capture is the value kept regardless of insertion order.
+    for (const row of captureRows) {
+      issueSizes.set(row.issue_id, sizeClass(row.additions, row.deletions, row.changed_files));
+    }
+  } catch { /* pr_merge_capture is lazily initialised and may be absent. */ }
+
   const groups = new Map<string, { entry: ModelAggregate; dispatchIds: Set<string> }>();
   const modelGroup = (selection: Pick<ModelAggregate, "stage" | "agent" | "provider" | "model">) => {
     selection = {
@@ -978,6 +1018,42 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         return start !== undefined && eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo) &&
           job.dispatched_at >= start;
       }) : stageJobs;
+      // Size parts split the group's own eligible issues, result jobs and stage
+      // calls, so their issues, jobs and costs reconcile with the group's.
+      const sizeKey = (issueId: string): AbTestSizeKey => issueSizes.get(issueId) ?? "unknown";
+      const issueByJob = new Map<FleetDispatchRow, string>();
+      for (const row of eligibleRows) issueByJob.set(row.job, row.issueId);
+      const issueOfJob = (job: FleetDispatchRow): string =>
+        stage === "planning" ? issueIdForJob(job) : issueByJob.get(job) ?? job.issue_id;
+      const sizeKeys: AbTestSizeKey[] = ["small", "medium", "large", "unknown"];
+      const sizeBuckets = Object.fromEntries(sizeKeys.map(key => [key, {
+        issues: 0, jobs: [] as FleetDispatchRow[], stageJobs: [] as FleetDispatchRow[],
+      }])) as Record<AbTestSizeKey, { issues: number; jobs: FleetDispatchRow[]; stageJobs: FleetDispatchRow[] }>;
+      for (const issueId of new Set(eligibleRows.map(row => row.issueId)))
+        sizeBuckets[sizeKey(issueId)].issues++;
+      for (const row of eligibleRows) sizeBuckets[sizeKey(row.issueId)].stageJobs.push(row.job);
+      for (const job of jobs) sizeBuckets[sizeKey(issueOfJob(job))].jobs.push(job);
+      const bySize = Object.fromEntries(sizeKeys.map(key => {
+        const bucket = sizeBuckets[key];
+        const metrics = implementationMetrics(db, bucket.jobs);
+        const partTotals: CallTotals = {
+          costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+          tierUnknownCalls: 0, tokensIn: null, tokensOut: null,
+        };
+        const partIds = new Set(bucket.stageJobs.map(job => job.dispatch_id));
+        for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, row, prices);
+        return [key, {
+          issues: bucket.issues,
+          jobs: metrics.jobs,
+          approvedJobs: metrics.approvedJobs,
+          approvedPct: metrics.approvedPct,
+          oneShotPct: metrics.oneShotPct,
+          avgPasses: metrics.avgPasses,
+          costUsd: partTotals.costUsd,
+          listPriceCostUsd: partTotals.listPriceCostUsd,
+          listPriceMissingCalls: partTotals.listPriceMissingCalls,
+        }];
+      })) as Record<AbTestSizeKey, AbTestSize>;
       const completed = stageJobs.filter(job => job.completed_at !== null);
       const totals: CallTotals = {
         costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
@@ -1030,7 +1106,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       };
       return { provider: labels("provider"), model: labels("model"),
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
-        ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, stageJobs: stageJobs.length,
+        ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,
         stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
     };
     return { projectKey, stage, first: aggregate(project.first, 0), second: aggregate(project.second, 1) };
