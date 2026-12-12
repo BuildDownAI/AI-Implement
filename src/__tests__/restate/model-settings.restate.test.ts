@@ -66,15 +66,18 @@ describe("ModelSettings", () => {
       expect(await get(backend)).toEqual(expected);
       for (const bad of [{ model: "third", entry: {} }, { ...args, backend: "unknown" }, { ...args, model: "" },
         { settings: {} }, { ...args, settings: {} }, { ...args, extra: true }]) {
-        expect((await invoke("set_model_settings", ADMIN, bad)).isError).toBe(true);
+        await expect(invoke("set_model_settings", ADMIN, bad)).rejects.toThrow(/400/);
         expect(await get(backend)).toEqual(expected);
       }
       expected.third = args.entry;
       expect(JSON.parse((await invoke("set_model_settings", ADMIN, args)).content[0].text)).toEqual(expected);
       expect(await get(backend)).toEqual(expected);
     }
+    const backends = ["fly-machines", "github-actions", "local-docker"];
+    const saved = await Promise.all(backends.map(get));
     for (const args of [{}, { backend: "unknown" }, { backend: "fly-machines", extra: true }]) {
-      expect((await invoke("get_model_settings", USER, args)).isError).toBe(true);
+      await expect(invoke("get_model_settings", USER, args)).rejects.toThrow(/400/);
+      expect(await Promise.all(backends.map(get))).toEqual(saved);
     }
     await expect(get("unknown")).rejects.toThrow(/400/);
     await expect(set("unknown", { model: "test", entry: {} })).rejects.toThrow(/400/);

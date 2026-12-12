@@ -3625,7 +3625,7 @@ describe("set_builddown_access", () => {
 });
 
 describe("model settings tools", () => {
-  it("reads for users, replaces for admins, refuses user writes and returns JSON 400 envelopes", async () => {
+  it("reads for users, saves one model for admins, refuses user writes and returns JSON 400 envelopes", async () => {
     const { getModelSettingsTool, setModelSettingsTool } = await import("../restate/tools.js");
     const settings = { model: { contextTokens: 123 } };
     const get = vi.fn().mockResolvedValue(settings);

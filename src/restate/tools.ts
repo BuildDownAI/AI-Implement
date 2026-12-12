@@ -117,8 +117,6 @@ const roleAllows = (have: AccessRole | null, need: AccessRole): boolean =>
 interface ToolOptions<I extends z.ZodType> {
   description: string;
   input: I;
-  /** Return argument validation failures through the tool wrapper instead of ingress. */
-  argumentErrorsAsToolResponse?: boolean;
   role: AccessRole;
   /** Alternate authority, accepted only by tools that explicitly request it. */
   grant?: "deploy" | "projects" | "secrets" | "webhooks" | "access";
@@ -188,17 +186,10 @@ export function tool<I extends z.ZodType>(
   handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>,
 ) {
   const wireInput = wireInputSchema(opts.input);
-  const inputSerde = serde.zod(wireInput);
-  if (opts.argumentErrorsAsToolResponse) {
-    // Keep the strict published schema, but preserve raw args until the wrapper can
-    // return its isError response. Caller identity is still validated at ingress.
-    const rawSerde = serde.zod(wireInputSchema(z.unknown()));
-    inputSerde.deserialize = rawSerde.deserialize.bind(rawSerde) as typeof inputSerde.deserialize;
-  }
   return restate.handlers.handler(
     {
       description: opts.description,
-      input: inputSerde,
+      input: serde.zod(wireInput),
       output: serde.zod(ToolResponse),
       metadata: {
         "mcp.type": "tool", "mcp.role": opts.role, "mcp.operation": opts.operation,
@@ -235,8 +226,7 @@ export function tool<I extends z.ZodType>(
         };
       }
       try {
-        const checkedInput = opts.argumentErrorsAsToolResponse ? wireInput.parse(input) : input;
-        const result = await handler(ctx, checkedInput);
+        const result = await handler(ctx, input);
         audit(result.isError ? "error" : "ok", result);
         return result;
       } catch (err) {
@@ -1715,7 +1705,6 @@ export const setRunProfileTool = tool(
 export const getModelSettingsTool = tool(
   {
     description: "Read a runner backend’s model settings map, or its default before the first save.",
-    argumentErrorsAsToolResponse: true,
     input: z.object({ backend: modelSettingsBackendSchema }).strict(),
     role: "user",
     operation: "read",
@@ -1728,7 +1717,6 @@ export const getModelSettingsTool = tool(
 export const setModelSettingsTool = tool(
   {
     description: "Save one model entry for a runner backend; null removes that model. Returns the full runner map.",
-    argumentErrorsAsToolResponse: true,
     input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.record(z.string(), z.unknown()).nullable() }).strict(),
     role: "admin",
     operation: "write",

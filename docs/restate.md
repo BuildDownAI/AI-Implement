@@ -686,8 +686,9 @@ writes it; both return JSON text.
 
 Both tools require `backend`; the writer also requires a nonempty `model` and an
 object or null `entry`. Strict argument schemas reject missing or unknown
-backends, the old `settings` argument and extra fields with the wrapper's
-`isError` response. Invalid entries return the JSON `{ status: 400, body: { error } }`
+backends, empty models, the old `settings` argument and extra fields before the
+handler runs: Restate ingress answers 400, and the doors show that answer as an
+`isError` envelope. Invalid entries return the JSON `{ status: 400, body: { error } }`
 envelope. Exclusive saves preserve every other model entry. Old state under
 `orchestrator` is neither read nor copied.
 
