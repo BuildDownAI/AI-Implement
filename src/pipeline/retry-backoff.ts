@@ -17,7 +17,7 @@ export interface RetryPolicy {
   backoffMaxMs: number;
   /** Fraction of the delay subtracted as jitter (0 = none, 1 = up to −100%). */
   backoffJitter: number;
-  /** Turn cap for the post-push reviewer invocation only; the in-loop review is uncapped. */
+  /** Turn cap for both the in-loop review and the post-push reviewers. */
   reviewMaxTurns: number;
 }
 

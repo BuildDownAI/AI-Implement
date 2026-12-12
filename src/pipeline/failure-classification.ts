@@ -44,8 +44,9 @@ export interface FailureRecord {
   /** Human-readable one-liner, redacted. */
   message: string;
   /** Set only when code is REVIEWER_TURNS_EXHAUSTED — the configured `retryPolicy.reviewMaxTurns`
-   *  cap the reviewer hit, stamped on at the one place it's known (post-push-review.ts) so both
-   *  the callback path and the monitor path render the same cap from the persisted record. */
+   *  cap the reviewer hit, stamped on at the two places it's known (review.ts for the in-loop
+   *  review, post-push-review.ts for the second review) so the callback path and the monitor
+   *  path render the same cap from the persisted record. */
   reviewMaxTurns?: number;
   evidence: {
     stdoutTail?: string; // redacted, <= EVIDENCE_TAIL_BYTES

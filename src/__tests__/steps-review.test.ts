@@ -85,7 +85,7 @@ describe("reviewStep", () => {
     ["missing terminal event", { terminalStatus: undefined }, "did not return a terminal result event"],
     ["error terminal event", { terminalStatus: { subtype: "success", isError: true } }, "error terminal result"],
     ["unsuccessful subtype", { terminalStatus: { subtype: "error_max_turns", isError: false } }, "without a successful terminal result"],
-    ["unsuccessful telemetry", { telemetry: { outcome: "max_turns" } }, "without a successful terminal result"],
+    ["unsuccessful telemetry", { telemetry: { outcome: "error" } }, "without a successful terminal result"],
   ])("rejects approval with %s", async (_name, overrides, message) => {
     const executor: LLMExecutor = {
       invoke: vi.fn().mockResolvedValue({
@@ -99,13 +99,12 @@ describe("reviewStep", () => {
       .rejects.toThrow(message);
   });
 
-  it("throws (never returns an approved verdict) when telemetry.outcome mismatches despite a parseable approved verdict, and surfaces the executor's LLM_OUTCOME_MISMATCH failure", async () => {
+  it("throws REVIEWER_TURNS_EXHAUSTED (never an approved verdict) when a max_turns outcome has a parseable approved verdict, overriding the executor's LLM_OUTCOME_MISMATCH", async () => {
     // exit 0, terminal event says success, and structured_output parses to an
-    // approved verdict — but the run's own telemetry outcome disagrees (e.g.
-    // max_turns). The executor would classify this as invalid_output/
-    // LLM_OUTCOME_MISMATCH and attach it to `result.failure`; reviewStep must
-    // throw on it rather than returning the parsed approval, and must pass the
-    // executor's failure record through rather than dropping it.
+    // approved verdict — but the run's own telemetry outcome says the turn cap
+    // was hit. The executor classified it as invalid_output/LLM_OUTCOME_MISMATCH
+    // and attached that to `result.failure`; reviewStep must throw the coded
+    // turn-cap failure rather than returning the parsed approval.
     const executor: LLMExecutor = {
       invoke: vi.fn().mockResolvedValue({
         stdout: "",
@@ -132,9 +131,12 @@ describe("reviewStep", () => {
       .catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(Error);
-    const failure = (err as Error & { failure?: { category?: string; code?: string } }).failure;
-    expect(failure?.category).toBe("invalid_output");
-    expect(failure?.code).toBe("LLM_OUTCOME_MISMATCH");
+    const failure = (err as Error & { failure?: { category?: string; code?: string; retryable?: boolean } }).failure;
+    expect(failure).toMatchObject({
+      category: "invalid_output",
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      retryable: false,
+    });
   });
 
   it("parses approved=true from structured JSON response", async () => {
@@ -410,13 +412,101 @@ describe("reviewStep", () => {
     expect(call.retry).toBeUndefined();
   });
 
-  it("invokes the executor with no maxTurns — the in-loop reviewer is uncapped", async () => {
+  it("sends retryPolicy.reviewMaxTurns as maxTurns and states the turn budget in the prompt", async () => {
+    const executor = reviewExecutor(APPROVED_VERDICT);
+    const ctx = makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 37 } }, executor);
+
+    await reviewStep.run(ctx, {}, new NoopStepReporter());
+
+    const call = vi.mocked(executor.invoke).mock.calls[0][0];
+    expect(call.maxTurns).toBe(37);
+    expect(call.prompt).toContain(
+      "You have a maximum of 37 turns for this review. Reserve your final turn for the structured report.",
+    );
+  });
+
+  it("invokes the executor with no maxTurns and no budget sentence when no retryPolicy is present", async () => {
     const executor = reviewExecutor(APPROVED_VERDICT);
 
     await reviewStep.run(makeContext({}, executor), {}, new NoopStepReporter());
 
     const call = vi.mocked(executor.invoke).mock.calls[0][0];
     expect(call.maxTurns).toBeUndefined();
+    expect(call.prompt).not.toContain("turns for this review");
+    expect(call.retry).toBeUndefined();
+  });
+
+  it("reports a review that exhausts the turn cap as REVIEWER_TURNS_EXHAUSTED with the configured limit", async () => {
+    const telemetry = {
+      outcome: "max_turns" as const,
+      numTurns: 37,
+      durationMs: 900,
+      costUsd: 0.1,
+      tokensIn: 1000,
+      tokensOut: 50,
+    };
+    const executor: LLMExecutor = {
+      invoke: vi.fn().mockResolvedValue({
+        stdout: "review output",
+        exitCode: 0,
+        tokensUsed: 0,
+        attempts: 1,
+        structuredOutput: APPROVED_VERDICT,
+        terminalStatus: { subtype: "success", isError: false },
+        telemetry,
+      } satisfies LLMResult),
+    };
+    const ctx = makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 37 } }, executor);
+
+    const err = await reviewStep
+      .run(ctx, {}, new NoopStepReporter())
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    const withDetails = err as Error & { failure?: { category?: string; code?: string; retryable?: boolean; reviewMaxTurns?: number }; telemetry?: typeof telemetry };
+    expect(withDetails.failure).toMatchObject({
+      category: "invalid_output",
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      retryable: false,
+      reviewMaxTurns: 37,
+    });
+    expect(withDetails.telemetry).toEqual(telemetry);
+  });
+
+  it("overrides an executor-classified LLM_OUTCOME_MISMATCH when the turn cap was the cause", async () => {
+    const executor: LLMExecutor = {
+      invoke: vi.fn().mockResolvedValue({
+        stdout: "",
+        exitCode: 0,
+        tokensUsed: 0,
+        attempts: 1,
+        structuredOutput: APPROVED_VERDICT,
+        terminalStatus: { subtype: "success", isError: false },
+        telemetry: { outcome: "max_turns", numTurns: 30, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null },
+        failure: {
+          category: "invalid_output",
+          code: "LLM_OUTCOME_MISMATCH",
+          stage: "review",
+          attempt: 1,
+          retryable: false,
+          message: "m",
+          evidence: { truncated: false },
+        },
+      } satisfies LLMResult),
+    };
+    const ctx = makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 30 } }, executor);
+
+    const err = await reviewStep
+      .run(ctx, {}, new NoopStepReporter())
+      .catch((e: unknown) => e);
+
+    const failure = (err as Error & { failure?: { category?: string; code?: string; retryable?: boolean; reviewMaxTurns?: number } }).failure;
+    expect(failure).toMatchObject({
+      category: "invalid_output",
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      retryable: false,
+      reviewMaxTurns: 30,
+    });
   });
 
   it("returns tokensUsed from executor", async () => {

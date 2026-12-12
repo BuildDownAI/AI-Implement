@@ -133,6 +133,9 @@ describe("createStageExecutor", () => {
     expect(plan.maxTurns).toBeUndefined();
     const rv = codex.get("p-rev")!.invoke.mock.calls[0][0];
     expect(rv).toMatchObject({ model: "gpt-rev", invocationTimeoutMs: 3000 });
+    // Codex has a time budget, not a native turn cap: the caller's maxTurns is
+    // stripped even though the in-loop review now sends one for Claude.
+    expect(rv.maxTurns).toBeUndefined();
     expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-impl", invocationTimeoutMs: 2000, maxTurns: 7 });
     // Codex wraps its own auth; only Claude goes through the selector's single auth.invoke.
     expect(events).toEqual(["invoke:p-impl", "checkpoint"]);
