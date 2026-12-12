@@ -195,9 +195,9 @@ The per-model settings are a map from the exact model id a run sends to one entr
 adds to a model request, and `contextTokens` is the Claude Code context size (see
 [Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
 Read it with `get_model_settings({ backend })` and save one model with
-`set_model_settings({ backend, model, entry })`. The Models & providers page editor
-is removed until the runner-specific control lands in the second child of AII-2382;
-the page shows a note directing operators to the tools in the meantime. At launch, the run config carries the selected
+`set_model_settings({ backend, model, entry })`. The Models & providers page has
+a Model settings card with a runner selector, a read-only map, and controls to
+save or remove one model. At launch, the run config carries the selected
 backend’s map to the runner, and the runner
 applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
 own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
@@ -366,8 +366,9 @@ model with no entry keeps Claude Code's own assumption, and Codex ignores the
 value because it takes its context size from its model catalog.
 
 Local runs, the dev harness and older envelopes that omit `modelSettings` use the
-default map below. An explicit saved map, including `{}`, replaces these defaults;
-clearing the map removes all context overrides.
+default map below. The run config carries the selected runner’s map. A runner
+with no save uses the default map. The first save starts from that default map,
+so the three default entries stay until an operator removes them one at a time.
 
 The default map holds the three models the runner has always sized:
 
@@ -378,10 +379,9 @@ The default map holds the three models the runner has always sized:
 | `z-ai/glm-5.4` | `1000000` |
 
 To add a model, add one entry on the Models & providers page keyed by the exact
-model id the run sends, with the size the model's publisher lists. A saved map
-**replaces** the default wholesale, so when the operator saves the map the
-operator keeps these three default entries (with their context sizes) in the
-saved map. The value is set independently of the meter, so a failed meter start
+model id the run sends, with the size the model's publisher lists. A save changes
+one model and keeps all other entries, including the three default entries unless
+an operator removes them. The value is set independently of the meter, so a failed meter start
 (the run then reaches OpenRouter directly) still gets the larger window. The
 model name itself is never changed — no `[1m]` suffix — because the name is the
 key for attribution, prices and the A/B test. Only the context size is
