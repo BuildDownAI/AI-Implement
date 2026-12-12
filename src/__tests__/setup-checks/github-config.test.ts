@@ -71,7 +71,7 @@ describe("ownerRepositoryRequests", () => {
 
     expect(ownerRepositoryRequests(mappings, "o")).toEqual([{
       repo: "app",
-      expressions: ["develop", "HEAD:.github/workflows/impl.yml", "develop:.github/workflows/impl.yml", "HEAD:.github/workflows/plan.yml", "develop:.github/workflows/plan.yml", "HEAD:PLANNING.md", "HEAD:WORKFLOW.md"],
+      expressions: ["develop", "HEAD:.github/workflows/impl.yml", "develop:.github/workflows/impl.yml", "HEAD:.github/workflows/plan.yml", "develop:.github/workflows/plan.yml", "develop:PLANNING.md", "develop:WORKFLOW.md"],
       openPullRequestHeads: ["bot/sync/ai-implement"],
     }]);
   });
@@ -103,8 +103,23 @@ describe("ownerRepositoryRequests", () => {
 
     const [request, ...rest] = ownerRepositoryRequests(mappings, "o");
     expect(rest).toEqual([]);
-    expect(request.expressions).toEqual(["main", "HEAD:.github/workflows/impl.yml", "main:.github/workflows/impl.yml", "HEAD:PLANNING.md", "HEAD:WORKFLOW.md", "HEAD:.github/workflows/ops.yml", "main:.github/workflows/ops.yml"]);
+    expect(request.expressions).toEqual(["main", "HEAD:.github/workflows/impl.yml", "main:.github/workflows/impl.yml", "main:PLANNING.md", "main:WORKFLOW.md", "HEAD:.github/workflows/ops.yml", "main:.github/workflows/ops.yml"]);
     expect(request.openPullRequestHeads).toEqual(["sync/ai-implement"]);
+  });
+
+  it("asks for each project's prompt files on its own branch when one repository is read on two branches", () => {
+    const mappings = {
+      ENG: makeMapping({ owner: "o", repo: "app", workflowFile: "impl.yml", planningEnabled: false, defaultBranch: "develop" }),
+      OPS: makeMapping({ owner: "o", repo: "app", workflowFile: "ops.yml", planningEnabled: false, defaultBranch: "main" }),
+    };
+
+    const [request, ...rest] = ownerRepositoryRequests(mappings, "o");
+    expect(rest).toEqual([]);
+    expect(request.expressions).toEqual(expect.arrayContaining([
+      "develop:PLANNING.md", "develop:WORKFLOW.md", "main:PLANNING.md", "main:WORKFLOW.md",
+    ]));
+    expect(request.expressions).not.toContain("HEAD:PLANNING.md");
+    expect(request.expressions).not.toContain("HEAD:WORKFLOW.md");
   });
 
   it("asks for nothing on an owner no project reads", () => {
@@ -528,11 +543,14 @@ describe("github.workflow-mapping-branch", () => {
 });
 
 describe("github.repo-prompt-files", () => {
-  const PLANNING = "HEAD:PLANNING.md";
-  const WORKFLOW = "HEAD:WORKFLOW.md";
-  const withFiles = (exists: Record<string, boolean>, setting: string | null = null) => context(
+  const PLANNING = "main:PLANNING.md";
+  const WORKFLOW = "main:WORKFLOW.md";
+  const withFiles = (exists: Record<string, boolean>, setting: string | null = null, mapping: Partial<RepoMapping> = {}) => context(
     { repositories: async () => new Map([["app", repoFacts({ exists })]]) },
-    { readSetting: (key) => (key === REPO_PROMPT_FILES_KEY ? setting : null) },
+    {
+      readSetting: (key) => (key === REPO_PROMPT_FILES_KEY ? setting : null),
+      mappings: () => ({ ENG: makeMapping({ owner: "acme", repo: "app", ...mapping }) }),
+    },
   );
 
   it("passes when the repo has neither file", async () => {
@@ -573,6 +591,49 @@ describe("github.repo-prompt-files", () => {
       state: "warn",
       detail: "acme/app has PLANNING.md and WORKFLOW.md; they replace the built-in prompts, and an old file can make every planning run fail",
     });
+  });
+
+  it("reads the project's branch, warning when only that branch has PLANNING.md", async () => {
+    const [row] = await run("github.repo-prompt-files", withFiles({ "develop:PLANNING.md": true }, null, { defaultBranch: "develop" }));
+    expect(row).toEqual({
+      state: "warn",
+      project: "ENG",
+      detail: "acme/app has PLANNING.md; they replace the built-in prompts, and an old file can make every planning run fail",
+      fix: "Delete the files (keep WORKFLOW.md if it has hooks), or apply the creation setting repoPromptFiles=ignore from the control plane.",
+    });
+  });
+
+  it("passes a project whose branch has neither file, though GitHub's default branch has PLANNING.md", async () => {
+    expect(await run("github.repo-prompt-files", withFiles({ "HEAD:PLANNING.md": true }, null, { defaultBranch: "develop" }))).toEqual([
+      { state: "pass", project: "ENG", detail: "acme/app has no PLANNING.md or WORKFLOW.md" },
+    ]);
+  });
+
+  it("gives each project the result for its own branch when two projects read one repository on different branches", async () => {
+    const facts = repoFacts({ exists: { "develop:PLANNING.md": true, "main:WORKFLOW.md": true } });
+    const ctx = context(
+      { repositories: async () => new Map([["app", facts]]) },
+      {
+        readSetting: (key) => (key === REPO_PROMPT_FILES_KEY ? "ignore" : null),
+        mappings: () => ({
+          ENG: makeMapping({ owner: "acme", repo: "app", defaultBranch: "develop" }),
+          OPS: makeMapping({ owner: "acme", repo: "app", defaultBranch: "main" }),
+        }),
+      },
+    );
+    expect(await run("github.repo-prompt-files", ctx)).toEqual([
+      {
+        state: "warn",
+        project: "ENG",
+        detail: "acme/app has PLANNING.md; this orchestrator tells its runs to ignore their prompt text and model. The setup, verify and teardown hooks in WORKFLOW.md still run",
+        fix: "Delete PLANNING.md. Delete WORKFLOW.md too, unless it has setup, verify or teardown hooks.",
+      },
+      {
+        state: "pass",
+        project: "OPS",
+        detail: "acme/app has WORKFLOW.md; its prompt text and model are ignored, and its hooks run",
+      },
+    ]);
   });
 });
 
