@@ -2842,6 +2842,9 @@ describe("attempt request usage merging", () => {
     expect(merge(first, second, 0).requestUsage).toEqual([...first.requestUsage, ...second.requestUsage]);
     expect(merge(first, { ...second, requestUsage: undefined }, 0).requestUsage).toBeNull();
     expect(merge(first, { ...second, tokensIn: null, tokensOut: null, requestUsage: undefined }, 0).requestUsage).toEqual(first.requestUsage);
+    const noSums = { ...second, tokensIn: null, tokensOut: null };
+    expect(merge(first, noSums, 0).requestUsage).toEqual(first.requestUsage);
+    expect(merge(noSums, first, 0).requestUsage).toEqual(first.requestUsage);
   });
 });
 

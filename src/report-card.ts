@@ -913,7 +913,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         entry.cacheReadTokens = addCost(entry.cacheReadTokens, call.cacheReadTokens);
         entry.cacheCreationTokens = addCost(entry.cacheCreationTokens, call.cacheCreationTokens);
         entry.durationMs = addCost(entry.durationMs, call.durationMs);
-        entry.requests = addCost(entry.requests, call.requests === 0 ? null : call.requests);
+        entry.requests = addCost(entry.requests, call.requests);
       }
       const sortedKinds = [...kinds.values()].sort((a, b) =>
         a.entry.kind === null ? (b.entry.kind === null ? 0 : 1) :

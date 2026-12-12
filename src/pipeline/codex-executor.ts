@@ -768,7 +768,7 @@ export class CodexExecutor implements LLMExecutor {
     return {
       ...latest,
       requestUsage: [prev, latest].some(t => t.requestUsage == null && (t.tokensIn != null || t.tokensOut != null))
-        ? null : [...(prev.requestUsage ?? []), ...(latest.requestUsage ?? [])],
+        ? null : [prev, latest].flatMap(t => t.tokensIn != null || t.tokensOut != null ? (t.requestUsage ?? []) : []),
       tokensIn: sumNullable(prev.tokensIn, latest.tokensIn),
       tokensOut: sumNullable(prev.tokensOut, latest.tokensOut),
       costUsd: sumNullable(prev.costUsd, latest.costUsd),

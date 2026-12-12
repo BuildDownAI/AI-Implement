@@ -336,9 +336,10 @@ dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output
 tokens, reported-only `costUsd`, every-call `listPriceCostUsd` and its
 `listPriceMissingCalls` and `tierUnknownCalls` counters, `requests` (total
 request-usage row count), and summed `durationMs`. Nullable measurements are
-null when no call contributes a value; requests are null when no call has rows,
-including empty arrays. Wrong-type metadata contributes null. A dispatch can
-contribute to multiple kinds, so per-kind jobs need not sum to group jobs.
+null when no call contributes a value; requests are null when no call has a
+request-usage array, and an explicit empty array contributes zero. Wrong-type
+metadata contributes null. A dispatch can contribute to multiple kinds, so
+per-kind jobs need not sum to group jobs.
 Group token, cache, reported-cost, list-price and estimate-counter totals are
 summed from these sorted entries, preserving null when all entries are null.
 
@@ -348,6 +349,12 @@ summed from these sorted entries, preserving null when all entries are null.
   `avgPasses`, `avgCostUsd`, and `mergedPct`.
 * `escapeRate`: review escapes among captured merges; `runaways`: ranked entries
   with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
+
+The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
+`tierUnknownCalls`) and `byKind` breakdown are exposed only through the
+`get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
+(with `byKind` in fleet A/B groups). The Reports page at `/admin#reports` does
+not show them yet; its cost columns remain `costUsd` and `estimatedCostUsd`.
 
 `listPriceCostUsd`, `listPriceMissingCalls` and `tierUnknownCalls` cover every call of
 the entry, including calls that already have a reported cost; `estimatedCostUsd` covers

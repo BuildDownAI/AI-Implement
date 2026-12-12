@@ -16,6 +16,8 @@ import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
 import { collectedInvocations, recordInvocation, recordTimedOutInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
 import { createCodexPlanningDriver, createCodexReviewDriver } from "./codex-planning-adapter.js";
 import {
+  INVOCATION_REQUEST_USAGE_MAX,
+  RUN_REQUEST_USAGE_MAX,
   sanitizeAttribution,
   attrId,
   type InvocationAttributionV1,
@@ -512,8 +514,8 @@ function checkedRows(telemetry: RunTelemetry | undefined): Exclude<RunTelemetry[
   const sums = rows.reduce<number[]>((acc, row) => acc.map((v, i) => v + row[i]!), [0, 0, 0, 0]);
   const call = [telemetry!.tokensIn, telemetry!.cacheReadTokens ?? null, telemetry!.cacheCreationTokens ?? null, telemetry!.tokensOut];
   const previous = collectedInvocations().reduce((n, r) => n + (r.details?.requestUsage?.length ?? 0), 0);
-  const reason = rows.length > 2000 ? "call_row_limit"
-    : previous + rows.length > 20000 ? "run_row_limit"
+  const reason = rows.length > INVOCATION_REQUEST_USAGE_MAX ? "call_row_limit"
+    : previous + rows.length > RUN_REQUEST_USAGE_MAX ? "run_row_limit"
     : call[0] == null || call[3] == null ? "missing_token_sums"
     : sums.some((v, i) => call[i] != null && v !== call[i]) ? "token_sum_mismatch" : null;
   if (reason) {

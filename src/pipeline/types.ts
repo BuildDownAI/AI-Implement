@@ -450,6 +450,8 @@ export interface InvocationRecordV1 {
 const INVOCATION_RECORD_KEYS = ["attribution", "cacheReadTokens", "cacheCreationTokens", "attempts", "details"];
 /** Upper bound on `details.requestUsage` rows; larger values are dropped to null. */
 export const INVOCATION_REQUEST_USAGE_MAX = 2000;
+/** Run-wide row budget enforced by the stage executor; see docs/pipeline-architecture.md. */
+export const RUN_REQUEST_USAGE_MAX = 20000;
 
 function nonNegativeSafeInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;

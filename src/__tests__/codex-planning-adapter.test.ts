@@ -257,6 +257,26 @@ describe("planning protocol driver", () => {
       expect(out.result.telemetry?.requestUsage).toEqual([[5, 0, 0, 2], [10, 0, 4, 3], [20, 6, 0, 2]]);
     });
 
+    it.each(["failed", "interrupted", "halted", "malformed_message"])(`${policy}: retains observed usage on %s`, async (status) => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send(capturedTokenUsage);
+          if (status === "halted") s.halt.abort();
+          else if (status === "malformed_message") s.raw("{broken\n");
+          else s.send(completed({ status, error: { message: "failure" } }));
+        }
+      });
+      const out = await drive(server, undefined, undefined, undefined, driver());
+      expect(out.result.exitCode).not.toBe(0);
+      expect(out.result.tokensUsed).toBe(49);
+      expect(out.result.telemetry).toMatchObject({
+        tokensIn: 35, tokensOut: 14, cacheReadTokens: 0,
+        requestUsage: [[5, 0, 0, 2]],
+      });
+    });
+
     it.each([
       undefined,
       {},
@@ -345,7 +365,7 @@ describe("planning protocol driver", () => {
     expect((await run({ error: { message: "x", httpStatusCode: 500 } })).tokenExpired).toBeUndefined();
     const ordinaryFailure = await run(null);
     expect(ordinaryFailure.tokenExpired).toBeUndefined();
-    expect(ordinaryFailure.result.telemetry).not.toHaveProperty("requestUsage");
+    expect(ordinaryFailure.result.telemetry).toMatchObject({ tokensIn: 35, tokensOut: 14, requestUsage: [[5, 0, 0, 2]] });
   });
 
   it("resumes a saved thread: initialize, thread/resume, then turn/start with the prompt", async () => {

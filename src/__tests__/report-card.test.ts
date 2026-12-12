@@ -1574,7 +1574,7 @@ describe("fleet A/B comparison", () => {
     ]);
     expect(group.byKind[0]).toMatchObject({ tokensIn: 30, tokensOut: 6, cacheReadTokens: 7,
       cacheCreationTokens: 0, costUsd: 0.2 + 0.3 + 0.5, requests: 6, durationMs: 7 });
-    expect(group.byKind[2]).toMatchObject({ costUsd: null, requests: null, durationMs: 0 });
+    expect(group.byKind[2]).toMatchObject({ costUsd: null, requests: 0, durationMs: 0 });
     expect(group.byKind[3]).toMatchObject({ tokensIn: null, cacheReadTokens: null, cacheCreationTokens: null,
       costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 4, tierUnknownCalls: 0, requests: null, durationMs: null });
     for (const field of ["tokensIn", "tokensOut", "cacheReadTokens", "cacheCreationTokens", "costUsd",

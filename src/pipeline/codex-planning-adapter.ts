@@ -439,8 +439,11 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
       if (threadId !== null) outcome = { ...outcome, threadId };
       if (tokenExpired) {
         outcome = { ...outcome, tokenExpired: true };
-        const t = outcome.result.telemetry;
-        if (t && (tokensIn !== null || tokensOut !== null || cacheReadTokens !== null)) outcome.result = { ...outcome.result, tokensUsed: (tokensIn ?? 0) + (tokensOut ?? 0), telemetry: { ...t, tokensIn, tokensOut, cacheReadTokens, cacheCreationTokens: null, requestUsage } };
+      }
+      // Usage remains billable even when the session fails or is halted.
+      const t = outcome.result.telemetry;
+      if (t && (tokensIn !== null || tokensOut !== null || cacheReadTokens !== null)) {
+        outcome.result = { ...outcome.result, tokensUsed: (tokensIn ?? 0) + (tokensOut ?? 0), telemetry: { ...t, tokensIn, tokensOut, cacheReadTokens, cacheCreationTokens: null, requestUsage } };
       }
       io.stdout.off("data", onData);
       io.stdout.off("end", onEnd);

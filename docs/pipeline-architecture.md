@@ -502,7 +502,10 @@ is still kept.
 `roll-up:integration-review`. A branch-advisory reviewer uses its id the same
 way.
 
-The runner accepts at most 2,000 rows per call and 20,000 recorded rows per run.
+The runner accepts at most 2,000 rows per call (`INVOCATION_REQUEST_USAGE_MAX`)
+and 20,000 recorded rows per run (`RUN_REQUEST_USAGE_MAX`), defined in
+`src/pipeline/types.ts`. App-server failures and halts retain observed token
+sums and request rows for accounting.
 Input and output totals must exist and match the corresponding column sums;
 cache read and write totals must match when available. A rejected list becomes
 null and produces one diagnostic with its reason, count, column sums and call
