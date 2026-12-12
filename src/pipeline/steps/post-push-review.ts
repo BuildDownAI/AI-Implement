@@ -1,3 +1,4 @@
+import { appendPushedCommit } from "../job-accounting.js";
 import { runVerifyHook } from "./verify-hook.js";
 import { IMPLEMENT_CONTINUATION_NOTE } from "../feedback-loop-core.js";
 import { MAX_PUBLICATION_BYTES, MAX_PUBLICATION_COMMENTS } from "../review-publication-limits.js";
@@ -3042,21 +3043,17 @@ ${externalFindingsFixBlock}
         throw originalFailure;
       }
 
-      if (hasPushedShaLease) {
-        const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
-        if (revParseHead.exitCode === 0 && revParseHead.stdout.trim()) {
-          leaseSha = revParseHead.stdout.trim();
-        }
+      const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
+      const pushedFixSha = revParseHead.exitCode === 0 && revParseHead.stdout.trim()
+        ? revParseHead.stdout.trim()
+        : null;
+      if (pushedFixSha) {
+        appendPushedCommit(pushedFixSha);
+        if (hasPushedShaLease) leaseSha = pushedFixSha;
       }
-      // Full commit sha for the cycle summary's outputCommit — reuses the lease sha just
-      // refreshed above when available, otherwise resolves HEAD directly (the ls-remote-lease
-      // fallback path never populates `leaseSha`).
-      const fixCycleOutputCommit = hasPushedShaLease
-        ? (leaseSha ?? null)
-        : (() => {
-            const rp = gitSpawn(["rev-parse", "HEAD"]);
-            return rp.exitCode === 0 && rp.stdout.trim() ? rp.stdout.trim() : null;
-          })();
+      // Preserve the cycle summary's existing lease fallback, but only account for a
+      // freshly resolved HEAD above: a cached lease may refer to the previous push.
+      const fixCycleOutputCommit = hasPushedShaLease ? (leaseSha ?? null) : pushedFixSha;
 
       // Only asked the fix agent for dispositions when it saw gating external findings — no
       // file is expected otherwise. Runs only once the push above has succeeded (AII-751): a

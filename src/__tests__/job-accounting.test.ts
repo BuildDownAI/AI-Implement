@@ -1,9 +1,12 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createHash } from "node:crypto";
 import type * as DedupModule from "../dedup.js";
 import type * as LogModule from "../log.js";
 import type * as AccountingModule from "../job-accounting.js";
 import {
+  appendPushedCommit,
+  collectedPushedCommits,
+  recordPushedCommits,
   collectedInvocations,
   collectedOpenRouterGenerations,
   recordInvocation,
@@ -918,4 +921,28 @@ it("resets the run-scoped timeout invocation collector", async () => {
   expect(accounting.collectedTimedOutInvocations()).toEqual(["inv-timeout"]);
   accounting.resetJobAccounting();
   expect(accounting.collectedTimedOutInvocations()).toEqual([]);
+});
+
+
+describe("run-scoped pushed commit appends", () => {
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it("preserves an unknown list", () => {
+    appendPushedCommit("fix");
+    expect(collectedPushedCommits()).toBeNull();
+  });
+
+  it("appends to an empty known list", () => {
+    recordPushedCommits([]);
+    appendPushedCommit("fix");
+    expect(collectedPushedCommits()).toEqual(["fix"]);
+  });
+
+  it("keeps the initial commits and repeated appends oldest first", () => {
+    recordPushedCommits(["initial"]);
+    appendPushedCommit("fix-1");
+    appendPushedCommit("fix-2");
+    expect(collectedPushedCommits()).toEqual(["initial", "fix-1", "fix-2"]);
+  });
 });

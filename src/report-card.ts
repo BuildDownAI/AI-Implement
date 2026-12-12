@@ -20,6 +20,13 @@ export interface RunEntry {
   terminationReason: string | null;
   costUsd: number | null;
   maxTurnsHits: number;
+  postPushReview: {
+    approved: boolean;
+    iterations: number;
+    fixPasses: number;
+    terminationReason: string | null;
+    findings: Record<string, number>;
+  } | null;
   /** The Restate workflow/object this run is keyed by, the lookup key for the Restate UI link `/ui/workflows/<service>/<key>`; null when not Restate-owned. */
   restate: { service: "KgRefresh" | "PlanningRun" | "ImplementationRun" | "ReviewFixAttempt"; key: string } | null;
 }
@@ -32,6 +39,15 @@ export interface IssueReportCard {
   approved: boolean;
   planned: boolean;
   merged: boolean;
+  merge: {
+    prNumber: number;
+    mergeCommitSha: string | null;
+    headSha: string | null;
+    additions: number | null;
+    deletions: number | null;
+    changedFiles: number | null;
+    size: "small" | "medium" | "large" | null;
+  } | null;
   escape: {
     commitsHuman: number;
     commitsBot: number;
@@ -319,6 +335,38 @@ function derivedStatsForJob(db: Db, jobId: number): DerivedRunStats {
   return { ...base, costUsd: addCost(addCost(base.costUsd, extraCostUsd(db, jobId)), generationCostUsd(db, jobId)) };
 }
 
+/** Project the stored aggregate step result without changing feedback-loop statistics. */
+function postPushReviewForJob(db: Db, jobId: number): RunEntry["postPushReview"] {
+  try {
+    const row = db.prepare(
+      "SELECT outputs_json FROM step_log WHERE job_id = ? AND step_id = 'post-push-review'",
+    ).get(jobId) as { outputs_json: string } | undefined;
+    if (!row) return null;
+    const outputs: unknown = JSON.parse(row.outputs_json);
+    if (outputs === null || typeof outputs !== "object" || Array.isArray(outputs)) return null;
+    const out = outputs as Record<string, unknown>;
+    if (typeof out.approved !== "boolean" || typeof out.iterations !== "number") return null;
+
+    const findings: Record<string, number> = Object.create(null);
+    if (Array.isArray(out.internalFindings)) {
+      for (const finding of out.internalFindings) {
+        if (finding !== null && typeof finding === "object" && typeof finding.severity === "string") {
+          findings[finding.severity] = (findings[finding.severity] ?? 0) + 1;
+        }
+      }
+    }
+    return {
+      approved: out.approved,
+      iterations: out.iterations,
+      fixPasses: typeof out.forcePushedRevisions === "number" ? out.forcePushedRevisions : 0,
+      terminationReason: typeof out.terminationReason === "string" ? out.terminationReason : null,
+      findings,
+    };
+  } catch {
+    return null; // Malformed JSON or step_log absent in an older deployment.
+  }
+}
+
 // ---- Restate lookup key ----
 
 /** Same rule as `isRestateOwnedJob` in index.ts (copied: this module must not import it). */
@@ -341,6 +389,19 @@ export function restateRefForJob(dispatchId: string | null, phase: string): RunE
     return { service: attempt ? "ReviewFixAttempt" : "ImplementationRun", key: dispatchId };
   }
   return { service: phase === "planning" ? "PlanningRun" : "ReviewFixAttempt", key: dispatchId };
+}
+
+/** Fixed size boundaries derived from 245 merged AII pull requests. */
+export function sizeClass(
+  additions: number | null,
+  deletions: number | null,
+  changedFiles: number | null,
+): "small" | "medium" | "large" | null {
+  if (additions === null || deletions === null || changedFiles === null) return null;
+  const lines = additions + deletions;
+  if (lines <= 90 && changedFiles <= 4) return "small";
+  if (lines > 260 || changedFiles > 8) return "large";
+  return "medium";
 }
 
 // ---- getIssueReportCard ----
@@ -387,6 +448,7 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     status: d.status,
     conclusion: d.conclusion,
     ...derivedStatsForJob(db, d.id),
+    postPushReview: postPushReviewForJob(db, d.id),
     restate: restateRefForJob(d.dispatch_id, d.phase),
   }));
 
@@ -405,15 +467,46 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     .get(identifier);
   const merged = mergedRow !== undefined;
 
+  // Merge metadata includes unmeasured captures, independently of escape eligibility.
+  let merge: IssueReportCard["merge"] = null;
+  const issueId = dispatches[0]?.issue_id ?? null;
+  if (issueId) {
+    try {
+      const row = db.prepare(`
+        SELECT pr_number, merge_commit_sha, head_sha, additions, deletions, changed_files
+        FROM pr_merge_capture WHERE issue_id = ? ORDER BY merged_at DESC LIMIT 1
+      `).get(issueId) as {
+        pr_number: number;
+        merge_commit_sha: string | null;
+        head_sha: string | null;
+        additions: number | null;
+        deletions: number | null;
+        changed_files: number | null;
+      } | undefined;
+      if (row) {
+        merge = {
+          prNumber: row.pr_number,
+          mergeCommitSha: row.merge_commit_sha,
+          headSha: row.head_sha,
+          additions: row.additions,
+          deletions: row.deletions,
+          changedFiles: row.changed_files,
+          size: sizeClass(row.additions, row.deletions, row.changed_files),
+        };
+      }
+    } catch { /* pr_merge_capture is lazily initialised and may be absent. */ }
+  }
+
   // pr_merge_capture is lazily initialised; return null escape if table absent
   let escape: IssueReportCard["escape"] = null;
-  const issueId = dispatches[0]?.issue_id ?? null;
   if (issueId) {
     try {
       const captureRow = db
         .prepare(
           `SELECT commits_human, commits_bot, findings_json, review_escape
-           FROM pr_merge_capture WHERE issue_id = ? LIMIT 1`,
+           FROM pr_merge_capture
+           WHERE issue_id = ? AND capture_rule >= 2 AND approval_ts IS NOT NULL
+           LIMIT 1`,
         )
         .get(issueId) as {
         commits_human: number;
@@ -480,6 +573,7 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     approved,
     planned,
     merged,
+    merge,
     escape,
     gapfillRounds,
     reviewFixRounds,
@@ -1030,6 +1124,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         `SELECT COUNT(*) as total, SUM(review_escape) as escaped
          FROM pr_merge_capture pmc
          WHERE pmc.repo IS NOT NULL AND pmc.repo NOT LIKE 'test-org/%'
+           AND pmc.capture_rule >= 2 AND pmc.approval_ts IS NOT NULL
            AND (? IS NULL OR pmc.repo = ?)
            AND EXISTS (
              SELECT 1 FROM dispatch_log dl
