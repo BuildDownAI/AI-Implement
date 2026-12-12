@@ -68,8 +68,24 @@ describe("estimateCallCost", () => {
     }, priceList)).toEqual({ costUsd: 0.000582222222022222222202, reason: null });
   });
 
-  it("sums an empty request list as a measured zero", () => {
+  it("treats an empty request list with token sums as absent at the tier minimum", () => {
     expect(estimateCallCost({ model: "tiered", tokensIn: 100, tokensOut: 10, requestUsage: [] }, [tiered]))
+      .toEqual({ costUsd: null, reason: "tier-unknown" });
+  });
+
+  it("falls back to the token sums for an empty request list below the tier minimum", () => {
+    const aboveMinimum: ModelPriceRates = { ...tiered, tier: { ...tiered.tier!, minPromptTokens: 101 } };
+    expect(estimateCallCost({ model: "tiered", tokensIn: 100, tokensOut: 10, requestUsage: [] }, [aboveMinimum]))
+      .toEqual({ costUsd: 120, reason: null });
+  });
+
+  it("prices output-only tokens at base rates for an empty request list", () => {
+    expect(estimateCallCost({ model: "tiered", tokensIn: 0, tokensOut: 10, requestUsage: [] }, [tiered]))
+      .toEqual({ costUsd: 20, reason: null });
+  });
+
+  it("keeps an empty request list a measured zero when both token sums are zero", () => {
+    expect(estimateCallCost({ model: "tiered", tokensIn: 0, tokensOut: 0, requestUsage: [] }, [tiered]))
       .toEqual({ costUsd: 0, reason: null });
   });
 

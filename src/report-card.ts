@@ -1,6 +1,6 @@
 import { loadStoredAbTests, loadStoredSnapshot } from "./agent-run-preparation.js";
 import { estimateCallCost, type ModelPriceRates } from "./model-price-estimate.js";
-import { cut, toInvocation } from "./job-accounting.js";
+import { cut, toInvocation, toInvocationWithUsage, type ParsedInvocationUsage } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
@@ -441,21 +441,6 @@ export function restateRefForJob(dispatchId: string | null, phase: string): RunE
 
 // ---- Cost estimates ----
 
-/**
- * `requestUsage` from a call's `usage_json`. A value of a wrong shape is returned as-is;
- * `estimateCallCost` treats a malformed value as absent.
- */
-function usageRequestUsage(usageJson: string): unknown {
-  try {
-    const parsed: unknown = JSON.parse(usageJson);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>).requestUsage
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Fixed size boundaries derived from 245 merged AII pull requests. */
 export function sizeClass(
   additions: number | null,
@@ -497,8 +482,8 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     ) ORDER BY a.rowid
   `).all(identifier) as Parameters<typeof toInvocation>[0][];
   for (const row of calls) {
-    const call = toInvocation(row);
-    const estimate = estimateCallCost({ ...call, requestUsage: usageRequestUsage(row.usage_json) }, prices);
+    const { invocation: call, requestUsage } = toInvocationWithUsage(row);
+    const estimate = estimateCallCost({ ...call, requestUsage }, prices);
     if (estimate.costUsd !== null) listPriceCostUsd = (listPriceCostUsd ?? 0) + estimate.costUsd;
     if (estimate.reason === "no-price" || estimate.reason === "no-tokens") listPriceMissingCalls++;
     if (estimate.reason === "tier-unknown") tierUnknownCalls++;
@@ -837,12 +822,12 @@ function implementationMetrics(db: Db, jobs: FleetDispatchRow[]) {
 }
 
 type CallTotals = Pick<ModelAggregate, "tokensIn" | "tokensOut" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls">;
-function addCallTotals(totals: CallTotals, row: Parameters<typeof toInvocation>[0], prices: readonly ModelPriceRates[]) {
-  const call = toInvocation(row);
+function addCallTotals(totals: CallTotals, parsed: ParsedInvocationUsage, prices: readonly ModelPriceRates[]) {
+  const call = parsed.invocation;
   totals.tokensIn = addCost(totals.tokensIn, call.tokensIn);
   totals.tokensOut = addCost(totals.tokensOut, call.tokensOut);
   // Every call, reported or not, contributes to the list-price estimate and its counters.
-  const estimate = estimateCallCost({ ...call, requestUsage: usageRequestUsage(row.usage_json) }, prices);
+  const estimate = estimateCallCost({ ...call, requestUsage: parsed.requestUsage }, prices);
   if (estimate.costUsd !== null) totals.listPriceCostUsd = addCost(totals.listPriceCostUsd, estimate.costUsd);
   if (estimate.reason === "no-price" || estimate.reason === "no-tokens") totals.listPriceMissingCalls++;
   if (estimate.reason === "tier-unknown") totals.tierUnknownCalls++;
@@ -928,7 +913,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     a.calls++;
     if (row.status === "failed") a.failedCalls++;
     if (row.status === "timed_out") a.timedOutCalls++;
-    addCallTotals(a, row, prices);
+    addCallTotals(a, toInvocationWithUsage(row), prices);
   }
   // A frozen implementation selection can attribute a stopped job before its first call.
   // Any real call remains authoritative, even when it belongs to another stage.
@@ -1041,7 +1026,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
           tierUnknownCalls: 0, tokensIn: null, tokensOut: null,
         };
         const partIds = new Set(bucket.stageJobs.map(job => job.dispatch_id));
-        for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, row, prices);
+        for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, toInvocationWithUsage(row), prices);
         return [key, {
           issues: bucket.issues,
           jobs: metrics.jobs,
@@ -1062,7 +1047,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       const ids = new Set(stageJobs.map(job => job.dispatch_id));
       const kinds = new Map<string | null, { entry: AbTestKind & Pick<CallTotals, "estimatedCostUsd">; ids: Set<string> }>();
       for (const id of ids) for (const row of stageCalls(id!)) {
-        const call = toInvocation(row);
+        const parsed = toInvocationWithUsage(row);
+        const call = parsed.invocation;
         const kind = call.kind;
         let bucket = kinds.get(kind);
         if (!bucket) {
@@ -1079,7 +1065,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         entry.calls++;
         if (row.status === "failed") entry.failedCalls++;
         if (row.status === "timed_out") entry.timedOutCalls++;
-        addCallTotals(entry, row, prices);
+        addCallTotals(entry, parsed, prices);
         entry.cacheReadTokens = addCost(entry.cacheReadTokens, call.cacheReadTokens);
         entry.cacheCreationTokens = addCost(entry.cacheCreationTokens, call.cacheCreationTokens);
         entry.durationMs = addCost(entry.durationMs, call.durationMs);
