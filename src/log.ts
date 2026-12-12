@@ -1,5 +1,5 @@
 import { linkPullRequest, recordLinkJob, type LinkSource, type TrackerKind } from "./pr-links.js";
-import { sanitizeAttribution, type InvocationAttributionV1 } from "./pipeline/types.js";
+import { sanitizeAttribution, type InvocationAttributionV1, type InvocationDetailsV1 } from "./pipeline/types.js";
 import type { InvocationUsageRow } from "./agent-usage.js";
 import { getDb } from "./dedup.js";
 import { getMappings } from "./config.js";
@@ -1322,7 +1322,7 @@ export function recordInvocationAttribution(
     snapshotId: string | null;
     configRevisions: InvocationUsageRow["configRevisions"] | null;
   },
-  opts: { timedOut?: boolean; now?: number } = {},
+  opts: { timedOut?: boolean; now?: number; details?: InvocationDetailsV1 } = {},
 ): boolean {
   if (row.invocationId === null) return false;
   const now = opts.now ?? Date.now();
@@ -1340,6 +1340,11 @@ export function recordInvocationAttribution(
     attempts: row.attempts,
     attribution: row.attribution,
     mismatches: row.mismatches,
+    // Insert-only call metadata (AII-2323); null when the runner did not report it.
+    kind: opts.details?.kind ?? null,
+    turns: opts.details?.turns ?? null,
+    durationMs: opts.details?.durationMs ?? null,
+    requestUsage: opts.details?.requestUsage ?? null,
   };
   const info = getDb()
     .prepare(

@@ -208,6 +208,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         invocationTimeoutMs: selection.invocationTimeoutMs,
         agentStage: "planning",
         stage: "plan",
+        callKind: "plan",
         ...(selection.agent === "claude" ? { maxTurns: 50 } : {}),
       });
     } catch (err) {

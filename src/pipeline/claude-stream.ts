@@ -19,6 +19,20 @@ export function parseLine(line: string): StreamEvent | null {
   }
 }
 
+/**
+ * Whether a parsed line is retained in a spawn's event list. `--include-partial-messages`
+ * emits one `stream_event` per text piece; only `message_start` (opens a request) and
+ * `message_delta` (its final output tokens) carry telemetry, so every other
+ * `stream_event` is dropped before storage. Non-`stream_event` lines are always retained.
+ */
+export function isRetainedStreamEvent(event: StreamEvent): boolean {
+  if (event.type !== "stream_event") return true;
+  const inner = event.event;
+  if (inner == null || typeof inner !== "object" || Array.isArray(inner)) return false;
+  const kind = (inner as { type?: unknown }).type;
+  return kind === "message_start" || kind === "message_delta";
+}
+
 function lastResult(events: StreamEvent[]): StreamEvent | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     if (events[i].type === "result") return events[i];
@@ -196,9 +210,84 @@ export function extractTerminalStatus(events: StreamEvent[]): LLMTerminalStatus 
   };
 }
 
+type RequestUsageRow = [number, number, number, number];
+
+interface OpenRequestUsage {
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  outputTokens?: number;
+  sawDelta: boolean;
+}
+
+/** Folds one usage object into an open request, keeping only fields that are numbers so a later event overwrites an earlier value. */
+function applyUsage(target: OpenRequestUsage, usage: unknown): void {
+  if (usage == null || typeof usage !== "object" || Array.isArray(usage)) return;
+  const u = usage as Record<string, unknown>;
+  const input = num(u.input_tokens);
+  const cacheRead = num(u.cache_read_input_tokens);
+  const cacheCreation = num(u.cache_creation_input_tokens);
+  const output = num(u.output_tokens);
+  if (input != null) target.inputTokens = input;
+  if (cacheRead != null) target.cacheReadTokens = cacheRead;
+  if (cacheCreation != null) target.cacheCreationTokens = cacheCreation;
+  if (output != null) target.outputTokens = output;
+}
+
+/**
+ * One row for each model request in the stream, in order, using the per-request
+ * events `--include-partial-messages` adds. A `message_start` opens a request;
+ * a later `message_delta` closes the output side. Any request that never saw a
+ * `message_delta` means the stream stopped mid-call, and a stream with no
+ * retained `stream_event` lines carries no per-request data at all — both give
+ * `null` rather than a partial (and therefore wrong) list.
+ */
+function extractRequestUsage(events: StreamEvent[]): RequestUsageRow[] | null {
+  const rows: RequestUsageRow[] = [];
+  let open: OpenRequestUsage | null = null;
+  let sawStreamEvent = false;
+  let incomplete = false;
+
+  const close = (): void => {
+    if (!open) return;
+    if (!open.sawDelta) incomplete = true;
+    else {
+      const cacheRead = open.cacheReadTokens ?? 0;
+      const cacheCreation = open.cacheCreationTokens ?? 0;
+      const input = open.inputTokens ?? 0;
+      rows.push([input + cacheRead + cacheCreation, cacheRead, cacheCreation, open.outputTokens ?? 0]);
+    }
+    open = null;
+  };
+
+  for (const event of events) {
+    if (event.type !== "stream_event") continue;
+    sawStreamEvent = true;
+    const inner = event.event;
+    if (inner == null || typeof inner !== "object" || Array.isArray(inner)) continue;
+    const streamEvent = inner as Record<string, unknown>;
+    if (streamEvent.type === "message_start") {
+      close();
+      open = { sawDelta: false };
+      const message = streamEvent.message;
+      applyUsage(open, message != null && typeof message === "object" ? (message as Record<string, unknown>).usage : undefined);
+    } else if (streamEvent.type === "message_delta") {
+      // A delta before any message_start belongs to no request and cannot be attributed.
+      if (!open) continue;
+      open.sawDelta = true;
+      applyUsage(open, streamEvent.usage);
+    }
+  }
+  close();
+
+  if (!sawStreamEvent || incomplete || rows.length === 0) return null;
+  return rows;
+}
+
 export function extractTelemetry(events: StreamEvent[]): RunTelemetry {
   const result = lastResult(events);
   const executedCommands = extractExecutedCommands(events);
+  const requestUsage = extractRequestUsage(events);
   if (!result) {
     return {
       outcome: "unknown",
@@ -207,6 +296,7 @@ export function extractTelemetry(events: StreamEvent[]): RunTelemetry {
       costUsd: null,
       tokensIn: null,
       tokensOut: null,
+      requestUsage,
       cacheReadTokens: null,
       cacheCreationTokens: null,
       toolTrace: extractToolTrace(events),
@@ -232,6 +322,7 @@ export function extractTelemetry(events: StreamEvent[]): RunTelemetry {
     costUsd: num(result.total_cost_usd),
     tokensIn: inParts.length > 0 ? inParts.reduce((a, b) => a + b, 0) : null,
     tokensOut: num(usage.output_tokens),
+    requestUsage,
     cacheReadTokens: cacheRead,
     cacheCreationTokens: cacheCreation,
     toolTrace: extractToolTrace(events),

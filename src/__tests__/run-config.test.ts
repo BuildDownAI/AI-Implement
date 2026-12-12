@@ -350,7 +350,7 @@ describe("buildRunConfig", () => {
       ...extra,
     });
   const common = [
-    "v", "issue", "runnerPhase", "baseBranch", "branchPrefix", "skillsRepo", "runnerCallbackUrl",
+    "v", "issue", "runnerPhase", "callDetails", "baseBranch", "branchPrefix", "skillsRepo", "runnerCallbackUrl",
     "maxTurns", "maxIterations", "prNumber", "commentInstruction", "sensitiveFiles", "reviewers",
     "reviewProcess", "trustedReviewAuthors", "profiles", "assigneeName", "planningContext", "groupingParent",
   ];
@@ -371,6 +371,18 @@ describe("buildRunConfig", () => {
     const cfg = build("kg-refresh");
     expect("referenceRepos" in cfg).toBe(false);
     expect("retryPolicy" in cfg).toBe(false);
+  });
+
+  it("advertises callDetails and keeps only the literal true through encode and decode", () => {
+    const cfg = build("implementation");
+    expect(cfg.callDetails).toBe(true);
+    const decoded = decodeRunConfig(encodeRunConfig(cfg));
+    expect(decoded.callDetails).toBe(true);
+    expect(diagnosticProjection(cfg).callDetails).toBe(true);
+    for (const value of [false, null, "true", 1, "yes", 0]) {
+      const raw = Buffer.from(JSON.stringify({ ...cfg, callDetails: value }), "utf-8").toString("base64");
+      expect(decodeRunConfig(raw)).not.toHaveProperty("callDetails");
+    }
   });
 
   it("falls back to DEFAULT_RETRY_POLICY on a null policy", () => {
@@ -685,6 +697,7 @@ describe("runConfigFromTaskDocument", () => {
     expect(result.issue.id).toBe(ISSUE_ID);
     expect(result.issue.title).toBe("My Task");
     expect(result.issue.description).toBe("Do the thing.");
+    expect(result).not.toHaveProperty("callDetails");
   });
 
   it("uses the provided identifier", () => {
@@ -1314,7 +1327,7 @@ describe("repo prompt setting builders", () => {
     (extra: { repoPromptFiles?: "ignore"; agentConfig?: ReturnType<typeof makeSnapshot> }) => buildRunConfig({ ...input, baseBranch: undefined, runnerPhase: "implementation", ...extra }),
   ];
   it.each(builders)("conditionally stamps after agentConfig and preserves absent bytes", (build) => {
-    const expected = Buffer.from('{"v":1,"issue":{"id":"i","identifier":"AII-1","title":"t","description":"d"},"runnerPhase":"implementation","retryPolicy":{"requestRetries":2,"stageRetries":1,"pushRetries":2,"backoffInitialMs":30000,"backoffMaxMs":300000,"backoffJitter":0.2,"reviewMaxTurns":30}}').toString("base64");
+    const expected = Buffer.from('{"v":1,"issue":{"id":"i","identifier":"AII-1","title":"t","description":"d"},"runnerPhase":"implementation","callDetails":true,"retryPolicy":{"requestRetries":2,"stageRetries":1,"pushRetries":2,"backoffInitialMs":30000,"backoffMaxMs":300000,"backoffJitter":0.2,"reviewMaxTurns":30}}').toString("base64");
     for (const extra of [{}, { repoPromptFiles: undefined }]) {
       expect(build(extra)).not.toHaveProperty("repoPromptFiles");
       expect(encodeRunConfig(build(extra))).toBe(expected);

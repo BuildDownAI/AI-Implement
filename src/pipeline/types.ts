@@ -336,7 +336,7 @@ function onlyKeys(v: Record<string, unknown>, allowed: string[]): boolean {
   return Object.keys(v).every((k) => allowed.includes(k));
 }
 
-function attrId(v: unknown): v is string {
+export function attrId(v: unknown): v is string {
   return typeof v === "string" && ATTRIBUTION_ID_RE.test(v) && !ATTRIBUTION_SECRET_RE.test(v);
 }
 
@@ -418,6 +418,19 @@ export function sanitizeAttribution(value: unknown): InvocationAttributionV1 | n
 export const INVOCATION_RECORDS_MAX = 200;
 export const PUSHED_COMMITS_MAX = 1000;
 
+/** Call metadata beside the tokens: kind, turns, duration and per-request token usage. */
+export interface InvocationDetailsV1 {
+  /** Call kind, for example "in-loop-review". */
+  kind: string | null;
+  /** Turns that the harness reported. Claude Code reports it; Codex does not. */
+  turns: number | null;
+  /** Duration of the call in milliseconds. */
+  durationMs: number | null;
+  /** One row for each model request, in order: [inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens].
+   *  inputTokens includes the cached tokens, as `tokensIn` does. */
+  requestUsage: Array<[number, number, number, number]> | null;
+}
+
 /**
  * One model invocation of a job as the runner reports it in the result's `invocations` list:
  * the attribution plus the usage details {@link AttributionUsage} does not carry. A separate type so
@@ -430,9 +443,41 @@ export interface InvocationRecordV1 {
   cacheCreationTokens: number | null;
   /** Spawn attempts the executor made for this invocation; 1 when it did not report. */
   attempts: number;
+  /** Optional and additive (AII-2323): absent from an older runner, and never added by the sanitizer. */
+  details?: InvocationDetailsV1;
 }
 
-const INVOCATION_RECORD_KEYS = ["attribution", "cacheReadTokens", "cacheCreationTokens", "attempts"];
+const INVOCATION_RECORD_KEYS = ["attribution", "cacheReadTokens", "cacheCreationTokens", "attempts", "details"];
+/** Upper bound on `details.requestUsage` rows; larger values are dropped to null. */
+export const INVOCATION_REQUEST_USAGE_MAX = 2000;
+/** Run-wide row budget enforced by the stage executor; see docs/pipeline-architecture.md. */
+export const RUN_REQUEST_USAGE_MAX = 20000;
+
+function nonNegativeSafeInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+/**
+ * Projects an untrusted `details` value. A non-object yields `undefined` (the record keeps no key);
+ * an object yields exactly the four inner keys, each independently validated, so one bad value
+ * never costs the record its tokens and cost.
+ */
+function sanitizeInvocationDetails(value: unknown): InvocationDetailsV1 | undefined {
+  if (!attrRecord(value)) return undefined;
+  const kind = attrId(value.kind) ? value.kind : null;
+  const turns = nonNegativeSafeInt(value.turns) ? value.turns : null;
+  const durationMs = nonNegativeSafeInt(value.durationMs) ? value.durationMs : null;
+  let requestUsage: InvocationDetailsV1["requestUsage"] = null;
+  if (Array.isArray(value.requestUsage) && value.requestUsage.length <= INVOCATION_REQUEST_USAGE_MAX) {
+    const rows: Array<[number, number, number, number]> = [];
+    for (const row of value.requestUsage) {
+      if (!Array.isArray(row) || row.length !== 4 || !row.every(nonNegativeSafeInt)) break;
+      rows.push([row[0], row[1], row[2], row[3]]);
+    }
+    if (rows.length === value.requestUsage.length) requestUsage = rows;
+  }
+  return { kind, turns, durationMs, requestUsage };
+}
 
 /**
  * Projects an untrusted `invocations` value to valid records, in order. Malformed entries (and everything
@@ -466,7 +511,11 @@ export function sanitizeInvocationRecords(value: unknown): { valid: InvocationRe
       dropped++;
       continue;
     }
-    valid.push({ attribution, cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreation, attempts });
+    const details = entry.details === undefined ? undefined : sanitizeInvocationDetails(entry.details);
+    valid.push({
+      attribution, cacheReadTokens: cacheRead, cacheCreationTokens: cacheCreation, attempts,
+      ...(details ? { details } : {}),
+    });
   }
   return { valid, dropped };
 }
@@ -532,6 +581,10 @@ export interface RunTelemetry {
   /** Total input tokens, including prompt-cache creation and cache reads. */
   tokensIn: number | null;
   tokensOut: number | null;
+  /** One row for each model request of this invocation, in order:
+   * [inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens].
+   * inputTokens includes cached tokens, as tokensIn does. Absent/null: the harness gave no rows. */
+  requestUsage?: Array<[number, number, number, number]> | null;
   cacheReadTokens?: number | null;
   cacheCreationTokens?: number | null;
   /** Compact per-call tool trace ("ToolName input-summary"), capped; last entry may be a truncation marker. */
@@ -599,6 +652,7 @@ export interface InvokeParams {
    * `stage` label above. No built-in executor reads it yet; absent = legacy behavior.
    */
   agentStage?: StageName;
+  callKind?: string;
   /**
    * Elapsed-time limit for this one invocation, from the resolved snapshot (AII-944).
    * Separate from native Claude `maxTurns`; turns are never translated into time.

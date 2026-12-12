@@ -2067,3 +2067,94 @@ describe("per-call timeout accounting", () => {
     } finally { resetJobAccounting(); }
   });
 });
+
+describe("call details contract", () => {
+  beforeEach(() => resetJobAccounting());
+  const rows = (n: number): Array<[number, number, number, number]> => Array.from({ length: n }, () => [1, 0, 0, 1]);
+  it.each([
+    ["absent", undefined, {}, true, null],
+    ["null", null, {}, true, null],
+    ["call limit", rows(2001), { tokensIn: 2001, tokensOut: 2001 }, false,
+      { reason: "call_row_limit", rowCount: 2001, columnSums: [2001, 0, 0, 2001], callSums: [2001, null, null, 2001] }],
+    ["missing input", rows(1), { tokensIn: null }, false,
+      { reason: "missing_token_sums", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [null, null, null, 1] }],
+    ["missing output", rows(1), { tokensOut: null }, false,
+      { reason: "missing_token_sums", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [1, null, null, null] }],
+    ["empty list, missing input", [] as Array<[number, number, number, number]>, { tokensIn: null }, false, null],
+    ["empty list, missing output", [] as Array<[number, number, number, number]>, { tokensOut: null }, false, null],
+    ["input mismatch", rows(1), { tokensIn: 2 }, false,
+      { reason: "token_sum_mismatch", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [2, null, null, 1] }],
+    ["output mismatch", rows(1), { tokensOut: 2 }, false,
+      { reason: "token_sum_mismatch", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [1, null, null, 2] }],
+    ["read mismatch", rows(1), { cacheReadTokens: 1 }, false,
+      { reason: "token_sum_mismatch", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [1, 1, null, 1] }],
+    ["write mismatch", rows(1), { cacheCreationTokens: 1 }, false,
+      { reason: "token_sum_mismatch", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [1, null, 1, 1] }],
+    ["matching", rows(1), {}, true, null],
+    ["call boundary", rows(2000), { tokensIn: 2000, tokensOut: 2000 }, true, null],
+  ] as const)("validates %s", async (_name, usage, overrides, accepted, diagnostic) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = { ...ok, telemetry: { ...ok.telemetry!, tokensIn: 1, tokensOut: 1, requestUsage: usage, ...overrides } };
+    const executor = createLegacyRecordingExecutor(fakeExec(result), { model: "m", authMode: "anthropic-api-key", callDetails: true });
+    const returned = await executor.invoke({ prompt: "p", model: "m", callKind: "bad kind" });
+    expect(returned.telemetry).not.toHaveProperty("requestUsage");
+    expect(collectedInvocations()[0]!.details).toEqual({ kind: null, turns: 1, durationMs: 5, requestUsage: accepted ? usage ?? null : null });
+    if (diagnostic) {
+      expect(warn).toHaveBeenCalledExactlyOnceWith(`[runner] requestUsage rejected ${JSON.stringify(diagnostic)}`);
+    } else {
+      expect(warn).not.toHaveBeenCalled();
+    }
+  });
+  it.each([false, true])("omits details when disabled and strips rows (configured=%s)", async configured => {
+    const result = { ...ok, telemetry: { ...ok.telemetry!, requestUsage: null } };
+    const legacy = fakeExec(result);
+    const executor = configured
+      ? createStageExecutor({ workspaceDir: "/tmp", legacy, snapshot, auth: fakeAuth(), createClaude: () => legacy })
+      : createLegacyRecordingExecutor(legacy, { model: "m", authMode: "anthropic-api-key" });
+    const returned = await executor.invoke({ prompt: "p", model: "m", agentStage: "implementation" });
+    expect(returned.telemetry).not.toHaveProperty("requestUsage");
+    expect(Object.keys(collectedInvocations()[0]!).sort()).toEqual(["attempts", "attribution", "cacheCreationTokens", "cacheReadTokens"]);
+  });
+  it.each([
+    [0, 0, 0, 0], [Number.MAX_SAFE_INTEGER, 4.4, Number.MAX_SAFE_INTEGER, 4],
+    [1.5, -1, null, null], [Infinity, Infinity, null, null], [NaN, NaN, null, null],
+  ])("validates turns %s and duration %s", async (turns, duration, expectedTurns, expectedDuration) => {
+    const result = { ...ok, telemetry: { ...ok.telemetry!, numTurns: turns, durationMs: duration } };
+    await createLegacyRecordingExecutor(fakeExec(result), { model: "m", authMode: "anthropic-api-key", callDetails: true }).invoke({ prompt: "p", model: "m" });
+    expect(collectedInvocations()[0]!.details).toEqual({ kind: null, turns: expectedTurns, durationMs: expectedDuration, requestUsage: null });
+  });
+  it("uses accepted records for the inclusive run budget", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = { ...ok, telemetry: { ...ok.telemetry!, tokensIn: 2000, tokensOut: 2000, requestUsage: rows(2000) } };
+    const executor = createLegacyRecordingExecutor(fakeExec(result), { model: "m", authMode: "anthropic-api-key", callDetails: true });
+    for (let i = 0; i < 10; i++) await executor.invoke({ prompt: "p", model: "m" });
+    expect(collectedInvocations()[9]!.details!.requestUsage).toHaveLength(2000);
+    result.telemetry = { ...result.telemetry, tokensIn: 1, tokensOut: 1, requestUsage: rows(1) };
+    await executor.invoke({ prompt: "p", model: "m" });
+    expect(collectedInvocations()[10]!.details!.requestUsage).toBeNull();
+    expect(warn).toHaveBeenCalledExactlyOnceWith(`[runner] requestUsage rejected ${JSON.stringify({
+      reason: "run_row_limit", rowCount: 1, columnSums: [1, 0, 0, 1], callSums: [1, null, null, 1],
+    })}`);
+  });
+  it.each([false, true])("records then strips success and errors (configured=%s)", async configured => {
+    const telemetry = { ...ok.telemetry!, numTurns: -1, durationMs: 1.6, requestUsage: [[2, 0, 0, 1]] as Array<[number, number, number, number]> };
+    const result = { ...ok, telemetry };
+    const error = Object.assign(new Error("failed"), { telemetry });
+    for (const outcome of [result, error]) {
+      const legacy = fakeExec(outcome);
+      const executor = configured
+        ? createStageExecutor({ workspaceDir: "/tmp", legacy, snapshot, auth: fakeAuth(), createClaude: () => legacy, callDetails: true })
+        : createLegacyRecordingExecutor(legacy, { model: "m", authMode: "anthropic-api-key", callDetails: true });
+      const invoke = executor.invoke({ prompt: "p", model: "m", agentStage: "implementation", callKind: "implement" });
+      if (outcome instanceof Error) {
+        await expect(invoke).rejects.toBe(error);
+        expect(error.telemetry).not.toHaveProperty("requestUsage");
+      } else {
+        const returned = await invoke;
+        expect(returned).not.toBe(result);
+        expect(returned.telemetry).not.toHaveProperty("requestUsage");
+      }
+      expect(collectedInvocations().at(-1)!.details).toEqual({ kind: "implement", turns: null, durationMs: 2, requestUsage: [[2, 0, 0, 1]] });
+    }
+  });
+});

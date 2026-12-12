@@ -460,6 +460,7 @@ function writeShellEnvFile(dest: string, before: Record<string, string | undefin
 }
 
 export interface ResolvedRunnerInputs {
+  callDetails?: boolean;
   modelPrices?: RunModelPrices;
   issueId: string;
   issueIdentifier: string;
@@ -713,6 +714,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
   if (!githubToken) throw new Error("Missing required env var: GITHUB_TOKEN");
   const prNumber = cfg.prNumber ?? "";
   return {
+    callDetails: cfg.callDetails,
     issueId: cfg.issue.id,
     issueIdentifier: cfg.issue.identifier,
     issueTitle: cfg.issue.title,
@@ -865,6 +867,7 @@ export class ConfiguredRunError extends Error {
 export { MODEL_AUTH_ENV };
 
 export interface ConfiguredRunOptions {
+  callDetails?: boolean;
   modelFallbacks?: StageExecutorOptions["fallbackModels"];
   accountFallbacks?: StageExecutorOptions["accountFallbacks"];
   /** Per-model saved body parameters and context sizes. Defaults to `DEFAULT_MODEL_SETTINGS`. */
@@ -1132,13 +1135,14 @@ export async function prepareConfiguredRun(input: {
     });
   }
   const decoded = env.AI_IMPLEMENT_RUN_CONFIG ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG) : undefined;
+  const callDetails = options.callDetails ?? decoded?.callDetails;
   const modelFallbacks = options.modelFallbacks ?? decoded?.modelFallbacks;
   const accountFallbacks = options.accountFallbacks ?? decoded?.accountFallbacks;
   // A local run, the dev harness and a runner started by an older orchestrator carry no settings:
   // they keep the three default models' context sizes.
   const modelSettings = options.modelSettings ?? decoded?.modelSettings ?? DEFAULT_MODEL_SETTINGS;
   return buildConfiguredRun(
-    snapshot, client, { ...options, modelFallbacks, accountFallbacks, modelSettings }, syntheticProvider, implementationFullAccess,
+    snapshot, client, { ...options, callDetails, modelFallbacks, accountFallbacks, modelSettings }, syntheticProvider, implementationFullAccess,
   );
 }
 
@@ -1196,6 +1200,7 @@ function buildConfiguredRun(
         },
         snapshot,
         openrouterSessionId,
+        callDetails: options.callDetails,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
         modelSettings: options.modelSettings,
@@ -1318,6 +1323,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     reviewFix,
     agentConfig,
     modelPrices,
+    callDetails,
   } = resolveRunnerInputs(process.env);
   // An opted-in run is validated here, before the branch, planning fetch, hooks, clone or any model work.
   // Injection (opts.llmExecutor) never bypasses this; absent a snapshot the run is exactly the legacy one.
@@ -1402,7 +1408,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel, activityReporting: activityReportingConfig })
     : createLegacyRecordingExecutor(
         opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig),
-        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(provider) },
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(provider), callDetails },
       );
   const orchestratorUrl = process.env.ORCHESTRATOR_URL;
   const nonce = process.env.MACHINE_NONCE ?? "";

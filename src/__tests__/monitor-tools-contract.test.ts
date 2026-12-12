@@ -102,7 +102,11 @@ async function seedFleet() {
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'profile', 1, 'codex', 'openai', ?, 'test', 'succeeded', ?, ?)`)
-      .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+      .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ kind: "implement", tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    if (issue === "a") dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('ab-a-fix', 'ab-a', 'implementation', 'profile', 1, 'codex', 'openai', 'model-a', 'test', 'succeeded', ?, ?)`)
+      .run(NOW - DAY, JSON.stringify({ kind: "post-push-fix", tokensIn: 20, tokensOut: 3, cacheReadTokens: 2, cacheCreationTokens: 0 }));
   }
 
   // Exercise the cross-repo escape-rate rule, including a window with only
@@ -131,9 +135,16 @@ describe("recorded get_fleet_report exchanges", () => {
     { scenario: "seven-days", args: { days: 7 }, jobs: 1, escapeRate: null },
   ])("$scenario", async ({ scenario, args, jobs, escapeRate }) => {
     await seedFleet();
-    const recorded = await recordExchange("get_fleet_report", { args }, { objectClient: () => ({ current: async () => ({ prices: [] }) }) });
+    const recorded = await recordExchange("get_fleet_report", { args }, {
+      objectClient: () => ({
+        current: async () => ({
+          prices: [{ model: "model-a", inputUsd: "0.001", outputUsd: "0.002", cacheReadUsd: "0", cacheWriteUsd: "0" }],
+        }),
+      }),
+    });
     expect(payload(recorded).escapeRate).toBe(escapeRate);
     expect(payload(recorded).byModel).toHaveLength(3);
+    expect(payload(recorded).byModel.find((model: { model: string }) => model.model === "model-a").listPriceCostUsd).not.toBeNull();
     expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
       { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
         second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: null, tokensIn: null, tokensOut: null } }]);

@@ -246,14 +246,60 @@ describe("planning protocol driver", () => {
           s.send(capturedTokenUsage);
           const total = { ...capturedTokenUsage.params.tokenUsage.total, inputTokens: 100, cachedInputTokens: 80, outputTokens: 7, totalTokens: 107 };
           const note = { ...capturedTokenUsage, params: bound({ tokenUsage: { ...capturedTokenUsage.params.tokenUsage, total } }) };
-          s.send(note);
-          s.send(note);
+          s.send({ ...note, params: bound({ tokenUsage: { total, last: { inputTokens: 10, cacheWriteInputTokens: 4, outputTokens: 3 } } }) });
+          s.send({ ...note, params: bound({ tokenUsage: { total, last: { inputTokens: 20, cachedInputTokens: 6, outputTokens: 2 } } }) });
           s.send(completed());
         }
       });
       const out = await drive(server, undefined, undefined, undefined, driver());
       expect(out.result.telemetry).toMatchObject({ tokensIn: 100, cacheReadTokens: 80, tokensOut: 7, cacheCreationTokens: null });
       expect(out.result.tokensUsed).toBe(107);
+      expect(out.result.telemetry?.requestUsage).toEqual([[5, 0, 0, 2], [10, 0, 4, 3], [20, 6, 0, 2]]);
+    });
+
+    it.each(["failed", "interrupted", "halted", "malformed_message"])(`${policy}: retains observed usage on %s`, async (status) => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send(capturedTokenUsage);
+          if (status === "halted") s.halt.abort();
+          else if (status === "malformed_message") s.raw("{broken\n");
+          else s.send(completed({ status, error: { message: "failure" } }));
+        }
+      });
+      const out = await drive(server, undefined, undefined, undefined, driver());
+      expect(out.result.exitCode).not.toBe(0);
+      expect(out.result.tokensUsed).toBe(49);
+      expect(out.result.telemetry).toMatchObject({
+        tokensIn: 35, tokensOut: 14, cacheReadTokens: 0,
+        requestUsage: [[5, 0, 0, 2]],
+      });
+    });
+
+    it.each([
+      undefined,
+      {},
+      { outputTokens: 2 },
+      { inputTokens: "5", outputTokens: 2 },
+      { inputTokens: 5 },
+      { inputTokens: 5, outputTokens: "2" },
+    ])(`${policy}: invalid last %j permanently disables request rows without failing`, async (last) => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send(capturedTokenUsage);
+          s.send(tokens(40, 15, { tokenUsage: { total: { inputTokens: 40, outputTokens: 15 }, last } }));
+          s.send(capturedTokenUsage);
+          s.send(completed());
+        }
+      });
+      const out = await drive(server, undefined, undefined, undefined, driver());
+      expect(out.result.exitCode).toBe(0);
+      expect(out.sawUnsafe).toBe(false);
+      expect(out.result.telemetry).toMatchObject({ requestUsage: null, tokensIn: 35, tokensOut: 14, cacheReadTokens: 0 });
+      expect(out.result.tokensUsed).toBe(49);
     });
 
     it.each([undefined, null, "80", -1, NaN, Infinity, 0])(`${policy}: validates cached count %s`, async (cached) => {
@@ -267,7 +313,7 @@ describe("planning protocol driver", () => {
       });
       const out = await drive(server, undefined, undefined, undefined, driver());
       expect(out.result.telemetry?.cacheReadTokens).toBe(cached === 0 ? 0 : null);
-      expect(out.result.telemetry).toMatchObject({ tokensIn: 100, tokensOut: 7 });
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 100, tokensOut: 7, requestUsage: null });
     });
   }
 
@@ -289,7 +335,7 @@ describe("planning protocol driver", () => {
       if (handshake(m, s)) return;
       if (m.method === "turn/start") {
         ack(m, s);
-        s.send(tokens(4, 2, { tokenUsage: { total: { inputTokens: 4, cachedInputTokens: 3, outputTokens: 2 } } }));
+        s.send(tokens(4, 2, { tokenUsage: { total: { inputTokens: 4, cachedInputTokens: 3, outputTokens: 2 }, last: { inputTokens: 4, cachedInputTokens: 3, outputTokens: 2 } } }));
         s.send(completed({ status: "failed", error: { message: "unauthorized", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } } }));
       }
     });
@@ -299,6 +345,7 @@ describe("planning protocol driver", () => {
     expect(out.result.telemetry?.tokensIn).toBe(4);
     expect(out.result.telemetry?.cacheReadTokens).toBe(3);
     expect(out.result.tokensUsed).toBe(6);
+    expect(out.result.telemetry?.requestUsage).toEqual([[4, 3, 0, 2]]);
   });
 
   it("uses a preceding error notification's 401 and does not flag other failures", async () => {
@@ -308,6 +355,7 @@ describe("planning protocol driver", () => {
         if (m.method === "turn/start") {
           ack(m, s);
           if (errParams) s.send({ method: "error", params: errParams });
+          s.send(capturedTokenUsage);
           s.send(completed({ status: "failed", error: { message: "boom" } }));
         }
       });
@@ -315,7 +363,9 @@ describe("planning protocol driver", () => {
     };
     expect((await run({ error: { message: "x", codexErrorInfo: { httpStatusCode: 401 } }, willRetry: false })).tokenExpired).toBe(true);
     expect((await run({ error: { message: "x", httpStatusCode: 500 } })).tokenExpired).toBeUndefined();
-    expect((await run(null)).tokenExpired).toBeUndefined();
+    const ordinaryFailure = await run(null);
+    expect(ordinaryFailure.tokenExpired).toBeUndefined();
+    expect(ordinaryFailure.result.telemetry).toMatchObject({ tokensIn: 35, tokensOut: 14, requestUsage: [[5, 0, 0, 2]] });
   });
 
   it("resumes a saved thread: initialize, thread/resume, then turn/start with the prompt", async () => {

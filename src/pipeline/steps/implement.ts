@@ -58,6 +58,7 @@ export const implementStep: StepModule<ImplementInputs, ImplementOutputs> = {
       maxTurns,
       stage: "implement",
       agentStage: "implementation",
+      callKind: "implement",
       expectsStructuredOutput: false,
       retry: retryPolicy ? { policy: retryPolicy, toolUseIsSafe: false } : undefined,
       cycle: iteration,

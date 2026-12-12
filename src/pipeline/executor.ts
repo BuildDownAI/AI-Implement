@@ -26,6 +26,7 @@ import {
   sawUnsafeToolUse,
   extractToolStarts,
   extractToolResults,
+  isRetainedStreamEvent,
   type StreamEvent,
   type DerivedToolStart,
   type DerivedToolResult,
@@ -153,23 +154,40 @@ function decideRetry(input: RetryDecisionInput): { retry: boolean; backoffMs: nu
   return { retry: true, backoffMs };
 }
 
+/** Cross-attempt telemetry accumulator backing `aggregateTelemetry`. */
+interface RunningTelemetry {
+  tokensIn: number;
+  tokensOut: number;
+  costUsd: number;
+  numTurns: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  /** Joined request rows from every attempt so far, in attempt order. */
+  requestUsage: Array<[number, number, number, number]>;
+  /** An attempt reported token sums but no rows: the joined list can never be complete. */
+  requestUsageIncomplete: boolean;
+}
+
+/** The joined rows, or null once any token-bearing attempt failed to report its own. */
+function joinedRequestUsage(running: RunningTelemetry): Array<[number, number, number, number]> | null {
+  return running.requestUsageIncomplete || running.requestUsage.length === 0 ? null : [...running.requestUsage];
+}
+
 /**
  * Sums telemetry across every attempt in one `invoke` call so a retried spawn's
  * cost/tokens/turns/cache-usage aren't dropped, and replaces `durationMs` with
  * the total wall clock of the whole `invoke` call (including backoff sleeps)
  * rather than the final attempt's own reported duration. A no-op when there
  * was only one attempt.
+ *
+ * `requestUsage` obeys the harness rule: rows join in attempt order, while an
+ * attempt that reported token sums but no rows leaves the whole list null (a
+ * partial list must never reach the runner). An attempt with no token sums and
+ * no rows — nothing to account for — does not poison the other attempts.
  */
 function aggregateTelemetry(
   latest: RunTelemetry | undefined,
-  running: {
-    tokensIn: number;
-    tokensOut: number;
-    costUsd: number;
-    numTurns: number;
-    cacheReadTokens: number;
-    cacheCreationTokens: number;
-  },
+  running: RunningTelemetry,
   attempt: number,
   invokeStartedAt: number,
 ): RunTelemetry | undefined {
@@ -185,6 +203,7 @@ function aggregateTelemetry(
       costUsd: running.costUsd,
       tokensIn: running.tokensIn,
       tokensOut: running.tokensOut,
+      requestUsage: joinedRequestUsage(running),
       cacheReadTokens: running.cacheReadTokens,
       cacheCreationTokens: running.cacheCreationTokens,
       toolTrace: [],
@@ -196,6 +215,12 @@ function aggregateTelemetry(
   if (latest.numTurns != null) running.numTurns += latest.numTurns;
   if (latest.cacheReadTokens != null) running.cacheReadTokens += latest.cacheReadTokens;
   if (latest.cacheCreationTokens != null) running.cacheCreationTokens += latest.cacheCreationTokens;
+  const hasTokenSums = latest.tokensIn != null || latest.tokensOut != null;
+  if (hasTokenSums && latest.requestUsage == null) {
+    running.requestUsageIncomplete = true;
+  } else if (hasTokenSums && latest.requestUsage != null) {
+    running.requestUsage.push(...latest.requestUsage);
+  }
   if (attempt === 1) return latest;
   return {
     ...latest,
@@ -203,6 +228,7 @@ function aggregateTelemetry(
     tokensOut: running.tokensOut,
     costUsd: running.costUsd,
     numTurns: running.numTurns,
+    requestUsage: joinedRequestUsage(running),
     cacheReadTokens: running.cacheReadTokens,
     cacheCreationTokens: running.cacheCreationTokens,
     durationMs: Date.now() - invokeStartedAt,
@@ -448,7 +474,10 @@ export class ClaudeCliExecutor implements LLMExecutor {
     const startedAtMono = this.nowImpl();
     // `invocationTimeoutMs` bounds the whole invocation (every attempt and backoff), not each spawn.
     const deadlineAt = params.invocationTimeoutMs != null ? startedAtMono + params.invocationTimeoutMs : null;
-    const runningTelemetry = { tokensIn: 0, tokensOut: 0, costUsd: 0, numTurns: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
+    const runningTelemetry: RunningTelemetry = {
+      tokensIn: 0, tokensOut: 0, costUsd: 0, numTurns: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+      requestUsage: [], requestUsageIncomplete: false,
+    };
 
     // Builds an error carrying both the classified `failure` and the telemetry
     // accumulated across every attempt so far — used at every spawn-level give-up
@@ -463,6 +492,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
       costUsd: runningTelemetry.costUsd,
       tokensIn: runningTelemetry.tokensIn,
       tokensOut: runningTelemetry.tokensOut,
+      requestUsage: joinedRequestUsage(runningTelemetry),
       cacheReadTokens: runningTelemetry.cacheReadTokens,
       cacheCreationTokens: runningTelemetry.cacheCreationTokens,
       toolTrace: [],
@@ -684,6 +714,11 @@ export class ClaudeCliExecutor implements LLMExecutor {
         "--output-format",
         "stream-json",
         "--verbose",
+        // Adds per-request `message_start`/`message_delta` events beside the
+        // whole-call `result` sums, which is the only source of each request's
+        // final output tokens (the `assistant` event carries the stream's start
+        // value). Telemetry turns them into one row per request.
+        "--include-partial-messages",
       ];
       if (resumeSessionId) args.push("--resume", resumeSessionId);
       if (params.model) args.push("--model", params.model);
@@ -954,6 +989,13 @@ export class ClaudeCliExecutor implements LLMExecutor {
       const handleLine = (line: string) => {
         const event = parseLine(line);
         if (!event) return;
+        // `--include-partial-messages` emits one `stream_event` line per text
+        // piece. Only `message_start` (opens a request) and `message_delta`
+        // (final output tokens of it) carry telemetry; retaining the rest would
+        // hold the whole generation in memory for the spawn and feed nothing.
+        // Dropping them here also keeps them out of the runner log, the tool
+        // trace and the step report.
+        if (!isRetainedStreamEvent(event)) return;
         events.push(event);
         if (this.logLevel === "stream") {
           const formatted = formatEvent(event);

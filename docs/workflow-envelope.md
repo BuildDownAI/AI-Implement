@@ -110,6 +110,7 @@ interface RunConfigV1 {
   prNumber?: string;
   baseBranch?: string;
   runnerPhase?: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
+  callDetails?: true;
   branchPrefix?: string;
   skillsRepo?: string;
   runnerCallbackUrl?: string;
@@ -160,6 +161,7 @@ Field notes:
 | `prNumber` | Set for gap-analysis and review-feedback re-dispatches; absent on initial implementation |
 | `baseBranch` | Feature-branch parent for child issues; repo default branch otherwise |
 | `runnerPhase` | `"implementation"` (default), `"gap-analysis"`, `"planning"`, or `"kg-refresh"` |
+| `callDetails` | Capability sign (AII-2323), not a setting: `buildRunConfig` always sets `true`. A runner may add the optional `details` key to each invocation record it reports only when it reads this value, because an older orchestrator drops a record with an unknown outer key. `pickKnownKeys` keeps only the literal `true`; a false, null, string or number value is stripped on decode. `buildKgRefreshRunConfig` and `runConfigFromTaskDocument` do not set it. |
 | `sensitiveFiles.add` | Glob patterns extending the built-in sensitive-file blocklist |
 | `sensitiveFiles.allow` | Glob patterns that override the blocklist; allow wins over both built-in and add patterns |
 | `profiles` | Jira AI-Implement Profiles field values (comma-split strings) |

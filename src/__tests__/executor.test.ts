@@ -273,6 +273,52 @@ describe.skipIf(isWindows)("ClaudeCliExecutor", () => {
     expect(result.tokensUsed).toBe(120);
   });
 
+  it("keeps the runner log, tool trace, final text and result detail identical whether or not partial events are present", async () => {
+    const baseLines = [
+      JSON.stringify({ type: "system", subtype: "init", model: "claude-x", cwd: "/workspace" }),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Working." }] } }),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "pnpm check" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } }),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Done." }] } }),
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        result: "Done.",
+        num_turns: 2,
+        duration_ms: 5,
+        usage: { input_tokens: 10, output_tokens: 3 },
+      }),
+    ];
+    const partialLines = [
+      JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { id: "msg", usage: { input_tokens: 10, output_tokens: 1 } } } }),
+      JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } }),
+      JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } } }),
+      JSON.stringify({ type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } }),
+      JSON.stringify({ type: "stream_event", event: { type: "message_stop" } }),
+    ];
+    const run = async (lines: string[]) => {
+      const captured: string[] = [];
+      const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => captured.push(args.join(" ")));
+      const proc = makeTestProcess(lines.join("\n") + "\n", 0);
+      const exec = new ClaudeCliExecutor("/tmp", "stream", false, (() => proc) as unknown as typeof spawn);
+      const result = await exec.invoke({ prompt: "p", model: "m" });
+      logSpy.mockRestore();
+      return { result, log: captured };
+    };
+
+    const without = await run(baseLines);
+    const withPartial = await run([...baseLines.slice(0, 4), ...partialLines, ...baseLines.slice(4)]);
+
+    expect(withPartial.result.stdout).toBe(without.result.stdout);
+    expect(withPartial.result.telemetry?.toolTrace).toEqual(without.result.telemetry?.toolTrace);
+    expect(formatLlmResultDetail(withPartial.result)).toBe(formatLlmResultDetail(without.result));
+    expect(withPartial.log).toEqual(without.log);
+    // Only message_start/message_delta partial events are retained, which is what
+    // lets telemetry build rows; the rest never reach the event list.
+    expect(withPartial.result.telemetry?.requestUsage).toEqual([[10, 0, 0, 3]]);
+    expect(without.result.telemetry?.requestUsage).toBeNull();
+  });
+
   it("legacy invoke uses a stripped process.env; a selected env replaces it for that call only", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.stubEnv("ANTHROPIC_API_KEY", "ambient-synthetic-key-0000");
@@ -391,6 +437,12 @@ describe.skipIf(isWindows)("ClaudeCliExecutor", () => {
 
     const argv = readFileSync(join(binDir, "argv.txt"), "utf-8");
     expect(argv).toContain("--dangerously-skip-permissions");
+    expect(argv).toContain("--output-format");
+    expect(argv).toContain("stream-json");
+    expect(argv).toContain("--verbose");
+    // Per-request token rows depend on these partial events; the flag must sit
+    // beside the stream-json/verbose pair the runner already passes.
+    expect(argv).toContain("--include-partial-messages");
     expect(argv).toContain("--model");
     expect(argv).toContain("claude-sonnet-4-6");
     expect(argv).toContain("--max-turns");
@@ -770,6 +822,122 @@ describe.skipIf(isWindows)("ClaudeCliExecutor request-level retry (BAC-27114)", 
     expect(result.attempts).toBe(2);
     expect(callCount()).toBe(2);
     expect(sleepCalls).toEqual([computeBackoffMs(1, basePolicy)]);
+  });
+
+  const REQUEST_START = (usage: Record<string, number>) =>
+    JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { usage } } });
+  const REQUEST_DELTA = (usage: Record<string, number>) =>
+    JSON.stringify({ type: "stream_event", event: { type: "message_delta", usage } });
+
+  it("joins the request rows of every attempt in attempt order", async () => {
+    const { spawnImpl, callCount } = makeFakeSpawn([
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 10, cache_read_input_tokens: 2, cache_creation_input_tokens: 1, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 5 }),
+          JSON.stringify({
+            type: "result",
+            subtype: "error_during_execution",
+            is_error: true,
+            result: "overloaded",
+            num_turns: 2,
+            duration_ms: 1000,
+            usage: { input_tokens: 10, cache_read_input_tokens: 2, cache_creation_input_tokens: 1, output_tokens: 5 },
+          }),
+        ],
+        stderr: OVERLOAD_STDERR,
+        exitCode: 1,
+      },
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 20, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 7 }),
+          JSON.stringify({
+            type: "result",
+            subtype: "success",
+            result: "ok",
+            num_turns: 1,
+            duration_ms: 5,
+            usage: { input_tokens: 20, output_tokens: 7 },
+          }),
+        ],
+        exitCode: 0,
+      },
+    ]);
+    const { sleepImpl } = makeFakeSleep();
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, spawnImpl, sleepImpl);
+
+    const result = await exec.invoke({ prompt: "p", model: "m", stage: "implement", expectsStructuredOutput: false, retry: { policy: basePolicy, toolUseIsSafe: false } });
+
+    expect(callCount()).toBe(2);
+    expect(result.attempts).toBe(2);
+    expect(result.telemetry?.requestUsage).toEqual([
+      [13, 2, 1, 5],
+      [20, 0, 0, 7],
+    ]);
+  });
+
+  it("gives requestUsage null when a token-bearing attempt reported no rows", async () => {
+    const { spawnImpl, callCount } = makeFakeSpawn([
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 10, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 5 }),
+          JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, result: "overloaded", usage: { input_tokens: 10, output_tokens: 5 } }),
+        ],
+        stderr: OVERLOAD_STDERR,
+        exitCode: 1,
+      },
+      // Legacy stream: token sums but no request-level events.
+      {
+        stdoutLines: [JSON.stringify({ type: "result", subtype: "success", result: "ok", usage: { input_tokens: 20, output_tokens: 7 } })],
+        exitCode: 0,
+      },
+    ]);
+    const { sleepImpl } = makeFakeSleep();
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, spawnImpl, sleepImpl);
+
+    const result = await exec.invoke({ prompt: "p", model: "m", stage: "implement", expectsStructuredOutput: false, retry: { policy: basePolicy, toolUseIsSafe: false } });
+
+    expect(callCount()).toBe(2);
+    expect(result.telemetry?.requestUsage).toBeNull();
+  });
+
+  it("drops the rows of an attempt that reported no token sums, keeping the later attempt's rows", async () => {
+    const { spawnImpl, callCount } = makeFakeSpawn([
+      // Rows from the request stream, but no `result` event: no token sums.
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 10, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 5 }),
+        ],
+        stderr: OVERLOAD_STDERR,
+        exitCode: 1,
+      },
+      {
+        stdoutLines: [
+          REQUEST_START({ input_tokens: 20, output_tokens: 1 }),
+          REQUEST_DELTA({ output_tokens: 7 }),
+          JSON.stringify({
+            type: "result",
+            subtype: "success",
+            result: "ok",
+            num_turns: 1,
+            duration_ms: 5,
+            usage: { input_tokens: 20, output_tokens: 7 },
+          }),
+        ],
+        exitCode: 0,
+      },
+    ]);
+    const { sleepImpl } = makeFakeSleep();
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, spawnImpl, sleepImpl);
+
+    const result = await exec.invoke({ prompt: "p", model: "m", stage: "implement", expectsStructuredOutput: false, retry: { policy: basePolicy, toolUseIsSafe: false } });
+
+    expect(callCount()).toBe(2);
+    expect(result.attempts).toBe(2);
+    expect(result.telemetry?.requestUsage).toEqual([[20, 0, 0, 7]]);
   });
 
   it("does not retry once the first attempt already saw a tool_use block, even though the failure is transient", async () => {
@@ -1802,6 +1970,81 @@ describe.skipIf(isWindows)("ClaudeCliExecutor request-level retry (BAC-27114)", 
     expect(result.telemetry?.cacheReadTokens).toBe(205);
     expect(result.telemetry?.cacheCreationTokens).toBe(22);
     expect(result.tokensUsed).toBe(289);
+  });
+
+  it("carries the request rows of an EPIPE attempt into the cross-attempt join", async () => {
+    const EPIPE_RESULT_LINE = JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 3,
+      duration_ms: 2000,
+      total_cost_usd: 0.05,
+      usage: { input_tokens: 50, output_tokens: 10, cache_read_input_tokens: 200, cache_creation_input_tokens: 20 },
+    });
+    const SUCCESS_WITH_ROWS_LINE = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: "ok",
+      num_turns: 1,
+      duration_ms: 1,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+    let calls = 0;
+    const spawnImpl = ((_cmd: string, _args: readonly string[], _opts: unknown) => {
+      calls++;
+      const proc = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const stdin = new EventEmitter() as unknown as ChildProcessWithoutNullStreams["stdin"];
+      if (calls === 1) {
+        (stdin as unknown as { end: (s: string) => void }).end = () => {
+          setImmediate(() => {
+            (stdin as unknown as EventEmitter).emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+          });
+        };
+        Object.assign(proc, { stdin, stdout: new EventEmitter(), stderr: new EventEmitter() });
+        (proc as unknown as { kill: (signal?: NodeJS.Signals | number) => boolean }).kill = (() => {
+          setImmediate(() => proc.emit("close", 1, null));
+          return true;
+        }) as ChildProcessWithoutNullStreams["kill"];
+        setImmediate(() => {
+          (proc.stdout as unknown as EventEmitter).emit(
+            "data",
+            Buffer.from(
+              `${REQUEST_START({ input_tokens: 50, cache_read_input_tokens: 200, cache_creation_input_tokens: 20, output_tokens: 1 })}\n` +
+                `${REQUEST_DELTA({ output_tokens: 10 })}\n${EPIPE_RESULT_LINE}\n`,
+            ),
+          );
+        });
+        return proc;
+      }
+      (stdin as unknown as { end: (s: string) => void }).end = () => {};
+      Object.assign(proc, { stdin, stdout: new EventEmitter(), stderr: new EventEmitter() });
+      setImmediate(() => {
+        (proc.stdout as unknown as EventEmitter).emit(
+          "data",
+          Buffer.from(`${REQUEST_START({ input_tokens: 1, output_tokens: 1 })}\n${REQUEST_DELTA({ output_tokens: 1 })}\n${SUCCESS_WITH_ROWS_LINE}\n`),
+        );
+        proc.emit("close", 0, null);
+      });
+      return proc;
+    }) as unknown as typeof spawn;
+    const { sleepImpl } = makeFakeSleep();
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, spawnImpl, sleepImpl);
+
+    const result = await exec.invoke({
+      prompt: "p",
+      model: "m",
+      stage: "implement",
+      expectsStructuredOutput: false,
+      retry: { policy: basePolicy, toolUseIsSafe: false },
+    });
+
+    expect(calls).toBe(2);
+    expect(result.attempts).toBe(2);
+    expect(result.telemetry?.requestUsage).toEqual([
+      [270, 200, 20, 10],
+      [1, 0, 0, 1],
+    ]);
   });
 
   it("flushes a trailing partial line before extracting telemetry on the stdin-EPIPE path, matching the normal close path (BAC-27114 round-nine review follow-up)", async () => {

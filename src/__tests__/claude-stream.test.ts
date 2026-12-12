@@ -10,6 +10,7 @@ import {
   summaryLine,
   sawToolUse,
   sawUnsafeToolUse,
+  isRetainedStreamEvent,
   type StreamEvent,
 } from "../pipeline/claude-stream.js";
 
@@ -86,6 +87,7 @@ describe("extractTelemetry", () => {
       costUsd: 0.83,
       tokensIn: 182000,
       tokensOut: 4100,
+      requestUsage: null,
       cacheReadTokens: null,
       cacheCreationTokens: null,
       toolTrace: ["Bash pnpm check"],
@@ -104,6 +106,7 @@ describe("extractTelemetry", () => {
       costUsd: null,
       tokensIn: null,
       tokensOut: null,
+      requestUsage: null,
       cacheReadTokens: null,
       cacheCreationTokens: null,
       toolTrace: [],
@@ -136,6 +139,113 @@ describe("extractTelemetry", () => {
     expect(t.tokensIn).toBe(10);
     expect(t.cacheReadTokens).toBeNull();
     expect(t.cacheCreationTokens).toBeNull();
+  });
+});
+
+describe("requestUsage", () => {
+  const streamEvent = (event: Record<string, unknown>): StreamEvent => ({ type: "stream_event", event });
+  const requestStart = (usage: Record<string, unknown>): StreamEvent =>
+    streamEvent({ type: "message_start", message: { id: "msg", usage } });
+  const requestDelta = (usage: Record<string, unknown>): StreamEvent => streamEvent({ type: "message_delta", usage });
+  const assistantUsage = (usage: Record<string, unknown>): StreamEvent => ({
+    type: "assistant",
+    message: { id: "msg", usage, content: [] },
+  });
+
+  it("gives one ordered row per request with each delta's final output tokens, ignoring assistant usage", () => {
+    const events: StreamEvent[] = [
+      assistantUsage({ input_tokens: 100, cache_read_input_tokens: 10, cache_creation_input_tokens: 5, output_tokens: 1 }),
+      requestStart({ input_tokens: 100, cache_read_input_tokens: 10, cache_creation_input_tokens: 5, output_tokens: 1 }),
+      requestDelta({ output_tokens: 10 }),
+      assistantUsage({ input_tokens: 20, output_tokens: 1 }),
+      requestStart({ input_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 }),
+      requestDelta({ output_tokens: 20 }),
+      assistantUsage({ input_tokens: 30, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 1 }),
+      requestStart({ input_tokens: 30, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 1 }),
+      requestDelta({ output_tokens: 30 }),
+      requestStart({ input_tokens: 40 }),
+      requestDelta({ output_tokens: 40 }),
+      { type: "result", subtype: "success", usage: { input_tokens: 210, output_tokens: 100 } },
+    ];
+
+    expect(extractTelemetry(events).requestUsage).toEqual([
+      [115, 10, 5, 10],
+      [20, 0, 0, 20],
+      [35, 3, 2, 30],
+      [40, 0, 0, 40],
+    ]);
+  });
+
+  it("uses an input field that appears only in message_delta", () => {
+    const events = [
+      requestStart({ output_tokens: 1 }),
+      requestDelta({ input_tokens: 7, cache_read_input_tokens: 2, output_tokens: 5 }),
+    ];
+    expect(extractTelemetry(events).requestUsage).toEqual([[9, 2, 0, 5]]);
+  });
+
+  it("lets a later delta overwrite each field it repeats, including an explicit zero", () => {
+    const events = [
+      requestStart({ input_tokens: 100, cache_read_input_tokens: 10, cache_creation_input_tokens: 3, output_tokens: 1 }),
+      requestDelta({ input_tokens: 3, output_tokens: 5 }),
+      requestDelta({ input_tokens: 7, cache_read_input_tokens: 0, output_tokens: 9 }),
+    ];
+    // input 7 (last delta), cacheRead 0 (explicit zero overwrites 10), cacheWrite 3 (never repeated), output 9.
+    expect(extractTelemetry(events).requestUsage).toEqual([[10, 0, 3, 9]]);
+  });
+
+  it("preserves start fields a delta omits and defaults absent caches to zero", () => {
+    const events = [
+      requestStart({ input_tokens: 50, cache_read_input_tokens: 4, cache_creation_input_tokens: 6, output_tokens: 1 }),
+      requestDelta({ output_tokens: 2 }),
+    ];
+    expect(extractTelemetry(events).requestUsage).toEqual([[60, 4, 6, 2]]);
+  });
+
+  it("returns null for a legacy stream with no stream_event lines", () => {
+    expect(extractTelemetry([initEvent, assistantUsage({ input_tokens: 10, output_tokens: 1 }), resultSuccess]).requestUsage).toBeNull();
+  });
+
+  it("returns null when a request has no message_delta", () => {
+    const events = [requestStart({ input_tokens: 10, output_tokens: 1 })];
+    expect(extractTelemetry(events).requestUsage).toBeNull();
+  });
+
+  it("returns null when the final request is unfinished, even though earlier requests are complete", () => {
+    const events = [
+      requestStart({ input_tokens: 10, output_tokens: 1 }),
+      requestDelta({ output_tokens: 2 }),
+      requestStart({ input_tokens: 20, output_tokens: 1 }),
+    ];
+    expect(extractTelemetry(events).requestUsage).toBeNull();
+  });
+
+  it("returns null when stream_event lines carry no message_start at all", () => {
+    expect(extractTelemetry([requestDelta({ output_tokens: 2 })]).requestUsage).toBeNull();
+  });
+});
+
+describe("isRetainedStreamEvent", () => {
+  const streamEvent = (event: unknown): StreamEvent => ({ type: "stream_event", event });
+
+  it("retains message_start and message_delta partial events", () => {
+    expect(isRetainedStreamEvent(streamEvent({ type: "message_start", message: { usage: {} } }))).toBe(true);
+    expect(isRetainedStreamEvent(streamEvent({ type: "message_delta", usage: {} }))).toBe(true);
+  });
+
+  it("drops every other partial event before storage", () => {
+    expect(isRetainedStreamEvent(streamEvent({ type: "content_block_delta", delta: { text: "hi" } }))).toBe(false);
+    expect(isRetainedStreamEvent(streamEvent({ type: "content_block_start" }))).toBe(false);
+    expect(isRetainedStreamEvent(streamEvent({ type: "message_stop" }))).toBe(false);
+    expect(isRetainedStreamEvent(streamEvent(null))).toBe(false);
+    expect(isRetainedStreamEvent(streamEvent("not an object"))).toBe(false);
+    expect(isRetainedStreamEvent(streamEvent([{ type: "message_delta" }]))).toBe(false);
+  });
+
+  it("retains every non-stream_event line", () => {
+    expect(isRetainedStreamEvent({ type: "assistant", message: {} })).toBe(true);
+    expect(isRetainedStreamEvent({ type: "result", subtype: "success" })).toBe(true);
+    expect(isRetainedStreamEvent({ type: "system", subtype: "init" })).toBe(true);
   });
 });
 

@@ -99,6 +99,14 @@ export const JobAccountingInvocationSchema = z.object({
   provider: text,
   model: text,
   status: text,
+  /** The call kind the runner stored (`plan`, `implement`, `post-push-fix`, `in-loop-review`, `post-mortem`, `post-push:<reviewer id>`, `roll-up:<reviewer id>`); null when absent or malformed. */
+  kind: nullableString,
+  /** Turns the harness reported, or null when it was not stored (Codex reports none). */
+  turns: nullableInt,
+  /** Duration of the call in milliseconds, or null when it was not stored. */
+  durationMs: nullableInt,
+  /** The number of per-request usage rows the runner stored, or null when the call has none; the rows themselves are never served. */
+  requests: nullableInt,
   tokensIn: nullableInt,
   tokensOut: nullableInt,
   cacheReadTokens: nullableInt,
@@ -253,6 +261,11 @@ export function toInvocation(row: InvocationRow): z.infer<typeof JobAccountingIn
     provider: cut(row.provider),
     model: cut(row.model),
     status: cut(row.status),
+    kind: typeof u.kind === "string" ? cut(u.kind) : null,
+    turns: intOrNull(u.turns),
+    durationMs: intOrNull(u.durationMs),
+    // Only the length is read: a call can hold 2000 rows, and one page can hold 200 jobs.
+    requests: Array.isArray(u.requestUsage) ? u.requestUsage.length : null,
     tokensIn: intOrNull(u.tokensIn),
     tokensOut: intOrNull(u.tokensOut),
     cacheReadTokens: intOrNull(u.cacheReadTokens),

@@ -163,6 +163,8 @@ export interface RunConfigV1 {
   kgSourceRepo?: string;
   baseline?: KgSnapshotBaseline;
   kgBaseMode?: true;
+  /** Capability sign (AII-2323): the orchestrator accepts `details` on each invocation record. */
+  callDetails?: true;
   kgNamespace?: string;
   kgCodeRepo?: string;
   kgGraphName?: string;
@@ -662,6 +664,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
       description: issue.description || issue.title,
     },
     runnerPhase: input.runnerPhase,
+    callDetails: true,
     ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     ...(mapping.branchPrefix ? { branchPrefix: mapping.branchPrefix } : {}),
     ...(mapping.skillsRepo ? { skillsRepo: mapping.skillsRepo } : {}),
@@ -815,6 +818,8 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (kgSourceRepo !== undefined) out.kgSourceRepo = kgSourceRepo;
   if (baseline !== undefined) out.baseline = baseline;
   if (kgBaseMode !== undefined) out.kgBaseMode = kgBaseMode;
+  // A capability sign, not a setting: only the literal true is kept, never a truthy look-alike.
+  if (cfg.callDetails === true) out.callDetails = true;
   if (kgNamespace !== undefined) out.kgNamespace = kgNamespace;
   if (kgCodeRepo !== undefined) out.kgCodeRepo = kgCodeRepo;
   if (kgGraphName !== undefined) out.kgGraphName = kgGraphName;

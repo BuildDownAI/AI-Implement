@@ -1,9 +1,11 @@
+import fsPromises, { open, lstat } from "node:fs/promises";
+import { parseCodexSessionUsage } from "./codex-session-usage.js";
 import { spawn } from "node:child_process";
 import { checkFullAccessAdmission, CodexFullAccessRefusedError, type FullAccessAdmissionReport } from "./full-access-admission.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import type { InvokeParams, LLMExecutor, LLMResult, RunTelemetry } from "./types.js";
 import { CodexStreamParser, redactSecrets } from "./codex-stream.js";
@@ -243,6 +245,8 @@ export class CodexPlanningPolicyUnprovenError extends Error {
 export interface CodexExecutorOptions {
   /** Parent folder for the trusted view folder; defaults to `tmpdir()`. Lets tests isolate their views. */
   viewParentDir?: string;
+  /** Aggregate session-file read budget for one exec invocation (default 64 MiB). */
+  sessionUsageMaxBytes?: number;
   /** Overrides the trusted catalog search paths; defaults to the runner paths above. Tests isolate its cases. */
   codexModelCatalogPaths?: string[];
   /** Auth client whose `invoke` supplies the isolated, selected environment and checkpoints afterward. */
@@ -367,6 +371,9 @@ interface Attempt {
 /** Per-invocation state shared by every attempt: the sessions directory that lets `resume` find its thread. */
 interface InvocationState {
   sessionsDir: string | null;
+  codexHome?: string;
+  threadIds: Set<string>;
+  pendingThreadId?: string;
   resumeThreadId: string | null;
   resumePrompt?: string;
   provider?: CodexProviderKind;
@@ -538,13 +545,68 @@ export class CodexExecutor implements LLMExecutor {
     const startedAt = this.now();
     // `invocationTimeoutMs` bounds the whole invocation (every attempt and backoff), not each spawn.
     const deadlineAt = params.invocationTimeoutMs != null ? startedAt + params.invocationTimeoutMs : null;
-    const state: InvocationState = { sessionsDir: null, resumeThreadId: null };
+    const state: InvocationState = { sessionsDir: null, resumeThreadId: null, threadIds: new Set() };
     try {
-      return await this.runInvocation(params, startedAt, deadlineAt, state);
+      const result = await this.runInvocation(params, startedAt, deadlineAt, state);
+      if (!this.options.protocolDriver && result.telemetry) {
+        result.telemetry.requestUsage = await this.readSessionUsage(state);
+      }
+      return result;
+    } catch (error) {
+      if (!this.options.protocolDriver && error instanceof Error) {
+        const target = error as Error & { telemetry?: RunTelemetry };
+        // Preserve pre-execution failures without telemetry so accounting retains its error outcome.
+        if (target.telemetry !== null && typeof target.telemetry === "object") {
+          if (state.pendingThreadId && typeof target.telemetry.tokensIn === "number" && typeof target.telemetry.tokensOut === "number") state.threadIds.add(state.pendingThreadId);
+          target.telemetry.requestUsage = await this.readSessionUsage(state);
+        }
+      }
+      throw error;
     } finally {
       // The sessions directory lives exactly as long as the invocation, success or failure —
       // except while a child may still be alive: its CODEX_HOME must not be removed under it.
       if (state.sessionsDir && !this.held) removeView(state.sessionsDir);
+    }
+  }
+
+  /** Session discovery and bounded reads are best effort and never affect execution. */
+  private async readSessionUsage(state: InvocationState): Promise<RunTelemetry["requestUsage"]> {
+    if (!state.codexHome || !state.threadIds.size) return null;
+    try {
+      const files: string[] = [];
+      const visit = async (dir: string): Promise<void> => {
+        if (!(await lstat(dir)).isDirectory()) return;
+        for (const entry of await fsPromises.readdir(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name);
+          if (entry.isDirectory()) await visit(path);
+          else if (entry.isFile() && [...state.threadIds].some(id => entry.name.endsWith(`-${id}.jsonl`))) files.push(path);
+        }
+      };
+      await visit(join(state.codexHome, "sessions"));
+      let remaining = this.options.sessionUsageMaxBytes ?? 64 * 1024 * 1024;
+      if (!Number.isSafeInteger(remaining) || remaining < 0) return null;
+      const texts: string[] = [];
+      for (const path of files.sort()) {
+        const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        try {
+          if ((await file.stat()).size > remaining) return null;
+          const chunks: Buffer[] = [];
+          for (;;) {
+            const buffer = Buffer.alloc(Math.min(64 * 1024, remaining + 1));
+            const { bytesRead } = await file.read(buffer);
+            if (!bytesRead) break;
+            remaining -= bytesRead;
+            if (remaining < 0) return null;
+            chunks.push(buffer.subarray(0, bytesRead));
+          }
+          texts.push(Buffer.concat(chunks).toString("utf8"));
+        } finally {
+          await file.close();
+        }
+      }
+      return parseCodexSessionUsage(texts);
+    } catch {
+      return null;
     }
   }
 
@@ -560,6 +622,7 @@ export class CodexExecutor implements LLMExecutor {
     let attempt = 1;
     let totalSleptMs = 0;
     let carried: RunTelemetry | undefined;
+    const threadUsage = new Map<string, RunTelemetry>();
     let resumes = 0;
     let badRequestResumes = 0;
     let badRequestFailure: FailureRecord | undefined;
@@ -586,7 +649,12 @@ export class CodexExecutor implements LLMExecutor {
           }
         }
 
-        const merged = this.mergeTelemetry(carried, outcome.result.telemetry, startedAt);
+        const latest = outcome.result.telemetry;
+        const threadId = outcome.threadId ?? (!this.options.protocolDriver ? state.resumeThreadId : null);
+        const summed = latest && typeof latest.tokensIn === "number" && typeof latest.tokensOut === "number";
+        const previousThread = !this.options.protocolDriver && threadId && state.resumeThreadId === threadId && summed ? threadUsage.get(threadId) : undefined;
+        const merged = this.mergeTelemetry(carried, latest, startedAt, previousThread);
+        if (!this.options.protocolDriver && threadId && summed) threadUsage.set(threadId, latest);
         carried = merged;
         const settled: LLMResult = {
           ...outcome.result,
@@ -701,17 +769,24 @@ export class CodexExecutor implements LLMExecutor {
     return { retry: true, backoffMs };
   }
 
-  private mergeTelemetry(prev: RunTelemetry | undefined, latest: RunTelemetry | undefined, startedAt: number): RunTelemetry | undefined {
+  private mergeTelemetry(prev: RunTelemetry | undefined, latest: RunTelemetry | undefined, startedAt: number, previousThread?: RunTelemetry): RunTelemetry | undefined {
     if (!latest) return prev;
     const durationMs = this.now() - startedAt;
     if (!prev) return { ...latest, durationMs };
+    const tokens = (key: "tokensIn" | "tokensOut" | "cacheReadTokens" | "cacheCreationTokens") => {
+      const prior = prev[key];
+      const replaced = previousThread?.[key];
+      return sumNullable(prior == null ? prior : prior - (replaced ?? 0), latest[key]);
+    };
     return {
       ...latest,
-      tokensIn: sumNullable(prev.tokensIn, latest.tokensIn),
-      tokensOut: sumNullable(prev.tokensOut, latest.tokensOut),
+      requestUsage: [prev, latest].some(t => t.requestUsage == null && (t.tokensIn != null || t.tokensOut != null))
+        ? null : [prev, latest].flatMap(t => t.tokensIn != null || t.tokensOut != null ? (t.requestUsage ?? []) : []),
+      tokensIn: tokens("tokensIn"),
+      tokensOut: tokens("tokensOut"),
       costUsd: sumNullable(prev.costUsd, latest.costUsd),
-      cacheReadTokens: sumNullable(prev.cacheReadTokens, latest.cacheReadTokens),
-      cacheCreationTokens: sumNullable(prev.cacheCreationTokens, latest.cacheCreationTokens),
+      cacheReadTokens: tokens("cacheReadTokens"),
+      cacheCreationTokens: tokens("cacheCreationTokens"),
       durationMs,
     };
   }
@@ -968,6 +1043,7 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider: CodexProviderKind): Promise<Attempt> {
+    state.pendingThreadId = undefined;
     if (params.openrouterBaseUrl && provider !== "openrouter" && selectedEnv.OPENAI_BASE_URL) {
       throw modelSettingsNotApplied(params.stage ?? "unknown", "model settings cannot be applied: a selected OPENAI_BASE_URL is not supported");
     }
@@ -1012,7 +1088,18 @@ export class CodexExecutor implements LLMExecutor {
         : this.buildArgs(params, schemaPath, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, resumeThreadId, meterBaseUrl);
       // Auth acquisition and view setup may have consumed the budget: never spawn with an expired timeout.
       if (deadlineAt !== null && this.now() >= deadlineAt) return expiredAttempt();
-      const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId);
+      state.codexHome = env.CODEX_HOME || join(env.HOME || os.homedir(), ".codex");
+      let discoveredThread: string | undefined;
+      let attempt: Attempt;
+      try {
+        attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId, id => { discoveredThread = id; });
+      } catch (error) {
+        // Auth checkpoint errors may attach telemetry after this callback unwinds.
+        state.pendingThreadId = discoveredThread ?? (!this.options.protocolDriver ? resumeThreadId ?? undefined : undefined);
+        throw error;
+      }
+      const threadId = attempt.threadId ?? (!this.options.protocolDriver ? resumeThreadId : null);
+      if (threadId && typeof attempt.result.telemetry?.tokensIn === "number" && typeof attempt.result.telemetry?.tokensOut === "number") state.threadIds.add(threadId);
       // spawnAndWait throws rather than returning while a child may live; the explicit guard keeps that invariant local.
       return attempt;
     } finally {
@@ -1041,6 +1128,7 @@ export class CodexExecutor implements LLMExecutor {
     deadlineAt: number | null = null,
     provider?: CodexProviderKind,
     resumeThreadId?: string | null,
+    onThreadId?: (id: string) => void,
   ): Promise<Attempt> {
     const termWaitMs = this.options.termWaitMs ?? DEFAULT_TERM_WAIT_MS;
     const killWaitMs = this.options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
@@ -1091,7 +1179,10 @@ export class CodexExecutor implements LLMExecutor {
       wake();
     };
 
-    if (!driver) proc.stdout.on("data", (d: Buffer) => parser.push(d.toString()));
+    if (!driver) proc.stdout.on("data", (d: Buffer) => {
+      parser.push(d.toString());
+      if (parser.threadId) onThreadId?.(parser.threadId);
+    });
     proc.stderr.on("data", (d: Buffer) => {
       parser.pushStderr(d.toString());
       if (driver && stderrText.length < 64_000) stderrText += d.toString().slice(0, 64_000 - stderrText.length);
@@ -1235,6 +1326,7 @@ export class CodexExecutor implements LLMExecutor {
       sawUnsafe = parser.sawUnsafeActivity;
       tokenExpired = parser.tokenExpired;
       threadId = parser.threadId;
+      if (threadId) onThreadId?.(threadId);
       if (st.spawnError && typeof proc.pid !== "number") {
         throw spawnFailure(st.spawnError, sawUnsafe);
       }
