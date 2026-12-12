@@ -122,6 +122,25 @@ function insertSubStep(
     .run(jobId, stepId, stepType, JSON.stringify(outputs));
 }
 
+function insertCapture(opts: {
+  issueId: string;
+  prNumber: number;
+  repo?: string;
+  mergedAt?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  changedFiles?: number | null;
+}): void {
+  dedup.getDb().prepare(
+    `INSERT INTO pr_merge_capture
+       (repo, pr_number, issue_id, merged_at, captured_at, additions, deletions, changed_files)
+     VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+  ).run(
+    opts.repo ?? "acme/repo", opts.prNumber, opts.issueId, opts.mergedAt ?? Date.now(),
+    opts.additions ?? null, opts.deletions ?? null, opts.changedFiles ?? null,
+  );
+}
+
 describe("sizeClass", () => {
   it.each([
     [45, 45, 4, "small"],
@@ -1523,6 +1542,15 @@ describe("getReviewerScorecard", () => {
 
 type StoredAbTestFixture = { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" | "review" };
 
+// A part with no issues, jobs or calls: the fixed shape of every empty bySize key.
+const emptySizePart = {
+  issues: 0, jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null,
+  avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+};
+const emptyBySize = {
+  small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
+};
+
 function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: StoredAbTestFixture | StoredAbTestFixture[], provider = "openai", fallbackModel?: string, projectKey = "project") {
   const records = abTest === undefined ? [] : Array.isArray(abTest) ? abTest : [abTest];
   const first = records[0];
@@ -2088,14 +2116,17 @@ describe("fleet A/B comparison", () => {
         jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
         avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
         costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
-        tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [], stageJobs: 0, stageAvgDurationMs: null };
+        tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [], bySize: emptyBySize, stageJobs: 0, stageAvgDurationMs: null };
       const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
           jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
           avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
           costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
-          tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: 1, calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, cacheReadTokens: null, cacheCreationTokens: null, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, requests: null, durationMs: null }], stageJobs: 1, stageAvgDurationMs: 50 } }]);
+          tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: 1, calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, cacheReadTokens: null, cacheCreationTokens: null, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, requests: null, durationMs: null }],
+          bySize: { ...emptyBySize, unknown: { issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
+            oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1 } },
+          stageJobs: 1, stageAvgDurationMs: 50 } }]);
       db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { ...empty, issues: 1, movedIssues: 1 } }]);
@@ -2187,7 +2218,18 @@ describe("fleet A/B comparison", () => {
         estimatedCostUsd: eligible.filter(f => f.issue === 3).reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
         listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
         listPriceMissingCalls: 0, tierUnknownCalls: 0,
-        tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2 });
+        tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2,
+        // No size capture is stored in this test, so every eligible issue is unknown.
+        bySize: { ...emptyBySize, unknown: {
+          issues: 3, jobs: eligible.length,
+          approvedJobs: eligible.filter(f => f.approved).length,
+          approvedPct: eligible.filter(f => f.approved).length / eligible.length,
+          oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
+          avgPasses: eligible.reduce((n, f) => n + f.passes, 0) / eligible.length,
+          costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0),
+          listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
+          listPriceMissingCalls: 0,
+        } } });
     }
     db.prepare("DELETE FROM run_agent_config_snapshots").run();
     const without = rc.getFleetReport({}, prices);
@@ -2230,5 +2272,186 @@ describe("fleet A/B comparison", () => {
     expect(project!.second).toMatchObject({ provider: null, model: null, issues: 1, jobs: 0, movedIssues: 1, stoppedJobs: 0,
       approvedJobs: 0, oneShotPct: null, avgPasses: null, avgDurationMs: null, costUsd: null, tokensIn: null });
     expect(project!.first).toMatchObject({ issues: 0, jobs: 0, provider: null, model: null });
+  });
+});
+
+describe("fleet A/B bySize", () => {
+  const sizeKeys = ["small", "medium", "large", "unknown"] as const;
+
+  it("splits a group's issues, jobs and costs by size, with unknown for missing and null sizes", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'implementation', 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    const addJob = (dispatchId: string, issueId: string, model = "model", reason?: "no-second-row") => {
+      const id = insertDispatch({ repo: "acme/repo", dispatchId, dispatchedAt: at });
+      storeSnapshot(dispatchId, model, false, { row: "first", issueId, ...(reason ? { reason } : {}) });
+      return id;
+    };
+    const addCall = (dispatchId: string, invocationId: string, model: string, usage: Record<string, unknown>) =>
+      call.run(invocationId, dispatchId, model, JSON.stringify(usage));
+
+    const small1 = addJob("job-small-1", "issue-small");
+    const small2 = addJob("job-small-2", "issue-small");
+    const large = addJob("job-large", "issue-large", "unpriced");
+    const nullSize = addJob("job-null", "issue-null");
+    addJob("job-unmerged", "issue-unmerged");
+    addJob("job-moved", "issue-moved", "model", "no-second-row");
+    insertFeedbackLoopStep(small1, { approved: true, iterations: 1, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    insertFeedbackLoopStep(small2, { approved: false, iterations: 3, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: false }] });
+    insertFeedbackLoopStep(large, { approved: true, iterations: 2, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    insertFeedbackLoopStep(nullSize, { approved: true, iterations: 1, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+
+    insertCapture({ prNumber: 1, issueId: "issue-small", additions: 50, deletions: 30, changedFiles: 2 });
+    insertCapture({ prNumber: 2, issueId: "issue-large", additions: 300, deletions: 50, changedFiles: 3 });
+    insertCapture({ prNumber: 3, issueId: "issue-null", additions: null, deletions: null, changedFiles: null });
+    insertCapture({ prNumber: 4, issueId: "issue-moved", additions: 10, deletions: 5, changedFiles: 1 });
+    // issue-unmerged has no capture at all.
+    addCall("job-small-1", "c-small-1", "model", { tokensIn: 10, tokensOut: 2, costUsd: 1, costStatus: "reported" });
+    addCall("job-small-2", "c-small-2", "model", { tokensIn: 20, tokensOut: 4, costUsd: 2, costStatus: "reported" });
+    addCall("job-large", "c-large", "unpriced", { tokensIn: 30, tokensOut: 6, costUsd: 3, costStatus: "reported" });
+    addCall("job-null", "c-null", "model", { tokensIn: 40, tokensOut: 8, costUsd: 4, costStatus: "reported" });
+    addCall("job-unmerged", "c-unmerged", "model", { tokensIn: 50, tokensOut: 10, costUsd: 5, costStatus: "reported" });
+    addCall("job-moved", "c-moved", "model", { tokensIn: 999, tokensOut: 0, costUsd: 99, costStatus: "reported" });
+
+    const prices = [{ model: "model", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+
+    // The group's existing keys and values do not change; the moved issue is excluded.
+    expect(group).toMatchObject({ issues: 5, movedIssues: 1, jobs: 5, costUsd: 15,
+      listPriceMissingCalls: 1 });
+    expect(group.listPriceCostUsd).toBeCloseTo(1.68);
+
+    expect(Object.keys(group.bySize)).toEqual([...sizeKeys]);
+    for (const part of Object.values(group.bySize)) {
+      expect(Object.keys(part)).toEqual(["issues", "jobs", "approvedJobs", "approvedPct",
+        "oneShotPct", "avgPasses", "costUsd", "listPriceCostUsd", "listPriceMissingCalls"]);
+    }
+    expect(group.bySize.small).toMatchObject({ issues: 1, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
+      oneShotPct: 0.5, avgPasses: 2, costUsd: 3, listPriceMissingCalls: 0 });
+    expect(group.bySize.small.listPriceCostUsd).toBeCloseTo(0.42);
+    expect(group.bySize.medium).toEqual(emptySizePart);
+    expect(group.bySize.large).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
+      oneShotPct: 1, avgPasses: 2, costUsd: 3, listPriceMissingCalls: 1 });
+    expect(group.bySize.large.listPriceCostUsd).toBeNull();
+    expect(group.bySize.unknown).toMatchObject({ issues: 2, jobs: 2, approvedJobs: 1, approvedPct: 1,
+      oneShotPct: 1, avgPasses: 1, costUsd: 9, listPriceMissingCalls: 0 });
+    expect(group.bySize.unknown.listPriceCostUsd).toBeCloseTo(1.26);
+
+    const parts = sizeKeys.map(key => group.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.issues, 0)).toBe(group.issues - group.movedIssues);
+    expect(parts.reduce((sum, part) => sum + part.jobs, 0)).toBe(group.jobs);
+    expect(parts.reduce((sum, part) => sum + (part.costUsd ?? 0), 0)).toBe(group.costUsd);
+    expect(parts.reduce((sum, part) => sum + (part.listPriceCostUsd ?? 0), 0)).toBe(group.listPriceCostUsd);
+    expect(parts.reduce((sum, part) => sum + part.listPriceMissingCalls, 0)).toBe(group.listPriceMissingCalls);
+  });
+
+  it("takes the newest capture's size regardless of insertion order, including a newest null size", () => {
+    const at = Date.now() - 10_000;
+    for (const [dispatchId, issueId] of [["order-a", "order-null-newest"], ["order-b", "order-large-newest"]] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, dispatchedAt: at });
+      storeSnapshot(dispatchId, "model", false, { row: "first", issueId });
+    }
+    // Newest first, then an older small capture.
+    insertCapture({ prNumber: 1, issueId: "order-null-newest", mergedAt: 200,
+      additions: null, deletions: null, changedFiles: null });
+    insertCapture({ prNumber: 2, issueId: "order-null-newest", mergedAt: 100,
+      additions: 10, deletions: 5, changedFiles: 1 });
+    // Older small first, then a newer large capture.
+    insertCapture({ prNumber: 3, issueId: "order-large-newest", mergedAt: 100,
+      additions: 10, deletions: 5, changedFiles: 1 });
+    insertCapture({ prNumber: 4, issueId: "order-large-newest", mergedAt: 200,
+      additions: 300, deletions: 50, changedFiles: 3 });
+
+    const group = rc.getFleetReport().abTest[0]!.first;
+    expect(group.bySize.small.issues).toBe(0);
+    expect(group.bySize.large.issues).toBe(1);
+    expect(group.bySize.unknown.issues).toBe(1);
+  });
+
+  it("marks every issue unknown without throwing when the capture table is absent", () => {
+    const at = Date.now() - 10_000;
+    for (const [dispatchId, issueId] of [["no-table-a", "no-table-a"], ["no-table-b", "no-table-b"]] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, dispatchedAt: at });
+      storeSnapshot(dispatchId, "model", false, { row: "first", issueId });
+    }
+    dedup.getDb().exec("DROP TABLE pr_merge_capture");
+
+    const group = rc.getFleetReport().abTest[0]!.first;
+    expect(group.bySize.unknown).toEqual({ issues: 2, jobs: 2, approvedJobs: 0, approvedPct: null,
+      oneShotPct: null, avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0 });
+    expect(group.bySize.small).toEqual(emptySizePart);
+    expect(() => rc.getFleetReport()).not.toThrow();
+  });
+
+  it("puts a planning entry's downstream jobs in their issue's part and keeps planning-only costs", async () => {
+    const admission = await import("../dispatch-admission.js");
+    const links = await import("../pr-links.js");
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    for (const [issueId, dispatchId] of [["small-issue", "plan-small"], ["large-issue", "plan-large"]] as const) {
+      const plan = insertDispatch({ repo: "acme/repo", dispatchId, phase: "planning",
+        issueId: `dispatch-${issueId}`, dispatchedAt: at });
+      storeSnapshot(dispatchId, "planner", false, { row: "first", issueId, stage: "planning" });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(plan);
+      call.run(`plan-${issueId}`, dispatchId, "planning", "planner",
+        JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: issueId === "small-issue" ? 2 : 3, costStatus: "reported" }));
+    }
+    insertCapture({ prNumber: 11, issueId: "small-issue", additions: 10, deletions: 5, changedFiles: 1 });
+    insertCapture({ prNumber: 12, issueId: "large-issue", additions: 300, deletions: 50, changedFiles: 3 });
+
+    const addImplementation = (dispatchId: string, issueId: string) => {
+      const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: "unrelated", dispatchedAt: at + 100 });
+      storeSnapshot(dispatchId, "implementer", false, { row: "first", issueId });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 100 WHERE id = ?").run(job);
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: true }] });
+      call.run(`${dispatchId}-impl`, dispatchId, "implementation", "implementer",
+        JSON.stringify({ tokensIn: 999, costUsd: 99, costStatus: "reported" }));
+      return job;
+    };
+    addImplementation("impl-small", "small-issue");
+    addImplementation("impl-large", "large-issue");
+
+    // A review-fix job's synthetic identity resolves to its linked tracker issue.
+    links.linkPullRequest({ repository: "acme/repo", number: 9, url: "https://github.com/acme/repo/pull/9",
+      role: "implementation", source: "result", issue: { trackerKind: "linear", mappingKey: "project",
+        trackerIssueId: "small-issue", identifier: null, title: null, url: null } });
+    expect(admission.acquire({ dispatchId: "fix-small", mappingKey: "project", kind: "gap-fill",
+      backend: "local-docker", scope: { kind: "pr", issueId: "pr-9", installationId: "1",
+        repository: "acme/repo", prNumber: 9 }, lifecycleOwner: { kind: "restate", attemptId: "fix-small" },
+      cap: 5 }).ok).toBe(true);
+    const fixJob = insertDispatch({ repo: "acme/repo", dispatchId: "fix-small",
+      issueId: "review-fix:fix-small", phase: "review-fix", dispatchedAt: at + 200 });
+    storeSnapshot("fix-small", "implementer", false);
+    db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 100 WHERE id = ?").run(fixJob);
+    insertFeedbackLoopStep(fixJob, { approved: false, iterations: 2, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: false }] });
+    call.run("fix-small-impl", "fix-small", "implementation", "implementer",
+      JSON.stringify({ tokensIn: 999, costUsd: 99, costStatus: "reported" }));
+    admission.releaseByDispatchId("fix-small", "finalized");
+
+    const prices = [{ model: "planner", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+    const entry = rc.getFleetReport({}, prices).abTest.find(candidate => candidate.stage === "planning")!;
+    expect(entry.first).toMatchObject({ issues: 2, movedIssues: 0, jobs: 3, stageJobs: 2 });
+    expect(entry.first.bySize.small).toMatchObject({ issues: 1, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
+      oneShotPct: 0.5, avgPasses: 1.5, costUsd: 2, listPriceMissingCalls: 0 });
+    expect(entry.first.bySize.small.listPriceCostUsd).toBeCloseTo(0.14);
+    expect(entry.first.bySize.large).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
+      oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceMissingCalls: 0 });
+    expect(entry.first.bySize.large.listPriceCostUsd).toBeCloseTo(0.14);
+    expect(entry.first.bySize.medium).toEqual(emptySizePart);
+    expect(entry.first.bySize.unknown).toEqual(emptySizePart);
+    const parts = sizeKeys.map(key => entry.first.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.jobs, 0)).toBe(entry.first.jobs);
+    expect(parts.reduce((sum, part) => sum + (part.costUsd ?? 0), 0)).toBe(entry.first.costUsd);
   });
 });

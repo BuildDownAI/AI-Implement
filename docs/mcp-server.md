@@ -322,6 +322,18 @@ excludes `test-org/%` repos. The response has:
   values are unchanged. For review entries, result jobs are the issues' implementation
   and review-fix jobs carrying the review record; usage, tokens and costs come only
   from review calls. Review has no job of its own.
+  Each group also has `bySize`, with exactly the keys `small`, `medium`, `large` and
+  `unknown`; each part has that size's `issues`, `jobs`, `approvedJobs`, `approvedPct`,
+  `oneShotPct`, `avgPasses`, `costUsd`, `listPriceCostUsd` and `listPriceMissingCalls`.
+  The size reads the issue's own newest `pr_merge_capture` row by `merged_at`: with
+  lines = additions + deletions, it is `small` when lines <= 90 and changed files <= 4,
+  `large` when lines > 260 or files > 8, and `medium` otherwise. An issue with no
+  capture, or with a null size input, is `unknown`. Part `issues` are the group's
+  distinct unmoved issues, part `jobs` are the group's result jobs for those issues
+  (a planning entry resolves a downstream job's issue through its stored record or
+  PR link), and part costs come only from the stage's calls of those issues' stage
+  jobs. The four parts' issues, jobs and reported costs add up to the group's own
+  (issues minus `movedIssues`, jobs, and `costUsd`).
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
@@ -355,10 +367,11 @@ summed from these sorted entries, preserving null when all entries are null.
   with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
 
 The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
-`tierUnknownCalls`) and `byKind` breakdown are exposed only through the
-`get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
-(with `byKind` in fleet A/B groups). The Reports page at `/admin#reports` does
-not show them yet; its cost columns remain `costUsd` and `estimatedCostUsd`.
+`tierUnknownCalls`), the `byKind` breakdown and the `bySize` breakdown are exposed
+only through the `get_fleet_report` and `get_issue_report_card` MCP tools for the
+control plane (with `byKind` and `bySize` in fleet A/B groups). The Reports page at
+`/admin#reports` does not show them yet; its cost columns remain `costUsd` and
+`estimatedCostUsd`.
 
 `listPriceCostUsd`, `listPriceMissingCalls` and `tierUnknownCalls` cover every call of
 the entry, including calls that already have a reported cost; `estimatedCostUsd` covers
@@ -400,9 +413,13 @@ See the [argument schema](contracts/get_fleet_report/args.schema.json),
 The default-window recording includes two measured captures (one escape), yielding
 `escapeRate: 0.5`. The seven-day recording contains only legacy, unapproved or
 unreadable captures and yields `escapeRate: null`; these excluded rows do not
-contribute to either the numerator or denominator. Control-Plane issue CON-261
-tracks adoption of this computation rule and copying the regenerated fleet
-recordings together, including `docs/contracts/get_fleet_report/default-days.json`.
+contribute to either the numerator or denominator. Control-Plane issue
+[CON-261](https://linear.app/eudoxus/issue/CON-261) tracks adoption of this
+computation rule and copying the fleet recordings. Control-Plane issue
+[CON-262](https://linear.app/eudoxus/issue/CON-262/copy-the-get-fleet-report-contract-files-with-the-bysize-key)
+copies the regenerated `get_fleet_report` recordings that carry the new `bySize`
+key, including `docs/contracts/get_fleet_report/default-days.json` and
+`seven-days.json`.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.
