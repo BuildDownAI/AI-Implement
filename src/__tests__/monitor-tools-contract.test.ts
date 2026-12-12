@@ -127,6 +127,13 @@ async function seedFleet() {
       SET capture_rule = ?, approval_ts = ?, review_escape = ?
       WHERE repo = 'acme/widgets' AND pr_number = ?`).run(rule, approval, escaped, prNumber);
   }
+
+  // One A/B issue carries a small size, so the recording exercises a bySize part
+  // that is not unknown. It stays unapproved, leaving the escape-rate fixtures alone.
+  recordMergeForCapture({ repo: "acme/experiment", prNumber: 8, issueId: "a" });
+  dedup.getDb().prepare(`UPDATE pr_merge_capture
+    SET merged_at = ?, additions = 40, deletions = 20, changed_files = 2
+    WHERE repo = 'acme/experiment' AND pr_number = 8`).run(NOW - DAY);
 }
 
 describe("recorded get_fleet_report exchanges", () => {
@@ -148,6 +155,19 @@ describe("recorded get_fleet_report exchanges", () => {
     expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
       { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
         second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: null, tokensIn: null, tokensOut: null } }]);
+    // Every recorded group carries all four parts, and one part is not unknown.
+    const abTests = payload(recorded).abTest as Array<{
+      projectKey: string; stage: string;
+      first: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
+      second: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
+    }>;
+    for (const entry of abTests) {
+      expect(Object.keys(entry.first.bySize)).toEqual(["small", "medium", "large", "unknown"]);
+      expect(Object.keys(entry.second.bySize)).toEqual(["small", "medium", "large", "unknown"]);
+    }
+    const implementationFirst = abTests.find(entry => entry.projectKey === "experiment" && entry.stage === "implementation")!.first;
+    expect(implementationFirst.bySize.small).toMatchObject({ issues: 1, jobs: 1, costUsd: 1 });
+    expect(implementationFirst.bySize.unknown).toMatchObject({ issues: 0, jobs: 0 });
     expect(payload(recorded).byRepo).toEqual([{
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
       merged: 0, avgPasses: null, costUsd: null,
