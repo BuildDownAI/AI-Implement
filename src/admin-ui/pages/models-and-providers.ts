@@ -19,8 +19,16 @@ export const modelsAndProvidersHtml = `
       </div>
     </div>
 
-    <div class="alert info" id="mp-settings-notice">
-      <div>Model settings are managed with the backend-scoped get_model_settings and set_model_settings tools. The runner-specific editor is planned in the <a href="https://linear.app/eudoxus/issue/AII-2382">second child of AII-2382</a>.</div>
+    <div class="card" id="mp-settings-card">
+      <div class="card-header"><h2 class="card-title">Model settings</h2></div>
+      <div class="card-body">
+        <label for="mp-settings-backend">Runner</label>
+        <select class="input" id="mp-settings-backend"><option>fly-machines</option><option>github-actions</option><option>local-docker</option></select>
+        <pre id="mp-settings-view" aria-label="Runner model settings"></pre>
+        <div id="mp-settings-controls"></div>
+        <div id="mp-settings-status" role="status"></div>
+        <div class="field-hint">Settings apply to every project on the selected runner. The key is the exact model id. body holds request body parameters that the runner adds when the request does not have them. contextTokens is the context size for Claude Code.</div>
+      </div>
     </div>
 
     <div class="card" id="mp-stage-card">
@@ -134,6 +142,62 @@ export const modelsAndProvidersScript = `(function () {
 
   function mpCanEdit() {
     return typeof window.isAdmin === 'function' && window.isAdmin();
+  }
+
+  let mpSettingsGeneration = 0;
+
+  async function mpSettingsRequest(tool, args) {
+    const backend = args.backend;
+    const generation = ++mpSettingsGeneration;
+    const selector = document.getElementById('mp-settings-backend');
+    const view = document.getElementById('mp-settings-view');
+    const status = document.getElementById('mp-settings-status');
+    const current = function () { return generation === mpSettingsGeneration && selector.value === backend; };
+    status.textContent = 'Loading…';
+    if (tool === 'get_model_settings') view.textContent = '';
+    try {
+      const res = await window.api('/api/tools/' + tool, { method: 'POST', body: JSON.stringify({ args: args }) });
+      const answer = await res.json();
+      const text = answer && answer.content && answer.content[0] && answer.content[0].text;
+      if (answer && answer.isError) throw new Error(text || 'Model settings tool failed');
+      if (!res.ok) throw new Error((answer && answer.error) || text || 'Model settings request failed');
+      let map;
+      try { map = JSON.parse(text); } catch (_) { throw new Error('Invalid model settings response'); }
+      if (map && map.status >= 400) throw new Error((map.body && map.body.error) || 'Model settings tool failed');
+      if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('Invalid model settings response');
+      if (!current()) return;
+      view.textContent = JSON.stringify(map, null, 2);
+      status.textContent = tool === 'get_model_settings' ? '' : 'Saved.';
+    } catch (err) {
+      if (current()) status.textContent = err.message;
+    }
+  }
+
+  function mpInitSettings() {
+    const selector = document.getElementById('mp-settings-backend');
+    const controls = document.getElementById('mp-settings-controls');
+    if (mpCanEdit() && !controls.firstChild) {
+      controls.innerHTML = '<label for="mp-settings-model">Model id</label><input class="input" id="mp-settings-model">' +
+        '<label for="mp-settings-entry">Model entry (JSON)</label><textarea class="input" id="mp-settings-entry">{}</textarea>' +
+        '<button class="btn btn-primary btn-sm" id="mp-settings-save">Save</button><button class="btn btn-sm" id="mp-settings-remove">Remove</button>';
+      const mutate = function (remove) {
+        if (!mpCanEdit()) return;
+        const model = document.getElementById('mp-settings-model').value;
+        const status = document.getElementById('mp-settings-status');
+        if (!model.trim()) { status.textContent = 'Model id is required.'; return; }
+        let entry = null;
+        if (!remove) {
+          try { entry = JSON.parse(document.getElementById('mp-settings-entry').value); }
+          catch (_) { status.textContent = 'Entry must be valid JSON.'; return; }
+        }
+        return mpSettingsRequest('set_model_settings', { backend: selector.value, model: model, entry: entry });
+      };
+      document.getElementById('mp-settings-save').onclick = function () { return mutate(false); };
+      document.getElementById('mp-settings-remove').onclick = function () { return mutate(true); };
+    }
+    if (!mpCanEdit()) controls.replaceChildren();
+    selector.onchange = function () { return mpSettingsRequest('get_model_settings', { backend: selector.value }); };
+    return selector.onchange();
   }
 
   function mpAuthLabel(authMode) {
@@ -674,7 +738,9 @@ export const modelsAndProvidersScript = `(function () {
     const subtitleEl = document.getElementById('mp-subtitle');
 
     errorEl.hidden = true;
+    const settingsLoad = mpInitSettings();
     await loadStageConfig(false);
+    await settingsLoad;
 
     const res = await window.api('/api/mappings');
     if (!res.ok) {
