@@ -212,6 +212,29 @@ describe("runWorkflowSync executor", () => {
     expect(queue.getWorkflowSyncById(id)).toMatchObject({ status: "completed", result: RESULT, error: null });
   });
 
+  it("passes seedPromptFiles: false when repo_prompt_files is ignore", async () => {
+    dedup.getDb().prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("repo_prompt_files", "ignore");
+    seedMapping("ENG");
+    const { id } = queue.enqueueWorkflowSync("ENG");
+    vi.mocked(workflowSync.syncWorkflowTemplates).mockResolvedValueOnce(RESULT);
+
+    await queue.runWorkflowSync(id, CREDS);
+
+    expect(workflowSync.syncWorkflowTemplates).toHaveBeenCalledOnce();
+    expect(workflowSync.syncWorkflowTemplates).toHaveBeenCalledWith(expect.objectContaining({ seedPromptFiles: false }));
+  });
+
+  it("passes seedPromptFiles: true when repo_prompt_files has no settings row", async () => {
+    seedMapping("ENG");
+    const { id } = queue.enqueueWorkflowSync("ENG");
+    vi.mocked(workflowSync.syncWorkflowTemplates).mockResolvedValueOnce(RESULT);
+
+    await queue.runWorkflowSync(id, CREDS);
+
+    expect(workflowSync.syncWorkflowTemplates).toHaveBeenCalledOnce();
+    expect(workflowSync.syncWorkflowTemplates).toHaveBeenCalledWith(expect.objectContaining({ seedPromptFiles: true }));
+  });
+
   it("marks the job failed with a classified error when the sync throws", async () => {
     seedMapping("ENG");
     const { id } = queue.enqueueWorkflowSync("ENG");

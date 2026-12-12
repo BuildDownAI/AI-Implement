@@ -237,6 +237,22 @@ export function reasonCodeTag(code: string): string {
  * so none of them is worded as "not approved". Of the rest, name the stage that stopped the
  * run: the second review on the open PR, or the first review before it.
  */
+/** A reviewer exhausted its turn cap. The post-push reviewer marks this on the termination
+ *  reason; the in-loop review stops through feedback-loop's `review_error` path and is
+ *  identified by the classified failure it carries. */
+function isReviewerTurnsExhausted(a: RunAutopsy): boolean {
+  return a.terminationReason === "reviewer_turns_exhausted" || a.failure?.code === "REVIEWER_TURNS_EXHAUSTED";
+}
+
+/** Which review stopped the run: the post-push review on the open PR, or the in-loop one. */
+function isSecondReviewStop(a: RunAutopsy): boolean {
+  if (a.stoppedByPostPushReview === true) return true;
+  // Before AII-2357 only post-push-review produced this reason, so a record with no stage
+  // keeps the second-review wording; the in-loop path always carries its failure.
+  if (typeof a.failure?.stage === "string") return a.failure.stage.includes("post-push-review");
+  return a.terminationReason === "reviewer_turns_exhausted";
+}
+
 function autopsyHeadline(a: RunAutopsy): string {
   if (a.terminationReason === "install_failed") {
     return `Dependency installation failed; the change was approved by review but never built or tested. ${reasonCodeTag(a.terminationReason)}`;
@@ -244,8 +260,11 @@ function autopsyHeadline(a: RunAutopsy): string {
   if (a.terminationReason === "verify_failed") {
     return `The repository's verify hook still failed after ${a.iterations} iteration(s), so the review did not examine the last pass. ${reasonCodeTag(a.terminationReason)}`;
   }
-  if (a.terminationReason === "reviewer_turns_exhausted") {
-    return `${SECOND_REVIEW} did not finish. A reviewer used all of its permitted steps (${a.reviewMaxTurns ?? DEFAULT_RETRY_POLICY.reviewMaxTurns}) after ${a.iterations} iteration(s). The results of the other reviewers are below. ${reasonCodeTag(a.terminationReason)}`;
+  if (isReviewerTurnsExhausted(a)) {
+    const stage = isSecondReviewStop(a) ? SECOND_REVIEW : FIRST_REVIEW;
+    // Only the second review has other reviewer reports below the in-loop table.
+    const carried = isSecondReviewStop(a) ? " The results of the other reviewers are below." : "";
+    return `${stage} did not finish. A reviewer used all of its permitted steps (${a.reviewMaxTurns ?? DEFAULT_RETRY_POLICY.reviewMaxTurns}) after ${a.iterations} iteration(s).${carried} ${reasonCodeTag("reviewer_turns_exhausted")}`;
   }
   if (a.terminationReason === "provider_unavailable") {
     const { stageLabel, codeState } = providerUnavailablePhrase(a.failure?.stage, Boolean(a.prUrl));
@@ -281,7 +300,9 @@ function autopsyPrLine(a: RunAutopsy): string {
     // APPROVED_WITHOUT_PR already says there is no PR and why.
     return a.terminationReason === "approved" ? "" : "No PR could be opened (no code changes were produced).";
   }
-  const open = a.terminationReason === "reviewer_turns_exhausted"
+  // An in-loop turn-cap stop pushes the implement pass as a draft; only the post-push
+  // review runs on an open PR.
+  const open = (isReviewerTurnsExhausted(a) && isSecondReviewStop(a))
     || a.stoppedByPostPushReview === true
     || (a.terminationReason === "provider_unavailable" && a.failure?.stage === "post-push-review");
   return open
@@ -291,7 +312,7 @@ function autopsyPrLine(a: RunAutopsy): string {
 
 /** Markdown autopsy posted to the ticket via the ai-output/comments plumbing. */
 export function formatRunAutopsy(a: RunAutopsy): string {
-  const reviewerTurnsExhausted = a.terminationReason === "reviewer_turns_exhausted";
+  const reviewerTurnsExhausted = isReviewerTurnsExhausted(a);
   const providerUnavailable = a.terminationReason === "provider_unavailable";
   // Not a review verdict: the verify hook still failed after the last pass, so no review ran on it.
   const verifyFailed = a.terminationReason === "verify_failed";
@@ -320,7 +341,9 @@ export function formatRunAutopsy(a: RunAutopsy): string {
     verifyFailed || providerUnavailable || checksPermissionDenied || a.terminationReason === "max_turns" || a.terminationReason === "install_failed"
       ? "**Run notes:**"
       : reviewerTurnsExhausted
-        ? "**Reviewer telemetry and carried context:**"
+        ? isSecondReviewStop(a)
+          ? "**Reviewer telemetry and carried context:**"
+          : "**Review notes:**"
         : "**Reviewer's final feedback:**",
     "",
     ...a.finalFeedback.split("\n").map((l) => `> ${l}`),

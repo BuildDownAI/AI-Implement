@@ -4,6 +4,7 @@ import { ModelAuthClientError, type ModelInvocation } from "../model-auth-client
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
+import type { Step } from "../pipeline/types.js";
 import { spawnSync } from "node:child_process";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { wrapWithPlanningGuard, assemblePlanningContext } from "../planning-context-assembly.js";
@@ -716,4 +717,49 @@ it("retains the ordinary review error output shape", async () => {
   expect(result.terminationReason).toBe("review_error");
   expect(result.failure).toBeUndefined();
   expect(result.finalFeedback).toContain("Review step failed and was skipped");
+});
+
+it("keeps the implement pass when the review exhausts its turn cap, and records REVIEWER_TURNS_EXHAUSTED on the failed review sub-step", async () => {
+  const failure = {
+    category: "invalid_output" as const,
+    code: "REVIEWER_TURNS_EXHAUSTED",
+    stage: "review",
+    attempt: 1,
+    retryable: false,
+    reviewMaxTurns: 37,
+    message: "Review LLM invocation used all of its permitted turns (37)",
+    evidence: { truncated: false },
+  };
+  const telemetry = { outcome: "max_turns" as const, numTurns: 37, durationMs: 900, costUsd: 0.1, tokensIn: 1000, tokensOut: 50 };
+  mockReviewRun.mockRejectedValueOnce(
+    Object.assign(new Error(failure.message), { failure, telemetry }),
+  );
+  const report = vi.fn<(step: Step) => Promise<void>>(async () => undefined);
+  const result = await feedbackLoopStep.run(
+    makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 37 } }),
+    { workspaceDir, issueTitle: "T", issueDescription: "D", maxIterations: 3 },
+    { report },
+  );
+
+  // One implement call and one review call: the non-transient turn-cap failure
+  // stops the loop instead of replacing the work with another implementation pass.
+  expect(mockImplementRun).toHaveBeenCalledTimes(1);
+  expect(mockReviewRun).toHaveBeenCalledTimes(1);
+  expect(result.approved).toBe(false);
+  expect(result.iterations).toBe(1);
+  expect(result.terminationReason).toBe("review_error");
+  // The classified record must reach the loop outputs, because the ticket comment, run
+  // autopsy and admin drawer key their REVIEWER_TURNS_EXHAUSTED rendering on it.
+  expect(result.failure).toMatchObject({ code: "REVIEWER_TURNS_EXHAUSTED", reviewMaxTurns: 37 });
+  expect(result.passes).toHaveLength(1);
+  expect(result.passes[0].iteration).toBe(1);
+
+  const failedReview = report.mock.calls
+    .map(([step]) => step)
+    .find((step) => step.id === "review.1" && step.status === "failed");
+  expect(failedReview?.outputs.failure).toMatchObject({
+    code: "REVIEWER_TURNS_EXHAUSTED",
+    retryable: false,
+    reviewMaxTurns: 37,
+  });
 });

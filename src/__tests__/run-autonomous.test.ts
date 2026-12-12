@@ -96,15 +96,16 @@ function updatedPr(prNumber: number, overrides: Record<string, unknown> = {}): R
 }
 
 /** The envelope the orchestrator dispatches an implementation run of AII-1 with (buildImplRunConfig). */
-function implEnvelope(opts: { baseBranch?: string; runnerCallbackUrl?: string } = {}): string {
+function implEnvelope(opts: { baseBranch?: string; runnerCallbackUrl?: string; repoPromptFiles?: "ignore" } = {}): string {
   const mapping = makeMapping();
-  return encodeRunConfig(buildImplRunConfig({
+  const config = buildImplRunConfig({
     issue: makeIssue({ id: "issue-abc", identifier: "AII-1", title: "Test issue", description: "Issue description" }),
     mapping,
     baseBranch: opts.baseBranch ?? mapping.defaultBranch,
     runnerCallbackUrl: opts.runnerCallbackUrl,
     retryPolicy: DEFAULT_RETRY_POLICY,
-  }));
+  });
+  return encodeRunConfig(opts.repoPromptFiles ? { ...config, repoPromptFiles: opts.repoPromptFiles } : config);
 }
 
 /** `gh` for a gap-fill run's PR with no unresolved review threads; every gap-fill run lists them. */
@@ -551,6 +552,53 @@ describe("runAutonomous", () => {
 
     expect(capturedPrompt).toContain("Custom prompt for AII-1: Test issue");
     expect(capturedPrompt).toContain("Pipeline-owned Git and PR handling");
+  });
+
+  it.skipIf(isWindows)("ignores the WORKFLOW.md prompt and model when the envelope sets repoPromptFiles: ignore, but keeps its hooks", async () => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", implEnvelope({ repoPromptFiles: "ignore" }));
+    writeFileSync(
+      join(workspaceDir, "WORKFLOW.md"),
+      "---\nmodel: workflow-model\nsetup: setup.sh\n---\nCustom prompt that must not run\n",
+    );
+    writeFileSync(join(workspaceDir, "setup.sh"), 'printf "" > setup-ran.marker\n');
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    let capturedPrompt: string | undefined;
+    let capturedModel: string | undefined;
+    let capturedHook: string | undefined;
+    const pipeline: PipelineDefinition = {
+      id: "test-repo-prompt-ignore",
+      steps: [
+        { id: "setup", type: "custom", moduleId: "setup",
+          inputs: (ctx) => ({ workspaceDir, scriptPath: ctx.data.hooks?.setup }),
+          skip: (ctx) => !ctx.data.hooks?.setup },
+        { id: "capture", type: "custom", moduleId: "capture" },
+      ],
+    };
+    const runner = new PipelineRunner()
+      .register("setup", setupStep)
+      .register("capture", { run: vi.fn(async (ctx) => {
+        capturedPrompt = ctx.data.implementationPrompt;
+        capturedModel = ctx.data.model;
+        capturedHook = ctx.data.hooks?.setup;
+        return {};
+      }) });
+
+    await runAutonomous({
+      workspaceDir,
+      pipeline,
+      runner,
+      reporter: new NoopStepReporter(),
+      llmExecutor: makeExecutor(),
+    });
+
+    expect(capturedHook).toBe("setup.sh");
+    expect(existsSync(join(workspaceDir, "setup-ran.marker"))).toBe(true);
+    expect(capturedModel).toBe(DEFAULT_MODEL);
+    expect(capturedPrompt).toContain("## New implementation");
+    expect(capturedPrompt).not.toContain("Custom prompt that must not run");
+    expect(logSpy.mock.calls.filter((args) => args.join(" ").includes("WORKFLOW.md"))).toHaveLength(1);
+    logSpy.mockRestore();
   });
 
   it("appends pipeline-owned git instructions to custom implementation prompts", async () => {
@@ -3281,6 +3329,66 @@ describe("runAutonomous", () => {
     expect(body.failureReason).toContain("the review is incomplete");
     expect(body.failureReason).not.toContain("did not approve");
     expect(body.failureReason).toContain("completed reviewer reports");
+    expect(body.failure).toEqual(reviewerFailure);
+  });
+
+  it("uses REVIEWER_TURNS_EXHAUSTED with the in-loop review's failure when the first review exhausts its turn cap", async () => {
+    // feedback-loop reports an ordinary non-transient review_error, but carries the
+    // classified record. The run-level classification must key on that record, not on the
+    // generic review_error termination reason, or the ticket reads "did not approve".
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const reviewerFailure = {
+      category: "invalid_output" as const,
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      stage: "feedback-loop/review-1",
+      attempt: 1,
+      retryable: false,
+      message: "Review LLM invocation used all of its permitted turns (37)",
+      evidence: { truncated: false },
+      reviewMaxTurns: 37,
+    };
+    const postPushReviewRun = vi.fn().mockRejectedValue(new Error("skipped step must not run"));
+    const { pipeline, runner } = makeStepsPipeline([
+      [
+        "feedback-loop",
+        {
+          run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs({
+            approved: false,
+            finalFeedback: "Review step failed and was skipped: Error: Review LLM invocation used all of its permitted turns (37)",
+            terminationReason: "review_error",
+            failure: reviewerFailure,
+          })),
+        },
+      ],
+      ["push", { run: vi.fn().mockResolvedValue(openedPr(11, { draft: true })) }],
+      ["post-push-review", { run: postPushReviewRun }],
+    ]);
+    pipeline.steps[2].skip = () => true;
+
+    const result = await runAutonomous({
+      workspaceDir,
+      pipeline,
+      runner,
+      reporter: new NoopStepReporter(),
+      llmExecutor: makeExecutor(),
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const body = resultBody(fake) as {
+      failureCode: string;
+      failureReason: string;
+      failure?: typeof reviewerFailure;
+    };
+    expect(postPushReviewRun).not.toHaveBeenCalled();
+    expect(body.failureCode).toBe("REVIEWER_TURNS_EXHAUSTED");
+    expect(body.failureReason).toContain("The first review (before the pull request) did not finish.");
+    expect(body.failureReason).toContain("permitted steps (37)");
+    expect(body.failureReason).not.toContain("The second review");
+    expect(body.failureReason).not.toContain("did not approve");
     expect(body.failure).toEqual(reviewerFailure);
   });
 

@@ -44,7 +44,7 @@ import { SWEEP_MACHINE_MAX_AGE_MS } from "./reaper.js";
 import { getFlySecretsMinVersion, getFlyProcessLevelSecrets } from "./runner-mode.js";
 import { resolveSessionImage } from "./repo-image.js";
 import { getMappings } from "./config.js";
-import { getRetryPolicy } from "./orchestrator-settings.js";
+import { getRetryPolicy, getRepoPromptFiles } from "./orchestrator-settings.js";
 import { buildImplRunConfig, encodeRunConfig, type RunConfigV1, type RunCredentialsV1 } from "./run-config.js";
 
 export type ImplementationSandbox =
@@ -161,6 +161,7 @@ export async function prepareImplementationLaunch(args: PrepareImplementationLau
           runnerImage,
           groupingParent: args.isGroupingParentDispatch(issue) || undefined,
           retryPolicy: getRetryPolicy(),
+          repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
         })
       : {
           issue_id: issue.id,
@@ -392,6 +393,7 @@ export async function launchImplementationFlySession(args: FlyImplementationSess
     runnerCallbackUrl,
     groupingParent: args.isGroupingParentDispatch(issue),
     retryPolicy: getRetryPolicy(),
+    repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
     ...managedRunConfigFields(protectedLaunch),
   });
 
@@ -501,6 +503,7 @@ export async function launchImplementationLocalSession(args: LaunchLocalImplemen
     runnerCallbackUrl,
     groupingParent: args.isGroupingParentDispatch(issue),
     retryPolicy: getRetryPolicy(),
+    repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
     ...managedRunConfigFields(protectedLaunch),
   });
 
