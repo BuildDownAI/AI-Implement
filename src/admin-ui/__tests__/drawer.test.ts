@@ -302,6 +302,57 @@ describe("job drawer failure evidence", () => {
     win.closeJobDrawer();
   });
 
+  it("shows an in-loop provider-unavailable review stop as in-loop review incomplete, not the second review", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "PROVIDER_UNAVAILABLE",
+      prUrl: null,
+      failure: {
+        category: "transient",
+        code: "PROVIDER_UNAVAILABLE",
+        stage: "review",
+        attempt: 1,
+        retryable: false,
+        message: "The AI service was not available",
+        evidence: { truncated: true },
+      },
+    };
+    const { win, doc } = mountDrawer(reviewJob, []);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("in-loop review incomplete");
+    expect(timeline).not.toContain("second review incomplete");
+    expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain("The AI service was not available during the review.");
+    win.closeJobDrawer();
+  });
+
+  it("shows a post-push provider-unavailable review stop as the second review", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "PROVIDER_UNAVAILABLE",
+      prUrl: "https://github.com/org/repo/pull/44",
+      failure: {
+        category: "transient",
+        code: "PROVIDER_UNAVAILABLE",
+        stage: "post-push-review",
+        attempt: 1,
+        retryable: false,
+        message: "The AI service was not available",
+        evidence: { truncated: true },
+      },
+    };
+    const { win, doc } = mountDrawer(reviewJob, []);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("second review incomplete");
+    expect(timeline).not.toContain("in-loop review incomplete");
+    win.closeJobDrawer();
+  });
+
   it("falls back to second review attention when a review_failed job has no failure or stage", async () => {
     const { win, doc } = mountDrawer({ ...BASE_JOB, status: "review_failed", failure: null }, []);
     await win.openJobDrawer(1);

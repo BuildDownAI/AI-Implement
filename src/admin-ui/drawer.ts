@@ -134,13 +134,18 @@ export const drawerScript = `
     return '<span class="badge ' + kind + '"><span class="dot"></span>' + window.esc(label) + '</span>';
   }
 
+  // The record's stage names which review stopped: post-push-review/<n> is the second
+  // review; the in-loop review's feedback-loop/review-<n> (turn limit) or "review"
+  // (a transient provider outage) is the first.
+  function isSecondReviewStage(stage) {
+    return stage === '' || stage.indexOf('post-push-review') !== -1;
+  }
+
   function reviewIncompleteCauseFromFailure(failure) {
     if (!failure || typeof failure.code !== 'string') return null;
     if (failure.code === 'REVIEWER_TURNS_EXHAUSTED') {
-      // The record's stage names which review stopped: post-push-review/<n> is the second
-      // review; the in-loop review's feedback-loop/review-<n> is the first.
       const stage = typeof failure.stage === 'string' ? failure.stage : '';
-      const secondReview = stage === '' || stage.includes('post-push-review');
+      const secondReview = isSecondReviewStage(stage);
       return {
         title: 'Review incomplete',
         detail: (secondReview
@@ -148,6 +153,7 @@ export const drawerScript = `
           : 'The first review (before the pull request)')
           + ' did not finish. A reviewer used all of its permitted steps.',
         cause: 'reviewer turn limit',
+        secondReview: secondReview,
         limit: failure.reviewMaxTurns,
         reviewer: reviewerNameFromFailure(failure),
         failureDetails: failure.message || null,
@@ -155,10 +161,12 @@ export const drawerScript = `
       };
     }
     if (failure.code === 'PROVIDER_UNAVAILABLE' && (!failure.stage || String(failure.stage).includes('review'))) {
+      const stage = typeof failure.stage === 'string' ? failure.stage : '';
       return {
         title: 'Review incomplete',
         detail: 'The AI service was not available during the review.',
         cause: 'AI service not available',
+        secondReview: isSecondReviewStage(stage),
         limit: failure.reviewMaxTurns,
         reviewer: reviewerNameFromFailure(failure),
         failureDetails: failure.message || null,
@@ -317,11 +325,12 @@ export const drawerScript = `
 
   function renderTimeline(job, steps) {
     const latestRunningStep = (Array.isArray(steps) ? steps : []).find(function (s) { return s.status === 'running'; });
-    // AII-2357: an in-loop review that exhausts its turns records failure stage
-    // feedback-loop/review-<n>. Only a post-push reviewer stop is the second review.
-    const failureStage = job && job.failure && typeof job.failure.stage === 'string' ? job.failure.stage : '';
-    const reviewDetail = reviewIncompleteInfo(job, steps)
-      ? (failureStage.indexOf('feedback-loop/review-') === 0 ? 'in-loop review incomplete' : 'second review incomplete')
+    // AII-2357: use the same review-stop classification as the failure alert so an
+    // in-loop stop (turn limit, or a transient provider outage at stage "review")
+    // never reads as the second review.
+    const incomplete = reviewIncompleteInfo(job, steps);
+    const reviewDetail = incomplete
+      ? (incomplete.secondReview ? 'second review incomplete' : 'in-loop review incomplete')
       : (job.status === 'review_failed' ? 'second review needs attention' : (latestRunningStep && latestRunningStep.stepId === 'post-push-review' ? 'second review running' : (job.prUrl ? 'PR opened: #' + window.esc(job.prUrl.split('/').pop() || '') : 'awaiting PR')));
     const phases = [
       { label: 'Queued', detail: 'queued in ticketing system' },
