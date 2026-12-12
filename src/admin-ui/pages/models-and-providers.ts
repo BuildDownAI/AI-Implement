@@ -170,7 +170,7 @@ export const modelsAndProvidersScript = `(function () {
       if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('Invalid model settings response');
       if (!current()) return;
       view.textContent = JSON.stringify(map, null, 2);
-      status.textContent = tool === 'get_model_settings' ? '' : 'Saved.';
+      status.textContent = tool === 'get_model_settings' ? '' : (args.entry === null ? 'Removed.' : 'Saved.');
     } catch (err) {
       if (current()) status.textContent = err.message;
     } finally {
@@ -183,17 +183,29 @@ export const modelsAndProvidersScript = `(function () {
     const controls = document.getElementById('mp-settings-controls');
     if (mpCanEdit() && !controls.firstChild) {
       controls.innerHTML = '<label for="mp-settings-model">Model id</label><input class="input" id="mp-settings-model">' +
-        '<label for="mp-settings-entry">Model entry (JSON)</label><textarea class="input" id="mp-settings-entry">{}</textarea>' +
+        '<label for="mp-settings-entry">Model entry (JSON)</label><textarea class="input" id="mp-settings-entry" placeholder="{ &quot;contextTokens&quot;: 1000000 }"></textarea>' +
         '<button class="btn btn-primary btn-sm" id="mp-settings-save">Save</button><button class="btn btn-sm" id="mp-settings-remove">Remove</button>';
       const mutate = function (remove) {
         if (!mpCanEdit()) return;
-        const model = document.getElementById('mp-settings-model').value;
+        const model = document.getElementById('mp-settings-model').value.trim();
         const status = document.getElementById('mp-settings-status');
-        if (!model.trim()) { status.textContent = 'Model id is required.'; return; }
+        if (!model) { status.textContent = 'Model id is required.'; return; }
         let entry = null;
         if (!remove) {
           try { entry = JSON.parse(document.getElementById('mp-settings-entry').value); }
           catch (_) { status.textContent = 'Entry must be valid JSON.'; return; }
+          if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+            status.textContent = 'Entry must be a JSON object.';
+            return;
+          }
+        } else {
+          let shown = null;
+          try { shown = JSON.parse(document.getElementById('mp-settings-view').textContent); } catch (_) {}
+          if (!shown || typeof shown !== 'object' || Array.isArray(shown) ||
+              !Object.prototype.hasOwnProperty.call(shown, model)) {
+            status.textContent = 'Model ' + model + ' is not in the map.';
+            return;
+          }
         }
         return mpSettingsRequest('set_model_settings', { backend: selector.value, model: model, entry: entry });
       };

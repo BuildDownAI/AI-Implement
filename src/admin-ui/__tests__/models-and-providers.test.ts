@@ -569,7 +569,7 @@ describe("Model settings card", () => {
       await h.change('github-actions');
       h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'vendor/exact-model';
       h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"body":{"temperature":0.2},"contextTokens":1000000}';
-      const map = { '<img src=x onerror="boom()">': { body: { text: '<script>boom()</script>' } } };
+      const map = { 'vendor/exact-model': { contextTokens: 1000000 }, '<img src=x onerror="boom()">': { body: { text: '<script>boom()</script>' } } };
       h.tool.mockResolvedValueOnce(answer(map));
       await h.click('save');
       expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'github-actions', model: 'vendor/exact-model', entry: { body: { temperature: 0.2 }, contextTokens: 1000000 } });
@@ -586,6 +586,16 @@ describe("Model settings card", () => {
     const h = await boot();
     try {
       h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      if (action === 'save') {
+        h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
+      } else {
+        // Seed the shown map so the removal names a model that is present.
+        h.tool.mockResolvedValueOnce(answer({ model: {} }));
+        await h.change('github-actions');
+      }
+      const success = action === 'remove' ? 'Removed.' : 'Saved.';
+      // The removal reply keeps the model present so the second iteration can remove it again.
+      const updated = action === 'remove' ? { model: {}, updated: {} } : { updated: {} };
       for (const failed of [false, true]) {
         let finish!: (value: unknown) => void;
         h.tool.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -599,14 +609,14 @@ describe("Model settings card", () => {
         expect(h.status()).toBe('Loading…');
         finish(failed
           ? { isError: true, content: [{ text: 'save failed' }] }
-          : answer({ updated: {} }));
+          : answer(updated));
         await mutation;
-        expect(JSON.parse(h.view()!)).toEqual({ updated: {} });
-        expect(h.status()).toBe(failed ? 'save failed' : 'Saved.');
+        expect(JSON.parse(h.view()!)).toEqual(updated);
+        expect(h.status()).toBe(failed ? 'save failed' : success);
         await h.poll();
         expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1);
-        expect(JSON.parse(h.view()!)).toEqual({ updated: {} });
-        expect(h.status()).toBe(failed ? 'save failed' : 'Saved.');
+        expect(JSON.parse(h.view()!)).toEqual(updated);
+        expect(h.status()).toBe(failed ? 'save failed' : success);
       }
       // An explicit Refresh can still reload the selected runner.
       h.tool.mockResolvedValueOnce(answer({ refreshed: {} }));
@@ -635,6 +645,69 @@ describe("Model settings card", () => {
     } finally { h.win.close(); }
   });
 
+  it('starts with an empty entry, shows its shape, and never saves an untouched field', async () => {
+    const h = await boot();
+    try {
+      const entry = h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!;
+      expect(entry.value).toBe('');
+      expect(entry.placeholder).toBe('{ "contextTokens": 1000000 }');
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'stored-model';
+      await h.click('save');
+      expect(h.status()).toBe('Entry must be valid JSON.');
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(0);
+    } finally { h.win.close(); }
+  });
+
+  it.each([null, [], 1, 'x'])('refuses a %j entry because Save needs a JSON object', async (value) => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'vendor/model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = JSON.stringify(value);
+      await h.click('save');
+      expect(h.status()).toBe('Entry must be a JSON object.');
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(0);
+    } finally { h.win.close(); }
+  });
+
+  it('trims the model id for Save and Remove', async () => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = ' vendor/model ';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
+      h.tool.mockResolvedValueOnce(answer({ 'vendor/model': { contextTokens: 1000 } }));
+      await h.click('save');
+      expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'fly-machines', model: 'vendor/model', entry: { contextTokens: 1000 } });
+      await h.click('remove');
+      expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'fly-machines', model: 'vendor/model', entry: null });
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(2);
+    } finally { h.win.close(); }
+  });
+
+  it('refuses to remove a model that the shown map lacks, as literal text', async () => {
+    const h = await boot();
+    try {
+      const model = '<img src=x onerror="boom()">';
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = model;
+      await h.click('remove');
+      expect(h.status()).toBe('Model ' + model + ' is not in the map.');
+      expect(h.doc.querySelector('#mp-settings-status img')).toBeNull();
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(0);
+    } finally { h.win.close(); }
+  });
+
+  it('reports Saved. after a save and Removed. after a removal', async () => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'vendor/model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{}';
+      h.tool.mockResolvedValueOnce(answer({ 'vendor/model': {} }));
+      await h.click('save');
+      expect(h.status()).toBe('Saved.');
+      await h.click('remove');
+      expect(h.status()).toBe('Removed.');
+    } finally { h.win.close(); }
+  });
+
   it.each([
     [answer({ status: 400, body: { error: 'invalid entry' } }), 'invalid entry'],
     [{ isError: true, content: [{ type: 'text', text: 'permission denied' }] }, 'permission denied'],
@@ -651,6 +724,7 @@ describe("Model settings card", () => {
       expect(h.api).toHaveBeenCalledWith('/api/agent-defaults');
       expect(h.api).toHaveBeenCalledWith('/api/mappings');
       h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
       await h.click('save');
       expect(h.status()).toBe(message);
     } finally { h.win.close(); }
@@ -660,6 +734,7 @@ describe("Model settings card", () => {
     const h = await boot();
     try {
       h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
       let finish!: (value: unknown) => void;
       h.tool.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
       const saving = h.click('save');
