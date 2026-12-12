@@ -551,3 +551,8 @@ AII-2322 experiment with Codex 0.159.2; records without an ordinal retain their
 file position. Repeated `response_id` values are counted once across files.
 Missing, unreadable, invalid, or oversized session data yields a null list
 without changing the call result; the default aggregate read limit is 64 MiB.
+
+The invocation-local model-settings meter exposes `settingsProblem()` alongside `refused()`.
+It carries the first refusal or last saved-model upstream error through failed stage results
+and errors to the configured planning failure reason. Recovery objects are enriched in place;
+profile holds remain intact. This diagnostic adds no persistence, logging, or configuration.

@@ -379,7 +379,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           result = await getCodex(profileId, stage, implementationFullAccess).invoke(call);
         }
         if (addBody && meter?.refused()) {
-          throw modelSettingsNotApplied(stage, "model settings could not be applied to this request");
+          throw modelSettingsNotApplied(stage, `model settings could not be applied to this request: ${meter.settingsProblem()}`);
         }
         if (meterAttempted) {
           calls = meter?.calls();
@@ -388,6 +388,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             costUsd: meter ? meteredCostUsd(calls!) : null,
           } };
         }
+        const settingsProblem = addBody ? meter?.settingsProblem() : null;
+        if ((result.failure || result.exitCode !== 0) && settingsProblem) result = { ...result, settingsProblem };
         const telemetry = result.telemetry;
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
@@ -408,7 +410,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           || isPossiblyLiveChild(err)
           || category === "checkpoint_uncertain" || category === "checkpoint_rejected";
         if (!recoveryRequired && addBody && meter?.refused()) {
-          err = modelSettingsNotApplied(stage, "model settings could not be applied to this request");
+          err = modelSettingsNotApplied(stage, `model settings could not be applied to this request: ${meter.settingsProblem()}`);
         }
         if (account && err instanceof ModelAuthClientError) {
           // Checkout errors have fixed, public categories, never credential-bearing messages.
@@ -419,6 +421,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           } satisfies FailureRecord });
         }
         if (err instanceof Error || (typeof err === "object" && err !== null)) {
+          const settingsProblem = addBody ? meter?.settingsProblem() : null;
+          if (settingsProblem) Object.assign(err, { settingsProblem });
           if (meterAttempted) {
             calls = meter?.calls();
             Object.assign(err, { telemetry: {

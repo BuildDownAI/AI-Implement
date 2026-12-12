@@ -49,6 +49,8 @@ export interface OpenRouterMeter {
   calls(): OpenRouterMeterCall[];
   /** Whether a request was refused because saved settings could not be applied. */
   refused(): boolean;
+  /** Fixed diagnostic for saved body settings, local to this invocation. */
+  settingsProblem(): string | null;
   /** Stops listening and ends open connections. */
   close(): Promise<void>;
 }
@@ -579,6 +581,8 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   const activeRequests = new Set<ClientRequest>();
   let closed = false;
   let refused = false;
+  let firstRefusal: string | null = null;
+  let lastUpstreamProblem: string | null = null;
 
   const logFailure = (): void => {
     if (closed) return;
@@ -590,6 +594,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     // Reserve the entry on arrival, before any body is buffered, so calls() keeps request order.
     calls.push(call);
     let forwarded = false;
+    let hasSavedBody = false;
     const dropIfUnforwarded = (): void => {
       if (forwarded) return;
       const index = calls.indexOf(call);
@@ -617,6 +622,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
 
         const responseHeaders = dropHopByHop(proxyRes.headers, "response");
         const status = proxyRes.statusCode ?? 502;
+        if (hasSavedBody && status >= 400 && status <= 999) lastUpstreamProblem = `upstream.${status}`;
         try {
           if (proxyRes.statusMessage) res.writeHead(status, proxyRes.statusMessage, responseHeaders);
           else res.writeHead(status, responseHeaders);
@@ -701,6 +707,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           if (!closed && !res.destroyed) logFailure();
           if (res.headersSent) res.destroy();
           else {
+            if (hasSavedBody) lastUpstreamProblem = "upstream.502";
             res.writeHead(502, { "content-type": "text/plain" });
             res.end("Bad gateway");
           }
@@ -733,8 +740,9 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         res.end(message);
       };
       // A buffered request that cannot take the saved settings is not forwarded at all.
-      const refuse = (): void => {
+      const refuse = (reason: string): void => {
         refused = true;
+        firstRefusal ??= `refused.${reason}`;
         buffering = false;
         chunks.length = 0;
         buffered = 0;
@@ -749,6 +757,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         buffered = 0;
         dropIfUnforwarded();
         logFailure();
+        if (hasSavedBody) lastUpstreamProblem = "upstream.502";
         respond(502, "text/plain", "Bad gateway");
         req.resume();
       };
@@ -765,7 +774,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       });
 
       if (Object.prototype.hasOwnProperty.call(req.headers, "content-encoding")) {
-        refuse();
+        refuse("content_encoding");
         return;
       }
 
@@ -773,7 +782,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         if (!buffering) return;
         try {
           if (buffered + chunk.length > MAX_JSON_COPY_BYTES) {
-            refuse();
+            refuse("too_large");
             return;
           }
           chunks.push(chunk);
@@ -797,12 +806,13 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           }
           const record = asRecord(parsed);
           if (!record) {
-            refuse();
+            refuse("not_json_object");
             return;
           }
           // An own key only: a name inherited from the map's prototype is not a listed model.
           const model = record.model;
           const entry = typeof model === "string" && hasOwn(addBody, model) ? asRecord(addBody[model]) : null;
+          hasSavedBody = entry !== null;
           const rewritten = entry !== null ? spliceAddedKeys(original, record, entry) : null;
           // Every buffered forward carries the exact length of the bytes it sends, changed or not,
           // because the meter dropped any transfer-encoding.
@@ -861,6 +871,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   return {
     baseUrl: `http://127.0.0.1:${address.port}/api/v1`,
     refused: () => refused,
+    settingsProblem: () => firstRefusal ?? lastUpstreamProblem,
     calls: () => calls.map((call) => ({ ...call })),
     close: () => {
       if (closing) return closing;

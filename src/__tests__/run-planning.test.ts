@@ -1,3 +1,4 @@
+import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -1152,6 +1153,31 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(posted[0].failureReason).toBe(`Configured planning failed (${expected})`);
       expect(legacy).not.toHaveBeenCalled();
     }
+  });
+
+  it.each([
+    { thrown: true, diagnostic: "refused.content_encoding", expected: "CODEX_RECOVERY_REQUIRED.child_not_terminated; settings.refused.content_encoding" },
+    { thrown: false, diagnostic: "upstream.400", expected: "provider_error; settings.upstream.400" },
+    { thrown: true, diagnostic: "secret header: value", expected: "CODEX_RECOVERY_REQUIRED.child_not_terminated" },
+    { thrown: false, diagnostic: "body={secret}", expected: "provider_error" },
+  ])("reports safe settings diagnostics (thrown=$thrown, diagnostic=$diagnostic)", async ({ thrown, diagnostic, expected }) => {
+    configure("codex");
+    const result = thrown
+      ? Object.assign(new CodexRecoveryRequiredError("child_not_terminated"), { settingsProblem: diagnostic })
+      : { stdout: "", exitCode: 1, tokensUsed: 0, settingsProblem: diagnostic, failure: { code: "provider_error" } } as LLMResult;
+    const codex = fakeCodex(false, result);
+    await runPlanning({ workspaceDir: ws, configured: { modelAuthClient: fakeClient(), createCodex: codex.createCodex }, fetchImpl: orchestrator.fetch });
+    expect(posted[0].failureReason).toBe(`Configured planning failed (${expected})`);
+  });
+
+  it("sanitizes a recovery reason independently of the settings diagnostic", async () => {
+    configure("codex");
+    const error = Object.assign(new CodexRecoveryRequiredError("child_not_terminated"), {
+      reason: "header: secret", settingsProblem: "upstream.429",
+    });
+    const codex = fakeCodex(false, error);
+    await runPlanning({ workspaceDir: ws, configured: { modelAuthClient: fakeClient(), createCodex: codex.createCodex }, fetchImpl: orchestrator.fetch });
+    expect(posted[0].failureReason).toBe("Configured planning failed (CODEX_RECOVERY_REQUIRED; settings.upstream.429)");
   });
 
   it("a possibly-live child holds the auth lifecycle instead of finishing it", async () => {

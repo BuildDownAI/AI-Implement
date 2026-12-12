@@ -91,7 +91,7 @@ afterEach(() => {
 });
 
 function fakeMeter(calls: OpenRouterMeterCall[] = []) {
-  return { refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
+  return { settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
 }
 const meteredSnapshot: ResolvedAgentSnapshotV1 = {
   ...snapshot,
@@ -764,7 +764,7 @@ describe("OpenRouter metered cost through attribution", () => {
       auth: openrouterAuth(),
       allowRepositoryWrites: true,
       startMeter: async () => ({
-        refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1",
+        settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1",
         calls: () => [{ generationId: "gen-a", costUsd: highPrecision }, { generationId: "gen-b", costUsd: highPrecision }],
         close: async () => {},
       }),
@@ -994,17 +994,27 @@ describe("static attribution validation", () => {
         { label: "uncertain checkpoint", error: Object.assign(new Error("uncertain"), { category: "checkpoint_uncertain" }) },
         { label: "rejected checkpoint", error: Object.assign(new Error("rejected"), { category: "checkpoint_rejected" }) },
       ])("preserves $label when the meter also refused a request", async ({ error }) => {
-        const meter = { ...fakeMeter(), refused: () => true };
-        const child = fakeExec(error);
-        const ex = createStageExecutor({
-          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI),
-          auth: fakeAuth(), createCodex: () => child, startMeter: async () => meter,
-          modelSettings: { [KIMI]: { body: BODY } },
-        });
-
-        await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toBe(error);
-        expect(child.invoke).toHaveBeenCalledOnce();
-        expect(meter.close).toHaveBeenCalledOnce();
+        const upstream = http.createServer((_req, res) => res.end("{}"));
+        await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+        const address = upstream.address() as import("node:net").AddressInfo;
+        try {
+          const child = { invoke: vi.fn(async (params: InvokeParams) => {
+            const response = await fetch(`${params.openrouterBaseUrl}/chat/completions`, { method: "POST", body: "[]" });
+            await response.text();
+            throw error;
+          }) };
+          const ex = createStageExecutor({
+            workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI),
+            auth: fakeAuth(), createCodex: () => child,
+            startMeter: options => startOpenRouterMeter({ ...options, upstream: `http://127.0.0.1:${address.port}` }),
+            modelSettings: { [KIMI]: { body: BODY } },
+          });
+          await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toBe(error);
+          expect(error).toHaveProperty("settingsProblem", "refused.not_json_object");
+          expect(child.invoke).toHaveBeenCalledOnce();
+        } finally {
+          await new Promise<void>(resolve => upstream.close(() => resolve()));
+        }
       });
 
       it.each([
@@ -1039,13 +1049,37 @@ describe("static attribution validation", () => {
             });
             await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toMatchObject({
               code: "MODEL_SETTINGS_NOT_APPLIED",
-              message: "model settings could not be applied to this request",
+              message: `model settings could not be applied to this request: refused.${_name === "encoded" ? "content_encoding" : _name === "oversized" ? "too_large" : "not_json_object"}`,
               failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false },
             });
             expect(upstreamHits).toBe(0);
           }
         } finally {
           await new Promise<void>((resolve, reject) => upstream.close(error => error ? reject(error) : resolve()));
+        }
+      });
+
+      it("carries an upstream 400 on a returned failure", async () => {
+        const upstream = http.createServer((_req, res) => { res.statusCode = 400; res.end("{}"); });
+        await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+        const address = upstream.address() as import("node:net").AddressInfo;
+        try {
+          const child = { invoke: async (params: InvokeParams) => {
+            const response = await fetch(`${params.openrouterBaseUrl}/chat/completions`, {
+              method: "POST", body: JSON.stringify({ model: KIMI }),
+            });
+            await response.text();
+            return { ...ok, exitCode: 1 };
+          } };
+          const ex = createStageExecutor({
+            workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI),
+            auth: fakeAuth(), createCodex: () => child,
+            startMeter: options => startOpenRouterMeter({ ...options, upstream: `http://127.0.0.1:${address.port}` }),
+            modelSettings: { [KIMI]: { body: BODY } },
+          });
+          expect(await ex.invoke({ ...base, agentStage: "implementation" })).toMatchObject({ exitCode: 1, settingsProblem: "upstream.400" });
+        } finally {
+          await new Promise<void>(resolve => upstream.close(() => resolve()));
         }
       });
 
@@ -1699,7 +1733,7 @@ describe("stage-owned OpenRouter meter", () => {
 
   it("points a Claude + OpenRouter call at the meter origin, bypasses the proxy and stores metered cost and ids", async () => {
     const meter = {
-      refused: () => false, baseUrl: "http://127.0.0.1:4010/api/v1",
+      settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:4010/api/v1",
       calls: vi.fn(() => [{ generationId: "gen-claude", costUsd: "0.0004" }, { generationId: "gen-claude-2", costUsd: "0.0006" }]),
       close: vi.fn(async () => {}),
     };
