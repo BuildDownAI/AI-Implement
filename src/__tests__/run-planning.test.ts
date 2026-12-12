@@ -1004,7 +1004,8 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
         expect(argv).toEqual([]);
         expect(codex.created).toEqual(["p-plan"]);
         expect(codex.calls).toHaveLength(1);
-        expect(codex.calls[0]).toMatchObject({ agentStage: "planning", stage: "plan", callKind: "plan", model: "gpt-plan", invocationTimeoutMs: 4321 });
+        expect(codex.calls[0].callKind).toBe("plan");
+        expect(codex.calls[0]).toMatchObject({ agentStage: "planning", stage: "plan", model: "gpt-plan", invocationTimeoutMs: 4321 });
         expect(codex.calls[0].prompt).toBe("Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX");
       } else {
         expect(codex.created).toEqual([]);
