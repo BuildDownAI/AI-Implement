@@ -3135,8 +3135,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(24);
-    expect(docs).toContain("twenty-four declared write handlers");
+    expect(writes).toBe(25);
+    expect(docs).toContain("twenty-five declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
@@ -3621,5 +3621,37 @@ describe("set_builddown_access", () => {
       expect(block).toContain('operation: "write"');
       expect(block).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
     } finally { audit.mockRestore(); }
+  });
+});
+
+describe("model settings tools", () => {
+  it("reads for users, replaces for admins, refuses user writes and returns JSON 400 envelopes", async () => {
+    const { getModelSettingsTool, setModelSettingsTool } = await import("../restate/tools.js");
+    const settings = { model: { contextTokens: 123 } };
+    const get = vi.fn().mockResolvedValue(settings);
+    const set = vi.fn().mockResolvedValue(settings);
+    const objectClient = vi.fn().mockReturnValue({ get, set });
+    const ctx = { ...fakeContext("get_model_settings"), objectClient } as unknown as restate.Context;
+    const result = await getModelSettingsTool(ctx, { caller: HUMAN_USER, args: {} });
+    expect(result).toEqual({ content: [{ type: "text", text: JSON.stringify(settings, null, 2) }] });
+    expect(objectClient).toHaveBeenCalledWith(expect.objectContaining({ name: "ModelSettings" }), "orchestrator");
+    expect((await setModelSettingsTool(ctx, { caller: HUMAN_USER, args: { settings } })).isError).toBe(true);
+    expect(set).not.toHaveBeenCalled();
+    expect(await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { settings } })).toEqual(result);
+    expect(set).toHaveBeenCalledWith(settings);
+    set.mockRejectedValue(new restate.TerminalError('Invalid entry "model".', { errorCode: 400 }));
+    const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { settings } });
+    expect(JSON.parse(bad.content[0].text)).toEqual({ status: 400, body: { error: 'Invalid entry "model".' } });
+  });
+  it("declares read/write roles and retry behavior", () => {
+    const source = readFileSync("src/restate/tools.ts", "utf8");
+    const read = source.split("export const getModelSettingsTool = tool(")[1].split("\n  async (")[0];
+    const write = source.split("export const setModelSettingsTool = tool(")[1].split("\n  async (")[0];
+    expect(read).toContain('role: "user"');
+    expect(read).toContain('operation: "read"');
+    expect(read).not.toContain("retryPolicy");
+    expect(write).toContain('role: "admin"');
+    expect(write).toContain('operation: "write"');
+    expect(write).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
   });
 });

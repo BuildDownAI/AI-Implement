@@ -502,3 +502,130 @@ describe("Import orchestrator credential", () => {
     } finally { win.close(); }
   });
 });
+
+describe("Model settings", () => {
+  const good = (map: unknown) => ({ content: [{ text: JSON.stringify(map) }] });
+  const stored = { 'model/<img src=x>': { body: { temperature: 0.2 }, contextTokens: 100000 } };
+  async function fixture(admin = true, initial: unknown = good(stored), initialStatus = 200) {
+    const win = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" }).window;
+    win.isAdmin = () => admin;
+    win.esc = win.escAttr = (value: unknown) => String(value ?? "");
+    win.setInterval = (() => 0) as typeof win.setInterval;
+    let activate = () => {};
+    win.registerPage = (_route: string, fn: () => void) => { activate = fn; };
+    let reply = initial;
+    let status = initialStatus;
+    const api = vi.fn(async (path: string, _options?: { method?: string; body?: string }) => ({
+      ok: path.startsWith('/api/tools/') ? status === 200 : true,
+      status: path.startsWith('/api/tools/') ? status : 200,
+      json: async () => path.startsWith('/api/tools/') ? reply : path === '/api/model-accounts' ? { accounts: [] }
+        : path === '/api/agent-defaults' ? { mode: 'legacy', stages: {} } : {},
+    }));
+    win.api = api;
+    win.eval(modelsAndProvidersScript);
+    activate();
+    const editor = win.document.querySelector<HTMLTextAreaElement>('#mp-settings')!;
+    const line = win.document.getElementById('mp-settings-status')!;
+    await vi.waitFor(() => expect(line.textContent).not.toBe('Loading…'));
+    await win.loadModelsAndProviders();
+    return { win, api, editor, line, activate,
+      respond: (body: unknown, code = 200) => { reply = body; status = code; },
+      save: () => win.eval('mpSaveSettings()') as Promise<void>,
+      retry: () => win.eval("document.getElementById('mp-settings-retry').onclick()") as Promise<void>,
+    };
+  }
+
+  it('loads once on activation, renders help, and preserves drafts across refresh and reactivation', async () => {
+    const f = await fixture();
+    try {
+      expect(f.api).toHaveBeenCalledWith('/api/tools/get_model_settings', { method: 'POST', body: JSON.stringify({ args: {} }) });
+      expect(f.editor.value).toBe(JSON.stringify(stored, null, 2));
+      expect(f.win.document.querySelector('#mp-settings-save')?.textContent).toBe('Save');
+      expect(f.win.document.querySelector('#mp-settings-card')?.textContent).toContain('exact model id; body holds request body parameters that the runner adds when the request does not have them; contextTokens is the context size for Claude Code');
+      expect(f.win.document.querySelector('#mp-settings-card img')).toBeNull();
+      f.editor.value = 'draft';
+      await f.win.loadModelsAndProviders();
+      f.activate();
+      await f.win.loadModelsAndProviders();
+      expect(f.api.mock.calls.filter(([path]) => path === '/api/tools/get_model_settings')).toHaveLength(1);
+      expect(f.editor.value).toBe('draft');
+    } finally { f.win.close(); }
+  });
+
+  it('blocks Save after a failed first load, preserves text, and enables Save after Retry', async () => {
+    const f = await fixture(true, { error: 'unavailable' }, 503);
+    try {
+      f.editor.value = 'draft';
+      expect(f.line.textContent).toContain('unavailable');
+      expect(f.win.document.querySelector<HTMLButtonElement>('#mp-settings-save')!.disabled).toBe(true);
+      expect(f.win.document.querySelector<HTMLButtonElement>('#mp-settings-retry')!.hidden).toBe(false);
+      await f.save();
+      expect(f.api.mock.calls.some(([path]) => path.includes('set_model_settings'))).toBe(false);
+      f.respond({ error: 'still unavailable' }, 503);
+      await f.retry();
+      expect(f.editor.value).toBe('draft');
+      f.respond(good(stored));
+      await f.retry();
+      expect(f.editor.value).toBe(JSON.stringify(stored, null, 2));
+      expect(f.win.document.querySelector<HTMLButtonElement>('#mp-settings-save')!.disabled).toBe(false);
+      await f.save();
+      expect(f.api.mock.calls.some(([path]) => path.includes('set_model_settings'))).toBe(true);
+    } finally { f.win.close(); }
+  });
+
+  it('rejects invalid JSON locally and displays the stored answer after a valid Save', async () => {
+    const f = await fixture();
+    try {
+      f.editor.value = '{broken';
+      await f.save();
+      expect(f.line.textContent).toContain('SyntaxError');
+      expect(f.editor.value).toBe('{broken');
+      expect(f.api.mock.calls.some(([path]) => path.includes('set_model_settings'))).toBe(false);
+      f.editor.value = '{"model":{}}';
+      f.respond(good(stored));
+      await f.save();
+      expect(f.api).toHaveBeenCalledWith('/api/tools/set_model_settings', { method: 'POST', body: JSON.stringify({ args: { settings: { model: {} } } }) });
+      expect(f.editor.value).toBe(JSON.stringify(stored, null, 2));
+      expect(f.line.textContent).toBe('Saved');
+    } finally { f.win.close(); }
+  });
+
+  const failures = [
+    ['validation', good({ status: 400, body: { error: 'invalid setting' } }), 200, 'invalid setting'],
+    ['role', { isError: true, content: [{ text: 'admin required' }] }, 200, 'admin required'],
+    ['unavailable', { error: 'service unavailable' }, 503, 'service unavailable'],
+    ['conflict', { error: 'conflict' }, 409, 'conflict'],
+    ['malformed', { content: [{ text: 'broken JSON' }] }, 200, 'broken JSON'],
+    ['missing', {}, 200, 'request failed'],
+    ['non-text', { content: [{ text: ['{}'] }] }, 200, '{}'],
+    ['null', good(null), 200, 'null'],
+    ['array', good([]), 200, '[]'],
+    ['other HTTP success', good({}), 201, '{}'],
+    ['isError with object', { ...good({}), isError: true }, 200, '{}'],
+  ] as const;
+  describe.each(['load', 'save'] as const)('%s failures', (operation) => {
+    it.each(failures)('preserves drafts for %s', async (_name, reply, status, error) => {
+      const f = await fixture();
+      try {
+        const draft = '{"draft":{}}';
+        f.editor.value = draft;
+        f.respond(reply, status);
+        if (operation === 'save') await f.save();
+        else await f.retry();
+        expect(f.editor.value).toBe(draft);
+        expect(f.line.textContent).toContain(error);
+      } finally { f.win.close(); }
+    });
+  });
+
+  it('shows a read-only editor and no Save for non-admins, guarding direct invocation', async () => {
+    const f = await fixture(false);
+    try {
+      expect(f.editor.readOnly).toBe(true);
+      expect(f.editor.value).toBe(JSON.stringify(stored, null, 2));
+      expect(f.win.document.querySelector('#mp-settings-save')).toBeNull();
+      await f.save();
+      expect(f.api.mock.calls.some(([path]) => path.includes('set_model_settings'))).toBe(false);
+    } finally { f.win.close(); }
+  });
+});

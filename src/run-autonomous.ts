@@ -55,6 +55,7 @@ import { EXECUTION_POLICY_ENV, MODEL_AUTH_BACKENDS, MODEL_AUTH_ENV, type ModelAu
 import { STAGE_NAMES } from "./agent-config.js";
 import { ACCOUNT_FALLBACK_CODES, AgentRecoveryRequiredError, createLegacyRecordingExecutor, createStageExecutor, type StageExecutorOptions } from "./pipeline/stage-executor.js";
 import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
+import { DEFAULT_MODEL_SETTINGS, type ModelSettings } from "./model-settings.js";
 import type { ReviewFixMetadataV1, ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
 import { ActivityReporter, type ActivityDetailValue } from "./pipeline/activity-reporter.js";
 import { DEFAULT_RETRY_POLICY, normalizeRetryPolicy, type RetryPolicy } from "./pipeline/retry-backoff.js";
@@ -866,6 +867,8 @@ export { MODEL_AUTH_ENV };
 export interface ConfiguredRunOptions {
   modelFallbacks?: StageExecutorOptions["fallbackModels"];
   accountFallbacks?: StageExecutorOptions["accountFallbacks"];
+  /** Per-model saved body parameters and context sizes. Defaults to `DEFAULT_MODEL_SETTINGS`. */
+  modelSettings?: ModelSettings;
   /** Local runs: the resolved snapshot. Managed runs read it from the envelope. */
   agentConfig?: ResolvedAgentSnapshotV1;
   /** Local runs: protected credential source. */
@@ -1128,12 +1131,15 @@ export async function prepareConfiguredRun(input: {
       onDiagnostic: (d) => console.log(`[model-auth] ${JSON.stringify(d)}`),
     });
   }
-  const modelFallbacks = options.modelFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).modelFallbacks
-    : undefined);
-  const accountFallbacks = options.accountFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).accountFallbacks : undefined);
-  return buildConfiguredRun(snapshot, client, { ...options, modelFallbacks, accountFallbacks }, syntheticProvider, implementationFullAccess);
+  const decoded = env.AI_IMPLEMENT_RUN_CONFIG ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG) : undefined;
+  const modelFallbacks = options.modelFallbacks ?? decoded?.modelFallbacks;
+  const accountFallbacks = options.accountFallbacks ?? decoded?.accountFallbacks;
+  // A local run, the dev harness and a runner started by an older orchestrator carry no settings:
+  // they keep the three default models' context sizes.
+  const modelSettings = options.modelSettings ?? decoded?.modelSettings ?? DEFAULT_MODEL_SETTINGS;
+  return buildConfiguredRun(
+    snapshot, client, { ...options, modelFallbacks, accountFallbacks, modelSettings }, syntheticProvider, implementationFullAccess,
+  );
 }
 
 function buildConfiguredRun(
@@ -1192,6 +1198,7 @@ function buildConfiguredRun(
         openrouterSessionId,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
+        modelSettings: options.modelSettings,
         auth,
         logLevel: args.logLevel,
         activityReporting: args.activityReporting,

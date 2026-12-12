@@ -1,4 +1,5 @@
 import type { ModelPriceRates } from "./model-price-estimate.js";
+import { checkModelSettings, type ModelSettings } from "./model-settings.js";
 import type { ReferenceRepo } from "./reference-repos.js";
 import { DEFAULT_RETRY_POLICY, type RetryPolicy } from "./pipeline/retry-backoff.js";
 import type { RepoMapping, ReviewerSelection } from "./config.js";
@@ -140,6 +141,10 @@ export function copyAccountFallbacks(value: unknown): AccountFallbacks | undefin
 export interface RunConfigV1 {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  /** Saved request parameters and context sizes keyed by exact model id (AII-2337). Absent uses runner defaults.
+   *  An explicit empty map clears all overrides; a present-but-invalid map fails encode/decode rather than
+   *  being dropped, since a run must not start with settings the runner cannot read. */
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
   v: 1;
   issue: { id: string; identifier: string; title: string; description: string };
@@ -566,6 +571,7 @@ export function runConfigFromTaskDocument(params: TaskDocumentParams, issueId: s
 export interface ImplRunConfigInput {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
   issue: { id: string; identifier: string; title: string; description?: string | null; profiles?: string[]; assigneeName?: string };
   mapping: RepoMapping;
@@ -590,6 +596,7 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
   return buildRunConfig({
     modelPrices: input.modelPrices,
     modelFallbacks: input.modelFallbacks,
+    modelSettings: input.modelSettings,
     accountFallbacks: input.accountFallbacks,
     runnerPhase: "implementation",
     issue,
@@ -606,6 +613,8 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
 export interface RunConfigBuildInput {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  /** Passed through unchecked by the builders; `pickKnownKeys` validates it on encode/decode. */
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
   runnerPhase: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
   issue: { id: string; identifier: string; title: string; description?: string | null; profiles?: string[]; assigneeName?: string };
@@ -643,6 +652,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
   return {
     ...(modelPrices ? { modelPrices } : {}),
     ...(modelFallbacks ? { modelFallbacks } : {}),
+    ...(input.modelSettings !== undefined ? { modelSettings: input.modelSettings } : {}),
     ...(accountFallbacks ? { accountFallbacks } : {}),
     v: 1,
     issue: {
@@ -765,6 +775,12 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (prices) out.modelPrices = prices;
   const fallbacks = copyModelFallbacks(cfg.modelFallbacks);
   if (fallbacks) out.modelFallbacks = fallbacks;
+  if (cfg.modelSettings !== undefined) {
+    // Fail closed: a run must never start with settings the runner cannot read.
+    const checked = checkModelSettings(cfg.modelSettings);
+    if (!checked.ok) throw new Error(`invalid run_config.modelSettings: ${checked.error}`);
+    out.modelSettings = checked.value;
+  }
   const accounts = copyAccountFallbacks(cfg.accountFallbacks);
   if (accounts) out.accountFallbacks = accounts;
   if (prNumber !== undefined) out.prNumber = prNumber;

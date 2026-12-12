@@ -67,6 +67,7 @@ import { runKgRefreshPreflight, MIN_FREE_BYTES, type KgRefreshStage, type KgRefr
 import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
+import { ModelSettingsObject } from "./model-settings.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -1701,6 +1702,37 @@ export const setRunProfileTool = tool(
   },
 );
 
+export const getModelSettingsTool = tool(
+  {
+    description: "Read the saved per-model settings map, or its default before the first save.",
+    input: z.object({}),
+    role: "user",
+    operation: "read",
+  },
+  async (ctx): Promise<ToolResponse> => ({
+    content: [{ type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, "orchestrator").get(), null, 2) }],
+  }),
+);
+
+export const setModelSettingsTool = tool(
+  {
+    description: "Replace the whole per-model settings map; an empty map clears all settings.",
+    input: z.object({ settings: z.unknown() }),
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    try {
+      return reply(await ctx.objectClient(ModelSettingsObject, "orchestrator").set(input.args.settings));
+    } catch (err) {
+      if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
+      throw err;
+    }
+  },
+);
+
 export const SET_RUNNER_BACKEND_DESCRIPTION =
   "Set a runner backend's deployment-wide settings (admin role): backend (fly-machines, github-actions) and patch. fly-machines takes app and region (a string or null); github-actions takes no fields. Given fields merge into the stored state; an unknown backend or field is refused with 400. No secret is accepted. Returns the stored state.";
 
@@ -2454,6 +2486,8 @@ export const orchestratorTools = restate.service({
     set_runner_mode: setRunnerModeTool,
     set_fly_machine_profile: setFlyMachineProfileTool,
     set_run_profile: setRunProfileTool,
+    get_model_settings: getModelSettingsTool,
+    set_model_settings: setModelSettingsTool,
     set_runner_backend: setRunnerBackendTool,
     get_runner_backend: getRunnerBackendTool,
     set_pipeline_schedule: setPipelineScheduleTool,

@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import type { ClientRequest, IncomingHttpHeaders, OutgoingHttpHeaders } from "node:http";
+import type { ClientRequest, IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
@@ -8,9 +8,12 @@ import zlib from "node:zlib";
 /**
  * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body byte
  * for byte to the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the
- * caller sent none, and reads cost and the generation id from a transient copy of the reply, using
- * rules that do not depend on the API form. The account key travels in `Authorization`; no header
- * value, request body or reply body is ever logged or retained after parsing.
+ * caller sent none. When a model map is configured, a POST to a messages, chat-completions or
+ * responses endpoint whose JSON object body names a listed model gets each missing top-level key of
+ * that entry spliced in before the body's final brace, every other byte unchanged. It reads cost and
+ * the generation id from a transient copy of the reply, using rules that do not depend on the API
+ * form. The account key travels in `Authorization`; no header value, request body or reply body is
+ * ever logged or retained after parsing.
  */
 
 export interface OpenRouterMeterCall {
@@ -20,7 +23,7 @@ export interface OpenRouterMeterCall {
 
 export interface StartOpenRouterMeterOptions {
   /**
-   * Test-only origin override for the fixed OpenRouter destination. Only the origin is used; the
+   * Provider origin override (defaults to OpenRouter). Only the origin is used; the
    * meter always forwards the request target it received, and never derives this from Host.
    */
   upstream?: string;
@@ -29,13 +32,23 @@ export interface StartOpenRouterMeterOptions {
    * invalid value is ignored so it can never turn successful calls into forwarding failures.
    */
   sessionId?: string;
+  /**
+   * Model id to top-level body keys. The meter adds each key that a request for that model does not
+   * have. A key the request already has, with any value, is left as it is.
+   */
+  addBody?: Record<string, Record<string, unknown>>;
 }
 
 export interface OpenRouterMeter {
   /** `http://127.0.0.1:<port>/api/v1`: the port is chosen by the OS. */
   baseUrl: string;
-  /** One entry per forwarded call, in request order. */
+  /**
+   * One entry per forwarded call, in the order the requests arrived. A request that is refused or
+   * that closes before its forward starts is removed, so it leaves no entry.
+   */
   calls(): OpenRouterMeterCall[];
+  /** Whether a request was refused because saved settings could not be applied. */
+  refused(): boolean;
   /** Stops listening and ends open connections. */
   close(): Promise<void>;
 }
@@ -44,6 +57,9 @@ const DEFAULT_UPSTREAM = "https://openrouter.ai/api/v1";
 const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
 /** Cap the transient JSON copy so a large reply cannot pin memory; forwarding is unaffected. */
 const MAX_JSON_COPY_BYTES = 16 * 1024 * 1024;
+/** Returned instead of forwarding a model-path request whose body cannot take the saved settings. */
+const REFUSAL_BODY =
+  `{"error":{"type":"invalid_request_error","message":"model settings could not be applied to this request"}}`;
 
 const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
 const SESSION_ID_MAX_LENGTH = 256;
@@ -145,6 +161,58 @@ function requestTarget(rawUrl: string | undefined): string {
   } catch {
     return "/";
   }
+}
+
+/** The request target's pathname with any query string removed; that is what a model path matches. */
+function requestPathname(rawUrl: string | undefined): string {
+  const target = requestTarget(rawUrl);
+  const query = target.indexOf("?");
+  return query === -1 ? target : target.slice(0, query);
+}
+
+/** The API forms whose request body carries a model id and accepts per-model parameters. */
+const MODEL_PATH_SUFFIXES = ["/messages", "/chat/completions", "/responses"] as const;
+
+function isModelPath(pathname: string): boolean {
+  return MODEL_PATH_SUFFIXES.some((suffix) => pathname.endsWith(suffix));
+}
+
+/** The four whitespace bytes JSON permits between tokens. */
+const isJsonWhitespace = (byte: number): boolean =>
+  byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
+
+/**
+ * Splices each own key of `entry` that the parsed body does not already have into the original body
+ * bytes, immediately before the final `}`. Values are serialized, but no earlier byte is touched, so
+ * a value JSON cannot round-trip keeps its exact text. Returns null when nothing is missing.
+ * Exported so the comma-free empty-object case, unreachable through a `model`-keyed lookup, can be
+ * tested directly.
+ */
+export function spliceAddedKeys(
+  body: Buffer,
+  parsed: Record<string, unknown>,
+  entry: Record<string, unknown>,
+): Buffer | null {
+  const additions: string[] = [];
+  for (const key of Object.keys(entry)) {
+    if (hasOwn(parsed, key)) continue;
+    const serialized = JSON.stringify(entry[key]);
+    // A value JSON cannot represent is skipped rather than emitting an invalid property.
+    if (serialized === undefined) continue;
+    additions.push(`${JSON.stringify(key)}:${serialized}`);
+  }
+  if (additions.length === 0) return null;
+
+  // The last non-whitespace byte of a parsed object body is its closing brace.
+  let close = body.length - 1;
+  while (close >= 0 && isJsonWhitespace(body[close])) close--;
+  if (close < 0 || body[close] !== 0x7d) return null;
+  const separator = Object.keys(parsed).length > 0 ? "," : "";
+  return Buffer.concat([
+    body.subarray(0, close),
+    Buffer.from(separator + additions.join(","), "utf8"),
+    body.subarray(close),
+  ]);
 }
 
 function plainDecimalText(value: string): string | null {
@@ -498,6 +566,8 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   }
   // Validate once before Node constructs upstream headers: a rejected value is simply not forwarded.
   const sessionId = options.sessionId !== undefined && validSessionId(options.sessionId) ? options.sessionId : null;
+  // A missing map, or one whose only names are inherited, rewrites and buffers nothing.
+  const addBody = options.addBody !== undefined && Object.keys(options.addBody).length > 0 ? options.addBody : null;
   const transport = upstream.protocol === "https:" ? https : http;
   // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
   // This is separate from the model child's loopback NO_PROXY exemption.
@@ -508,6 +578,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   const sockets = new Set<Socket>();
   const activeRequests = new Set<ClientRequest>();
   let closed = false;
+  let refused = false;
 
   const logFailure = (): void => {
     if (closed) return;
@@ -515,114 +586,242 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   };
 
   const server = http.createServer((req, res) => {
+    const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
+    // Reserve the entry on arrival, before any body is buffered, so calls() keeps request order.
+    calls.push(call);
+    let forwarded = false;
+    const dropIfUnforwarded = (): void => {
+      if (forwarded) return;
+      const index = calls.indexOf(call);
+      if (index !== -1) calls.splice(index, 1);
+    };
+    // A request that closes before its forward starts never happened.
+    req.once("close", dropIfUnforwarded);
     try {
-      const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
       const headers = dropHopByHop(req.headers, "request");
       if (sessionId !== null && !Object.prototype.hasOwnProperty.call(req.headers, "x-session-id")) {
         headers["x-session-id"] = sessionId;
       }
-      const proxyReq = transport.request(
-        {
-          protocol: upstream.protocol,
-          hostname: upstream.hostname,
-          port: upstream.port || (upstream.protocol === "https:" ? 443 : 80),
-          method: req.method ?? "GET",
-          path: requestTarget(req.url),
-          headers,
-          agent,
-        },
-        (proxyRes) => {
-          let clientGone = false;
-          proxyRes.on("error", () => {
-            if (!clientGone) logFailure();
-            if (!res.destroyed) res.destroy();
-          });
+      const target = requestTarget(req.url);
 
-          // OpenRouter carries the call id on this header for every API form. A body id found by
-          // the existing rules wins because both readers overwrite this value when they find one.
-          if (call.generationId === null) call.generationId = headerGenerationId(proxyRes.headers["x-generation-id"]);
+      const onUpstreamResponse = (proxyRes: IncomingMessage): void => {
+        let clientGone = false;
+        proxyRes.on("error", () => {
+          if (!clientGone) logFailure();
+          if (!res.destroyed) res.destroy();
+        });
 
-          const responseHeaders = dropHopByHop(proxyRes.headers, "response");
-          const status = proxyRes.statusCode ?? 502;
+        // OpenRouter carries the call id on this header for every API form. A body id found by
+        // the existing rules wins because both readers overwrite this value when they find one.
+        if (call.generationId === null) call.generationId = headerGenerationId(proxyRes.headers["x-generation-id"]);
+
+        const responseHeaders = dropHopByHop(proxyRes.headers, "response");
+        const status = proxyRes.statusCode ?? 502;
+        try {
+          if (proxyRes.statusMessage) res.writeHead(status, proxyRes.statusMessage, responseHeaders);
+          else res.writeHead(status, responseHeaders);
+          res.flushHeaders();
+        } catch {
+          clientGone = true;
+          proxyRes.destroy();
+          return;
+        }
+
+        const observer = observationFor(
+          headerText(proxyRes.headers["content-type"]).toLowerCase(),
+          headerText(proxyRes.headers["content-encoding"]).trim().toLowerCase(),
+          call,
+          logFailure,
+        );
+        let observerDone = false;
+        const finishObserver = (): Promise<void> => {
+          if (observerDone) return Promise.resolve();
+          observerDone = true;
           try {
-            if (proxyRes.statusMessage) res.writeHead(status, proxyRes.statusMessage, responseHeaders);
-            else res.writeHead(status, responseHeaders);
-            res.flushHeaders();
+            return Promise.resolve(observer?.end()).catch(() => logFailure());
           } catch {
-            clientGone = true;
+            logFailure();
+            return Promise.resolve();
+          }
+        };
+        proxyRes.on("data", (chunk: Buffer) => {
+          let writable = true;
+          try {
+            writable = res.write(chunk);
+          } catch {
             proxyRes.destroy();
             return;
           }
+          try {
+            observer?.push(chunk);
+          } catch {
+            logFailure();
+          }
+          if (!writable) {
+            proxyRes.pause();
+            res.once("drain", () => proxyRes.resume());
+          }
+        });
+        proxyRes.on("end", () => {
+          void finishObserver().finally(() => {
+            try {
+              res.end();
+            } catch {
+              // The client is gone; the upstream copy has still ended.
+            }
+          });
+        });
+        res.on("close", () => {
+          clientGone = true;
+          if (!proxyRes.destroyed) proxyRes.destroy();
+        });
+        res.on("error", () => {
+          clientGone = true;
+          if (!proxyRes.destroyed) proxyRes.destroy();
+        });
+      };
 
-          const observer = observationFor(
-            headerText(proxyRes.headers["content-type"]).toLowerCase(),
-            headerText(proxyRes.headers["content-encoding"]).trim().toLowerCase(),
-            call,
-            logFailure,
-          );
-          let observerDone = false;
-          const finishObserver = (): Promise<void> => {
-            if (observerDone) return Promise.resolve();
-            observerDone = true;
-            try {
-              return Promise.resolve(observer?.end()).catch(() => logFailure());
-            } catch {
-              logFailure();
-              return Promise.resolve();
-            }
-          };
-          proxyRes.on("data", (chunk: Buffer) => {
-            let writable = true;
-            try {
-              writable = res.write(chunk);
-            } catch {
-              proxyRes.destroy();
-              return;
-            }
-            try {
-              observer?.push(chunk);
-            } catch {
-              logFailure();
-            }
-            if (!writable) {
-              proxyRes.pause();
-              res.once("drain", () => proxyRes.resume());
-            }
-          });
-          proxyRes.on("end", () => {
-            void finishObserver().finally(() => {
-              try {
-                res.end();
-              } catch {
-                // The client is gone; the upstream copy has still ended.
-              }
-            });
-          });
-          res.on("close", () => {
-            clientGone = true;
-            if (!proxyRes.destroyed) proxyRes.destroy();
-          });
-          res.on("error", () => {
-            clientGone = true;
-            if (!proxyRes.destroyed) proxyRes.destroy();
-          });
-        },
-      );
-      calls.push(call);
-      activeRequests.add(proxyReq);
-      proxyReq.on("close", () => activeRequests.delete(proxyReq));
-      proxyReq.on("error", () => {
-        if (!closed && !res.destroyed) logFailure();
-        if (res.headersSent) res.destroy();
-        else {
-          res.writeHead(502, { "content-type": "text/plain" });
-          res.end("Bad gateway");
+      const startUpstream = (outgoing: OutgoingHttpHeaders): ClientRequest => {
+        const proxyReq = transport.request(
+          {
+            protocol: upstream.protocol,
+            hostname: upstream.hostname,
+            port: upstream.port || (upstream.protocol === "https:" ? 443 : 80),
+            method: req.method ?? "GET",
+            path: target,
+            headers: outgoing,
+            agent,
+          },
+          onUpstreamResponse,
+        );
+        forwarded = true;
+        activeRequests.add(proxyReq);
+        proxyReq.on("close", () => activeRequests.delete(proxyReq));
+        proxyReq.on("error", () => {
+          if (!closed && !res.destroyed) logFailure();
+          if (res.headersSent) res.destroy();
+          else {
+            res.writeHead(502, { "content-type": "text/plain" });
+            res.end("Bad gateway");
+          }
+        });
+        return proxyReq;
+      };
+
+      const method = req.method ?? "GET";
+      // addBody applies only to a POST whose pathname, without its query, is a model path.
+      // Everything else streams through untouched, exactly as it arrived.
+      if (addBody === null || method !== "POST" || !isModelPath(requestPathname(req.url))) {
+        const proxyReq = startUpstream(headers);
+        req.on("error", () => proxyReq.destroy());
+        req.on("aborted", () => proxyReq.destroy());
+        req.pipe(proxyReq);
+        return;
+      }
+
+      // Buffer up to the cap so the body and its model can be read. The body is never retained
+      // past this request.
+      const chunks: Buffer[] = [];
+      let buffered = 0;
+      // True until this request is forwarded or answered; later body events are then ignored.
+      let buffering = true;
+      let proxyReq: ClientRequest | null = null;
+
+      const respond = (status: number, contentType: string, message: string): void => {
+        if (res.writableEnded) return;
+        if (!res.headersSent) res.writeHead(status, { "content-type": contentType });
+        res.end(message);
+      };
+      // A buffered request that cannot take the saved settings is not forwarded at all.
+      const refuse = (): void => {
+        refused = true;
+        buffering = false;
+        chunks.length = 0;
+        buffered = 0;
+        dropIfUnforwarded();
+        respond(400, "application/json", REFUSAL_BODY);
+        req.resume();
+      };
+      // Listener throws run outside the handler's try/catch; answer as the forwarding failure path.
+      const failBuffered = (): void => {
+        buffering = false;
+        chunks.length = 0;
+        buffered = 0;
+        dropIfUnforwarded();
+        logFailure();
+        respond(502, "text/plain", "Bad gateway");
+        req.resume();
+      };
+
+      req.on("error", () => {
+        chunks.length = 0;
+        buffered = 0;
+        proxyReq?.destroy();
+      });
+      req.on("aborted", () => {
+        chunks.length = 0;
+        buffered = 0;
+        proxyReq?.destroy();
+      });
+
+      if (Object.prototype.hasOwnProperty.call(req.headers, "content-encoding")) {
+        refuse();
+        return;
+      }
+
+      req.on("data", (chunk: Buffer) => {
+        if (!buffering) return;
+        try {
+          if (buffered + chunk.length > MAX_JSON_COPY_BYTES) {
+            refuse();
+            return;
+          }
+          chunks.push(chunk);
+          buffered += chunk.length;
+        } catch {
+          failBuffered();
         }
       });
-      req.on("error", () => proxyReq.destroy());
-      req.on("aborted", () => proxyReq.destroy());
-      req.pipe(proxyReq);
+
+      req.on("end", () => {
+        if (!buffering) return;
+        try {
+          const original = buffered > 0 ? Buffer.concat(chunks, buffered) : Buffer.alloc(0);
+          chunks.length = 0;
+          buffered = 0;
+          let parsed: unknown = null;
+          try {
+            parsed = JSON.parse(original.toString("utf8"));
+          } catch {
+            parsed = null;
+          }
+          const record = asRecord(parsed);
+          if (!record) {
+            refuse();
+            return;
+          }
+          // An own key only: a name inherited from the map's prototype is not a listed model.
+          const model = record.model;
+          const entry = typeof model === "string" && hasOwn(addBody, model) ? asRecord(addBody[model]) : null;
+          const rewritten = entry !== null ? spliceAddedKeys(original, record, entry) : null;
+          // Every buffered forward carries the exact length of the bytes it sends, changed or not,
+          // because the meter dropped any transfer-encoding.
+          const outgoing: OutgoingHttpHeaders = {
+            ...headers,
+            "content-length": String((rewritten ?? original).length),
+          };
+          buffering = false;
+          const upstreamRequest = startUpstream(outgoing);
+          proxyReq = upstreamRequest;
+          req.on("error", () => upstreamRequest.destroy());
+          req.on("aborted", () => upstreamRequest.destroy());
+          upstreamRequest.end(rewritten ?? original);
+        } catch {
+          failBuffered();
+        }
+      });
     } catch {
+      dropIfUnforwarded();
       logFailure();
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "text/plain" });
@@ -661,6 +860,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
 
   return {
     baseUrl: `http://127.0.0.1:${address.port}/api/v1`,
+    refused: () => refused,
     calls: () => calls.map((call) => ({ ...call })),
     close: () => {
       if (closing) return closing;

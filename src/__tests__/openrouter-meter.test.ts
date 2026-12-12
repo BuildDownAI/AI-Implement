@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
-import { startOpenRouterMeter, type OpenRouterMeter, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
+import { spliceAddedKeys, startOpenRouterMeter, type OpenRouterMeter, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 
 const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
 
@@ -63,6 +63,7 @@ function rawCall(
   body: string,
   headers: Record<string, string> = {},
   path = "/api/v1/responses",
+  method = "POST",
 ): Promise<{ status: number; bytes: Buffer; headers: http.IncomingHttpHeaders }> {
   const target = new URL(meter.baseUrl);
   return new Promise((resolve, reject) => {
@@ -71,7 +72,7 @@ function rawCall(
         hostname: target.hostname,
         port: target.port,
         path,
-        method: "POST",
+        method,
         headers: { "content-type": "application/json", ...headers },
       },
       (response) => {
@@ -88,6 +89,35 @@ function rawCall(
     );
     request.on("error", reject);
     request.end(body);
+  });
+}
+
+/** Writes several chunks with no Content-Length, so Node streams the request chunked. */
+function rawChunkedCall(
+  meter: OpenRouterMeter,
+  chunks: readonly Buffer[],
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; bytes: Buffer }> {
+  const target = new URL(meter.baseUrl);
+  return new Promise((resolve, reject) => {
+    const request = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path,
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+      },
+      (response) => {
+        const reply: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => reply.push(chunk));
+        response.on("end", () => resolve({ status: response.statusCode ?? 0, bytes: Buffer.concat(reply) }));
+      },
+    );
+    request.on("error", reject);
+    for (const chunk of chunks) request.write(chunk);
+    request.end();
   });
 }
 
@@ -115,6 +145,24 @@ describe("startOpenRouterMeter", () => {
     await Promise.all(meters.splice(0).map((meter) => meter.close()));
     await Promise.all(servers.splice(0).map((server) => closeServer(server)));
     vi.restoreAllMocks();
+  });
+
+  it("forwards direct credentials unchanged without a session header or credential logs", async () => {
+    const logs = ["log", "warn", "error", "info", "debug"].map((method) =>
+      vi.spyOn(console, method as "log").mockImplementation(() => {}));
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, '{"usage":{}}'));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: { x: { metadata: { test: "direct" } } } });
+    const authorization = "Bearer synthetic-direct-token-0000";
+    const apiKey = "synthetic-direct-api-key-0000";
+    expect((await call(meter, '{"model":"x"}', { authorization, "x-api-key": apiKey })).status).toBe(200);
+    expect(upstream.hits[0].headers.authorization).toBe(authorization);
+    expect(upstream.hits[0].headers["x-api-key"]).toBe(apiKey);
+    expect(upstream.hits[0].headers).not.toHaveProperty("x-session-id");
+    expect(JSON.parse(upstream.hits[0].body.toString())).toEqual({ model: "x", metadata: { test: "direct" } });
+    const logged = JSON.stringify(logs.flatMap((log) => log.mock.calls));
+    expect(logged).not.toContain(authorization);
+    expect(logged).not.toContain(apiKey);
   });
 
   it("forwards a JSON reply byte for byte and records cost text and the generation id", async () => {
@@ -955,5 +1003,359 @@ describe("startOpenRouterMeter", () => {
 
     await expect(meter.close()).resolves.toBeUndefined();
     await expect(reader.read()).rejects.toThrow();
+  });
+
+  const ADDED_MODEL = "moonshotai/kimi-k3";
+  const OTHER_MODEL = "anthropic/claude-sonnet-4-6";
+  const ADD_BODY: Record<string, Record<string, unknown>> = {
+    [ADDED_MODEL]: { provider: { only: ["deepinfra/turbo", "fireworks"] }, temperature: 0 },
+  };
+  const ADDED_PROVIDER = `"provider":{"only":["deepinfra/turbo","fireworks"]}`;
+  const MESSAGES_PATH = "/api/v1/messages?beta=true";
+  const COPY_CAP = 16 * 1024 * 1024;
+  const REFUSAL_BODY =
+    `{"error":{"type":"invalid_request_error","message":"model settings could not be applied to this request"}}`;
+
+  /** A valid JSON object body of exactly the copy cap plus `extraBytes`. */
+  const makeCappedBody = (extraBytes: number): Buffer => {
+    const prefix = `{"model":"${ADDED_MODEL}","pad":"`;
+    const suffix = `"}`;
+    const padding = COPY_CAP + extraBytes - Buffer.byteLength(prefix) - Buffer.byteLength(suffix);
+    return Buffer.from(`${prefix}${"x".repeat(padding)}${suffix}`, "utf8");
+  };
+
+  it.each([MESSAGES_PATH, "/api/v1/chat/completions", "/api/v1/responses"])(
+    "adds every missing key to a mapped model on %s and preserves every original byte",
+    async (path) => {
+      const sent = `{"model":"${ADDED_MODEL}","max_tokens":64,"temperature":null,"note":"keep ✓"}`;
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-added","usage":{"cost":"0.02"}}`));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+      const reply = await rawCall(meter, sent, {}, path);
+
+      expect(reply.status).toBe(200);
+      expect(upstream.hits).toHaveLength(1);
+      const hit = upstream.hits[0];
+      expect(hit.url).toBe(path);
+      const expected = `${sent.slice(0, -1)},${ADDED_PROVIDER}}`;
+      expect(hit.body.toString("utf8")).toBe(expected);
+      // The missing provider key is appended; the existing null temperature is untouched.
+      expect(Object.keys(JSON.parse(hit.body.toString("utf8"))).at(-1)).toBe("provider");
+      expect(JSON.parse(hit.body.toString("utf8")).temperature).toBeNull();
+      // Every byte before the final brace is the client's own.
+      expect(hit.body.subarray(0, Buffer.byteLength(sent) - 1).equals(Buffer.from(sent).subarray(0, -1))).toBe(true);
+      expect(hit.headers["content-length"]).toBe(String(Buffer.byteLength(expected)));
+      expect(hit.headers["content-length"]).not.toBe(String(Buffer.byteLength(sent)));
+      expect(meter.calls()).toEqual([{ generationId: "gen-added", costUsd: "0.02" }]);
+    },
+  );
+
+  it("inserts missing keys before the closing brace and keeps trailing whitespace", async () => {
+    const sent = ` {"model":"${ADDED_MODEL}","x":1} \n\t`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    const expected = ` {"model":"${ADDED_MODEL}","x":1,${ADDED_PROVIDER},"temperature":0} \n\t`;
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.toString("utf8")).toBe(expected);
+    expect(upstream.hits[0].headers["content-length"]).toBe(String(Buffer.byteLength(expected)));
+  });
+
+  it("forwards the original bytes when every listed key is already present", async () => {
+    const sent = `{"model":"${ADDED_MODEL}","provider":{"custom":true},"temperature":3}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.equals(Buffer.from(sent))).toBe(true);
+    expect(upstream.hits[0].headers["content-length"]).toBe(String(Buffer.byteLength(sent)));
+  });
+
+  it("tests body and map keys as own keys, including prototype names", async () => {
+    // JSON.parse creates own `__proto__` and `toString` properties, unlike an object literal.
+    const entry = JSON.parse('{"toString":"added","__proto__":{"nested":true}}') as Record<string, unknown>;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: { [ADDED_MODEL]: entry } });
+
+    const sent = `{"model":"${ADDED_MODEL}","toString":"body-own"}`;
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    const body = upstream.hits[0].body.toString("utf8");
+    // An inherited `toString` does not make the key present: it is added as an own key.
+    expect(body).toBe(`{"model":"${ADDED_MODEL}","toString":"body-own","__proto__":{"nested":true}}`);
+    expect(JSON.parse(body).__proto__).toEqual({ nested: true });
+    expect(JSON.parse(body).toString).toBe("body-own");
+  });
+
+  it("splices into an empty object without a leading comma", () => {
+    expect(spliceAddedKeys(Buffer.from("{}"), {}, { a: 1 })?.toString("utf8")).toBe(`{"a":1}`);
+    expect(spliceAddedKeys(Buffer.from("{ }"), {}, { a: 1 })?.toString("utf8")).toBe(`{ "a":1}`);
+    // Nothing to add leaves the bytes for the caller to forward untouched.
+    expect(spliceAddedKeys(Buffer.from(`{"a":1}`), { a: 1 }, { a: 2 })).toBeNull();
+  });
+
+  it.each([
+    { label: "an absent map", addBody: undefined },
+    { label: "an empty map", addBody: {} },
+    {
+      label: "a map with only an inherited name",
+      addBody: Object.create({ [ADDED_MODEL]: { provider: { only: ["x"] } } }) as Record<string, Record<string, unknown>>,
+    },
+  ])("does not buffer or refuse a model path with $label", async ({ addBody }) => {
+    const sent = `not json for ${ADDED_MODEL}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, addBody === undefined ? {} : { addBody });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits).toHaveLength(1);
+    expect(upstream.hits[0].body.equals(Buffer.from(sent))).toBe(true);
+  });
+
+  it("forwards a request for an unlisted model with the original bytes and a buffered length", async () => {
+    const sent = `{"model":"${OTHER_MODEL}","stream":true}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.equals(Buffer.from(sent))).toBe(true);
+    expect(upstream.hits[0].headers["content-length"]).toBe(String(Buffer.byteLength(sent)));
+  });
+
+  it("recalculates Content-Length for an unlisted model sent chunked", async () => {
+    const chunks = [Buffer.from(`{"model":"${OTHER_MODEL}",`), Buffer.from(`"stream":true`), Buffer.from(`}`)];
+    const original = Buffer.concat(chunks);
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawChunkedCall(meter, chunks, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.equals(original)).toBe(true);
+    expect(upstream.hits[0].headers["content-length"]).toBe(String(original.length));
+  });
+
+  it("does not match a model whose name is an inherited map entry", async () => {
+    const addBody = Object.assign(Object.create({ [ADDED_MODEL]: { provider: { only: ["x"] } } }), {
+      [OTHER_MODEL]: { temperature: 1 },
+    }) as Record<string, Record<string, unknown>>;
+    const sent = `{"model":"${ADDED_MODEL}"}`;
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody });
+
+    const reply = await rawCall(meter, sent, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits[0].body.equals(Buffer.from(sent))).toBe(true);
+  });
+
+  it("streams a GET and a count_tokens POST unchanged", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const getBody = `{"model":"${ADDED_MODEL}"}`;
+    // Node's client only sends a GET body when the length is set explicitly.
+    await rawCall(meter, getBody, { "content-length": String(Buffer.byteLength(getBody)) }, MESSAGES_PATH, "GET");
+    const countBody = `{"model":"${ADDED_MODEL}","messages":[]}`;
+    await rawCall(meter, countBody, {}, "/api/v1/messages/count_tokens?beta=true");
+
+    expect(upstream.hits).toHaveLength(2);
+    expect(upstream.hits[0].method).toBe("GET");
+    expect(upstream.hits[0].body.equals(Buffer.from(getBody))).toBe(true);
+    expect(upstream.hits[1].method).toBe("POST");
+    expect(upstream.hits[1].body.equals(Buffer.from(countBody))).toBe(true);
+  });
+
+  it.each<{ label: string; headers: Record<string, string>; body: string }>([
+    { label: "a Content-Encoding header", headers: { "content-encoding": "identity" }, body: `{"model":"${ADDED_MODEL}"}` },
+    { label: "malformed JSON", headers: {}, body: `{"model":"${ADDED_MODEL}"` },
+    { label: "a JSON array", headers: {}, body: `[{"model":"${ADDED_MODEL}"}]` },
+    { label: "JSON null", headers: {}, body: `null` },
+    { label: "a JSON string scalar", headers: {}, body: `"${ADDED_MODEL}"` },
+    { label: "a JSON number", headers: {}, body: `42` },
+  ])("refuses a model path with $label and sends nothing upstream", async ({ headers, body }) => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawCall(meter, body, headers, MESSAGES_PATH);
+
+    expect(reply.status).toBe(400);
+    expect(reply.bytes.toString("utf8")).toBe(REFUSAL_BODY);
+    expect(reply.headers["content-type"]).toBe("application/json");
+    expect(upstream.hits).toHaveLength(0);
+    // A refused request is absent from calls().
+    expect(meter.calls()).toEqual([]);
+  });
+
+  it("refuses a model-path body larger than the copy cap and sends nothing upstream", async () => {
+    const body = makeCappedBody(1);
+    expect(body.length).toBe(COPY_CAP + 1);
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawChunkedCall(meter, [
+      body.subarray(0, 1024 * 1024),
+      body.subarray(1024 * 1024, 2 * 1024 * 1024),
+      body.subarray(2 * 1024 * 1024),
+    ], MESSAGES_PATH);
+
+    expect(reply.status).toBe(400);
+    expect(reply.bytes.toString("utf8")).toBe(REFUSAL_BODY);
+    expect(upstream.hits).toHaveLength(0);
+    expect(meter.calls()).toEqual([]);
+  });
+
+  it("applies settings to a model-path body of exactly the copy cap", async () => {
+    const body = makeCappedBody(0);
+    expect(body.length).toBe(COPY_CAP);
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawChunkedCall(meter, [
+      body.subarray(0, 1024 * 1024),
+      body.subarray(1024 * 1024, 8 * 1024 * 1024),
+      body.subarray(8 * 1024 * 1024),
+    ], MESSAGES_PATH);
+
+    expect(reply.status).toBe(200);
+    expect(upstream.hits).toHaveLength(1);
+    const hit = upstream.hits[0];
+    expect(JSON.parse(hit.body.toString("utf8")).provider).toEqual({ only: ["deepinfra/turbo", "fireworks"] });
+    expect(hit.headers["content-length"]).toBe(String(hit.body.length));
+  });
+
+  it("keeps arrival order in calls() when a later buffered upload finishes first", async () => {
+    const upstream = await fakeUpstream((req, res) => {
+      const id = req.body.includes("first") ? "gen-first" : "gen-second";
+      res.writeHead(200, { "content-type": "application/json", "x-generation-id": id });
+      res.end("{}");
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+    const target = new URL(meter.baseUrl);
+
+    // The first request arrives but holds its body open, so it cannot start forwarding.
+    let firstRequest!: http.ClientRequest;
+    const firstResponse = new Promise<void>((resolve, reject) => {
+      firstRequest = http.request(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: MESSAGES_PATH,
+          method: "POST",
+          headers: { "content-type": "application/json" },
+        },
+        (response) => {
+          response.resume();
+          response.on("end", () => resolve());
+          response.on("error", reject);
+        },
+      );
+      firstRequest.on("error", reject);
+      firstRequest.write(`{"model":"${ADDED_MODEL}","which":"first"`);
+    });
+
+    await vi.waitFor(() => expect(meter.calls()).toHaveLength(1));
+    // The second, complete request forwards and finishes while the first is still uploading.
+    await rawCall(meter, `{"model":"${ADDED_MODEL}","which":"second"}`, {}, MESSAGES_PATH);
+    firstRequest.end(`}`);
+
+    await firstResponse;
+    expect(meter.calls()).toEqual([
+      { generationId: "gen-first", costUsd: null },
+      { generationId: "gen-second", costUsd: null },
+    ]);
+  });
+
+  it("removes a buffered call that closes before its forward starts", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+    const target = new URL(meter.baseUrl);
+
+    const request = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: MESSAGES_PATH,
+      method: "POST",
+      headers: { "content-type": "application/json" },
+    });
+    request.on("error", () => {});
+    request.write(`{"model":"${ADDED_MODEL}"`);
+
+    await vi.waitFor(() => expect(meter.calls()).toHaveLength(1));
+    request.destroy();
+
+    await vi.waitFor(() => expect(meter.calls()).toHaveLength(0));
+    expect(upstream.hits).toHaveLength(0);
+  });
+
+  it("never logs a body, header value or configured key from the buffered path", async () => {
+    const logs = captureLogs();
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"id":"gen-silent"}`));
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    await rawCall(
+      meter,
+      `{"model":"${ADDED_MODEL}","secret":"body-sentinel"}`,
+      { authorization: "Bearer auth-header-sentinel" },
+      MESSAGES_PATH,
+    );
+
+    const text = logs.flat().map(String).join("\n");
+    for (const sentinel of ["body-sentinel", "auth-header-sentinel", "deepinfra/turbo", ADDED_MODEL]) {
+      expect(text).not.toContain(sentinel);
+    }
+    expect(logs).toEqual([]);
+  });
+
+  /**
+   * Makes the meter's own upstream request throw synchronously, as ClientRequest does for a request
+   * target it refuses. The test's client calls a different port, so it still reaches the meter; a
+   * Node server rejects such a target before the handler, which is why the throw lives here.
+   */
+  function refuseUpstreamRequests(upstreamPort: number): void {
+    const genuine = http.request;
+    vi.spyOn(http, "request").mockImplementation(((options: http.RequestOptions, callback?: (res: http.IncomingMessage) => void) => {
+      if (Number(options.port) === upstreamPort) throw new TypeError("Request path contains unescaped characters");
+      return genuine(options, callback);
+    }) as typeof http.request);
+  }
+
+  it("answers 502 Bad gateway when a buffered forward starts and throws", async () => {
+    const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+    servers.push(upstream.server);
+    const logs = captureLogs();
+    refuseUpstreamRequests(Number(new URL(upstream.url).port));
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const reply = await rawCall(meter, `{"model":"${ADDED_MODEL}"}`, {}, MESSAGES_PATH);
+
+    expect(reply.status).toBe(502);
+    expect(reply.bytes.toString("utf8")).toBe("Bad gateway");
+    expect(logs).toEqual([[FIXED_ERROR_LOG]]);
+    // The request never began forwarding, so it leaves no call entry.
+    expect(meter.calls()).toEqual([]);
   });
 });
