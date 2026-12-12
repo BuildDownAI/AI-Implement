@@ -348,9 +348,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
               // The context size comes only from this model's settings, on any provider. Set
               // independently of the meter: a failed meter start leaves the run on the direct
               // endpoint, which still has the model's larger window.
-              const env = contextTokens === undefined
-                ? baseEnv
-                : { ...baseEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) };
+              const env = {
+                ...baseEnv,
+                ...(contextTokens === undefined ? {} : { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) }),
+                // A review call never loads CLAUDE.md (managed, user or project memory): Claude Code
+                // otherwise adds this repository's ~49 KB file to every request, and the reviewer
+                // needs the diff, not the guide (AII-2358). Per invocation, so planning and
+                // implementation still load it. The pinned 2.1.293 CLI honours this variable.
+                ...(stage === "review" ? { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" } : {}),
+              };
               return await getClaude().invoke(call, { env });
             } catch (err) {
               if (isPossiblyLiveChild(err)) {
