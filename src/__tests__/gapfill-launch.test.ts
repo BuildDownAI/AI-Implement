@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "../orchestrator-settings.js";
 import { readFileSync } from "node:fs";
 import { beforeEach, expect, it, vi } from "vitest";
 import { makeMapping, makeReviewFixRunConfig } from "./helpers/builders.js";
@@ -13,7 +14,11 @@ vi.mock("../fly-machines.js", async (original) => ({
   listAppSecrets: vi.fn(async () => []),
 }));
 vi.mock("../repo-image.js", () => ({ resolveSessionImage: vi.fn(async () => ({ image: "runner:latest", source: "default" })) }));
-vi.mock("../orchestrator-settings.js", async (original) => ({ ...await original<typeof import("../orchestrator-settings.js")>(), getRetryPolicy: () => null }));
+vi.mock("../orchestrator-settings.js", async (original) => ({ ...await original<typeof import("../orchestrator-settings.js")>(), getRetryPolicy: () => null, getRepoPromptFiles: vi.fn(() => "use") }));
+vi.mock("../local-docker.js", () => ({
+  startLocalRunnerContainer: vi.fn(async () => ({ containerId: "c", containerName: "n" })),
+  validateProtectedLocalInput: vi.fn(),
+}));
 vi.mock("../fly-protection-key.js", () => ({ buildProtectedFlyBootstrap: mocks.bootstrap }));
 const { dispatchFlyGapfill } = await import("../gapfill-launch.js");
 
@@ -28,7 +33,7 @@ function input(extra: Partial<DispatchFlyGapfillInput> = {}): DispatchFlyGapfill
     decision: { kind: "legacy" }, onBeforeLaunch: vi.fn(), ...extra,
   };
 }
-beforeEach(() => { mocks.create.mockReset(); mocks.create.mockImplementation(async (_token, _app, config) => ({ id: "m", name: config.name, config: config.config })); });
+beforeEach(() => { vi.mocked(getRepoPromptFiles).mockReturnValue("use"); mocks.create.mockReset(); mocks.create.mockImplementation(async (_token, _app, config) => ({ id: "m", name: config.name, config: config.config })); });
 
 it("preserves defaults and returns only safe machine identity", async () => {
   const result = await dispatchFlyGapfill(input());
@@ -267,4 +272,36 @@ it.each([false, true])("passes optional serve through the Fly gap-fill launch (%
     if (enabled) expect(config.env).toHaveProperty(key, value);
     else expect(config.env).not.toHaveProperty(key);
   }
+});
+
+
+it.each(["use", "ignore"] as const)("Fly and GHA gap-fill forward repo prompt setting %s", async (setting) => {
+  vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
+  await dispatchFlyGapfill(input());
+  const { prepareGhaGapfillLaunch } = await import("../gapfill-launch.js");
+  const launch = await prepareGhaGapfillLaunch({
+    mapping: makeMapping(), issue: { issueId: "i" }, item: { owner: "acme", repo: "billing", prNumber: 7 },
+    ghToken: "gh", decision: { kind: "legacy" }, runnerCallbackBaseUrl: null,
+    runnerCallbackUrl: "", runToken: "", runProgressToken: "",
+    resolveRunnerImage: async () => undefined, checkContract: async () => "envelope",
+  });
+  for (const encoded of [mocks.create.mock.calls.at(-1)![2].config.env.AI_IMPLEMENT_RUN_CONFIG, launch.inputs.run_config!]) {
+    const cfg = decodeRunConfig(encoded);
+    if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+    else expect(cfg).not.toHaveProperty("repoPromptFiles");
+  }
+});
+
+it.each(["use", "ignore"] as const)("local gap-fill forwards repo prompt setting %s", async (setting) => {
+  vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
+  const { dispatchLocalGapfill } = await import("../local-gapfill.js");
+  const { startLocalRunnerContainer } = await import("../local-docker.js");
+  await dispatchLocalGapfill({
+    mapping: makeMapping(), issue: { id: "i", identifier: "AII-1", title: "t" }, prNumber: 7,
+    githubToken: "gh", image: "runner:latest", orchestratorUrl: "https://orch.example",
+    runnerCallbackUrl: "https://orch.example/callback", runToken: "result", anthropicApiKey: "key", retryPolicy: null,
+  });
+  const cfg = decodeRunConfig(vi.mocked(startLocalRunnerContainer).mock.calls.at(-1)![0].extraEnv!.AI_IMPLEMENT_RUN_CONFIG);
+  if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+  else expect(cfg).not.toHaveProperty("repoPromptFiles");
 });

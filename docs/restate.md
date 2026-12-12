@@ -669,6 +669,35 @@ The link is hidden for a `user` session. The Journal page and the drawer's "Rest
 
 For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.0.1:9070/ui/invocations/<id>`.
 
+### ModelSettings
+
+`ModelSettings/orchestrator` stores one map keyed by exact model id:
+`Record<string, { body?: Record<string, unknown>; contextTokens?: number }>`.
+Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
+`moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
+The shared `get` reads the map; the exclusive, ingress-private `set` replaces the
+whole map, including `{}` to clear it. There is no seed handler or environment seed.
+The `get_model_settings` user tool reads it and the `set_model_settings` admin tool
+writes it; both return JSON text.
+
+`checkModelSettings` in the Restate-free `src/model-settings.ts` validates before
+storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
+serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,
+at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
+`body` and `contextTokens`; bodies cannot have an own `__proto__` key.
+`contextTokens` must be an integer from 1 to 10000000. Body parameters have no
+provider-specific rules. Invalid writes throw a terminal 400 without changing
+state. Settings and request bodies are never logged. `readModelSettings` reads
+through ingress with a ten-second timeout and propagates failures.
+
+The launch preparation (`prepareManagedDispatch`) reads the object one time for
+each configured launch — implementation, planning, gap-fill and review-fix — and
+puts the checked map in the run config's `modelSettings` field. A failed read or a
+map that `checkModelSettings` rejects holds the launch with `preparation_failed`,
+so no run starts without its settings. This read makes no `restateCanServe()`
+check, as the A/B assignment call does not: a read that fails gives the same
+hold. A legacy (unconfigured) project returns before the read and gets no field.
+
 ### ModelPrices
 
 `ModelPrices/builddown` caches public USD-per-token model prices from
@@ -812,6 +841,38 @@ Transient failures store nothing; the next `ClaudeReviewRepair.tick` calls again
 provide send idempotency; the record deduplicates webhook and repair tick calls together.
 Only the head is stored; tokens are minted inside journaled operations and never
 returned by them. See [review start limits](review-fix-rail.md#durable-claude-review-starts).
+
+### MergeCapture
+
+`MergeCapture` (`src/restate/merge-capture.ts`) is an exclusive object keyed by
+`owner/repo#prNumber`, composed in `src/index.ts` and registered beside
+`ClaudeReviewStart`. Its strict input is `{ issueId: string | null }` and its
+result is `"captured"`, `"gone"` or `"failed"`. A capture starts from a stored
+`pr_merge_capture` row, not from the reconciliation job: after `markMerged`,
+`runReconciliations` calls `recordMergeForCapture`, whose `INSERT OR IGNORE`
+writes one row for the merge. At the end of every poll tick, including one with no
+pending reconciliation, `mergesToCapture(5, now)` selects up to five rows not
+captured under the current `CAPTURE_RULE` whose `capture_sent_at` is NULL or at
+least an hour old, with never-sent rows first. Each selected row is sent as one
+one-way `capture` with the idempotency key
+`merge-capture:<repo>#<prNumber>:<sentAt>`, and `markCaptureSent` records the
+accepted send. A send Restate refuses returns `false` and leaves the marker unset;
+a send accepted but never run is sent again after an hour.
+
+The exclusive `capture` handler runs the existing merge capture unchanged in a
+single `ctx.run("capture merge")` step with `maxRetryAttempts: 5`, so a capture
+that throws is tried again outside the poll loop. The step catches
+`MergeGoneError` (GitHub 404 or 410) and returns `"gone"` instead of throwing, so
+the retry policy does not retry a gone pull request; a second step,
+`ctx.run("mark gone", …)`, calls `markCaptureGone` and the handler answers
+`"gone"`. A key that does not parse as `owner/repo#number` answers `"failed"`
+without running either step. An exhausted step (a non-cancellation
+`TerminalError`) logs `[merge-capture] <key> failed` and answers `"failed"`
+without changing any row; the row stays below the rule and is sent again after an
+hour. Cancellation and every other error propagate. The GitHub token is read
+inside the step and the step returns only its outcome, so the token is never
+journaled. See
+[AII-2342](https://linear.app/eudoxus/issue/AII-2342/correct-the-review-escape-and-capture-the-commit-ids-the-size-and-the).
 
 ### ClaudeReviewRepair
 

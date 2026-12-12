@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "../orchestrator-settings.js";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { makeAppConfig, makeIssue, makeMapping, makeProvider } from "./helpers/builders.js";
 import { makeSnapshot } from "./helpers/fixtures/configured-run.js";
@@ -20,6 +21,10 @@ import { createMachine, buildSessionMachineConfig } from "../fly-machines.js";
 import { buildProtectedFlyBootstrap } from "../fly-protection-key.js";
 import { startLocalRunnerContainer } from "../local-docker.js";
 
+vi.mock("../orchestrator-settings.js", async (original) => ({
+  ...await original<typeof import("../orchestrator-settings.js")>(),
+  getRepoPromptFiles: vi.fn(() => "use"),
+}));
 vi.mock("../github.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../github.js")>();
   return { ...actual, postWorkflowDispatch: vi.fn() };
@@ -79,7 +84,19 @@ describe("prepareImplementationLaunch", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     vi.mocked(getInstallationToken).mockResolvedValue(GH_TOKEN);
+  });
+
+  it.each(["use", "ignore"] as const)("GHA forwards repo prompt setting %s", async (setting) => {
+    vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
+    vi.mocked(resolveWorkflowCapabilities).mockResolvedValue({
+      contract: "envelope", supportsRunPublicationToken: false, supportsAttemptCorrelation: false,
+    });
+    const launch = await prepareImplementationLaunch(base);
+    const cfg = decodeTrustedRunConfig(launch.dispatchInputs.run_config!);
+    if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+    else expect(cfg).not.toHaveProperty("repoPromptFiles");
   });
 
   it("builds envelope inputs and mints a publication token only when the workflow supports it", async () => {
@@ -190,7 +207,24 @@ describe("implementation session launches", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getRepoPromptFiles).mockReturnValue("use");
     vi.mocked(getScopedInstallationToken).mockResolvedValue({ token: TARGET_TOKEN } as never);
+  });
+
+  it.each(["use", "ignore"] as const)("session envelopes forward repo prompt setting %s", async (setting) => {
+    vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
+    vi.mocked(createMachine).mockResolvedValue({ id: "m", name: "n" } as never);
+    vi.mocked(startLocalRunnerContainer).mockResolvedValue({ containerId: "c", containerName: "n" } as never);
+    await launchImplementationFlySession({ ...args, shadow: false });
+    await launchImplementationLocalSession(args);
+    for (const encoded of [
+      vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].extraEnv!.AI_IMPLEMENT_RUN_CONFIG,
+      vi.mocked(startLocalRunnerContainer).mock.calls.at(-1)![0].extraEnv!.AI_IMPLEMENT_RUN_CONFIG,
+    ]) {
+      const cfg = decodeTrustedRunConfig(encoded);
+      if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+      else expect(cfg).not.toHaveProperty("repoPromptFiles");
+    }
   });
 
   it("fly: preserves the previous environment and run config for omitted and explicit agent-default", async () => {

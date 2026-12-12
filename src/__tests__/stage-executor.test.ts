@@ -1,5 +1,6 @@
+import * as http from "node:http";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
-import type { OpenRouterMeterCall, StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
+import { startOpenRouterMeter, type OpenRouterMeterCall, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -13,7 +14,8 @@ import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { collectedInvocations, collectedTimedOutInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { normalizeInvocation } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
-import { classifyLlmResult } from "../pipeline/failure-classification.js";
+import { classifyLlmResult, classifyThrown } from "../pipeline/failure-classification.js";
+import { DEFAULT_MODEL_SETTINGS, type ModelSettings } from "../model-settings.js";
 import { ModelAuthClientError } from "../model-auth-client.js";
 import type { ModelAuthClient, ModelInvocation } from "../model-auth-client.js";
 import { sanitizeAttribution, sanitizeInvocationRecords, type InvokeParams, type LLMExecutor, type LLMResult } from "../pipeline/types.js";
@@ -89,7 +91,7 @@ afterEach(() => {
 });
 
 function fakeMeter(calls: OpenRouterMeterCall[] = []) {
-  return { baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
+  return { refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
 }
 const meteredSnapshot: ResolvedAgentSnapshotV1 = {
   ...snapshot,
@@ -131,6 +133,9 @@ describe("createStageExecutor", () => {
     expect(plan.maxTurns).toBeUndefined();
     const rv = codex.get("p-rev")!.invoke.mock.calls[0][0];
     expect(rv).toMatchObject({ model: "gpt-rev", invocationTimeoutMs: 3000 });
+    // Codex has a time budget, not a native turn cap: the caller's maxTurns is
+    // stripped even though the in-loop review now sends one for Claude.
+    expect(rv.maxTurns).toBeUndefined();
     expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-impl", invocationTimeoutMs: 2000, maxTurns: 7 });
     // Codex wraps its own auth; only Claude goes through the selector's single auth.invoke.
     expect(events).toEqual(["invoke:p-impl", "checkpoint"]);
@@ -311,6 +316,23 @@ describe("Claude selected env isolation", () => {
     expect(argv[1]).toEqual(argv[0]);
   });
 
+  it("spawns a review child with the memory flag and unchanged argv", async () => {
+    const reviewAnthropic: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: { ...snapshot.stages, review: { ...snapshot.stages.review, agent: "claude", provider: "anthropic", model: "claude-rev" } },
+      profiles: { ...snapshot.profiles, review: { ...snapshot.profiles.review, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" } },
+    };
+    const spawnMock = claudeSpawn(0);
+    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn);
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: reviewAnthropic, auth: fakeAuth(), createClaude: () => claude });
+    await ex.invoke({ ...base, agentStage: "review" });
+    const [cmd, args, options] = spawnMock.mock.calls[0] as unknown as [string, string[], { env: Record<string, string> }];
+    expect(cmd).toBe("claude");
+    expect(args).not.toContain("--bare");
+    expect(options.env).toMatchObject({ CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
+    expect(options.env).not.toHaveProperty("CLAUDE_CODE_SIMPLE");
+  });
+
   it("spawns with the selected env only, checkpoints before returning, and leaves process.env untouched", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.stubEnv("ANTHROPIC_API_KEY", "ambient-key-must-not-leak");
@@ -326,6 +348,97 @@ describe("Claude selected env isolation", () => {
     expect(events).toEqual(["invoke:p-impl", "checkpoint"]);
     expect(res.attribution?.agent).toBe("claude");
     expect(process.env).toEqual(before);
+  });
+});
+
+describe("Claude review memory isolation (AII-2358)", () => {
+  const selectedEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-selected-key-0000" };
+  const MAPPED_MODELS = ["deepseek/deepseek-v4.1-flash-1017", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4"];
+
+  function reviewSnapshot(provider: "anthropic" | "bedrock" | "openrouter", model: string): ResolvedAgentSnapshotV1 {
+    const authMode = provider === "anthropic" ? "anthropic-api-key" : provider === "bedrock" ? "bedrock" : "openrouter-api-key";
+    return {
+      ...snapshot,
+      stages: { ...snapshot.stages, review: { ...snapshot.stages.review, agent: "claude", provider, model } },
+      profiles: { ...snapshot.profiles, review: { ...snapshot.profiles.review, agent: "claude", provider, authMode } },
+    };
+  }
+
+  async function reviewChild(snap: ResolvedAgentSnapshotV1, startMeter?: () => Promise<ReturnType<typeof fakeMeter>>) {
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(), createClaude: () => claude as never,
+      // The context size comes from the model settings of the run (AII-2317); these are the defaults.
+      modelSettings: DEFAULT_MODEL_SETTINGS,
+      ...(startMeter ? { startMeter } : {}),
+    });
+    await ex.invoke({ ...base, agentStage: "review" });
+    const [params, options] = claude.invoke.mock.calls[0] as unknown as [InvokeParams, { env: Record<string, string> }];
+    return { env: options.env, model: params.model };
+  }
+
+  it.each(["anthropic", "bedrock"] as const)("sets the flag for a %s review and nothing else", async (provider) => {
+    const { env } = await reviewChild(reviewSnapshot(provider, "claude-rev"));
+    expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
+  });
+
+  it.each(MAPPED_MODELS)("keeps the meter, proxy and 1M context of an OpenRouter review on %s", async (model) => {
+    const { env, model: sent } = await reviewChild(
+      reviewSnapshot("openrouter", model),
+      async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.1" }]),
+    );
+    expect(env).toEqual({
+      ...selectedEnv,
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api",
+      NO_PROXY: "127.0.0.1",
+      no_proxy: "127.0.0.1",
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000",
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+    });
+    expect(sent).toBe(model);
+  });
+
+  it.each(MAPPED_MODELS)("keeps the flag and 1M context when the meter cannot start for %s", async (model) => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { env } = await reviewChild(reviewSnapshot("openrouter", model), async () => { throw new Error("meter unavailable"); });
+    expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
+  });
+
+  it("sets the flag but no context override for an OpenRouter review model outside the map", async () => {
+    const { env } = await reviewChild(reviewSnapshot("openrouter", "deepseek/deepseek-v4.2"), async () => fakeMeter());
+    expect(env).toEqual({
+      ...selectedEnv,
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api",
+      NO_PROXY: "127.0.0.1",
+      no_proxy: "127.0.0.1",
+      CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+    });
+  });
+
+  it("sets it only on review across planning, review and a later implementation on one cached executor", async () => {
+    const allClaude: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: {
+        planning: { agent: "claude", provider: "anthropic", model: "claude-plan", accountProfileId: "p-plan", invocationTimeoutMs: 1000 },
+        implementation: { agent: "claude", provider: "anthropic", model: "claude-impl", accountProfileId: "p-impl", invocationTimeoutMs: 2000 },
+        review: { agent: "claude", provider: "anthropic", model: "claude-rev", accountProfileId: "p-rev", invocationTimeoutMs: 3000 },
+      },
+      profiles: {
+        planning: { id: "p-plan", identity: "a", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" },
+        implementation: { id: "p-impl", identity: "b", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" },
+        review: { id: "p-rev", identity: "c", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" },
+      },
+    };
+    const claude = fakeExec();
+    const createClaude = vi.fn(() => claude as never);
+    const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot: allClaude, auth: fakeAuth(), createClaude });
+    for (const agentStage of ["planning", "review", "implementation", "review"] as const) {
+      await ex.invoke({ ...base, agentStage });
+    }
+    const envs = claude.invoke.mock.calls.map((call) => (call[1] as unknown as { env: Record<string, string> }).env);
+    expect(createClaude).toHaveBeenCalledOnce();
+    for (const env of [envs[0], envs[2]]) expect(env).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+    for (const env of [envs[1], envs[3]]) expect(env).toMatchObject({ CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" });
   });
 });
 
@@ -353,9 +466,9 @@ describe("real CodexExecutor behind the selector", () => {
     ev({ type: "turn.completed", usage: { input_tokens: 4, output_tokens: 2 } }),
   ];
 
-  interface Spawned { args: string[]; stdin: string }
+  interface Spawned { args: string[]; stdin: string; env?: Record<string, string> }
   function codexSpawn(opts: { hang?: boolean } = {}, log: Spawned[] = []) {
-    const impl = vi.fn((_cmd: string, args: string[]) => {
+    const impl = vi.fn((_cmd: string, args: string[], options?: { env?: Record<string, string> }) => {
       const proc = Object.assign(new EventEmitter(), {
         stdout: new PassThrough(),
         stderr: new PassThrough(),
@@ -363,7 +476,7 @@ describe("real CodexExecutor behind the selector", () => {
         pid: undefined,
         kill: () => true,
       });
-      const entry: Spawned = { args, stdin: "" };
+      const entry: Spawned = { args, stdin: "", env: options?.env };
       log.push(entry);
       proc.stdin.on("data", (d) => (entry.stdin += String(d)));
       if (!opts.hang) {
@@ -532,6 +645,40 @@ describe("real CodexExecutor behind the selector", () => {
     expect(planArgs).not.toEqual(reviewArgs);
     expect(planArgs).not.toEqual(implArgs);
   });
+
+  it("never gives a Claude memory flag to a Codex child, on any stage", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const allCodex: ResolvedAgentSnapshotV1 = {
+      ...snapshot,
+      stages: {
+        planning: { ...snapshot.stages.review, model: "gpt-plan", accountProfileId: "p-plan" },
+        implementation: { ...snapshot.stages.review, model: "gpt-impl", accountProfileId: "p-impl" },
+        review: { ...snapshot.stages.review, model: "gpt-rev" },
+      },
+      profiles: {
+        ...snapshot.profiles,
+        planning: { ...snapshot.profiles.review, id: "p-plan" },
+        implementation: { ...snapshot.profiles.review, id: "p-impl" },
+      },
+    };
+    const log: Spawned[] = [];
+    const run = vi.fn(async (input: { io: { stdin: { end(): void } } }) => {
+      input.io.stdin.end();
+      return { result: { ...ok, stdout: "stage" }, sawUnsafe: false, stopReason: null as null };
+    });
+    const build = (policy?: "planning" | "review") => createStageExecutor({
+      workspaceDir, legacy: fakeExec(), snapshot: allCodex, auth: checkpointAuth(), allowRepositoryWrites: true,
+      codexOptions: {
+        spawnImpl: codexSpawn({}, log), sleepImpl: async () => {}, termWaitMs: 20, killWaitMs: 20,
+        ...(policy ? { protocolDriver: { policy, run } as never } : {}),
+      },
+    });
+    await build("planning").invoke({ ...base, agentStage: "planning" });
+    await build().invoke({ ...base, agentStage: "implementation" });
+    await build("review").invoke({ ...base, agentStage: "review" });
+    expect(log).toHaveLength(3);
+    for (const entry of log) expect(entry.env ?? {}).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+  });
 });
 
 describe("OpenRouter metered cost through attribution", () => {
@@ -617,7 +764,7 @@ describe("OpenRouter metered cost through attribution", () => {
       auth: openrouterAuth(),
       allowRepositoryWrites: true,
       startMeter: async () => ({
-        baseUrl: "http://127.0.0.1:39999/api/v1",
+        refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1",
         calls: () => [{ generationId: "gen-a", costUsd: highPrecision }, { generationId: "gen-b", costUsd: highPrecision }],
         close: async () => {},
       }),
@@ -704,11 +851,9 @@ describe("static attribution validation", () => {
       expect(priced.telemetry?.costUsd).toBe(0.25);
     });
 
-    // OpenRouter lists 1,048,576 tokens for each mapped model (api/v1/models, read 2026-12-10);
-    // Claude Code assumes 200,000 for a model it does not know, so the executor supplies the round
-    // 1,000,000 size.
+    // The context size comes from the model settings, keyed by the exact model id of the call.
     const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
-    const MAPPED_MODELS = [DEEPSEEK, "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4"];
+    const KIMI = "moonshotai/kimi-k3.1-pro";
     const selectedEnv = { PATH: "/bin", ANTHROPIC_API_KEY: "synthetic-selected-key-0000" };
     const withModel = (snap: ResolvedAgentSnapshotV1, model: string): ResolvedAgentSnapshotV1 => ({
       ...snap,
@@ -716,48 +861,55 @@ describe("static attribution validation", () => {
     });
 
     /** The env the Claude child receives, the model it was invoked with, and the reported attribution. */
-    async function claudeChild(snap: ResolvedAgentSnapshotV1, startMeter?: () => Promise<ReturnType<typeof fakeMeter>>) {
+    async function claudeChild(
+      snap: ResolvedAgentSnapshotV1,
+      startMeter?: () => Promise<ReturnType<typeof fakeMeter>>,
+      modelSettings?: ModelSettings,
+    ) {
       const claude = fakeExec();
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(), createClaude: () => claude as never,
         ...(startMeter ? { startMeter } : {}),
+        ...(modelSettings ? { modelSettings } : {}),
       });
       const result = await ex.invoke({ ...base, agentStage: "implementation" });
       const [params, options] = claude.invoke.mock.calls[0] as unknown as [InvokeParams, { env: Record<string, string> }];
       return { env: options.env, model: params.model, attributionModel: result.attribution?.model };
     }
 
-    it.each(MAPPED_MODELS)("gives Claude Code %s its 1M context on OpenRouter with a started meter", async (mappedModel) => {
+    it.each(["openrouter", "anthropic"] as const)("gives Claude Code the selected model's context size on %s", async (provider) => {
       const { env, model, attributionModel } = await claudeChild(
-        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), mappedModel),
-        async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.3" }]),
+        withModel(withImpl("claude", provider, provider === "openrouter" ? "openrouter-api-key" : "anthropic-api-key"), KIMI),
+        provider === "openrouter" ? async () => fakeMeter([{ generationId: "gen-a", costUsd: "0.3" }]) : undefined,
+        { [KIMI]: { contextTokens: 1_000_000 } },
       );
       expect(env).toEqual({
         ...selectedEnv,
-        ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api",
-        NO_PROXY: "127.0.0.1",
-        no_proxy: "127.0.0.1",
+        ...(provider === "openrouter" ? { ANTHROPIC_BASE_URL: "http://127.0.0.1:39999/api", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } : {}),
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000",
       });
       // The model name is the key for attribution, prices and the A/B test: it must not change.
-      expect(model).toBe(mappedModel);
-      expect(attributionModel).toBe(mappedModel);
+      expect(model).toBe(KIMI);
+      expect(attributionModel).toBe(KIMI);
     });
 
-    it.each(MAPPED_MODELS)("keeps %s's 1M context when the meter cannot start", async (mappedModel) => {
-      vi.spyOn(console, "warn").mockImplementation(() => {});
+    it("keeps the context size when the meter cannot start and the entry has no body", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const { env, model } = await claudeChild(
-        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), mappedModel),
+        withModel(withImpl("claude", "openrouter", "openrouter-api-key"), DEEPSEEK),
         async () => { throw new Error("meter unavailable"); },
+        { [DEEPSEEK]: { contextTokens: 1_000_000 } },
       );
       expect(env).toEqual({ ...selectedEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000" });
-      expect(model).toBe(mappedModel);
+      expect(model).toBe(DEEPSEEK);
+      expect(warn).toHaveBeenCalledWith("[codex] OpenRouter meter could not start; sending calls straight to OpenRouter");
     });
 
-    it("sets no context override for an OpenRouter model outside the map", async () => {
+    it("sets no context override for a model with no entry", async () => {
       const { env } = await claudeChild(
         withModel(withImpl("claude", "openrouter", "openrouter-api-key"), "deepseek/deepseek-v4.2"),
         async () => fakeMeter(),
+        { [DEEPSEEK]: { contextTokens: 1_000_000 } },
       );
       expect(env).toEqual({
         ...selectedEnv,
@@ -768,10 +920,252 @@ describe("static attribution validation", () => {
       expect(env).not.toHaveProperty("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
     });
 
-    it("sets no context override for Anthropic even with the mapped model name", async () => {
-      const { env } = await claudeChild(withModel(withImpl("claude", "anthropic", "anthropic-api-key"), DEEPSEEK));
+    it("ignores an inherited model-settings key", async () => {
+      const settings = Object.create({ [KIMI]: { contextTokens: 1_000_000 } }) as ModelSettings;
+      const { env } = await claudeChild(
+        withModel(withImpl("claude", "anthropic", "anthropic-api-key"), KIMI),
+        undefined,
+        settings,
+      );
       expect(env).toEqual(selectedEnv);
       expect(env).not.toHaveProperty("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+    });
+
+    it("uses the fallback model's own entry after an overload", async () => {
+      const model = "claude-impl";
+      const fallback = "claude-fallback";
+      const results: LLMResult[] = [
+        { stdout: "overloaded", exitCode: 1, tokensUsed: 0, failure: {
+          category: "transient", code: "PROVIDER_OVERLOADED", stage: "implementation",
+          attempt: 1, retryable: false, message: "overloaded", evidence: { truncated: false },
+        } },
+        ok,
+      ];
+      const claude = { invoke: vi.fn(async (_p: InvokeParams, _o?: { env: Record<string, string> }) => results.shift()!) };
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot,
+        auth: fakeAuth(), createClaude: () => claude as never,
+        fallbackModels: { implementation: fallback },
+        modelSettings: { [model]: { contextTokens: 100_000 }, [fallback]: { contextTokens: 200_000 } },
+      });
+      await ex.invoke({ ...base, agentStage: "implementation" });
+      await ex.invoke({ ...base, agentStage: "implementation" });
+      const envs = claude.invoke.mock.calls.map(([, o]) => (o as { env: Record<string, string> }).env);
+      expect(envs.map((env) => env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)).toEqual(["100000", "200000"]);
+    });
+
+    it("ignores contextTokens for Codex, which takes its size from its model catalog", async () => {
+      const codex = fakeExec();
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: meteredSnapshot,
+        auth: fakeAuth(), createCodex: () => codex,
+        modelSettings: { "gpt-impl": { contextTokens: 1_000_000 } },
+      });
+      await expect(ex.invoke({ ...base, agentStage: "implementation" })).resolves.toBeTruthy();
+      expect(codex.invoke).toHaveBeenCalledOnce();
+    });
+
+    describe("saved body parameters", () => {
+      const BODY = { provider: { only: ["relace/fp4", "wafer/us"], sort: "price", allow_fallbacks: false } };
+
+      it.each(["claude", "codex"] as const)("starts the OpenRouter meter with only the selected model's body for %s", async (agent) => {
+        const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+        const executor = fakeExec();
+        const snap = withModel(
+          agent === "claude" ? withImpl("claude", "openrouter", "openrouter-api-key") : meteredSnapshot,
+          KIMI,
+        );
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(),
+          ...(agent === "claude" ? { createClaude: () => executor as never } : { createCodex: () => executor }),
+          startMeter,
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+        await ex.invoke({ ...base, agentStage: "implementation" });
+        // Exactly the selected model and its body, plus the existing session id.
+        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), addBody: { [KIMI]: BODY } });
+        expect(executor.invoke).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        { label: "Codex recovery", error: new CodexRecoveryRequiredError("child_not_terminated") },
+        { label: "agent recovery", error: new AgentRecoveryRequiredError("child_possibly_live", "profile") },
+        { label: "possibly live child", error: Object.assign(new Error("child live"), { possiblyLive: true }) },
+        { label: "uncertain checkpoint", error: Object.assign(new Error("uncertain"), { category: "checkpoint_uncertain" }) },
+        { label: "rejected checkpoint", error: Object.assign(new Error("rejected"), { category: "checkpoint_rejected" }) },
+      ])("preserves $label when the meter also refused a request", async ({ error }) => {
+        const meter = { ...fakeMeter(), refused: () => true };
+        const child = fakeExec(error);
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI),
+          auth: fakeAuth(), createCodex: () => child, startMeter: async () => meter,
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+
+        await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toBe(error);
+        expect(child.invoke).toHaveBeenCalledOnce();
+        expect(meter.close).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        ["malformed", "{", {}],
+        ["encoded", "{}", { "content-encoding": "gzip" }],
+        ["oversized", " ".repeat(16 * 1024 * 1024 + 1), {}],
+      ] as const)("surfaces request refusal as a config failure for a %s body", async (_name, body, headers) => {
+        let upstreamHits = 0;
+        const upstream = http.createServer((_req, res) => { upstreamHits++; res.end("{}"); });
+        await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
+        const address = upstream.address() as import("node:net").AddressInfo;
+        try {
+          // Cover both child failure forms: a returned provider error and a thrown one.
+          for (const thrown of [false, true]) {
+            const child = {
+              invoke: async (params: InvokeParams) => {
+                const response = await fetch(`${params.openrouterBaseUrl}/chat/completions`, {
+                  method: "POST", body, headers,
+                });
+                expect(response.status).toBe(400);
+                await response.text();
+                const failure = { category: "config" as const, code: "PROVIDER_CONFIG", stage: "implementation", attempt: 1, retryable: false, message: "invalid_request_error", evidence: { truncated: false } };
+                if (thrown) throw Object.assign(new Error("provider error"), { failure });
+                return { ...ok, exitCode: 1, failure };
+              },
+            };
+            const ex = createStageExecutor({
+              workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(meteredSnapshot, KIMI), auth: fakeAuth(),
+              createCodex: () => child,
+              modelSettings: { [KIMI]: { body: BODY } },
+              startMeter: options => startOpenRouterMeter({ ...options, upstream: `http://127.0.0.1:${address.port}/api/v1` }),
+            });
+            await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toMatchObject({
+              code: "MODEL_SETTINGS_NOT_APPLIED",
+              message: "model settings could not be applied to this request",
+              failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false },
+            });
+            expect(upstreamHits).toBe(0);
+          }
+        } finally {
+          await new Promise<void>((resolve, reject) => upstream.close(error => error ? reject(error) : resolve()));
+        }
+      });
+
+      const routes = [
+        { agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", upstream: "https://api.anthropic.com" },
+        { agent: "claude", provider: "anthropic", authMode: "claude-subscription", upstream: "https://api.anthropic.com" },
+        { agent: "codex", provider: "openai", authMode: "openai-api-key", upstream: "https://api.openai.com" },
+        { agent: "codex", provider: "openai", authMode: "codex-subscription", upstream: "https://api.openai.com" },
+      ] as const;
+
+      it.each(routes)("proxies saved body for $authMode and preserves direct cost", async ({ agent, provider, authMode, upstream }) => {
+        const meter = fakeMeter([{ generationId: "gen-direct", costUsd: null }]);
+        const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => meter);
+        const executor = fakeExec(priced);
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
+          auth: fakeAuth(), createClaude: () => executor as never, createCodex: () => executor,
+          startMeter, modelSettings: { [KIMI]: { body: BODY } },
+        });
+        const result = await ex.invoke({ ...base, agentStage: "implementation" });
+        expect(startMeter).toHaveBeenCalledExactlyOnceWith({ upstream, addBody: { [KIMI]: BODY } });
+        const [call, options] = executor.invoke.mock.calls[0];
+        if (agent === "claude") {
+          expect(options).toEqual({ env: { ...selectedEnv, ANTHROPIC_BASE_URL: "http://127.0.0.1:39999", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
+        } else expect(call.openrouterBaseUrl).toBe("http://127.0.0.1:39999/v1");
+        expect(result.telemetry?.costUsd).toBe(0.25);
+        expect(collectedOpenRouterGenerations()).toEqual([]);
+        expect(meter.calls).not.toHaveBeenCalled();
+        expect(meter.close).toHaveBeenCalledOnce();
+      });
+
+      for (const body of [undefined, {}]) {
+        it.each(routes)(`leaves direct $authMode unchanged with ${body ? "empty" : "absent"} body`, async ({ agent, provider, authMode }) => {
+          const startMeter = vi.fn(async () => fakeMeter());
+          const executor = fakeExec();
+          const ex = createStageExecutor({
+            workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
+            auth: fakeAuth(), createClaude: () => executor as never, createCodex: () => executor,
+            startMeter, modelSettings: { [KIMI]: { body } },
+          });
+          await ex.invoke({ ...base, agentStage: "implementation", openrouterBaseUrl: "http://caller.invalid" });
+          expect(startMeter).not.toHaveBeenCalled();
+          const [call, options] = executor.invoke.mock.calls[0];
+          expect(call).toEqual({ ...base, ...(agent === "codex" ? { maxTurns: undefined } : {}), model: KIMI, invocationTimeoutMs: 2000, agentStage: "implementation" });
+          expect(call).not.toHaveProperty("openrouterBaseUrl");
+          expect(options).toEqual(agent === "claude" ? { env: selectedEnv } : undefined);
+        });
+      }
+
+      it.each(routes)("fails before auth or executor when direct $authMode proxy cannot start", async ({ agent, provider, authMode }) => {
+        const executor = fakeExec();
+        const auth = fakeAuth();
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
+          auth, createClaude: () => executor as never, createCodex: () => executor,
+          startMeter: async () => { throw new Error("unavailable"); }, modelSettings: { [KIMI]: { body: BODY } },
+        });
+        await expect(ex.invoke({ ...base, agentStage: "implementation" })).rejects.toMatchObject({
+          code: "MODEL_SETTINGS_NOT_APPLIED", message: "model settings cannot be applied: the proxy did not start",
+          failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message: "model settings cannot be applied: the proxy did not start" },
+        });
+        expect(auth.invoke).not.toHaveBeenCalled();
+        expect(executor.invoke).not.toHaveBeenCalled();
+      });
+
+      it("starts no body for an empty body entry", async () => {
+        const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(),
+          snapshot: withModel(withImpl("claude", "openrouter", "openrouter-api-key"), KIMI),
+          auth: fakeAuth(), createClaude: () => fakeExec() as never, startMeter,
+          modelSettings: { [KIMI]: { body: {} } },
+        });
+        await ex.invoke({ ...base, agentStage: "implementation" });
+        expect(startMeter).toHaveBeenCalledOnce();
+        expect(startMeter.mock.calls[0][0]).not.toHaveProperty("addBody");
+      });
+
+      it("throws MODEL_SETTINGS_NOT_APPLIED and starts no model process when the meter cannot start with a body", async () => {
+        const claude = fakeExec();
+        const auth = fakeAuth();
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(),
+          snapshot: withModel(withImpl("claude", "openrouter", "openrouter-api-key"), KIMI),
+          auth, createClaude: () => claude as never,
+          startMeter: async () => { throw new Error("meter unavailable"); },
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+        const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.code).toBe("MODEL_SETTINGS_NOT_APPLIED");
+        const expected = {
+          category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", attempt: 1,
+          retryable: false, message: "model settings cannot be applied: the OpenRouter meter did not start",
+          evidence: { truncated: false },
+        };
+        expect(err.failure).toEqual(expected);
+        // Implementation and review take the code from the attached record, not the message.
+        expect(classifyThrown(err, { stage: "implementation", attempt: 1 })).toEqual(expected);
+        expect(claude.invoke).not.toHaveBeenCalled();
+        expect(auth.invoke).not.toHaveBeenCalled();
+      });
+
+      it("refuses a saved body on Bedrock without starting a model process", async () => {
+        const claude = fakeExec();
+        const auth = fakeAuth();
+        const ex = createStageExecutor({
+          workspaceDir: "/tmp", legacy: fakeExec(),
+          snapshot: withModel(withImpl("claude", "bedrock", "bedrock"), KIMI),
+          auth, createClaude: () => claude as never,
+          modelSettings: { [KIMI]: { body: BODY } },
+        });
+        const err = await ex.invoke({ ...base, agentStage: "implementation" }).catch((e) => e);
+        const message = "model settings cannot be applied: provider bedrock is not supported";
+        expect(err.code).toBe("MODEL_SETTINGS_NOT_APPLIED");
+        expect(err.message).toBe(message);
+        expect(err.failure).toMatchObject({ category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message });
+        expect(claude.invoke).not.toHaveBeenCalled();
+        expect(auth.invoke).not.toHaveBeenCalled();
+      });
     });
 
     it("keeps the reported cost for a Claude + Anthropic invocation", async () => {
@@ -1305,7 +1699,7 @@ describe("stage-owned OpenRouter meter", () => {
 
   it("points a Claude + OpenRouter call at the meter origin, bypasses the proxy and stores metered cost and ids", async () => {
     const meter = {
-      baseUrl: "http://127.0.0.1:4010/api/v1",
+      refused: () => false, baseUrl: "http://127.0.0.1:4010/api/v1",
       calls: vi.fn(() => [{ generationId: "gen-claude", costUsd: "0.0004" }, { generationId: "gen-claude-2", costUsd: "0.0006" }]),
       close: vi.fn(async () => {}),
     };

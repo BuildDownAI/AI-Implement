@@ -55,6 +55,7 @@ import { EXECUTION_POLICY_ENV, MODEL_AUTH_BACKENDS, MODEL_AUTH_ENV, type ModelAu
 import { STAGE_NAMES } from "./agent-config.js";
 import { ACCOUNT_FALLBACK_CODES, AgentRecoveryRequiredError, createLegacyRecordingExecutor, createStageExecutor, type StageExecutorOptions } from "./pipeline/stage-executor.js";
 import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
+import { DEFAULT_MODEL_SETTINGS, type ModelSettings } from "./model-settings.js";
 import type { ReviewFixMetadataV1, ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
 import { ActivityReporter, type ActivityDetailValue } from "./pipeline/activity-reporter.js";
 import { DEFAULT_RETRY_POLICY, normalizeRetryPolicy, type RetryPolicy } from "./pipeline/retry-backoff.js";
@@ -478,6 +479,10 @@ export interface ResolvedRunnerInputs {
   sensitiveFiles: { add?: string[]; allow?: string[] } | undefined;
   dependencyTokenScope: "installation" | undefined;
   referenceRepos: ReferenceRepo[] | undefined;
+  /** Present only when the envelope asked the runner to ignore the prompt text and model line of
+   *  the repo `WORKFLOW.md` (run_config.repoPromptFiles === "ignore"). Absent on legacy env runs
+   *  and on every envelope that does not set it. Hooks are still read from `WORKFLOW.md`. */
+  repoPromptFiles?: "ignore";
   reviewers: ReviewerSelection[];
   reviewProcess: ReviewProcessId;
   trustedReviewAuthors: string[];
@@ -726,6 +731,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
     sensitiveFiles: cfg.sensitiveFiles,
     dependencyTokenScope: cfg.dependencyTokenScope,
     referenceRepos: cfg.referenceRepos,
+    ...(cfg.repoPromptFiles === "ignore" ? { repoPromptFiles: "ignore" as const } : {}),
     reviewOnly: cfg.reviewOnly,
     reviewers: validReviewerSelectionArray(cfg.reviewers) ? cfg.reviewers : DEFAULT_REVIEWER_SELECTION,
     reviewProcess: cfg.reviewProcess ?? "ai-implement",
@@ -864,6 +870,8 @@ export interface ConfiguredRunOptions {
   callDetails?: boolean;
   modelFallbacks?: StageExecutorOptions["fallbackModels"];
   accountFallbacks?: StageExecutorOptions["accountFallbacks"];
+  /** Per-model saved body parameters and context sizes. Defaults to `DEFAULT_MODEL_SETTINGS`. */
+  modelSettings?: ModelSettings;
   /** Local runs: the resolved snapshot. Managed runs read it from the envelope. */
   agentConfig?: ResolvedAgentSnapshotV1;
   /** Local runs: protected credential source. */
@@ -1126,14 +1134,16 @@ export async function prepareConfiguredRun(input: {
       onDiagnostic: (d) => console.log(`[model-auth] ${JSON.stringify(d)}`),
     });
   }
-  const callDetails = options.callDetails ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).callDetails : undefined);
-  const modelFallbacks = options.modelFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).modelFallbacks
-    : undefined);
-  const accountFallbacks = options.accountFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).accountFallbacks : undefined);
-  return buildConfiguredRun(snapshot, client, { ...options, callDetails, modelFallbacks, accountFallbacks }, syntheticProvider, implementationFullAccess);
+  const decoded = env.AI_IMPLEMENT_RUN_CONFIG ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG) : undefined;
+  const callDetails = options.callDetails ?? decoded?.callDetails;
+  const modelFallbacks = options.modelFallbacks ?? decoded?.modelFallbacks;
+  const accountFallbacks = options.accountFallbacks ?? decoded?.accountFallbacks;
+  // A local run, the dev harness and a runner started by an older orchestrator carry no settings:
+  // they keep the three default models' context sizes.
+  const modelSettings = options.modelSettings ?? decoded?.modelSettings ?? DEFAULT_MODEL_SETTINGS;
+  return buildConfiguredRun(
+    snapshot, client, { ...options, callDetails, modelFallbacks, accountFallbacks, modelSettings }, syntheticProvider, implementationFullAccess,
+  );
 }
 
 function buildConfiguredRun(
@@ -1193,6 +1203,7 @@ function buildConfiguredRun(
         callDetails: options.callDetails,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
+        modelSettings: options.modelSettings,
         auth,
         logLevel: args.logLevel,
         activityReporting: args.activityReporting,
@@ -1296,6 +1307,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     sensitiveFiles,
     dependencyTokenScope,
     referenceRepos,
+    repoPromptFiles,
     reviewers,
     reviewProcess,
     trustedReviewAuthors,
@@ -1369,11 +1381,17 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       PR_NUMBER: prNumber,
       PLANNING_CONTEXT: planningContext,
     });
-    workflowModel = parsed.frontMatter.model;
     setupHook = parsed.frontMatter.setup;
     verifyHook = parsed.frontMatter.verify;
     teardownHook = parsed.frontMatter.teardown;
-    if (parsed.body.trim()) implementationPrompt = parsed.body;
+    if (repoPromptFiles === "ignore") {
+      // Ignore only the prompt and model; a repo without its setup hook cannot build, so the
+      // hooks stay (no other file can hold them).
+      console.log("[runner] run_config.repoPromptFiles=ignore: skipping the WORKFLOW.md prompt and model; keeping its setup/verify/teardown hooks");
+    } else {
+      workflowModel = parsed.frontMatter.model;
+      if (parsed.body.trim()) implementationPrompt = parsed.body;
+    }
   }
   implementationPrompt = appendValidationCommandDiscipline(
     appendPipelineOwnedGitInstructions(implementationPrompt, prNumber),
@@ -1721,11 +1739,18 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     const finalFeedback = typeof authoritativeReviewOutputs.finalFeedback === "string"
       ? authoritativeReviewOutputs.finalFeedback
       : "";
-    // The post-push reviewer ran out of its configured turn cap and produced no verdict —
-    // a classified, inconclusive review, never a "did not approve" rejection. Reported with
-    // its own failureCode and the FailureRecord post-push-review.ts attached to its outputs,
-    // rather than folded into the generic REVIEW_UNAPPROVED/MAX_TURNS_EXHAUSTED wording below.
-    const reviewerTurnsExhausted = terminationReason === "reviewer_turns_exhausted";
+    const reviewerFailure = isFailureRecord(authoritativeReviewOutputs.failure)
+      ? authoritativeReviewOutputs.failure
+      : undefined;
+    // A reviewer ran out of its configured turn cap and produced no verdict — a classified,
+    // inconclusive review, never a "did not approve" rejection. The post-push reviewer marks
+    // this with `terminationReason: "reviewer_turns_exhausted"`; the in-loop review instead
+    // stops through feedback-loop's ordinary non-transient `review_error` path, so its
+    // classified `REVIEWER_TURNS_EXHAUSTED` record is what identifies this outcome. Report
+    // both with their own failureCode and FailureRecord rather than folding them into the
+    // generic REVIEW_UNAPPROVED/MAX_TURNS_EXHAUSTED wording below.
+    const reviewerTurnsExhausted = terminationReason === "reviewer_turns_exhausted"
+      || reviewerFailure?.code === "REVIEWER_TURNS_EXHAUSTED";
     // A transient provider outage that outlasted the stage-retry budget: never a
     // rejection, so it gets its own failureCode/wording instead of REVIEW_UNAPPROVED's
     // "did not approve" — the reviewer never ran to a verdict, or the implementer's
@@ -1737,9 +1762,6 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     // it gets its own failureCode/wording instead of REVIEW_UNAPPROVED's "did
     // not approve" (AII-736).
     const checksPermissionDenied = terminationReason === "checks_permission_denied";
-    const reviewerFailure = isFailureRecord(authoritativeReviewOutputs.failure)
-      ? authoritativeReviewOutputs.failure
-      : undefined;
     // The verify hook still failed after the last iteration. Never a review verdict, so it gets
     // its own failureCode/wording; the hook's output tail rides in finalFeedback.
     const verifyFailed = terminationReason === "verify_failed";
@@ -1794,7 +1816,9 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       : verifyFailed
       ? `The repository's verify hook still failed after ${iterations} iteration(s), so the review did not examine the last pass.\n\n${finalFeedback}`
       : reviewerTurnsExhausted
-      ? `🟠 ${SECOND_REVIEW} did not finish. A reviewer used all of its permitted steps (${reviewMaxTurns}), so the review is incomplete.\n\n${finalFeedback.slice(0, 500)}\n\nSee the PR for completed reviewer reports and remaining review work.`
+      ? postPushReviewRejected
+        ? `🟠 ${SECOND_REVIEW} did not finish. A reviewer used all of its permitted steps (${reviewMaxTurns}), so the review is incomplete.\n\n${finalFeedback.slice(0, 500)}\n\nSee the PR for completed reviewer reports and remaining review work.`
+        : `🟠 ${FIRST_REVIEW} did not finish. A reviewer used all of its permitted steps (${reviewMaxTurns}), so the review is incomplete.\n\n${finalFeedback.slice(0, 500)}\n\n${prUrl ? "The implementation work is preserved in a draft pull request." : "The implementation work was not pushed."}`
       : providerUnavailable
         // The outage gets its own first line. The ticket comment renders the FailureRecord, not
         // this reason. When the run opened no PR, the stuck-job "Last run status" cell and the

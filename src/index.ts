@@ -3,6 +3,8 @@ import "./restate/log-level-boot.js";
 import { buildClaudeReviewRepairInput } from "./claude-review-start.js";
 import { createClaudeReviewRepair, claudeReviewRepairClient } from "./restate/claude-review-repair.js";
 import { createClaudeReviewStart, claudeReviewStartClient } from "./restate/claude-review-start.js";
+import { createMergeCapture, createMergeCaptureSender, mergeCaptureClient } from "./restate/merge-capture.js";
+import { capturePrMerge, markCaptureGone } from "./merge-capture.js";
 import { handleKgPackageUpload } from "./kg-package-upload.js";
 import { DATA_ROOT as KG_PACKAGE_DATA_ROOT } from "./kg-refresh.js";
 import { resolveKgRefreshSource, setBootKgRefreshSource, kgRefreshRunRepo, getBootKgRefreshSource } from "./kg-refresh-source.js";
@@ -111,7 +113,7 @@ import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
 import { getStepRecord, getStepsByJobId, initStepLogTable } from "./step-log.js";
-import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache, readFlyMachinesViaAdminQuery } from "./orchestrator-settings.js";
+import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRepoPromptFiles, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache, readFlyMachinesViaAdminQuery } from "./orchestrator-settings.js";
 import { seedSettingsFromEnv } from "./seed-once-settings.js";
 import { handleRunnerReviewPublication, createReviewPublicationIngressClient, handleRunnerPlanningContext, handleRunnerProgress, handleRunnerCycleSummary, handleRunnerResult, resubmitPendingGapFillReviews, ReviewFixIntakeUnavailableError, handleRunnerActivity, handleKgTrackerDataRequest, handleKgScopeRequest, planningDispatchBlockReason } from "./runner-callback.js";
 import { CYCLE_SUMMARY_MAX_BYTES } from "./pipeline/cycle-summary.js";
@@ -1102,7 +1104,7 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
   });
 
   // Process any pending reconciliation jobs triggered by merged PRs
-  await processReconciliations(config, registry);
+  await processReconciliations(registry);
 
   // Recover a missed close webhook for an active Restate owner. Cancellation
   // remains durable during deploy hold; unknown GitHub state leaves authority
@@ -3456,20 +3458,12 @@ async function startupReconciliation(config: AppConfig, registry: ProviderRegist
 /**
  * Thin wrapper: adapts registry + mappings to runReconciliations.
  */
-async function processReconciliations(config: AppConfig, registry: ProviderRegistry): Promise<void> {
+async function processReconciliations(registry: ProviderRegistry): Promise<void> {
   const teamRepoMap = getMappings();
-  let appBotLogin: string | undefined;
-  try {
-    const slug = await getAppSlug(config.githubAppId, config.githubAppPrivateKey);
-    appBotLogin = `${slug}[bot]`;
-  } catch {
-    // Non-fatal; runner commits won't be bucketed separately
-  }
   await runReconciliations({
     mappingForRepo: (repo, prNumber) => resolvePrMapping(teamRepoMap, repo, prNumber),
     resolveProvider: (mapping) => registry.forMapping(mapping),
-    tokenForOwner: (owner) => getInstallationToken(config.githubAppId, config.githubAppPrivateKey, owner),
-    appBotLogin,
+    captureMerge: createMergeCaptureSender({ canStartWork: restateCanStartWork, send: mergeCaptureClient().send }),
   });
 }
 
@@ -3950,6 +3944,7 @@ async function processLegacyReviewFixQueue(config: AppConfig, registry: Provider
               ...managedRunConfigFields(ghaFixDecision),
               runnerImage,
               retryPolicy: getRetryPolicy(),
+              repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
             })
           : {
               issue_id: fix.issueId,
@@ -5729,8 +5724,10 @@ async function main(): Promise<void> {
   const claudeReviewStart = createClaudeReviewStart({ appId: config.githubAppId,
     privateKey: config.githubAppPrivateKey, getInstallationToken,
     getPullRequest: getClaudeReviewPullRequest, postWorkflowDispatch });
+  const mergeCapture = createMergeCapture({ appId: config.githubAppId,
+    privateKey: config.githubAppPrivateKey, getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone });
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
-    startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
+    startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
     registerRestateEndpoint,
     refreshCache: () => refreshRunnerBackendCache({ readFlyMachines: readFlyMachinesViaAdminQuery }),
     cacheLoaded: () => getRunnerBackendSource() === "restate",

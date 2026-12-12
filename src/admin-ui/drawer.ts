@@ -137,9 +137,16 @@ export const drawerScript = `
   function reviewIncompleteCauseFromFailure(failure) {
     if (!failure || typeof failure.code !== 'string') return null;
     if (failure.code === 'REVIEWER_TURNS_EXHAUSTED') {
+      // The record's stage names which review stopped: post-push-review/<n> is the second
+      // review; the in-loop review's feedback-loop/review-<n> is the first.
+      const stage = typeof failure.stage === 'string' ? failure.stage : '';
+      const secondReview = stage === '' || stage.includes('post-push-review');
       return {
         title: 'Review incomplete',
-        detail: 'The second review (on the pull request) did not finish. A reviewer used all of its permitted steps.',
+        detail: (secondReview
+          ? 'The second review (on the pull request)'
+          : 'The first review (before the pull request)')
+          + ' did not finish. A reviewer used all of its permitted steps.',
         cause: 'reviewer turn limit',
         limit: failure.reviewMaxTurns,
         reviewer: reviewerNameFromFailure(failure),

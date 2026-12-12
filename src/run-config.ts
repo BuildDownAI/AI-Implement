@@ -1,4 +1,5 @@
 import type { ModelPriceRates } from "./model-price-estimate.js";
+import { checkModelSettings, type ModelSettings } from "./model-settings.js";
 import type { ReferenceRepo } from "./reference-repos.js";
 import { DEFAULT_RETRY_POLICY, type RetryPolicy } from "./pipeline/retry-backoff.js";
 import type { RepoMapping, ReviewerSelection } from "./config.js";
@@ -140,6 +141,10 @@ export function copyAccountFallbacks(value: unknown): AccountFallbacks | undefin
 export interface RunConfigV1 {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  /** Saved request parameters and context sizes keyed by exact model id (AII-2337). Absent uses runner defaults.
+   *  An explicit empty map clears all overrides; a present-but-invalid map fails encode/decode rather than
+   *  being dropped, since a run must not start with settings the runner cannot read. */
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
   v: 1;
   issue: { id: string; identifier: string; title: string; description: string };
@@ -189,6 +194,13 @@ export interface RunConfigV1 {
   dependencyTokenScope?: "installation";
   /** Reference repositories cloned read-only into the workspace. Absent on planning and kg-refresh dispatches. */
   referenceRepos?: ReferenceRepo[];
+  /** `"ignore"` tells the runner to skip the prompt text and `model` front matter of the repo
+   *  prompt file: `PLANNING.md` on a planning run, `WORKFLOW.md` on an implementation or
+   *  gap-analysis run. The hosted implementation run still reads `WORKFLOW.md` for its
+   *  `setup`/`verify`/`teardown` hooks. Only the exact string `"ignore"` is kept; any other
+   *  value is dropped during decode (a new runner must survive an old orchestrator during a
+   *  deploy) and absence preserves today's behavior. */
+  repoPromptFiles?: "ignore";
   /** Which reviewers run on this project's PRs. Absent = runner uses DEFAULT_REVIEWER_SELECTION. */
   reviewers?: ReviewerSelection[];
   /** The project's review process (ADR 038). Absent = `ai-implement`. */
@@ -561,6 +573,7 @@ export function runConfigFromTaskDocument(params: TaskDocumentParams, issueId: s
 export interface ImplRunConfigInput {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
   issue: { id: string; identifier: string; title: string; description?: string | null; profiles?: string[]; assigneeName?: string };
   mapping: RepoMapping;
@@ -570,6 +583,7 @@ export interface ImplRunConfigInput {
   retryPolicy: RetryPolicy;
   /** Already-resolved snapshot, validated and copied as-is; the builder never resolves settings. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
 }
 
 /**
@@ -584,6 +598,7 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
   return buildRunConfig({
     modelPrices: input.modelPrices,
     modelFallbacks: input.modelFallbacks,
+    modelSettings: input.modelSettings,
     accountFallbacks: input.accountFallbacks,
     runnerPhase: "implementation",
     issue,
@@ -593,12 +608,15 @@ export function buildImplRunConfig(input: ImplRunConfigInput): RunConfigV1 {
     groupingParent,
     retryPolicy,
     agentConfig,
+    repoPromptFiles: input.repoPromptFiles,
   });
 }
 
 export interface RunConfigBuildInput {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  /** Passed through unchecked by the builders; `pickKnownKeys` validates it on encode/decode. */
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
   runnerPhase: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
   issue: { id: string; identifier: string; title: string; description?: string | null; profiles?: string[]; assigneeName?: string };
@@ -616,6 +634,7 @@ export interface RunConfigBuildInput {
   reviewFix?: ReviewFixMetadataV1;
   /** Already-resolved snapshot, validated and copied as-is; the builder never resolves settings. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
   /** Private run credentials (AII-983). Only the GitHub Actions envelope sets this, with private
    *  transport; encode the result with `encodeTrustedRunConfig`, since `encodeRunConfig` drops it. */
   credentials?: RunCredentialsV1;
@@ -635,6 +654,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
   return {
     ...(modelPrices ? { modelPrices } : {}),
     ...(modelFallbacks ? { modelFallbacks } : {}),
+    ...(input.modelSettings !== undefined ? { modelSettings: input.modelSettings } : {}),
     ...(accountFallbacks ? { accountFallbacks } : {}),
     v: 1,
     issue: {
@@ -672,6 +692,7 @@ export function buildRunConfig(input: RunConfigBuildInput): RunConfigV1 {
       : {}),
     ...(input.reviewFix ? { reviewFix: input.reviewFix } : {}),
     ...(input.agentConfig !== undefined ? { agentConfig: validateResolvedAgentSnapshot(input.agentConfig) } : {}),
+    ...(input.repoPromptFiles === "ignore" ? { repoPromptFiles: "ignore" as const } : {}),
   };
 }
 
@@ -749,7 +770,7 @@ function validReviewerMaxTurns(value: unknown): value is number {
 function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   const { v, issue, prNumber, baseBranch, runnerPhase, branchPrefix, skillsRepo,
     runnerCallbackUrl, maxTurns, maxIterations, commentInstruction, sensitiveFiles,
-    profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, kgSourceRepo,
+    profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, repoPromptFiles, kgSourceRepo,
     kgDryRun, kgSourceRef, referenceRepos, baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
     reviewers, reviewProcess, trustedReviewAuthors, retryPolicy, reviewFix, agentConfig } = cfg;
   const out: RunConfigV1 = { v, issue };
@@ -757,6 +778,12 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (prices) out.modelPrices = prices;
   const fallbacks = copyModelFallbacks(cfg.modelFallbacks);
   if (fallbacks) out.modelFallbacks = fallbacks;
+  if (cfg.modelSettings !== undefined) {
+    // Fail closed: a run must never start with settings the runner cannot read.
+    const checked = checkModelSettings(cfg.modelSettings);
+    if (!checked.ok) throw new Error(`invalid run_config.modelSettings: ${checked.error}`);
+    out.modelSettings = checked.value;
+  }
   const accounts = copyAccountFallbacks(cfg.accountFallbacks);
   if (accounts) out.accountFallbacks = accounts;
   if (prNumber !== undefined) out.prNumber = prNumber;
@@ -785,6 +812,9 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (planningContext !== undefined) out.planningContext = planningContext;
   if (groupingParent !== undefined) out.groupingParent = groupingParent;
   if (dependencyTokenScope !== undefined) out.dependencyTokenScope = dependencyTokenScope;
+  // Drop-on-invalid: only the exact string is meaningful, and an unexpected value must not fail
+  // a run (an old orchestrator and a new runner can meet during a deploy).
+  if (repoPromptFiles === "ignore") out.repoPromptFiles = "ignore";
   if (kgSourceRepo !== undefined) out.kgSourceRepo = kgSourceRepo;
   if (baseline !== undefined) out.baseline = baseline;
   if (kgBaseMode !== undefined) out.kgBaseMode = kgBaseMode;

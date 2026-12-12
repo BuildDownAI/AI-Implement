@@ -73,6 +73,16 @@ risk: low|medium|high
 -->`;
 }
 
+/**
+ * Appended directly after a repository `PLANNING.md` body. The runner's write policy only allows
+ * Write under `ai-output/comments/`, so a repo file that says to post the plan to the ticketing
+ * system (or not to create files) would leave the run with no readable Markdown plan. This
+ * paragraph restates the output rule and overrides any conflicting instruction in the repo file.
+ * The built-in default prompt already says this and does not receive an appended copy.
+ */
+export const PLANNING_OUTPUT_RULE =
+  "**Plan output (runner instruction):** Write the plan as Markdown files under `ai-output/comments/`, each prefixed with a two-digit sequence number (for example `01-implementation-map.md`). This replaces any other instruction about where to post the plan or whether to create files: do not post to the ticketing system, and do not skip writing the files.";
+
 export interface RunPlanningOptions {
   workspaceDir?: string;
   executor?: PlanningExecutor;
@@ -310,7 +320,8 @@ export async function runPlanningLocally(
   if (existsSync(planningMdPath)) {
     const parsed = parseWorkflowMd(readFileSync(planningMdPath, "utf-8"), subs);
     if (parsed.frontMatter.model) model = opts.model ?? parsed.frontMatter.model;
-    if (parsed.body.trim()) prompt = parsed.body;
+    // The fixed output rule follows the repo body so the model always knows where to write.
+    if (parsed.body.trim()) prompt = `${parsed.body}\n\n${PLANNING_OUTPUT_RULE}`;
   }
   const skills = installPlanningSkills(opts.skillsRepo, opts.agentConfig);
   ({ prompt } = await withPlanningReferenceRepos(prompt, { referenceRepos: opts.referenceRepos, callbackUrl: opts.callbackUrl, workspaceDir: opts.workspaceDir }));
@@ -411,6 +422,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   let agentConfig: ResolvedAgentSnapshotV1 | undefined;
   let skillsRepo: string | undefined;
   let referenceRepos: ReferenceRepo[] | undefined;
+  let ignoreRepoPromptFiles = false;
   let malformedConfiguredIntent = false;
   const rawConfig = process.env.AI_IMPLEMENT_RUN_CONFIG;
   if (rawConfig) {
@@ -422,6 +434,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       agentConfig = cfg.agentConfig;
       skillsRepo = cfg.skillsRepo;
       referenceRepos = cfg.referenceRepos;
+      ignoreRepoPromptFiles = cfg.repoPromptFiles === "ignore";
     } catch {
       // Malformed envelope: fall back to env vars without failing — unless it shows configured intent (an
       // `agentConfig` or a protected grant), which is authoritative and must never degrade to legacy execution.
@@ -474,9 +487,16 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   let prompt = buildDefaultPlanningPrompt(subs);
   const planningMdPath = join(workspaceDir, "PLANNING.md");
   if (existsSync(planningMdPath)) {
-    const parsed = parseWorkflowMd(readFileSync(planningMdPath, "utf-8"), subs);
-    if (parsed.frontMatter.model) model = process.env.CLAUDE_MODEL || parsed.frontMatter.model;
-    if (parsed.body.trim()) prompt = parsed.body;
+    if (ignoreRepoPromptFiles) {
+      // The orchestrator asked the runner to ignore the repo prompt file; the built-in prompt and
+      // model stand, and the operator can see why the file had no effect.
+      console.log("[planning] run_config.repoPromptFiles=ignore: skipping the PLANNING.md prompt and model");
+    } else {
+      const parsed = parseWorkflowMd(readFileSync(planningMdPath, "utf-8"), subs);
+      if (parsed.frontMatter.model) model = process.env.CLAUDE_MODEL || parsed.frontMatter.model;
+      // The fixed output rule follows the repo body so the model always knows where to write.
+      if (parsed.body.trim()) prompt = `${parsed.body}\n\n${PLANNING_OUTPUT_RULE}`;
+    }
   }
   const skills = installPlanningSkills(skillsRepo, agentConfig);
   ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));

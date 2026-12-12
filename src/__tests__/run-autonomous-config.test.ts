@@ -15,6 +15,7 @@ import { EXPECTED, NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, mak
 import { makeExecutor } from "./helpers/builders.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { DEFAULT_REVIEWER_SELECTION } from "../config.js";
+import { DEFAULT_MODEL_SETTINGS } from "../model-settings.js";
 
 const BASE_ENV = {
   GITHUB_OWNER: "o",
@@ -41,6 +42,27 @@ describe("resolveRunnerInputs", () => {
       const inputs = resolveRunnerInputs(env as NodeJS.ProcessEnv);
       expect(inputs.issueIdentifier).toBe("AII-9");
       expect(inputs.maxTurns).toBe(7);
+    });
+
+    it("sets repoPromptFiles only when the envelope carries the exact value", () => {
+      const base = { v: 1 as const, issue: { id: "e", identifier: "AII-9", title: "t", description: "d" } };
+      const withIgnore = resolveRunnerInputs({
+        AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig({ ...base, repoPromptFiles: "ignore" }),
+        ...BASE_ENV,
+      } as NodeJS.ProcessEnv);
+      expect(withIgnore.repoPromptFiles).toBe("ignore");
+
+      const absent = resolveRunnerInputs({
+        AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(base),
+        ...BASE_ENV,
+      } as NodeJS.ProcessEnv);
+      expect("repoPromptFiles" in absent).toBe(false);
+
+      const invalid = resolveRunnerInputs({
+        AI_IMPLEMENT_RUN_CONFIG: Buffer.from(JSON.stringify({ ...base, repoPromptFiles: "other" }), "utf-8").toString("base64"),
+        ...BASE_ENV,
+      } as NodeJS.ProcessEnv);
+      expect("repoPromptFiles" in invalid).toBe(false);
     });
 
     it("maps all envelope fields correctly", () => {
@@ -894,6 +916,74 @@ describe("prepareConfiguredRun", () => {
     expect(a).not.toMatch(/key|token|secret/i);
     const [c] = await idsFor();
     expect(c).not.toBe(a);
+  });
+
+  describe("modelSettings", () => {
+    const KIMI = "moonshotai/kimi-k3.1-pro";
+    const withReviewModel = (model: string) => ({
+      ...snap,
+      stages: { ...snap.stages, review: { ...snap.stages.review, model } },
+    });
+    const envelopeWith = (s: typeof snap, modelSettings?: Record<string, unknown>) => ({
+      ...envelopeEnv(s, makeGrant(s)),
+      AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
+        v: 1,
+        issue: { id: "i1", identifier: "AII-1", title: "t", description: "d" },
+        agentConfig: s,
+        credentials: { version: 1, modelAuthGrant: makeGrant(s) },
+        ...(modelSettings ? { modelSettings } : {}),
+      } as Parameters<typeof encodeTrustedRunConfig>[0]),
+    });
+    /** The env the Claude double receives for one review invoke. */
+    const claudeEnv = async (s: typeof snap, env: Record<string, string>, options: ConfiguredRunOptions = {}) => {
+      const seen: Array<Record<string, string>> = [];
+      const claude: LLMExecutor = {
+        invoke: vi.fn(async (_p, o?: { env: Record<string, string> }) => {
+          seen.push(o!.env);
+          return { stdout: "", exitCode: 0, tokensUsed: 0 };
+        }) as LLMExecutor["invoke"],
+      };
+      const run = (await prepare(env, { modelAuthClient: fakeClient(), ...options }, s))!;
+      const ex = run.createExecutor({ workspaceDir: "/tmp/ws-x", legacy: claude });
+      await ex.invoke({ prompt: "p", model: "caller", agentStage: "review" });
+      return seen[0];
+    };
+
+    it("applies the envelope's map to the stage executor, replacing the defaults", async () => {
+      const s = withReviewModel(KIMI);
+      const env = await claudeEnv(s, envelopeWith(s, { [KIMI]: { contextTokens: 777_777 } }));
+      expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("777777");
+    });
+
+    it("keeps a cleared envelope map empty instead of restoring default context sizes", async () => {
+      for (const model of Object.keys(DEFAULT_MODEL_SETTINGS)) {
+        const s = withReviewModel(model);
+        const env = await claudeEnv(s, envelopeWith(s, {}));
+        expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBeUndefined();
+      }
+    });
+
+    it("prefers an explicit modelSettings option over the envelope", async () => {
+      const s = withReviewModel(KIMI);
+      const env = await claudeEnv(
+        s,
+        envelopeWith(s, { [KIMI]: { contextTokens: 777_777 } }),
+        { modelSettings: { [KIMI]: { contextTokens: 424_242 } } },
+      );
+      expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("424242");
+    });
+
+    it("uses DEFAULT_MODEL_SETTINGS without an envelope and with an envelope that omits modelSettings", async () => {
+      const s = withReviewModel(KIMI);
+      const expected = String(DEFAULT_MODEL_SETTINGS[KIMI].contextTokens);
+      expect(expected).toBe("1000000");
+      // No AI_IMPLEMENT_RUN_CONFIG: the local path.
+      const local = await claudeEnv(s, {}, { agentConfig: s, localCredentialPort: { load: vi.fn() } });
+      expect(local.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe(expected);
+      // An envelope with no modelSettings field.
+      const enveloped = await claudeEnv(s, envelopeWith(s));
+      expect(enveloped.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe(expected);
+    });
   });
 
   it("requires an explicit agentStage and never infers one", async () => {

@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "./orchestrator-settings.js";
 /**
  * Production `ReviewFixWorkerPort` (AII-829) for the Restate review-fix pilot
  * (AII-769/AII-793): the only capability that calls out to GitHub Actions on
@@ -337,6 +338,7 @@ function buildLaunchInputs(
       deadlineAt: plan.deadlineAt,
     },
     retryPolicy,
+    repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
     ...managedRunConfigFields(managed ? { ...managed, kind: "launch" } : undefined),
   });
 
@@ -468,6 +470,7 @@ export function reviewFixAttemptStoreScopeStore(source: ReviewFixWorkerAttemptSc
 export interface ManagedReviewFixLaunch {
   snapshot: ResolvedAgentSnapshotV1;
   fallbackModels?: Extract<ManagedDispatchDecision, { kind: "launch" }>["fallbackModels"];
+  modelSettings?: Extract<ManagedDispatchDecision, { kind: "launch" }>["modelSettings"];
   accountFallbacks?: Extract<ManagedDispatchDecision, { kind: "launch" }>["accountFallbacks"];
   credentials: RunCredentialsV1;
   settle(outcome: "accepted" | "rejected" | "unknown"): void;

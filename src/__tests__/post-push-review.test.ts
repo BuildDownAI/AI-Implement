@@ -1,3 +1,4 @@
+import { collectedPushedCommits, recordPushedCommits, resetJobAccounting } from "../pipeline/job-accounting.js";
 import * as hookScripts from "../pipeline/steps/hooks.js";
 import { IMPLEMENT_CONTINUATION_NOTE } from "../pipeline/feedback-loop-core.js";
 import pr1546 from "./fixtures/claude-review-pr-1546.json";
@@ -8623,5 +8624,40 @@ describe("verify hook before post-push fixes", () => {
         expect(hookSpy).not.toHaveBeenCalled();
       }
     }
+  });
+});
+
+
+describe("fix-pass pushed commit accounting (AII-2344)", () => {
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it.each([
+    { outcome: "success", pushedSha: undefined },
+    { outcome: "success", pushedSha: "1".repeat(40) },
+    { outcome: "push failure", pushedSha: "1".repeat(40) },
+    { outcome: "HEAD failure", pushedSha: "1".repeat(40) },
+    { outcome: "empty HEAD", pushedSha: "1".repeat(40) },
+  ])("records only freshly resolved, successfully pushed fixes: $outcome (lease=$pushedSha)", async ({ outcome, pushedSha }) => {
+    const initialSha = "1".repeat(40);
+    const fixSha = "2".repeat(40);
+    recordPushedCommits([initialSha]);
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: outcome === "empty HEAD" ? "\n" : `${fixSha}\n`, exitCode: outcome === "HEAD failure" ? 1 : 0 };
+      if (args[0] === "ls-remote") return { stdout: `${initialSha}\trefs/heads/ai-implement/aii-200-x\n`, exitCode: 0 };
+      if (args[0] === "push" && outcome === "push failure") return { stdout: "rejected", exitCode: 1 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const ghSpawn = vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "diff" : "", exitCode: 0 }));
+    const invoke = vi.fn(async () => structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "Fix validation." }], summary: "Fix validation.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the diff." }] }));
+    const run = runReview(makeCtx(invoke), { prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [], pushedSha, ghSpawn, gitSpawn }, { report: vi.fn(async () => undefined) });
+    if (outcome === "push failure") await expect(run).rejects.toThrow("git push");
+    else {
+      const result = await run;
+      expect(result.forcePushedRevisions).toBe(1);
+    }
+    expect(collectedPushedCommits()).toEqual(outcome === "success" ? [initialSha, fixSha] : [initialSha]);
   });
 });

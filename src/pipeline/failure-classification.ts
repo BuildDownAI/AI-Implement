@@ -44,8 +44,9 @@ export interface FailureRecord {
   /** Human-readable one-liner, redacted. */
   message: string;
   /** Set only when code is REVIEWER_TURNS_EXHAUSTED — the configured `retryPolicy.reviewMaxTurns`
-   *  cap the reviewer hit, stamped on at the one place it's known (post-push-review.ts) so both
-   *  the callback path and the monitor path render the same cap from the persisted record. */
+   *  cap the reviewer hit, stamped on at the two places it's known (review.ts for the in-loop
+   *  review, post-push-review.ts for the second review) so the callback path and the monitor
+   *  path render the same cap from the persisted record. */
   reviewMaxTurns?: number;
   evidence: {
     stdoutTail?: string; // redacted, <= EVIDENCE_TAIL_BYTES
@@ -63,6 +64,32 @@ export interface FailureRecord {
 }
 
 export const EVIDENCE_TAIL_BYTES = 8 * 1024;
+
+/**
+ * A model call whose saved settings could not be applied. Shared by `stage-executor.ts` and
+ * `codex-executor.ts` (which cannot import the former: that import is a cycle).
+ *
+ * Both parts are required. Planning reports only the `code` property (`describeConfiguredFailure`);
+ * implementation and review take the code from the attached `failure` record (`classifyThrown`),
+ * which classifies an error as `UNKNOWN` when the record is absent.
+ */
+export function modelSettingsNotApplied(
+  stage: string,
+  message: string,
+): Error & { code: "MODEL_SETTINGS_NOT_APPLIED"; failure: FailureRecord } {
+  return Object.assign(new Error(message), {
+    code: "MODEL_SETTINGS_NOT_APPLIED" as const,
+    failure: {
+      category: "config",
+      code: "MODEL_SETTINGS_NOT_APPLIED",
+      stage,
+      attempt: 1,
+      retryable: false,
+      message,
+      evidence: { truncated: false },
+    } satisfies FailureRecord,
+  });
+}
 
 /** The closed set `RunTelemetry["outcome"]` accepts — mirrored here so `isFailureRecord` can
  *  validate `evidence.llmOutcome` against the real union instead of merely `typeof === "string"`,
