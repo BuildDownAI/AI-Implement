@@ -3332,6 +3332,66 @@ describe("runAutonomous", () => {
     expect(body.failure).toEqual(reviewerFailure);
   });
 
+  it("uses REVIEWER_TURNS_EXHAUSTED with the in-loop review's failure when the first review exhausts its turn cap", async () => {
+    // feedback-loop reports an ordinary non-transient review_error, but carries the
+    // classified record. The run-level classification must key on that record, not on the
+    // generic review_error termination reason, or the ticket reads "did not approve".
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const reviewerFailure = {
+      category: "invalid_output" as const,
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      stage: "feedback-loop/review-1",
+      attempt: 1,
+      retryable: false,
+      message: "Review LLM invocation used all of its permitted turns (37)",
+      evidence: { truncated: false },
+      reviewMaxTurns: 37,
+    };
+    const postPushReviewRun = vi.fn().mockRejectedValue(new Error("skipped step must not run"));
+    const { pipeline, runner } = makeStepsPipeline([
+      [
+        "feedback-loop",
+        {
+          run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs({
+            approved: false,
+            finalFeedback: "Review step failed and was skipped: Error: Review LLM invocation used all of its permitted turns (37)",
+            terminationReason: "review_error",
+            failure: reviewerFailure,
+          })),
+        },
+      ],
+      ["push", { run: vi.fn().mockResolvedValue(openedPr(11, { draft: true })) }],
+      ["post-push-review", { run: postPushReviewRun }],
+    ]);
+    pipeline.steps[2].skip = () => true;
+
+    const result = await runAutonomous({
+      workspaceDir,
+      pipeline,
+      runner,
+      reporter: new NoopStepReporter(),
+      llmExecutor: makeExecutor(),
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const body = resultBody(fake) as {
+      failureCode: string;
+      failureReason: string;
+      failure?: typeof reviewerFailure;
+    };
+    expect(postPushReviewRun).not.toHaveBeenCalled();
+    expect(body.failureCode).toBe("REVIEWER_TURNS_EXHAUSTED");
+    expect(body.failureReason).toContain("The first review (before the pull request) did not finish.");
+    expect(body.failureReason).toContain("permitted steps (37)");
+    expect(body.failureReason).not.toContain("The second review");
+    expect(body.failureReason).not.toContain("did not approve");
+    expect(body.failure).toEqual(reviewerFailure);
+  });
+
   it("forwards reviewedHeadSha as externalReviewPending.headSha when the run ends external_review_pending", async () => {
     vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
     vi.stubEnv("RUN_TOKEN", "run-token");
