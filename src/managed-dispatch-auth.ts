@@ -129,7 +129,7 @@ export async function prepareManagedDispatch(
     // Read and check the settings before `prepareAgentRun` stores the snapshot and mints the grant: a read that
     // fails after it would leave a grant nothing releases. A failed read or bad answer holds the launch (fail closed).
     if (runtime.readModelSettings) {
-      const checked = checkModelSettings(await runtime.readModelSettings());
+      const checked = checkModelSettings(await runtime.readModelSettings(req.backend));
       if (!checked.ok) throw new Error("invalid model settings");
       modelSettings = checked.value;
     }

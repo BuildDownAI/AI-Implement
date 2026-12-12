@@ -283,6 +283,7 @@ describe("model settings read (AII-2338)", () => {
     const prepare = vi.spyOn(prepMod, "prepareAgentRun");
     const decision = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
     expect(reader).toHaveBeenCalledTimes(1);
+    expect(reader).toHaveBeenCalledWith(req().backend);
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(reader.mock.invocationCallOrder[0]).toBeLessThan(prepare.mock.invocationCallOrder[0]!);
     // `checkModelSettings` returns a clean JSON copy; the value is equal, not the same object.

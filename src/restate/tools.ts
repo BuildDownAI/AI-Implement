@@ -67,7 +67,7 @@ import { runKgRefreshPreflight, MIN_FREE_BYTES, type KgRefreshStage, type KgRefr
 import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
-import { ModelSettingsObject } from "./model-settings.js";
+import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -1704,20 +1704,20 @@ export const setRunProfileTool = tool(
 
 export const getModelSettingsTool = tool(
   {
-    description: "Read the saved per-model settings map, or its default before the first save.",
-    input: z.object({}),
+    description: "Read a runner backend’s model settings map, or its default before the first save.",
+    input: z.object({ backend: modelSettingsBackendSchema }).strict(),
     role: "user",
     operation: "read",
   },
-  async (ctx): Promise<ToolResponse> => ({
-    content: [{ type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, "orchestrator").get(), null, 2) }],
+  async (ctx, input): Promise<ToolResponse> => ({
+    content: [{ type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, input.args.backend).get(), null, 2) }],
   }),
 );
 
 export const setModelSettingsTool = tool(
   {
-    description: "Replace the whole per-model settings map; an empty map clears all settings.",
-    input: z.object({ settings: z.unknown() }),
+    description: "Save one model entry for a runner backend; null removes that model. Returns the full runner map.",
+    input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.record(z.string(), z.unknown()).nullable() }).strict(),
     role: "admin",
     operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
@@ -1725,7 +1725,7 @@ export const setModelSettingsTool = tool(
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
     try {
-      return reply(await ctx.objectClient(ModelSettingsObject, "orchestrator").set(input.args.settings));
+      return reply(await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry: input.args.entry }));
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
       throw err;

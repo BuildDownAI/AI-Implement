@@ -193,8 +193,12 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 The per-model settings are a map from the exact model id a run sends to one entry:
 `{ "body": { ... }, "contextTokens": 1000000 }`. `body` holds request parameters the runner
 adds to a model request, and `contextTokens` is the Claude Code context size (see
-[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Edit the
-map on the Models & providers page; the run config carries it to the runner, and the runner
+[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
+Read it with `get_model_settings({ backend })` and save one model with
+`set_model_settings({ backend, model, entry })`. The Models & providers page editor
+is removed until the runner-specific control lands in the second child of AII-2382;
+the page shows a note directing operators to the tools in the meantime. At launch, the run config carries the selected
+backend’s map to the runner, and the runner
 applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
 own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
 warning.
@@ -258,37 +262,33 @@ The first saved setting is for `moonshotai/kimi-k3.1-pro`, which keeps its reque
 
 #### Saving the map safely
 
-The map is one value for the whole orchestrator. Two facts follow, and both
-caused a fault in the live test of 2026-12-12 (AII-2317):
-
-- **A save replaces the whole map.** `set_model_settings` and the page editor
-  write the map that the caller sends. An entry that a different person or
-  session saved after the caller's last read is removed. In the live test, a
-  session read the map, a second session saved a `z-ai/glm-5.3` entry, and the
-  first session then saved two times from its old copy. The `z-ai/glm-5.3`
-  entry was removed. Nothing refuses such a save: the object has no revision
-  check and keeps no history.
-- **An entry applies to every project.** The key is the model id, not a
-  project. In the live test, a test body parameter for `gpt-6.1-sol` was saved
-  for about three minutes for a run on project TEST. An implementation run of
-  project AII was dispatched in that time, and its review call on
-  `gpt-6.1-sol` failed.
+Each backend has a separate map shared by every project that launches on that
+backend. The exclusive save updates only the named model: an object replaces its
+entry, and `entry: null` removes it (an absent key is a no-op). Other entries are
+preserved, including entries saved since the caller's last read. A first save
+starts from the three built-in default entries. The full resulting map is
+validated before storage; an invalid entry leaves stored state unchanged.
+Old state under `ModelSettings/orchestrator` is neither read nor copied.
+See [ModelSettings](restate.md#modelsettings) for validation and error details.
 
 Rules for each save, by a person or by an agent:
 
-1. Read the map immediately before the save (`get_model_settings`, or reload
-   the page). Do not use a copy from an earlier read.
-2. Change only the key of your model. Keep each other entry as you read it.
-3. Read the map back after the save and compare.
-4. To remove a test entry, do steps 1 to 3 again and remove only that key. Do
-   not write back a copy that you kept from before the test.
-5. Do not save a test parameter for a model id that a real project uses. Use a
-   model id that only the test project uses. If no such model id exists, the
-   operator decides first, and the test runs only while no other project can
-   dispatch.
-6. A run takes the map when it is dispatched. To state that a change touched no
-   run, list the runs that were dispatched while the entry was saved. The list
-   of jobs in flight before and after is not sufficient.
+1. Choose the backend the run will use. Read its map with
+   `get_model_settings({ backend })` to inspect the current entry.
+2. Save only your model with `set_model_settings({ backend, model, entry })`.
+   Do not send the old `settings` argument or a whole map. Saves to different
+   models preserve each other; concurrent saves to the same model still replace
+   that model's entry, with no revision check or history.
+3. Read the backend's map back after the save and compare. To remove a test
+   entry, use `set_model_settings({ backend, model, entry: null })`.
+4. Do not save a test parameter for a model id that a real project uses on
+   that backend. Use a model id that only the test project uses. If no such
+   model id exists, the operator decides first, and the test runs only while
+   no other project can dispatch on that backend. Backend isolation does not
+   isolate projects sharing that backend (the cross-project fault in AII-2317).
+5. A run takes its backend's map when it is dispatched. To state that a change
+   touched no run, list the runs dispatched on that backend while the entry
+   was saved. The list of jobs in flight before and after is not sufficient.
 
 Known limit: a body parameter for a model that runs on a ChatGPT plan account
 makes the call fail (TEST-57, 2026-12-12: `CODEX_RECOVERY_REQUIRED`; the same

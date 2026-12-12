@@ -3625,22 +3625,22 @@ describe("set_builddown_access", () => {
 });
 
 describe("model settings tools", () => {
-  it("reads for users, replaces for admins, refuses user writes and returns JSON 400 envelopes", async () => {
+  it("reads for users, saves one model for admins, refuses user writes and returns JSON 400 envelopes", async () => {
     const { getModelSettingsTool, setModelSettingsTool } = await import("../restate/tools.js");
     const settings = { model: { contextTokens: 123 } };
     const get = vi.fn().mockResolvedValue(settings);
     const set = vi.fn().mockResolvedValue(settings);
     const objectClient = vi.fn().mockReturnValue({ get, set });
     const ctx = { ...fakeContext("get_model_settings"), objectClient } as unknown as restate.Context;
-    const result = await getModelSettingsTool(ctx, { caller: HUMAN_USER, args: {} });
+    const result = await getModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines" } });
     expect(result).toEqual({ content: [{ type: "text", text: JSON.stringify(settings, null, 2) }] });
-    expect(objectClient).toHaveBeenCalledWith(expect.objectContaining({ name: "ModelSettings" }), "orchestrator");
-    expect((await setModelSettingsTool(ctx, { caller: HUMAN_USER, args: { settings } })).isError).toBe(true);
+    expect(objectClient).toHaveBeenCalledWith(expect.objectContaining({ name: "ModelSettings" }), "fly-machines");
+    expect((await setModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines", model: "model", entry: settings.model } })).isError).toBe(true);
     expect(set).not.toHaveBeenCalled();
-    expect(await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { settings } })).toEqual(result);
-    expect(set).toHaveBeenCalledWith(settings);
+    expect(await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } })).toEqual(result);
+    expect(set).toHaveBeenCalledWith({ model: "model", entry: settings.model });
     set.mockRejectedValue(new restate.TerminalError('Invalid entry "model".', { errorCode: 400 }));
-    const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { settings } });
+    const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } });
     expect(JSON.parse(bad.content[0].text)).toEqual({ status: 400, body: { error: 'Invalid entry "model".' } });
   });
   it("declares read/write roles and retry behavior", () => {
