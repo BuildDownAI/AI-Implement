@@ -353,6 +353,36 @@ describe("job drawer failure evidence", () => {
     win.closeJobDrawer();
   });
 
+  it("shows a post-push invalid review output as the second review, not an in-loop stop", async () => {
+    const reviewJob = {
+      ...BASE_JOB,
+      status: "review_failed",
+      conclusion: "invalid_review",
+      prUrl: "https://github.com/org/repo/pull/45",
+      failure: null,
+    };
+    const invalidReviewStep = {
+      ...FAILED_STEP,
+      stepId: "post-push-review.1.reviewer.0.trusted.code-review",
+      stepType: "custom",
+      inputsJson: JSON.stringify({ reviewerId: "code-review", gates: true }),
+      outputsJson: JSON.stringify({
+        terminationReason: "invalid_review",
+        feedback: "The reviewer returned no verdict.",
+      }),
+    };
+    const { win, doc } = mountDrawer(reviewJob, [invalidReviewStep, PASSED_STEP]);
+    await win.openJobDrawer(1);
+
+    const timeline = doc.getElementById("drawer-timeline")!.textContent || "";
+    expect(timeline).toContain("second review incomplete");
+    expect(timeline).not.toContain("in-loop review incomplete");
+    expect(doc.getElementById("drawer-failure-alert")!.textContent).toContain(
+      "Automated review returned invalid output before reaching a verdict.",
+    );
+    win.closeJobDrawer();
+  });
+
   it("falls back to second review attention when a review_failed job has no failure or stage", async () => {
     const { win, doc } = mountDrawer({ ...BASE_JOB, status: "review_failed", failure: null }, []);
     await win.openJobDrawer(1);

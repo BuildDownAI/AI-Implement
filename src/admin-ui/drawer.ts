@@ -134,18 +134,13 @@ export const drawerScript = `
     return '<span class="badge ' + kind + '"><span class="dot"></span>' + window.esc(label) + '</span>';
   }
 
-  // The record's stage names which review stopped: post-push-review/<n> is the second
-  // review; the in-loop review's feedback-loop/review-<n> (turn limit) or "review"
-  // (a transient provider outage) is the first.
-  function isSecondReviewStage(stage) {
-    return stage === '' || stage.indexOf('post-push-review') !== -1;
-  }
-
   function reviewIncompleteCauseFromFailure(failure) {
     if (!failure || typeof failure.code !== 'string') return null;
     if (failure.code === 'REVIEWER_TURNS_EXHAUSTED') {
+      // The record's stage names which review stopped: post-push-review/<n> is the
+      // second review; the in-loop review's feedback-loop/review-<n> is the first.
       const stage = typeof failure.stage === 'string' ? failure.stage : '';
-      const secondReview = isSecondReviewStage(stage);
+      const secondReview = stage === '' || stage.indexOf('post-push-review') !== -1;
       return {
         title: 'Review incomplete',
         detail: (secondReview
@@ -161,12 +156,11 @@ export const drawerScript = `
       };
     }
     if (failure.code === 'PROVIDER_UNAVAILABLE' && (!failure.stage || String(failure.stage).includes('review'))) {
-      const stage = typeof failure.stage === 'string' ? failure.stage : '';
       return {
         title: 'Review incomplete',
         detail: 'The AI service was not available during the review.',
         cause: 'AI service not available',
-        secondReview: isSecondReviewStage(stage),
+        secondReview: !failure.stage || String(failure.stage).indexOf('post-push-review') !== -1,
         limit: failure.reviewMaxTurns,
         reviewer: reviewerNameFromFailure(failure),
         failureDetails: failure.message || null,
@@ -228,10 +222,14 @@ export const drawerScript = `
       return failureCause;
     }
     if (outputs && outputs.terminationReason === 'invalid_review') {
+      // invalid_review is only produced by the post-push review. Classify from the
+      // step anyway, defaulting anything unclassified to the second review.
+      const stepId = typeof step.stepId === 'string' ? step.stepId : '';
       return {
         title: 'Review incomplete',
         detail: 'Automated review returned invalid output before reaching a verdict.',
         cause: 'invalid review output',
+        secondReview: stepId.indexOf('feedback-loop') !== 0,
         limit: null,
         reviewer: null,
         failureDetails: outputs.feedback || null,
@@ -329,8 +327,10 @@ export const drawerScript = `
     // in-loop stop (turn limit, or a transient provider outage at stage "review")
     // never reads as the second review.
     const incomplete = reviewIncompleteInfo(job, steps);
+    // Only an explicitly first-review cause is an in-loop stop; an unclassified
+    // cause keeps the existing second-review wording.
     const reviewDetail = incomplete
-      ? (incomplete.secondReview ? 'second review incomplete' : 'in-loop review incomplete')
+      ? (incomplete.secondReview === false ? 'in-loop review incomplete' : 'second review incomplete')
       : (job.status === 'review_failed' ? 'second review needs attention' : (latestRunningStep && latestRunningStep.stepId === 'post-push-review' ? 'second review running' : (job.prUrl ? 'PR opened: #' + window.esc(job.prUrl.split('/').pop() || '') : 'awaiting PR')));
     const phases = [
       { label: 'Queued', detail: 'queued in ticketing system' },
