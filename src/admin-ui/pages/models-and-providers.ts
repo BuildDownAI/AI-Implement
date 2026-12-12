@@ -145,8 +145,11 @@ export const modelsAndProvidersScript = `(function () {
   }
 
   let mpSettingsGeneration = 0;
+  let mpSettingsPendingMutations = 0;
 
   async function mpSettingsRequest(tool, args) {
+    const mutation = tool === 'set_model_settings';
+    if (mutation) mpSettingsPendingMutations++;
     const backend = args.backend;
     const generation = ++mpSettingsGeneration;
     const selector = document.getElementById('mp-settings-backend');
@@ -170,6 +173,8 @@ export const modelsAndProvidersScript = `(function () {
       status.textContent = tool === 'get_model_settings' ? '' : 'Saved.';
     } catch (err) {
       if (current()) status.textContent = err.message;
+    } finally {
+      if (mutation) mpSettingsPendingMutations--;
     }
   }
 
@@ -197,7 +202,9 @@ export const modelsAndProvidersScript = `(function () {
     }
     if (!mpCanEdit()) controls.replaceChildren();
     selector.onchange = function () { return mpSettingsRequest('get_model_settings', { backend: selector.value }); };
-    return selector.onchange();
+    // Polling must not supersede a pending save/remove result or error.
+    // Explicit runner changes still load immediately and invalidate stale responses.
+    if (!mpSettingsPendingMutations) return selector.onchange();
   }
 
   function mpAuthLabel(authMode) {

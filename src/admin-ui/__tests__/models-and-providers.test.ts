@@ -574,6 +574,35 @@ describe("Model settings card", () => {
     } finally { h.win.close(); }
   });
 
+  it.each(['save', 'remove'])('preserves a pending %s result or error during polling', async (action) => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      for (const failed of [false, true]) {
+        let finish!: (value: unknown) => void;
+        h.tool.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        const callsBefore = h.tool.mock.calls.length;
+        const mutation = h.click(action);
+        await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1));
+
+        // The interval and Refresh button both call this page loader.
+        await h.win.loadModelsAndProviders();
+        expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1);
+        expect(h.status()).toBe('Loading…');
+        finish(failed
+          ? { isError: true, content: [{ text: 'save failed' }] }
+          : answer({ updated: {} }));
+        await mutation;
+        expect(JSON.parse(h.view()!)).toEqual({ updated: {} });
+        expect(h.status()).toBe(failed ? 'save failed' : 'Saved.');
+      }
+      // Polling resumes after either outcome.
+      h.tool.mockResolvedValueOnce(answer({ refreshed: {} }));
+      await h.win.loadModelsAndProviders();
+      expect(JSON.parse(h.view()!)).toEqual({ refreshed: {} });
+    } finally { h.win.close(); }
+  });
+
   it('rejects empty model ids and malformed JSON without a mutation', async () => {
     const h = await boot();
     try {
