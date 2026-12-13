@@ -8,7 +8,7 @@ import {
   queryInvocations, cancelInvocationIfLive, setObjectState, startVariants, stopAll, type RestateEnvironment,
 } from "./harness.js";
 
-const recordings = Object.fromEntries(["several-models", "empty", "unavailable"].map(name => [
+const recordings = Object.fromEntries(["several-models", "several-models-tier", "empty", "unavailable"].map(name => [
   name, JSON.parse(readFileSync(new URL(`../fixtures/contracts/model-prices/${name}.json`, import.meta.url), "utf8")) as {
     response: { status: number; body: { prices?: ModelPricesCurrent["prices"]; error?: string } };
   },
@@ -98,6 +98,39 @@ describe("ModelPrices configuration and failure scheduling", () => {
           expect(JSON.stringify(await state.json())).not.toContain(SENTINEL);
         });
       }
+
+      it("replays a producer answer with an optional tier", async () => {
+        issuer = "https://auth.example";
+        const key = randomUUID();
+        reply = recordedReply("several-models-tier");
+        await refresh(key, { reason: "requested" });
+        const state = await current(key);
+        expect(state).toEqual({
+          prices: recordings["several-models-tier"]!.response.body.prices,
+          fetchedAt: expect.any(Number), lastError: null,
+        });
+        expect(state.prices[0]!.tier).toEqual({
+          minPromptTokens: 272000,
+          inputUsd: "0.000004",
+          outputUsd: "0.000015",
+          cacheReadUsd: "0.0000002",
+          cacheWriteUsd: "0.000005",
+        });
+        expect(state.prices[1]).not.toHaveProperty("tier");
+        expect(callsFor(key)[0]!.url.toString()).toBe(`https://auth.example/${key}/api/model-prices?tier=1`);
+      });
+
+      it("keeps cached prices and fetchedAt when an unknown tier key makes the body invalid", async () => {
+        issuer = "https://auth.example";
+        const key = randomUUID();
+        reply = recordedReply("several-models-tier");
+        await refresh(key, { reason: "requested" });
+        const cached = await current(key);
+        const price = cached.prices[0]!;
+        reply = { json: { prices: [{ ...price, tier: { ...price.tier!, extra: true } }] } };
+        await refresh(key, { reason: "requested" });
+        expect(await current(key)).toEqual({ ...cached, lastError: "invalid-body" });
+      });
 
       it("replays producer success, unavailability, recovery, and empty prices", async () => {
         issuer = "https://auth.example";
@@ -239,7 +272,7 @@ describe("ModelPrices configuration and failure scheduling", () => {
         expect(options?.credentials).toBe("omit");
         expect(options?.redirect).toBe("error");
         expect(options?.headers).toBeUndefined();
-        expect(requestUrl).toBe(`https://auth.example/${key}/api/model-prices`);
+        expect(requestUrl).toBe(`https://auth.example/${key}/api/model-prices?tier=1`);
         expect(await refresh(key, { reason: "boot" })).toBe(firstTimer);
         expect(callsFor(key).length).toBe(1);
         const journals = await Promise.all(rows.map(async row => journalText(await journalEntries(env().adminAPIBaseUrl(), String(row.id)))));

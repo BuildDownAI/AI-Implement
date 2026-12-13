@@ -404,9 +404,9 @@ cachedInputTokens - cacheWriteInputTokens`, not below zero. Request rows of a wr
 count as absent. An empty request list counts as absent when either token sum is above 0,
 so a call whose tokens no stored request accounts for is never priced as a measured zero;
 an empty list on a call with both sums 0 remains a measured zero. A tier whose
-`minPromptTokens` is not a safe integer of at least 1 counts as no tier. A price row gains a tier only after
-[AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run);
-until then every row uses its base rates.
+`minPromptTokens` is not a safe integer of at least 1 counts as no tier. The report
+tools read the optional `tier` on each row of the cached `ModelPrices` list; a Control
+Plane on an older release sends no tier, so those rows use their base rates.
 
 Despite the `Pct` suffix, rates are fractions from 0 to 1. Rates with no eligible
 denominator and missing pass/cost measurements are `null`, not zero; empty

@@ -340,10 +340,10 @@ only when its `estimatedCostUsd` is `null`; a reported cost can arrive up to som
 after the call, so a non-null `estimatedCostUsd` means some costs are still estimates.
 `listPriceMissingCalls` counts calls with no price row or no token totals, and
 `tierUnknownCalls` counts calls that may reach a price tier whose per-request usage was
-not recorded; neither contributes to `listPriceCostUsd`. A price row gains a tier only
-after
-[AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run),
-so until then the estimate uses base rates.
+not recorded; neither contributes to `listPriceCostUsd`. `ModelPrices` reads the
+optional tier on each price row from the Control Plane (`?tier=1`), and the estimate
+applies it to each request. A Control Plane on an older release sends no tier, so
+those rows use their base rates.
 
 - An implementation entry counts the implementation jobs of the issues in each group.
 - A review entry counts its issues' implementation and review-fix jobs carrying the review

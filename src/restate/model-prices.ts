@@ -10,6 +10,13 @@ const STATE_KEY = "state";
 
 // Matches the pinned Control-Plane response.schema.json; contract tests check parity.
 const rate = z.string().regex(/^\d+(?:\.\d+)?$/);
+const tierSchema = z.object({
+  minPromptTokens: z.number().int().min(1).max(9007199254740991),
+  inputUsd: rate,
+  outputUsd: rate,
+  cacheReadUsd: rate,
+  cacheWriteUsd: rate,
+}).strict();
 const priceSchema = z.object({
   model: z.string(),
   version: z.string(),
@@ -18,6 +25,7 @@ const priceSchema = z.object({
   outputUsd: rate,
   cacheReadUsd: rate,
   cacheWriteUsd: rate,
+  tier: tierSchema.optional(),
 }).strict();
 export const modelPricesResponseSchema = z.object({ prices: z.array(priceSchema) }).strict();
 export type ModelPrice = z.infer<typeof priceSchema>;
@@ -48,7 +56,7 @@ function pricesUrl(issuer: string | undefined): string | null {
   try {
     const url = new URL(issuer);
     if (url.protocol !== "https:" || url.username || url.password) return null;
-    return `${issuer.replace(/\/$/, "")}/api/model-prices`;
+    return `${issuer.replace(/\/$/, "")}/api/model-prices?tier=1`;
   } catch { return null; }
 }
 const unconfigured = (): ModelPricesCurrent => ({ prices: [], fetchedAt: null, lastError: "not-configured" });
