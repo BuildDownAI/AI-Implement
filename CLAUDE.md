@@ -1,8 +1,8 @@
 <!--
   MAINTAINER NOTE — why this file is short, and how to keep it that way.
 
-  CLAUDE.md is loaded into EVERY Claude invocation: implement and review on each
-  feedback-loop iteration, plus every post-push-review fix pass. Length is a
+  CLAUDE.md is loaded into every planning and implementation Claude call, and every
+  fix pass — but not a [runner review call](docs/stage-agent-configuration.md#claude-code-review-calls-skip-claudemd). Length is a
   correctness lever, not tidiness — Claude Code's own guidance is to target under
   200 lines, because a longer file reduces adherence to what it says.
 
@@ -68,7 +68,7 @@ A tool the BuildDown control plane calls is a cross-repo contract: arguments arr
 
 A tool that code calls gives its data in `structuredContent` from a shared zod schema, and code never parses tool text. See `docs/mcp-server.md` § "A tool that code calls".
 
-The model settings map (`set_model_settings`) is one value for every project, and a save replaces the whole map with no revision check. Read the map immediately before each save, change only one key, keep each other entry, and read back; never save a test parameter for a model id that a real project uses. See `docs/stage-agent-configuration.md` § "Saving the map safely".
+Model settings are shared by projects on the same runner backend. `set_model_settings({ backend, model, entry })` atomically replaces one model entry (or removes it with `entry: null`), preserving other entries; read back to verify. Never save a test parameter for a model id that a real project uses on that backend. See `docs/stage-agent-configuration.md` § "Saving the map safely".
 
 ## Architecture
 

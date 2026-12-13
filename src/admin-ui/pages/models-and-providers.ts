@@ -22,12 +22,12 @@ export const modelsAndProvidersHtml = `
     <div class="card" id="mp-settings-card">
       <div class="card-header"><h2 class="card-title">Model settings</h2></div>
       <div class="card-body">
-        <label for="mp-settings">Settings map (JSON)</label>
-        <textarea class="input mono" id="mp-settings" rows="12" style="width:100%" readonly></textarea>
-        <div class="field-hint">The map key is the exact model id; body holds request body parameters that the runner adds when the request does not have them; contextTokens is the context size for Claude Code.</div>
-        <div id="mp-settings-actions"></div>
+        <label for="mp-settings-backend">Runner</label>
+        <select class="input" id="mp-settings-backend"><option>fly-machines</option><option>github-actions</option><option>local-docker</option></select>
+        <pre id="mp-settings-view" aria-label="Runner model settings"></pre>
+        <div id="mp-settings-controls"></div>
         <div id="mp-settings-status" role="status"></div>
-        <button class="btn btn-sm" id="mp-settings-retry" hidden>Retry</button>
+        <div class="field-hint">Settings apply to every project on the selected runner. The key is the exact model id. body holds request body parameters that the runner adds when the request does not have them. contextTokens is the context size for Claude Code. env holds Claude Code environment variables.</div>
       </div>
     </div>
 
@@ -144,76 +144,79 @@ export const modelsAndProvidersScript = `(function () {
     return typeof window.isAdmin === 'function' && window.isAdmin();
   }
 
-  let mpSettingsStarted = false;
-  let mpSettingsLoaded = false;
-  let mpSettingsBusy = false;
+  let mpSettingsGeneration = 0;
+  let mpSettingsPendingMutations = 0;
 
-  async function mpSettingsAnswer(res) {
-    const envelope = await res.json().catch(function () { return {}; });
-    const text = envelope && envelope.content && envelope.content[0] && envelope.content[0].text;
-    let result;
-    try { result = JSON.parse(text); } catch (_) {}
-    if (res.status !== 200 || !envelope || envelope.isError === true || typeof text !== 'string' ||
-        !result || typeof result !== 'object' || Array.isArray(result) || result.status === 400) {
-      throw new Error((result && result.body && result.body.error) || (envelope && envelope.error) || text || 'Model settings request failed (HTTP ' + res.status + ')');
-    }
-    return result;
-  }
-
-  function mpSettingsControls() {
-    const button = document.getElementById('mp-settings-save');
-    if (button) button.disabled = !mpSettingsLoaded || mpSettingsBusy || !mpCanEdit();
-    document.getElementById('mp-settings-retry').disabled = mpSettingsBusy;
-  }
-
-  async function mpLoadSettings() {
-    if (mpSettingsBusy) return;
-    mpSettingsBusy = true;
-    mpSettingsControls();
+  async function mpSettingsRequest(tool, args) {
+    const mutation = tool === 'set_model_settings';
+    if (mutation) mpSettingsPendingMutations++;
+    const backend = args.backend;
+    const generation = ++mpSettingsGeneration;
+    const selector = document.getElementById('mp-settings-backend');
+    const view = document.getElementById('mp-settings-view');
     const status = document.getElementById('mp-settings-status');
+    const current = function () { return generation === mpSettingsGeneration && selector.value === backend; };
     status.textContent = 'Loading…';
+    if (tool === 'get_model_settings') view.textContent = '';
     try {
-      const res = await window.api('/api/tools/get_model_settings', { method: 'POST', body: JSON.stringify({ args: {} }) });
-      const settings = await mpSettingsAnswer(res);
-      document.getElementById('mp-settings').value = JSON.stringify(settings, null, 2);
-      mpSettingsLoaded = true;
-      status.textContent = 'Loaded';
-      document.getElementById('mp-settings-retry').hidden = true;
+      const res = await window.api('/api/tools/' + tool, { method: 'POST', body: JSON.stringify({ args: args }) });
+      const answer = await res.json();
+      const text = answer && answer.content && answer.content[0] && answer.content[0].text;
+      if (answer && answer.isError) throw new Error(text || 'Model settings tool failed');
+      if (!res.ok) throw new Error((answer && answer.error) || text || 'Model settings request failed');
+      let map;
+      try { map = JSON.parse(text); } catch (_) { throw new Error('Invalid model settings response'); }
+      if (map && map.status >= 400) throw new Error((map.body && map.body.error) || 'Model settings tool failed');
+      if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('Invalid model settings response');
+      if (!current()) return;
+      view.textContent = JSON.stringify(map, null, 2);
+      status.textContent = tool === 'get_model_settings' ? '' : (args.entry === null ? 'Removed.' : 'Saved.');
     } catch (err) {
-      status.textContent = String(err);
-      document.getElementById('mp-settings-retry').hidden = false;
+      if (current()) status.textContent = err.message;
     } finally {
-      mpSettingsBusy = false;
-      mpSettingsControls();
+      if (mutation) mpSettingsPendingMutations--;
     }
   }
 
-  async function mpSaveSettings() {
-    if (!mpCanEdit() || !mpSettingsLoaded || mpSettingsBusy) return;
-    const status = document.getElementById('mp-settings-status');
-    let settings;
-    try { settings = JSON.parse(document.getElementById('mp-settings').value); }
-    catch (err) { status.textContent = String(err); return; }
-    mpSettingsBusy = true;
-    mpSettingsControls();
-    status.textContent = 'Saving…';
-    try {
-      const res = await window.api('/api/tools/set_model_settings', { method: 'POST', body: JSON.stringify({ args: { settings: settings } }) });
-      const stored = await mpSettingsAnswer(res);
-      document.getElementById('mp-settings').value = JSON.stringify(stored, null, 2);
-      status.textContent = 'Saved';
-    } catch (err) { status.textContent = String(err); }
-    finally { mpSettingsBusy = false; mpSettingsControls(); }
-  }
-
-  function mpInitSettings() {
-    document.getElementById('mp-settings').readOnly = !mpCanEdit();
-    if (mpCanEdit() && !document.getElementById('mp-settings-save')) {
-      document.getElementById('mp-settings-actions').innerHTML = '<button class="btn btn-primary btn-sm" id="mp-settings-save" disabled>Save</button>';
-      document.getElementById('mp-settings-save').onclick = mpSaveSettings;
+  function mpInitSettings(refresh) {
+    const selector = document.getElementById('mp-settings-backend');
+    const controls = document.getElementById('mp-settings-controls');
+    if (mpCanEdit() && !controls.firstChild) {
+      controls.innerHTML = '<label for="mp-settings-model">Model id</label><input class="input" id="mp-settings-model">' +
+        '<label for="mp-settings-entry">Model entry (JSON)</label><textarea class="input" id="mp-settings-entry" placeholder="{ &quot;contextTokens&quot;: 1000000 }"></textarea>' +
+        '<button class="btn btn-primary btn-sm" id="mp-settings-save">Save</button><button class="btn btn-sm" id="mp-settings-remove">Remove</button>';
+      const mutate = function (remove) {
+        if (!mpCanEdit()) return;
+        const model = document.getElementById('mp-settings-model').value.trim();
+        const status = document.getElementById('mp-settings-status');
+        if (!model) { status.textContent = 'Model id is required.'; return; }
+        let entry = null;
+        if (!remove) {
+          try { entry = JSON.parse(document.getElementById('mp-settings-entry').value); }
+          catch (_) { status.textContent = 'Entry must be valid JSON.'; return; }
+          if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+            status.textContent = 'Entry must be a JSON object.';
+            return;
+          }
+        } else {
+          let shown = null;
+          try { shown = JSON.parse(document.getElementById('mp-settings-view').textContent); } catch (_) {}
+          if (!shown || typeof shown !== 'object' || Array.isArray(shown) ||
+              !Object.prototype.hasOwnProperty.call(shown, model)) {
+            status.textContent = 'Model ' + model + ' is not in the map.';
+            return;
+          }
+        }
+        return mpSettingsRequest('set_model_settings', { backend: selector.value, model: model, entry: entry });
+      };
+      document.getElementById('mp-settings-save').onclick = function () { return mutate(false); };
+      document.getElementById('mp-settings-remove').onclick = function () { return mutate(true); };
     }
-    document.getElementById('mp-settings-retry').onclick = mpLoadSettings;
-    if (!mpSettingsStarted) { mpSettingsStarted = true; mpLoadSettings(); }
+    if (!mpCanEdit()) controls.replaceChildren();
+    selector.onchange = function () { return mpSettingsRequest('get_model_settings', { backend: selector.value }); };
+    // Background polling leaves the map and status untouched. Explicit runner
+    // changes still load immediately and invalidate stale responses.
+    if (refresh && !mpSettingsPendingMutations) return selector.onchange();
   }
 
   function mpAuthLabel(authMode) {
@@ -746,7 +749,7 @@ export const modelsAndProvidersScript = `(function () {
     await loadStageConfig(true);
   }
 
-  async function loadModelsAndProviders() {
+  async function loadModelsAndProviders(refreshSettings = true) {
     const errorEl = document.getElementById('mp-error');
     const kpisEl = document.getElementById('mp-kpis');
     const emptyEl = document.getElementById('mp-empty');
@@ -754,7 +757,9 @@ export const modelsAndProvidersScript = `(function () {
     const subtitleEl = document.getElementById('mp-subtitle');
 
     errorEl.hidden = true;
+    const settingsLoad = mpInitSettings(refreshSettings);
     await loadStageConfig(false);
+    await settingsLoad;
 
     const res = await window.api('/api/mappings');
     if (!res.ok) {
@@ -840,12 +845,11 @@ export const modelsAndProvidersScript = `(function () {
     subtitleEl.textContent = count + ' project' + (count === 1 ? '' : 's') + ' configured';
   }
 
-  window.mpSaveSettings = mpSaveSettings;
   window.loadModelsAndProviders = loadModelsAndProviders;
   window.saveStageDefaults = saveStageDefaults;
   window.mpAddAccount = mpAddAccount;
   window.mpImportCredential = mpImportCredential;
   window.mpProfileIdFromName = mpProfileIdFromName;
   window.resetStageDefaults = resetStageDefaults;
-  window.registerPage('models', function () { mpInitSettings(); mpWatchDirty(); mpWatchKeys(); mpWatchImport(); loadModelsAndProviders(); setInterval(loadModelsAndProviders, 60000); });
+  window.registerPage('models', function () { mpWatchDirty(); mpWatchKeys(); mpWatchImport(); loadModelsAndProviders(); setInterval(function () { return loadModelsAndProviders(false); }, 60000); });
 })();`;

@@ -671,32 +671,45 @@ For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.
 
 ### ModelSettings
 
-`ModelSettings/orchestrator` stores one map keyed by exact model id:
-`Record<string, { body?: Record<string, unknown>; contextTokens?: number }>`.
+`ModelSettings/<backend>` stores a separate map for each of `fly-machines`,
+`github-actions`, and `local-docker`, keyed by exact model id:
+`Record<string, { body?: Record<string, unknown>; contextTokens?: number; env?: Record<string, string> }>`.
 Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
 `moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
-The shared `get` reads the map; the exclusive, ingress-private `set` replaces the
-whole map, including `{}` to clear it. There is no seed handler or environment seed.
+The shared `get` reads the map; the exclusive, ingress-private `set` takes
+`{ model, entry }` and updates one model. An object replaces that entry; null
+removes it, with absent-key deletion a no-op. Each save starts from stored state
+or defaults and returns the full map. Both handlers reject unknown backend keys
+with terminal 400. There is no seed handler or environment seed.
 The `get_model_settings` user tool reads it and the `set_model_settings` admin tool
 writes it; both return JSON text.
 
-`set` has no revision check and the object keeps no history, so a save from an old
-read removes an entry that was saved after that read, and an entry applies to every
-project. Follow [Saving the map safely](stage-agent-configuration.md#saving-the-map-safely)
-for each save.
+Both tools require `backend`; the writer also requires a nonempty `model` and an
+object or null `entry`. Strict argument schemas reject missing or unknown
+backends, empty models, the old `settings` argument and extra fields before the
+handler runs: Restate ingress answers 400, and the doors show that answer as an
+`isError` envelope. Invalid entries return the JSON `{ status: 400, body: { error } }`
+envelope. Exclusive saves preserve every other model entry. Old state under
+`orchestrator` is neither read nor copied.
 
 `checkModelSettings` in the Restate-free `src/model-settings.ts` validates before
 storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
 serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,
 at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
-`body` and `contextTokens`; bodies cannot have an own `__proto__` key.
+`body`, `contextTokens`, and `env`; bodies cannot have an own `__proto__` key.
 `contextTokens` must be an integer from 1 to 10000000. Body parameters have no
-provider-specific rules. Invalid writes throw a terminal 400 without changing
+provider-specific rules. `env` must be a plain object with string values; names
+must start with `CLAUDE_CODE_`, must not be in `MODEL_CREDENTIAL_KEYS` or
+`MODEL_SESSION_KEYS` (`src/pipeline/process-env.ts`), and must not start with
+`CLAUDE_CODE_USE_`. Runner-owned `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` are refused. Claude applies the selected model’s
+env on every stage/provider before runner overrides; Codex ignores it. No env
+values are set by default. Invalid writes throw a terminal 400 without changing
 state. Settings and request bodies are never logged. `readModelSettings` reads
 through ingress with a ten-second timeout and propagates failures.
 
 The launch preparation (`prepareManagedDispatch`) reads the object one time for
-each configured launch — implementation, planning, gap-fill and review-fix — and
+the request backend on each configured launch — implementation, planning, gap-fill and review-fix — and
 puts the checked map in the run config's `modelSettings` field. A failed read or a
 map that `checkModelSettings` rejects holds the launch with `preparation_failed`,
 so no run starts without its settings. This read makes no `restateCanServe()`

@@ -28,6 +28,7 @@ function stubFetch(stub: Stub, defaults: any = { configured: false, mode: "legac
       if (stub.put === "reject") throw new Error("network down");
       return stub.put ? res(stub.put.status, stub.put.body) : res(200, { configured: true, mode: "legacy", ...JSON.parse(opts.body) });
     }
+    if (url === "/api/tools/get_model_settings") return res(200, { content: [{ type: "text", text: "{}" }] });
     if (url === "/api/agent-defaults") return res(200, defaults);
     if (url === "/api/model-accounts") return res(200, { accounts });
     return res(200, {});

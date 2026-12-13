@@ -84,6 +84,22 @@ risk: low|medium|high
 export const PLANNING_OUTPUT_RULE =
   "**Plan output (runner instruction):** Write the plan as Markdown files under `ai-output/comments/`, each prefixed with a two-digit sequence number (for example `01-implementation-map.md`). This replaces any other instruction about where to post the plan or whether to create files: do not post to the ticketing system, and do not skip writing the files.";
 
+/**
+ * Appended to every planning prompt — the built-in default and a repository `PLANNING.md` body alike — before any
+ * reference-repository or past-lessons text. It names no tool and no harness, so the same rule is correct for a Claude
+ * Code planning run and a Codex one; the two A/B rows receive identical text.
+ */
+export const PLANNING_READING_RULE =
+  "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.";
+
+/**
+ * The one place both planning entry points add the fixed reading rule, after prompt selection. Applying it here keeps
+ * the rule after the output rule and before the reference-repository and past-lessons sections appended later.
+ */
+function withPlanningReadingRule(prompt: string): string {
+  return `${prompt}\n\n${PLANNING_READING_RULE}`;
+}
+
 export interface RunPlanningOptions {
   workspaceDir?: string;
   executor?: PlanningExecutor;
@@ -331,6 +347,7 @@ export async function runPlanningLocally(
     // The fixed output rule follows the repo body so the model always knows where to write.
     if (parsed.body.trim()) prompt = `${parsed.body}\n\n${PLANNING_OUTPUT_RULE}`;
   }
+  prompt = withPlanningReadingRule(prompt);
   const skills = installPlanningSkills(opts.skillsRepo, opts.agentConfig);
   ({ prompt } = await withPlanningReferenceRepos(prompt, { referenceRepos: opts.referenceRepos, callbackUrl: opts.callbackUrl, workspaceDir: opts.workspaceDir }));
   if (configured) {
@@ -506,6 +523,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       if (parsed.body.trim()) prompt = `${parsed.body}\n\n${PLANNING_OUTPUT_RULE}`;
     }
   }
+  prompt = withPlanningReadingRule(prompt);
   const skills = installPlanningSkills(skillsRepo, agentConfig);
   ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));
   if (typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()) {

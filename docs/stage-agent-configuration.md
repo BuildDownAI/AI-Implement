@@ -191,22 +191,40 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 ### Model settings
 
 The per-model settings are a map from the exact model id a run sends to one entry:
-`{ "body": { ... }, "contextTokens": 1000000 }`. `body` holds request parameters the runner
+`{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
 adds to a model request, and `contextTokens` is the Claude Code context size (see
-[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Edit the
-map on the Models & providers page; the run config carries it to the runner, and the runner
+[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
+Read it with `get_model_settings({ backend })` and save one model with
+`set_model_settings({ backend, model, entry })`. The Models & providers page has
+a Model settings card with a runner selector, a read-only map, and controls to
+save or remove one model. At launch, the run config carries the selected
+backend’s map to the runner, and the runner
 applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
 own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
 warning.
 
 The runner adds only the `body` keys a request does not already have; a key the request sets is
-left as it is. It never logs the settings or a request body. The rules are fail-closed: a call
+left as it is. Claude Code already sends `output_config`, so a saved
+`body.output_config` has no effect: the meter’s `spliceAddedKeys` only adds missing keys.
+Use `env` to configure Claude Code before it builds the request.
+
+`env` is an optional plain object of variable names to string values. Names must start
+with `CLAUDE_CODE_`, must not occur in `MODEL_CREDENTIAL_KEYS` or `MODEL_SESSION_KEYS`
+(`src/pipeline/process-env.ts`), and must not start with `CLAUDE_CODE_USE_`.
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS` are also refused
+because the runner owns them. The selected model’s env applies on every Claude stage
+and provider; runner-set values win. Codex ignores `env`. Defaults contain no env
+or effort setting. Deploy both the orchestrator and runner image before saving env.
+
+It never logs the settings or a request body. The rules are fail-closed: a call
 does not go out when a saved `body` cannot be applied.
 
 | Entry for the model | Agent and provider | Result |
 |---|---|---|
-| None, or no `body` and no `contextTokens` | any | Today's behaviour, with no context size override |
+| None, or no `body`, `contextTokens`, or `env` | any | Today's behaviour, with no context size override |
 | `contextTokens` | `claude`, any provider | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the value as a string |
+| `env` | `claude`, any provider | Added to the selected child environment before runner overrides |
+| `env` | `codex` | Ignored |
 | `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
 | `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
 | `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
@@ -258,37 +276,33 @@ The first saved setting is for `moonshotai/kimi-k3.1-pro`, which keeps its reque
 
 #### Saving the map safely
 
-The map is one value for the whole orchestrator. Two facts follow, and both
-caused a fault in the live test of 2026-12-12 (AII-2317):
-
-- **A save replaces the whole map.** `set_model_settings` and the page editor
-  write the map that the caller sends. An entry that a different person or
-  session saved after the caller's last read is removed. In the live test, a
-  session read the map, a second session saved a `z-ai/glm-5.3` entry, and the
-  first session then saved two times from its old copy. The `z-ai/glm-5.3`
-  entry was removed. Nothing refuses such a save: the object has no revision
-  check and keeps no history.
-- **An entry applies to every project.** The key is the model id, not a
-  project. In the live test, a test body parameter for `gpt-6.1-sol` was saved
-  for about three minutes for a run on project TEST. An implementation run of
-  project AII was dispatched in that time, and its review call on
-  `gpt-6.1-sol` failed.
+Each backend has a separate map shared by every project that launches on that
+backend. The exclusive save updates only the named model: an object replaces its
+entry, and `entry: null` removes it (an absent key is a no-op). Other entries are
+preserved, including entries saved since the caller's last read. A first save
+starts from the three built-in default entries. The full resulting map is
+validated before storage; an invalid entry leaves stored state unchanged.
+Old state under `ModelSettings/orchestrator` is neither read nor copied.
+See [ModelSettings](restate.md#modelsettings) for validation and error details.
 
 Rules for each save, by a person or by an agent:
 
-1. Read the map immediately before the save (`get_model_settings`, or reload
-   the page). Do not use a copy from an earlier read.
-2. Change only the key of your model. Keep each other entry as you read it.
-3. Read the map back after the save and compare.
-4. To remove a test entry, do steps 1 to 3 again and remove only that key. Do
-   not write back a copy that you kept from before the test.
-5. Do not save a test parameter for a model id that a real project uses. Use a
-   model id that only the test project uses. If no such model id exists, the
-   operator decides first, and the test runs only while no other project can
-   dispatch.
-6. A run takes the map when it is dispatched. To state that a change touched no
-   run, list the runs that were dispatched while the entry was saved. The list
-   of jobs in flight before and after is not sufficient.
+1. Choose the backend the run will use. Read its map with
+   `get_model_settings({ backend })` to inspect the current entry.
+2. Save only your model with `set_model_settings({ backend, model, entry })`.
+   Do not send the old `settings` argument or a whole map. Saves to different
+   models preserve each other; concurrent saves to the same model still replace
+   that model's entry, with no revision check or history.
+3. Read the backend's map back after the save and compare. To remove a test
+   entry, use `set_model_settings({ backend, model, entry: null })`.
+4. Do not save a test parameter for a model id that a real project uses on
+   that backend. Use a model id that only the test project uses. If no such
+   model id exists, the operator decides first, and the test runs only while
+   no other project can dispatch on that backend. Backend isolation does not
+   isolate projects sharing that backend (the cross-project fault in AII-2317).
+5. A run takes its backend's map when it is dispatched. To state that a change
+   touched no run, list the runs dispatched on that backend while the entry
+   was saved. The list of jobs in flight before and after is not sufficient.
 
 Known limit: a body parameter for a model that runs on a ChatGPT plan account
 makes the call fail (TEST-57, 2026-12-12: `CODEX_RECOVERY_REQUIRED`; the same
@@ -366,8 +380,9 @@ model with no entry keeps Claude Code's own assumption, and Codex ignores the
 value because it takes its context size from its model catalog.
 
 Local runs, the dev harness and older envelopes that omit `modelSettings` use the
-default map below. An explicit saved map, including `{}`, replaces these defaults;
-clearing the map removes all context overrides.
+default map below. The run config carries the selected runner’s map. A runner
+with no save uses the default map. The first save starts from that default map,
+so the three default entries stay until an operator removes them one at a time.
 
 The default map holds the three models the runner has always sized:
 
@@ -378,10 +393,9 @@ The default map holds the three models the runner has always sized:
 | `z-ai/glm-5.4` | `1000000` |
 
 To add a model, add one entry on the Models & providers page keyed by the exact
-model id the run sends, with the size the model's publisher lists. A saved map
-**replaces** the default wholesale, so when the operator saves the map the
-operator keeps these three default entries (with their context sizes) in the
-saved map. The value is set independently of the meter, so a failed meter start
+model id the run sends, with the size the model's publisher lists. A save changes
+one model and keeps all other entries, including the three default entries unless
+an operator removes them. The value is set independently of the meter, so a failed meter start
 (the run then reaches OpenRouter directly) still gets the larger window. The
 model name itself is never changed — no `[1m]` suffix — because the name is the
 key for attribution, prices and the A/B test. Only the context size is
