@@ -371,8 +371,9 @@ The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`), the `byKind` breakdown and the `bySize` breakdown are exposed
 only through the `get_fleet_report` and `get_issue_report_card` MCP tools for the
 control plane (with `byKind` and `bySize` in fleet A/B groups). The Reports page at
-`/admin#reports` does not show them yet; its cost columns remain `costUsd` and
-`estimatedCostUsd`.
+`/admin#reports` does not render the list-price estimate: the Control Plane
+orchestrator page owns that display. The Reports page's cost columns use reported
+`costUsd` (and the planning cohort's `avgCostUsd`).
 
 `listPriceCostUsd`, `listPriceMissingCalls` and `tierUnknownCalls` cover every call of
 the entry, including calls that already have a reported cost; `estimatedCostUsd` covers
