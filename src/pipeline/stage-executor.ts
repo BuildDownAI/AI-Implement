@@ -108,8 +108,8 @@ export interface StageExecutorOptions {
    */
   openrouterSessionId?: string;
   /**
-   * Per-model saved body parameters and Claude Code context sizes, keyed by the exact model id of
-   * a call. Absent = no settings: no body is added and no context size is overridden.
+   * Per-model saved body parameters, Claude Code environment variables, and context sizes, keyed by
+   * the exact model id of a call. Absent = no settings: no body or env is added and no context size is overridden.
    */
   modelSettings?: ModelSettings;
 }
@@ -355,6 +355,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
               // endpoint, which still has the model's larger window.
               const env = {
                 ...baseEnv,
+                ...settings?.env,
                 ...(contextTokens === undefined ? {} : { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) }),
                 // A review call never loads CLAUDE.md (managed, user or project memory): Claude Code
                 // otherwise adds this repository's ~49 KB file to every request, and the reviewer

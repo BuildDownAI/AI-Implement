@@ -673,7 +673,7 @@ For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.
 
 `ModelSettings/<backend>` stores a separate map for each of `fly-machines`,
 `github-actions`, and `local-docker`, keyed by exact model id:
-`Record<string, { body?: Record<string, unknown>; contextTokens?: number }>`.
+`Record<string, { body?: Record<string, unknown>; contextTokens?: number; env?: Record<string, string> }>`.
 Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
 `moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
 The shared `get` reads the map; the exclusive, ingress-private `set` takes
@@ -696,9 +696,15 @@ envelope. Exclusive saves preserve every other model entry. Old state under
 storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
 serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,
 at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
-`body` and `contextTokens`; bodies cannot have an own `__proto__` key.
+`body`, `contextTokens`, and `env`; bodies cannot have an own `__proto__` key.
 `contextTokens` must be an integer from 1 to 10000000. Body parameters have no
-provider-specific rules. Invalid writes throw a terminal 400 without changing
+provider-specific rules. `env` must be a plain object with string values; names
+must start with `CLAUDE_CODE_`, must not be in `MODEL_CREDENTIAL_KEYS` or
+`MODEL_SESSION_KEYS` (`src/pipeline/process-env.ts`), and must not start with
+`CLAUDE_CODE_USE_`. Runner-owned `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` are refused. Claude applies the selected model’s
+env on every stage/provider before runner overrides; Codex ignores it. No env
+values are set by default. Invalid writes throw a terminal 400 without changing
 state. Settings and request bodies are never logged. `readModelSettings` reads
 through ingress with a ten-second timeout and propagates failures.
 

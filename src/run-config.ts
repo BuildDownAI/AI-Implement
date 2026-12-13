@@ -141,7 +141,8 @@ export function copyAccountFallbacks(value: unknown): AccountFallbacks | undefin
 export interface RunConfigV1 {
   modelPrices?: RunModelPrices;
   modelFallbacks?: Partial<Record<StageName, string>>;
-  /** Saved request parameters and context sizes keyed by exact model id (AII-2337). Absent uses runner defaults.
+  /** Saved request parameters, Claude Code environment variables, and context sizes keyed by exact model id (AII-2337).
+   *  Absent uses runner defaults.
    *  An explicit empty map clears all overrides; a present-but-invalid map fails encode/decode rather than
    *  being dropped, since a run must not start with settings the runner cannot read. */
   modelSettings?: ModelSettings;

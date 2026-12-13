@@ -1,3 +1,4 @@
+import { MODEL_CREDENTIAL_KEYS, MODEL_SESSION_KEYS } from "../pipeline/process-env.js";
 import { describe, expect, it } from "vitest";
 import { checkModelSettings, MODEL_SETTINGS_MAX_BYTES } from "../model-settings.js";
 
@@ -7,6 +8,24 @@ describe("checkModelSettings", () => {
     for (const value of [example, {}, { model: { contextTokens: 1 } }, { ["x".repeat(200)]: { contextTokens: 10000000 } }]) {
       expect(checkModelSettings(value)).toEqual({ ok: true, value });
     }
+  });
+  it("accepts and independently copies Claude Code env", () => {
+    const value = { model: { env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } } };
+    const checked = checkModelSettings(value);
+    expect(checked).toEqual({ ok: true, value });
+    value.model.env.CLAUDE_CODE_EFFORT_LEVEL = "high";
+    if (checked.ok) expect(checked.value.model.env).toEqual({ CLAUDE_CODE_EFFORT_LEVEL: "low" });
+  });
+  it.each([
+    null, [], "env", new Date(), Object.create({ inherited: "value" }),
+    ...[1, null, undefined, false, {}].map(value => ({ CLAUDE_CODE_EFFORT_LEVEL: value })),
+    ...["EFFORT_LEVEL", ...MODEL_CREDENTIAL_KEYS, ...MODEL_SESSION_KEYS,
+      "CLAUDE_CODE_USE_FUTURE_PROVIDER", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"]
+      .map(name => ({ [name]: "do-not-echo" })),
+  ])("rejects disallowed env %#", env => {
+    const checked = checkModelSettings({ model: { env } });
+    expect(checked.ok).toBe(false);
+    if (!checked.ok) expect(checked.error).not.toContain("do-not-echo");
   });
   it.each([
     null, [], "map", new Date(),

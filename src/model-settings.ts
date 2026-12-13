@@ -1,7 +1,10 @@
-/** Saved request parameters and Claude Code context sizes, keyed by exact model id. */
+import { MODEL_CREDENTIAL_KEYS, MODEL_SESSION_KEYS } from "./pipeline/process-env.js";
+
+/** Saved request parameters and Claude Code environment and context sizes, keyed by exact model id. */
 export type ModelSettings = Record<string, {
   body?: Record<string, unknown>;
   contextTokens?: number;
+  env?: Record<string, string>;
 }>;
 
 export const MODEL_SETTINGS_MAX_BYTES = 8192;
@@ -23,9 +26,22 @@ export function checkModelSettings(value: unknown): { ok: true; value: ModelSett
   for (const [id, entry] of Object.entries(value)) {
     if (!id || id.length > 200 || id.trim() !== id || id === "__proto__") return bad(id, "invalid model id");
     if (!isPlainObject(entry)) return bad(id, "expected a plain object");
-    if (Object.keys(entry).some(key => key !== "body" && key !== "contextTokens")) return bad(id, "unknown settings key");
+    if (Object.keys(entry).some(key => key !== "body" && key !== "contextTokens" && key !== "env")) return bad(id, "unknown settings key");
     if (Object.hasOwn(entry, "body") && (!isPlainObject(entry.body) || Object.hasOwn(entry.body, "__proto__"))) {
       return bad(id, "body must be a plain object without a __proto__ key");
+    }
+    if (Object.hasOwn(entry, "env")) {
+      if (!isPlainObject(entry.env)) return bad(id, "env must be a plain object");
+      for (const [name, value] of Object.entries(entry.env)) {
+        if (typeof value !== "string") return bad(id, "env values must be strings");
+        if (!name.startsWith("CLAUDE_CODE_")
+          || [...MODEL_CREDENTIAL_KEYS, ...MODEL_SESSION_KEYS].some(key => key === name)
+          || name.startsWith("CLAUDE_CODE_USE_")
+          || name === "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
+          || name === "CLAUDE_CODE_DISABLE_CLAUDE_MDS") {
+          return bad(id, "env contains a disallowed variable name");
+        }
+      }
     }
     if (Object.hasOwn(entry, "contextTokens") && (!Number.isInteger(entry.contextTokens)
       || (entry.contextTokens as number) < 1 || (entry.contextTokens as number) > 10000000)) {

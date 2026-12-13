@@ -27,7 +27,7 @@ export const modelsAndProvidersHtml = `
         <pre id="mp-settings-view" aria-label="Runner model settings"></pre>
         <div id="mp-settings-controls"></div>
         <div id="mp-settings-status" role="status"></div>
-        <div class="field-hint">Settings apply to every project on the selected runner. The key is the exact model id. body holds request body parameters that the runner adds when the request does not have them. contextTokens is the context size for Claude Code.</div>
+        <div class="field-hint">Settings apply to every project on the selected runner. The key is the exact model id. body holds request body parameters that the runner adds when the request does not have them. contextTokens is the context size for Claude Code. env holds Claude Code environment variables.</div>
       </div>
     </div>
 
