@@ -1600,6 +1600,7 @@ type StoredAbTestFixture = { row: "first" | "second"; issueId: string; reason?: 
 const emptySizePart = {
   issues: 0, jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null,
   avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+  tierUnknownCalls: 0,
 };
 const emptyBySize = {
   small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
@@ -2215,7 +2216,8 @@ describe("fleet A/B comparison", () => {
           costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
           tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: 1, calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, cacheReadTokens: null, cacheCreationTokens: null, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, requests: null, durationMs: null }],
           bySize: { ...emptyBySize, unknown: { issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
-            oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1 } },
+            oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1,
+            tierUnknownCalls: 0 } },
           stageJobs: 1, stageAvgDurationMs: 50 } }]);
       db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
@@ -2318,7 +2320,7 @@ describe("fleet A/B comparison", () => {
           avgPasses: eligible.reduce((n, f) => n + f.passes, 0) / eligible.length,
           costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0),
           listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
-          listPriceMissingCalls: 0,
+          listPriceMissingCalls: 0, tierUnknownCalls: 0,
         } } });
     }
     db.prepare("DELETE FROM run_agent_config_snapshots").run();
@@ -2414,13 +2416,14 @@ describe("fleet A/B bySize", () => {
 
     // The group's existing keys and values do not change; the moved issue is excluded.
     expect(group).toMatchObject({ issues: 5, movedIssues: 1, jobs: 5, costUsd: 15,
-      listPriceMissingCalls: 1 });
+      listPriceMissingCalls: 1, tierUnknownCalls: 0 });
     expect(group.listPriceCostUsd).toBeCloseTo(1.68);
 
     expect(Object.keys(group.bySize)).toEqual([...sizeKeys]);
     for (const part of Object.values(group.bySize)) {
       expect(Object.keys(part)).toEqual(["issues", "jobs", "approvedJobs", "approvedPct",
-        "oneShotPct", "avgPasses", "costUsd", "listPriceCostUsd", "listPriceMissingCalls"]);
+        "oneShotPct", "avgPasses", "costUsd", "listPriceCostUsd", "listPriceMissingCalls",
+        "tierUnknownCalls"]);
     }
     expect(group.bySize.small).toMatchObject({ issues: 1, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
       oneShotPct: 0.5, avgPasses: 2, costUsd: 3, listPriceMissingCalls: 0 });
@@ -2439,6 +2442,35 @@ describe("fleet A/B bySize", () => {
     expect(parts.reduce((sum, part) => sum + (part.costUsd ?? 0), 0)).toBe(group.costUsd);
     expect(parts.reduce((sum, part) => sum + (part.listPriceCostUsd ?? 0), 0)).toBe(group.listPriceCostUsd);
     expect(parts.reduce((sum, part) => sum + part.listPriceMissingCalls, 0)).toBe(group.listPriceMissingCalls);
+    expect(parts.reduce((sum, part) => sum + part.tierUnknownCalls, 0)).toBe(group.tierUnknownCalls);
+  });
+
+  it("counts a tier-unknown call in its size part without adding it to list price", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "tier-small", dispatchedAt: at });
+    storeSnapshot("tier-small", "tiered", false, { row: "first", issueId: "tier-issue" });
+    insertCapture({ prNumber: 1, issueId: "tier-issue", additions: 10, deletions: 5, changedFiles: 1 });
+    db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('tier-call', 'tier-small', 'implementation', 'test', 1, 'codex', 'openai', 'tiered', 'test', 'succeeded', 1, ?)`)
+      .run(JSON.stringify({ tokensIn: 1_500_000, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    const prices = [{
+      model: "tiered", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 272000, inputUsd: "0.02", outputUsd: "0.04", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    // The call is over the tier minimum with no request rows, so it has no estimate.
+    expect(group.bySize.small).toMatchObject({
+      tierUnknownCalls: 1, listPriceMissingCalls: 0, listPriceCostUsd: null,
+    });
+    expect(group.bySize.medium).toEqual(emptySizePart);
+    expect(group.bySize.large).toEqual(emptySizePart);
+    expect(group.bySize.unknown).toEqual(emptySizePart);
+    expect(group.tierUnknownCalls).toBe(1);
+    const parts = sizeKeys.map(key => group.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.tierUnknownCalls, 0)).toBe(group.tierUnknownCalls);
   });
 
   it("takes the newest capture's size regardless of insertion order, including a newest null size", () => {
@@ -2474,7 +2506,8 @@ describe("fleet A/B bySize", () => {
 
     const group = rc.getFleetReport().abTest[0]!.first;
     expect(group.bySize.unknown).toEqual({ issues: 2, jobs: 2, approvedJobs: 0, approvedPct: null,
-      oneShotPct: null, avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0 });
+      oneShotPct: null, avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+      tierUnknownCalls: 0 });
     expect(group.bySize.small).toEqual(emptySizePart);
     expect(() => rc.getFleetReport()).not.toThrow();
   });

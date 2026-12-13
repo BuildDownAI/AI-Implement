@@ -141,6 +141,7 @@ export interface AbTestSize {
   costUsd: number | null;
   listPriceCostUsd: number | null;
   listPriceMissingCalls: number;
+  tierUnknownCalls: number;
 }
 
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
@@ -1037,6 +1038,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
           costUsd: partTotals.costUsd,
           listPriceCostUsd: partTotals.listPriceCostUsd,
           listPriceMissingCalls: partTotals.listPriceMissingCalls,
+          tierUnknownCalls: partTotals.tierUnknownCalls,
         }];
       })) as Record<AbTestSizeKey, AbTestSize>;
       const completed = stageJobs.filter(job => job.completed_at !== null);

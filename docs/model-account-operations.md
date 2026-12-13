@@ -338,8 +338,10 @@ The two rows of a group rarely have a cost on the same basis: a call often has a
 reported cost on one row and only an estimate on the other. Compare the open model's
 `costUsd` against the frontier model's `listPriceCostUsd`, which estimates every call at
 OpenRouter list price, reported or not, so both sides use one basis. A group's `costUsd` is complete
-only when its `estimatedCostUsd` is `null`; a reported cost can arrive up to some minutes
-after the call, so a non-null `estimatedCostUsd` means some costs are still estimates.
+only when its `estimatedCostUsd` is `null` and both `listPriceMissingCalls` and
+`tierUnknownCalls` are 0; a reported cost can arrive up to some minutes
+after the call, so a non-null `estimatedCostUsd` means some costs are still estimates,
+and a positive counter means some calls can have no cost and no estimate.
 `listPriceMissingCalls` counts calls with no price row or no token totals, and
 `tierUnknownCalls` counts calls that may reach a price tier whose per-request usage was
 not recorded; neither contributes to `listPriceCostUsd`. `ModelPrices` reads the
