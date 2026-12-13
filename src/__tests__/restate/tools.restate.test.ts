@@ -1692,6 +1692,59 @@ describe("orchestratorTools (Restate)", () => {
     expect(journalText(entries)).toContain("set-kg-base-settings");
   });
 
+  it("set_project_run_limit changes only the cap and refuses invalid or unauthorized calls", async () => {
+    const env = environments.get("strict")!;
+    const db = dedup.getDb();
+    const teamKey = "RUN-LIMIT";
+    const seeded = makeMapping({
+      owner: "BuildDownAI", repo: "skills", workflowFile: "claude.yml", defaultBranch: "testing",
+      maxInProgressAiIssues: 7, executionMode: "fly-machines", sessionMode: "hybrid",
+      machineCpuKind: "performance", machineCpus: 4, machineMemoryMb: 8192,
+      planningEnabled: true, planningWorkflowFile: "plan.yml", autoApprovePlans: false, autoMerge: true,
+      extraEnv: { SUPER_SECRET: "leak-me", OTHER: "kept" }, provider: "anthropic",
+      paused: true, maxTurns: 12, maxIterations: 3, maxJobMinutes: 45, branchPrefix: "pr",
+      skillsRepo: "BuildDownAI/skills", dependencyTokenScope: "installation", memoryProviderId: "sidecar",
+      reviewers: [{ id: "gap-analysis", gates: true }], prDispatchBudget: 2,
+      reviewFixLifecycle: "restate", trustedReviewAuthors: ["trusted"], reviewProcess: "ai-implement",
+    });
+    const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
+    const invoke = (args: Record<string, unknown>, caller: Caller = systemCaller()) =>
+      callTool("set_project_run_limit", args, caller, {
+        ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true,
+      });
+    try {
+      upsertMapping(teamKey, seeded);
+      const before = row() as Record<string, unknown>;
+      const success = await invoke({ teamKey, maxInProgressAiIssues: 6 });
+      expect(success.status).toBe("ok");
+      if (success.status !== "ok") throw new Error("unreachable");
+      expect(JSON.parse(success.content[0].text)).toEqual({ status: 200, body: { updated: true } });
+      expect(row()).toEqual({ ...before, max_in_progress_ai_issues: 6 });
+      const projects = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "list_projects", { caller: SYSTEM, args: {} });
+      expect(JSON.parse(projects.content[0].text)).toContainEqual(expect.objectContaining({ teamKey, maxInProgressAiIssues: 6 }));
+      const updated = row();
+      for (const max of [0, -1, 1.5, "6"]) {
+        const result = await invoke({ teamKey, maxInProgressAiIssues: max });
+        expect(result.status).toBe("ok");
+        if (result.status !== "ok") throw new Error("unreachable");
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toMatch(/^400/);
+        expect(row()).toEqual(updated);
+      }
+      const missing = await invoke({ teamKey: "NO-SUCH-RUN-LIMIT", maxInProgressAiIssues: 6 });
+      if (missing.status !== "ok") throw new Error("unreachable");
+      expect(JSON.parse(missing.content[0].text)).toEqual({ status: 404, body: { updated: false } });
+      expect(db.prepare("SELECT * FROM mappings WHERE team_key = ?").get("NO-SUCH-RUN-LIMIT")).toBeUndefined();
+      const forbidden = await invoke({ teamKey, maxInProgressAiIssues: 9 }, { ...systemCaller(), role: "user" });
+      if (forbidden.status !== "ok") throw new Error("unreachable");
+      expect(forbidden.isError).toBe(true);
+      expect(forbidden.content[0].text).toBe("forbidden: set_project_run_limit requires the admin role");
+      expect(row()).toEqual(updated);
+    } finally {
+      db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+    }
+  });
+
   it("pause_project: a second ingress call with the same idempotency key attaches to the first result instead of running pauseProjectAction again", async () => {
     const env = environments.get("strict");
     if (!env) throw new Error('environment "strict" did not start');

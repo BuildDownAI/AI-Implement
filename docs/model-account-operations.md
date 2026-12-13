@@ -324,8 +324,10 @@ Reports page renders each as its own heading and pair of `first`/`second` rows.
 The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`) and `byKind` breakdown are served only through the
 `get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
-(with `byKind` in fleet A/B groups). The Reports page at `/admin#reports` does
-not show them yet; its cost columns remain `costUsd` and `estimatedCostUsd`.
+(with `byKind` in fleet A/B groups). The Reports page at `/admin#reports`
+does not render the list-price estimate: the Control Plane orchestrator page owns
+that display. The Reports page's cost columns use reported `costUsd` (and the
+planning cohort's `avgCostUsd`).
 
 Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
 `oneShotPct`, `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
@@ -336,14 +338,16 @@ The two rows of a group rarely have a cost on the same basis: a call often has a
 reported cost on one row and only an estimate on the other. Compare the open model's
 `costUsd` against the frontier model's `listPriceCostUsd`, which estimates every call at
 OpenRouter list price, reported or not, so both sides use one basis. A group's `costUsd` is complete
-only when its `estimatedCostUsd` is `null`; a reported cost can arrive up to some minutes
-after the call, so a non-null `estimatedCostUsd` means some costs are still estimates.
+only when its `estimatedCostUsd` is `null` and both `listPriceMissingCalls` and
+`tierUnknownCalls` are 0; a reported cost can arrive up to some minutes
+after the call, so a non-null `estimatedCostUsd` means some costs are still estimates,
+and a positive counter means some calls can have no cost and no estimate.
 `listPriceMissingCalls` counts calls with no price row or no token totals, and
 `tierUnknownCalls` counts calls that may reach a price tier whose per-request usage was
-not recorded; neither contributes to `listPriceCostUsd`. A price row gains a tier only
-after
-[AII-2324](https://linear.app/eudoxus/issue/AII-2324/read-the-price-tier-of-each-price-row-into-modelprices-and-the-run),
-so until then the estimate uses base rates.
+not recorded; neither contributes to `listPriceCostUsd`. `ModelPrices` reads the
+optional tier on each price row from the Control Plane (`?tier=1`), and the estimate
+applies it to each request. A Control Plane on an older release sends no tier, so
+those rows use their base rates.
 
 - An implementation entry counts the implementation jobs of the issues in each group.
 - A review entry counts its issues' implementation and review-fix jobs carrying the review

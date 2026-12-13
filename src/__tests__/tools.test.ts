@@ -31,6 +31,7 @@ import {
   auditActor,
   setRunnerModeTool,
   pauseProjectTool,
+  setProjectRunLimitTool,
   addProjectTool,
   setProjectAgentModeTool,
   SetProjectAgentModeArgsSchema,
@@ -74,6 +75,7 @@ import {
   setProjectExecutionModeAction,
   setRunnerModeAction,
   pauseProjectAction,
+  setRunLimitAction,
   upsertMappingAction,
   triggerWorkflowSyncAction,
   clearDedupEntryAction,
@@ -113,6 +115,7 @@ vi.mock("../admin.js", () => ({
   setProjectExecutionModeAction: vi.fn(),
   setRunnerModeAction: vi.fn(),
   pauseProjectAction: vi.fn(),
+  setRunLimitAction: vi.fn(),
   upsertMappingAction: vi.fn(),
   triggerWorkflowSyncAction: vi.fn(),
   clearDedupEntryAction: vi.fn(),
@@ -2042,6 +2045,35 @@ describe("migrated write handlers (AII-713)", () => {
     });
   });
 
+  describe("set_project_run_limit", () => {
+    it("returns an embedded 400 and never calls the action when teamKey is missing", async () => {
+      const result = await setProjectRunLimitTool(fakeContext("set_project_run_limit"), { caller: admin, args: { maxInProgressAiIssues: 6 } });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "teamKey is required" } });
+      expect(setRunLimitAction).not.toHaveBeenCalled();
+    });
+
+    it("returns an embedded 400 and never calls the action when maxInProgressAiIssues is missing", async () => {
+      const result = await setProjectRunLimitTool(fakeContext("set_project_run_limit"), { caller: admin, args: { teamKey: "AII" } });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "maxInProgressAiIssues is required" } });
+      expect(setRunLimitAction).not.toHaveBeenCalled();
+    });
+
+    it("calls setRunLimitAction through ctx.run with teamKey and maxInProgressAiIssues, returning its result verbatim", async () => {
+      (setRunLimitAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 200, body: { updated: true } });
+      const runCalls: RunCall[] = [];
+      const result = await setProjectRunLimitTool(fakeContext("set_project_run_limit", runCalls), { caller: admin, args: { teamKey: "AII", maxInProgressAiIssues: 6 } });
+      expect(setRunLimitAction).toHaveBeenCalledWith("AII", 6);
+      expect(setRunLimitAction).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 200, body: { updated: true } });
+      expect(runCalls).toEqual([{
+        name: "set-project-run-limit",
+        options: { maxRetryAttempts: 1 },
+        result: { status: 200, body: { updated: true } },
+      }]);
+    });
+
+  });
+
   describe("pause_project", () => {
     it("returns an embedded 400 and never calls the action when teamKey is missing", async () => {
       const result = await pauseProjectTool(fakeContext("pause_project"), { caller: admin, args: { paused: true } });
@@ -2336,6 +2368,7 @@ describe("retryPolicy declarations (AII-717)", () => {
     "triggerKgRefreshTool",
     "setRunnerModeTool",
     "pauseProjectTool",
+    "setProjectRunLimitTool",
     "addProjectTool",
     "setProjectAgentModeTool",
     "triggerWorkflowSyncTool",
@@ -3135,8 +3168,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(25);
-    expect(docs).toContain("twenty-five declared write handlers");
+    expect(writes).toBe(26);
+    expect(docs).toContain("twenty-six declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });

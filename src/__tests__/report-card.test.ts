@@ -3,14 +3,22 @@ import type { ModelPrice } from "../restate/model-prices.js";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type * as DedupModule from "../dedup.js";
 import type * as RcModule from "../report-card.js";
+import type * as AccountingModule from "../job-accounting.js";
 import { testDb } from "./helpers/test-db.js";
 
 let dedup: typeof DedupModule;
 let rc: typeof RcModule;
+let accounting: typeof AccountingModule;
 
 beforeEach(async () => {
-  ({ dedup, rc } = (
-    await testDb({ modules: { dedup: () => import("../dedup.js"), rc: () => import("../report-card.js") } })
+  ({ dedup, rc, accounting } = (
+    await testDb({
+      modules: {
+        dedup: () => import("../dedup.js"),
+        rc: () => import("../report-card.js"),
+        accounting: () => import("../job-accounting.js"),
+      },
+    })
   ).modules);
 
   // Initialise pr_merge_capture manually (normally lazy-init inside capturePrMerge)
@@ -350,6 +358,41 @@ describe("getIssueReportCard", () => {
     // Only the request-priced call contributes an estimate; the unknown one is counted as unpriced.
     expect(totals.estimatedCostUsd).toBe(1200);
     expect(totals.unpricedCalls).toBe(1);
+  });
+
+  it("counts an empty request list as tier-unknown unless the call has no tokens", () => {
+    insertDispatch({ issueIdentifier: "AII-EMPTY-USAGE", dispatchId: "empty-usage" });
+    insertAttribution("empty-tier", "empty-usage", "openai", {
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    });
+    insertAttribution("empty-zero", "empty-usage", "openai", {
+      tokensIn: 0, tokensOut: 0, costStatus: "unavailable", requestUsage: [],
+    });
+    const prices = [{
+      model: "test-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const totals = rc.getIssueReportCard("AII-EMPTY-USAGE", prices)!.totals;
+    expect(totals.tierUnknownCalls).toBe(1);
+    expect(totals.listPriceMissingCalls).toBe(0);
+    // The zero-token call stays a measured zero; the unknown one adds no estimate.
+    expect(totals.listPriceCostUsd).toBe(0);
+    expect(totals.estimatedCostUsd).toBe(0);
+    expect(totals.unpricedCalls).toBe(1);
+  });
+
+  it("parses each call's stored usage once in the issue report loop", () => {
+    insertDispatch({ issueIdentifier: "AII-PARSE-CARD", dispatchId: "parse-card" });
+    insertAttribution("parse-card-one", "parse-card", "openai", { tokensIn: 10, tokensOut: 2 });
+    insertAttribution("parse-card-two", "parse-card", "openai", { tokensIn: 20, tokensOut: 5 });
+    const parse = vi.spyOn(accounting, "toInvocationWithUsage");
+    try {
+      rc.getIssueReportCard("AII-PARSE-CARD");
+      expect(parse).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   describe("review-fix rounds", () => {
@@ -1378,29 +1421,40 @@ describe("getFleetReport", () => {
     const insert = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, 'list-price', 'implementation', 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
-    // A reported call with request usage pays the tier: 100*10 + 10*20.
+    // A reported call at the tier minimum pays the tier: 100*10 + 10*20.
     insert.run("reported", "tiered", JSON.stringify({
       tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported", requestUsage: [[100, 0, 0, 10]],
+    }));
+    // An unavailable call above the minimum also pays the tier: 150*10 + 10*20.
+    insert.run("above", "tiered", JSON.stringify({
+      tokensIn: 150, tokensOut: 10, costStatus: "unavailable", requestUsage: [[150, 0, 0, 10]],
     }));
     // An unavailable call below the minimum pays base rates: 50*1 + 10*2.
     insert.run("below", "tiered", JSON.stringify({ tokensIn: 50, tokensOut: 10, costStatus: "unavailable" }));
     // An unavailable call at the minimum with no request usage cannot be priced per request.
     insert.run("unknown", "tiered", JSON.stringify({ tokensIn: 100, tokensOut: 10, costStatus: "unavailable" }));
+    // An empty request list is absent too: tokens no stored request accounts for may reach the tier.
+    insert.run("empty", "tiered", JSON.stringify({
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    }));
 
-    const prices = [{
-      model: "tiered", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+    // ModelPrices.current-shaped rows: the report reads the optional tier directly.
+    const prices: ModelPrice[] = [{
+      model: "tiered", version: "2026-10-29", effectiveFrom: "2026-10-29T10:34:56.000Z",
+      inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
       tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
     }];
     const model = rc.getFleetReport({}, prices).byModel.find((m) => m.model === "tiered")!;
-    // A reported call contributes to both costUsd and listPriceCostUsd.
+    // A reported call contributes to both costUsd and listPriceCostUsd; tier and base calls both add.
     expect(model.costUsd).toBe(1);
-    expect(model.listPriceCostUsd).toBe(1270);
-    expect(model.estimatedCostUsd).toBe(70);
+    expect(model.listPriceCostUsd).toBe(2970);
+    expect(model.estimatedCostUsd).toBe(1770);
     expect(model.listPriceMissingCalls).toBe(0);
-    expect(model.tierUnknownCalls).toBe(1);
+    // The calls with absent or empty request rows at the minimum add no estimate.
+    expect(model.tierUnknownCalls).toBe(2);
     // No price row at all: no estimates, every call missing, and no measured zero.
     const without = rc.getFleetReport({}).byModel.find((m) => m.model === "tiered")!;
-    expect(without).toMatchObject({ listPriceCostUsd: null, listPriceMissingCalls: 3, tierUnknownCalls: 0 });
+    expect(without).toMatchObject({ listPriceCostUsd: null, listPriceMissingCalls: 5, tierUnknownCalls: 0 });
   });
 });
 
@@ -1546,6 +1600,7 @@ type StoredAbTestFixture = { row: "first" | "second"; issueId: string; reason?: 
 const emptySizePart = {
   issues: 0, jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null,
   avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+  tierUnknownCalls: 0,
 };
 const emptyBySize = {
   small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
@@ -1825,6 +1880,42 @@ describe("fleet A/B comparison", () => {
     expect(group.listPriceCostUsd).toBe(28);
     expect(group.listPriceMissingCalls).toBe(0);
     expect(group.tierUnknownCalls).toBe(0);
+  });
+
+  it("counts an empty request list at the tier minimum as tier-unknown in byKind", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "empty-kind" });
+    storeSnapshot("empty-kind", "test-model", false, { row: "first", issueId: "empty-kind-issue" });
+    insertAttribution("empty-kind-call", "empty-kind", "openai", {
+      kind: "implement", tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    });
+    const prices = [{
+      model: "test-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    expect(group.byKind).toMatchObject([{
+      kind: "implement", requests: 0, tierUnknownCalls: 1,
+      listPriceCostUsd: null, listPriceMissingCalls: 0,
+    }]);
+    expect(group.tierUnknownCalls).toBe(1);
+    expect(group.listPriceCostUsd).toBeNull();
+  });
+
+  it("parses each call's stored usage once in the fleet model, size and kind loops", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "parse-fleet" });
+    storeSnapshot("parse-fleet", "test-model", false, { row: "first", issueId: "parse-fleet-issue" });
+    insertAttribution("parse-fleet-call", "parse-fleet", "openai", {
+      kind: "implement", tokensIn: 10, tokensOut: 2,
+    });
+    const parse = vi.spyOn(accounting, "toInvocationWithUsage");
+    try {
+      rc.getFleetReport({});
+      // One parse for byModel, one for bySize and one for byKind.
+      expect(parse).toHaveBeenCalledTimes(3);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it("counts implementation and review-fix outcomes with review-only usage", () => {
@@ -2125,7 +2216,8 @@ describe("fleet A/B comparison", () => {
           costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
           tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: 1, calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, cacheReadTokens: null, cacheCreationTokens: null, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, requests: null, durationMs: null }],
           bySize: { ...emptyBySize, unknown: { issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
-            oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1 } },
+            oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1,
+            tierUnknownCalls: 0 } },
           stageJobs: 1, stageAvgDurationMs: 50 } }]);
       db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
@@ -2228,7 +2320,7 @@ describe("fleet A/B comparison", () => {
           avgPasses: eligible.reduce((n, f) => n + f.passes, 0) / eligible.length,
           costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0),
           listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
-          listPriceMissingCalls: 0,
+          listPriceMissingCalls: 0, tierUnknownCalls: 0,
         } } });
     }
     db.prepare("DELETE FROM run_agent_config_snapshots").run();
@@ -2324,13 +2416,14 @@ describe("fleet A/B bySize", () => {
 
     // The group's existing keys and values do not change; the moved issue is excluded.
     expect(group).toMatchObject({ issues: 5, movedIssues: 1, jobs: 5, costUsd: 15,
-      listPriceMissingCalls: 1 });
+      listPriceMissingCalls: 1, tierUnknownCalls: 0 });
     expect(group.listPriceCostUsd).toBeCloseTo(1.68);
 
     expect(Object.keys(group.bySize)).toEqual([...sizeKeys]);
     for (const part of Object.values(group.bySize)) {
       expect(Object.keys(part)).toEqual(["issues", "jobs", "approvedJobs", "approvedPct",
-        "oneShotPct", "avgPasses", "costUsd", "listPriceCostUsd", "listPriceMissingCalls"]);
+        "oneShotPct", "avgPasses", "costUsd", "listPriceCostUsd", "listPriceMissingCalls",
+        "tierUnknownCalls"]);
     }
     expect(group.bySize.small).toMatchObject({ issues: 1, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
       oneShotPct: 0.5, avgPasses: 2, costUsd: 3, listPriceMissingCalls: 0 });
@@ -2349,6 +2442,35 @@ describe("fleet A/B bySize", () => {
     expect(parts.reduce((sum, part) => sum + (part.costUsd ?? 0), 0)).toBe(group.costUsd);
     expect(parts.reduce((sum, part) => sum + (part.listPriceCostUsd ?? 0), 0)).toBe(group.listPriceCostUsd);
     expect(parts.reduce((sum, part) => sum + part.listPriceMissingCalls, 0)).toBe(group.listPriceMissingCalls);
+    expect(parts.reduce((sum, part) => sum + part.tierUnknownCalls, 0)).toBe(group.tierUnknownCalls);
+  });
+
+  it("counts a tier-unknown call in its size part without adding it to list price", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "tier-small", dispatchedAt: at });
+    storeSnapshot("tier-small", "tiered", false, { row: "first", issueId: "tier-issue" });
+    insertCapture({ prNumber: 1, issueId: "tier-issue", additions: 10, deletions: 5, changedFiles: 1 });
+    db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('tier-call', 'tier-small', 'implementation', 'test', 1, 'codex', 'openai', 'tiered', 'test', 'succeeded', 1, ?)`)
+      .run(JSON.stringify({ tokensIn: 1_500_000, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    const prices = [{
+      model: "tiered", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 272000, inputUsd: "0.02", outputUsd: "0.04", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    // The call is over the tier minimum with no request rows, so it has no estimate.
+    expect(group.bySize.small).toMatchObject({
+      tierUnknownCalls: 1, listPriceMissingCalls: 0, listPriceCostUsd: null,
+    });
+    expect(group.bySize.medium).toEqual(emptySizePart);
+    expect(group.bySize.large).toEqual(emptySizePart);
+    expect(group.bySize.unknown).toEqual(emptySizePart);
+    expect(group.tierUnknownCalls).toBe(1);
+    const parts = sizeKeys.map(key => group.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.tierUnknownCalls, 0)).toBe(group.tierUnknownCalls);
   });
 
   it("takes the newest capture's size regardless of insertion order, including a newest null size", () => {
@@ -2384,7 +2506,8 @@ describe("fleet A/B bySize", () => {
 
     const group = rc.getFleetReport().abTest[0]!.first;
     expect(group.bySize.unknown).toEqual({ issues: 2, jobs: 2, approvedJobs: 0, approvedPct: null,
-      oneShotPct: null, avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0 });
+      oneShotPct: null, avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+      tierUnknownCalls: 0 });
     expect(group.bySize.small).toEqual(emptySizePart);
     expect(() => rc.getFleetReport()).not.toThrow();
   });

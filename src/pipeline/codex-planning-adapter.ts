@@ -428,6 +428,9 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
     let tokensIn: number | null = null;
     let tokensOut: number | null = null;
     let cacheReadTokens: number | null = null;
+    // A resumed thread replays the previous turn's last usage before the new turn starts. That copy is
+    // the thread's base value: session sums are the latest total minus it, and it adds no request row.
+    let usageBase: { input: number; cached: number | null; output: number } | null = null;
     let requestUsage: RunTelemetry["requestUsage"] = [];
     let unsafe = false;
     let calls = 0;
@@ -599,10 +602,57 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
       fail("denied_request", true);
     };
 
+    /**
+     * Applies one `thread/tokenUsage/updated`. In a resumed session, a deferred message for another
+     * turn is the replayed base value: it sets no sums and adds no request row. Every other message
+     * reports the latest total minus the base, so the session reports only its own tokens.
+     */
+    const applyUsage = (params: Record<string, unknown>, fromDeferred: boolean): void => {
+      const total = isRecord(params.tokenUsage) && isRecord(params.tokenUsage.total) ? params.tokenUsage.total : null;
+      const used = total ? count(total.inputTokens) : null;
+      const generated = total ? count(total.outputTokens) : null;
+      if (!total || used === null || generated === null) return fail("malformed_message", true);
+      const cached = count(total.cachedInputTokens);
+      if (fromDeferred && input.resumeThreadId !== undefined && params.turnId !== turnId) {
+        usageBase = { input: used, cached, output: generated };
+        return;
+      }
+      // Validate every delta before assigning, so a bad event keeps the last valid sums and rows.
+      if (
+        usageBase !== null &&
+        (used < usageBase.input ||
+          generated < usageBase.output ||
+          (cached !== null && usageBase.cached !== null && cached < usageBase.cached))
+      ) {
+        return fail("malformed_message", true);
+      }
+      tokensIn = used - (usageBase?.input ?? 0);
+      tokensOut = generated - (usageBase?.output ?? 0);
+      cacheReadTokens = cached === null || (usageBase !== null && usageBase.cached === null) ? null : cached - (usageBase?.cached ?? 0);
+      const last = isRecord(params.tokenUsage) && isRecord(params.tokenUsage.last) ? params.tokenUsage.last : null;
+      const lastInput = last ? count(last.inputTokens) : null;
+      const lastOutput = last ? count(last.outputTokens) : null;
+      // One unknown request makes the session list incomplete, even if later events are valid.
+      if (lastInput === null || lastOutput === null) requestUsage = null;
+      else requestUsage?.push([lastInput, count(last?.cachedInputTokens) ?? 0, count(last?.cacheWriteInputTokens) ?? 0, lastOutput]);
+    };
+
     const onNotification = (method: string, params: unknown): void => {
       if (method === "error" && isRecord(params) && hasHttp401(params.error)) sawHttp401 = true;
       if (!BOUND_NOTIFICATIONS.has(method)) return;
       if (!isRecord(params)) return fail("malformed_message", true);
+      if (method === "thread/tokenUsage/updated") {
+        // A resumed session's replayed old-turn usage outruns the turn acknowledgement. Classify it on
+        // replay, when the acknowledged turn id is known, instead of failing it as a foreign turn.
+        if (input.resumeThreadId !== undefined && initialized && threadId !== null && params.threadId === threadId && turnId === null) {
+          if (deferred.length >= MAX_DEFERRED) return fail("protocol_error", true, "too many deferred events");
+          deferred.push(() => applyUsage(params, true));
+          return;
+        }
+        if (!bindActive(params.turnId, params, () => onNotification(method, params))) return;
+        applyUsage(params, false);
+        return;
+      }
       const turnIdOf = method === "turn/completed" ? (isRecord(params.turn) ? params.turn.id : undefined) : params.turnId;
       if (!bindActive(turnIdOf, params, () => onNotification(method, params))) return;
       if (method === "item/started" || method === "item/completed") {
@@ -618,22 +668,6 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
           if (item.text.length > PLANNING_LIMITS.messageChars) return fail("output_too_large");
           if (item.phase === undefined || item.phase === null || item.phase === "final_answer") lastMessage = item.text;
         }
-        return;
-      }
-      if (method === "thread/tokenUsage/updated") {
-        const total = isRecord(params.tokenUsage) && isRecord(params.tokenUsage.total) ? params.tokenUsage.total : null;
-        const used = total ? count(total.inputTokens) : null;
-        const generated = total ? count(total.outputTokens) : null;
-        if (!total || used === null || generated === null) return fail("malformed_message", true);
-        tokensIn = used;
-        tokensOut = generated;
-        cacheReadTokens = count(total.cachedInputTokens);
-        const last = isRecord(params.tokenUsage) && isRecord(params.tokenUsage.last) ? params.tokenUsage.last : null;
-        const lastInput = last ? count(last.inputTokens) : null;
-        const lastOutput = last ? count(last.outputTokens) : null;
-        // One unknown request makes the session list incomplete, even if later events are valid.
-        if (lastInput === null || lastOutput === null) requestUsage = null;
-        else requestUsage?.push([lastInput, count(last?.cachedInputTokens) ?? 0, count(last?.cacheWriteInputTokens) ?? 0, lastOutput]);
         return;
       }
       const turn = params.turn as Record<string, unknown>;

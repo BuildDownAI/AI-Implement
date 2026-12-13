@@ -245,7 +245,15 @@ function timeOrNull(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_TIME_MS ? v : null;
 }
 
-export function toInvocation(row: InvocationRow): z.infer<typeof JobAccountingInvocationSchema> {
+/** One invocation and the call's raw request usage, both from one parse of its `usage_json`. */
+export interface ParsedInvocationUsage {
+  invocation: z.infer<typeof JobAccountingInvocationSchema>;
+  /** `usage_json.requestUsage` as stored, unvalidated; the caller's estimator decides its shape. */
+  requestUsage: unknown;
+}
+
+/** The invocation and request usage of one stored call, parsing `usage_json` exactly once. */
+export function toInvocationWithUsage(row: InvocationRow): ParsedInvocationUsage {
   let u: Record<string, unknown> = {};
   try {
     const parsed: unknown = JSON.parse(row.usage_json);
@@ -256,24 +264,31 @@ export function toInvocation(row: InvocationRow): z.infer<typeof JobAccountingIn
   const costUsd = typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd >= 0 && u.costUsd < COST_USD_LIMIT ? u.costUsd : null;
   const attempts = typeof u.attempts === "number" && Number.isSafeInteger(u.attempts) && u.attempts >= 1 ? u.attempts : 1;
   return {
-    stage: cut(row.stage),
-    agent: cut(row.agent),
-    provider: cut(row.provider),
-    model: cut(row.model),
-    status: cut(row.status),
-    kind: typeof u.kind === "string" ? cut(u.kind) : null,
-    turns: intOrNull(u.turns),
-    durationMs: intOrNull(u.durationMs),
-    // Only the length is read: a call can hold 2000 rows, and one page can hold 200 jobs.
-    requests: Array.isArray(u.requestUsage) ? u.requestUsage.length : null,
-    tokensIn: intOrNull(u.tokensIn),
-    tokensOut: intOrNull(u.tokensOut),
-    cacheReadTokens: intOrNull(u.cacheReadTokens),
-    cacheCreationTokens: intOrNull(u.cacheCreationTokens),
-    costUsd,
-    costStatus: costUsd !== null && u.costStatus === "reported" ? "reported" : "unavailable",
-    attempts,
+    invocation: {
+      stage: cut(row.stage),
+      agent: cut(row.agent),
+      provider: cut(row.provider),
+      model: cut(row.model),
+      status: cut(row.status),
+      kind: typeof u.kind === "string" ? cut(u.kind) : null,
+      turns: intOrNull(u.turns),
+      durationMs: intOrNull(u.durationMs),
+      // Only the length is read: a call can hold 2000 rows, and one page can hold 200 jobs.
+      requests: Array.isArray(u.requestUsage) ? u.requestUsage.length : null,
+      tokensIn: intOrNull(u.tokensIn),
+      tokensOut: intOrNull(u.tokensOut),
+      cacheReadTokens: intOrNull(u.cacheReadTokens),
+      cacheCreationTokens: intOrNull(u.cacheCreationTokens),
+      costUsd,
+      costStatus: costUsd !== null && u.costStatus === "reported" ? "reported" : "unavailable",
+      attempts,
+    },
+    requestUsage: u.requestUsage,
   };
+}
+
+export function toInvocation(row: InvocationRow): z.infer<typeof JobAccountingInvocationSchema> {
+  return toInvocationWithUsage(row).invocation;
 }
 
 function prNumber(url: string | null): number | null {

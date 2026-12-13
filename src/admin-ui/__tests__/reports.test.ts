@@ -70,6 +70,7 @@ describe("reports page", () => {
 const emptySizePart = {
   issues: 0, jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null,
   avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+  tierUnknownCalls: 0,
 };
 const emptyBySize = {
   small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
