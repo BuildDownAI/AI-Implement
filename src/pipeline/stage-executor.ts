@@ -108,8 +108,8 @@ export interface StageExecutorOptions {
    */
   openrouterSessionId?: string;
   /**
-   * Per-model saved body parameters and Claude Code context sizes, keyed by the exact model id of
-   * a call. Absent = no settings: no body is added and no context size is overridden.
+   * Per-model saved body parameters, Claude Code environment variables, and context sizes, keyed by
+   * the exact model id of a call. Absent = no settings: no body or env is added and no context size is overridden.
    */
   modelSettings?: ModelSettings;
 }
