@@ -646,7 +646,7 @@ describe("real CodexExecutor behind the selector", () => {
     expect(planArgs).not.toEqual(implArgs);
   });
 
-  it("never gives a Claude memory flag to a Codex child, on any stage", async () => {
+  it("ignores saved Claude env and context size for a Codex child on every stage", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const allCodex: ResolvedAgentSnapshotV1 = {
       ...snapshot,
@@ -668,6 +668,9 @@ describe("real CodexExecutor behind the selector", () => {
     });
     const build = (policy?: "planning" | "review") => createStageExecutor({
       workspaceDir, legacy: fakeExec(), snapshot: allCodex, auth: checkpointAuth(), allowRepositoryWrites: true,
+      modelSettings: Object.fromEntries(["gpt-plan", "gpt-impl", "gpt-rev"].map(model => [model, {
+        contextTokens: 123456, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" },
+      }])),
       codexOptions: {
         spawnImpl: codexSpawn({}, log), sleepImpl: async () => {}, termWaitMs: 20, killWaitMs: 20,
         ...(policy ? { protocolDriver: { policy, run } as never } : {}),
@@ -677,7 +680,11 @@ describe("real CodexExecutor behind the selector", () => {
     await build().invoke({ ...base, agentStage: "implementation" });
     await build("review").invoke({ ...base, agentStage: "review" });
     expect(log).toHaveLength(3);
-    for (const entry of log) expect(entry.env ?? {}).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+    for (const entry of log) {
+      expect(entry.env ?? {}).not.toHaveProperty("CLAUDE_CODE_DISABLE_CLAUDE_MDS");
+      expect(entry.env ?? {}).not.toHaveProperty("CLAUDE_CODE_EFFORT_LEVEL");
+      expect(entry.env ?? {}).not.toHaveProperty("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+    }
   });
 });
 
@@ -877,6 +884,44 @@ describe("static attribution validation", () => {
       return { env: options.env, model: params.model, attributionModel: result.attribution?.model };
     }
 
+    describe("saved Claude environment", () => {
+      for (const provider of ["anthropic", "bedrock", "openrouter"] as const) {
+        for (const stage of ["planning", "implementation", "review"] as const) {
+          it(`applies env on ${provider} ${stage} and preserves runner overrides`, async () => {
+            // A/B selection arrives in the resolved snapshot; the original model has a different entry.
+            const model = "ab-selected-model";
+            const authMode = provider === "anthropic" ? "anthropic-api-key" : provider === "bedrock" ? "bedrock" : "openrouter-api-key";
+            const snap: ResolvedAgentSnapshotV1 = {
+              ...snapshot,
+              stages: { ...snapshot.stages, [stage]: { ...snapshot.stages[stage], agent: "claude", provider, model } },
+              profiles: { ...snapshot.profiles, [stage]: { ...snapshot.profiles[stage], agent: "claude", provider, authMode } },
+            };
+            const claude = fakeExec();
+            const ex = createStageExecutor({
+              workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(),
+              createClaude: () => claude as never, startMeter: async () => fakeMeter(),
+              // Deliberately unchecked conflicts exercise the runner's defensive precedence.
+              modelSettings: {
+                [snapshot.stages[stage].model]: { env: { CLAUDE_CODE_EFFORT_LEVEL: "high" } },
+                [model]: { contextTokens: 123456, env: {
+                  CLAUDE_CODE_EFFORT_LEVEL: "low", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1",
+                  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "0",
+                } },
+              },
+            });
+            await ex.invoke({ ...base, agentStage: stage });
+            const [, options] = claude.invoke.mock.calls[0] as unknown as [InvokeParams, { env: Record<string, string> }];
+            expect(options.env).toMatchObject({ CLAUDE_CODE_EFFORT_LEVEL: "low", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "123456" });
+            if (stage === "review") expect(options.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS).toBe("1");
+          });
+        }
+      }
+      it("adds no effort variable when the selected entry has no env", async () => {
+        const { env } = await claudeChild(snapshot, undefined, { "claude-impl": { contextTokens: 123456 } });
+        expect(env).not.toHaveProperty("CLAUDE_CODE_EFFORT_LEVEL");
+      });
+    });
+
     it.each(["openrouter", "anthropic"] as const)("gives Claude Code the selected model's context size on %s", async (provider) => {
       const { env, model, attributionModel } = await claudeChild(
         withModel(withImpl("claude", provider, provider === "openrouter" ? "openrouter-api-key" : "anthropic-api-key"), KIMI),
@@ -946,12 +991,13 @@ describe("static attribution validation", () => {
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot,
         auth: fakeAuth(), createClaude: () => claude as never,
         fallbackModels: { implementation: fallback },
-        modelSettings: { [model]: { contextTokens: 100_000 }, [fallback]: { contextTokens: 200_000 } },
+        modelSettings: { [model]: { contextTokens: 100_000, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } }, [fallback]: { contextTokens: 200_000, env: { CLAUDE_CODE_EFFORT_LEVEL: "medium" } } },
       });
       await ex.invoke({ ...base, agentStage: "implementation" });
       await ex.invoke({ ...base, agentStage: "implementation" });
       const envs = claude.invoke.mock.calls.map(([, o]) => (o as { env: Record<string, string> }).env);
       expect(envs.map((env) => env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)).toEqual(["100000", "200000"]);
+      expect(envs.map((env) => env.CLAUDE_CODE_EFFORT_LEVEL)).toEqual(["low", "medium"]);
     });
 
     it("ignores contextTokens for Codex, which takes its size from its model catalog", async () => {
@@ -959,10 +1005,11 @@ describe("static attribution validation", () => {
       const ex = createStageExecutor({
         workspaceDir: "/tmp", legacy: fakeExec(), snapshot: meteredSnapshot,
         auth: fakeAuth(), createCodex: () => codex,
-        modelSettings: { "gpt-impl": { contextTokens: 1_000_000 } },
+        modelSettings: { "gpt-impl": { contextTokens: 1_000_000, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } } },
       });
       await expect(ex.invoke({ ...base, agentStage: "implementation" })).resolves.toBeTruthy();
       expect(codex.invoke).toHaveBeenCalledOnce();
+      expect(codex.invoke.mock.calls[0][1]).toBeUndefined();
     });
 
     describe("saved body parameters", () => {

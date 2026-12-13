@@ -355,6 +355,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
               // endpoint, which still has the model's larger window.
               const env = {
                 ...baseEnv,
+                ...settings?.env,
                 ...(contextTokens === undefined ? {} : { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) }),
                 // A review call never loads CLAUDE.md (managed, user or project memory): Claude Code
                 // otherwise adds this repository's ~49 KB file to every request, and the reviewer

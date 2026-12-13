@@ -191,7 +191,7 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 ### Model settings
 
 The per-model settings are a map from the exact model id a run sends to one entry:
-`{ "body": { ... }, "contextTokens": 1000000 }`. `body` holds request parameters the runner
+`{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
 adds to a model request, and `contextTokens` is the Claude Code context size (see
 [Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
 Read it with `get_model_settings({ backend })` and save one model with
@@ -204,13 +204,27 @@ own entry. A model id with a suffix or a typing error has no entry and gets no s
 warning.
 
 The runner adds only the `body` keys a request does not already have; a key the request sets is
-left as it is. It never logs the settings or a request body. The rules are fail-closed: a call
+left as it is. Claude Code already sends `output_config`, so a saved
+`body.output_config` has no effect: the meter’s `spliceAddedKeys` only adds missing keys.
+Use `env` to configure Claude Code before it builds the request.
+
+`env` is an optional plain object of variable names to string values. Names must start
+with `CLAUDE_CODE_`, must not occur in `MODEL_CREDENTIAL_KEYS` or `MODEL_SESSION_KEYS`
+(`src/pipeline/process-env.ts`), and must not start with `CLAUDE_CODE_USE_`.
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS` are also refused
+because the runner owns them. The selected model’s env applies on every Claude stage
+and provider; runner-set values win. Codex ignores `env`. Defaults contain no env
+or effort setting. Deploy both the orchestrator and runner image before saving env.
+
+It never logs the settings or a request body. The rules are fail-closed: a call
 does not go out when a saved `body` cannot be applied.
 
 | Entry for the model | Agent and provider | Result |
 |---|---|---|
-| None, or no `body` and no `contextTokens` | any | Today's behaviour, with no context size override |
+| None, or no `body`, `contextTokens`, or `env` | any | Today's behaviour, with no context size override |
 | `contextTokens` | `claude`, any provider | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the value as a string |
+| `env` | `claude`, any provider | Added to the selected child environment before runner overrides |
+| `env` | `codex` | Ignored |
 | `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
 | `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
 | `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
