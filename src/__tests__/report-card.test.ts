@@ -1421,29 +1421,40 @@ describe("getFleetReport", () => {
     const insert = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, 'list-price', 'implementation', 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
-    // A reported call with request usage pays the tier: 100*10 + 10*20.
+    // A reported call at the tier minimum pays the tier: 100*10 + 10*20.
     insert.run("reported", "tiered", JSON.stringify({
       tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported", requestUsage: [[100, 0, 0, 10]],
+    }));
+    // An unavailable call above the minimum also pays the tier: 150*10 + 10*20.
+    insert.run("above", "tiered", JSON.stringify({
+      tokensIn: 150, tokensOut: 10, costStatus: "unavailable", requestUsage: [[150, 0, 0, 10]],
     }));
     // An unavailable call below the minimum pays base rates: 50*1 + 10*2.
     insert.run("below", "tiered", JSON.stringify({ tokensIn: 50, tokensOut: 10, costStatus: "unavailable" }));
     // An unavailable call at the minimum with no request usage cannot be priced per request.
     insert.run("unknown", "tiered", JSON.stringify({ tokensIn: 100, tokensOut: 10, costStatus: "unavailable" }));
+    // An empty request list is absent too: tokens no stored request accounts for may reach the tier.
+    insert.run("empty", "tiered", JSON.stringify({
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    }));
 
-    const prices = [{
-      model: "tiered", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+    // ModelPrices.current-shaped rows: the report reads the optional tier directly.
+    const prices: ModelPrice[] = [{
+      model: "tiered", version: "2026-10-29", effectiveFrom: "2026-10-29T10:34:56.000Z",
+      inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
       tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
     }];
     const model = rc.getFleetReport({}, prices).byModel.find((m) => m.model === "tiered")!;
-    // A reported call contributes to both costUsd and listPriceCostUsd.
+    // A reported call contributes to both costUsd and listPriceCostUsd; tier and base calls both add.
     expect(model.costUsd).toBe(1);
-    expect(model.listPriceCostUsd).toBe(1270);
-    expect(model.estimatedCostUsd).toBe(70);
+    expect(model.listPriceCostUsd).toBe(2970);
+    expect(model.estimatedCostUsd).toBe(1770);
     expect(model.listPriceMissingCalls).toBe(0);
-    expect(model.tierUnknownCalls).toBe(1);
+    // The calls with absent or empty request rows at the minimum add no estimate.
+    expect(model.tierUnknownCalls).toBe(2);
     // No price row at all: no estimates, every call missing, and no measured zero.
     const without = rc.getFleetReport({}).byModel.find((m) => m.model === "tiered")!;
-    expect(without).toMatchObject({ listPriceCostUsd: null, listPriceMissingCalls: 3, tierUnknownCalls: 0 });
+    expect(without).toMatchObject({ listPriceCostUsd: null, listPriceMissingCalls: 5, tierUnknownCalls: 0 });
   });
 });
 
