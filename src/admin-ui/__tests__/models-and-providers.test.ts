@@ -504,7 +504,7 @@ describe("Import orchestrator credential", () => {
 });
 
 describe("Model settings card", () => {
-  const answer = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+  const answer = (value: unknown, metadata?: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }, ...(metadata === undefined ? [] : [{ type: "text", text: JSON.stringify(metadata) }])] });
   async function boot(admin = true) {
     const win = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" }).window;
     win.isAdmin = () => admin;
@@ -543,6 +543,67 @@ describe("Model settings card", () => {
       status: () => doc.querySelector('#mp-settings-status')!.textContent };
   }
 
+  it('lists every allowed key as literal text below the map and retains the general hint', async () => {
+    const h = await boot();
+    try {
+      const keys = [
+        { name: 'body', harness: 'both', description: 'Request parameters' },
+        { name: '<img src=x>', harness: '<script>future</script>', description: '<svg onload="boom()"> & future' },
+      ];
+      h.tool.mockResolvedValueOnce(answer({ model: {} }, { allowedKeys: keys }));
+      await h.change('github-actions');
+      const list = h.doc.querySelector<HTMLElement>('#mp-settings-allowed-keys')!;
+      expect(list.hidden).toBe(false);
+      expect(Array.from(list.children, el => el.textContent)).toEqual(keys.map(k => k.name + ' (' + k.harness + '): ' + k.description));
+      expect(h.doc.querySelector('#mp-settings-view')!.nextElementSibling).toBe(list);
+      expect(list.querySelector('img, script, svg')).toBeNull();
+      expect(h.doc.querySelector('#mp-settings-card .card-body > div.field-hint')!.textContent).toBe('Settings apply to every project on the selected runner. The key is the exact model id.');
+    } finally { h.win.close(); }
+  });
+
+  it.each([
+    [{ unknown: { status: 'unsupported', reason: 'unknown key' } }, 'Saved. Not applied: unknown (unknown key)'],
+    [{ applied: { status: 'applied' }, 'codexConfig.future': { status: 'unsupported', reason: 'unknown option' }, '<img src=x>': { status: 'unsupported', reason: '<svg>reason</svg>' } }, 'Saved. Not applied: codexConfig.future (unknown option), <img src=x> (<svg>reason</svg>)'],
+    [{ unknown: { status: 'unsupported' } }, 'Saved. Not applied: unknown'],
+    [{}, 'Saved.'],
+    [{ body: { status: 'applied' } }, 'Saved.'],
+  ])('reports unsupported save results as literal text (%j)', async (results, expected) => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{}';
+      h.tool.mockResolvedValueOnce(answer({ model: {} }, { results }));
+      await h.click('save');
+      expect(h.status()).toBe(expected);
+      expect(h.doc.querySelector('#mp-settings-status img, #mp-settings-status svg')).toBeNull();
+      await h.poll();
+      expect(h.status()).toBe(expected);
+      h.tool.mockResolvedValueOnce(answer({}, { results }));
+      await h.click('remove');
+      expect(h.status()).toBe('Removed.');
+    } finally { h.win.close(); }
+  });
+
+  it.each([undefined, '{'])('ignores missing or invalid optional metadata (%s)', async text => {
+    const h = await boot();
+    try {
+      h.tool.mockResolvedValueOnce(answer({}, { allowedKeys: [{ name: 'old', harness: 'both', description: 'old' }] }));
+      await h.change('github-actions');
+      const response = { content: [{ text: JSON.stringify({ model: {} }) }, ...(text === undefined ? [] : [{ text }])] };
+      h.tool.mockResolvedValueOnce(response);
+      await h.change('local-docker');
+      expect(JSON.parse(h.view()!)).toEqual({ model: {} });
+      expect(h.doc.querySelector('#mp-settings-allowed-keys')!.textContent).toBe('');
+      expect(h.status()).toBe('');
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{}';
+      h.tool.mockResolvedValueOnce(response);
+      await h.click('save');
+      expect(JSON.parse(h.view()!)).toEqual({ model: {} });
+      expect(h.status()).toBe('Saved.');
+    } finally { h.win.close(); }
+  });
+
   it('loads ordered runners and ignores out-of-order reads', async () => {
     const h = await boot();
     try {
@@ -557,8 +618,10 @@ describe("Model settings card", () => {
       const b = h.change('local-docker');
       await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(3));
       expect(h.tool).toHaveBeenNthCalledWith(2, '/api/tools/get_model_settings', { backend: 'github-actions' });
-      last(answer({ last: {} })); await b;
-      first(answer({ stale: {} })); await a;
+      last(answer({ last: {} }, { allowedKeys: [{ name: 'current', harness: 'both', description: 'current description' }] })); await b;
+      first(answer({ stale: {} }, { allowedKeys: [{ name: 'stale', harness: 'both', description: 'stale description' }] })); await a;
+      expect(h.doc.querySelector('#mp-settings-allowed-keys')!.textContent).toBe('current (both): current description');
+      expect(h.status()).toBe('');
       expect(JSON.parse(h.view()!)).toEqual({ last: {} });
     } finally { h.win.close(); }
   });
@@ -739,9 +802,11 @@ describe("Model settings card", () => {
       h.tool.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
       const saving = h.click('save');
       await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(2));
-      h.tool.mockResolvedValueOnce(answer({ other: {} }));
+      h.tool.mockResolvedValueOnce(answer({ other: {} }, { allowedKeys: [{ name: 'current', harness: 'codex', description: 'current description' }] }));
       await h.change('local-docker');
-      finish(answer({ stale: {} })); await saving;
+      finish(answer({ stale: {} }, { results: { stale: { status: 'unsupported', reason: 'stale reason' } } })); await saving;
+      expect(h.status()).toBe('');
+      expect(h.doc.querySelector('#mp-settings-allowed-keys')!.textContent).toBe('current (codex): current description');
       expect(JSON.parse(h.view()!)).toEqual({ other: {} });
     } finally { h.win.close(); }
   });

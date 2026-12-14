@@ -190,18 +190,70 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 ### Model settings
 
+Every per-model tuning value is held in the `ModelSettings/<backend>` Restate
+object: one map for each runner backend (`fly-machines`, `github-actions`, or
+`local-docker`), from the exact model id a run sends to one entry. An agent can
+read and change that map through the orchestrator's MCP, for one backend at a
+time, with no admin page step. Read it with
+`get_model_settings({ backend })` and save or remove one model with
+`set_model_settings({ backend, model, entry })`. For example, an agent sets
+Codex's reasoning effort for `gpt-6.1-sol` on GitHub Actions, then reads the map
+back:
+
+```text
+set_model_settings({ "backend": "github-actions", "model": "gpt-6.1-sol", "entry": { "codexConfig": { "model_reasoning_effort": "high" } } })
+get_model_settings({ "backend": "github-actions" })
+```
+
+The save's second text item reports one result per key of the entry; the read
+returns the map in its first text item and the allowed keys in its second. The
+same two calls on another backend change only that backend's map.
+
+An entry's key is one tuning value. Today the allowed keys are `body`,
+`contextTokens`, `env` and `codexConfig`; `get_model_settings` returns them as
+`allowedKeys`, and `set_model_settings` names each saved key as applied or
+unsupported. A later tuning value adds one key to the allowed-keys constant
+(`MODEL_SETTING_KEYS` in `src/model-settings.ts`) and to the runner code that
+applies it. The tools, the Restate object and the admin card stay as they are:
+they read the map and the constant, so a new key needs neither a new tool nor a
+page change.
+
 The per-model settings are a map from the exact model id a run sends to one entry:
 `{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
 adds to a model request, and `contextTokens` is the Claude Code context size (see
-[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
-Read it with `get_model_settings({ backend })` and save one model with
-`set_model_settings({ backend, model, entry })`. The Models & providers page has
-a Model settings card with a runner selector, a read-only map, and controls to
-save or remove one model. At launch, the run config carries the selected
-backend’s map to the runner, and the runner
+[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)).
+The Models & providers page has a Model settings card with a runner selector, a
+read-only map, and controls to save or remove one model. At launch, the run config
+carries the selected backend’s map to the runner, and the runner
 applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
 own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
 warning.
+
+`codexConfig` is a nonempty plain object of Codex config names to values.
+
+| Codex config name | Allowed values |
+| -- | -- |
+| `model_reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `model_reasoning_summary` | `auto`, `concise`, `detailed`, `none` |
+
+For example, `{"codexConfig":{"model_reasoning_effort":"low","model_reasoning_summary":"concise"}}`.
+Codex applies these as JSON-formatted `-c name=value` arguments on every call and
+sends the saved effort in `turn/start`; absent effort remains `null`. Claude ignores
+this key. Unsupported effort for a particular model fails at the provider.
+Saving rejects non-object, empty, or invalid known values. Unknown names are
+preserved on save but removed on use, with dotted per-name results. On use,
+invalid known values are removed individually; the whole key is removed if no
+valid name remains. The overall key is applied when a valid name remains,
+otherwise unsupported with `invalid_value` (invalid known values or empty/non-object)
+or `unknown_setting` (unknown names only). Each valid name is applied; each other
+name is unsupported with its corresponding reason. Defaults do not change.
+
+Save `codexConfig` only when no project on that backend pins an older image through
+`.ai-implement/image.yml` or `AI_IMPLEMENT_RUNNER_IMAGE`, and `get_deploy_posture`
+shows the runner channel commit includes [AII-2405](https://linear.app/eudoxus/issue/AII-2405).
+For `local-docker`, rebuild the local runner image with `npm run dev:local` first.
+Orchestrator deployment and runner channel movement have no ordering guarantee
+(see [Runner images](runner-images.md)); a runner without AII-2405 refuses an unknown key.
 
 The runner adds only the `body` keys a request does not already have; a key the request sets is
 left as it is. Claude Code already sends `output_config`, so a saved
@@ -215,16 +267,44 @@ with `CLAUDE_CODE_`, must not occur in `MODEL_CREDENTIAL_KEYS` or `MODEL_SESSION
 because the runner owns them. The selected model’s env applies on every Claude stage
 and provider; runner-set values win. Codex ignores `env`. Defaults contain no env
 or effort setting. Deploy both the orchestrator and runner image before saving env.
+Do the same before the first save of any new key: a runner image without the change
+still refuses an unknown key, and the orchestrator deploy and the runner channel
+move have no order
+([runner-images.md](runner-images.md)). Before the first save of a new key, check
+two things: `get_deploy_posture` shows the runner channel commit includes this
+change, and no project on that backend pins an older image (`.ai-implement/image.yml`
+or `AI_IMPLEMENT_RUNNER_IMAGE`, [runner-images.md](runner-images.md)). The map is
+shared by every project on a backend.
+
+An unknown key in an entry is stored and ignored until a version that knows it is
+deployed; a save keeps it and reports it as unsupported, and neither the launch nor
+the run fails. On save, the entry being written is checked strictly, so a bad value
+for a known key is still an error; the rest of the map is checked only for shape and
+size. At launch and in the runner, a key this version cannot apply is dropped with a
+warning naming `model:key (reason)` and never a value, so the launch and the run
+continue. A structural fault or an over-size map still fails closed. Before
+reverting to a version without this change, remove every unknown key from each
+runner's map with `set_model_settings`; the older code refuses one at launch and
+in the runner.
+
+When the runner drops a key, the run records one `model-settings` step
+(`type: "custom"`, `status: "completed"`, empty inputs, and `outputs.unapplied`
+listing each dropped `{ model, key, status: "unsupported", reason }` — model id,
+key name, status and reason only, never a value). Read it with `get_run_details`
+and `stepId: "model-settings"`. A planning run has no step reporter and logs the
+warning only.
 
 It never logs the settings or a request body. The rules are fail-closed: a call
 does not go out when a saved `body` cannot be applied.
 
 | Entry for the model | Agent and provider | Result |
 |---|---|---|
-| None, or no `body`, `contextTokens`, or `env` | any | Today's behaviour, with no context size override |
+| None, or no `body`, `contextTokens`, `env`, or `codexConfig` | any | Today's behaviour, with no context size override |
 | `contextTokens` | `claude`, any provider | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the value as a string |
 | `env` | `claude`, any provider | Added to the selected child environment before runner overrides |
 | `env` | `codex` | Ignored |
+| `codexConfig` | `codex` | `-c` arguments and `turn/start` effort |
+| `codexConfig` | `claude` | Ignored |
 | `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
 | `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
 | `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
@@ -280,8 +360,9 @@ Each backend has a separate map shared by every project that launches on that
 backend. The exclusive save updates only the named model: an object replaces its
 entry, and `entry: null` removes it (an absent key is a no-op). Other entries are
 preserved, including entries saved since the caller's last read. A first save
-starts from the three built-in default entries. The full resulting map is
-validated before storage; an invalid entry leaves stored state unchanged.
+starts from the three built-in default entries. The saved entry is checked in save
+mode; the rest of the map only for shape and size, so a version-skew key or value
+never blocks a later save. An invalid saved entry leaves stored state unchanged.
 Old state under `ModelSettings/orchestrator` is neither read nor copied.
 See [ModelSettings](restate.md#modelsettings) for validation and error details.
 

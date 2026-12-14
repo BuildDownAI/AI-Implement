@@ -23,7 +23,7 @@ import {
 } from "./agent-run-preparation.js";
 import type { ExecutionBackend } from "./runner-mode.js";
 import { parseExecutionPolicy, parseModelAuthContext, type ModelAuthGrantBootstrapV1, type SafeGrantMetadata } from "./model-auth-contract.js";
-import { checkModelSettings, type ModelSettings } from "./model-settings.js";
+import { checkModelSettings, unsupportedModelSettingPairs, type ModelSettings } from "./model-settings.js";
 import type { ModelAuthRuntime } from "./model-auth-runtime.js";
 import { copyAccountFallbacks, type AccountFallbacks, copyModelFallbacks, type ResolvedAgentSnapshotV1, type RunCredentialsV1 } from "./run-config.js";
 
@@ -129,9 +129,14 @@ export async function prepareManagedDispatch(
     // Read and check the settings before `prepareAgentRun` stores the snapshot and mints the grant: a read that
     // fails after it would leave a grant nothing releases. A failed read or bad answer holds the launch (fail closed).
     if (runtime.readModelSettings) {
-      const checked = checkModelSettings(await runtime.readModelSettings(req.backend));
+      const checked = checkModelSettings(await runtime.readModelSettings(req.backend), "use");
       if (!checked.ok) throw new Error("invalid model settings");
       modelSettings = checked.value;
+      const unsupported = unsupportedModelSettingPairs(checked.results);
+      if (unsupported.length > 0) {
+        // Names only: a setting value never reaches a log line.
+        console.warn(`[model-settings] Ignoring unsupported keys for ${req.backend}: ${unsupported.join(", ")}`);
+      }
     }
     result = await prepareAgentRun(
       {

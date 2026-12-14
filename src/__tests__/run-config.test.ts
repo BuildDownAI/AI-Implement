@@ -1151,12 +1151,18 @@ describe("modelSettings", () => {
     expect(buildRunConfig({ ...input, runnerPhase: "implementation" }).modelSettings).toEqual(settings);
   });
 
-  it("keeps a valid map through public and trusted encode/decode and diagnostic projection", () => {
+  it("keeps a valid map through public and trusted encode/decode and diagnostic projection without a warning", () => {
     const input = { issue: full.issue, mapping: makeMapping(), baseBranch: "testing", retryPolicy: DEFAULT_RETRY_POLICY, modelSettings: settings };
-    for (const built of [buildImplRunConfig(input), buildRunConfig({ ...input, runnerPhase: "implementation" })]) {
-      expect(decodeRunConfig(encodeRunConfig(built)).modelSettings).toEqual(settings);
-      expect(decodeTrustedRunConfig(encodeTrustedRunConfig(built)).modelSettings).toEqual(settings);
-      expect(diagnosticProjection(built).modelSettings).toEqual(settings);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const built of [buildImplRunConfig(input), buildRunConfig({ ...input, runnerPhase: "implementation" })]) {
+        expect(decodeRunConfig(encodeRunConfig(built)).modelSettings).toEqual(settings);
+        expect(decodeTrustedRunConfig(encodeTrustedRunConfig(built)).modelSettings).toEqual(settings);
+        expect(diagnosticProjection(built).modelSettings).toEqual(settings);
+      }
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
     }
   });
 
@@ -1177,17 +1183,12 @@ describe("modelSettings", () => {
     expect(decodeRunConfig(raw)).toHaveProperty("modelSettings", {});
   });
 
-  // A bad value must fail closed on every path through pickKnownKeys, including a map
+  // A structural fault must fail closed on every path through pickKnownKeys, including a map
   // attached to an already-built config and a raw decoder input (so encoder rejection
   // cannot hide a missing decode check). Construct decoder inputs directly.
-  const badValues: Array<[string, unknown]> = [
-    ["contextTokens zero", { m: { contextTokens: 0 } }],
-    ["wrong map type", null],
-    ["unknown entry key", { m: { contextTokens: 10, cache: true } }],
-    ["body not an object", { m: { body: "temperature=0" } }],
-  ];
+  const structuralBad: Array<[string, unknown]> = [["wrong map type", null]];
 
-  it.each(badValues)("throws on a bad value (%s) from both encoders", (_label, bad) => {
+  it.each(structuralBad)("throws on a structural fault (%s) from both encoders", (_label, bad) => {
     const built = buildRunConfig({
       issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: settings,
     });
@@ -1196,11 +1197,108 @@ describe("modelSettings", () => {
     expect(() => encodeTrustedRunConfig(raw)).toThrow(/modelSettings/);
   });
 
-  it.each(badValues)("throws on a bad value (%s) from both decoders and diagnostics", (_label, bad) => {
+  it.each(structuralBad)("throws on a structural fault (%s) from both decoders and diagnostics", (_label, bad) => {
     const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: bad })).toString("base64");
     expect(() => decodeRunConfig(raw)).toThrow(/modelSettings/);
     expect(() => decodeTrustedRunConfig(raw)).toThrow(/modelSettings/);
     expect(() => diagnosticProjection({ ...full, modelSettings: bad } as RunConfigV1)).toThrow(/modelSettings/);
+  });
+
+  // A key this version cannot apply is dropped with one warning naming model, key and reason.
+  const dropped: Array<[string, unknown, unknown, string]> = [
+    ["contextTokens zero", { m: { contextTokens: 0 } }, { m: {} }, "m:contextTokens (invalid_value)"],
+    ["unknown entry key", { m: { cache: "SENTINEL-CACHE" } }, { m: {} }, "m:cache (unknown_setting)"],
+    ["body not an object", { m: { body: "SENTINEL-BODY" } }, { m: {} }, "m:body (invalid_value)"],
+  ];
+
+  it.each(dropped)("drops a bad value (%s) from both encoders with one warning and no value", (_label, bad, expected, warning) => {
+    const built = buildRunConfig({
+      issue: full.issue, mapping: makeMapping(), runnerPhase: "implementation", retryPolicy: null, modelSettings: settings,
+    });
+    const raw = { ...built, modelSettings: bad } as RunConfigV1;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const encoded of [encodeRunConfig(raw), encodeTrustedRunConfig(raw)]) {
+        expect(decodeRunConfig(encoded).modelSettings).toEqual(expected);
+      }
+      expect(warn).toHaveBeenCalledTimes(2);
+      for (const [line] of warn.mock.calls) {
+        expect(line).toContain(warning);
+        expect(line).not.toContain("SENTINEL");
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each(dropped)("drops a bad value (%s) from both decoders and diagnostics with one warning each", (_label, bad, expected, warning) => {
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: bad })).toString("base64");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(decodeRunConfig(raw).modelSettings).toEqual(expected);
+      expect(decodeTrustedRunConfig(raw).modelSettings).toEqual(expected);
+      expect(diagnosticProjection({ ...full, modelSettings: bad } as RunConfigV1).modelSettings).toEqual(expected);
+      expect(warn).toHaveBeenCalledTimes(3);
+      for (const [line] of warn.mock.calls) {
+        expect(line).toContain(warning);
+        expect(line).not.toContain("SENTINEL");
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("returns dropped keys as modelSettingsUnapplied on decode, including dotted Codex results, without values", () => {
+    const bad = {
+      "deepseek/deepseek-v4.1-flash-1017": { contextTokens: 1_000_000, futureTuning: "SENTINEL-FUTURE" },
+      "openai/gpt-5": {
+        contextTokens: 0,
+        codexConfig: { futureTuning: "SENTINEL-CODEX", model_reasoning_effort: "low" },
+      },
+    };
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: bad })).toString("base64");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const decoded of [decodeRunConfig(raw), decodeTrustedRunConfig(raw)]) {
+        expect(decoded.modelSettingsUnapplied).toEqual([
+          { model: "deepseek/deepseek-v4.1-flash-1017", key: "futureTuning", status: "unsupported", reason: "unknown_setting" },
+          { model: "openai/gpt-5", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
+          { model: "openai/gpt-5", key: "codexConfig.futureTuning", status: "unsupported", reason: "unknown_setting" },
+        ]);
+        expect(JSON.stringify(decoded.modelSettingsUnapplied)).not.toContain("SENTINEL");
+      }
+      for (const [line] of warn.mock.calls) expect(String(line)).not.toContain("SENTINEL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("never writes modelSettingsUnapplied and ignores a forged decode-only field", () => {
+    const rawDropping = Buffer.from(JSON.stringify({ ...full, modelSettings: { m: { cache: "SENTINEL-CACHE" } } })).toString("base64");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const decoded = decodeRunConfig(rawDropping);
+      expect(decoded.modelSettingsUnapplied).toEqual([
+        { model: "m", key: "cache", status: "unsupported", reason: "unknown_setting" },
+      ]);
+      for (const encoded of [encodeRunConfig(decoded), encodeTrustedRunConfig(decoded)]) {
+        const json = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8")) as Record<string, unknown>;
+        expect(json).not.toHaveProperty("modelSettingsUnapplied");
+        expect(JSON.stringify(json)).not.toContain("SENTINEL");
+      }
+      const forged = [{ model: "forged", key: "cache", status: "unsupported", reason: "unknown_setting" }];
+      for (const modelSettings of [undefined, {}, settings]) {
+        const input = {
+          ...full,
+          ...(modelSettings !== undefined ? { modelSettings } : {}),
+          modelSettingsUnapplied: forged,
+        };
+        const decodedForged = decodeRunConfig(Buffer.from(JSON.stringify(input)).toString("base64"));
+        expect(decodedForged.modelSettingsUnapplied).toBeUndefined();
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("keeps no-modelSettings envelopes byte-for-byte unchanged", () => {

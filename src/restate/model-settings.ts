@@ -2,7 +2,7 @@ import * as restate from "@restatedev/restate-sdk";
 import * as restateClients from "@restatedev/restate-sdk-clients";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
-import { checkModelSettings, DEFAULT_MODEL_SETTINGS, type ModelSettings } from "../model-settings.js";
+import { checkModelSettings, DEFAULT_MODEL_SETTINGS, type StoredModelSettings } from "../model-settings.js";
 import type { ExecutionBackend } from "../runner-mode.js";
 import { RESTATE_INGRESS_BASE_URL } from "./server.js";
 
@@ -21,24 +21,32 @@ function checkBackend(key: string): void {
 export const modelSettings = restate.object({
   name: "ModelSettings",
   handlers: {
-    get: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<ModelSettings> => {
+    get: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<StoredModelSettings> => {
       checkBackend(ctx.key);
-      return (await ctx.get<ModelSettings>("state")) ?? DEFAULT_MODEL_SETTINGS;
+      return (await ctx.get<StoredModelSettings>("state")) ?? DEFAULT_MODEL_SETTINGS;
     }),
     set: restate.handlers.object.exclusive(
       { input: serde.zod(z.unknown()), ingressPrivate: true },
-      async (ctx: restate.ObjectContext, value: unknown): Promise<ModelSettings> => {
+      async (ctx: restate.ObjectContext, value: unknown): Promise<StoredModelSettings> => {
         checkBackend(ctx.key);
         const parsed = updateSchema.safeParse(value);
         if (!parsed.success) throw new restate.TerminalError("Expected { model, entry }.", { errorCode: 400 });
-        const next = { ...((await ctx.get<ModelSettings>("state")) ?? DEFAULT_MODEL_SETTINGS) };
         const { model, entry } = parsed.data;
+        // The saved entry is the only one this save can vouch for. Check it strictly, so a bad
+        // value for a known key is still refused.
+        const checkedEntry = entry === null ? null : checkModelSettings({ [model]: entry }, "save");
+        if (checkedEntry && !checkedEntry.ok) throw new restate.TerminalError(checkedEntry.error, { errorCode: 400 });
+        const next = { ...((await ctx.get<StoredModelSettings>("state")) ?? DEFAULT_MODEL_SETTINGS) };
         if (entry === null) delete next[model];
-        else Object.defineProperty(next, model, { value: entry, enumerable: true, configurable: true, writable: true });
-        const checked = checkModelSettings(next);
-        if (!checked.ok) throw new restate.TerminalError(checked.error, { errorCode: 400 });
-        ctx.set("state", checked.value);
-        return checked.value;
+        else Object.defineProperty(next, model, {
+          value: checkedEntry!.value[model], enumerable: true, configurable: true, writable: true,
+        });
+        // The rest of the map may hold keys or values written by another version, so this checks
+        // shape and size only. It never fails a later save of a different model.
+        const checkedMap = checkModelSettings(next, "use");
+        if (!checkedMap.ok) throw new restate.TerminalError(checkedMap.error, { errorCode: 400 });
+        ctx.set("state", next);
+        return next;
       },
     ),
   },
@@ -51,7 +59,7 @@ export const ModelSettingsObject: ModelSettingsDefinition = { name: "ModelSettin
 export async function readModelSettings(
   backend: ExecutionBackend,
   deps: { baseUrl?: string; fetchImpl?: typeof fetch } = {},
-): Promise<ModelSettings> {
+): Promise<StoredModelSettings> {
   const ingress = restateClients.connect({
     url: deps.baseUrl ?? RESTATE_INGRESS_BASE_URL,
     ...(deps.fetchImpl ? { fetch: deps.fetchImpl } : {}),
