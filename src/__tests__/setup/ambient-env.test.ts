@@ -26,6 +26,31 @@ describe("the environment a test sees", () => {
     expect(git(["config", "--get", "maintenance.auto"])).toBe("false");
   });
 
+  it("shows maintenance.auto false in a bare repository that receives a push", () => {
+    expect(process.env.GIT_CONFIG_GLOBAL).toBe(inject("gitConfigGlobal"));
+    const parent = mkdtempSync(join(tmpdir(), "git-push-inheritance-"));
+    onTestFinished(() => rmSync(parent, { recursive: true, force: true }));
+    const working = join(parent, "working");
+    const bare = join(parent, "bare.git");
+    const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+    git(parent, ["init", "-q", working]);
+    git(parent, ["init", "-q", "--bare", bare]);
+
+    expect(git(working, ["config", "--local", "--list"])).not.toContain("maintenance.auto");
+    expect(git(bare, ["config", "--local", "--list"])).not.toContain("maintenance.auto");
+
+    git(working, [
+      "-c", "user.name=Test User",
+      "-c", "user.email=test@example.com",
+      "commit", "-q", "--allow-empty", "-m", "initial",
+    ]);
+    git(working, ["push", "-q", bare, "HEAD:refs/heads/main"]);
+
+    expect(git(bare, ["rev-parse", "refs/heads/main"])).toBe(git(working, ["rev-parse", "HEAD"]));
+    expect(git(bare, ["config", "--get", "maintenance.auto"])).toBe("false");
+  });
+
   it("holds every pinned value, whatever the machine set", () => {
     for (const [name, { value }] of Object.entries(BASE_ENV_ALLOWLIST.pinned)) {
       expect(process.env[name], name).toBe(value);

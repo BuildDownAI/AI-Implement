@@ -340,9 +340,13 @@ This is a deliberate authority split, not an oversight:
 
 ## A non-webhook enqueue source: an issue selected for dispatch that already has an open PR
 
-Before the poll loop dispatches a fresh implementation for a selected issue, it looks up the
-issue's newest recorded PR (`getLatestPrUrlForIssue`, `src/log.ts`) and checks its state
-(`guardOpenPrBeforeImplementationDispatch`, `src/index.ts`). An **open** PR is never
+Before the poll loop dispatches a fresh implementation for a selected issue,
+`guardOpenPrBeforeImplementationDispatch` (`src/index.ts`) looks up the issue's PR and checks
+its state. It reads the job row's PR URL first (`getLatestPrUrlForIssue`, `src/log.ts`); when
+the job row has none, it falls back to the newest open stored PR link with the
+`implementation` role (`listOpenLinksForIssue`, `src/pr-links.ts`, ordered by ascending id so
+the last match is newest). A `roll-up` link belongs to a parent's feature branch and is never
+used. An **open** PR is never
 re-implemented — a fresh run's push would force-overwrite the open PR's branch (see ADR 026,
 decision 4). Instead the issue is routed into this same queue with reason `open_pr`, and
 `markDispatched` is called so the issue is not re-selected and re-enqueued on the next poll tick.
