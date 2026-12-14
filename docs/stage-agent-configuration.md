@@ -289,7 +289,7 @@ Rules for each save, by a person or by an agent:
 
 1. Choose the backend the run will use. Read its map with
    `get_model_settings({ backend })` to inspect the current entry.
-2. Save only your model with `set_model_settings({ backend, model, entry })`.
+2. Save only your model with `set_model_settings({ backend, model, entry })`. `entry` may also be JSON text that parses to an object or null; invalid JSON or any other parsed type is refused with 400 without saving.
    Do not send the old `settings` argument or a whole map. Saves to different
    models preserve each other; concurrent saves to the same model still replace
    that model's entry, with no revision check or history.
