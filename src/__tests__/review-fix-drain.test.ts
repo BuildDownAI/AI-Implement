@@ -316,6 +316,103 @@ describe("guardOpenPrBeforeImplementationDispatch", () => {
     expect(dedup.isAlreadyDispatched(issue.id)).toBe(true);
   });
 
+  it("chooses the newest stored implementation link", async () => {
+    const issue = makeIssue();
+    const links = [11, 12].map((number) => prLinks.linkPullRequest({
+      repository: "acme/billing",
+      number,
+      url: `https://github.com/acme/billing/pull/${number}`,
+      role: "implementation",
+      source: "branch-match",
+      issue: {
+        trackerKind: "linear", mappingKey: "ENG", trackerIssueId: issue.id,
+        identifier: issue.identifier, title: issue.title, url: null,
+      },
+    }));
+    expect(links[0]!.id).toBeLessThan(links[1]!.id);
+    pulls({ 11: pullRequest("open"), 12: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(true);
+    const pending = reviewFixQueue.getPendingReviewFixes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.prNumber).toBe(12);
+  });
+
+  it("chooses an implementation link even when a roll-up link is newer", async () => {
+    const issue = makeIssue();
+    const links = [21, 22].map((number, index) => prLinks.linkPullRequest({
+      repository: "acme/billing",
+      number,
+      url: `https://github.com/acme/billing/pull/${number}`,
+      role: index === 0 ? "implementation" : "roll-up",
+      source: "branch-match",
+      issue: {
+        trackerKind: "linear", mappingKey: "ENG", trackerIssueId: issue.id,
+        identifier: issue.identifier, title: issue.title, url: null,
+      },
+    }));
+    expect(links[0]!.id).toBeLessThan(links[1]!.id);
+    pulls({ 21: pullRequest("open"), 22: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(true);
+    const pending = reviewFixQueue.getPendingReviewFixes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.prNumber).toBe(21);
+  });
+
+  it.each([
+    { guardTracker: "linear", linkTracker: "jira" },
+    { guardTracker: "jira", linkTracker: "linear" },
+  ] as const)("excludes a $linkTracker link for a $guardTracker guard with the same issue id", async ({ guardTracker, linkTracker }) => {
+    const issue = makeIssue();
+    prLinks.linkPullRequest({
+      repository: "acme/billing",
+      number: 23,
+      url: "https://github.com/acme/billing/pull/23",
+      role: "implementation",
+      source: "branch-match",
+      issue: {
+        trackerKind: linkTracker, mappingKey: "ENG", trackerIssueId: issue.id,
+        identifier: issue.identifier, title: issue.title, url: null,
+      },
+    });
+    pulls({ 23: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, guardTracker);
+
+    expect(result).toBe(false);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+  });
+
+  it("prefers the job-row PR URL over a stored implementation link", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/31");
+    prLinks.linkPullRequest({
+      repository: "acme/billing",
+      number: 32,
+      url: "https://github.com/acme/billing/pull/32",
+      role: "implementation",
+      source: "branch-match",
+      issue: {
+        trackerKind: "linear", mappingKey: "ENG", trackerIssueId: issue.id,
+        identifier: issue.identifier, title: issue.title, url: null,
+      },
+    });
+    pulls({ 31: pullRequest("open"), 32: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(true);
+    const pending = reviewFixQueue.getPendingReviewFixes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.prNumber).toBe(31);
+  });
+
   it("dispatches (returns false) when the only open link has the roll-up role", async () => {
     const issue = makeIssue();
     prLinks.linkPullRequest({
