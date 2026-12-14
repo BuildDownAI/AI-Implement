@@ -585,4 +585,132 @@ describe("guardOpenPrBeforeImplementationDispatch", () => {
     ).toBe(true);
     consoleLogSpy.mockRestore();
   });
+
+  function storeImplementationLink(issue: { id: string; identifier: string; title: string }, number: number): void {
+    prLinks.linkPullRequest({
+      repository: "acme/billing",
+      number,
+      url: `https://github.com/acme/billing/pull/${number}`,
+      role: "implementation",
+      source: "branch-match",
+      issue: {
+        trackerKind: "linear", mappingKey: "ENG", trackerIssueId: issue.id,
+        identifier: issue.identifier, title: issue.title, url: null,
+      },
+    });
+  }
+
+  it("routes to a newer open stored implementation link when the job-row PR is closed and unmerged", async () => {
+    const issue = makeIssue({ identifier: "ENG-941" });
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/41");
+    storeImplementationLink(issue, 42);
+
+    pulls({ 41: pullRequest("closed"), 42: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(true);
+    const pending = reviewFixQueue.getPendingReviewFixes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.reason).toBe("open_pr");
+    expect(pending[0]!.repo).toBe("acme/billing");
+    expect(pending[0]!.prNumber).toBe(42);
+    expect(pending[0]!.issueId).toBe(issue.id);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(true);
+  });
+
+  it("routes to a newer open stored implementation link when the merged job-row PR has a newer planning run", async () => {
+    const issue = makeIssue({ identifier: "ENG-951" });
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", dispatchedAt: 1_000 }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/51");
+    log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", phase: "planning", dispatchedAt: 2_000 }));
+    storeImplementationLink(issue, 52);
+
+    pulls({ 51: pullRequest("closed", true), 52: pullRequest("open") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(true);
+    const pending = reviewFixQueue.getPendingReviewFixes();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.reason).toBe("open_pr");
+    expect(pending[0]!.prNumber).toBe(52);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(true);
+  });
+
+  it("dispatches (returns false) when the job-row PR is closed and no open implementation link exists", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/61");
+
+    pulls({ 61: pullRequest("closed") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(false);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+  });
+
+  it("dispatches (returns false) when the only open implementation link names the closed job-row PR", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/71");
+    storeImplementationLink(issue, 71);
+
+    pulls({ 71: pullRequest("closed") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(false);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+  });
+
+  it("skips dispatch (returns true) with no queue row when the newer linked PR state is unavailable", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/41");
+    storeImplementationLink(issue, 42);
+
+    pulls({ 41: pullRequest("closed"), 42: { status: 502 } });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(true);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+  });
+
+  it("dispatches (returns false) when the newer linked PR is closed and unmerged", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing" }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/41");
+    storeImplementationLink(issue, 42);
+
+    pulls({ 41: pullRequest("closed"), 42: pullRequest("closed") });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(false);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+  });
+
+  it("dispatches (returns false) when the newer linked PR is merged", async () => {
+    const issue = makeIssue();
+    const id = log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", dispatchedAt: 1_000 }));
+    log.updateJobStatus(id, "completed", "success", "https://github.com/acme/billing/pull/51");
+    log.appendLog(makeAppendLogEntry({ issueId: issue.id, issueIdentifier: issue.identifier, repo: "acme/billing", phase: "planning", dispatchedAt: 2_000 }));
+    storeImplementationLink(issue, 52);
+
+    pulls({ 51: pullRequest("closed", true), 52: pullRequest("closed", true) });
+
+    const result = await indexModule.guardOpenPrBeforeImplementationDispatch("gh-token", issue, "linear");
+
+    expect(result).toBe(false);
+    expect(reviewFixQueue.getPendingReviewFixes()).toHaveLength(0);
+    expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
+  });
 });
