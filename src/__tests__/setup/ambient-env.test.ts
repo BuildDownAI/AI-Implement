@@ -1,7 +1,9 @@
 // Both vitest configs collect this file, so the guard below checks the scrub each config loads.
-import { basename, dirname, isAbsolute } from "node:path";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, inject, it } from "vitest";
+import { describe, expect, inject, it, onTestFinished } from "vitest";
 import { BASE_ENV_ALLOWLIST, isAllowedEnvName, scrubAmbientEnv, type EnvAllowlist } from "./ambient-env.js";
 
 describe("the environment a test sees", () => {
@@ -12,6 +14,16 @@ describe("the environment a test sees", () => {
       "Reached a test past the scrub. If a test really needs one, add it to BASE_ENV_ALLOWLIST in " +
         "src/__tests__/setup/ambient-env.ts with its reason; otherwise set it inside that test.",
     ).toEqual([]);
+  });
+
+  it("inherits the provided global config in a newly initialized repository", () => {
+    expect(process.env.GIT_CONFIG_GLOBAL).toBe(inject("gitConfigGlobal"));
+    const repo = mkdtempSync(join(tmpdir(), "git-inheritance-"));
+    onTestFinished(() => rmSync(repo, { recursive: true, force: true }));
+    const git = (args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    git(["init", "-q"]);
+    expect(git(["config", "--local", "--list"])).not.toContain("maintenance.auto");
+    expect(git(["config", "--get", "maintenance.auto"])).toBe("false");
   });
 
   it("holds every pinned value, whatever the machine set", () => {
@@ -38,31 +50,38 @@ describe("scrubAmbientEnv", () => {
     pinned: { PINNED: { value: "fixed", reason: "pinned" } },
     tempRoot: { TMPDIR: "set to the run temp root", TEMP: "set to the run temp root" },
   };
+  const GIT_CONFIG = "/run/gitconfig";
   const RUN_TEMP = "/run/temp";
 
   it("deletes every variable the allowlist does not cover, and keeps the ones it does", () => {
     const env: NodeJS.ProcessEnv = { KEPT: "a", KEPT_PREFIX_ONE: "b", RUN_TOKEN: "secret", FLY_IMAGE_REF: "x" };
-    scrubAmbientEnv(allowlist, RUN_TEMP, env);
-    expect(env).toEqual({ KEPT: "a", KEPT_PREFIX_ONE: "b", PINNED: "fixed", TMPDIR: RUN_TEMP, TEMP: RUN_TEMP });
+    scrubAmbientEnv(allowlist, RUN_TEMP, GIT_CONFIG, env);
+    expect(env).toEqual({ KEPT: "a", KEPT_PREFIX_ONE: "b", PINNED: "fixed", TMPDIR: RUN_TEMP, TEMP: RUN_TEMP, GIT_CONFIG_GLOBAL: GIT_CONFIG });
   });
 
   it("keeps a covered variable whatever the case of its name, as Windows lists PATH as Path", () => {
     const env: NodeJS.ProcessEnv = { Kept: "a", kept_prefix_two: "b", Run_Token: "secret" };
-    scrubAmbientEnv(allowlist, RUN_TEMP, env);
+    scrubAmbientEnv(allowlist, RUN_TEMP, GIT_CONFIG, env);
     expect(env).toMatchObject({ Kept: "a", kept_prefix_two: "b" });
     expect(env).not.toHaveProperty("Run_Token");
   });
 
+  it("overwrites the machine's global git config path", () => {
+    const env = { GIT_CONFIG_GLOBAL: "/machine/gitconfig" };
+    scrubAmbientEnv(allowlist, RUN_TEMP, GIT_CONFIG, env);
+    expect(env.GIT_CONFIG_GLOBAL).toBe(GIT_CONFIG);
+  });
+
   it("overwrites a pinned variable the machine set to something else", () => {
     const env: NodeJS.ProcessEnv = { PINNED: "machine value" };
-    scrubAmbientEnv(allowlist, RUN_TEMP, env);
+    scrubAmbientEnv(allowlist, RUN_TEMP, GIT_CONFIG, env);
     expect(env.PINNED).toBe("fixed");
   });
 
   it("overwrites a temp-root variable the machine set, so the machine's temp directory is never used", () => {
     const env: NodeJS.ProcessEnv = { TMPDIR: "/machine/temp", TEMP: "C:\\Users\\dev\\AppData\\Local\\Temp" };
-    scrubAmbientEnv(allowlist, RUN_TEMP, env);
-    expect(env).toMatchObject({ TMPDIR: RUN_TEMP, TEMP: RUN_TEMP });
+    scrubAmbientEnv(allowlist, RUN_TEMP, GIT_CONFIG, env);
+    expect(env).toMatchObject({ TMPDIR: RUN_TEMP, TEMP: RUN_TEMP, GIT_CONFIG_GLOBAL: GIT_CONFIG });
   });
 });
 

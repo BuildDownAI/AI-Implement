@@ -1,5 +1,7 @@
 // The test run's temp directory and its checks (run-temp-root.ts), called directly rather than through vitest's globalSetup and the scrub.
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import { chmodSync, readFileSync, statSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -27,17 +29,77 @@ vi.mock("node:fs", async importOriginal => {
   };
 });
 
-function startRun(): { root: string; teardown: () => void } {
+function startRun(): { root: string; gitConfigGlobal: string; teardown: () => void } {
   const provided = new Map<string, string>();
   const teardown = setupRunTempRoot({ provide: (key, value) => void provided.set(key, value) });
   const root = provided.get("runTempRoot") ?? "";
+  const gitConfigGlobal = provided.get("gitConfigGlobal") ?? "";
+  onTestFinished(() => {
+    const dir = dirname(gitConfigGlobal);
+    if (existsSync(dir)) {
+      chmodSync(dir, 0o755);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const exitCode = process.exitCode;
   onTestFinished(() => {
     process.exitCode = exitCode;
   });
-  return { root, teardown };
+  return { root, gitConfigGlobal, teardown };
 }
+
+describe("the run's global git config", () => {
+  it("provides a protected config outside the run root and removes it on teardown", () => {
+    const { root, gitConfigGlobal, teardown } = startRun();
+    const dir = dirname(gitConfigGlobal);
+    expect(dirname(dir)).toBe(tmpdir());
+    expect(basename(dir)).toMatch(/^ai-implement-gitconfig-/);
+    expect(basename(gitConfigGlobal)).toBe("gitconfig");
+    expect(dir.startsWith(root)).toBe(false);
+    expect(statSync(dir).mode & 0o777).toBe(0o555);
+    const result = spawnSync("git", ["config", "--global", "--get", "maintenance.auto"], {
+      env: { ...process.env, GIT_CONFIG_GLOBAL: gitConfigGlobal }, encoding: "utf8",
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("false");
+    const chmod = vi.spyOn(fs, "chmodSync");
+    onTestFinished(() => chmod.mockRestore());
+    teardown();
+    expect(chmod).toHaveBeenCalledWith(dir, 0o755);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("rejects global git writes without changing the file", () => {
+    const { gitConfigGlobal } = startRun();
+    const before = readFileSync(gitConfigGlobal);
+    // Root bypasses directory permissions. Let an unprivileged child traverse
+    // the fixture's ancestors, then restore their modes even if git fails.
+    const modes: [string, number][] = [];
+    const asRoot = process.getuid?.() === 0;
+    if (asRoot) {
+      for (let dir = dirname(dirname(gitConfigGlobal)); dir !== dirname(dir); dir = dirname(dir)) {
+        const mode = statSync(dir).mode & 0o7777;
+        if ((mode & 0o111) !== 0o111) {
+          modes.push([dir, mode]);
+          chmodSync(dir, mode | 0o111);
+        }
+      }
+    }
+    try {
+      const result = spawnSync("git", ["config", "--global", "credential.helper", "test-helper"], {
+        cwd: "/", env: { ...process.env, GIT_CONFIG_GLOBAL: gitConfigGlobal },
+        ...(asRoot ? { uid: 65534, gid: 65534 } : {}), encoding: "utf8",
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).not.toBeNull();
+      expect(result.status).not.toBe(0);
+      expect(readFileSync(gitConfigGlobal)).toEqual(before);
+    } finally {
+      for (const [dir, mode] of modes) chmodSync(dir, mode);
+    }
+  });
+});
 
 describe("the run's temp directory", () => {
   it("is a new directory under the machine's temp directory, removed at the end with the exit code untouched", () => {
@@ -53,7 +115,7 @@ describe("the run's temp directory", () => {
   });
 
   it("names what was left inside it, fails the run, and keeps it for inspection", () => {
-    const { root, teardown } = startRun();
+    const { root, gitConfigGlobal, teardown } = startRun();
     writeFileSync(join(root, "left-behind.txt"), "");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     onTestFinished(() => error.mockRestore());
@@ -61,6 +123,7 @@ describe("the run's temp directory", () => {
     teardown();
 
     expect(process.exitCode).toBe(1);
+    expect(existsSync(dirname(gitConfigGlobal))).toBe(false);
     const message = String(error.mock.calls[0]?.[0]);
     expect(message).toContain(root);
     expect(message).toContain("left-behind.txt");
@@ -68,13 +131,14 @@ describe("the run's temp directory", () => {
   });
 
   it("fails the run even when emitting diagnostics throws", () => {
-    const { root, teardown } = startRun();
+    const { root, gitConfigGlobal, teardown } = startRun();
     writeFileSync(join(root, "left-behind.txt"), "");
     const error = vi.spyOn(console, "error").mockImplementation(() => { throw new Error("diagnostic failure"); });
     onTestFinished(() => error.mockRestore());
 
     expect(teardown).toThrow("diagnostic failure");
     expect(process.exitCode).toBe(1);
+    expect(existsSync(dirname(gitConfigGlobal))).toBe(false);
   });
 
   it("removes the empty directory of a file that never ran its check, and keeps one with something in it", () => {

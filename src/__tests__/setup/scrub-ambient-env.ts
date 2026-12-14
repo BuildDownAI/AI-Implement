@@ -8,7 +8,11 @@ const runTempRoot = inject("runTempRoot");
 if (!runTempRoot) {
   throw new Error("No run temp directory was provided: list src/__tests__/setup/run-temp-root.ts in the config's globalSetup.");
 }
+const gitConfigGlobal = inject("gitConfigGlobal");
+if (!gitConfigGlobal) {
+  throw new Error("No global git config was provided: list src/__tests__/setup/run-temp-root.ts in the config's globalSetup.");
+}
 const fileTempRoot = startFileTempRoot(runTempRoot, expect.getState().testPath ?? "unknown-test-file");
-scrubAmbientEnv(BASE_ENV_ALLOWLIST, fileTempRoot);
+scrubAmbientEnv(BASE_ENV_ALLOWLIST, fileTempRoot, gitConfigGlobal);
 // Registered before the test file's hooks, so it runs after the file's own afterAll hooks have removed what their beforeAll created.
 afterAll(() => endFileTempRoot(fileTempRoot));
