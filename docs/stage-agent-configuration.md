@@ -190,11 +190,11 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 ### Model settings
 
-Every per-model tuning value is changed through the orchestrator's MCP, for one
-runner backend at a time, with no admin page step. Each backend
-(`fly-machines`, `github-actions`, or `local-docker`) has its own map from the
-exact model id a run sends to one entry, held only in the
-`ModelSettings/<backend>` Restate object. Read it with
+Every per-model tuning value is held in the `ModelSettings/<backend>` Restate
+object: one map for each runner backend (`fly-machines`, `github-actions`, or
+`local-docker`), from the exact model id a run sends to one entry. An agent can
+read and change that map through the orchestrator's MCP, for one backend at a
+time, with no admin page step. Read it with
 `get_model_settings({ backend })` and save or remove one model with
 `set_model_settings({ backend, model, entry })`. For example, an agent sets
 Codex's reasoning effort for `gpt-6.1-sol` on GitHub Actions, then reads the map
