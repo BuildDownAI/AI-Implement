@@ -109,7 +109,7 @@ export const settingsHtml = `
     <div class="card">
       <div class="card-header"><h2 class="card-title">Retry Policy</h2></div>
       <div class="card-body">
-        <p class="text-secondary" style="margin-bottom:12px">Global retry/backoff policy and second review turn cap. Blank fields fall back to the default shown as a placeholder.</p>
+        <p class="text-secondary" style="margin-bottom:12px">Global retry/backoff policy. Blank fields fall back to the default shown as a placeholder. Review turn caps are configured per model (turnLimits.review) in the Model settings card on Models &amp; providers.</p>
         <div class="field">
           <label>Request Retries <span class="text-tertiary">(re-spawns of one Claude invocation)</span></label>
           <input class="input" id="rp-requestRetries" type="number" min="0" max="10" step="1">

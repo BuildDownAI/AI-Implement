@@ -1989,7 +1989,7 @@ export const addProjectArgsSchema = z.object({
     id: z.string(),
     gates: z.boolean(),
     maxTurns: z.number().int().min(1).max(200).optional().describe(
-      "Optional per-reviewer turn cap. Omit to inherit the reviewer default or global limit.",
+      "Optional per-reviewer turn cap. Omit to inherit the reviewer default or the review model's turn limit.",
     ),
   })).nullable().optional().describe(
     "Which reviewers run on this project's PRs. Omit to keep the stored value; pass null to reset to the default (gap-analysis and code-review, both gating).",
