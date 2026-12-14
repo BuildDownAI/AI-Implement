@@ -107,7 +107,7 @@ export interface ReviewerSelection {
   id: string;
   /** false runs the reviewer and shows its findings without ever blocking a merge. */
   gates: boolean;
-  /** Optional per-reviewer turn cap. Omitted means inherit the global reviewer limit. */
+  /** Optional per-reviewer turn cap. Omitted means inherit the reviewer default, then the review model's turnLimits.review. */
   maxTurns?: number;
 }
 
