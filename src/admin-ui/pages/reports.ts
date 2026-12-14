@@ -257,13 +257,13 @@ export const reportsScript = `
         const stageName = String(project.stage);
         const stageLabel = stageName.charAt(0).toUpperCase() + stageName.slice(1);
         // A planning entry adds the stage's own run count and duration; an
-        // implementation entry keeps its earlier columns exactly.
-        const hasStageColumns = stageName !== 'implementation';
+        // implementation and review entries use only the result columns.
+        const hasStageColumns = stageName === 'planning';
         const stageColumns = hasStageColumns ? [stageLabel + ' jobs', stageLabel + ' avg time'] : [];
         const colspan = 16 + stageColumns.length;
         const heading = document.createElement('tr');
         heading.innerHTML = '<th colspan="' + colspan + '" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
-          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : '') + '</th>';
+          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : stageName === 'review' ? '<p>Result columns are the implementation results of the issues of each group; usage and cost come from review calls.</p>' : '') + '</th>';
         abBody.appendChild(heading);
         const columns = document.createElement('tr');
         columns.innerHTML = stageColumns.concat(AB_COLUMN_LABELS).map(cell => '<th scope="col">' + window.esc(cell) + '</th>').join('');

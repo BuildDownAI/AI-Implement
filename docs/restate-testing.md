@@ -351,7 +351,7 @@ Every fake that a workflow test adds for a projection (`recordDispatchRow`, `rec
 Six flakes cost gap-fill rounds (a base URL captured before a restart, a scenario that outran a shortened
 wall-clock window, a `sys_invocation` read before a scheduled send was visible, a scenario that raced a deadline it
 did not test, and the uncertain launch with an empty reconcile search that counted timer ticks inside its grace
-window, and self-deploy verification finishing before the dedup/cancel assertions). Scenarios follow five rules, and
+window, and self-deploy verification finishing before the dedup/cancel assertions). Scenarios follow six rules, and
 `src/__tests__/restate-test-hygiene.test.ts` (default suite) fails on the patterns that break them in every
 `*.restate.test.ts` file. Do not compare a time from the SDK process with a time from the server process to the
 millisecond; compare two values from one clock, or assert the structure of the journal.
@@ -401,6 +401,8 @@ millisecond; compare two values from one clock, or assert the structure of the j
    bootstrap deadline is the one that cannot shrink: AII-1125's started read must arrive inside it, AII-1111 raised a 400 ms
    bootstrap to avoid that race, and AII-1028 measured invocation start delays up to 1.08 s on a loaded runner.
 
+   A deadline counts from the point where the workflow reads the clock, often before the launch, so a launch, a registration and a runner start all count against it. A scenario that needs an event before a deadline and the deadline after it holds the workflow at a gate after the event, then waits past the deadline and releases the gate; its deadlines stay long against the work before the gate, and its stop margin stays long against the work after it, because a gate can hold only a lower bound. Example: serve `timeout` in `implementation-run-workflow.restate.test.ts`.
+
 5. **A wall-clock limit is never the proof.** `timeoutMs` on `eventually` is a liveness limit: the scenario must give
    the same verdict with a limit that is ten times longer. To prove that an event came before a timer, compare times
    that the engine or the code under test recorded (a journal `wake_up_time`, a stored outcome time), or hold the
@@ -410,6 +412,8 @@ millisecond; compare two values from one clock, or assert the structure of the j
    when proving that an event came before a timer, place the timer so far away that it cannot end during the test.
    A longer limit is not a fix for a test that fails on a busy worker.
    A test waiting for a durable command must use the same condition as its assertion on that command, so an earlier command cannot match.
+
+6. **An assertion right after `restart()` does not read the admin `/query` API; it reads what the fake recorded, kept per run.** On 2026-12-10 a `/query` read right after `restart()` answered HTTP 500, although `restart()` had just had one successful query, and the cause is not known. The fakes are shared by every environment in a file, so record the id each call carries (for example its dispatch id) and check only the entries of this scenario. Example: `state.profileReleases` in the restart scenario of `kg-refresh-workflow-hold.restate.test.ts`. The hygiene test does not check this rule.
 
 `settle(ms)` is the only permitted wait, and only before a **negative** assertion ("nothing more happens"). A raw
 `setTimeout(` is allowed only inside a fake dependency that simulates a slow call, carrying a

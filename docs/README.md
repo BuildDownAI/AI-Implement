@@ -2,7 +2,7 @@
 
 Two tiers, distinguished by what a file *is* rather than what it covers.
 
-**Top-level `docs/*.md` are subsystem references.** Each one is the authority on its subject, and `CLAUDE.md` links to them rather than restating their contents. `CLAUDE.md` is loaded into every Claude invocation, so it stays a lean index of pitfalls and conventions; depth lives here, where it is read on demand. A reference doc is expected to be accurate — it is cited as source of truth, so treat a correction here with the same care as a code change.
+**Top-level `docs/*.md` are subsystem references.** Each one is the authority on its subject, and `CLAUDE.md` links to them rather than restating their contents. `CLAUDE.md` is loaded into every planning and implementation Claude invocation, but not a runner review call (see [stage-agent-configuration.md](stage-agent-configuration.md#claude-code-review-calls-skip-claudemd)), so it stays a lean index of pitfalls and conventions; depth lives here, where it is read on demand. A reference doc is expected to be accurate — it is cited as source of truth, so treat a correction here with the same care as a code change.
 
 **Subdirectories are typed artifacts** — records of decisions and work, not maintained references. They are historical: accurate as of writing, not updated as the code moves.
 

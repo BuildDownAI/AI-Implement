@@ -1,3 +1,4 @@
+import { appendPushedCommit } from "../job-accounting.js";
 import { runVerifyHook } from "./verify-hook.js";
 import { IMPLEMENT_CONTINUATION_NOTE } from "../feedback-loop-core.js";
 import { MAX_PUBLICATION_BYTES, MAX_PUBLICATION_COMMENTS } from "../review-publication-limits.js";
@@ -1823,6 +1824,7 @@ async function runSelectedInternalReviewers(params: {
       jsonSchema: definition.outputSchema,
       stage,
       agentStage: "review",
+      callKind: `${params.context.data.reviewOnly ? "roll-up" : "post-push"}:${selection.id}`,
       expectsStructuredOutput: true,
     });
     let reviewResult: LLMResult;
@@ -1887,7 +1889,7 @@ async function runSelectedInternalReviewers(params: {
     costUsd = addExtraCost(costUsd, reviewResult.telemetry?.costUsd);
 
     if (reviewStageClassified && reviewStageClassified.category === "transient") {
-      const failure = { ...reviewStageClassified, stage: "post-push-review", code: "PROVIDER_UNAVAILABLE" as const, retryable: false };
+      const failure = { ...reviewStageClassified, stage: "post-push-review", code: "PROVIDER_UNAVAILABLE" as const, causeCode: reviewStageClassified.code, retryable: false };
       const telemetryPart = reviewResult.telemetry ? summaryLine(reviewResult.telemetry) : "no telemetry reported";
       const modelErrorDetail = ` ${reviewResult.errorMessage?.trim() ? reviewFailureMessage(reviewResult) : reviewStageClassified.message}`;
       const feedback = compactErrorMessage(`The reviewer ${label} could not run because the AI service was not available after ${reviewStageAttempt} attempt(s) (${telemetryPart}).${modelErrorDetail}`);
@@ -2814,6 +2816,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
         maxTurns: FIX_MAX_TURNS,
         stage: `post-push-review/fix-${iteration}`,
         agentStage: "implementation",
+        callKind: "post-push-fix",
         expectsStructuredOutput: false,
       });
       fixPassRan = true;
@@ -3051,21 +3054,17 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
         throw originalFailure;
       }
 
-      if (hasPushedShaLease) {
-        const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
-        if (revParseHead.exitCode === 0 && revParseHead.stdout.trim()) {
-          leaseSha = revParseHead.stdout.trim();
-        }
+      const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
+      const pushedFixSha = revParseHead.exitCode === 0 && revParseHead.stdout.trim()
+        ? revParseHead.stdout.trim()
+        : null;
+      if (pushedFixSha) {
+        appendPushedCommit(pushedFixSha);
+        if (hasPushedShaLease) leaseSha = pushedFixSha;
       }
-      // Full commit sha for the cycle summary's outputCommit — reuses the lease sha just
-      // refreshed above when available, otherwise resolves HEAD directly (the ls-remote-lease
-      // fallback path never populates `leaseSha`).
-      const fixCycleOutputCommit = hasPushedShaLease
-        ? (leaseSha ?? null)
-        : (() => {
-            const rp = gitSpawn(["rev-parse", "HEAD"]);
-            return rp.exitCode === 0 && rp.stdout.trim() ? rp.stdout.trim() : null;
-          })();
+      // Preserve the cycle summary's existing lease fallback, but only account for a
+      // freshly resolved HEAD above: a cached lease may refer to the previous push.
+      const fixCycleOutputCommit = hasPushedShaLease ? (leaseSha ?? null) : pushedFixSha;
 
       // Only asked the fix agent for dispositions when it saw gating external findings — no
       // file is expected otherwise. Runs only once the push above has succeeded (AII-751): a

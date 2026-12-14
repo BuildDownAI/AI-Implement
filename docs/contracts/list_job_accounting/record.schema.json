@@ -211,6 +211,54 @@
             "maxLength": 2000,
             "pattern": "^[^\\u0000]*$"
           },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2000,
+                "pattern": "^[^\\u0000]*$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "turns": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "durationMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tokensIn": {
             "anyOf": [
               {
@@ -290,6 +338,10 @@
           "provider",
           "model",
           "status",
+          "kind",
+          "turns",
+          "durationMs",
+          "requests",
           "tokensIn",
           "tokensOut",
           "cacheReadTokens",

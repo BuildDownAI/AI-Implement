@@ -1367,3 +1367,19 @@ describe("managed credentials on the GitHub Actions envelope (AII-1420)", () => 
     expect(JSON.stringify(result)).not.toContain(BEARER);
   });
 });
+
+describe("repo prompt option transport", () => {
+  it.each([false, true])("forwards inclusion and omission with private transport=%s", (privateTransport) => {
+    for (const repoPromptFiles of [undefined, "ignore"] as const) {
+      const inputs = buildEnvelopeDispatchInputs(makeMapping(), baseIssue, {
+        runnerPhase: "implementation", retryPolicy: null, repoPromptFiles,
+        privateTransport, runToken: "secret",
+      });
+      expect(decodeTrustedRunConfig(inputs.run_config!).credentials?.resultToken).toBe(privateTransport ? "secret" : undefined);
+      for (const cfg of [decodeRunConfig(inputs.run_config!), decodeTrustedRunConfig(inputs.run_config!)]) {
+        if (repoPromptFiles) expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
+        else expect(cfg).not.toHaveProperty("repoPromptFiles");
+      }
+    }
+  });
+});

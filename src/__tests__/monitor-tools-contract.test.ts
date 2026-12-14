@@ -64,7 +64,7 @@ describe("recorded get_tenant_health exchanges", () => {
   });
 });
 
-function seedFleet() {
+async function seedFleet() {
   const insert = dedup.getDb().prepare(`INSERT INTO dispatch_log
     (issue_id, issue_identifier, repo, dispatched_at, phase, status, dispatch_id, completed_at)
     VALUES (?, ?, 'acme/widgets', ?, 'implementation', ?, ?, ?)`);
@@ -95,25 +95,79 @@ function seedFleet() {
     dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
       (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
       VALUES (?, ?, 'experiment', ?, ?, ?, ?)`)
-      .run(dispatchId, dispatchId, JSON.stringify({ stages, profiles, selection: { implementation: { chosen: row === "first" ? 0 : 1 } }, abTest: { stage: "implementation", row, issueId: issue } }),
+      .run(dispatchId, dispatchId, JSON.stringify({ stages, profiles,
+        selection: { implementation: { chosen: row === "first" ? 0 : 1 }, ...(issue === "b" ? { review: { chosen: 1 } } : {}) },
+        abTests: [{ stage: "implementation", row, issueId: issue }, ...(issue === "b" ? [{ stage: "review", row, issueId: issue }] : [])] }),
         JSON.stringify(sources), JSON.stringify({ orchestratorDefault: revision, project: revision }), NOW - DAY);
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'profile', 1, 'codex', 'openai', ?, 'test', 'succeeded', ?, ?)`)
-      .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+      .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ kind: "implement", tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    if (issue === "a") dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('ab-a-fix', 'ab-a', 'implementation', 'profile', 1, 'codex', 'openai', 'model-a', 'test', 'succeeded', ?, ?)`)
+      .run(NOW - DAY, JSON.stringify({ kind: "post-push-fix", tokensIn: 20, tokensOut: 3, cacheReadTokens: 2, cacheCreationTokens: 0 }));
   }
 
+  // Exercise the cross-repo escape-rate rule, including a window with only
+  // excluded captures. The 30-day window measures 1 escape / 2 approvals;
+  // the seven-day window has legacy, unapproved and gone rows only.
+  const { recordMergeForCapture } = await import("../merge-capture.js");
+  for (const [prNumber, issueId, rule, approval, escaped] of [
+    [1, "issue-14", 2, NOW - 14 * DAY, 1],
+    [2, "issue-14", 3, NOW - 14 * DAY, 0],
+    [3, "issue-2", null, NOW - 2 * DAY, 1],
+    [4, "issue-2", 1, NOW - 2 * DAY, 1],
+    [5, "issue-2", 3, null, 1],
+    [6, "issue-2", 3, null, 0],
+    [7, "issue-31", 3, NOW - 31 * DAY, 1],
+  ] as const) {
+    recordMergeForCapture({ repo: "acme/widgets", prNumber, issueId });
+    dedup.getDb().prepare(`UPDATE pr_merge_capture
+      SET capture_rule = ?, approval_ts = ?, review_escape = ?
+      WHERE repo = 'acme/widgets' AND pr_number = ?`).run(rule, approval, escaped, prNumber);
+  }
+
+  // One A/B issue carries a small size, so the recording exercises a bySize part
+  // that is not unknown. It stays unapproved, leaving the escape-rate fixtures alone.
+  recordMergeForCapture({ repo: "acme/experiment", prNumber: 8, issueId: "a" });
+  dedup.getDb().prepare(`UPDATE pr_merge_capture
+    SET merged_at = ?, additions = 40, deletions = 20, changed_files = 2
+    WHERE repo = 'acme/experiment' AND pr_number = 8`).run(NOW - DAY);
 }
 
 describe("recorded get_fleet_report exchanges", () => {
   it.each([
-    { scenario: "default-days", args: {}, jobs: 2 },
-    { scenario: "seven-days", args: { days: 7 }, jobs: 1 },
-  ])("$scenario", async ({ scenario, args, jobs }) => {
-    seedFleet();
-    const recorded = await recordExchange("get_fleet_report", { args }, { objectClient: () => ({ current: async () => ({ prices: [] }) }) });
+    { scenario: "default-days", args: {}, jobs: 2, escapeRate: 0.5 },
+    { scenario: "seven-days", args: { days: 7 }, jobs: 1, escapeRate: null },
+  ])("$scenario", async ({ scenario, args, jobs, escapeRate }) => {
+    await seedFleet();
+    const recorded = await recordExchange("get_fleet_report", { args }, {
+      objectClient: () => ({
+        current: async () => ({
+          prices: [{ model: "model-a", inputUsd: "0.001", outputUsd: "0.002", cacheReadUsd: "0", cacheWriteUsd: "0" }],
+        }),
+      }),
+    });
+    expect(payload(recorded).escapeRate).toBe(escapeRate);
     expect(payload(recorded).byModel).toHaveLength(3);
-    expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } }]);
+    expect(payload(recorded).byModel.find((model: { model: string }) => model.model === "model-a").listPriceCostUsd).not.toBeNull();
+    expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
+      { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
+        second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: null, tokensIn: null, tokensOut: null } }]);
+    // Every recorded group carries all four parts, and one part is not unknown.
+    const abTests = payload(recorded).abTest as Array<{
+      projectKey: string; stage: string;
+      first: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
+      second: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
+    }>;
+    for (const entry of abTests) {
+      expect(Object.keys(entry.first.bySize)).toEqual(["small", "medium", "large", "unknown"]);
+      expect(Object.keys(entry.second.bySize)).toEqual(["small", "medium", "large", "unknown"]);
+    }
+    const implementationFirst = abTests.find(entry => entry.projectKey === "experiment" && entry.stage === "implementation")!.first;
+    expect(implementationFirst.bySize.small).toMatchObject({ issues: 1, jobs: 1, costUsd: 1 });
+    expect(implementationFirst.bySize.unknown).toMatchObject({ issues: 0, jobs: 0 });
     expect(payload(recorded).byRepo).toEqual([{
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
       merged: 0, avgPasses: null, costUsd: null,

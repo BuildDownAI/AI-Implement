@@ -202,6 +202,35 @@ describe("formatRunAutopsy", () => {
     expect(md).not.toContain("the latest revision was not reviewed");
   });
 
+  it("renders an in-loop turn-cap stop as the first review with a draft PR", () => {
+    // feedback-loop stops with the ordinary review_error reason and carries the classified
+    // REVIEWER_TURNS_EXHAUSTED record; the autopsy must use the record's stage and limit.
+    const md = formatRunAutopsy({
+      ...AUTOPSY,
+      terminationReason: "review_error",
+      iterations: 1,
+      reviewMaxTurns: 37,
+      passes: [{ iteration: 1, implementTurns: 12, implementOutcome: "success", costUsd: null, reviewApproved: null }],
+      failure: {
+        category: "invalid_output",
+        code: "REVIEWER_TURNS_EXHAUSTED",
+        stage: "feedback-loop/review-1",
+        attempt: 1,
+        retryable: false,
+        message: "max_turns",
+        evidence: { truncated: false },
+        reviewMaxTurns: 37,
+      },
+    });
+    expect(md).toContain("The first review (before the pull request) did not finish. A reviewer used all of its permitted steps (37) after 1 iteration(s).");
+    expect(md).not.toContain("The second review");
+    expect(md).not.toContain("did not approve");
+    expect(md).toContain("The work so far is preserved in a draft PR: https://github.com/acme/app/pull/9");
+    expect(md).not.toContain("open and ready for human review");
+    expect(md).toContain("(Code: `reviewer_turns_exhausted`)");
+    expect(md).toContain("**Review notes:**");
+  });
+
   it("uses 'Reviewer's final feedback:' (not the carried-context heading) for a non-turns-exhausted termination", () => {
     const md = formatRunAutopsy(AUTOPSY);
     expect(md).toContain("**Reviewer's final feedback:**");

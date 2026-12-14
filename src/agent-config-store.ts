@@ -14,20 +14,20 @@ import {
   validateFallbackAccountProfileId,
   validateProjectFallbackAccount,
   validateAbTest,
-  validateAbTestStage,
   validateDefaultAccounts,
   validateAccounts,
   isAbTestStage,
   inspectStageAccounts,
   type ResolveStageAgentConfigInput,
   resolveStageAgentConfig,
+  resolveSecondRowAccount,
+  type AbTestStageName,
   type AccountAuthMode,
   type AccountProfile,
   type ModelProvider,
   type StageAgent,
   type StageAgentConfigurationV1,
   type StageConfigResolution,
-  type AbTestStageName,
   type StageName,
   type StoredStageSelectionField,
 } from "./agent-config.js";
@@ -189,7 +189,6 @@ function validateProfileInput(input: SaveAccountProfileRevisionInput): void {
 function assertConfigShape(
   config: StageAgentConfigurationV1,
   name: string,
-  projectKey?: string,
   db?: Database.Database,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
 ): void {
@@ -220,7 +219,6 @@ function assertConfigShape(
     }
   }
   if (name === "projectConfig" && db) {
-    validateAbTestStage(config, projectKey ? parseConfig(latestConfigRow(db, "project", projectKey)) : undefined);
     validateProjectFallbackAccount(
       config,
       parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
@@ -464,7 +462,7 @@ function assertNonEmptyProjectKey(projectKey: string): void {
 
 export function setOrchestratorDefaults(config: StageAgentConfigurationV1, createdBy: string | null = null): StoredStageConfig {
   const db = getDb();
-  assertConfigShape(config, "orchestratorDefaults", undefined, db);
+  assertConfigShape(config, "orchestratorDefaults", db);
   return db
     .transaction(() => {
       config = validateDefaultAccounts(config, loadProfiles(db));
@@ -522,11 +520,11 @@ export function resolveCandidateProjectStageConfig(
   candidate: StageAgentConfigurationV1,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
-  abTestStage?: AbTestStageName,
+  abTestRows?: ResolveStageAgentConfigInput["abTestRows"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(candidate, "projectConfig", projectKey, db, checkAccount);
+  assertConfigShape(candidate, "projectConfig", db, checkAccount);
   return db.transaction(() => {
     const projectRow = latestConfigRow(db, "project", projectKey);
     const defaultsRow = currentDefaults(db);
@@ -536,7 +534,7 @@ export function resolveCandidateProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
-      abTestStage,
+      abTestRows,
       requireFallbackAccount: true,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
@@ -562,7 +560,7 @@ export function setProjectStageConfig(
 ): StoredStageConfig {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
-  assertConfigShape(config, "projectConfig", projectKey, db, checkAccount);
+  assertConfigShape(config, "projectConfig", db, checkAccount);
   return db
     .transaction(() => {
       if (expectedInputs !== undefined && inputsFingerprint(db, projectKey) !== expectedInputs) throw new StaleStageInputsError();
@@ -603,7 +601,7 @@ export function clearProjectStageField(
         stages: { ...current.stages, [stage]: { ...current.stages?.[stage], [field]: null } },
       };
       if (field === "abTest" || field === "fallbackAccountProfileId") delete next.stages![stage]![field];
-      assertConfigShape(next, "projectConfig", projectKey, db);
+      assertConfigShape(next, "projectConfig", db);
       if (next.mode === "configured") assertProjectResolves(db, next);
       return appendConfig(db, "project", projectKey, next, createdBy);
     })
@@ -632,6 +630,24 @@ export function setProjectConfigured(projectKey: string, configured: boolean, cr
     .immediate();
 }
 
+/** Read a stage-local row-2 candidate from one consistent configuration view. */
+export function resolveProjectSecondRowAccount(
+  projectKey: string,
+  stage: AbTestStageName,
+  remainingJobMs?: number,
+  checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
+) {
+  assertNonEmptyProjectKey(projectKey);
+  const db = getDb();
+  return db.transaction(() => resolveSecondRowAccount({
+    orchestratorDefaults: parseConfig(currentDefaults(db)) ?? LEGACY_CONFIG,
+    projectConfig: parseConfig(latestConfigRow(db, "project", projectKey)),
+    accountProfiles: loadProfiles(db),
+    remainingJobMs,
+    checkAccount,
+  }, stage))();
+}
+
 /**
  * Resolves a project's stage configuration from current heads. Legacy (no row or mode=legacy) resolves as such;
  * a disabled, archived, or unknown profile throws.
@@ -640,8 +656,7 @@ export function resolveProjectStageConfig(
   projectKey: string,
   remainingJobMs?: number,
   checkAccount?: ResolveStageAgentConfigInput["checkAccount"],
-  abTestRow?: ResolveStageAgentConfigInput["abTestRow"],
-  abTestStage?: AbTestStageName,
+  abTestRows?: ResolveStageAgentConfigInput["abTestRows"],
 ): ProjectStageResolution {
   assertNonEmptyProjectKey(projectKey);
   const db = getDb();
@@ -654,8 +669,7 @@ export function resolveProjectStageConfig(
       accountProfiles: loadProfiles(db),
       remainingJobMs,
       checkAccount,
-      abTestRow,
-      abTestStage,
+      abTestRows,
     });
     if (resolution.mode !== "configured") return { resolution, configRevisionIds: [] };
     if (!defaultsRow || !projectRow) throw new Error("configured resolution requires orchestrator and project config rows");

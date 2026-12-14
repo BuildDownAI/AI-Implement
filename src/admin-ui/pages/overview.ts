@@ -24,7 +24,7 @@ export const overviewHtml = `
         <div style="flex:1">
           <div class="alert-title">Target repos with stale prompt templates</div>
           <div class="alert-desc" id="overview-template-status-desc">
-            These repos still curl Linear directly from inside their workflows. Update each repo's PLANNING.md / WORKFLOW.md to write outputs to <code>ai-output/comments/</code> so the orchestrator's runner-callback can post via the configured ticketing provider.
+            These repos have a PLANNING.md or WORKFLOW.md that calls Linear directly, which a run cannot do. Delete the file, or apply the creation setting repoPromptFiles=ignore from the control plane. <a href="#setup">See the Repo prompt files check on the Setup page</a>.
           </div>
           <div id="overview-template-status-list" style="margin-top:8px;font-size:0.9em"></div>
         </div>

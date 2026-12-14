@@ -1308,3 +1308,31 @@ describe("projectFailureRecord", () => {
 it("redacts invented OpenRouter keys without a secrets list", () => {
   expect(redactEvidence("failure sk-or-Invented-123-ABC retry", [])).toBe("failure *** retry");
 });
+
+describe("terminal provider 400", () => {
+  const bodies = ['{"error":{"message":"Bad Request"},"status":400}', "API Error: 400 Bad Request"];
+  it.each(bodies)("classifies terminal %s", errorMessage => {
+    expect(classifyLlmResult(llmResult({ exitCode: 1, errorMessage }), CTX)).toMatchObject({ category: "transient", code: "PROVIDER_BAD_REQUEST" });
+  });
+  it.each(["invalid_request_error", "not_found_error", "unknown model"])("config wins: %s", reason => {
+    expect(classifyLlmResult(llmResult({ exitCode: 1, errorMessage: bodies[0] + reason }), CTX).code).toBe("PROVIDER_CONFIG");
+  });
+  it("does not match output, thrown errors, successful or signalled exits", () => {
+    for (const result of [llmResult({ exitCode: 1, stderr: bodies[1] }), llmResult({ exitCode: 1, stdout: bodies[1] }), llmResult({ errorMessage: bodies[1] }), llmResult({ exitCode: 1, signal: "SIGTERM", errorMessage: bodies[1] })]) {
+      expect(classifyLlmResult(result, CTX).code).not.toBe("PROVIDER_BAD_REQUEST");
+    }
+    expect(classifyThrown(new Error("HTTP 400"), CTX).code).not.toBe("PROVIDER_BAD_REQUEST");
+  });
+  it("projects provenance independently and rejects invalid cause codes", () => {
+    const failure = classifyLlmResult(llmResult({ exitCode: 1, errorMessage: bodies[1] }), CTX);
+    const valid = { stage: "implementation" as const, from: "a", to: "b" };
+    for (const key of ["modelFallback", "accountFallback"] as const) {
+      const other = key === "modelFallback" ? "accountFallback" : "modelFallback";
+      const input = { ...failure, causeCode: "PROVIDER_BAD_REQUEST", [key]: valid, [other]: { stage: "bad" } } as unknown as FailureRecord;
+      expect(isFailureRecord(input)).toBe(true);
+      expect(projectFailureRecord(input)).toMatchObject({ causeCode: "PROVIDER_BAD_REQUEST", [key]: valid });
+      expect(projectFailureRecord(input)[other]).toBeUndefined();
+    }
+    expect(isFailureRecord({ ...failure, causeCode: 400 })).toBe(false);
+  });
+});

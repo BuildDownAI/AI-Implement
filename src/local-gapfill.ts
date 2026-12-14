@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "./orchestrator-settings.js";
 import type { RepoMapping } from "./config.js";
 import { managedRunConfigFields } from "./managed-dispatch-auth.js";
 import { generateMachineNonce, generateSessionToken } from "./fly-machines.js";
@@ -77,6 +78,7 @@ export async function dispatchLocalGapfill(input: DispatchLocalGapfillInput): Pr
     commentInstruction: input.commentInstruction || undefined,
     runnerCallbackUrl: input.runnerCallbackUrl || undefined,
     retryPolicy: input.retryPolicy,
+    repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
     reviewOnly: input.reviewOnly,
     reviewFix: input.reviewFix,
   })));

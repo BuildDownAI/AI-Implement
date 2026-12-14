@@ -1,3 +1,6 @@
+import os from "node:os";
+import fsPromises from "node:fs/promises";
+import { BAD_REQUEST_RESUME_PROMPT } from "../pipeline/retry-backoff.js";
 import { parse as parseToml } from "smol-toml";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createServer } from "node:http";
@@ -34,6 +37,8 @@ const verdict = (v: unknown): string[] => message(JSON.stringify(v));
 const commandStarted = ev({ type: "item.started", item: { id: "c1", type: "command_execution", command: "touch x", status: "in_progress" } });
 
 interface Script {
+  stdinError?: boolean;
+  writeSession?: (env: Record<string, string>) => void;
   stdout?: string[];
   stderr?: string;
   exitCode?: number | null;
@@ -60,6 +65,7 @@ function makeSpawn(scripts: Script[], log: Spawned[], onSpawn?: () => void): typ
     const rec: Spawned = { cmd, args, env: opts.env, cwd: opts.cwd, stdin: "", signals: [] };
     log.push(rec);
     onSpawn?.();
+    script.writeSession?.(opts.env);
     const proc = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
     const stdin = new PassThrough();
     stdin.on("data", (d: Buffer) => (rec.stdin += d.toString()));
@@ -89,6 +95,7 @@ function makeSpawn(scripts: Script[], log: Spawned[], onSpawn?: () => void): typ
       }
       for (const line of script.stdout ?? []) stdout.write(`${line}\n`);
       if (script.stderr) stderr.write(script.stderr);
+      if (script.stdinError) stdin.emit("error", new Error("EPIPE"));
       if (!script.hang) setImmediate(() => closeWith(script.exitCode === undefined ? 0 : script.exitCode, script.signal ?? null));
     });
     return proc;
@@ -1596,15 +1603,15 @@ describe("ChatGPT plan token expiry resume", () => {
     t = 1_000;
   });
 
-  const makePlan = (scripts: Script[], opts: { provider?: boolean; advanceMs?: number } & Partial<CodexExecutorOptions> = {}) => {
-    const { provider = true, advanceMs = 0, ...extra } = opts;
+  const makePlan = (scripts: Script[], opts: { provider?: boolean; providerKind?: ModelInvocation["codexProvider"]; advanceMs?: number } & Partial<CodexExecutorOptions> = {}) => {
+    const { provider = true, providerKind, advanceMs = 0, ...extra } = opts;
     const log: Spawned[] = [];
     const auth: Pick<ModelAuthClient, "invoke"> = {
       async invoke<T>(_id: string, cb: (i: ModelInvocation) => Promise<T>, o?: unknown): Promise<T> {
         const token = `plan-token-${++tokenN}-synthetic`;
         calls.push({ opts: o, token });
         try {
-          return await cb({ env: { PATH: "/usr/bin", CHATGPT_PLAN_ACCESS_TOKEN: token }, strippedKeys: [], ...(provider ? { codexProvider: "chatgpt-plan" as const } : {}) });
+          return await cb({ env: { PATH: "/usr/bin", ...(provider ? { CHATGPT_PLAN_ACCESS_TOKEN: token } : { CODEX_API_KEY: "sk-syntheticKey123" }) }, strippedKeys: [], ...(providerKind ? { codexProvider: providerKind } : provider ? { codexProvider: "chatgpt-plan" as const } : {}) });
         } finally {
           t += advanceMs;
         }
@@ -1623,6 +1630,76 @@ describe("ChatGPT plan token expiry resume", () => {
     });
     return { executor, log };
   };
+
+  it("resumes a provider 400 once and settles without a fresh request retry", async () => {
+    const bad = { stdout: [ev({ type: "thread.started", thread_id: "t1" }), ev({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }), ev({ type: "error", message: '{"error":{"message":"Bad Request"},"status":400}' })], exitCode: 1 };
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { executor, log } = makePlan([{ ...bad, stdout: [commandStarted, ...bad.stdout] }, bad]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation", retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } });
+    expect(log).toHaveLength(2);
+    expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(log[1].args.slice(-2)).toEqual(["t1", "-"]);
+    expect(log[1].stdin).toBe(BAD_REQUEST_RESUME_PROMPT);
+    expect(result).toMatchObject({ attempts: 2, tokensUsed: 15, failure: { code: "PROVIDER_BAD_REQUEST" } });
+    expect(logs).toHaveBeenCalledWith("[codex] provider 400; resumed thread (1/1)");
+  });
+
+  const provider400 = (thread = true): Script => ({ exitCode: 1, stdout: [
+    ...(thread ? [ev({ type: "thread.started", thread_id: "t1" })] : []),
+    commandStarted,
+    ev({ type: "error", message: '{"error":{"message":"Bad Request"},"status":400}' }),
+  ] });
+  it.each(["missing id", "expired deadline", "API key", "OpenRouter"])("does not resume: %s", async reason => {
+    const { executor, log } = makePlan([provider400(reason !== "missing id")], {
+      advanceMs: reason === "expired deadline" ? 60_000 : 0,
+      provider: reason !== "API key",
+      providerKind: reason === "OpenRouter" ? "openrouter" : undefined,
+    });
+    const result = await executor.invoke({ ...base, agentStage: "implementation", invocationTimeoutMs: 60_000, retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } });
+    expect(log).toHaveLength(1);
+    expect(result.failure?.code).toBe("PROVIDER_BAD_REQUEST");
+  });
+  it.each(["before spawn", "during child"])("keeps the provider failure when the resume deadline expires %s", async timing => {
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {
+      if (timing === "before spawn") t += 60_000;
+    });
+    const first = provider400();
+    first.stderr = "original provider diagnostic";
+    first.stdout!.push(ev({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+    const { executor, log } = makePlan([first, {
+      hang: true, dieOn: ["SIGTERM"],
+      stdout: [ev({ type: "turn.completed", usage: { input_tokens: 2, output_tokens: 1 } })],
+    }]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation", invocationTimeoutMs: 100 });
+    expect(log).toHaveLength(timing === "before spawn" ? 1 : 2);
+    expect(result).toMatchObject({ attempts: log.length, tokensUsed: timing === "before spawn" ? 15 : 3,
+      failure: { category: "transient", code: "PROVIDER_BAD_REQUEST", evidence: { stderrTail: "original provider diagnostic" } } });
+    if (timing === "during child") expect(log[1].signals).toContain("SIGTERM");
+    logs.mockRestore();
+  });
+  it.each([0, 1])("settles provider 400 resume with exit %i without starting fresh", async exitCode => {
+    const { executor, log } = makePlan([provider400(), { stdout: exitCode ? [ev({ type: "error", message: "503 service unavailable" })] : message("done"), exitCode }]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation", retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } });
+    expect(log).toHaveLength(2);
+    expect(result.attempts).toBe(2);
+    if (exitCode) expect(result.failure?.code).toBe("PROVIDER_BAD_REQUEST");
+    else expect(result.failure).toBeUndefined();
+  });
+  it("keeps token and provider 400 resume budgets separate", async () => {
+    const { executor, log } = makePlan([{ stdout: expired(), exitCode: 1 }, provider400(), { stdout: expired(), exitCode: 1 }, { stdout: message("done") }]);
+    const result = await executor.invoke({ ...base, agentStage: "implementation" });
+    expect(log).toHaveLength(4);
+    expect(log[1].stdin).toBe(CONTINUE);
+    expect(log[2].stdin).toBe(BAD_REQUEST_RESUME_PROMPT);
+    expect(log[3].stdin).toBe(CONTINUE);
+    expect(result.attempts).toBe(4);
+    expect(result.failure).toBeUndefined();
+  });
+  it("does not retry a spawn failure after the provider 400 resume", async () => {
+    const { executor, log } = makePlan([provider400(), { error: Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }) }]);
+    await expect(executor.invoke({ ...base, agentStage: "implementation", retry: { policy: DEFAULT_RETRY_POLICY, toolUseIsSafe: false } })).rejects.toMatchObject({ failure: { code: "PROVIDER_BAD_REQUEST" } });
+    expect(log).toHaveLength(2);
+  });
 
   it("success: returns without a renewal or resume", async () => {
     const { executor, log } = makePlan([{ stdout: message("done") }]);
@@ -1656,10 +1733,10 @@ describe("ChatGPT plan token expiry resume", () => {
     expect(args).not.toContain('model_provider="openai"');
     expect(log[1].stdin).toBe(CONTINUE);
     expect(log[0].stdin).toBe("do the thing");
-    // usage summed
-    expect(out.telemetry?.tokensIn).toBe(20);
-    expect(out.telemetry?.tokensOut).toBe(10);
-    expect(out.tokensUsed).toBe(30);
+    // Resume usage is cumulative for the whole thread.
+    expect(out.telemetry?.tokensIn).toBe(10);
+    expect(out.telemetry?.tokensOut).toBe(5);
+    expect(out.tokensUsed).toBe(15);
     expect(logs).toContain("[codex] token expired; resumed thread (1/2)");
     expect(logs.join("\n")).not.toContain("plan-token");
   });
@@ -1689,7 +1766,7 @@ describe("ChatGPT plan token expiry resume", () => {
     expect(calls).toHaveLength(3);
     expect(out.failure).toMatchObject({ category: "auth", code: "AUTHENTICATION_REQUIRED", retryable: false });
     expect(log[2].args.slice(0, 2)).toEqual(["exec", "resume"]);
-    expect(out.telemetry?.tokensIn).toBe(30);
+    expect(out.telemetry?.tokensIn).toBe(10);
   });
 
   it("401 once the deadline is reached fails authentication_required and does not resume", async () => {
@@ -1764,9 +1841,22 @@ describe("ChatGPT plan token expiry resume", () => {
       };
     };
     const expiredResult = (): CodexTransportResult => {
-      const r = result({ tokens: [4, 2], tokenExpired: true, threadId: "th-1" });
+      const r = result({ tokens: [10020, 100], tokenExpired: true, threadId: "th-1" });
       return { ...r, result: { ...r.result, exitCode: 1, terminalStatus: { subtype: "error", isError: true }, stderr: "codex app-server transport: turn_failed" } };
     };
+
+    it.each(["planning", "review"] as const)("provider 400 in %s uses ordinary retries without resuming", async agentStage => {
+      const inputs: CodexTransportRunInput[] = [];
+      const driver: CodexProtocolDriver = { policy: agentStage, run: async input => {
+        inputs.push(input);
+        return { ...result(), threadId: "th-1", result: { ...result().result, exitCode: 1, errorMessage: "API Error: 400 Bad Request" } };
+      } };
+      const { executor } = makePlan([{ hang: true, dieOn: ["SIGTERM"] }], { protocolDriver: driver });
+      const out = await executor.invoke({ ...base, agentStage, retry: { policy: { ...DEFAULT_RETRY_POLICY, requestRetries: 1 }, toolUseIsSafe: true } });
+      expect(inputs).toHaveLength(2);
+      expect(inputs.every(i => i.resumeThreadId === undefined && i.prompt === base.prompt)).toBe(true);
+      expect(out.failure?.code).toBe("PROVIDER_BAD_REQUEST");
+    });
 
     it("starts a new app-server with thread/resume input and the continue prompt, sums usage, keeps one home", async () => {
       const inputs: CodexTransportRunInput[] = [];
@@ -1774,7 +1864,7 @@ describe("ChatGPT plan token expiry resume", () => {
       const driver: CodexProtocolDriver = {
         run: async (i) => {
           inputs.push(i);
-          return inputs.length === 1 ? expiredResult() : result({ tokens: [6, 3] });
+          return inputs.length === 1 ? expiredResult() : result({ tokens: [26020, 260] });
         },
       };
       const { executor, log } = makePlan([{ hang: true, dieOn: ["SIGTERM"] }], { protocolDriver: driver });
@@ -1790,8 +1880,9 @@ describe("ChatGPT plan token expiry resume", () => {
       expect(log[1].args[0]).toBe("app-server");
       expect(new Set(homes).size).toBe(1);
       expect(existsSync(homes[0])).toBe(false);
-      expect(out.telemetry?.tokensIn).toBe(10);
-      expect(out.telemetry?.tokensOut).toBe(5);
+      // Session-local sums: 10020/100 from the expired attempt plus 26020/260 from the resumed one.
+      expect(out.telemetry?.tokensIn).toBe(36040);
+      expect(out.telemetry?.tokensOut).toBe(360);
     });
 
     it("populates a shared ChatGPT plan view with skills once: the second attempt keeps the copy and the view is removed", async () => {
@@ -2342,6 +2433,51 @@ describe("OpenRouter loopback meter (AII-2189)", () => {
   });
 });
 
+describe("direct provider body proxy URLs", () => {
+  const url = "http://127.0.0.1:39999/v1";
+  for (const provider of [undefined, "chatgpt-plan"] as const) {
+    const id = provider === "chatgpt-plan" ? "chatgpt_plan" : "openai_api_key";
+    const selected = (baseUrl?: string): Pick<ModelAuthClient, "invoke"> => ({
+      invoke: async (_id, cb) => cb({ codexProvider: provider, strippedKeys: [], env: {
+        PATH: "/usr/bin",
+        ...(provider ? { CHATGPT_PLAN_ACCESS_TOKEN: "synthetic-plan-token-0000" } : { CODEX_API_KEY: SYNTHETIC_KEY }),
+        ...(baseUrl ? { OPENAI_BASE_URL: baseUrl } : {}),
+      } }),
+    });
+    it.each(["implementation", "planning"] as const)(`${id} uses proxy on %s`, async (agentStage) => {
+      let config = "";
+      const app = make([agentStage === "implementation" ? { stdout: message("done") } : { hang: true, dieOn: ["SIGTERM"] }], {
+        auth: selected(),
+        ...(agentStage === "planning" ? { protocolDriver: { policy: "planning" as const, run: async () => {
+          config = readFileSync(join(app.log[0].env.CODEX_HOME, "config.toml"), "utf8");
+          return sessionOkDriver();
+        } } } : {}),
+      });
+      await app.executor.invoke({ ...base, agentStage, openrouterBaseUrl: url });
+      expect(app.log).toHaveLength(1);
+      expect(app.log[0].args).toContain(`model_provider="${id}"`);
+      expect(app.log[0].args).toContain(`model_providers.${id}.base_url=${JSON.stringify(url)}`);
+      expect(app.log[0].args).toContain(`model_providers.${id}.supports_websockets=false`);
+      expect(app.log[0].env.NO_PROXY).toContain("127.0.0.1");
+      expect(app.log[0].env.no_proxy).toContain("127.0.0.1");
+      if (agentStage === "planning") {
+        expect(config).toContain(`[model_providers.${id}]`);
+        expect(config).toContain(`base_url = ${JSON.stringify(url)}`);
+        expect(config).toContain("supports_websockets = false");
+      }
+    });
+    it(`${id} refuses a selected OPENAI_BASE_URL before spawn`, async () => {
+      const app = make([{ stdout: message("done") }], { auth: selected("http://localhost:1234/v1") });
+      const errorMessage = "model settings cannot be applied: a selected OPENAI_BASE_URL is not supported";
+      await expect(app.executor.invoke({ ...base, stage: "implementation", agentStage: "implementation", openrouterBaseUrl: url })).rejects.toMatchObject({
+        code: "MODEL_SETTINGS_NOT_APPLIED", message: errorMessage,
+        failure: { category: "config", code: "MODEL_SETTINGS_NOT_APPLIED", stage: "implementation", retryable: false, message: errorMessage },
+      });
+      expect(app.log).toEqual([]);
+    });
+  }
+});
+
 const pinnedVersion = (() => {
   try { return execFileSync("codex", ["--version"], { encoding: "utf8" }).trim(); } catch { return ""; }
 })();
@@ -2741,4 +2877,233 @@ describe.skipIf(pinnedVersion !== "codex-cli 0.159.2" && process.env.CODEX_PINNE
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 120_000);
+});
+
+describe("attempt request usage merging", () => {
+  it("replaces one thread contribution while preserving other threads and additive cost", () => {
+    const executor = new CodexExecutor("/tmp", { auth: {} as ModelAuthClient, profileId: "p" });
+    type T = import("../pipeline/types.js").RunTelemetry;
+    const merge = (executor as unknown as { mergeTelemetry(a: T, b: T, start: number, previous?: T): T }).mergeTelemetry.bind(executor);
+    const first: T = { outcome: "success", numTurns: null, durationMs: 1, costUsd: 1, tokensIn: 10, tokensOut: 5, cacheReadTokens: 2, cacheCreationTokens: 1 };
+    const other = { ...first, tokensIn: 20, costUsd: 2 };
+    const latest = { ...first, tokensIn: 40, tokensOut: 15, cacheReadTokens: 8, cacheCreationTokens: 4, costUsd: 3 };
+    const combined = merge(first, other, 0);
+    expect(combined).toMatchObject({ tokensIn: 30, tokensOut: 10, costUsd: 3 });
+    expect(merge(combined, latest, 0, first)).toMatchObject({ tokensIn: 60, tokensOut: 20, cacheReadTokens: 10, cacheCreationTokens: 5, costUsd: 6 });
+  });
+  it("joins ordered rows and preserves usage-less siblings, but poisons missing usage rows", () => {
+    const executor = new CodexExecutor("/tmp", { auth: {} as ModelAuthClient, profileId: "p" });
+    const merge = (executor as unknown as { mergeTelemetry(a: unknown, b: unknown, start: number): import("../pipeline/types.js").RunTelemetry }).mergeTelemetry.bind(executor);
+    const first = { outcome: "success", numTurns: null, durationMs: 1, costUsd: null, tokensIn: 3, tokensOut: 3, requestUsage: [[1, 0, 0, 1], [2, 0, 0, 2]] };
+    const second = { ...first, requestUsage: [[3, 0, 0, 3], [4, 0, 0, 4]] };
+    expect(merge(first, second, 0).requestUsage).toEqual([...first.requestUsage, ...second.requestUsage]);
+    expect(merge(first, { ...second, requestUsage: undefined }, 0).requestUsage).toBeNull();
+    expect(merge(first, { ...second, tokensIn: null, tokensOut: null, requestUsage: undefined }, 0).requestUsage).toEqual(first.requestUsage);
+    const noSums = { ...second, tokensIn: null, tokensOut: null };
+    expect(merge(first, noSums, 0).requestUsage).toEqual(first.requestUsage);
+    expect(merge(noSums, first, 0).requestUsage).toEqual(first.requestUsage);
+  });
+});
+
+
+describe("exec session request usage", () => {
+  const row = (n: number, response_id?: string) => JSON.stringify({ type: "token_usage_record", payload: { response_id, usage: { input_tokens: n, output_tokens: 2 } } });
+  function write(home: string, name: string, text: string) {
+    const dir = join(home, "sessions", "2026", "12", "11");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  function authWith(env: Record<string, string>): FakeAuth {
+    return { ...makeAuth(), client: { invoke: async (_id, run) => run({ env: { CODEX_API_KEY: SYNTHETIC_KEY, ...env }, strippedKeys: [] }) } };
+  }
+  it.each(["CODEX_HOME", "HOME"])("reads only its thread under %s in filename order", async key => {
+    const home = testDir("usage-home");
+    const codexHome = key === "HOME" ? join(home, ".codex") : home;
+    const { executor } = make([{ stdout: message("done"), writeSession: () => {
+      write(codexHome, "rollout-b-t1.jsonl", row(2));
+      write(codexHome, "rollout-a-t1.jsonl", row(1));
+      write(codexHome, "rollout-c-other.jsonl", "bad json");
+    } }], {}, authWith({ [key]: home }));
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+  });
+  it("reads subscription files before removing the temporary home", async () => {
+    let home = "";
+    const { executor } = make([{ stdout: message("done"), writeSession: env => {
+      home = env.CODEX_HOME;
+      write(home, "rollout-t1.jsonl", row(1));
+    } }], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[1, 0, 0, 2]]);
+    expect(existsSync(home)).toBe(false);
+  });
+  it("uses os.homedir when the child environment has no home", async () => {
+    const home = testDir("fallback-home");
+    vi.spyOn(os, "homedir").mockReturnValue(home);
+    const { executor } = make([{ stdout: message("ok"), writeSession: () => write(join(home, ".codex"), "rollout-t1.jsonl", row(7)) }], {}, authWith({}));
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[7, 0, 0, 2]]);
+  });
+  it("excludes unsummed retry threads and replaces merged usage", async () => {
+    const home = testDir("retry-home");
+    const { executor } = make([
+      { stdout: [ev({ type: "thread.started", thread_id: "first" })], exitCode: 1, stderr: "503 service unavailable", writeSession: () => write(home, "rollout-a-first.jsonl", row(1, "a")) },
+      { stdout: message("ok"), writeSession: () => write(home, "rollout-b-t1.jsonl", row(2, "b")) },
+    ], {}, authWith({ CODEX_HOME: home }));
+    const result = await executor.invoke({ ...base, ...retry });
+    expect(result.attempts).toBe(2);
+    expect(result.telemetry?.requestUsage).toEqual([[2, 0, 0, 2]]);
+  });
+  it("reads a resumed thread once and deduplicates repeated responses", async () => {
+    const { executor, log } = make([
+      { stdout: [ev({ type: "thread.started", thread_id: "t1" }), ev({ type: "error", message: "unexpected status 401 Unauthorized: token expired" })], exitCode: 1,
+        writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", row(1, "a")) },
+      { stdout: message("ok"), writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", [row(1, "a"), row(1, "a"), row(2, "b")].join("\n")) },
+    ], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    const result = await executor.invoke(base);
+    expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(result.telemetry?.requestUsage).toEqual([[1, 0, 0, 2], [2, 0, 0, 2]]);
+  });
+  it.each(["first run", "resume with thread event", "resume without thread event"])("matches experiment totals (%s)", async shape => {
+    const resume = shape !== "first run";
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => [1000 * (i + 1) + 5, 100 * (i + 1), 0, 10 * (i + 1)]);
+    const file = (n: number) => rows(n).map(([input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens]) => ev({ type: "token_usage_record", payload: { usage: { input_tokens, cached_input_tokens, cache_write_input_tokens, output_tokens } } })).join("\n");
+    const stream = [...message("ok").slice(shape === "resume without thread event" ? 1 : 0, -1), ev({ type: "turn.completed", usage: { input_tokens: resume ? 36040 : 10020, cached_input_tokens: resume ? 3600 : 1000, cache_write_input_tokens: 0, output_tokens: resume ? 360 : 100 } })];
+    const { executor, log } = make([
+      ...(resume ? [{ stdout: [ev({ type: "thread.started", thread_id: "t1" }), ev({ type: "error", message: "unexpected status 401 Unauthorized: token expired" })], exitCode: 1, writeSession: (env: Record<string, string>) => write(env.CODEX_HOME, "rollout-t1.jsonl", file(4)) }] : []),
+      { stdout: stream, writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", file(resume ? 8 : 4)) },
+    ], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    const t = (await executor.invoke(base)).telemetry!;
+    expect(t.requestUsage).toEqual(rows(resume ? 8 : 4));
+    expect([0, 1, 2, 3].map(i => t.requestUsage!.reduce((sum, row) => sum + row[i], 0))).toEqual([t.tokensIn, t.cacheReadTokens, t.cacheCreationTokens, t.tokensOut]);
+    if (resume) {
+      expect(log[1].args.slice(0, 2)).toEqual(["exec", "resume"]);
+      expect(log[1].args).toContain("t1");
+    }
+  });
+  it("skips discovery for one unsummed attempt", async () => {
+    const home = testDir("unsummed-home");
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], exitCode: 1, writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], {}, authWith({ CODEX_HOME: home }));
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toBeNull();
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it.each([null, false, true, 1, "usage"])("preserves errors with primitive telemetry %s", async telemetry => {
+    const error = Object.assign(new Error("checkout failed"), { telemetry });
+    const { executor } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(error.telemetry).toBe(telemetry);
+  });
+  it.each([true, false])("replaces summed resumed thread totals and keeps its rows (thread event=%s)", async threadEvent => {
+    const { executor, log } = make([
+      { stdout: [...message("first"), ev({ type: "error", message: "unexpected status 401 Unauthorized: token expired" })], exitCode: 1 },
+      { stdout: [...message("ok").slice(threadEvent ? 0 : 1, -1), ev({ type: "turn.completed", usage: { input_tokens: 30, output_tokens: 10, cached_input_tokens: 4, cache_write_input_tokens: 2 } })], writeSession: env => write(env.CODEX_HOME, "rollout-t1.jsonl", ev({ type: "token_usage_record", payload: { usage: { input_tokens: 30, cached_input_tokens: 4, cache_write_input_tokens: 2, output_tokens: 10 } } })) },
+    ], { auth: { invoke: async (_id, run) => run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] }) } });
+    const t = (await executor.invoke(base)).telemetry!;
+    expect(log[1].args).toContain("resume");
+    expect(t).toMatchObject({ tokensIn: 30, tokensOut: 10, cacheReadTokens: 4, cacheCreationTokens: 2, requestUsage: [[30, 4, 2, 10]] });
+  });
+  it("leaves auth checkout errors without telemetry when no child was spawned", async () => {
+    const error = new ModelAuthClientError("checkpoint_uncertain", { profileId: "profile-1" });
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor, log } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(log).toHaveLength(0);
+    expect(error).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("leaves a spawn failure without telemetry or session reads", async () => {
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) }]);
+    const error = await executor.invoke(base).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("returns a result without telemetry unchanged and skips session reads", async () => {
+    const home = testDir("no-telemetry-home");
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ stdout: message("ok"), writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], {}, authWith({ CODEX_HOME: home }));
+    const result = { stdout: "ok", exitCode: 0, tokensUsed: 0 };
+    vi.spyOn(executor as unknown as { runInvocation: () => Promise<typeof result> }, "runInvocation").mockResolvedValue(result);
+    expect(await executor.invoke(base)).toBe(result);
+    expect(result).not.toHaveProperty("telemetry");
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("clears an unsummed pending thread before a retried spawn failure", async () => {
+    const home = testDir("pending-thread-home");
+    const telemetry = { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 };
+    let calls = 0;
+    const { executor, log } = make([
+      { stdout: [ev({ type: "thread.started", thread_id: "t1" })], stdinError: true,
+        writeSession: () => write(home, "rollout-t1.jsonl", row(3)) },
+      { error: Object.assign(new Error("spawn codex ENOENT"), { code: "ENOENT" }) },
+    ], { auth: { invoke: async (_id, run) => {
+      calls++;
+      try { return await run({ env: { CODEX_HOME: home, CODEX_API_KEY: SYNTHETIC_KEY }, strippedKeys: [] }); }
+      catch (error) {
+        throw Object.assign(error as Error, calls === 1 ? { code: "EAGAIN" } : { telemetry });
+      }
+    } } });
+    await expect(executor.invoke({ ...base, ...retry })).rejects.toMatchObject({ telemetry: { requestUsage: null } });
+    expect(log).toHaveLength(2);
+  });
+  it("retains a thread from an attempt that throws before returning", async () => {
+    const home = testDir("throwing-attempt-home");
+    const telemetry = { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 };
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], stdinError: true,
+      writeSession: () => write(home, "rollout-t1.jsonl", row(3)) }], { auth: { invoke: async (_id, run) => {
+      try { return await run({ env: { CODEX_HOME: home, CODEX_API_KEY: SYNTHETIC_KEY }, strippedKeys: [] }); }
+      catch (error) { throw Object.assign(error as Error, { telemetry }); }
+    } } });
+    await expect(executor.invoke(base)).rejects.toMatchObject({ code: "EPIPE", telemetry: { requestUsage: [[3, 0, 0, 2]] } });
+  });
+  it("enriches carried telemetry even when no child was spawned", async () => {
+    const telemetry = { outcome: "error" as const, numTurns: null, durationMs: null, costUsd: null, tokensIn: null, tokensOut: null };
+    const error = Object.assign(new Error("checkout failed"), { telemetry });
+    const { executor, log } = make([], { auth: { invoke: async () => { throw error; } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(log).toHaveLength(0);
+    expect(error.telemetry).toEqual({ ...telemetry, requestUsage: null });
+  });
+  it("enriches the original thrown error before temporary home cleanup", async () => {
+    const error = Object.assign(new Error("checkpoint failed"), { telemetry: { outcome: "error" as const, numTurns: 1, durationMs: null, costUsd: null, tokensIn: 3, tokensOut: 2 } });
+    let home = "";
+    const { executor } = make([{ stdout: message("ok"), writeSession: env => {
+      home = env.CODEX_HOME;
+      write(home, "rollout-t1.jsonl", row(3));
+    } }], { auth: { invoke: async (_id, run) => {
+      await run({ env: {}, codexProvider: "chatgpt-plan", strippedKeys: [] });
+      throw error;
+    } } });
+    await expect(executor.invoke(base)).rejects.toBe(error);
+    expect(error).toMatchObject({ telemetry: { requestUsage: [[3, 0, 0, 2]] } });
+    expect(existsSync(home)).toBe(false);
+  });
+  it("does not discover session files for a protocol driver", async () => {
+    const discover = vi.spyOn(fsPromises, "readdir");
+    const { executor } = make([{ hang: true, dieOn: ["SIGTERM"] }], { protocolDriver: { run: async () => ({
+      result: { stdout: "ok", exitCode: 0, tokensUsed: 0, telemetry: { outcome: "success", numTurns: 1, durationMs: null, costUsd: null, tokensIn: 8, tokensOut: 2, requestUsage: [[8, 0, 0, 2]] } },
+      sawUnsafe: false, stopReason: null, threadId: "t1",
+    }) } });
+    expect((await executor.invoke(base)).telemetry?.requestUsage).toEqual([[8, 0, 0, 2]]);
+    expect(discover).not.toHaveBeenCalled();
+  });
+  it("keeps a failed call's exit and failure when session discovery fails", async () => {
+    const home = testDir("missing-home");
+    const { executor } = make([{ stdout: [ev({ type: "thread.started", thread_id: "t1" })], exitCode: 1, stderr: "503 service unavailable" }], {}, authWith({ CODEX_HOME: home }));
+    const result = await executor.invoke(base);
+    expect(result.exitCode).toBe(1);
+    expect(result.failure?.category).toBe("transient");
+    expect(result.telemetry?.requestUsage).toBeNull();
+  });
+  it.each(["limit", "missing", "no-thread", "read-error"])("returns null without changing success on %s", async mode => {
+    const home = testDir("usage-home");
+    const { executor } = make([{ stdout: mode === "no-thread" ? message("done").slice(1) : message("done"), writeSession: () => {
+      if (mode === "missing") return;
+      if (mode === "read-error") { vi.spyOn(fsPromises, "readdir").mockRejectedValue(new Error("read failed")); mkdirSync(join(home, "sessions")); return; }
+      write(home, "rollout-a-t1.jsonl", row(1));
+      write(home, "rollout-b-t1.jsonl", row(2));
+    } }], { sessionUsageMaxBytes: mode === "limit" ? Buffer.byteLength(row(1)) + 1 : undefined }, authWith({ CODEX_HOME: home }));
+    const result = await executor.invoke(base);
+    expect(result.exitCode).toBe(0);
+    expect(result.telemetry?.requestUsage).toBeNull();
+  });
 });

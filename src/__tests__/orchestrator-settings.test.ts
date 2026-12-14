@@ -599,3 +599,24 @@ describe("sources document seed", () => {
     expect(warn).toHaveBeenCalledTimes(kind === "invalid" ? 1 : 0);
   });
 });
+
+describe("getRepoPromptFiles", () => {
+  it("defaults to use without a row", () => {
+    expect(settings.getRepoPromptFiles()).toBe("use");
+  });
+
+  it("returns ignore after an ignore apply", async () => {
+    const { applyCreationSettings } = await import("../creation-settings.js");
+    expect(applyCreationSettings({ repoPromptFiles: "ignore" })).toEqual({ repoPromptFiles: { status: "applied" } });
+    expect(settings.getRepoPromptFiles()).toBe("ignore");
+  });
+
+  it.each(["unknown", "use"])("returns use for stored %s", (value) => {
+    dedup.getDb().prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(settings.REPO_PROMPT_FILES_KEY, value);
+    expect(settings.getRepoPromptFiles()).toBe("use");
+  });
+
+  it("defaults to use on database errors", async () => {
+    expect((await settingsWithoutTable()).getRepoPromptFiles()).toBe("use");
+  });
+});

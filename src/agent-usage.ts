@@ -9,6 +9,7 @@ import {
   sanitizeInvocationRecords,
   sanitizePushedCommits,
   sanitizeOpenRouterGenerations,
+  sanitizeTimedOutInvocations,
   type OpenRouterGenerations,
   type InvocationRecordV1,
   type AttributionCostStatus,
@@ -340,7 +341,7 @@ function recordResultInvocations(
   snapshot: NonNullable<ReturnType<typeof loadStoredSnapshot>>,
   records: readonly InvocationRecordV1[],
   legacy: InvocationAttributionV1 | undefined,
-  opts: { timedOut: boolean; accepts: (row: NonNullable<ReturnType<typeof normalizeInvocation>>) => boolean },
+  opts: { timedOutInvocations?: string[]; timedOut: boolean; accepts: (row: NonNullable<ReturnType<typeof normalizeInvocation>>) => boolean },
 ): number {
   const accountFallbacks = loadStoredAccountFallbacks(dispatchId);
   const fallbackModels = loadStoredFallbackModels(dispatchId);
@@ -363,7 +364,10 @@ function recordResultInvocations(
     }, accountFallbacks, fallbackModels);
     // A row with no invocation id cannot be stored, so it counts as unstored; a repeat of a stored row does not.
     if (row && row.invocationId !== null && opts.accepts(row)) {
-      recordInvocationAttribution(dispatchId, row, { timedOut });
+      recordInvocationAttribution(dispatchId, row, {
+        timedOut,
+        ...(record?.details ? { details: record.details } : {}),
+      });
       if (attribution === legacy) promoteInvocationAttribution(dispatchId, row.invocationId);
     }
     else mismatched++;
@@ -372,9 +376,9 @@ function recordResultInvocations(
     const legacyRecord = legacy ? records.find((r) => r.attribution.invocationId === legacy.invocationId) : undefined;
     for (const record of records) {
       if (legacy && record.attribution.invocationId === legacy.invocationId) continue;
-      store(record.attribution, record, false);
+      store(record.attribution, record, opts.timedOutInvocations?.includes(record.attribution.invocationId) ?? false);
     }
-    if (legacy) store(legacy, legacyRecord, opts.timedOut);
+    if (legacy) store(legacy, legacyRecord, opts.timedOut || (opts.timedOutInvocations?.includes(legacy.invocationId) ?? false));
   })();
   return mismatched;
 }
@@ -383,6 +387,7 @@ function recordResultInvocations(
 /** Allowlisted JSON projection safe to journal; never includes runner credentials or failure text. */
 export interface RecordedUsage {
   openrouterGenerations?: OpenRouterGenerations[];
+  timedOutInvocations?: string[];
   records: InvocationRecordV1[];
   attribution: InvocationAttributionV1 | null;
   pushedCommits: string[] | null;
@@ -393,6 +398,7 @@ export interface RecordedUsage {
 export function toRecordedUsage(body: {
   attribution?: unknown; invocations?: unknown; invocationsDropped?: unknown;
   openrouterGenerations?: unknown;
+  timedOutInvocations?: unknown;
   pushedCommits?: unknown; failureCode?: unknown; failure?: unknown;
 }): RecordedUsage {
   const attribution = sanitizeAttribution(body.attribution);
@@ -403,9 +409,12 @@ export function toRecordedUsage(body: {
   if (body.pushedCommits !== undefined && pushedCommits === null) console.warn("[runner-callback] Dropped invalid pushed commit list");
   const generations = sanitizeOpenRouterGenerations(body.openrouterGenerations);
   if (generations.dropped > 0) console.warn(`[runner-callback] Dropped ${generations.dropped} invalid OpenRouter generation entry(s)`);
+  const timedOut = sanitizeTimedOutInvocations(body.timedOutInvocations);
+  if (timedOut.dropped > 0) console.warn(`[runner-callback] Dropped ${timedOut.dropped} invalid timed-out invocation id(s)`);
   const runnerDropped = typeof body.invocationsDropped === "number" && body.invocationsDropped > 0;
   return {
     records: valid, attribution, pushedCommits,
+    ...(timedOut.valid.length > 0 ? { timedOutInvocations: timedOut.valid } : {}),
     ...(generations.valid.length > 0 ? { openrouterGenerations: generations.valid } : {}),
     listWhole: Array.isArray(body.invocations) && dropped === 0 && !runnerDropped,
     timedOut: body.failureCode === "INVOCATION_TIMEOUT"
@@ -413,9 +422,9 @@ export function toRecordedUsage(body: {
   };
 }
 
-/** KG dispatches deliberately have no managed configuration. Keep reported calls without
+/** Eligible legacy dispatches have no stored configuration. Keep reported calls without
  * treating runner-supplied profile or snapshot identifiers as verified configuration. */
-function recordUnconfiguredKgUsage(dispatchId: string, usage: RecordedUsage): void {
+function recordUnconfiguredUsage(dispatchId: string, usage: RecordedUsage): void {
   const store = (claim: InvocationAttributionV1, record?: InvocationRecordV1, timedOut = false): void => {
     const u = claim.usage;
     recordInvocationAttribution(dispatchId, {
@@ -433,7 +442,10 @@ function recordUnconfiguredKgUsage(dispatchId: string, usage: RecordedUsage): vo
         cacheCreationTokens: record?.cacheCreationTokens ?? null,
       },
       attempts: record?.attempts ?? 1, attribution: "absent", mismatches: [],
-    }, { timedOut });
+    }, {
+      timedOut: timedOut || (usage.timedOutInvocations?.includes(claim.invocationId) ?? false),
+      ...(record?.details ? { details: record.details } : {}),
+    });
   };
   for (const record of usage.records) {
     if (record.attribution.invocationId !== usage.attribution?.invocationId) store(record.attribution, record);
@@ -470,10 +482,10 @@ function recordUsageInTransaction(dispatchId: string, usage: RecordedUsage): num
     const managed = getDb().prepare("SELECT 1 FROM review_fix_attempts WHERE dispatch_id = ?").get(dispatchId) !== undefined;
     const snapshot = loadStoredSnapshot(dispatchId);
     if (!snapshot && !managed
-      && getDb().prepare(`SELECT 1 FROM dispatch_log WHERE dispatch_id = ? AND phase = 'kg-refresh'
+      && getDb().prepare(`SELECT 1 FROM dispatch_log WHERE dispatch_id = ? AND phase IN ('implementation', 'gap-analysis', 'kg-refresh')
         AND NOT EXISTS (SELECT 1 FROM run_agent_config_snapshots WHERE dispatch_id = ?)`)
         .get(dispatchId, dispatchId)) {
-      recordUnconfiguredKgUsage(dispatchId, usage);
+      recordUnconfiguredUsage(dispatchId, usage);
       recordOpenRouterGenerations(dispatchId, usage);
       if (usage.listWhole) recordInvocationsComplete(dispatchId);
       return 0;
@@ -484,6 +496,7 @@ function recordUsageInTransaction(dispatchId: string, usage: RecordedUsage): num
     }
     mismatched = recordResultInvocations(dispatchId, snapshot, usage.records, usage.attribution ?? undefined, {
       timedOut: usage.timedOut,
+      timedOutInvocations: usage.timedOutInvocations,
       accepts: (row) => managed ? row.attribution === "verified" : row.attribution !== "rejected",
     });
     recordOpenRouterGenerations(dispatchId, usage);

@@ -126,8 +126,10 @@ export interface FeedbackLoopOutputs extends Record<string, unknown> {
   terminationReason: TerminationReason;
   passes: PassStat[];
   postMortem?: string;
-  /** Set only for terminationReason "provider_unavailable" — the classified failure the
-   *  runner callback reports through `postRunnerResult`/`formatFailureComment`. */
+  /** Set for a classified terminal failure the runner callback reports through
+   *  `postRunnerResult`/`formatFailureComment`: the stage-retry `provider_unavailable`
+   *  outcome, or an in-loop review that exhausted its turn cap
+   *  (`REVIEWER_TURNS_EXHAUSTED`, which also carries `reviewMaxTurns`). */
   failure?: FailureRecord;
   /** Sum of every superseded implement/review retry attempt's cost — never reflected in
    *  `passes`, which only carries the attempt that ultimately settled each stage. Mirrors
@@ -382,7 +384,8 @@ export async function runFeedbackLoop(
         const invocationFailure = outputs.invocationFailure as FailureRecord | undefined;
         // Exit-zero fatal results normally retain partial work for review. A capacity
         // switch must instead reach the same retry rail as a thrown invocation failure.
-        if (invocationFailure?.accountFallback || (invocationFailure && ACCOUNT_FALLBACK_CODES.has(invocationFailure.code)) || invocationFailure?.modelFallback || (invocationFailure?.code === "PROVIDER_OVERLOADED" && fallbackOrigins.implementation)) {
+        // A settled timeout needs work to retain; fail a clean run with its original code.
+        if ((invocationFailure?.code === "INVOCATION_TIMEOUT" && !effects.isRunDirty()) || invocationFailure?.accountFallback || (invocationFailure && ACCOUNT_FALLBACK_CODES.has(invocationFailure.code)) || invocationFailure?.modelFallback || (invocationFailure?.code === "PROVIDER_OVERLOADED" && fallbackOrigins.implementation)) {
           throw Object.assign(new Error(invocationFailure.message), { failure: invocationFailure, telemetry: outputs.telemetry });
         }
         implementSubStep.status = "passed";
@@ -452,6 +455,7 @@ export async function runFeedbackLoop(
             ...implementFailure,
             stage: "implement",
             code: isTransient ? "PROVIDER_UNAVAILABLE" : implementFailure.code,
+            ...(isTransient ? { causeCode: implementFailure.code } : {}),
             // Exhausted the account list or stage-retry budget: this record is terminal, matching the
             // convention push.ts's GIT_PUSH_RETRIES_EXHAUSTED states — an orchestrator
             // rail keying off `retryable` must not start a run again that already spent
@@ -603,6 +607,7 @@ export async function runFeedbackLoop(
           usage: sumUsage(implementTelemetry),
           verifyHook,
         });
+        if (pass.implementFailureCode === "INVOCATION_TIMEOUT") break;
         continue;
       }
     }
@@ -736,14 +741,20 @@ export async function runFeedbackLoop(
           terminationReason = "provider_unavailable";
           // Terminal: the stage-retry budget is spent (matches push.ts's
           // GIT_PUSH_RETRIES_EXHAUSTED convention) — never retryable.
-          failureForOutputs = { ...reviewFailure, stage: "review", code: "PROVIDER_UNAVAILABLE", retryable: false };
+          failureForOutputs = { ...reviewFailure, stage: "review", code: "PROVIDER_UNAVAILABLE", causeCode: reviewFailure.code, retryable: false };
           feedback = `Tried ${reviewStageAttempt} time(s). ${reviewFailure.message}`;
         } else {
           effects.warn(
             `[feedback-loop] Review step failed on iteration ${iteration}; stopping the loop — the pipeline will push the working tree as a draft PR: ${String(err)}`,
           );
-          // Preserve terminal usage-limit and checkout failures for the run's notice.
-          if (ACCOUNT_FALLBACK_CODES.has(reviewFailure.code) || reviewFailure.code.startsWith("MODEL_AUTH_")) {
+          // Preserve terminal usage-limit and checkout failures for the run's notice, and a
+          // turn-cap stop: its record carries the limit and evidence, and the ticket, autopsy
+          // and admin drawer all key their REVIEWER_TURNS_EXHAUSTED rendering on it.
+          if (
+            ACCOUNT_FALLBACK_CODES.has(reviewFailure.code) ||
+            reviewFailure.code.startsWith("MODEL_AUTH_") ||
+            reviewFailure.code === "REVIEWER_TURNS_EXHAUSTED"
+          ) {
             failureForOutputs = reviewFailure;
           }
           feedback = `Review step failed and was skipped: ${String(err)}`;
@@ -766,7 +777,7 @@ export async function runFeedbackLoop(
       }
     }
 
-    if (reviewStageFailed) break;
+    if (reviewStageFailed || pass.implementFailureCode === "INVOCATION_TIMEOUT") break;
   }
 
   // A run that ends on a failing hook reports the hook's output, not the last review's feedback.

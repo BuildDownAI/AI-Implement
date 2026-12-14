@@ -1,14 +1,15 @@
-import { loadStoredAbTest, loadStoredSnapshot } from "./agent-run-preparation.js";
-import { estimateCallCostUsd, type ModelPriceRates } from "./model-price-estimate.js";
-import { cut, toInvocation } from "./job-accounting.js";
+import { loadStoredAbTests, loadStoredSnapshot } from "./agent-run-preparation.js";
+import { estimateCallCost, type ModelPriceRates } from "./model-price-estimate.js";
+import { cut, toInvocation, toInvocationWithUsage, type ParsedInvocationUsage } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
+import type { AbTestStageName } from "./agent-config.js";
 
 // ---- Types ----
 
 export interface RunEntry {
-  abTest: { stage: string; row: "first" | "second"; reason?: string } | null;
+  abTests: Array<{ stage: string; row: "first" | "second"; reason?: string }>;
   invocations: Array<{ stage: string; provider: string; model: string }>;
   dispatchedAt: number;
   phase: string;
@@ -19,6 +20,13 @@ export interface RunEntry {
   terminationReason: string | null;
   costUsd: number | null;
   maxTurnsHits: number;
+  postPushReview: {
+    approved: boolean;
+    iterations: number;
+    fixPasses: number;
+    terminationReason: string | null;
+    findings: Record<string, number>;
+  } | null;
   /** The Restate workflow/object this run is keyed by, the lookup key for the Restate UI link `/ui/workflows/<service>/<key>`; null when not Restate-owned. */
   restate: { service: "KgRefresh" | "PlanningRun" | "ImplementationRun" | "ReviewFixAttempt"; key: string } | null;
 }
@@ -27,10 +35,31 @@ export interface IssueReportCard {
   issue: string;
   repo: string | null;
   runs: RunEntry[];
-  totals: { dispatches: number; passes: number; costUsd: number | null; estimatedCostUsd: number | null; unpricedCalls: number };
+  totals: {
+    dispatches: number;
+    passes: number;
+    costUsd: number | null;
+    estimatedCostUsd: number | null;
+    unpricedCalls: number;
+    /** List-price estimate of every call, reported or not; null when no call has one. */
+    listPriceCostUsd: number | null;
+    /** Calls with no price row or no token totals. */
+    listPriceMissingCalls: number;
+    /** Calls that may reach a price tier without per-request usage. */
+    tierUnknownCalls: number;
+  };
   approved: boolean;
   planned: boolean;
   merged: boolean;
+  merge: {
+    prNumber: number;
+    mergeCommitSha: string | null;
+    headSha: string | null;
+    additions: number | null;
+    deletions: number | null;
+    changedFiles: number | null;
+    size: "small" | "medium" | "large" | null;
+  } | null;
   escape: {
     commitsHuman: number;
     commitsBot: number;
@@ -73,6 +102,12 @@ export interface ModelAggregate {
   tokensOut: number | null;
   costUsd: number | null;
   estimatedCostUsd: number | null;
+  /** List-price estimate of every call, reported or not; null when no call has one. */
+  listPriceCostUsd: number | null;
+  /** Calls with no price row or no token totals. */
+  listPriceMissingCalls: number;
+  /** Calls that may reach a price tier without per-request usage. */
+  tierUnknownCalls: number;
   jobs: number;
   oneShotPct: number | null;
   approvedJobs: number | null;
@@ -82,17 +117,48 @@ export interface ModelAggregate {
   stoppedJobs: number | null;
 }
 
-export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "tokensIn" | "tokensOut"> {
+export interface AbTestKind extends Omit<CallTotals, "estimatedCostUsd"> {
+  kind: string | null;
+  jobs: number;
+  calls: number;
+  failedCalls: number;
+  timedOutCalls: number;
+  cacheReadTokens: number | null;
+  cacheCreationTokens: number | null;
+  requests: number | null;
+  durationMs: number | null;
+}
+
+export type AbTestSizeKey = "small" | "medium" | "large" | "unknown";
+
+export interface AbTestSize {
+  issues: number;
+  jobs: number;
+  approvedJobs: number | null;
+  approvedPct: number | null;
+  oneShotPct: number | null;
+  avgPasses: number | null;
+  costUsd: number | null;
+  listPriceCostUsd: number | null;
+  listPriceMissingCalls: number;
+  tierUnknownCalls: number;
+}
+
+export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
   issues: number;
   movedIssues: number;
+  cacheReadTokens: number | null;
+  cacheCreationTokens: number | null;
+  byKind: AbTestKind[];
+  bySize: Record<AbTestSizeKey, AbTestSize>;
   stageJobs: number;
   stageAvgDurationMs: number | null;
 }
 
 export interface FleetReport {
-  abTest: Array<{ projectKey: string; stage: "planning" | "implementation"; first: AbTestGroup; second: AbTestGroup }>;
+  abTest: Array<{ projectKey: string; stage: AbTestStageName; first: AbTestGroup; second: AbTestGroup }>;
   byRepo: RepoAggregate[];
   byModel: ModelAggregate[];
   oneShotPct: number | null;
@@ -318,6 +384,38 @@ function derivedStatsForJob(db: Db, jobId: number): DerivedRunStats {
   return { ...base, costUsd: addCost(addCost(base.costUsd, extraCostUsd(db, jobId)), generationCostUsd(db, jobId)) };
 }
 
+/** Project the stored aggregate step result without changing feedback-loop statistics. */
+function postPushReviewForJob(db: Db, jobId: number): RunEntry["postPushReview"] {
+  try {
+    const row = db.prepare(
+      "SELECT outputs_json FROM step_log WHERE job_id = ? AND step_id = 'post-push-review'",
+    ).get(jobId) as { outputs_json: string } | undefined;
+    if (!row) return null;
+    const outputs: unknown = JSON.parse(row.outputs_json);
+    if (outputs === null || typeof outputs !== "object" || Array.isArray(outputs)) return null;
+    const out = outputs as Record<string, unknown>;
+    if (typeof out.approved !== "boolean" || typeof out.iterations !== "number") return null;
+
+    const findings: Record<string, number> = Object.create(null);
+    if (Array.isArray(out.internalFindings)) {
+      for (const finding of out.internalFindings) {
+        if (finding !== null && typeof finding === "object" && typeof finding.severity === "string") {
+          findings[finding.severity] = (findings[finding.severity] ?? 0) + 1;
+        }
+      }
+    }
+    return {
+      approved: out.approved,
+      iterations: out.iterations,
+      fixPasses: typeof out.forcePushedRevisions === "number" ? out.forcePushedRevisions : 0,
+      terminationReason: typeof out.terminationReason === "string" ? out.terminationReason : null,
+      findings,
+    };
+  } catch {
+    return null; // Malformed JSON or step_log absent in an older deployment.
+  }
+}
+
 // ---- Restate lookup key ----
 
 /** Same rule as `isRestateOwnedJob` in index.ts (copied: this module must not import it). */
@@ -342,6 +440,21 @@ export function restateRefForJob(dispatchId: string | null, phase: string): RunE
   return { service: phase === "planning" ? "PlanningRun" : "ReviewFixAttempt", key: dispatchId };
 }
 
+// ---- Cost estimates ----
+
+/** Fixed size boundaries derived from 245 merged AII pull requests. */
+export function sizeClass(
+  additions: number | null,
+  deletions: number | null,
+  changedFiles: number | null,
+): "small" | "medium" | "large" | null {
+  if (additions === null || deletions === null || changedFiles === null) return null;
+  const lines = additions + deletions;
+  if (lines <= 90 && changedFiles <= 4) return "small";
+  if (lines > 260 || changedFiles > 8) return "large";
+  return "medium";
+}
+
 // ---- getIssueReportCard ----
 
 export function getIssueReportCard(identifier: string, prices: readonly ModelPriceRates[] = []): IssueReportCard | null {
@@ -360,6 +473,9 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
 
   let estimatedCostUsd: number | null = null;
   let unpricedCalls = 0;
+  let listPriceCostUsd: number | null = null;
+  let listPriceMissingCalls = 0;
+  let tierUnknownCalls = 0;
   const calls = db.prepare(`
     SELECT a.* FROM model_invocation_attribution a
     WHERE a.dispatch_id IN (
@@ -367,20 +483,21 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     ) ORDER BY a.rowid
   `).all(identifier) as Parameters<typeof toInvocation>[0][];
   for (const row of calls) {
-    const call = toInvocation(row);
+    const { invocation: call, requestUsage } = toInvocationWithUsage(row);
+    const estimate = estimateCallCost({ ...call, requestUsage }, prices);
+    if (estimate.costUsd !== null) listPriceCostUsd = (listPriceCostUsd ?? 0) + estimate.costUsd;
+    if (estimate.reason === "no-price" || estimate.reason === "no-tokens") listPriceMissingCalls++;
+    if (estimate.reason === "tier-unknown") tierUnknownCalls++;
     if (call.costStatus !== "unavailable") continue;
-    const estimate = estimateCallCostUsd(call, prices);
-    if (estimate === null) unpricedCalls++;
-    else estimatedCostUsd = (estimatedCostUsd ?? 0) + estimate;
+    if (estimate.costUsd === null) unpricedCalls++;
+    else estimatedCostUsd = (estimatedCostUsd ?? 0) + estimate.costUsd;
   }
 
   const repo = dispatches.find((d) => d.repo != null)?.repo ?? null;
 
   const runs: RunEntry[] = dispatches.map((d) => ({
-    abTest: (() => {
-      const stored = d.dispatch_id ? loadStoredAbTest(d.dispatch_id) : undefined;
-      return stored ? { stage: stored.stage, row: stored.row, ...(stored.reason === undefined ? {} : { reason: stored.reason }) } : null;
-    })(),
+    abTests: (d.dispatch_id ? loadStoredAbTests(d.dispatch_id) : [])
+      .map(({ stage, row, reason }) => ({ stage, row, ...(reason === undefined ? {} : { reason }) })),
     invocations: calls.filter(call => call.dispatch_id === d.dispatch_id)
       .map(({ stage, provider, model }) => ({ stage, provider, model })),
     dispatchedAt: d.dispatched_at,
@@ -388,6 +505,7 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     status: d.status,
     conclusion: d.conclusion,
     ...derivedStatsForJob(db, d.id),
+    postPushReview: postPushReviewForJob(db, d.id),
     restate: restateRefForJob(d.dispatch_id, d.phase),
   }));
 
@@ -406,15 +524,46 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     .get(identifier);
   const merged = mergedRow !== undefined;
 
+  // Merge metadata includes unmeasured captures, independently of escape eligibility.
+  let merge: IssueReportCard["merge"] = null;
+  const issueId = dispatches[0]?.issue_id ?? null;
+  if (issueId) {
+    try {
+      const row = db.prepare(`
+        SELECT pr_number, merge_commit_sha, head_sha, additions, deletions, changed_files
+        FROM pr_merge_capture WHERE issue_id = ? ORDER BY merged_at DESC LIMIT 1
+      `).get(issueId) as {
+        pr_number: number;
+        merge_commit_sha: string | null;
+        head_sha: string | null;
+        additions: number | null;
+        deletions: number | null;
+        changed_files: number | null;
+      } | undefined;
+      if (row) {
+        merge = {
+          prNumber: row.pr_number,
+          mergeCommitSha: row.merge_commit_sha,
+          headSha: row.head_sha,
+          additions: row.additions,
+          deletions: row.deletions,
+          changedFiles: row.changed_files,
+          size: sizeClass(row.additions, row.deletions, row.changed_files),
+        };
+      }
+    } catch { /* pr_merge_capture is lazily initialised and may be absent. */ }
+  }
+
   // pr_merge_capture is lazily initialised; return null escape if table absent
   let escape: IssueReportCard["escape"] = null;
-  const issueId = dispatches[0]?.issue_id ?? null;
   if (issueId) {
     try {
       const captureRow = db
         .prepare(
           `SELECT commits_human, commits_bot, findings_json, review_escape
-           FROM pr_merge_capture WHERE issue_id = ? LIMIT 1`,
+           FROM pr_merge_capture
+           WHERE issue_id = ? AND capture_rule >= 2 AND approval_ts IS NOT NULL
+           LIMIT 1`,
         )
         .get(issueId) as {
         commits_human: number;
@@ -477,10 +626,14 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
     issue: identifier,
     repo,
     runs,
-    totals: { dispatches: dispatches.length, passes: totalPasses, costUsd: totalCostUsd, estimatedCostUsd, unpricedCalls },
+    totals: {
+      dispatches: dispatches.length, passes: totalPasses, costUsd: totalCostUsd, estimatedCostUsd, unpricedCalls,
+      listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls,
+    },
     approved,
     planned,
     merged,
+    merge,
     escape,
     gapfillRounds,
     reviewFixRounds,
@@ -669,13 +822,18 @@ function implementationMetrics(db: Db, jobs: FleetDispatchRow[]) {
   return result;
 }
 
-type CallTotals = Pick<ModelAggregate, "tokensIn" | "tokensOut" | "costUsd" | "estimatedCostUsd">;
-function addCallTotals(totals: CallTotals, row: Parameters<typeof toInvocation>[0], prices: readonly ModelPriceRates[]) {
-  const call = toInvocation(row);
+type CallTotals = Pick<ModelAggregate, "tokensIn" | "tokensOut" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls">;
+function addCallTotals(totals: CallTotals, parsed: ParsedInvocationUsage, prices: readonly ModelPriceRates[]) {
+  const call = parsed.invocation;
   totals.tokensIn = addCost(totals.tokensIn, call.tokensIn);
   totals.tokensOut = addCost(totals.tokensOut, call.tokensOut);
+  // Every call, reported or not, contributes to the list-price estimate and its counters.
+  const estimate = estimateCallCost({ ...call, requestUsage: parsed.requestUsage }, prices);
+  if (estimate.costUsd !== null) totals.listPriceCostUsd = addCost(totals.listPriceCostUsd, estimate.costUsd);
+  if (estimate.reason === "no-price" || estimate.reason === "no-tokens") totals.listPriceMissingCalls++;
+  if (estimate.reason === "tier-unknown") totals.tierUnknownCalls++;
   if (call.costStatus === "reported") totals.costUsd = addCost(totals.costUsd, call.costUsd);
-  else totals.estimatedCostUsd = addCost(totals.estimatedCostUsd, estimateCallCostUsd(call, prices));
+  else totals.estimatedCostUsd = addCost(totals.estimatedCostUsd, estimate.costUsd);
 }
 
 // ---- getFleetReport ----
@@ -704,6 +862,31 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       AND d.dispatched_at >= ? AND d.repo IS NOT NULL AND d.repo NOT LIKE 'test-org/%'
       AND (? IS NULL OR d.repo = ?)) ORDER BY a.rowid
   `).all(since, repoFilter, repoFilter) as Parameters<typeof toInvocation>[0][];
+
+  // Size per issue from its own newest merge capture. pr_merge_capture is lazily
+  // initialised, so an absent table leaves every issue with no size (`unknown`).
+  const issueSizes = new Map<string, "small" | "medium" | "large" | null>();
+  try {
+    const captureRows = db
+      .prepare(
+        `SELECT issue_id, additions, deletions, changed_files
+         FROM pr_merge_capture
+         WHERE issue_id IS NOT NULL
+         ORDER BY merged_at ASC`,
+      )
+      .all() as Array<{
+        issue_id: string;
+        additions: number | null;
+        deletions: number | null;
+        changed_files: number | null;
+      }>;
+    // Ascending merged_at means a later row overwrites an earlier one, so the
+    // newest capture is the value kept regardless of insertion order.
+    for (const row of captureRows) {
+      issueSizes.set(row.issue_id, sizeClass(row.additions, row.deletions, row.changed_files));
+    }
+  } catch { /* pr_merge_capture is lazily initialised and may be absent. */ }
+
   const groups = new Map<string, { entry: ModelAggregate; dispatchIds: Set<string> }>();
   const modelGroup = (selection: Pick<ModelAggregate, "stage" | "agent" | "provider" | "model">) => {
     selection = {
@@ -716,7 +899,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       group = { dispatchIds: new Set(), entry: {
         stage: selection.stage, agent: selection.agent, provider: selection.provider, model: selection.model,
         calls: 0, failedCalls: 0, timedOutCalls: 0, tokensIn: null, tokensOut: null,
-        costUsd: null, estimatedCostUsd: null, jobs: 0, oneShotPct: null, approvedJobs: null, approvedPct: null,
+        costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
+        jobs: 0, oneShotPct: null, approvedJobs: null, approvedPct: null,
         avgPasses: null, avgDurationMs: null, stoppedJobs: null,
       } };
       groups.set(key, group);
@@ -730,7 +914,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     a.calls++;
     if (row.status === "failed") a.failedCalls++;
     if (row.status === "timed_out") a.timedOutCalls++;
-    addCallTotals(a, row, prices);
+    addCallTotals(a, toInvocationWithUsage(row), prices);
   }
   // A frozen implementation selection can attribute a stopped job before its first call.
   // Any real call remains authoritative, even when it belongs to another stage.
@@ -752,7 +936,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     return entry;
   });
 
-  const projects = new Map<string, { projectKey: string; stage: "planning" | "implementation"; rows: Record<"first" | "second", Array<{
+  const projects = new Map<string, { projectKey: string; stage: AbTestStageName; rows: Record<"first" | "second", Array<{
     job: FleetDispatchRow; issueId: string; chosen: number; reason?: string; selection: { provider: string; model: string } | null;
   }>> }>();
   const callsByDispatch = new Map<string, typeof calls>();
@@ -763,20 +947,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   }
   for (const job of dispatches) {
     if (!job.dispatch_id) continue;
-    const stored = loadStoredAbTest(job.dispatch_id);
-    if (!stored) continue;
-    const key = JSON.stringify([stored.projectKey, stored.stage]);
-    let project = projects.get(key);
-    if (!project) { project = { projectKey: stored.projectKey, stage: stored.stage, rows: { first: [], second: [] } }; projects.set(key, project); }
-    const selection = loadStoredSnapshot(job.dispatch_id)?.stages[stored.stage] ?? null;
-    project.rows[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
+    for (const stored of loadStoredAbTests(job.dispatch_id)) {
+      const key = JSON.stringify([stored.projectKey, stored.stage]);
+      let project = projects.get(key);
+      if (!project) { project = { projectKey: stored.projectKey, stage: stored.stage, rows: { first: [], second: [] } }; projects.set(key, project); }
+      const selection = loadStoredSnapshot(job.dispatch_id)?.stages[stored.stage] ?? null;
+      project.rows[stored.row].push({ job, issueId: stored.issueId, chosen: stored.chosen, reason: stored.reason, selection });
+    }
   }
   // Review-fix dispatches use synthetic issue IDs. Their admission scope retains
   // the PR identity even after completion, so resolve it through the tracker link.
   const issueIdForJob = (job: FleetDispatchRow): string => {
     if (!job.dispatch_id) return job.issue_id;
-    const stored = loadStoredAbTest(job.dispatch_id);
-    if (stored) return stored.issueId;
+    // Every record of one run carries the same issue id.
+    const stored = loadStoredAbTests(job.dispatch_id);
+    if (stored.length > 0) return stored[0]!.issueId;
     const scope = readAdmission(job.dispatch_id)?.scope;
     return (scope?.kind === "pr"
       ? findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId
@@ -811,25 +996,105 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       // project, dispatched no earlier than the issue's first plan for this entry,
       // and never a row that failed before it started.
       const planStarts = planStartsByProject.get(projectKey);
-      const jobs = stage === "implementation" ? stageJobs : dispatches.filter(job => {
+      const jobs = stage === "planning" ? dispatches.filter(job => {
         if (job.phase === "planning" || job.status === "dispatch-failed") return false;
         if (storedProjectKey(job) !== projectKey) return false;
         const issueId = issueIdForJob(job);
         const start = planStarts?.get(issueId);
         return start !== undefined && eligibleRows.some(row => row.issueId === issueId && row.job.repo === job.repo) &&
           job.dispatched_at >= start;
-      });
+      }) : stageJobs;
+      // Size parts split the group's own eligible issues, result jobs and stage
+      // calls, so their issues, jobs and costs reconcile with the group's.
+      const sizeKey = (issueId: string): AbTestSizeKey => issueSizes.get(issueId) ?? "unknown";
+      const issueByJob = new Map<FleetDispatchRow, string>();
+      for (const row of eligibleRows) issueByJob.set(row.job, row.issueId);
+      const issueOfJob = (job: FleetDispatchRow): string =>
+        stage === "planning" ? issueIdForJob(job) : issueByJob.get(job) ?? job.issue_id;
+      const sizeKeys: AbTestSizeKey[] = ["small", "medium", "large", "unknown"];
+      const sizeBuckets = Object.fromEntries(sizeKeys.map(key => [key, {
+        issues: 0, jobs: [] as FleetDispatchRow[], stageJobs: [] as FleetDispatchRow[],
+      }])) as Record<AbTestSizeKey, { issues: number; jobs: FleetDispatchRow[]; stageJobs: FleetDispatchRow[] }>;
+      for (const issueId of new Set(eligibleRows.map(row => row.issueId)))
+        sizeBuckets[sizeKey(issueId)].issues++;
+      for (const row of eligibleRows) sizeBuckets[sizeKey(row.issueId)].stageJobs.push(row.job);
+      for (const job of jobs) sizeBuckets[sizeKey(issueOfJob(job))].jobs.push(job);
+      const bySize = Object.fromEntries(sizeKeys.map(key => {
+        const bucket = sizeBuckets[key];
+        const metrics = implementationMetrics(db, bucket.jobs);
+        const partTotals: CallTotals = {
+          costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+          tierUnknownCalls: 0, tokensIn: null, tokensOut: null,
+        };
+        const partIds = new Set(bucket.stageJobs.map(job => job.dispatch_id));
+        for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, toInvocationWithUsage(row), prices);
+        return [key, {
+          issues: bucket.issues,
+          jobs: metrics.jobs,
+          approvedJobs: metrics.approvedJobs,
+          approvedPct: metrics.approvedPct,
+          oneShotPct: metrics.oneShotPct,
+          avgPasses: metrics.avgPasses,
+          costUsd: partTotals.costUsd,
+          listPriceCostUsd: partTotals.listPriceCostUsd,
+          listPriceMissingCalls: partTotals.listPriceMissingCalls,
+          tierUnknownCalls: partTotals.tierUnknownCalls,
+        }];
+      })) as Record<AbTestSizeKey, AbTestSize>;
       const completed = stageJobs.filter(job => job.completed_at !== null);
-      const totals: CallTotals = { costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
+      const totals: CallTotals = {
+        costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
+        tokensIn: null, tokensOut: null,
+      };
       const ids = new Set(stageJobs.map(job => job.dispatch_id));
-      for (const id of ids) for (const call of stageCalls(id!)) addCallTotals(totals, call, prices);
+      const kinds = new Map<string | null, { entry: AbTestKind & Pick<CallTotals, "estimatedCostUsd">; ids: Set<string> }>();
+      for (const id of ids) for (const row of stageCalls(id!)) {
+        const parsed = toInvocationWithUsage(row);
+        const call = parsed.invocation;
+        const kind = call.kind;
+        let bucket = kinds.get(kind);
+        if (!bucket) {
+          bucket = { ids: new Set(), entry: {
+            kind, jobs: 0, calls: 0, failedCalls: 0, timedOutCalls: 0,
+            tokensIn: null, tokensOut: null, cacheReadTokens: null, cacheCreationTokens: null,
+            costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null,
+            listPriceMissingCalls: 0, tierUnknownCalls: 0, requests: null, durationMs: null,
+          } };
+          kinds.set(kind, bucket);
+        }
+        bucket.ids.add(row.dispatch_id);
+        const entry = bucket.entry;
+        entry.calls++;
+        if (row.status === "failed") entry.failedCalls++;
+        if (row.status === "timed_out") entry.timedOutCalls++;
+        addCallTotals(entry, parsed, prices);
+        entry.cacheReadTokens = addCost(entry.cacheReadTokens, call.cacheReadTokens);
+        entry.cacheCreationTokens = addCost(entry.cacheCreationTokens, call.cacheCreationTokens);
+        entry.durationMs = addCost(entry.durationMs, call.durationMs);
+        entry.requests = addCost(entry.requests, call.requests);
+      }
+      const sortedKinds = [...kinds.values()].sort((a, b) =>
+        a.entry.kind === null ? (b.entry.kind === null ? 0 : 1) :
+          b.entry.kind === null ? -1 : a.entry.kind < b.entry.kind ? -1 : a.entry.kind > b.entry.kind ? 1 : 0);
+      const caches = { cacheReadTokens: null as number | null, cacheCreationTokens: null as number | null };
+      const byKind = sortedKinds.map(({ entry, ids }) => {
+        entry.jobs = ids.size;
+        for (const field of ["tokensIn", "tokensOut", "costUsd", "listPriceCostUsd", "estimatedCostUsd"] as const)
+          totals[field] = addCost(totals[field], entry[field]);
+        totals.listPriceMissingCalls += entry.listPriceMissingCalls;
+        totals.tierUnknownCalls += entry.tierUnknownCalls;
+        for (const field of ["cacheReadTokens", "cacheCreationTokens"] as const)
+          caches[field] = addCost(caches[field], entry[field]);
+        const { estimatedCostUsd: _, ...result } = entry;
+        return result;
+      });
       const labels = (field: "provider" | "model") => {
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
       return { provider: labels("provider"), model: labels("model"),
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
-        ...implementationMetrics(db, jobs), ...totals, stageJobs: stageJobs.length,
+        ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,
         stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
     };
     return { projectKey, stage, first: aggregate(project.first, 0), second: aggregate(project.second, 1) };
@@ -1030,6 +1295,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         `SELECT COUNT(*) as total, SUM(review_escape) as escaped
          FROM pr_merge_capture pmc
          WHERE pmc.repo IS NOT NULL AND pmc.repo NOT LIKE 'test-org/%'
+           AND pmc.capture_rule >= 2 AND pmc.approval_ts IS NOT NULL
            AND (? IS NULL OR pmc.repo = ?)
            AND EXISTS (
              SELECT 1 FROM dispatch_log dl

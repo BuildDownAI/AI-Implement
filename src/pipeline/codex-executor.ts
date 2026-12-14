@@ -1,16 +1,18 @@
+import fsPromises, { open, lstat } from "node:fs/promises";
+import { parseCodexSessionUsage } from "./codex-session-usage.js";
 import { spawn } from "node:child_process";
 import { checkFullAccessAdmission, CodexFullAccessRefusedError, type FullAccessAdmissionReport } from "./full-access-admission.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import type { InvokeParams, LLMExecutor, LLMResult, RunTelemetry } from "./types.js";
 import { CodexStreamParser, redactSecrets } from "./codex-stream.js";
 import type { CodexProtocolDriver, CodexTransportResult } from "./codex-planning-adapter.js";
-import { classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
+import { modelSettingsNotApplied, classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { computeBackoffMs } from "./retry-backoff.js";
+import { MAX_BAD_REQUEST_RESUMES, BAD_REQUEST_RESUME_PROMPT, computeBackoffMs } from "./retry-backoff.js";
 import { suspendOriginWriteCredential } from "./executor.js";
 import { CHATGPT_PLAN_ACCESS_TOKEN_ENV, type ModelAuthClient, type ModelInvocation } from "../model-auth-client.js";
 import { withMeterNoProxy } from "./openrouter-meter.js";
@@ -22,12 +24,12 @@ export const CODEX_PROVIDER = "openai";
 export const CHATGPT_PLAN_PROVIDER = "chatgpt_plan";
 
 /** The seven `-c key=value` pairs that select the ChatGPT plan provider, as flat argv. */
-export const chatgptPlanProviderArgs = (): string[] => {
+export const chatgptPlanProviderArgs = (baseUrl?: string): string[] => {
   const t = `model_providers.${CHATGPT_PLAN_PROVIDER}`;
   return [
     `model_provider="${CHATGPT_PLAN_PROVIDER}"`,
     `${t}.name="ChatGPT plan"`,
-    `${t}.base_url="https://api.openai.com/v1"`,
+    `${t}.base_url=${JSON.stringify(baseUrl ?? "https://api.openai.com/v1")}`,
     `${t}.env_key=${JSON.stringify(CHATGPT_PLAN_ACCESS_TOKEN_ENV)}`,
     `${t}.wire_api="responses"`,
     `${t}.requires_openai_auth=false`,
@@ -243,6 +245,8 @@ export class CodexPlanningPolicyUnprovenError extends Error {
 export interface CodexExecutorOptions {
   /** Parent folder for the trusted view folder; defaults to `tmpdir()`. Lets tests isolate their views. */
   viewParentDir?: string;
+  /** Aggregate session-file read budget for one exec invocation (default 64 MiB). */
+  sessionUsageMaxBytes?: number;
   /** Overrides the trusted catalog search paths; defaults to the runner paths above. Tests isolate its cases. */
   codexModelCatalogPaths?: string[];
   /** Auth client whose `invoke` supplies the isolated, selected environment and checkpoints afterward. */
@@ -353,19 +357,26 @@ interface AppServerView {
 type StopReason = "timeout" | "cancel" | "stdin";
 
 interface Attempt {
+  /** Deadline expired before this attempt spawned a child. */
+  notSpawned?: boolean;
   result: LLMResult;
   sawUnsafe: boolean;
   stop: StopReason | null;
   /** ChatGPT plan only: the provider answered 401, so the access token expired. */
   tokenExpired?: boolean;
-  /** Thread id Codex reported, needed to resume after a token expiry. */
+  /** Thread id Codex reported, needed to resume the same session. */
   threadId?: string | null;
 }
 
 /** Per-invocation state shared by every attempt: the sessions directory that lets `resume` find its thread. */
 interface InvocationState {
   sessionsDir: string | null;
+  codexHome?: string;
+  threadIds: Set<string>;
+  pendingThreadId?: string;
   resumeThreadId: string | null;
+  resumePrompt?: string;
+  provider?: CodexProviderKind;
 }
 
 type SpawnFailure = Error & { codexSpawnFailure: true; sawUnsafe: boolean };
@@ -534,13 +545,68 @@ export class CodexExecutor implements LLMExecutor {
     const startedAt = this.now();
     // `invocationTimeoutMs` bounds the whole invocation (every attempt and backoff), not each spawn.
     const deadlineAt = params.invocationTimeoutMs != null ? startedAt + params.invocationTimeoutMs : null;
-    const state: InvocationState = { sessionsDir: null, resumeThreadId: null };
+    const state: InvocationState = { sessionsDir: null, resumeThreadId: null, threadIds: new Set() };
     try {
-      return await this.runInvocation(params, startedAt, deadlineAt, state);
+      const result = await this.runInvocation(params, startedAt, deadlineAt, state);
+      if (!this.options.protocolDriver && result.telemetry) {
+        result.telemetry.requestUsage = await this.readSessionUsage(state);
+      }
+      return result;
+    } catch (error) {
+      if (!this.options.protocolDriver && error instanceof Error) {
+        const target = error as Error & { telemetry?: RunTelemetry };
+        // Preserve pre-execution failures without telemetry so accounting retains its error outcome.
+        if (target.telemetry !== null && typeof target.telemetry === "object") {
+          if (state.pendingThreadId && typeof target.telemetry.tokensIn === "number" && typeof target.telemetry.tokensOut === "number") state.threadIds.add(state.pendingThreadId);
+          target.telemetry.requestUsage = await this.readSessionUsage(state);
+        }
+      }
+      throw error;
     } finally {
       // The sessions directory lives exactly as long as the invocation, success or failure —
       // except while a child may still be alive: its CODEX_HOME must not be removed under it.
       if (state.sessionsDir && !this.held) removeView(state.sessionsDir);
+    }
+  }
+
+  /** Session discovery and bounded reads are best effort and never affect execution. */
+  private async readSessionUsage(state: InvocationState): Promise<RunTelemetry["requestUsage"]> {
+    if (!state.codexHome || !state.threadIds.size) return null;
+    try {
+      const files: string[] = [];
+      const visit = async (dir: string): Promise<void> => {
+        if (!(await lstat(dir)).isDirectory()) return;
+        for (const entry of await fsPromises.readdir(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name);
+          if (entry.isDirectory()) await visit(path);
+          else if (entry.isFile() && [...state.threadIds].some(id => entry.name.endsWith(`-${id}.jsonl`))) files.push(path);
+        }
+      };
+      await visit(join(state.codexHome, "sessions"));
+      let remaining = this.options.sessionUsageMaxBytes ?? 64 * 1024 * 1024;
+      if (!Number.isSafeInteger(remaining) || remaining < 0) return null;
+      const texts: string[] = [];
+      for (const path of files.sort()) {
+        const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        try {
+          if ((await file.stat()).size > remaining) return null;
+          const chunks: Buffer[] = [];
+          for (;;) {
+            const buffer = Buffer.alloc(Math.min(64 * 1024, remaining + 1));
+            const { bytesRead } = await file.read(buffer);
+            if (!bytesRead) break;
+            remaining -= bytesRead;
+            if (remaining < 0) return null;
+            chunks.push(buffer.subarray(0, bytesRead));
+          }
+          texts.push(Buffer.concat(chunks).toString("utf8"));
+        } finally {
+          await file.close();
+        }
+      }
+      return parseCodexSessionUsage(texts);
+    } catch {
+      return null;
     }
   }
 
@@ -556,7 +622,10 @@ export class CodexExecutor implements LLMExecutor {
     let attempt = 1;
     let totalSleptMs = 0;
     let carried: RunTelemetry | undefined;
+    const threadUsage = new Map<string, RunTelemetry>();
     let resumes = 0;
+    let badRequestResumes = 0;
+    let badRequestFailure: FailureRecord | undefined;
     for (;;) {
         let outcome: Attempt;
         // Recheck at loop entry before EVERY spawn: a backoff, scheduler delay or earlier attempt may have
@@ -569,6 +638,7 @@ export class CodexExecutor implements LLMExecutor {
           } catch (err) {
             if (isSpawnFailure(err)) {
               const failure = classifySpawnError(err, { stage, attempt });
+              if (badRequestFailure) throw Object.assign(err, { failure: badRequestFailure, telemetry: carried });
               const decision = this.retryDecision(params, failure, attempt, err.sawUnsafe, totalSleptMs);
               if (!decision.retry) throw Object.assign(err, { failure });
               totalSleptMs += await this.boundedSleep(decision.backoffMs, deadlineAt);
@@ -579,17 +649,22 @@ export class CodexExecutor implements LLMExecutor {
           }
         }
 
-        const merged = this.mergeTelemetry(carried, outcome.result.telemetry, startedAt);
+        const latest = outcome.result.telemetry;
+        const threadId = outcome.threadId ?? (!this.options.protocolDriver ? state.resumeThreadId : null);
+        const summed = latest && typeof latest.tokensIn === "number" && typeof latest.tokensOut === "number";
+        const previousThread = !this.options.protocolDriver && threadId && state.resumeThreadId === threadId && summed ? threadUsage.get(threadId) : undefined;
+        const merged = this.mergeTelemetry(carried, latest, startedAt, previousThread);
+        if (!this.options.protocolDriver && threadId && summed) threadUsage.set(threadId, latest);
         carried = merged;
         const settled: LLMResult = {
           ...outcome.result,
           telemetry: merged,
           tokensUsed: merged ? (merged.tokensIn ?? 0) + (merged.tokensOut ?? 0) : outcome.result.tokensUsed,
-          attempts: attempt + resumes,
+          attempts: attempt + resumes + badRequestResumes - (outcome.notSpawned ? 1 : 0),
         };
 
         if (outcome.stop === "timeout") {
-          return { ...settled, failure: this.stopFailure("timeout", settled, stage, attempt, startedAt) };
+          return { ...settled, failure: badRequestResumes ? badRequestFailure! : this.stopFailure("timeout", settled, stage, attempt, startedAt) };
         }
         if (outcome.stop === "cancel") {
           return { ...settled, failure: this.stopFailure("cancel", settled, stage, attempt, startedAt) };
@@ -612,6 +687,7 @@ export class CodexExecutor implements LLMExecutor {
             }
             resumes++;
             state.resumeThreadId = threadId;
+            state.resumePrompt = RESUME_PROMPT;
             console.log(`[codex] token expired; resumed thread (${resumes}/${MAX_TOKEN_RESUMES})`);
             continue;
           }
@@ -619,6 +695,19 @@ export class CodexExecutor implements LLMExecutor {
           retryAs = { ...failure, category: "transient" };
           failure = { ...failure, category: "auth", code: "AUTHENTICATION_REQUIRED", retryable: false };
         }
+        if (params.agentStage === "implementation" && failure.code === "PROVIDER_BAD_REQUEST") {
+          badRequestFailure = failure;
+          const threadId = outcome.threadId ?? state.resumeThreadId;
+          if (state.provider === "chatgpt-plan" && threadId && badRequestResumes < MAX_BAD_REQUEST_RESUMES && (deadlineAt === null || this.now() < deadlineAt)) {
+            badRequestResumes++;
+            state.resumeThreadId = threadId;
+            state.resumePrompt = BAD_REQUEST_RESUME_PROMPT;
+            console.log(`[codex] provider 400; resumed thread (${badRequestResumes}/${MAX_BAD_REQUEST_RESUMES})`);
+            continue;
+          }
+          return { ...settled, failure };
+        }
+        if (badRequestResumes) return { ...settled, failure: { ...failure, category: "transient", code: "PROVIDER_BAD_REQUEST", retryable: true } };
         const decision = this.retryDecision(params, retryAs, attempt, outcome.sawUnsafe, totalSleptMs);
         if (!decision.retry) return { ...settled, failure };
         state.resumeThreadId = null;
@@ -680,17 +769,24 @@ export class CodexExecutor implements LLMExecutor {
     return { retry: true, backoffMs };
   }
 
-  private mergeTelemetry(prev: RunTelemetry | undefined, latest: RunTelemetry | undefined, startedAt: number): RunTelemetry | undefined {
+  private mergeTelemetry(prev: RunTelemetry | undefined, latest: RunTelemetry | undefined, startedAt: number, previousThread?: RunTelemetry): RunTelemetry | undefined {
     if (!latest) return prev;
     const durationMs = this.now() - startedAt;
     if (!prev) return { ...latest, durationMs };
+    const tokens = (key: "tokensIn" | "tokensOut" | "cacheReadTokens" | "cacheCreationTokens") => {
+      const prior = prev[key];
+      const replaced = previousThread?.[key];
+      return sumNullable(prior == null ? prior : prior - (replaced ?? 0), latest[key]);
+    };
     return {
       ...latest,
-      tokensIn: sumNullable(prev.tokensIn, latest.tokensIn),
-      tokensOut: sumNullable(prev.tokensOut, latest.tokensOut),
+      requestUsage: [prev, latest].some(t => t.requestUsage == null && (t.tokensIn != null || t.tokensOut != null))
+        ? null : [prev, latest].flatMap(t => t.tokensIn != null || t.tokensOut != null ? (t.requestUsage ?? []) : []),
+      tokensIn: tokens("tokensIn"),
+      tokensOut: tokens("tokensOut"),
       costUsd: sumNullable(prev.costUsd, latest.costUsd),
-      cacheReadTokens: sumNullable(prev.cacheReadTokens, latest.cacheReadTokens),
-      cacheCreationTokens: sumNullable(prev.cacheCreationTokens, latest.cacheCreationTokens),
+      cacheReadTokens: tokens("cacheReadTokens"),
+      cacheCreationTokens: tokens("cacheCreationTokens"),
       durationMs,
     };
   }
@@ -768,7 +864,7 @@ export class CodexExecutor implements LLMExecutor {
       "--ignore-rules",
       "--model",
       params.model,
-      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs() : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
+      ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs(meterBaseUrl) : meterBaseUrl ? openaiApiKeyProviderArgs(meterBaseUrl) : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
       ...(provider === "openrouter" ? codexModelCatalogArgs(params.model, this.options.codexModelCatalogPaths ?? DEFAULT_CODEX_MODEL_CATALOG_PATHS) : []),
       ...shellEnvPolicyArgs(),
       ...(baseUrl && provider === undefined ? ["-c", `openai_base_url=${JSON.stringify(baseUrl)}`] : []),
@@ -794,9 +890,9 @@ export class CodexExecutor implements LLMExecutor {
       ...(provider === "openrouter"
         ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl)
         : provider === "chatgpt-plan"
-          ? chatgptPlanProviderArgs()
+          ? chatgptPlanProviderArgs(meterBaseUrl)
           : apiKey
-            ? openaiApiKeyProviderArgs(baseUrl)
+            ? openaiApiKeyProviderArgs(meterBaseUrl ?? baseUrl)
             : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
       ...(modelCatalogPath ? ["-c", `model_catalog_json=${JSON.stringify(modelCatalogPath)}`] : []),
       "-c",
@@ -882,7 +978,7 @@ export class CodexExecutor implements LLMExecutor {
               "",
               `[model_providers.${CHATGPT_PLAN_PROVIDER}]`,
               'name = "ChatGPT plan"',
-              'base_url = "https://api.openai.com/v1"',
+              `base_url = ${JSON.stringify(meterBaseUrl ?? "https://api.openai.com/v1")}`,
               `env_key = ${JSON.stringify(CHATGPT_PLAN_ACCESS_TOKEN_ENV)}`,
               'wire_api = "responses"',
               "requires_openai_auth = false",
@@ -910,7 +1006,7 @@ export class CodexExecutor implements LLMExecutor {
               "",
               `[model_providers.${OPENAI_API_KEY_PROVIDER}]`,
               'name = "OpenAI API key"',
-              `base_url = ${JSON.stringify(baseUrl ?? OPENAI_DEFAULT_BASE_URL)}`,
+              `base_url = ${JSON.stringify(meterBaseUrl ?? baseUrl ?? OPENAI_DEFAULT_BASE_URL)}`,
               `env_key = ${JSON.stringify(OPENAI_API_KEY_ENV)}`,
               'wire_api = "responses"',
               "requires_openai_auth = false",
@@ -947,6 +1043,11 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   private async runChild(params: InvokeParams, selectedEnv: Record<string, string>, deadlineAt: number | null, state: InvocationState, provider: CodexProviderKind): Promise<Attempt> {
+    state.pendingThreadId = undefined;
+    if (params.openrouterBaseUrl && provider !== "openrouter" && selectedEnv.OPENAI_BASE_URL) {
+      throw modelSettingsNotApplied(params.stage ?? "unknown", "model settings cannot be applied: a selected OPENAI_BASE_URL is not supported");
+    }
+    state.provider = provider;
     let env = selectedEnv;
     let view: AppServerView | null = null;
     let restoreOrigin: (() => void) | null = null;
@@ -962,7 +1063,7 @@ export class CodexExecutor implements LLMExecutor {
     // The selected provider's URL: the meter's base URL when one is active, otherwise the fixed endpoint.
     const meterBaseUrl = params.openrouterBaseUrl;
     if (meterBaseUrl) env = withMeterNoProxy(env);
-    if (resumeThreadId) params = { ...params, prompt: RESUME_PROMPT };
+    if (resumeThreadId) params = { ...params, prompt: state.resumePrompt ?? RESUME_PROMPT };
     let schemaDir: string | null = null;
     try {
       let schemaPath: string | null = null;
@@ -980,14 +1081,25 @@ export class CodexExecutor implements LLMExecutor {
         // The plan token arrives as an env var, so there is no selected home: the executor owns one, and
         // `exec resume` finds the thread's session files in it for the whole invocation.
         state.sessionsDir ??= mkdtempSync(join(tmpdir(), "codex-sessions-"));
-        env = { ...selectedEnv, CODEX_HOME: state.sessionsDir };
+        env = { ...env, CODEX_HOME: state.sessionsDir };
       }
       const args = this.options.protocolDriver
         ? this.buildAppServerArgs(params, provider, apiKey, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), view?.modelCatalogPath, meterBaseUrl)
         : this.buildArgs(params, schemaPath, validateSelectedOpenAIBaseUrl(selectedEnv.OPENAI_BASE_URL), provider, resumeThreadId, meterBaseUrl);
       // Auth acquisition and view setup may have consumed the budget: never spawn with an expired timeout.
       if (deadlineAt !== null && this.now() >= deadlineAt) return expiredAttempt();
-      const attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId);
+      state.codexHome = env.CODEX_HOME || join(env.HOME || os.homedir(), ".codex");
+      let discoveredThread: string | undefined;
+      let attempt: Attempt;
+      try {
+        attempt = await this.spawnAndWait(params, args, env, view ?? undefined, selectedEnv.CODEX_HOME, deadlineAt, provider, resumeThreadId, id => { discoveredThread = id; });
+      } catch (error) {
+        // Auth checkpoint errors may attach telemetry after this callback unwinds.
+        state.pendingThreadId = discoveredThread ?? (!this.options.protocolDriver ? resumeThreadId ?? undefined : undefined);
+        throw error;
+      }
+      const threadId = attempt.threadId ?? (!this.options.protocolDriver ? resumeThreadId : null);
+      if (threadId && typeof attempt.result.telemetry?.tokensIn === "number" && typeof attempt.result.telemetry?.tokensOut === "number") state.threadIds.add(threadId);
       // spawnAndWait throws rather than returning while a child may live; the explicit guard keeps that invariant local.
       return attempt;
     } finally {
@@ -1016,6 +1128,7 @@ export class CodexExecutor implements LLMExecutor {
     deadlineAt: number | null = null,
     provider?: CodexProviderKind,
     resumeThreadId?: string | null,
+    onThreadId?: (id: string) => void,
   ): Promise<Attempt> {
     const termWaitMs = this.options.termWaitMs ?? DEFAULT_TERM_WAIT_MS;
     const killWaitMs = this.options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
@@ -1066,7 +1179,10 @@ export class CodexExecutor implements LLMExecutor {
       wake();
     };
 
-    if (!driver) proc.stdout.on("data", (d: Buffer) => parser.push(d.toString()));
+    if (!driver) proc.stdout.on("data", (d: Buffer) => {
+      parser.push(d.toString());
+      if (parser.threadId) onThreadId?.(parser.threadId);
+    });
     proc.stderr.on("data", (d: Buffer) => {
       parser.pushStderr(d.toString());
       if (driver && stderrText.length < 64_000) stderrText += d.toString().slice(0, 64_000 - stderrText.length);
@@ -1210,6 +1326,7 @@ export class CodexExecutor implements LLMExecutor {
       sawUnsafe = parser.sawUnsafeActivity;
       tokenExpired = parser.tokenExpired;
       threadId = parser.threadId;
+      if (threadId) onThreadId?.(threadId);
       if (st.spawnError && typeof proc.pid !== "number") {
         throw spawnFailure(st.spawnError, sawUnsafe);
       }
@@ -1231,13 +1348,14 @@ export class CodexExecutor implements LLMExecutor {
     const stop = st.reason === "timeout" || st.reason === "cancel" ? st.reason : null;
     // Only a ChatGPT plan token can be renewed; with an API key a 401 fails as it always has.
     const expired = provider === "chatgpt-plan" && tokenExpired;
-    return { result: clean, sawUnsafe, stop, ...(expired ? { tokenExpired: true, threadId } : {}) };
+    return { result: clean, sawUnsafe, stop, threadId, ...(expired ? { tokenExpired: true } : {}) };
   }
 }
 
 /** A stop-by-timeout attempt for a budget that expired before any child was spawned. */
 function expiredAttempt(): Attempt {
   return {
+    notSpawned: true,
     result: {
       stdout: "",
       stderr: "",

@@ -385,6 +385,7 @@ export function createProductionReviewFixWorker(
         // Recheck the frozen result: configuration may change while asynchronous preparation runs.
         assertExecutionPolicyCapability(managedCredentials, capabilities, `${mapping.owner}/${mapping.repo}/${mapping.workflowFile}@${mapping.defaultBranch}`);
         return { snapshot: decision.snapshot, fallbackModels: decision.fallbackModels,
+          modelSettings: decision.modelSettings,
           accountFallbacks: decision.accountFallbacks, credentials: managedCredentials,
           settle: (outcome) => { settleLaunch(decision, outcome, runtime); } };
       } catch {

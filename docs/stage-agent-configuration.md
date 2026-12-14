@@ -21,8 +21,8 @@ On Models & providers, the Orchestrator stage defaults card edits this list with
 - Projects do not store a list. A project that overrides `accountProfileId` runs with its project account first, followed by the defaults in order without repeating that profile. Blank default models inherit the first default model, not the project model. Defaults that would move from a subscription to paid API use are omitted. A project that overrides other fields keeps the default's fallbacks.
 - `invocationTimeoutMs` is a stage field, merged field by field. A project `fallbackModel` takes precedence over the default. If a project overrides `provider` or `accountProfileId` without setting its own `fallbackModel`, the stage has no fallback model, even when the override equals the default value. Otherwise, the default `fallbackModel` is inherited, including for model-only overrides. The effective `fallbackModel` must differ from the stage model.
 
-The implementation and planning stages can also store `fallbackAccountProfileId`,
-paired with `fallbackModel`. It is refused in orchestrator defaults and on review.
+The implementation, planning and review stages can also store `fallbackAccountProfileId`,
+paired with `fallbackModel`. It is refused in orchestrator defaults.
 A save is refused when the account is set without a project `fallbackModel`, when it
 equals entry 1's account, or when its profile is unknown, disabled, incompatible or
 unsupported by the backend. `null` clears it. When set, entry 2 is that account with
@@ -49,64 +49,88 @@ The Projects Agents tab has no mode control. It shows the project mode and names
 
 For the manual live procedure on TEST, see the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md), parameterized by the stage under test.
 
-Project settings may store an optional boolean `abTest` on `implementation` and
-`planning` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null),
-`review`, and orchestrator defaults reject this field. A project may have only one
-stage under test: a save that leaves `abTest` true on both is refused, naming the
-stage already under test. Turning one off and the other on in the same save is
-accepted, so the operator can move the test atomically.
+Project settings may store an optional boolean `abTest` on `implementation`,
+`planning` and `review` (`AB_TEST_STAGE_NAMES`). Absent means false. Other types (including null)
+and orchestrator defaults reject this field. A project may have `abTest`
+true on any of the three stages at once. Review is assigned in the same dispatch as implementation, and asked for
+by implementation when review has `abTest: true`.
 
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
-legacy projects. Checking one stage disables the other's checkbox and names the stage
-under test until it is turned off.
+legacy projects. Each stage's checkbox is set on its own.
 The admin-only `set_project_stage` tool can also set `abTest`.
-Managed runs participate when the stored project toggle is true, the dispatch runs that
-stage, a tracker issue is found, no issue model override is set for that stage, and the
-runtime provides the ModelAbTest ingress client. A planning dispatch participates only
-when planning is under test; an implementation or review-fix dispatch participates only
-when implementation is under test. Every other dispatch gets no row and stores no A/B
-record.
+Managed dispatch asks ModelAbTest for the row of each stage the admission runs:
+
+| Admission kind | Stages it asks for |
+| -- | -- |
+| `planning` | planning |
+| `implementation` | implementation, review |
+| `gap-fill` | implementation, review |
+| `kg-refresh` | none |
+
+A dispatch participates for each listed stage that has `abTest: true`, when a tracker issue is found,
+no issue model override is set for that stage, and the runtime provides the
+ModelAbTest ingress client. Every other dispatch gets no row and stores no A/B
+record. A run whose review process makes no in-loop review call still stores its review record; the
+outcome measure counts it, and it has no review usage.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
-ModelAbTest alone assigns the row for the project and issue. If the object does not
-answer, preparation holds with `preparation_failed`; it never guesses a row.
-An issue that started before the toggle was on gets its row at its next run.
-Preparation receives the assigned row, its stage and the tracker issue id. The stage is
+ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
+every stage currently under test: each row is one bit of the issue's mix, taken at the
+stage's position among the stages under test in `AB_TEST_STAGE_NAMES` order. A single
+stage under test therefore reads the lowest bit and alternates every issue; two stages
+under test use two bits and the counter cycles all four mixes. The counter never resets,
+so which row comes first depends on where it stands.
+The assigned rows are stored per issue and stage and reused on every later call, so
+toggling another stage does not move an issue that already has a row. A stage enabled
+after the issue started gets its row at its first run and keeps it from then on. A mix
+stored before rows were persisted is frozen at the fixed-bit rows the earlier code gave
+it (implementation bit 0, planning bit 1, review bit 2), so deployment changes no stored
+assignment. If the object does not answer, preparation holds with `preparation_failed`;
+it never guesses a row. An issue that started before the toggle was on gets its row at
+its next run.
+Preparation receives `abTests`, one assigned row, stage and tracker issue id per stage, with
+duplicate stages rejected. Issue model overrides drop only the matching stage’s record. The stage is
 a value on both the request and the stored record, so the same code serves planning and
-implementation. A record written before the stage became a value is read as
-`implementation`.
-Row `first` uses ordinary resolution. Row `second` starts the stage under test at entry 2,
-with blank models inherited from entry 1 before selection; entry 1 is excluded from
-selection and fallbacks, and a project account override is not mandatory for this row.
-With a project fallback account, that named entry and its fallback model are row 2.
-The other stages resolve as they do with no test. A planning run on row 2 keeps its
-planning tool list and read-only policy; the row changes only its account and model.
-The second row is usable only when the chosen entry for the stage under test is entry 2
-(stored chosen index 1). If resolution selects any other entry, fails, chooses the same
-provider and model as entry 1
-(including an inherited blank model), or its credential is
-not ready, preparation uses ordinary resolution and keeps the assigned row `second` with
-reason `no-second-row`. This is a moved run in group `second`, never a refusal.
-The same fallback applies when the chosen row-2 account fails the runner capability check
-(`checkSelection`): for example an OpenRouter account on a GitHub Actions project whose
-synced workflow lacks the `openrouter-accounts-v1` marker. The check runs on the fresh
-snapshot before it is stored, so the run prepares on row 1 and records `no-second-row`;
-the rejected account is not retained as a row-1 fallback. A stored snapshot is never
-rechecked or rewritten. A row 1 that fails the capability check remains a configuration
-error. Operational database failures still fail preparation.
+implementation. A record written before the stage became a value is read as `implementation`. Row
+`first` uses ordinary resolution. Row `second` starts the stage under test at entry 2, with blank
+models inherited from entry 1 before selection; entry 1 is excluded from selection and fallbacks,
+and a project account override is not mandatory for this row. With a project fallback account, that
+named entry and its fallback model are row 2. Each stage uses its own requested row; stages with no
+row resolve normally. Named fallback accounts remain active for implementation, project stages with
+`abTest: true`, and stages explicitly named in the row map, including row `first`. A planning run on
+row 2 keeps its planning tool list and read-only policy; the row changes only its account and model.
+The second row is usable only when the chosen entry for the stage under test is entry 2 (stored
+chosen index 1). If resolution selects any other entry, fails, chooses the same provider and model
+as entry 1 (including an inherited blank model), or its credential is not ready, or the account
+requires a reservation, preparation uses ordinary resolution for that stage only and keeps the
+assigned row `second` with reason `no-second-row`. This is a moved run in group `second`, never a
+refusal. The same fallback applies when the chosen row-2 account fails the runner capability check
+(`checkSelection`): for example an OpenRouter account on a GitHub Actions project whose synced
+workflow lacks the `openrouter-accounts-v1` marker. The check runs on the fresh snapshot before it
+is stored. Because the check cannot identify a stage, every still-usable row-2 stage moves to row 1
+and each record gets `no-second-row`; each rejected account is removed from its own stage’s row-1
+fallbacks. Other stages keep their rows. A stored snapshot is never rechecked or rewritten. A row 1
+that fails the capability check remains a configuration error. Operational database failures still
+fail preparation.
 
-The immutable `resolved_config_json` stores `abTest: { stage, row, issueId }`, always
-retaining the row from ModelAbTest, plus `reason: "no-second-row"`
-when ordinary resolution is used instead. Retries reuse that record;
-`loadStoredAbTest` reads it with the stage, project key and stored selection for that stage
-`chosen` index (defaulting to 0 without a stored selection). A run is moved if that
-index differs from its row (0 for first, 1 for second), or a call for the stage under test
-differs from its stored model or provider. Fleet comparisons exclude every run of
-a moved issue from that row’s figures. Planning comparisons use linked implementation
-and review-fix jobs for outcomes, while usage and stage duration come from planning
-runs. Without an explicit row there is no new key. Managed dispatch omits A/B assignment for an issue-model override on the stage
-under test.
+The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
+neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
+retaining the row from ModelAbTest, plus `reason: "no-second-row"` when ordinary resolution is used
+instead. A run's rows are read from `abTests`, a list of such records, when present; records written
+before that key was a list carry a single `abTest` object, which readers treat as a one-record list.
+An explicit empty `abTests` list does not fall back to it. A record with no valid stage is
+`implementation`, and one with an unknown row or no issue id is dropped on its own. Retries reuse
+the stored records; `loadStoredAbTests` reads them
+with the stage, project key and stored selection for that stage's `chosen` index
+(defaulting to 0 without a stored selection). A run is moved if that index differs
+from its row (0 for first, 1 for second), or a call for the stage under test differs
+from its stored model or provider. Fleet comparisons exclude every run of a moved
+issue from that row’s figures, and a run with more than one record contributes once per
+record under its stage. Planning comparisons use linked implementation and review-fix
+jobs for outcomes, while usage and stage duration come from planning runs. Without an
+explicit row there is no new key. Managed dispatch omits A/B assignment for an
+issue-model override on the stage under test.
 Historical `preferOpenModel` metadata is discarded on read and omitted on the next save.
 
 Before rolling back this feature, remove the `abTest` key entirely from every
@@ -164,6 +188,132 @@ and removing the park.
 
 OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Both harnesses route their requests through this invocation's loopback meter (see below): Claude Code receives the meter origin as `ANTHROPIC_BASE_URL`, and Codex receives its `openrouter` provider base URL, using the selected key.
 
+### Model settings
+
+The per-model settings are a map from the exact model id a run sends to one entry:
+`{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
+adds to a model request, and `contextTokens` is the Claude Code context size (see
+[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
+Read it with `get_model_settings({ backend })` and save one model with
+`set_model_settings({ backend, model, entry })`. The Models & providers page has
+a Model settings card with a runner selector, a read-only map, and controls to
+save or remove one model. At launch, the run config carries the selected
+backend’s map to the runner, and the runner
+applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
+own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
+warning.
+
+The runner adds only the `body` keys a request does not already have; a key the request sets is
+left as it is. Claude Code already sends `output_config`, so a saved
+`body.output_config` has no effect: the meter’s `spliceAddedKeys` only adds missing keys.
+Use `env` to configure Claude Code before it builds the request.
+
+`env` is an optional plain object of variable names to string values. Names must start
+with `CLAUDE_CODE_`, must not occur in `MODEL_CREDENTIAL_KEYS` or `MODEL_SESSION_KEYS`
+(`src/pipeline/process-env.ts`), and must not start with `CLAUDE_CODE_USE_`.
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` and `CLAUDE_CODE_DISABLE_CLAUDE_MDS` are also refused
+because the runner owns them. The selected model’s env applies on every Claude stage
+and provider; runner-set values win. Codex ignores `env`. Defaults contain no env
+or effort setting. Deploy both the orchestrator and runner image before saving env.
+
+It never logs the settings or a request body. The rules are fail-closed: a call
+does not go out when a saved `body` cannot be applied.
+
+| Entry for the model | Agent and provider | Result |
+|---|---|---|
+| None, or no `body`, `contextTokens`, or `env` | any | Today's behaviour, with no context size override |
+| `contextTokens` | `claude`, any provider | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the value as a string |
+| `env` | `claude`, any provider | Added to the selected child environment before runner overrides |
+| `env` | `codex` | Ignored |
+| `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
+| `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
+| `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
+| `body` with one key or more | direct Anthropic or OpenAI | The same proxy adds missing keys, using the routes below |
+| `body` with one key or more | `bedrock` | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |
+
+A direct call uses the proxy only when its model has saved body parameters (an empty
+`body` behaves like no body). Without those parameters, its route is unchanged.
+
+| Agent | Account auth mode | Upstream origin | How the call reaches the proxy |
+|---|---|---|---|
+| `claude` | `anthropic-api-key` | `https://api.anthropic.com` | `ANTHROPIC_BASE_URL` = proxy origin, with loopback `NO_PROXY` and `no_proxy` entries |
+| `claude` | `claude-subscription` | `https://api.anthropic.com` | The same |
+| `codex` | `openai-api-key` | `https://api.openai.com` | Provider `base_url` = proxy origin + `/v1` |
+| `codex` | `codex-subscription` | `https://api.openai.com` | Provider `base_url` = proxy origin + `/v1` |
+| `claude` | `bedrock` | none | No call; `MODEL_SETTINGS_NOT_APPLIED`: `model settings cannot be applied: provider bedrock is not supported` |
+
+Direct proxies have no OpenRouter sticky-routing session header. They preserve the
+executor's reported cost and record no OpenRouter generations. If the proxy cannot
+start, the call fails with `MODEL_SETTINGS_NOT_APPLIED` and
+`model settings cannot be applied: the proxy did not start`. A selected
+`OPENAI_BASE_URL` together with a direct Codex proxy is refused before spawn with
+`model settings cannot be applied: a selected OPENAI_BASE_URL is not supported`.
+Both Codex providers set `supports_websockets=false`, keeping requests on HTTP.
+
+Claude Code already sends `metadata`, `thinking`, `max_tokens` and `stream`;
+saved values for these keys have no effect because request keys win. The proxy
+forwards sign-in tokens and API keys unchanged in headers and never logs or stores them.
+Before saving body parameters for a ChatGPT plan model, complete the
+[direct-provider live test](../integration-tests/recipes/model-settings-direct-providers-live-test.md)
+on TEST after deploy. Remove that provider's saved body parameters if the proof fails.
+
+The meter also refuses a request whose body cannot take the saved settings (for example a body
+that is not JSON) with status 400 `invalid_request_error`; that call does not go out and the run
+fails with `MODEL_SETTINGS_NOT_APPLIED`, a non-retryable `config` failure, so no account
+switch follows. A refusal fails the whole invocation even if a later request succeeds.
+Recovery-required errors take precedence so a possibly live child or an uncertain credential
+checkpoint keeps its profile held for recovery.
+
+The first saved setting is for `moonshotai/kimi-k3.1-pro`, which keeps its requests on the
+`relace/fp4`, `wafer/us` and `fireworks/spot` providers, cheapest first, with no fallback:
+
+```json
+{
+  "body": { "provider": { "only": ["relace/fp4", "wafer/us", "fireworks/spot"], "sort": "price", "allow_fallbacks": false } },
+  "contextTokens": 1000000
+}
+```
+
+#### Saving the map safely
+
+Each backend has a separate map shared by every project that launches on that
+backend. The exclusive save updates only the named model: an object replaces its
+entry, and `entry: null` removes it (an absent key is a no-op). Other entries are
+preserved, including entries saved since the caller's last read. A first save
+starts from the three built-in default entries. The full resulting map is
+validated before storage; an invalid entry leaves stored state unchanged.
+Old state under `ModelSettings/orchestrator` is neither read nor copied.
+See [ModelSettings](restate.md#modelsettings) for validation and error details.
+
+Rules for each save, by a person or by an agent:
+
+1. Choose the backend the run will use. Read its map with
+   `get_model_settings({ backend })` to inspect the current entry.
+2. Save only your model with `set_model_settings({ backend, model, entry })`. `entry` may also be JSON text that parses to an object or null; invalid JSON or any other parsed type is refused with 400 without saving.
+   Do not send the old `settings` argument or a whole map. Saves to different
+   models preserve each other; concurrent saves to the same model still replace
+   that model's entry, with no revision check or history.
+3. Read the backend's map back after the save and compare. To remove a test
+   entry, use `set_model_settings({ backend, model, entry: null })`.
+4. Do not save a test parameter for a model id that a real project uses on
+   that backend. Use a model id that only the test project uses. If no such
+   model id exists, the operator decides first, and the test runs only while
+   no other project can dispatch on that backend. Backend isolation does not
+   isolate projects sharing that backend (the cross-project fault in AII-2317).
+5. A run takes its backend's map when it is dispatched. To state that a change
+   touched no run, list the runs dispatched on that backend while the entry
+   was saved. The list of jobs in flight before and after is not sufficient.
+
+Known limit: a body parameter for a model that runs on a ChatGPT plan account
+makes the call fail (TEST-57, 2026-12-12: `CODEX_RECOVERY_REQUIRED`; the same
+model and account with no saved parameter passed). The cause is not known. No
+model on such an account needs a body parameter today, so the repeat of that
+test is not planned. Save no body parameter for such a model. When one is
+needed, run the live test recipe first, with a model id that no real project
+uses; the planning failure text then names the cause (`settings.<value>`,
+AII-2379). The Claude subscription path with a saved body parameter has the
+same status: no live proof on an orchestrator.
+
 ### OpenRouter metering and cost
 
 Each stage executor invocation that selects a stage with provider `openrouter` starts one
@@ -210,31 +360,47 @@ unchanged.
 
 If the meter cannot start, the executor logs one fixed warning, points Codex at
 `https://openrouter.ai/api/v1` (and leaves Claude's fixed endpoint in place),
-and reports cost `unavailable`. A metering fault never stops a run. The meter
-closes after success, error, timeout and cancel; a child that outlives the meter
-fails to connect rather than blocking the runner.
+and reports cost `unavailable`. A metering fault never stops a run **except for
+a model with a saved `body` entry**: that body has nowhere else to go, so the
+call does not go out and the invoke fails with `MODEL_SETTINGS_NOT_APPLIED`
+(see [Model settings](#model-settings)). The meter closes after success, error,
+timeout and cancel; a child that outlives the meter fails to connect rather
+than blocking the runner.
 
 ### Claude Code context size for OpenRouter
 
 Claude Code assumes a context window of **200,000 tokens** for a model it does
 not know. OpenRouter serves models with larger windows, so a large issue makes
-Claude Code shorten its history sooner than it needs to. For the models in the
-executor's map, the Claude branch of `createStageExecutor`
-(`src/pipeline/stage-executor.ts`) sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in the
-child environment to the model's real size:
+Claude Code shorten its history sooner than it needs to. The size comes from
+`contextTokens` in the model settings for the exact model id of the call; the
+Claude branch of `createStageExecutor` (`src/pipeline/stage-executor.ts`) sets
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` in the child environment to that value. The
+override follows the model id on **any** provider, not only `openrouter`. A
+model with no entry keeps Claude Code's own assumption, and Codex ignores the
+value because it takes its context size from its model catalog.
 
-| OpenRouter model | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` |
+Local runs, the dev harness and older envelopes that omit `modelSettings` use the
+default map below. The run config carries the selected runner’s map. A runner
+with no save uses the default map. The first save starts from that default map,
+so the three default entries stay until an operator removes them one at a time.
+
+The default map holds the three models the runner has always sized:
+
+| Model | `contextTokens` |
 |---|---|
 | `deepseek/deepseek-v4.1-flash-1017` | `1000000` |
+| `moonshotai/kimi-k3.1-pro` | `1000000` |
+| `z-ai/glm-5.4` | `1000000` |
 
-The map is `OPENROUTER_CONTEXT_WINDOWS` in that file. The override applies only
-when the selected provider is `openrouter` **and** the selected model is in the
-map; every other provider and model keeps Claude Code's own assumption. It is
-set independently of the meter, so a failed meter start (the run then reaches
-OpenRouter directly) still gets the larger window. The model name itself is
-never changed — no `[1m]` suffix — because the name is the key for attribution,
-prices and the A/B test. Only the context size is overridden; the effort level,
-auto-compact window, output limit and time limit are unchanged.
+To add a model, add one entry on the Models & providers page keyed by the exact
+model id the run sends, with the size the model's publisher lists. A save changes
+one model and keeps all other entries, including the three default entries unless
+an operator removes them. The value is set independently of the meter, so a failed meter start
+(the run then reaches OpenRouter directly) still gets the larger window. The
+model name itself is never changed — no `[1m]` suffix — because the name is the
+key for attribution, prices and the A/B test. Only the context size is
+overridden; the effort level, auto-compact window, output limit and time limit
+are unchanged.
 
 The inherited-environment allowlist in `buildModelInvocationEnv`
 (`src/model-auth-client.ts`) does not carry `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, so
@@ -250,13 +416,49 @@ against a loopback server that records each request:
 | As before | 200000 | `effort` `high`, adaptive thinking, `max_tokens` 32000 |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000` | 1000000 | The same |
 
-To add a model, add one entry to `OPENROUTER_CONTEXT_WINDOWS` keyed by the exact
-OpenRouter name the run sends, with the size the model's publisher lists. Repeat
+To add a model to the saved settings, add one `contextTokens` entry keyed by the
+exact model id the run sends, with the size the model's publisher lists. Repeat
 the loopback check against the pinned Claude Code version to confirm the value
 appears in the result event, and never set a value above the model's real size:
-OpenRouter refuses a request that exceeds it. OpenRouter lists 1,048,576 tokens
-for `deepseek/deepseek-v4.1-flash-1017`; the map uses the round `1000000`, which
-the proof above verified.
+OpenRouter refuses a request that exceeds it. OpenRouter's model list
+(`https://openrouter.ai/api/v1/models`, read 2026-12-10) gives a context length
+of 1,048,576 tokens for `deepseek/deepseek-v4.1-flash-1017`,
+`moonshotai/kimi-k3.1-pro` and `z-ai/glm-5.4`; the default map uses the round
+`1000000` for each. The loopback result event reports the value the child environment set,
+not the model's own size, so the single proof of `1000000` above covers every
+model mapped to that value. The rounded `1000000` stays below each model's
+listed 1,048,576, so OpenRouter never receives a request above the real window.
+
+### Claude Code review calls skip `CLAUDE.md`
+
+Claude Code loads the repository's `CLAUDE.md` into every request, along with the
+managed and user memory files. On this repository that file is about 49 KB, roughly
+18.6K input tokens — 45% of a small review's first request. A review needs the diff and
+its instructions, not the project guide, so the Claude branch of `createStageExecutor`
+(`src/pipeline/stage-executor.ts`) sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the child
+environment when the validated `agentStage` is `review`. That variable makes the
+managed, user and project memory loaders return an empty list on the pinned Claude Code
+**2.1.293** (`Dockerfile.session`).
+
+It is set per invocation, for every provider of the Claude agent (`anthropic`,
+`bedrock`, `openrouter`), and independently of the meter: an OpenRouter review keeps its
+meter origin, loopback proxy bypass and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` override as
+well. A planning or implementation call — including one after a review on the same
+cached executor — does not get it and still loads `CLAUDE.md`. The `claude` command's
+arguments are unchanged; `--bare` is not used, because it changes the sign-in rules and
+sets `CLAUDE_CODE_SIMPLE`. Codex reads `AGENTS.md` rather than `CLAUDE.md`, so no Codex
+environment changes.
+
+Proven on 2026-12-11 with the pinned 2.1.293 CLI, prompt caching disabled, and two
+otherwise identical sessions in a directory holding this repository's `CLAUDE.md`:
+
+| Environment | Provider-reported input tokens | First request body |
+|---|---|---|
+| As before | 41159 | 112892 bytes, contains `CLAUDE.md` |
+| `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` | 22552 | 63878 bytes, no `CLAUDE.md` |
+
+The operator accepted the resulting loss of the review rules in `CLAUDE.md` (AII-2358):
+a count of stored review findings found none that depended on a rule only in that file.
 
 ### Codex sticky routing for OpenRouter
 
@@ -418,3 +620,11 @@ not prove compaction behavior or performance. Other published fields are not
 individually isolated by this proof. The operator should compare the DeepSeek
 row in `get_fleet_report.abTest` after deployment for runtime, calls per run, and
 first-pass rate.
+
+Planning failures include a fixed proxy diagnostic when saved body settings encountered a problem:
+`refused.content_encoding`, `refused.too_large`, or `refused.not_json_object` names the first refusal.
+Otherwise `upstream.<status>` names the last HTTP error (400 or above), including the proxy's
+network-failure 502, even if a later retry succeeded. A refusal takes precedence.
+`upstream.<status>` does not prove that a saved parameter caused the error: 401 and 429
+are also errors. No body, header value, or key is included. Recovery errors retain their
+identity and held profiles. With no saved parameters or proxy problem, no settings part is added.

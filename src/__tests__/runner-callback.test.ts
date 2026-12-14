@@ -6692,10 +6692,12 @@ describe("handleRunnerResult — attribution persistence (AII-971)", () => {
     });
   });
 
-  it("keeps legacy dispatches (no snapshot) readable with no row and no inferred cost", async () => {
+  it("stores legacy implementation calls with placeholder configuration", async () => {
     const res = await deliver(claim(), { snapshot: false });
     expect(res.status).toBe(200);
-    expect(rows()).toHaveLength(0);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ profile_id: "unconfigured", auth_mode: "unknown",
+      snapshot_id: null, config_revision_id: null });
     expect(log.getJobByDispatchId("disp-attr")!.attribution).toBeNull();
   });
 

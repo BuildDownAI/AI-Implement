@@ -25,6 +25,7 @@ import { setupStep } from "../pipeline/steps/setup.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
 import { buildImplRunConfig, encodeRunConfig } from "../run-config.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
+import { sanitizeAttribution } from "../pipeline/types.js";
 import type { PipelineContext, PipelineDefinition, StepModule, StepReporter } from "../pipeline/types.js";
 import { __resetPublicationCredentialForTests } from "../publication-credential.js";
 import { DISPOSITIONS_FILE, stableReviewFindingKey, type FindingDisposition } from "../pipeline/finding-dispositions.js";
@@ -33,6 +34,7 @@ import type { GhSpawn } from "../pipeline/review-ledger.js";
 import type { ReviewFixMetadataV1 } from "../review-fix-contract.js";
 import { EXTERNAL_REVIEW_PENDING_NEXT_STEP } from "../pipeline/steps/post-push-review.js";
 import { DEFAULT_MODEL } from "../pipeline/default-model.js";
+import { collectedInvocations, resetJobAccounting } from "../pipeline/job-accounting.js";
 import { ClaudeCliExecutor } from "../pipeline/executor.js";
 import { NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
 import { GHA_CONTEXT, GHA_IMPLEMENT_WORKFLOWS, ghaGrant, ghaRunStepEnv, oldShapedRunEnv, stubRunEnv } from "./helpers/fixtures/gha-handoff.js";
@@ -94,15 +96,16 @@ function updatedPr(prNumber: number, overrides: Record<string, unknown> = {}): R
 }
 
 /** The envelope the orchestrator dispatches an implementation run of AII-1 with (buildImplRunConfig). */
-function implEnvelope(opts: { baseBranch?: string; runnerCallbackUrl?: string } = {}): string {
+function implEnvelope(opts: { baseBranch?: string; runnerCallbackUrl?: string; repoPromptFiles?: "ignore" } = {}): string {
   const mapping = makeMapping();
-  return encodeRunConfig(buildImplRunConfig({
+  const config = buildImplRunConfig({
     issue: makeIssue({ id: "issue-abc", identifier: "AII-1", title: "Test issue", description: "Issue description" }),
     mapping,
     baseBranch: opts.baseBranch ?? mapping.defaultBranch,
     runnerCallbackUrl: opts.runnerCallbackUrl,
     retryPolicy: DEFAULT_RETRY_POLICY,
-  }));
+  });
+  return encodeRunConfig(opts.repoPromptFiles ? { ...config, repoPromptFiles: opts.repoPromptFiles } : config);
 }
 
 /** `gh` for a gap-fill run's PR with no unresolved review threads; every gap-fill run lists them. */
@@ -551,6 +554,53 @@ describe("runAutonomous", () => {
     expect(capturedPrompt).toContain("Pipeline-owned Git and PR handling");
   });
 
+  it.skipIf(isWindows)("ignores the WORKFLOW.md prompt and model when the envelope sets repoPromptFiles: ignore, but keeps its hooks", async () => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", implEnvelope({ repoPromptFiles: "ignore" }));
+    writeFileSync(
+      join(workspaceDir, "WORKFLOW.md"),
+      "---\nmodel: workflow-model\nsetup: setup.sh\n---\nCustom prompt that must not run\n",
+    );
+    writeFileSync(join(workspaceDir, "setup.sh"), 'printf "" > setup-ran.marker\n');
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    let capturedPrompt: string | undefined;
+    let capturedModel: string | undefined;
+    let capturedHook: string | undefined;
+    const pipeline: PipelineDefinition = {
+      id: "test-repo-prompt-ignore",
+      steps: [
+        { id: "setup", type: "custom", moduleId: "setup",
+          inputs: (ctx) => ({ workspaceDir, scriptPath: ctx.data.hooks?.setup }),
+          skip: (ctx) => !ctx.data.hooks?.setup },
+        { id: "capture", type: "custom", moduleId: "capture" },
+      ],
+    };
+    const runner = new PipelineRunner()
+      .register("setup", setupStep)
+      .register("capture", { run: vi.fn(async (ctx) => {
+        capturedPrompt = ctx.data.implementationPrompt;
+        capturedModel = ctx.data.model;
+        capturedHook = ctx.data.hooks?.setup;
+        return {};
+      }) });
+
+    await runAutonomous({
+      workspaceDir,
+      pipeline,
+      runner,
+      reporter: new NoopStepReporter(),
+      llmExecutor: makeExecutor(),
+    });
+
+    expect(capturedHook).toBe("setup.sh");
+    expect(existsSync(join(workspaceDir, "setup-ran.marker"))).toBe(true);
+    expect(capturedModel).toBe(DEFAULT_MODEL);
+    expect(capturedPrompt).toContain("## New implementation");
+    expect(capturedPrompt).not.toContain("Custom prompt that must not run");
+    expect(logSpy.mock.calls.filter((args) => args.join(" ").includes("WORKFLOW.md"))).toHaveLength(1);
+    logSpy.mockRestore();
+  });
+
   it("appends pipeline-owned git instructions to custom implementation prompts", async () => {
     writeFileSync(
       join(workspaceDir, "WORKFLOW.md"),
@@ -889,6 +939,142 @@ describe("runAutonomous", () => {
 
     expect(executor.invoke).toHaveBeenCalledOnce();
     expect(vi.mocked(executor.invoke).mock.calls[0][0].model).toBe(DEFAULT_MODEL);
+  });
+
+  it.each([true, undefined])("propagates envelope callDetails to the managed legacy executor (callDetails=%s)", async (callDetails) => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig({
+      v: 1,
+      issue: { id: "issue-abc", identifier: "AII-1", title: "Test issue", description: "Issue description" },
+      ...(callDetails ? { callDetails } : {}),
+    }));
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: ctx.data.model!, agentStage: "review", callKind: "in-loop-review" });
+        return {};
+      }),
+    });
+    const executor = makeExecutor({ telemetry: {
+      outcome: "success", tokensIn: 10, tokensOut: 4, cacheReadTokens: 2, cacheCreationTokens: 1,
+      numTurns: 3, durationMs: 12.6, costUsd: null,
+      requestUsage: [[10, 2, 1, 4]],
+    } });
+    try {
+      await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: executor });
+      expect(executor.invoke).toHaveBeenCalledOnce();
+      expect(collectedInvocations()).toHaveLength(1);
+      const record = collectedInvocations()[0];
+      if (callDetails) {
+        expect(record.details).toEqual({ kind: "in-loop-review", turns: 3, durationMs: 13, requestUsage: [[10, 2, 1, 4]] });
+      } else {
+        expect(Object.keys(record).sort()).toEqual(["attempts", "attribution", "cacheCreationTokens", "cacheReadTokens"]);
+      }
+    } finally {
+      resetJobAccounting();
+    }
+  });
+
+  it("records each legacy model call and reports it on the result callback", async () => {
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    vi.stubEnv("CLAUDE_MODEL", "claude-legacy-test");
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        // A legacy call site can leave the model undefined; the run's resolved model is recorded.
+        await ctx.llmExecutor.invoke({ prompt: "p", model: undefined as never, agentStage: "review" });
+        return {};
+      }),
+    });
+
+    const executor = makeExecutor();
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: executor, fetchImpl: fake.fetch });
+
+    // The resolved model is forwarded too, not only written into the attribution.
+    expect(executor.invoke).toHaveBeenCalledWith({ prompt: "p", model: "claude-legacy-test", agentStage: "review" });
+    const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
+    expect(body).not.toHaveProperty("invocationsDropped");
+    expect(body.invocations).toHaveLength(1);
+    const attribution = body.invocations![0].attribution;
+    expect(sanitizeAttribution(attribution)).toEqual(attribution);
+    expect(attribution).toMatchObject({
+      version: 1,
+      stage: "review",
+      snapshotId: "legacy",
+      profileId: null,
+      agent: "claude",
+      provider: "anthropic",
+      model: "claude-legacy-test",
+      authMode: "anthropic-api-key",
+      outcome: "success",
+    });
+  });
+
+  it("reports a legacy call with an unsanitizable attribution as dropped", async () => {
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    // A model string beyond the attribution's 128-character bound (operator CLAUDE_MODEL or front matter).
+    vi.stubEnv("CLAUDE_MODEL", "m".repeat(200));
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: undefined as never, agentStage: "review" });
+        return {};
+      }),
+    });
+
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+
+    // The call happened, so the result must say the list is incomplete rather than omit it silently.
+    expect(collectedInvocations()).toHaveLength(1);
+    const body = resultBody(fake) as { invocations?: unknown; invocationsDropped?: number };
+    expect(body.invocations).toBeUndefined();
+    expect(body.invocationsDropped).toBe(1);
+  });
+
+  it.each([
+    ["claude-subscription", "subscription-token"],
+    ["anthropic-api-key", ""],
+  ])("reports the legacy auth mode %s from CLAUDE_CODE_OAUTH_TOKEN", async (authMode, token) => {
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", token);
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: undefined as never, agentStage: "implementation" });
+        return {};
+      }),
+    });
+
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+
+    const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
+    expect(body.invocations).toHaveLength(1);
+    expect(body.invocations![0].attribution.authMode).toBe(authMode);
+    // A call with no model is attributed to the run's resolved model.
+    expect(body.invocations![0].attribution.model).toBe(DEFAULT_MODEL);
+  });
+
+  it("reports bedrock auth mode for a legacy Bedrock run regardless of the OAuth token", async () => {
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+    vi.stubEnv("PROVIDER", "bedrock");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription-token");
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const { pipeline, runner } = makeSingleStepPipeline("run-llm", {
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: "caller-model", agentStage: "implementation" });
+        return {};
+      }),
+    });
+
+    await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(), fetchImpl: fake.fetch });
+
+    const body = resultBody(fake) as { invocations?: Array<{ attribution: Record<string, unknown> }> };
+    expect(body.invocations).toHaveLength(1);
+    expect(body.invocations![0].attribution).toMatchObject({ provider: "bedrock", authMode: "bedrock" });
+    // A call's own model (here forwarded from the call site) is what the run charged.
+    expect(body.invocations![0].attribution.model).toBe("caller-model");
   });
 
   it("fetches planning context from the orchestrator using the progress token", async () => {
@@ -3178,6 +3364,66 @@ describe("runAutonomous", () => {
     expect(body.failure).toEqual(reviewerFailure);
   });
 
+  it("uses REVIEWER_TURNS_EXHAUSTED with the in-loop review's failure when the first review exhausts its turn cap", async () => {
+    // feedback-loop reports an ordinary non-transient review_error, but carries the
+    // classified record. The run-level classification must key on that record, not on the
+    // generic review_error termination reason, or the ticket reads "did not approve".
+    vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
+    vi.stubEnv("RUN_TOKEN", "run-token");
+
+    const fake = fakeFetch({ [RESULT]: resultAccepted });
+    const reviewerFailure = {
+      category: "invalid_output" as const,
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      stage: "feedback-loop/review-1",
+      attempt: 1,
+      retryable: false,
+      message: "Review LLM invocation used all of its permitted turns (37)",
+      evidence: { truncated: false },
+      reviewMaxTurns: 37,
+    };
+    const postPushReviewRun = vi.fn().mockRejectedValue(new Error("skipped step must not run"));
+    const { pipeline, runner } = makeStepsPipeline([
+      [
+        "feedback-loop",
+        {
+          run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs({
+            approved: false,
+            finalFeedback: "Review step failed and was skipped: Error: Review LLM invocation used all of its permitted turns (37)",
+            terminationReason: "review_error",
+            failure: reviewerFailure,
+          })),
+        },
+      ],
+      ["push", { run: vi.fn().mockResolvedValue(openedPr(11, { draft: true })) }],
+      ["post-push-review", { run: postPushReviewRun }],
+    ]);
+    pipeline.steps[2].skip = () => true;
+
+    const result = await runAutonomous({
+      workspaceDir,
+      pipeline,
+      runner,
+      reporter: new NoopStepReporter(),
+      llmExecutor: makeExecutor(),
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const body = resultBody(fake) as {
+      failureCode: string;
+      failureReason: string;
+      failure?: typeof reviewerFailure;
+    };
+    expect(postPushReviewRun).not.toHaveBeenCalled();
+    expect(body.failureCode).toBe("REVIEWER_TURNS_EXHAUSTED");
+    expect(body.failureReason).toContain("The first review (before the pull request) did not finish.");
+    expect(body.failureReason).toContain("permitted steps (37)");
+    expect(body.failureReason).not.toContain("The second review");
+    expect(body.failureReason).not.toContain("did not approve");
+    expect(body.failure).toEqual(reviewerFailure);
+  });
+
   it("forwards reviewedHeadSha as externalReviewPending.headSha when the run ends external_review_pending", async () => {
     vi.stubEnv("RUNNER_CALLBACK_URL", "https://orchestrator.example");
     vi.stubEnv("RUN_TOKEN", "run-token");
@@ -4363,6 +4609,38 @@ describe("runAutonomousLocally", () => {
     expect(result.iterations).toBe(2);
   });
 
+  it("records a legacy model call made through the local executor", async () => {
+    resetJobAccounting();
+    const injected = makeExecutor();
+    const { pipeline, runner } = makeFeedbackLoopPipeline({
+      run: vi.fn(async (ctx) => {
+        await ctx.llmExecutor.invoke({ prompt: "p", model: ctx.data.model!, agentStage: "implementation" });
+        return makeFeedbackLoopOutputs();
+      }),
+    });
+
+    await runAutonomousLocally({
+      workspaceDir,
+      issueIdentifier: "TEST-1",
+      issueTitle: "Test issue",
+      issueDescription: "Test description",
+      pipeline,
+      runner,
+      llmExecutor: injected,
+    });
+
+    expect(injected.invoke).toHaveBeenCalledOnce();
+    expect(collectedInvocations()).toHaveLength(1);
+    expect(Object.keys(collectedInvocations()[0]).sort()).toEqual(["attempts", "attribution", "cacheCreationTokens", "cacheReadTokens"]);
+    expect(collectedInvocations()[0].attribution).toMatchObject({
+      snapshotId: "legacy",
+      profileId: null,
+      model: DEFAULT_MODEL,
+      stage: "implementation",
+    });
+    resetJobAccounting();
+  });
+
   it("returns exitCode 1 and approved=false when pipeline throws", async () => {
     const { pipeline, runner } = makeFeedbackLoopPipeline({
       run: vi.fn().mockRejectedValue(new Error("implementation failed")),
@@ -5312,22 +5590,41 @@ describe("configured (opted-in) autonomous runs", () => {
     expect(client.dispose).toHaveBeenCalledTimes(1);
   });
 
-  it("an absent snapshot preserves legacy construction and injection byte-for-byte", async () => {
+  it("an absent snapshot preserves legacy delegation while wrapping it for recording", async () => {
+    // A Bedrock run reports bedrock auth mode whatever token is present.
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
     const injected = makeExecutor();
     const c = capture();
     await runAutonomous({ workspaceDir, ...c, reporter: new NoopStepReporter(), llmExecutor: injected });
-    expect(c.seen.ctx!.llmExecutor).toBe(injected);
+    // Legacy construction wraps the injected executor so its calls reach the result callback.
+    expect(c.seen.ctx!.llmExecutor).not.toBe(injected);
+    await c.seen.ctx!.llmExecutor.invoke({ prompt: "p", model: "caller-model" });
+    expect(injected.invoke).toHaveBeenCalledWith({ prompt: "p", model: "caller-model" });
     expect(c.seen.ctx!.data.agentConfig).toBeUndefined();
     expect(c.seen.ctx!.data.model).toBe("env-claude-model");
     expect(c.seen.ctx!.data.provider).toBe("bedrock");
+    // The record reports the provider and bedrock auth mode; the sent model is the one charged.
+    expect(collectedInvocations()).toHaveLength(1);
+    expect(collectedInvocations()[0].attribution).toMatchObject({
+      provider: "bedrock",
+      authMode: "bedrock",
+      model: "caller-model",
+      stage: "implementation",
+    });
 
     const built = capture();
     await runAutonomous({ workspaceDir, ...built, reporter: new NoopStepReporter() });
-    expect(built.seen.ctx!.llmExecutor).toBeInstanceOf(ClaudeCliExecutor);
+    expect(built.seen.ctx!.llmExecutor).not.toBeInstanceOf(ClaudeCliExecutor);
+    const builtInvoke = vi.spyOn(ClaudeCliExecutor.prototype, "invoke").mockResolvedValue({ stdout: "", exitCode: 0, tokensUsed: 0 });
+    await built.seen.ctx!.llmExecutor.invoke({ prompt: "p", model: "caller-model" });
+    expect(builtInvoke).toHaveBeenCalledOnce();
+    builtInvoke.mockRestore();
 
     const l = capture();
     await runAutonomousLocally({ workspaceDir, issueIdentifier: "AII-1", issueTitle: "t", issueDescription: "d", llmExecutor: injected, pipeline: l.pipeline, runner: l.runner });
-    expect(l.seen.ctx!.llmExecutor).toBe(injected);
+    expect(l.seen.ctx!.llmExecutor).not.toBe(injected);
+    await l.seen.ctx!.llmExecutor.invoke({ prompt: "p", model: "caller-model" });
+    expect(injected.invoke).toHaveBeenCalledTimes(2);
     expect(l.seen.ctx!.data.agentConfig).toBeUndefined();
   });
 });

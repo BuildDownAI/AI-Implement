@@ -26,12 +26,18 @@ import type { ModelSessionStore } from "./model-session-store.js";
 import { resolveSessionImage } from "./repo-image.js";
 import type { AppConfig } from "./index.js";
 
+import type { StageName } from "./agent-config.js";
 import { assignModelAbTestRow } from "./restate/model-ab-test.js";
+import { readModelSettings } from "./restate/model-settings.js";
+
+import type { ExecutionBackend } from "./runner-mode.js";
 
 type RuntimeConfig = Pick<AppConfig, "githubAppId" | "githubAppPrivateKey" | "sessionImage">;
 
 export interface ModelAuthRuntime {
-  assignModelAbTestRow?: (projectKey: string, issueId: string) => Promise<"first" | "second">;
+  assignModelAbTestRow?: (projectKey: string, issueId: string, stage: StageName, stagesUnderTest: readonly StageName[]) => Promise<"first" | "second">;
+  /** Reads the `ModelSettings` object once per configured launch. Absent on a runtime a test builds without one. */
+  readModelSettings?: (backend: ExecutionBackend) => Promise<unknown>;
   /** Shared with the routes. */
   sessionStore: ModelSessionStore;
   /** Shared with the routes and the adapter. */
@@ -47,6 +53,8 @@ export function createModelAuthRuntime(input: {
   config: RuntimeConfig;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  /** Opt-in, unlike `assignModelAbTestRow`: every configured launch reads the settings, and most tests expect a launch. */
+  readModelSettings?: (backend: ExecutionBackend) => Promise<unknown>;
 }): ModelAuthRuntime {
   const { config } = input;
   const fetchImpl = input.fetchImpl ?? fetch;
@@ -80,6 +88,7 @@ export function createModelAuthRuntime(input: {
 
   return {
     assignModelAbTestRow,
+    ...(input.readModelSettings ? { readModelSettings: input.readModelSettings } : {}),
     sessionStore,
     ownership,
     credentials,
@@ -138,7 +147,7 @@ let singleton: ModelAuthRuntime | undefined;
 
 /** First call builds the runtime; later calls return it and ignore `config`. */
 export function getModelAuthRuntime(config: RuntimeConfig): ModelAuthRuntime {
-  singleton ??= createModelAuthRuntime({ config });
+  singleton ??= createModelAuthRuntime({ config, readModelSettings });
   return singleton;
 }
 

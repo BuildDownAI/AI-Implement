@@ -13,7 +13,7 @@ export const APP_TOKEN_STEP_FAILED_REMEDIATION = "Check that AI_IMPLEMENT_APP_ID
 
 import type { Job } from "./log.js";
 import { trackerSetupChecksSentence } from "./setup-checks/recheck.js";
-import { reasonCodeTag, SECOND_REVIEW } from "./run-autopsy.js";
+import { FIRST_REVIEW, reasonCodeTag, SECOND_REVIEW } from "./run-autopsy.js";
 import { GUARDRAIL_REASON_MAX_CHARS, providerUnavailablePhrase, redactAndCap } from "./pipeline/failure-classification.js";
 import type { FailureCategory, FailureRecord } from "./pipeline/failure-classification.js";
 import { DEFAULT_RETRY_POLICY } from "./pipeline/retry-backoff.js";
@@ -285,16 +285,29 @@ function reviewerTurnsExhaustedClassification(
   lastSuccessfulStage?: string | null,
 ): Classification {
   const cap = failure.reviewMaxTurns ?? DEFAULT_RETRY_POLICY.reviewMaxTurns;
+  // The post-push review runs on the open PR; the in-loop review runs before it, so an
+  // initial run's preserved work is in a draft. A failure with no stage is a pre-existing
+  // post-push record (the only producer before AII-2357), so keep the second-review wording.
+  const secondReview = typeof failure.stage !== "string" || failure.stage.includes("post-push-review");
+  const stage = secondReview ? SECOND_REVIEW : FIRST_REVIEW;
   const detailParts: string[] = [];
   const statusLine = statusLineFor(failure, lastSuccessfulStage);
   if (statusLine) detailParts.push(statusLine);
-  detailParts.push(prUrl ? `The PR is open and ready for human review: ${prUrl}` : "No PR was opened.");
+  detailParts.push(
+    prUrl
+      ? secondReview
+        ? `The PR is open and ready for human review: ${prUrl}`
+        : `The work so far is preserved in a draft PR: ${prUrl}`
+      : "No PR was opened.",
+  );
   detailParts.push(`\`\`\`\n${evidenceExcerpt(failure)}\n\`\`\``);
 
   return {
-    summary: `🟠 ${SECOND_REVIEW} did not finish. A reviewer used all of its permitted steps (${cap}), so the review is incomplete.`,
+    summary: `🟠 ${stage} did not finish. A reviewer used all of its permitted steps (${cap}), so the review is incomplete.`,
     detail: detailParts.join("\n\n"),
-    remediation: `Complete the missing review before merging. Adjust the reviewer's Max turns in Projects (/admin#projects), or the inherited Review Max Turns in Settings (/admin#settings). Completed reviewer reports remain on the existing PR.`,
+    remediation: secondReview
+      ? `Complete the missing review before merging. Adjust the reviewer's Max turns in Projects (/admin#projects), or the inherited Review Max Turns in Settings (/admin#settings). Completed reviewer reports remain on the existing PR.`
+      : `The change was not reviewed to a verdict. Raise the inherited Review Max Turns in Settings (/admin#settings) if 30 is too low for this diff, then reset the AI-Implement status or label on the ticket to start a new run. The draft PR preserves the work.`,
     docsUrl: TROUBLESHOOTING_URL,
     ...(runUrl ? { runUrl } : {}),
   };

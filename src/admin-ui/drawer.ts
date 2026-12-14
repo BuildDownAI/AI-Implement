@@ -137,10 +137,18 @@ export const drawerScript = `
   function reviewIncompleteCauseFromFailure(failure) {
     if (!failure || typeof failure.code !== 'string') return null;
     if (failure.code === 'REVIEWER_TURNS_EXHAUSTED') {
+      // The record's stage names which review stopped: post-push-review/<n> is the
+      // second review; the in-loop review's feedback-loop/review-<n> is the first.
+      const stage = typeof failure.stage === 'string' ? failure.stage : '';
+      const secondReview = stage === '' || stage.indexOf('post-push-review') !== -1;
       return {
         title: 'Review incomplete',
-        detail: 'The second review (on the pull request) did not finish. A reviewer used all of its permitted steps.',
+        detail: (secondReview
+          ? 'The second review (on the pull request)'
+          : 'The first review (before the pull request)')
+          + ' did not finish. A reviewer used all of its permitted steps.',
         cause: 'reviewer turn limit',
+        secondReview: secondReview,
         limit: failure.reviewMaxTurns,
         reviewer: reviewerNameFromFailure(failure),
         failureDetails: failure.message || null,
@@ -152,6 +160,7 @@ export const drawerScript = `
         title: 'Review incomplete',
         detail: 'The AI service was not available during the review.',
         cause: 'AI service not available',
+        secondReview: !failure.stage || String(failure.stage).indexOf('post-push-review') !== -1,
         limit: failure.reviewMaxTurns,
         reviewer: reviewerNameFromFailure(failure),
         failureDetails: failure.message || null,
@@ -213,10 +222,14 @@ export const drawerScript = `
       return failureCause;
     }
     if (outputs && outputs.terminationReason === 'invalid_review') {
+      // invalid_review is only produced by the post-push review. Classify from the
+      // step anyway, defaulting anything unclassified to the second review.
+      const stepId = typeof step.stepId === 'string' ? step.stepId : '';
       return {
         title: 'Review incomplete',
         detail: 'Automated review returned invalid output before reaching a verdict.',
         cause: 'invalid review output',
+        secondReview: stepId.indexOf('feedback-loop') !== 0,
         limit: null,
         reviewer: null,
         failureDetails: outputs.feedback || null,
@@ -310,11 +323,20 @@ export const drawerScript = `
 
   function renderTimeline(job, steps) {
     const latestRunningStep = (Array.isArray(steps) ? steps : []).find(function (s) { return s.status === 'running'; });
+    // AII-2357: use the same review-stop classification as the failure alert so an
+    // in-loop stop (turn limit, or a transient provider outage at stage "review")
+    // never reads as the second review.
+    const incomplete = reviewIncompleteInfo(job, steps);
+    // Only an explicitly first-review cause is an in-loop stop; an unclassified
+    // cause keeps the existing second-review wording.
+    const reviewDetail = incomplete
+      ? (incomplete.secondReview === false ? 'in-loop review incomplete' : 'second review incomplete')
+      : (job.status === 'review_failed' ? 'second review needs attention' : (latestRunningStep && latestRunningStep.stepId === 'post-push-review' ? 'second review running' : (job.prUrl ? 'PR opened: #' + window.esc(job.prUrl.split('/').pop() || '') : 'awaiting PR')));
     const phases = [
       { label: 'Queued', detail: 'queued in ticketing system' },
       { label: 'Planning', detail: 'claude-plan.yml' },
       { label: 'Implementing', detail: job.executionMode ? window.esc(job.executionMode) + ' run' : 'implementation run' },
-      { label: 'Review', detail: reviewIncompleteInfo(job, steps) ? 'second review incomplete' : (job.status === 'review_failed' ? 'second review needs attention' : (latestRunningStep && latestRunningStep.stepId === 'post-push-review' ? 'second review running' : (job.prUrl ? 'PR opened: #' + window.esc(job.prUrl.split('/').pop() || '') : 'awaiting PR'))) },
+      { label: 'Review', detail: reviewDetail },
       { label: 'Done', detail: 'merged' }
     ];
 

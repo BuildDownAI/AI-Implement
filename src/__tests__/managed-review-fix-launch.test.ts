@@ -174,6 +174,20 @@ describe("production managed GHA review-fix launch", () => {
     }
   });
 
+  it("carries the saved model settings map into the decoded run config", async () => {
+    const settings = { "gpt-6-luna": { contextTokens: 640_000, body: { temperature: 0.1 } } };
+    const modelAuthRuntime = await import("../model-auth-runtime.js");
+    const withSettings = modelAuthRuntime.createModelAuthRuntime({
+      config: CONFIG, env: { RUNNER_TOKEN_SECRET: SECRET }, fetchImpl: githubApi.fetch,
+      readModelSettings: async () => settings,
+    });
+    const worker = production.createProductionReviewFixWorker(CONFIG, attempts, withSettings);
+    const plan = await worker.prepare(prepared);
+    expect((await worker.launch(plan)).status).toBe("accepted");
+    expect(sent).toHaveLength(1);
+    expect((await decode()).modelSettings).toEqual(settings);
+  });
+
   it("checks out the selected model through real routes using the existing attempt admission", async () => {
     const { worker, plan } = await launch();
     expect((await worker.launch(plan)).status).toBe("accepted");

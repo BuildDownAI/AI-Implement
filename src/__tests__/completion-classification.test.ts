@@ -498,6 +498,17 @@ describe("classificationForFailure — REVIEWER_TURNS_EXHAUSTED", () => {
     expect(c.summary).not.toContain("did not approve");
   });
 
+  it("names the first review and a draft PR when the in-loop review exhausted its cap", () => {
+    const failure = { ...reviewerTurnsExhaustedFailure(37), stage: "feedback-loop/review-1" };
+    const c = classificationForFailure(failure, PR);
+    expect(c.summary).toContain("The first review (before the pull request) did not finish.");
+    expect(c.summary).toContain("(37)");
+    expect(c.summary).not.toContain("The second review");
+    expect(c.detail).toContain(`The work so far is preserved in a draft PR: ${PR}`);
+    expect(c.detail).not.toContain("open and ready for human review");
+    expect(c.remediation).toContain("/admin#settings");
+  });
+
   it("links the PR when present, and says no PR was opened when absent", () => {
     expect(classificationForFailure(reviewerTurnsExhaustedFailure(30), PR).detail).toContain(PR);
     expect(classificationForFailure(reviewerTurnsExhaustedFailure(30), undefined).detail).toContain(

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { aggregateUsage, normalizeInvocation, summarizeInvocations, toRecordedUsage } from "../agent-usage.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
-import { sanitizeOpenRouterGenerations, INVOCATION_RECORDS_MAX, type InvocationAttributionV1, type RunTelemetry } from "../pipeline/types.js";
+import { sanitizeTimedOutInvocations, sanitizeOpenRouterGenerations, INVOCATION_RECORDS_MAX, type InvocationAttributionV1, type RunTelemetry } from "../pipeline/types.js";
 
 const mk = (stage: string, agent: "claude" | "codex", provider: "anthropic" | "openai", authMode: string) => ({
   sel: { agent, provider, model: `m-${stage}`, accountProfileId: `p-${stage}`, invocationTimeoutMs: 60_000 },
@@ -423,7 +423,7 @@ describe("recorded usage", () => {
     expect(rows()).toEqual(before);
   });
 
-  it("upgrades an incrementally stored invocation to timed_out without duplicating or replacing its usage", async () => {
+  it.each([false, true])("upgrades an incrementally stored invocation to timed_out without duplicating or replacing its usage (list=%s)", async (byList) => {
     const { testDb } = await import("./helpers/test-db.js");
     const { modules: { usage, dedup } } = await testDb({ modules: {
       usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
@@ -454,9 +454,9 @@ describe("recorded usage", () => {
     const final = usage.toRecordedUsage({
       attribution: { ...attribution, usage: null },
       invocations: [{ attribution: { ...attribution, usage: null }, cacheReadTokens: 7, attempts: 2 }],
-      failureCode: "INVOCATION_TIMEOUT",
+      ...(byList ? { timedOutInvocations: [attribution.invocationId] } : { failureCode: "INVOCATION_TIMEOUT" }),
     });
-    expect(final).toMatchObject({ listWhole: true, timedOut: true });
+    expect(final).toMatchObject({ listWhole: true, timedOut: !byList });
     expect(usage.recordUsage(dispatchId, final)).toBe(0);
 
     const rows = db.prepare("SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY rowid")
@@ -649,13 +649,13 @@ describe("recorded usage", () => {
     }
   });
 
-  it("stores snapshotless KG calls without trusting claimed configuration, leaving other legacy dispatches unchanged", async () => {
+  it.each(["implementation", "gap-analysis", "kg-refresh"] as const)("stores snapshotless %s calls without trusting claimed configuration", async (phase) => {
     const { testDb } = await import("./helpers/test-db.js");
     const { modules: { usage, dedup, log } } = await testDb({ modules: {
       usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"), log: () => import("../log.js"),
     } });
-    log.appendLog({ dispatchId: "kg-legacy", issueId: "kg-refresh", phase: "kg-refresh" });
-    log.appendLog({ dispatchId: "other-legacy", issueId: "kg-refresh", phase: "implementation" });
+    log.appendLog({ dispatchId: "kg-legacy", issueId: "kg-refresh", phase });
+    log.appendLog({ dispatchId: "other-legacy", issueId: "kg-refresh", phase: "planning" });
     const input = usage.toRecordedUsage({ attribution: claim("implementation"), invocations: [
       { attribution: claim("implementation"), cacheReadTokens: 0, attempts: 2 },
       { attribution: claim("review", { usage: null }) },
@@ -675,6 +675,71 @@ describe("recorded usage", () => {
     expect(dedup.getDb().prepare("SELECT * FROM run_agent_config_snapshots").all()).toEqual([]);
     expect(dedup.getDb().prepare("SELECT invocations_complete FROM dispatch_job_report WHERE dispatch_id = ?").get("kg-legacy"))
       .toEqual({ invocations_complete: 1 });
+  });
+
+  it.each(["implementation", "gap-analysis"] as const)("serves whole and incomplete legacy %s usage", async (phase) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup, accounting } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+      accounting: () => import("../job-accounting.js"),
+    } });
+    const db = dedup.getDb();
+    for (const [index, kind] of ["whole", "dropped", "incremental"].entries()) {
+      const dispatchId = `00000000-0000-0000-0000-00000000000${index}`;
+      db.prepare(`INSERT INTO dispatch_log (issue_id, dispatch_id, phase, dispatched_at, completed_at)
+        VALUES ('legacy', ?, ?, 1, 2)`).run(dispatchId, phase);
+      const input = usage.toRecordedUsage({ invocations: [
+        { attribution: claim("implementation", { invocationId: `call-${index}-a` }) },
+        { attribution: claim("review", { invocationId: `call-${index}-b` }) },
+      ], ...(kind === "dropped" ? { invocationsDropped: 1 } : {}) });
+      if (kind === "incremental") input.listWhole = false;
+      expect(usage.recordUsage(dispatchId, input)).toBe(0);
+      const rows = () => db.prepare("SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY rowid").all(dispatchId);
+      const stored = rows();
+      expect(stored).toHaveLength(2);
+      for (const row of stored as { usage_json: string }[]) {
+        expect(row).toMatchObject({ snapshot_id: null, config_revision_id: null,
+          profile_id: "unconfigured", profile_revision: 1, auth_mode: "unknown" });
+        expect(JSON.parse(row.usage_json)).toMatchObject({ attribution: "absent", mismatches: [] });
+        expect(JSON.stringify(row)).not.toMatch(/snap-1|p-implementation|p-review/);
+      }
+      expect(usage.recordUsage(dispatchId, input)).toBe(0);
+      expect(rows()).toEqual(stored);
+      const record = accounting.listJobAccounting({ includeUnsettled: true }).records.find((r) => r.dispatchId === dispatchId)!;
+      expect(record.usage).toBe(kind === "whole" ? "reported" : "partial");
+      expect(record.invocations).toHaveLength(2);
+    }
+  });
+
+  it.each([
+    { phase: "planning", managed: false, storedSnapshot: false },
+    { phase: "review-fix", managed: false, storedSnapshot: false },
+    { phase: "review-fix", managed: true, storedSnapshot: false },
+    { phase: "implementation", managed: true, storedSnapshot: false },
+    { phase: null, managed: false, storedSnapshot: false },
+    { phase: "implementation", managed: false, storedSnapshot: true },
+  ])("rejects snapshotless usage for $phase (managed=$managed, storedSnapshot=$storedSnapshot)", async ({ phase, managed, storedSnapshot }) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+    } });
+    const db = dedup.getDb();
+    const dispatchId = "rejected-legacy";
+    if (phase) db.prepare(`INSERT INTO dispatch_log (issue_id, dispatch_id, phase, dispatched_at)
+      VALUES ('legacy', ?, ?, 1)`).run(dispatchId, phase);
+    if (managed) db.prepare(`INSERT INTO review_fix_attempts
+      (attempt_id, dispatch_id, mapping_key, installation_id, repository, pr_number, issue_scope,
+       issue_id, owner, state, created_at, deadline_at, task_snapshot_json, finding_versions_json)
+      VALUES ('legacy-attempt', ?, 'ENG', '1', 'acme/widgets', 42, 'pr',
+              'acme/widgets#42', 'legacy-attempt', 'prepared', 1, 60001, '{}', '[]')`).run(dispatchId);
+    if (storedSnapshot) db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES ('broken-snapshot', ?, 'ENG', '{}', '{}', '{}', 1)`).run(dispatchId);
+    expect(usage.recordUsage(dispatchId, usage.toRecordedUsage({
+      invocations: [{ attribution: claim("implementation") }],
+    }))).toBe(1);
+    expect(db.prepare("SELECT * FROM model_invocation_attribution").all()).toEqual([]);
+    expect(db.prepare("SELECT * FROM dispatch_job_report").all()).toEqual([]);
   });
 
   it("marks only whole lists complete, allowing empty lists without a snapshot", async () => {
@@ -699,4 +764,133 @@ describe("recorded usage", () => {
     warn.mockRestore();
   });
 
+});
+
+
+describe("timeout id result projection", () => {
+  it.each([undefined, null, {}, "secret", [null, "sk-syntheticsecret", "bad id"]].map(value => [value]))("drops malformed input by count: %j", value => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const dropped = value == null ? 0 : Array.isArray(value) ? 3 : 1;
+      expect(sanitizeTimedOutInvocations(value)).toEqual({ valid: [], dropped });
+      expect(toRecordedUsage({ timedOutInvocations: value })).not.toHaveProperty("timedOutInvocations");
+      expect(warn.mock.calls).toEqual(dropped ? [[`[runner-callback] Dropped ${dropped} invalid timed-out invocation id(s)`]] : []);
+    } finally { warn.mockRestore(); }
+  });
+  it("deduplicates before the 200 unique id cap, counting only invalid and overflow entries", () => {
+    const ids = Array.from({ length: 200 }, (_, i) => `inv-${i}`);
+    expect(sanitizeTimedOutInvocations([ids[0], ...ids, ids[0], "inv-overflow", "inv-overflow", null])).toEqual({ valid: ids, dropped: 2 });
+    expect(JSON.parse(JSON.stringify(toRecordedUsage({ timedOutInvocations: ids })))).toMatchObject({ timedOutInvocations: ids });
+  });
+  it.each([[true, false], [false, false], [true, true], [false, true]])("stores only the listed call as timed_out in an approved result (snapshot=%s, legacy=%s)", async (configured, legacy) => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup, log } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"), log: () => import("../log.js"),
+    } });
+    const db = dedup.getDb();
+    log.appendLog({ dispatchId: "approved-timeout", issueId: "issue", phase: "implementation" });
+    if (configured) db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, 'ENG', ?, ?, ?, 1)`).run(snap.snapshotId, "approved-timeout",
+      JSON.stringify({ stages: snap.stages, profiles: snap.profiles }), JSON.stringify(snap.sources), JSON.stringify(snap.configRevisions));
+    const input = usage.toRecordedUsage({
+      ...(legacy ? { attribution: claim("implementation", { outcome: "error" }) } : {}),
+      invocations: [
+      { attribution: claim("implementation", { outcome: "error" }) }, { attribution: claim("review") },
+    ], timedOutInvocations: ["inv-implementation", "unmatched-id"] });
+    expect(input.timedOut).toBe(false);
+    expect(usage.recordUsage("approved-timeout", input)).toBe(0);
+    expect(db.prepare("SELECT invocation_id, status FROM model_invocation_attribution ORDER BY invocation_id").all()).toEqual([
+      { invocation_id: "inv-implementation", status: "timed_out" }, { invocation_id: "inv-review", status: "succeeded" },
+    ]);
+  });
+});
+
+describe("call details storage", () => {
+  const DETAILS = {
+    kind: "in-loop-review",
+    turns: 4,
+    durationMs: 1234,
+    requestUsage: [[100, 20, 5, 10], [50, 0, 0, 5]],
+  };
+  const OTHER_DETAILS = { kind: "implement", turns: 9, durationMs: 999, requestUsage: [[1, 0, 0, 1]] };
+  type Db = ReturnType<typeof import("../dedup.js").getDb>;
+  const insertSnapshot = (db: Db, dispatchId: string) =>
+    db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, 'ENG', ?, ?, ?, 1)`).run(snap.snapshotId, dispatchId,
+      JSON.stringify({ stages: snap.stages, profiles: snap.profiles }), JSON.stringify(snap.sources), JSON.stringify(snap.configRevisions));
+
+  it("stores details once for a configured call and never replaces them on a later delivery", async () => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+    } });
+    const db = dedup.getDb();
+    insertSnapshot(db, "details-configured");
+    const attribution = claim("implementation");
+    const stored = (invocationId: string) => {
+      const row = db.prepare("SELECT usage_json FROM model_invocation_attribution WHERE dispatch_id = ? AND invocation_id = ?")
+        .get("details-configured", invocationId) as { usage_json: string };
+      return { row, usage: JSON.parse(row.usage_json) as Record<string, unknown> };
+    };
+
+    // Live-like delivery: one record per call, no legacy attribution, and not the whole list.
+    const live = {
+      ...usage.toRecordedUsage({ invocations: [
+        { attribution, cacheReadTokens: 3, attempts: 2, details: DETAILS },
+        { attribution: claim("review"), cacheReadTokens: null, attempts: 1 },
+      ] }),
+      listWhole: false,
+    };
+    expect(usage.recordUsage("details-configured", live)).toBe(0);
+    expect(stored("inv-implementation").usage).toMatchObject(DETAILS);
+    expect(stored("inv-review").usage).toMatchObject({ kind: null, turns: null, durationMs: null, requestUsage: null });
+
+    // A conflicting repeat without a timeout stores nothing new.
+    expect(usage.recordUsage("details-configured", usage.toRecordedUsage({
+      invocations: [{ attribution, details: OTHER_DETAILS }],
+    }))).toBe(0);
+    expect(stored("inv-implementation").usage).toMatchObject(DETAILS);
+
+    // The final delivery classifies the call timed out but still may not replace its usage.
+    expect(usage.recordUsage("details-configured", usage.toRecordedUsage({
+      attribution,
+      invocations: [{ attribution, details: OTHER_DETAILS }],
+      failureCode: "INVOCATION_TIMEOUT",
+    }))).toBe(0);
+    expect(db.prepare("SELECT status FROM model_invocation_attribution WHERE dispatch_id = ? AND invocation_id = ?")
+      .get("details-configured", "inv-implementation")).toEqual({ status: "timed_out" });
+    expect(stored("inv-implementation").usage).toMatchObject(DETAILS);
+    expect(stored("inv-implementation").usage).not.toMatchObject(OTHER_DETAILS);
+  });
+
+  it("carries details through the matched legacy record and stores them unconfigured", async () => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup, log } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"), log: () => import("../log.js"),
+    } });
+    const db = dedup.getDb();
+    insertSnapshot(db, "details-legacy-match");
+    const attribution = claim("implementation");
+    const usageJson = (dispatchId: string) => JSON.parse((db.prepare(
+      "SELECT usage_json FROM model_invocation_attribution WHERE dispatch_id = ?").get(dispatchId) as { usage_json: string }).usage_json);
+
+    // The legacy attribution and the list record share an id: the list loop skips it, so the
+    // insert goes through the legacy store with the matched record's details.
+    expect(usage.recordUsage("details-legacy-match", usage.toRecordedUsage({
+      attribution,
+      invocations: [{ attribution, cacheReadTokens: 0, attempts: 1, details: DETAILS }],
+    }))).toBe(0);
+    expect(usageJson("details-legacy-match")).toMatchObject(DETAILS);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM model_invocation_attribution WHERE dispatch_id = ?")
+      .get("details-legacy-match")).toEqual({ count: 1 });
+
+    // An eligible snapshotless dispatch stores them the same way, with the rest null.
+    log.appendLog({ dispatchId: "details-unconfigured", issueId: "issue", phase: "implementation" });
+    expect(usage.recordUsage("details-unconfigured", usage.toRecordedUsage({
+      invocations: [{ attribution: claim("implementation", { invocationId: "inv-unconfigured" }), cacheReadTokens: 0, attempts: 1, details: DETAILS }],
+    }))).toBe(0);
+    expect(usageJson("details-unconfigured")).toMatchObject({ ...DETAILS, attribution: "absent" });
+  });
 });

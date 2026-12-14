@@ -258,3 +258,16 @@ Admin-only: none of these paths is in `PAGE_ROUTES`, so a granted non-admin gets
 | `GET /api/mappings/:key/agent-config/resolved` | Actual values, per-field sources, resolution failure code, account readiness (`ready`, `sign-in required`, `refresh failed (transient)`, `missing`, `unknown`). Session ownership is not reported. |
 
 Ordinary mapping CRUD ignores `enabled` and `agentConfig`; creation uses the orchestrator defaults mode when no project row exists. A `stages` change on a configured project calls `inspectAgentReadiness` for the backend dispatch would use (`deps.agentConfig`, bound in `src/index.ts`) and refuses with 409/422 and a fixed code. For a `stages` change on a configured GitHub Actions project, inspection answers `delivery_unreadable` when the default-branch workflow files cannot be read; this and other template codes name the existing workflow sync. Readiness is validated **before** anything is committed: the candidate project config is resolved read-only (`resolveCandidateProjectStageConfig`) and passed to `inspectAgentReadiness(request, deps, candidate)`, so a pending or refused inspection leaves the mode, config head and revision untouched. SQLite is synchronous, so no transaction spans the await; instead `readStageInputsFingerprint` (defaults head, project head, every profile's head revision, status and permissions) is taken before inspecting and re-checked inside the committing transaction (`setProjectStageConfig(..., expectedInputs)`). If any input moved, the PUT answers 409 `stale_inputs` and writes nothing, so stale readiness never overwrites a newer accepted write. PUTs for one project are also serialised. Dispatch checks readiness again.
+
+## BuildDown control-plane access switch
+
+**Off overrides** stored access entries (including admin) and organization claim roles for the same BuildDown `sub` (the control-plane `user.id`). The local `builddown_access_off` table is read uncached on every identity re-check and at sign-in, before admission or sign-in writes. Turning access on restores the existing admission rules; it grants no role itself. Google and Microsoft remain under the orchestrator's access list. Requests do not depend on control-plane availability.
+
+| Identity provider | `sub` on the off list | Result of `matchAccessEntryOrOrgClaim` |
+| -- | -- | -- |
+| `builddown` | yes | `null` (refused), even with an admin access entry or a claim role |
+| `builddown` | no | unchanged (today's rule) |
+| `google` / `microsoft` / other | yes (same string) | unchanged: the off list applies only to `builddown` |
+| `google` / `microsoft` / other | no | unchanged |
+
+The control plane pushes changes with `set_builddown_access`, using only a token with scope `orchestrator:access`. Off upserts the subject and change timestamp; on deletes it. Both operations are idempotent. See [the tool contract](mcp-server.md#tools-the-control-plane-calls-a-cross-repo-contract).

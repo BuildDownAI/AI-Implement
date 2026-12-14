@@ -1,5 +1,6 @@
 import { getDb } from "./dedup.js";
 import { getMappings } from "./config.js";
+import { getRepoPromptFiles } from "./orchestrator-settings.js";
 import { syncWorkflowTemplates, classifySyncError, type WorkflowSyncResult, type ClassifiedSyncError } from "./workflow-sync.js";
 import { isDeployHeld } from "./deploy-hold.js";
 import { gitHubAppErrorChecks, pointAtSetupChecks } from "./setup-checks/recheck.js";
@@ -162,6 +163,8 @@ export async function runWorkflowSync(jobId: number, creds: WorkflowSyncCreds): 
       mapping,
       githubAppId: creds.githubAppId,
       githubAppPrivateKey: creds.githubAppPrivateKey,
+      // When the creation setting ignores the prompt files, the sync must not add them back.
+      seedPromptFiles: getRepoPromptFiles() !== "ignore",
     });
     updateWorkflowSyncStatus(jobId, "completed", { result });
   } catch (err) {

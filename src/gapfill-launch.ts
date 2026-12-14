@@ -7,7 +7,7 @@ import { ghaManagedCredentials, managedRunConfigFields, type ManagedDispatchDeci
 import { getFlySecretsMinVersion, getFlyProcessLevelSecrets } from "./runner-mode.js";
 import { buildEnvelopeDispatchInputs, assertPrivateTransportForCredentials, assertExecutionPolicyCapability, providerDispatchFields, capDispatchFields, skillsRepoDispatchFields, capRunnerEnv, branchPrefixRunnerEnv, skillsRepoRunnerEnv, type DispatchResult } from "./github.js";
 import { buildRunConfig, encodeRunConfig, type RunConfigV1 } from "./run-config.js";
-import { getRetryPolicy } from "./orchestrator-settings.js";
+import { getRetryPolicy, getRepoPromptFiles } from "./orchestrator-settings.js";
 import { createMachine, listAppSecrets, generateSessionToken, generateMachineNonce, buildSessionMachineConfig, guestSize } from "./fly-machines.js";
 import { resolveSessionImage } from "./repo-image.js";
 import { buildProtectedFlyBootstrap } from "./fly-protection-key.js";
@@ -115,6 +115,7 @@ export async function dispatchFlyGapfill(input: DispatchFlyGapfillInput): Promis
       ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
       commentInstruction,
       retryPolicy: getRetryPolicy(),
+      repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
       reviewOnly: input.reviewOnly,
       reviewFix: input.reviewFix,
     }),
@@ -292,6 +293,7 @@ export async function prepareGhaGapfillLaunch(args: PrepareGhaGapfillLaunchArgs)
         ...managedRunConfigFields(ghaDecision),
         runnerImage,
         retryPolicy: getRetryPolicy(),
+        repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
       })
     : {
         issue_id: prLog.issueId,

@@ -31,6 +31,7 @@ import {
   auditActor,
   setRunnerModeTool,
   pauseProjectTool,
+  setProjectRunLimitTool,
   addProjectTool,
   setProjectAgentModeTool,
   SetProjectAgentModeArgsSchema,
@@ -38,6 +39,7 @@ import {
   SetProjectExecutionModeArgsSchema,
   addModelAccountTool,
   setProjectStageTool,
+  SET_PROJECT_STAGE_DESCRIPTION,
   AddModelAccountArgsSchema,
   SetProjectStageArgsSchema,
   addProjectArgsSchema,
@@ -73,6 +75,7 @@ import {
   setProjectExecutionModeAction,
   setRunnerModeAction,
   pauseProjectAction,
+  setRunLimitAction,
   upsertMappingAction,
   triggerWorkflowSyncAction,
   clearDedupEntryAction,
@@ -112,6 +115,7 @@ vi.mock("../admin.js", () => ({
   setProjectExecutionModeAction: vi.fn(),
   setRunnerModeAction: vi.fn(),
   pauseProjectAction: vi.fn(),
+  setRunLimitAction: vi.fn(),
   upsertMappingAction: vi.fn(),
   triggerWorkflowSyncAction: vi.fn(),
   clearDedupEntryAction: vi.fn(),
@@ -1676,10 +1680,12 @@ describe("get_issue_report_card and get_fleet_report thread their arguments (AII
   const system: Caller = SYSTEM_ADMIN;
 
   it("get_issue_report_card passes `issue` through and returns the card verbatim", async () => {
-    (getIssueReportCard as ReturnType<typeof vi.fn>).mockReturnValue({ issue: "AII-1", dispatches: 2, passes: 3, costUsd: 1.5 });
+    const card = { issue: "AII-1", runs: [{ abTests: [{ stage: "implementation", row: "second" }] }], dispatches: 2, passes: 3, costUsd: 1.5 };
+    (getIssueReportCard as ReturnType<typeof vi.fn>).mockReturnValue(card);
     const result = await getIssueReportCardTool(fakeContext("get_issue_report_card"), { caller: system, args: { issue: "AII-1" } });
     expect(getIssueReportCard).toHaveBeenCalledWith("AII-1", []);
-    expect(JSON.parse(result.content[0].text)).toEqual({ issue: "AII-1", dispatches: 2, passes: 3, costUsd: 1.5 });
+    expect(JSON.parse(result.content[0].text)).toEqual(card);
+    expect(JSON.parse(result.content[0].text).runs[0]).not.toHaveProperty("abTest");
   });
 
   it("get_issue_report_card answers the pre-migration error object when the issue is missing or unknown", async () => {
@@ -2039,6 +2045,35 @@ describe("migrated write handlers (AII-713)", () => {
     });
   });
 
+  describe("set_project_run_limit", () => {
+    it("returns an embedded 400 and never calls the action when teamKey is missing", async () => {
+      const result = await setProjectRunLimitTool(fakeContext("set_project_run_limit"), { caller: admin, args: { maxInProgressAiIssues: 6 } });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "teamKey is required" } });
+      expect(setRunLimitAction).not.toHaveBeenCalled();
+    });
+
+    it("returns an embedded 400 and never calls the action when maxInProgressAiIssues is missing", async () => {
+      const result = await setProjectRunLimitTool(fakeContext("set_project_run_limit"), { caller: admin, args: { teamKey: "AII" } });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "maxInProgressAiIssues is required" } });
+      expect(setRunLimitAction).not.toHaveBeenCalled();
+    });
+
+    it("calls setRunLimitAction through ctx.run with teamKey and maxInProgressAiIssues, returning its result verbatim", async () => {
+      (setRunLimitAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 200, body: { updated: true } });
+      const runCalls: RunCall[] = [];
+      const result = await setProjectRunLimitTool(fakeContext("set_project_run_limit", runCalls), { caller: admin, args: { teamKey: "AII", maxInProgressAiIssues: 6 } });
+      expect(setRunLimitAction).toHaveBeenCalledWith("AII", 6);
+      expect(setRunLimitAction).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 200, body: { updated: true } });
+      expect(runCalls).toEqual([{
+        name: "set-project-run-limit",
+        options: { maxRetryAttempts: 1 },
+        result: { status: 200, body: { updated: true } },
+      }]);
+    });
+
+  });
+
   describe("pause_project", () => {
     it("returns an embedded 400 and never calls the action when teamKey is missing", async () => {
       const result = await pauseProjectTool(fakeContext("pause_project"), { caller: admin, args: { paused: true } });
@@ -2333,6 +2368,7 @@ describe("retryPolicy declarations (AII-717)", () => {
     "triggerKgRefreshTool",
     "setRunnerModeTool",
     "pauseProjectTool",
+    "setProjectRunLimitTool",
     "addProjectTool",
     "setProjectAgentModeTool",
     "triggerWorkflowSyncTool",
@@ -3007,7 +3043,11 @@ describe("model administration acceptance through shared actions", () => {
     } } })).status).toBe(400);
   });
 
-  it("stores a planning A/B test and fallback account through set_project_stage", async () => {
+  it("describes all eligible project stages", () => {
+    expect(SET_PROJECT_STAGE_DESCRIPTION).toContain("abTest and fallbackAccountProfileId apply only to the implementation, planning and review stages; a project may have more than one stage under test.");
+  });
+
+  it("stores a review A/B test and fallback account through set_project_stage", async () => {
     const { store, tools } = await setup();
     store.saveAccountProfileRevision(makeStageAgentProfile());
     store.saveAccountProfileRevision({
@@ -3017,10 +3057,10 @@ describe("model administration acceptance through shared actions", () => {
     store.setOrchestratorDefaults(makeStageAgentDefaults());
     store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
     const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
-      teamKey: "AII", stage: "planning", abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
+      teamKey: "AII", stage: "review", abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
     });
     expect(result.isError).toBeUndefined();
-    expect(store.getProjectStageConfig("AII")!.config.stages!.planning).toMatchObject({
+    expect(store.getProjectStageConfig("AII")!.config.stages!.review).toMatchObject({
       abTest: true, fallbackAccountProfileId: "fallback", fallbackModel: "fallback-model",
     });
   });
@@ -3030,7 +3070,7 @@ describe("model administration acceptance through shared actions", () => {
     { name: "disabled profile", patch: { fallbackAccountProfileId: "disabled", fallbackModel: "m" } },
     { name: "missing model", patch: { fallbackAccountProfileId: "fallback" } },
     { name: "entry 1 account", patch: { fallbackAccountProfileId: "health-test", fallbackModel: "m" } },
-    { name: "review stage", stage: "review", patch: { fallbackAccountProfileId: "fallback", fallbackModel: "m" } },
+    { name: "review missing model", stage: "review", patch: { fallbackAccountProfileId: "fallback" } },
   ])("matches the admin route refusal for $name through set_project_stage", async ({ stage = "implementation", patch }) => {
     const { admin, store, tools, deps } = await setup();
     store.saveAccountProfileRevision(makeStageAgentProfile());
@@ -3068,7 +3108,7 @@ describe("model administration acceptance through shared actions", () => {
 
   it.each([
     { teamKey: "missing", stage: "implementation" },
-    { teamKey: "AII", stage: "review", abTest: true },
+    { teamKey: "AII", stage: "review", fallbackAccountProfileId: "missing", fallbackModel: "m" },
     { teamKey: "AII", stage: "implementation", model: " " },
   ])("matches route validation refusal without writing: %j", async args => {
     const { admin, store, tools, deps } = await setup();
@@ -3128,8 +3168,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(22);
-    expect(docs).toContain("twenty-two declared write handlers");
+    expect(writes).toBe(26);
+    expect(docs).toContain("twenty-six declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
@@ -3525,6 +3565,7 @@ describe("set_kg_base_settings", () => {
 
 
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  if (name === "set_builddown_access") return { subject: "grant-test", on: true };
   return name === "deliver_github_webhook"
     ? { event: "pull_request", deliveryId: "unit-delivery", payload: {} }
     : fallback;
@@ -3587,5 +3628,81 @@ describe("grant-only discovery", () => {
     expect(tools.filter(t => toolAllowsCaller(t, SYSTEM_ADMIN))).toEqual([]);
     expect(tools.filter(t => toolAllowsCaller(t, HUMAN_USER))).toEqual([]);
     expect(toolAllowsCaller({ ...tools[0], grant: undefined }, SYSTEM_ADMIN)).toBe(false);
+  });
+});
+
+describe("set_builddown_access", () => {
+  it("saves in one named step, audits the opaque subject, and declares access-only write authority", async () => {
+    const { modules: { tools, access } } = await testDb({ modules: {
+      tools: () => import("../restate/tools.js"), access: () => import("../access-entries.js"),
+    } });
+    const calls: RunCall[] = [];
+    const audit = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const result = await tools.setBuilddownAccessTool(fakeContext("set_builddown_access", calls), {
+        caller: serviceCaller({ grants: ["access"] }), args: { subject: "u-9", on: false },
+      });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: "saved" });
+      expect(calls.map(c => c.name)).toEqual(["save builddown access"]);
+      expect(access.isBuilddownAccessOff({ provider: "builddown", sub: "u-9" })).toBe(true);
+      expect(audit.mock.calls.some(c => String(c[0]).includes("subject=u-9 on=false"))).toBe(true);
+      const source = readFileSync("src/restate/tools.ts", "utf8");
+      const block = source.slice(source.indexOf("export const setBuilddownAccessTool"), source.indexOf("export const DeliverGithubWebhookArgsSchema"));
+      expect(block).toContain('role: "admin"');
+      expect(block).toContain('grant: "access"');
+      expect(block).toContain('grantOnly: true');
+      expect(block).toContain('operation: "write"');
+      expect(block).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
+    } finally { audit.mockRestore(); }
+  });
+});
+
+describe("model settings tools", () => {
+  it("reads for users, saves one model for admins, refuses user writes and returns JSON 400 envelopes", async () => {
+    const { getModelSettingsTool, setModelSettingsTool } = await import("../restate/tools.js");
+    const settings = { model: { contextTokens: 123 } };
+    const get = vi.fn().mockResolvedValue(settings);
+    const set = vi.fn().mockResolvedValue(settings);
+    const objectClient = vi.fn().mockReturnValue({ get, set });
+    const ctx = { ...fakeContext("get_model_settings"), objectClient } as unknown as restate.Context;
+    const result = await getModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines" } });
+    expect(result).toEqual({ content: [{ type: "text", text: JSON.stringify(settings, null, 2) }] });
+    expect(objectClient).toHaveBeenCalledWith(expect.objectContaining({ name: "ModelSettings" }), "fly-machines");
+    expect((await setModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines", model: "model", entry: settings.model } })).isError).toBe(true);
+    expect(set).not.toHaveBeenCalled();
+    expect(await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } })).toEqual(result);
+    expect(set).toHaveBeenCalledWith({ model: "model", entry: settings.model });
+    set.mockRejectedValue(new restate.TerminalError('Invalid entry "model".', { errorCode: 400 }));
+    const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } });
+    expect(JSON.parse(bad.content[0].text)).toEqual({ status: 400, body: { error: 'Invalid entry "model".' } });
+  });
+  it.each(['{"contextTokens":1000000}', "null"])("normalizes JSON text %s before saving", async (entry) => {
+    const { setModelSettingsTool } = await import("../restate/tools.js");
+    const set = vi.fn().mockResolvedValue({});
+    const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
+    await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
+    expect(set).toHaveBeenCalledWith({ model: "test-json", entry: JSON.parse(entry) });
+  });
+
+  it.each(["{", "[]", "1", '"text"'])("refuses bad JSON entry %s without saving", async (entry) => {
+    const { setModelSettingsTool } = await import("../restate/tools.js");
+    const set = vi.fn();
+    const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
+    const result = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
+    expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: expect.stringMatching(/JSON.*object or null/) } });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it("declares read/write roles and retry behavior", () => {
+    const source = readFileSync("src/restate/tools.ts", "utf8");
+    const read = source.split("export const getModelSettingsTool = tool(")[1].split("\n  async (")[0];
+    const write = source.split("export const setModelSettingsTool = tool(")[1].split("\n  async (")[0];
+    expect(read).toContain('role: "user"');
+    expect(read).toContain('operation: "read"');
+    expect(read).not.toContain("retryPolicy");
+    expect(write).toContain("JSON text");
+    expect(write).toContain('role: "admin"');
+    expect(write).toContain('operation: "write"');
+    expect(write).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
   });
 });

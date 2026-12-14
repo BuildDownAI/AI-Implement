@@ -591,3 +591,45 @@ describe("getEffectiveAllowlist", () => {
     error.mockRestore();
   });
 });
+
+describe("BuildDown access switch", () => {
+  it.each(["builddown", "google", "microsoft", "other"])("checks both off-list states for %s with warm admin admission and a live claim", provider => {
+    const identity = { provider, sub: "u-9", email: "ada@example.com" };
+    access.saveAccessEntries([{ kind: "address", value: identity.email, role: "admin" }], null);
+    access.recordOrgClaimRole(identity, "admin", Date.now() + 60_000);
+    const entries = access.listAccessEntries();
+    expect(access.recheckIdentity(identity).status).toBe("ok");
+    for (let i = 0; i < 2; i++) {
+      access.setBuilddownAccess(identity.sub, false);
+      expect(access.isBuilddownAccessOff(identity)).toBe(provider === "builddown");
+      expect(access.matchAccessEntryOrOrgClaim(identity, entries)?.role ?? null).toBe(provider === "builddown" ? null : "admin");
+      expect(access.recheckIdentity(identity).status).toBe(provider === "builddown" ? "denied" : "ok");
+      expect(dedup.getDb().prepare("SELECT subject FROM builddown_access_off").all()).toEqual([{ subject: "u-9" }]);
+    }
+    for (let i = 0; i < 2; i++) {
+      access.setBuilddownAccess(identity.sub, true);
+      expect(access.isBuilddownAccessOff(identity)).toBe(false);
+      expect(access.matchAccessEntryOrOrgClaim(identity, entries)?.role).toBe("admin");
+      expect(access.recheckIdentity(identity).status).toBe("ok");
+      expect(dedup.getDb().prepare("SELECT subject FROM builddown_access_off").all()).toEqual([]);
+    }
+  });
+
+  it("overrides claim-only admission and restores it", () => {
+    const identity = { provider: "builddown", sub: "claim-only", email: "claim@example.com" };
+    access.recordOrgClaimRole(identity, "admin", Date.now() + 60_000);
+    access.setBuilddownAccess(identity.sub, false);
+    expect(access.matchAccessEntryOrOrgClaim(identity, [])).toBeNull();
+    access.setBuilddownAccess(identity.sub, true);
+    expect(access.matchAccessEntryOrOrgClaim(identity, [])?.role).toBe("admin");
+  });
+
+  it("does no database read for other providers", () => {
+    const spy = vi.spyOn(dedup, "getDb").mockImplementation(() => { throw new Error("unexpected database read"); });
+    try {
+      for (const provider of ["google", "microsoft", "other"]) {
+        expect(access.isBuilddownAccessOff({ provider, sub: "u-9" })).toBe(false);
+      }
+    } finally { spy.mockRestore(); }
+  });
+});

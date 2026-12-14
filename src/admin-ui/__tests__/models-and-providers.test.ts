@@ -502,3 +502,258 @@ describe("Import orchestrator credential", () => {
     } finally { win.close(); }
   });
 });
+
+describe("Model settings card", () => {
+  const answer = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+  async function boot(admin = true) {
+    const win = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" }).window;
+    win.isAdmin = () => admin;
+    win.esc = win.escAttr = (value: unknown) => String(value ?? "");
+    let activate!: () => void;
+    let poll!: () => Promise<void>;
+    win.registerPage = (_route: string, callback: () => void) => { activate = callback; };
+    win.setInterval = ((callback: () => Promise<void>, delay: number) => {
+      expect(delay).toBe(60000);
+      poll = callback;
+      return 0;
+    }) as typeof win.setInterval;
+    const tool = vi.fn(async (_path: string, _args: unknown): Promise<unknown> => answer({ initial: {} }));
+    const api = vi.fn(async (path: string, options?: { method?: string; body?: string }) => ({
+      ok: true,
+      json: async () => path.includes('/api/tools/') ? tool(path, JSON.parse(options!.body!).args)
+        : path === '/api/model-accounts' ? { accounts: [] }
+        : path === '/api/agent-defaults' ? { mode: 'legacy', stages: {} } : {},
+    }));
+    win.api = api;
+    win.eval(modelsAndProvidersScript);
+    activate();
+    await vi.waitFor(() => expect(api).toHaveBeenCalledWith('/api/mappings'));
+    const doc = win.document;
+    const selector = doc.querySelector<HTMLSelectElement>('#mp-settings-backend')!;
+    const change = async (backend: string) => {
+      selector.value = backend;
+      await (selector.onchange as Function)();
+    };
+    const click = async (action: string) => {
+      const button = doc.querySelector<HTMLButtonElement>('#mp-settings-' + action)!;
+      await (button.onclick as Function)();
+    };
+    return { win, doc, api, tool, selector, change, click, poll: () => poll(),
+      view: () => doc.querySelector('#mp-settings-view')!.textContent,
+      status: () => doc.querySelector('#mp-settings-status')!.textContent };
+  }
+
+  it('loads ordered runners and ignores out-of-order reads', async () => {
+    const h = await boot();
+    try {
+      expect(Array.from(h.selector.options, o => o.value)).toEqual(['fly-machines', 'github-actions', 'local-docker']);
+      expect(h.api).toHaveBeenCalledWith('/api/tools/get_model_settings', { method: 'POST', body: JSON.stringify({ args: { backend: 'fly-machines' } }) });
+      expect(JSON.parse(h.view()!)).toEqual({ initial: {} });
+      let first!: (value: unknown) => void;
+      let last!: (value: unknown) => void;
+      h.tool.mockImplementationOnce(() => new Promise(resolve => { first = resolve; }));
+      h.tool.mockImplementationOnce(() => new Promise(resolve => { last = resolve; }));
+      const a = h.change('github-actions');
+      const b = h.change('local-docker');
+      await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(3));
+      expect(h.tool).toHaveBeenNthCalledWith(2, '/api/tools/get_model_settings', { backend: 'github-actions' });
+      last(answer({ last: {} })); await b;
+      first(answer({ stale: {} })); await a;
+      expect(JSON.parse(h.view()!)).toEqual({ last: {} });
+    } finally { h.win.close(); }
+  });
+
+  it('saves and removes one exact model, rendering returned maps as text', async () => {
+    const h = await boot();
+    try {
+      await h.change('github-actions');
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'vendor/exact-model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"body":{"temperature":0.2},"contextTokens":1000000}';
+      const map = { 'vendor/exact-model': { contextTokens: 1000000 }, '<img src=x onerror="boom()">': { body: { text: '<script>boom()</script>' } } };
+      h.tool.mockResolvedValueOnce(answer(map));
+      await h.click('save');
+      expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'github-actions', model: 'vendor/exact-model', entry: { body: { temperature: 0.2 }, contextTokens: 1000000 } });
+      expect(JSON.parse(h.view()!)).toEqual(map);
+      expect(h.doc.querySelector('#mp-settings-view img, #mp-settings-view script')).toBeNull();
+      h.tool.mockResolvedValueOnce(answer({ remaining: {} }));
+      await h.click('remove');
+      expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'github-actions', model: 'vendor/exact-model', entry: null });
+      expect(JSON.parse(h.view()!)).toEqual({ remaining: {} });
+    } finally { h.win.close(); }
+  });
+
+  it.each(['save', 'remove'])('preserves a pending %s result or error during polling', async (action) => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      if (action === 'save') {
+        h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
+      } else {
+        // Seed the shown map so the removal names a model that is present.
+        h.tool.mockResolvedValueOnce(answer({ model: {} }));
+        await h.change('github-actions');
+      }
+      const success = action === 'remove' ? 'Removed.' : 'Saved.';
+      // The removal reply keeps the model present so the second iteration can remove it again.
+      const updated = action === 'remove' ? { model: {}, updated: {} } : { updated: {} };
+      for (const failed of [false, true]) {
+        let finish!: (value: unknown) => void;
+        h.tool.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        const callsBefore = h.tool.mock.calls.length;
+        const mutation = h.click(action);
+        await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1));
+
+        // Exercise the actual registered interval callback.
+        await h.poll();
+        expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1);
+        expect(h.status()).toBe('Loading…');
+        finish(failed
+          ? { isError: true, content: [{ text: 'save failed' }] }
+          : answer(updated));
+        await mutation;
+        expect(JSON.parse(h.view()!)).toEqual(updated);
+        expect(h.status()).toBe(failed ? 'save failed' : success);
+        await h.poll();
+        expect(h.tool).toHaveBeenCalledTimes(callsBefore + 1);
+        expect(JSON.parse(h.view()!)).toEqual(updated);
+        expect(h.status()).toBe(failed ? 'save failed' : success);
+      }
+      // An explicit Refresh can still reload the selected runner.
+      h.tool.mockResolvedValueOnce(answer({ refreshed: {} }));
+      await h.win.loadModelsAndProviders();
+      expect(JSON.parse(h.view()!)).toEqual({ refreshed: {} });
+    } finally { h.win.close(); }
+  });
+
+  it('rejects empty model ids and malformed JSON without a mutation', async () => {
+    const h = await boot();
+    try {
+      for (const action of ['save', 'remove']) {
+        await h.click(action);
+        expect(h.status()).toContain('Model id is required');
+        await h.poll();
+        expect(h.status()).toContain('Model id is required');
+      }
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{';
+      await h.click('save');
+      expect(h.status()).toContain('valid JSON');
+      await h.poll();
+      expect(h.status()).toContain('valid JSON');
+      expect(JSON.parse(h.view()!)).toEqual({ initial: {} });
+      expect(h.tool).toHaveBeenCalledTimes(1);
+    } finally { h.win.close(); }
+  });
+
+  it('starts with an empty entry, shows its shape, and never saves an untouched field', async () => {
+    const h = await boot();
+    try {
+      const entry = h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!;
+      expect(entry.value).toBe('');
+      expect(entry.placeholder).toBe('{ "contextTokens": 1000000 }');
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'stored-model';
+      await h.click('save');
+      expect(h.status()).toBe('Entry must be valid JSON.');
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(0);
+    } finally { h.win.close(); }
+  });
+
+  it.each([null, [], 1, 'x'])('refuses a %j entry because Save needs a JSON object', async (value) => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'vendor/model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = JSON.stringify(value);
+      await h.click('save');
+      expect(h.status()).toBe('Entry must be a JSON object.');
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(0);
+    } finally { h.win.close(); }
+  });
+
+  it('trims the model id for Save and Remove', async () => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = ' vendor/model ';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
+      h.tool.mockResolvedValueOnce(answer({ 'vendor/model': { contextTokens: 1000 } }));
+      await h.click('save');
+      expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'fly-machines', model: 'vendor/model', entry: { contextTokens: 1000 } });
+      await h.click('remove');
+      expect(h.tool).toHaveBeenLastCalledWith('/api/tools/set_model_settings', { backend: 'fly-machines', model: 'vendor/model', entry: null });
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(2);
+    } finally { h.win.close(); }
+  });
+
+  it('refuses to remove a model that the shown map lacks, as literal text', async () => {
+    const h = await boot();
+    try {
+      const model = '<img src=x onerror="boom()">';
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = model;
+      await h.click('remove');
+      expect(h.status()).toBe('Model ' + model + ' is not in the map.');
+      expect(h.doc.querySelector('#mp-settings-status img')).toBeNull();
+      expect(h.tool.mock.calls.filter(([path]) => path === '/api/tools/set_model_settings')).toHaveLength(0);
+    } finally { h.win.close(); }
+  });
+
+  it('reports Saved. after a save and Removed. after a removal', async () => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'vendor/model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{}';
+      h.tool.mockResolvedValueOnce(answer({ 'vendor/model': {} }));
+      await h.click('save');
+      expect(h.status()).toBe('Saved.');
+      await h.click('remove');
+      expect(h.status()).toBe('Removed.');
+    } finally { h.win.close(); }
+  });
+
+  it.each([
+    [answer({ status: 400, body: { error: 'invalid entry' } }), 'invalid entry'],
+    [{ isError: true, content: [{ type: 'text', text: 'permission denied' }] }, 'permission denied'],
+    [{}, 'Invalid model settings response'],
+    [{ content: [] }, 'Invalid model settings response'],
+    [{ content: [{ text: '{' }] }, 'Invalid model settings response'],
+  ])('shows tool failures and keeps other page flows working (%j)', async (response, message) => {
+    const h = await boot();
+    try {
+      h.tool.mockResolvedValue(response);
+      await h.win.loadModelsAndProviders();
+      expect(h.status()).toBe(message);
+      expect(h.api).toHaveBeenCalledWith('/api/model-accounts');
+      expect(h.api).toHaveBeenCalledWith('/api/agent-defaults');
+      expect(h.api).toHaveBeenCalledWith('/api/mappings');
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
+      await h.click('save');
+      expect(h.status()).toBe(message);
+    } finally { h.win.close(); }
+  });
+
+  it('ignores a save completed after switching runners', async () => {
+    const h = await boot();
+    try {
+      h.doc.querySelector<HTMLInputElement>('#mp-settings-model')!.value = 'model';
+      h.doc.querySelector<HTMLTextAreaElement>('#mp-settings-entry')!.value = '{"contextTokens":1000}';
+      let finish!: (value: unknown) => void;
+      h.tool.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const saving = h.click('save');
+      await vi.waitFor(() => expect(h.tool).toHaveBeenCalledTimes(2));
+      h.tool.mockResolvedValueOnce(answer({ other: {} }));
+      await h.change('local-docker');
+      finish(answer({ stale: {} })); await saving;
+      expect(JSON.parse(h.view()!)).toEqual({ other: {} });
+    } finally { h.win.close(); }
+  });
+
+  it('offers only runner selection and the map to a read-only user', async () => {
+    const h = await boot(false);
+    try {
+      expect(h.selector).toBeTruthy();
+      expect(JSON.parse(h.view()!)).toEqual({ initial: {} });
+      expect(h.doc.querySelector('#mp-settings-card input, #mp-settings-card textarea, #mp-settings-card button')).toBeNull();
+      await h.change('local-docker');
+      expect(h.tool.mock.calls.every(([path]) => path === '/api/tools/get_model_settings')).toBe(true);
+    } finally { h.win.close(); }
+  });
+});

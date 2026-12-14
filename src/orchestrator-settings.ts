@@ -15,6 +15,7 @@ export const KG_BASE_REPO_KEY = "kg_base_repo";
 export const KG_SOURCES_YML_KEY = "kg_sources_yml";
 export const KG_CODE_REPO_KEY = "kg_code_repo";
 export const KG_GRAPH_LABEL_KEY = "kg_graph_label";
+export const REPO_PROMPT_FILES_KEY = "repo_prompt_files";
 export const LINEAR_PICKUP_LABEL_KEY = "linear_pickup_label";
 export const RUNNER_IMAGE_ALLOWED_PREFIXES_KEY = "runner_image_allowed_prefixes";
 
@@ -225,6 +226,18 @@ export function getLinearPickupLabel(): string {
     return value ? value : DEFAULT_LINEAR_PICKUP_LABEL;
   } catch {
     return DEFAULT_LINEAR_PICKUP_LABEL;
+  }
+}
+
+/** Defaults to use when the row is missing, unknown, or unreadable to preserve existing behavior. */
+export function getRepoPromptFiles(): "ignore" | "use" {
+  try {
+    const row = getDb().prepare("SELECT value FROM settings WHERE key = ?").get(REPO_PROMPT_FILES_KEY) as
+      | { value: string }
+      | undefined;
+    return row?.value === "ignore" ? "ignore" : "use";
+  } catch {
+    return "use";
   }
 }
 

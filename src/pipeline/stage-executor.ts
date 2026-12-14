@@ -1,6 +1,7 @@
-import type { FailureRecord } from "./failure-classification.js";
+import { modelSettingsNotApplied, type FailureRecord } from "./failure-classification.js";
+import type { ModelSettings } from "../model-settings.js";
 import { randomUUID } from "node:crypto";
-import { STAGE_NAMES, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
+import { STAGE_NAMES, type AccountAuthMode, type StageName, type StageSelection, type StageAccount } from "../agent-config.js";
 import type { AccountFallbacks, ResolvedAgentSnapshotV1 } from "../run-config.js";
 import { ModelAuthClientError, type ModelAuthClient } from "../model-auth-client.js";
 import {
@@ -13,10 +14,13 @@ import { CodexExecutor, CodexRecoveryRequiredError, type CodexExecutorOptions } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "./steps/install-skills.js";
-import { recordInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
+import { collectedInvocations, recordInvocation, recordTimedOutInvocation, recordOpenRouterGenerations } from "./job-accounting.js";
 import { createCodexPlanningDriver, createCodexReviewDriver } from "./codex-planning-adapter.js";
 import {
+  INVOCATION_REQUEST_USAGE_MAX,
+  RUN_REQUEST_USAGE_MAX,
   sanitizeAttribution,
+  attrId,
   type InvocationAttributionV1,
   type InvokeParams,
   type LLMExecutor,
@@ -37,22 +41,6 @@ function emptyTelemetry(outcome: RunTelemetry["outcome"]): RunTelemetry {
 /** The meter's `/api/v1` origin without that last segment: Claude Code appends its own `/v1/messages`. */
 function claudeMeterBaseUrl(meterBaseUrl: string): string {
   return meterBaseUrl.replace(/\/v1$/, "");
-}
-
-/**
- * Real context windows for OpenRouter models larger than the 200,000 tokens Claude Code assumes for
- * a model it does not know, keyed by the exact model name sent to OpenRouter. The name itself is
- * never changed: it is the key for attribution, prices and the A/B test. A value above a model's
- * real size makes OpenRouter refuse a long request, so add a model only from its published size.
- */
-const OPENROUTER_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
-  "deepseek/deepseek-v4.1-flash-1017": 1_000_000,
-};
-
-/** The context-size override for the selected OpenRouter model, or `undefined` for any other model or provider. */
-function claudeContextTokens(provider: string, model: string): string | undefined {
-  if (provider !== "openrouter" || !Object.hasOwn(OPENROUTER_CONTEXT_WINDOWS, model)) return undefined;
-  return String(OPENROUTER_CONTEXT_WINDOWS[model]);
 }
 
 /**
@@ -89,6 +77,7 @@ export class AgentRecoveryRequiredError extends Error {
 type ClaudeLike = { invoke(params: InvokeParams, options?: ClaudeInvokeOptions): Promise<LLMResult> };
 
 export interface StageExecutorOptions {
+  callDetails?: boolean;
   /** Meter startup seam; a rejection falls back to the fixed OpenRouter endpoint. */
   startMeter?: (options?: StartOpenRouterMeterOptions) => Promise<OpenRouterMeter>;
   accountFallbacks?: AccountFallbacks;
@@ -118,6 +107,11 @@ export interface StageExecutorOptions {
    * Stage executors in that process share it; dispatched planning and implementation differ. Absent = a new one.
    */
   openrouterSessionId?: string;
+  /**
+   * Per-model saved body parameters, Claude Code environment variables, and context sizes, keyed by
+   * the exact model id of a call. Absent = no settings: no body or env is added and no context size is overridden.
+   */
+  modelSettings?: ModelSettings;
 }
 
 /** Provider failures that permit trying the next configured account. Planning uses model fallback only. */
@@ -286,6 +280,16 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       // Codex has a timeout, not a native turn cap: never forward one.
       if (selection.agent === "codex") delete call.maxTurns;
 
+      // An own-key lookup by the exact model id of this call: a fallback or A/B model uses its own
+      // entry, and an inherited key is ignored. A save changes one model entry; the run config
+      // carries the runner's full settings map.
+      const settings = options.modelSettings && Object.hasOwn(options.modelSettings, selection.model)
+        ? options.modelSettings[selection.model]
+        : undefined;
+      // An empty body asks for nothing, so it behaves like no body.
+      const addBody = settings?.body && Object.keys(settings.body).length > 0 ? settings.body : undefined;
+      const contextTokens = settings?.contextTokens;
+
       // False until the guards pass: a hold rejection never reached an executor, so it is not a model call.
       let reachedExecutor = false;
       let meter: OpenRouterMeter | undefined;
@@ -300,13 +304,34 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             : new AgentRecoveryRequiredError("held", profileId);
         }
         if (selection.agent === "claude" && claudeHeld) throw claudeHeld;
+        // Bedrock cannot use the HTTP body-parameter proxy. Fail before auth checkout.
+        if (addBody && selection.provider === "bedrock") {
+          throw modelSettingsNotApplied(stage, `model settings cannot be applied: provider ${selection.provider} is not supported`);
+        }
         if (selection.provider === "openrouter") {
           meterAttempted = true;
           try {
-            meter = await (options.startMeter ?? startOpenRouterMeter)({ sessionId: openrouterSessionId });
+            meter = await (options.startMeter ?? startOpenRouterMeter)({
+              sessionId: openrouterSessionId,
+              ...(addBody ? { addBody: { [selection.model]: addBody } } : {}),
+            });
             call.openrouterBaseUrl = meter.baseUrl;
           } catch {
+            // With a saved body the meter is the only place it can be applied, so a start failure
+            // stops the call. Without one the run reaches OpenRouter directly, as before.
+            if (addBody) throw modelSettingsNotApplied(stage, "model settings cannot be applied: the OpenRouter meter did not start");
             console.warn(OPENROUTER_METER_START_WARNING);
+          }
+        }
+        if (addBody && selection.provider !== "openrouter") {
+          try {
+            meter = await (options.startMeter ?? startOpenRouterMeter)({
+              upstream: selection.agent === "claude" ? "https://api.anthropic.com" : "https://api.openai.com",
+              addBody: { [selection.model]: addBody },
+            });
+            if (selection.agent === "codex") call.openrouterBaseUrl = `${new URL(meter.baseUrl).origin}/v1`;
+          } catch {
+            throw modelSettingsNotApplied(stage, "model settings cannot be applied: the proxy did not start");
           }
         }
         reachedExecutor = true;
@@ -322,15 +347,22 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             try {
               // A started meter serves Claude too: point it at the meter's origin and keep loopback
               // traffic off any proxy. The meter forwards each path unchanged to the fixed origin.
-              const baseEnv = selection.provider === "openrouter" && meter
-                ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: claudeMeterBaseUrl(meter.baseUrl) })
+              const baseEnv = meter
+                ? withMeterNoProxy({ ...selected.env, ANTHROPIC_BASE_URL: selection.provider === "openrouter" ? claudeMeterBaseUrl(meter.baseUrl) : new URL(meter.baseUrl).origin })
                 : selected.env;
-              // Set independently of the meter: a failed meter start leaves the run on the direct
-              // OpenRouter endpoint, which still has the model's larger window.
-              const contextTokens = claudeContextTokens(selection.provider, selection.model);
-              const env = contextTokens === undefined
-                ? baseEnv
-                : { ...baseEnv, CLAUDE_CODE_MAX_CONTEXT_TOKENS: contextTokens };
+              // The context size comes only from this model's settings, on any provider. Set
+              // independently of the meter: a failed meter start leaves the run on the direct
+              // endpoint, which still has the model's larger window.
+              const env = {
+                ...baseEnv,
+                ...settings?.env,
+                ...(contextTokens === undefined ? {} : { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) }),
+                // A review call never loads CLAUDE.md (managed, user or project memory): Claude Code
+                // otherwise adds this repository's ~49 KB file to every request, and the reviewer
+                // needs the diff, not the guide (AII-2358). Per invocation, so planning and
+                // implementation still load it. The pinned 2.1.293 CLI honours this variable.
+                ...(stage === "review" ? { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" } : {}),
+              };
               return await getClaude().invoke(call, { env });
             } catch (err) {
               if (isPossiblyLiveChild(err)) {
@@ -348,6 +380,9 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         } else {
           result = await getCodex(profileId, stage, implementationFullAccess).invoke(call);
         }
+        if (addBody && meter?.refused()) {
+          throw modelSettingsNotApplied(stage, `model settings could not be applied to this request: ${meter.settingsProblem()}`);
+        }
         if (meterAttempted) {
           calls = meter?.calls();
           result = { ...result, telemetry: {
@@ -355,12 +390,14 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             costUsd: meter ? meteredCostUsd(calls!) : null,
           } };
         }
+        const settingsProblem = addBody ? meter?.settingsProblem() : null;
+        if ((result.failure || result.exitCode !== 0) && settingsProblem) result = { ...result, settingsProblem };
         const telemetry = result.telemetry;
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
-        recordInvocationOf(attribution, telemetry, result.attempts);
+        recordInvocationOf(attribution, telemetry, result.attempts, result.failure, options.callDetails, params);
         recordGenerationsOf(invocationId, calls);
-        return withAttribution(telemetry === result.telemetry ? result : { ...result, telemetry }, attribution);
+        return withAttribution(stripResultRows(result), attribution);
       } catch (err) {
         // A Codex executor that holds (child not terminated, auth sync or checkpoint uncertain) holds the
         // profile for every stage; the error itself propagates unchanged.
@@ -368,6 +405,14 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         const category = (err as { category?: unknown } | null)?.category;
         if (category === "checkpoint_uncertain" || category === "checkpoint_rejected") {
           heldProfiles.set(selection.accountProfileId, err as Error);
+        }
+        // Recovery markers must reach the configured-run owner so it keeps the profile held.
+        const recoveryRequired = err instanceof CodexRecoveryRequiredError
+          || err instanceof AgentRecoveryRequiredError
+          || isPossiblyLiveChild(err)
+          || category === "checkpoint_uncertain" || category === "checkpoint_rejected";
+        if (!recoveryRequired && addBody && meter?.refused()) {
+          err = modelSettingsNotApplied(stage, `model settings could not be applied to this request: ${meter.settingsProblem()}`);
         }
         if (account && err instanceof ModelAuthClientError) {
           // Checkout errors have fixed, public categories, never credential-bearing messages.
@@ -378,6 +423,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           } satisfies FailureRecord });
         }
         if (err instanceof Error || (typeof err === "object" && err !== null)) {
+          const settingsProblem = addBody ? meter?.settingsProblem() : null;
+          if (settingsProblem) Object.assign(err, { settingsProblem });
           if (meterAttempted) {
             calls = meter?.calls();
             Object.assign(err, { telemetry: {
@@ -390,7 +437,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
-          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts);
+          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts, (err as { failure?: FailureRecord } | null)?.failure, options.callDetails, params);
+          if (carried) Object.assign(err, { telemetry: stripRows(carried) });
           recordGenerationsOf(invocationId, calls);
         }
         throw err;
@@ -401,15 +449,121 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   };
 }
 
+export interface LegacyRecordingOptions {
+  callDetails?: boolean;
+  /**
+   * The resolved model of the run (`claudeModel || workflowModel || DEFAULT_MODEL` in `run-autonomous.ts`).
+   * Forwarded to the legacy executor when the call supplies no non-empty `model`, so the subprocess runs
+   * the model the attribution charges; a call's own non-empty `params.model` (a per-phase override such
+   * as `.ai-implement/config.yml` `models.review`) is forwarded and charged instead.
+   */
+  model: string;
+  /** The legacy subprocess's provider; defaults to `anthropic`. A legacy Bedrock run sets `bedrock`. */
+  provider?: "anthropic" | "bedrock";
+  /**
+   * The legacy subprocess's credential: `bedrock` for a Bedrock run, otherwise `claude-subscription`
+   * when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `anthropic-api-key`.
+   */
+  authMode: AccountAuthMode;
+}
+
+/**
+ * Wraps a legacy (no-snapshot) executor so every model call is recorded for the job's result.
+ * The legacy executor's parameters, results and errors pass through unchanged; only the run-scoped
+ * invocation list grows. The identity is a placeholder — `snapshotId` is `"legacy"` and `profileId`
+ * is null — because a legacy run has no snapshot; the orchestrator discards runner identities and
+ * stores its own placeholders (`src/agent-usage.ts`).
+ */
+export function createLegacyRecordingExecutor(legacy: LLMExecutor, options: LegacyRecordingOptions): LLMExecutor {
+  return {
+    async invoke(params: InvokeParams): Promise<LLMResult> {
+      const stage = legacyStage(params.agentStage);
+      // Charge the model the call actually sends: a per-phase override (non-empty `params.model`)
+      // wins, otherwise the run's resolved model. Forward the same value, or a call that omitted the
+      // model would make the CLI fall back to its own default while the attribution named another.
+      const model = typeof params.model === "string" && params.model.length > 0 ? params.model : options.model;
+      const forwarded: InvokeParams = { ...params, model };
+      // Record even when the projection is invalid: `postRunnerResult` drops a malformed record and
+      // reports `invocationsDropped`, keeping the job's usage `partial` instead of silently complete.
+      const attribution = {
+        version: 1,
+        invocationId: `${stage}-${randomUUID()}`,
+        stage,
+        snapshotId: "legacy",
+        agent: "claude",
+        provider: options.provider ?? "anthropic",
+        model,
+        profileId: null,
+        authMode: options.authMode,
+        limit: params.maxTurns != null ? { kind: "max_turns", value: params.maxTurns } : null,
+        outcome: "unknown",
+        usage: null,
+      } satisfies InvocationAttributionV1;
+      const recorded = sanitizeAttribution(attribution) ?? attribution;
+      try {
+        const result = await legacy.invoke(forwarded);
+        recordInvocationOf(withOutcome(recorded, result.failure ? "error" : "success", result.telemetry), result.telemetry, result.attempts, result.failure, options.callDetails, params);
+        return stripResultRows(result);
+      } catch (err) {
+        const carried = (err as { telemetry?: RunTelemetry } | null)?.telemetry;
+        recordInvocationOf(withOutcome(recorded, "error", carried), carried, (err as { attempts?: number } | null)?.attempts, (err as { failure?: FailureRecord } | null)?.failure, options.callDetails, params);
+        if (carried) Object.assign(err as object, { telemetry: stripRows(carried) });
+        throw err;
+      }
+    },
+  };
+}
+
+/** A legacy call's stage; every current call passes one, so implementation is only a safety value. */
+function legacyStage(value: unknown): StageName {
+  return typeof value === "string" && (STAGE_NAMES as readonly string[]).includes(value) ? (value as StageName) : "implementation";
+}
+
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */
-function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined): void {
+function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined, failure?: FailureRecord, callDetails?: boolean, params?: InvokeParams): void {
+  if (failure?.code === "INVOCATION_TIMEOUT") recordTimedOutInvocation(attribution.invocationId);
   const count = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
   recordInvocation({
     attribution,
+    ...(callDetails ? { details: {
+      kind: attrId(params?.callKind) ? params.callKind : null,
+      turns: Number.isSafeInteger(telemetry?.numTurns) && telemetry!.numTurns! >= 0 ? telemetry!.numTurns : null,
+      durationMs: count(telemetry?.durationMs) === null ? null : Math.round(telemetry!.durationMs!),
+      requestUsage: checkedRows(telemetry),
+    } } : {}),
     cacheReadTokens: count(telemetry?.cacheReadTokens),
     cacheCreationTokens: count(telemetry?.cacheCreationTokens),
     attempts: Number.isSafeInteger(attempts) && (attempts as number) >= 1 ? (attempts as number) : 1,
   });
+}
+
+function stripRows(telemetry: RunTelemetry): RunTelemetry {
+  if (!("requestUsage" in telemetry)) return telemetry;
+  const { requestUsage: _rows, ...rest } = telemetry;
+  return rest;
+}
+
+function stripResultRows(result: LLMResult): LLMResult {
+  return result.telemetry && "requestUsage" in result.telemetry
+    ? { ...result, telemetry: stripRows(result.telemetry) } : result;
+}
+
+function checkedRows(telemetry: RunTelemetry | undefined): Exclude<RunTelemetry["requestUsage"], undefined> {
+  const rows = telemetry?.requestUsage;
+  if (rows == null) return null;
+  if (rows.length === 0 && (telemetry!.tokensIn == null || telemetry!.tokensOut == null)) return null;
+  const sums = rows.reduce<number[]>((acc, row) => acc.map((v, i) => v + row[i]!), [0, 0, 0, 0]);
+  const call = [telemetry!.tokensIn, telemetry!.cacheReadTokens ?? null, telemetry!.cacheCreationTokens ?? null, telemetry!.tokensOut];
+  const previous = collectedInvocations().reduce((n, r) => n + (r.details?.requestUsage?.length ?? 0), 0);
+  const reason = rows.length > INVOCATION_REQUEST_USAGE_MAX ? "call_row_limit"
+    : previous + rows.length > RUN_REQUEST_USAGE_MAX ? "run_row_limit"
+    : call[0] == null || call[3] == null ? "missing_token_sums"
+    : sums.some((v, i) => call[i] != null && v !== call[i]) ? "token_sum_mismatch" : null;
+  if (reason) {
+    console.warn(`[runner] requestUsage rejected ${JSON.stringify({ reason, rowCount: rows.length, columnSums: sums, callSums: call })}`);
+    return null;
+  }
+  return rows;
 }
 
 /**

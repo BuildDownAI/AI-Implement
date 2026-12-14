@@ -1,3 +1,4 @@
+import { getRepoPromptFiles } from "./orchestrator-settings.js";
 /** The GitHub Actions planning launch, split out of `dispatchPlanning` (AII-1052) so a
  * workflow step can call it. `dispatchPlanning` owns admission: it reserves capacity before
  * `preparePlanningLaunch` and releases it based on what `launchPlanningRun` returns. Nothing
@@ -206,6 +207,7 @@ async function buildPlanningLaunch(
         // Planning has no retry loop, so nothing is stamped — but retryPolicy is
         // required on EnvelopeDispatchOpts, so every call site must say so explicitly.
         retryPolicy: null,
+        repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
       })
     : {
         issue_id: issue.id,
@@ -485,6 +487,7 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
           runnerCallbackUrl: runnerCallbackUrl || undefined,
           planningContext: { ...planningContextInputs, ...(args.pastLessons ? { pastLessons: args.pastLessons } : {}) },
           retryPolicy: null,
+          repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
         }),
         ...managedRunConfigFields(protectedLaunch),
       };

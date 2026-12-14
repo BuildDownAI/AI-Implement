@@ -48,6 +48,43 @@ For an older database it checks `PRAGMA table_info(mappings)` and adds the missi
 column with the same default. Existing projects read as `shared`; repeated boots
 leave it unchanged. Older orchestrators ignore the column on rollback.
 
+### Merge capture rows
+
+`initMergeCaptureTable()` (`src/merge-capture.ts`) creates `pr_merge_capture` lazily, on the first
+capture or store call, and adds nullable columns when `PRAGMA table_info` shows them missing
+(section 6, rules 1 and 2). Because the insert names every column it writes, an older orchestrator
+ignores the columns on rollback.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `merge_commit_sha` | TEXT nullable | Pull request response's `merge_commit_sha` |
+| `head_sha` | TEXT nullable | Pull request response's `head.sha`, the head at capture time after merge |
+| `additions` | INTEGER nullable | Pull request response's added line count |
+| `deletions` | INTEGER nullable | Pull request response's deleted line count |
+| `changed_files` | INTEGER nullable | Pull request response's changed file count |
+| `declared_files` | INTEGER nullable | Distinct file paths the issue body declared, from `parseDeclaredFiles` |
+| `declared_criteria` | INTEGER nullable | Checkbox lines in the body's `## Acceptance Criteria` section |
+| `capture_rule` | INTEGER nullable | NULL for a row written before this column existed, or for a merge not captured yet. Below `CAPTURE_RULE` means captured with an older rule and due again. Equal to `CAPTURE_RULE` means captured with the current rule, or marked as a gone pull request |
+| `capture_sent_at` | INTEGER nullable | Epoch milliseconds of the last accepted send; NULL when never sent. A row is not sent again until an hour has passed |
+
+The five metadata values come from the existing GitHub pull request response at capture time
+and are written together in the capture upsert, including on conflict. Absent or wrong-type
+fields are stored as NULL; valid zero counts are preserved. There is no later correction.
+
+The two declared-size values are written only when the row is recorded
+(`recordMergeForCapture`), from the issue body then read through `findByKey`. They are not part
+of the capture output, and `capturePrMerge` never writes them. NULL means "not known": it covers
+a row recorded with no issue identifier, a failed tracker read, and every row that predates the
+columns. A capture of such a row does not fill them, so they stay NULL rather than being
+"NULL until recaptured".
+
+`CAPTURE_RULE` (`src/merge-capture.ts`) is `3` for this metadata capture. A later change to what
+the capture stores raises it by one, and every row below the new value is captured again with
+no other code. The declared-size columns are the exception: they are recorded, not captured, so
+adding them did not raise the rule. `mergesToCapture` selects older-rule rows for recapture using
+the existing send cooldown; `markCaptureGone` leaves `merged_at` alone because the reviewer
+scorecard reads it.
+
 ### Breaker project and identifier
 
 `initDispatchBreakerTable()` (`src/dispatch-breaker.ts`) adds two nullable columns when `PRAGMA table_info(dispatch_breaker)` shows them missing: `project TEXT`, the project (the mapping key) an issue and phase last failed or parked for, and `issue_identifier TEXT`, the tracker's identifier for the issue (such as `AII-123`). An issue whose every dispatch failed may have no `dispatch_log` or `dispatched` row, and `dispatch_log` rows are pruned, so the breaker row keeps both itself. Every writer passes what it knows as a `BreakerSubject` (`recordDispatchFailure` and `parkIssue`); a field it names replaces the stored value and a field it leaves `null` keeps it, and `recordDispatchSuccess` leaves both alone. Rows from before a column read `null` until their next failure or park names it.
@@ -280,5 +317,18 @@ can reopen a resolved finding and clear stale fixed credit.
 ## OpenRouter generation ids
 
 `model_invocation_attribution.usage_json.openrouterGenerations` optionally holds the invocation's ordered OpenRouter generation-id array. Dispatch-scoped updates add it only when absent, in the same transaction as invocation inserts; replays preserve the first array and all other usage keys. This requires no migration or backfill. Accounting readers ignore the key. These updates do not move `changed_at`: attribution triggers cover INSERT and UPDATE OF status only.
+
+## Call details
+
+`model_invocation_attribution.usage_json` also carries the optional call metadata an invocation record may supply in `details` (AII-2323), written by `recordInvocationAttribution` at insert:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `kind` | string or null | Call kind, for example `in-loop-review` |
+| `turns` | number or null | Harness-reported turn count (Claude Code only; Codex reports none) |
+| `durationMs` | number or null | Call duration in milliseconds |
+| `requestUsage` | array of four-number rows or null | One row per model request: `[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]`; `inputTokens` includes the cached tokens |
+
+A record without `details` stores the four keys as explicit `null`. The write is insert-only, like every other usage value: a repeated delivery for the same `invocation_id` changes only the status, so the first values stand, including through the timeout upgrade. `usage_json` is free call data, so this needs no migration or backfill, and a reader ignores a key it does not know. Continuing updates (for example the OpenRouter cost sweep) use `json_set` and leave these keys untouched.
 
 `usage_json.costSource` is `"openrouter-generation"` only when the background sweep in `src/openrouter-costs.ts` stored a cost it read from OpenRouter by those generation ids. That sweep runs one transaction per row: it sets `usage_json.costUsd` (a number), `usage_json.costStatus` to `reported` and `usage_json.costSource` with `json_set`, only while `costUsd` is still null, so a repeat or an already-reported cost is never overwritten. When the update changed the attribution row, the same transaction sets `changed_at` to now in `dispatch_log` and `review_fix_attempts` for that `dispatch_id`, because the attribution triggers fire on INSERT and status changes only; without this write `list_job_accounting` would keep serving the old record with no cost. A sweep that stores nothing moves no `changed_at`.

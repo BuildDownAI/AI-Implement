@@ -138,7 +138,7 @@ For an `openrouter-api-key` profile, the selected model environment contains the
 | `ANTHROPIC_API_KEY` | Empty string |
 | `OPENROUTER_API_KEY` | The selected API key |
 
-The endpoint is fixed in code; inherited endpoints and credentials cannot override it. During a stage call the stage executor rewrites `ANTHROPIC_BASE_URL` to its loopback meter origin, and the meter forwards every path to that fixed endpoint. Claude Code uses the bearer token, with the Anthropic API key explicitly empty. Codex reads `OPENROUTER_API_KEY` through its dedicated OpenRouter provider. Other auth modes receive neither the OpenRouter key nor the Anthropic base URL. Configured repository processes (install, setup, verify and teardown) receive neither the key nor the endpoint.
+The endpoint is fixed in code; inherited endpoints and credentials cannot override it. During a stage call the stage executor rewrites `ANTHROPIC_BASE_URL` to its loopback meter origin, and the meter forwards every path to that fixed endpoint. Claude Code uses the bearer token, with the Anthropic API key explicitly empty. Codex reads `OPENROUTER_API_KEY` through its dedicated OpenRouter provider. Other auth modes receive no OpenRouter key. Direct `anthropic-api-key` and `claude-subscription` calls receive the loopback proxy origin as `ANTHROPIC_BASE_URL` only when their model has saved body parameters; the upstream is `https://api.anthropic.com`, with no sticky-routing header. Bedrock with saved body parameters is refused. Configured repository processes (install, setup, verify and teardown) receive neither the key nor the endpoint.
 
 The model name passes through unchanged: use an OpenRouter model ID such as `anthropic/<model>`. Environment tests cover construction and stripping; a post-landing operator run against the pinned Claude Code version remains the integration proof.
 
@@ -146,7 +146,18 @@ A Claude Code run on OpenRouter stores the OpenRouter cost measured by the stage
 
 ### API keys and Codex stages
 
-An `openai-api-key` profile works for every Codex stage, including review and planning, which run `codex app-server`. The invocation env carries the key as `CODEX_API_KEY`. `codex exec` reads that variable directly. The app-server path has no `auth.json`, and its built-in `openai` provider does not read the variable, so the executor selects a provider named `openai_api_key` whose `env_key` is `CODEX_API_KEY` (`base_url` is `OPENAI_BASE_URL` when the invocation sets an allowed one, else `https://api.openai.com/v1`). The provider is chosen the same way in the view's `config.toml`, the argv and the thread request. `CODEX_API_KEY` stays in the shell-environment exclusion list, so the Codex process has the key and the commands the model runs do not. A run without `CODEX_API_KEY` in its env keeps the built-in provider.
+An `openai-api-key` profile works for every Codex stage, including review and planning, which run `codex app-server`. The invocation env carries the key as `CODEX_API_KEY`. `codex exec` reads that variable directly. The app-server path has no `auth.json`, and its built-in `openai` provider does not read the variable, so the executor selects a provider named `openai_api_key` whose `env_key` is `CODEX_API_KEY` (`base_url` is the loopback proxy origin + `/v1` for saved body parameters, otherwise `OPENAI_BASE_URL` when the invocation sets an allowed one, else `https://api.openai.com/v1`). A proxied `codex exec` call also selects this API-key provider. A selected `OPENAI_BASE_URL` together with the direct proxy is refused before spawn with `MODEL_SETTINGS_NOT_APPLIED`. The provider is chosen the same way in the view's `config.toml`, the argv and the thread request. `CODEX_API_KEY` stays in the shell-environment exclusion list, so the Codex process has the key and the commands the model runs do not. A run without `CODEX_API_KEY` in its env keeps the built-in provider.
+
+Direct ChatGPT plan calls with saved body parameters use the same proxy URL in their
+provider argv and generated `config.toml`, forwarding to `https://api.openai.com`.
+Both direct Codex providers disable websockets. Direct calls without saved body
+parameters keep their existing route. Direct proxies preserve executor-reported cost
+and record no OpenRouter generations; credentials remain unchanged request headers
+and are never logged or stored by the proxy. Claude Code's own `metadata`, `thinking`,
+`max_tokens` and `stream` override saved values. See the
+[post-deploy TEST recipe](../integration-tests/recipes/model-settings-direct-providers-live-test.md)
+before saving ChatGPT plan body parameters.
+
 
 An `openrouter-api-key` profile selects the `openrouter` provider (`name = "OpenRouter"`) for both `codex exec` and `codex app-server` (planning and review), including the generated `config.toml` and thread request. Its fixed code endpoint is `https://openrouter.ai/api/v1`, with `env_key = "OPENROUTER_API_KEY"`, `wire_api = "responses"`, `requires_openai_auth = false` and `supports_websockets = false`. The model ID passes unchanged, for example `openai/<model>` or an open model ID. The URL never travels through `OPENAI_BASE_URL`; that variable still permits only the existing local test endpoints. `OPENROUTER_API_KEY` and the shared invocation environment’s `ANTHROPIC_AUTH_TOKEN` alias are excluded from model-run shell commands. Live compatibility with the pinned Codex requires an operator test; the unknown-model metadata warning for non-OpenAI models is accepted.
 
@@ -202,6 +213,15 @@ on the orchestrator with no arguments.
 It reads `CLAUDE_CODE_OAUTH_TOKEN` first, then `ANTHROPIC_API_KEY`. When both are
 present, the token wins and the command reports that the key was ignored. Bedrock
 is outside this migration. `RUNNER_TOKEN_SECRET` must be set before adoption can write.
+The BuildDown control plane applies `stageDefaults` through the admin tool
+`apply_creation_settings`. The same call accepts `repoPromptFiles`: `ignore`
+selects ignoring the prompt text and model in repository `PLANNING.md` and
+`WORKFLOW.md`; `use` selects using those files. It is stored as the settings-table
+row `repo_prompt_files`, with no environment seed. `getRepoPromptFiles()` defaults
+to `use` for a missing row, unknown value, or database error. Each name reports
+its own result: `applied` when written, `unchanged` when already stored,
+`unsupported` / `invalid_value` for other values, or `skipped` /
+`resolution_failed` if storage fails, without failing the other names.
 
 The command creates `adopted-env-claude-subscription` or
 `adopted-env-anthropic-api-key`, stores the value encrypted at the matching
@@ -254,7 +274,7 @@ After adoption, gap-fill runs read the snapshot, not config.yml at the PR head. 
 
 On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, preserving workspace changes and reporting the account that actually ran. Planning does not switch accounts, even when planning is the stage under test: its optional row 2 picks a different account for the run, but a run never rotates to another account. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
 
-On a project's Agents tab, **Fallback account profile** on the implementation or planning stage
+On a project's Agents tab, **Fallback account profile** on the implementation, planning or review stage
 names a second account paired with **Fallback model**. It becomes entry 2 of that
 project's account list, ahead of the orchestrator defaults, and row 2 of the A/B test.
 Its agent, provider and authentication come from the profile, so the fallback model
@@ -268,12 +288,93 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 A provider or auth mode change requires removing the stored key first. Delete the credential,
 PATCH the profile, then store the key for its new destination. See [Stored key safety](key-safety.md).
 
+## A/B test comparisons
+
+Each A/B group includes cached input counts (`cacheReadTokens` and
+`cacheCreationTokens`) and `byKind`, sorted by kind with `null` last.
+Kinds are `plan`, `implement`, `post-push-fix`, `in-loop-review`,
+`post-mortem`, `post-push:<reviewer id>` and `roll-up:<reviewer id>`.
+A null kind means no valid string kind was stored. Each entry reports distinct
+dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output
+tokens, reported-only `costUsd`, every-call `listPriceCostUsd` and its
+`listPriceMissingCalls` and `tierUnknownCalls` counters, `requests` (total
+request-usage row count), and summed `durationMs`. Nullable measurements are
+null when no call contributes a value; requests are null when no call has a
+request-usage array, and an explicit empty array contributes zero. Wrong-type
+metadata contributes null. A dispatch can contribute to multiple kinds, so
+per-kind jobs need not sum to group jobs.
+Group token, cache, reported-cost, list-price and estimate-counter totals are
+summed from these sorted entries, preserving null when all entries are null.
+
+
+A project may run the A/B test on `implementation`, `planning` and `review` at the same time; each
+stage's toggle is independent. Row assignment and the `abTest` setting are described in
+[A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
+every new issue the next mix of rows for the stages under test. Each stage reads one bit of
+that mix at its position among the stages currently under test, so a single stage alternates
+every issue and two stages under test give four mixes. Each stage therefore splits its own
+issues evenly between row 1 and row 2, whether one stage or both are under test. An issue
+keeps its mix and its per-stage rows for every later run; toggling another stage does not
+move a row that was already assigned.
+
+`get_fleet_report` returns one `abTest` entry per stored project and stage under test
+(`planning`, `implementation` or `review`). A project testing multiple stages has entries
+with the same `projectKey` and different `stage` values. The entry shape does not change; the additional stage is another entry, and the
+Reports page renders each as its own heading and pair of `first`/`second` rows.
+The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
+`tierUnknownCalls`) and `byKind` breakdown are served only through the
+`get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
+(with `byKind` in fleet A/B groups). The Reports page at `/admin#reports`
+does not render the list-price estimate: the Control Plane orchestrator page owns
+that display. The Reports page's cost columns use reported `costUsd` (and the
+planning cohort's `avgCostUsd`).
+
+Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
+`oneShotPct`, `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
+`costUsd`, `estimatedCostUsd`, `listPriceCostUsd`, `listPriceMissingCalls`,
+`tierUnknownCalls`, `tokensIn` and `tokensOut`.
+
+The two rows of a group rarely have a cost on the same basis: a call often has a real
+reported cost on one row and only an estimate on the other. Compare the open model's
+`costUsd` against the frontier model's `listPriceCostUsd`, which estimates every call at
+OpenRouter list price, reported or not, so both sides use one basis. A group's `costUsd` is complete
+only when its `estimatedCostUsd` is `null` and both `listPriceMissingCalls` and
+`tierUnknownCalls` are 0; a reported cost can arrive up to some minutes
+after the call, so a non-null `estimatedCostUsd` means some costs are still estimates,
+and a positive counter means some calls can have no cost and no estimate.
+`listPriceMissingCalls` counts calls with no price row or no token totals, and
+`tierUnknownCalls` counts calls that may reach a price tier whose per-request usage was
+not recorded; neither contributes to `listPriceCostUsd`. `ModelPrices` reads the
+optional tier on each price row from the Control Plane (`?tier=1`), and the estimate
+applies it to each request. A Control Plane on an older release sends no tier, so
+those rows use their base rates.
+
+- An implementation entry counts the implementation jobs of the issues in each group.
+- A review entry counts its issues' implementation and review-fix jobs carrying the review
+  record for outcomes, with usage, tokens and cost only from review calls. Review has no job
+  of its own: `stageJobs` and `stageAvgDurationMs` repeat `jobs` and `avgDurationMs`.
+  The Reports page shows the implementation columns and explains the review usage and cost.
+- A planning entry counts the downstream implementation and review-fix jobs of the issues in
+  each group for the outcome columns, while `stageJobs`, `stageAvgDurationMs`, cost and token
+  values come from the planning runs. The Reports page labels that distinction.
+
+A group is selected only by its own stage's row, so the row an issue holds in the other stage
+never decides which group it falls in or what that group reports. Because the counter balances
+each stage on its own, both entries stay comparable when two stages run together.
+
+A run whose stored account or model differs from its row, or that fell back to row 1 with
+`reason: "no-second-row"`, is counted in `movedIssues` and excluded from the comparison
+figures. Per-run detail is in `get_issue_report_card`; the exact response shape and counting
+rules are in [Monitor tools](mcp-server.md#monitor-tools-health-and-fleet). The manual live
+procedure on TEST is the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md).
+
 ## Roll back after OpenRouter
 
 Complete these steps in order before deploying code from before OpenRouter support:
 
-1. On each project, clear **A/B test: divide issues between row 1 and row 2 of the account list** and save. The checkbox is on both the implementation and the planning stage, but a project has one stage under test at a time, so clear it on whichever stage has it to turn off the test for the project. Then, before rolling back to code that does not know this key, for every stored project config containing `stages.implementation.abTest` or `stages.planning.abTest`, remove that key entirely: in a maintenance script using the current code and the orchestrator database, call `clearProjectStageField(projectKey, stage, "abTest")` with the stage that has it (`"implementation"` or `"planning"`) from `src/agent-config-store.ts`. Verify with `getProjectStageConfig(projectKey)` that the key is absent. Unchecking saves `false`; neither `false` nor `null` removes the key. Older code rejects the unknown key during shape validation (see [A/B test toggle](stage-agent-configuration.md#ab-test-toggle)).
-   Also remove `stages.planning.fallbackAccountProfileId` before rolling back to code that supports that field only for implementation. Call `clearProjectStageField(projectKey, "planning", "fallbackAccountProfileId")`; it deletes the key (like `abTest`, not storing `null`), so verify with `getProjectStageConfig(projectKey)` that the key is absent. Only one stage per project may have A/B testing enabled.
+1. On each project, clear **A/B test: divide issues between row 1 and row 2 of the account list** and save. The checkbox is on the implementation, planning and review stages; clear it on every stage that has it to turn off the test for the project. Then, before rolling back to code that does not know this key, for every stored project config containing `stages.implementation.abTest` or `stages.planning.abTest`, remove that key entirely: in a maintenance script using the current code and the orchestrator database, call `clearProjectStageField(projectKey, stage, "abTest")` for each stage that has it (`"implementation"` or `"planning"`) from `src/agent-config-store.ts`. Verify with `getProjectStageConfig(projectKey)` that the key is absent. Unchecking saves `false`; neither `false` nor `null` removes the key. Older code rejects the unknown key during shape validation (see [A/B test toggle](stage-agent-configuration.md#ab-test-toggle)).
+   Before reverting this change, remove `stages.review.abTest` and `stages.review.fallbackAccountProfileId` with `clearProjectStageField(projectKey, "review", "abTest")` and `clearProjectStageField(projectKey, "review", "fallbackAccountProfileId")`. Verify both keys are absent: earlier code rejects them during shape validation and refuses the whole project config.
+   Also remove `stages.planning.fallbackAccountProfileId` before rolling back to code that supports that field only for implementation. Call `clearProjectStageField(projectKey, "planning", "fallbackAccountProfileId")`; it deletes the key (like `abTest`, not storing `null`), so verify with `getProjectStageConfig(projectKey)` that the key is absent.
 2. Remove each OpenRouter account from the orchestrator stage defaults and from each project.
 3. For each OpenRouter account, including disabled and archived accounts, remove its key with `DELETE /api/model-accounts/:id/credential`.
 4. For each OpenRouter account, including disabled and archived accounts, use `PATCH /api/model-accounts/:id` to set a provider and auth mode the old code knows, with `status: "disabled"`:

@@ -40,7 +40,7 @@ describe("implementStep", () => {
     await implementStep.run(makeContext({}, executor),{ workspaceDir: "/tmp/test", prompt: "Do it", maxTurns: 7 }, new NoopStepReporter());
 
     expect(executor.invoke).toHaveBeenCalledWith(
-      expect.objectContaining({ stage: "implement", agentStage: "implementation", maxTurns: 7 }),
+      expect.objectContaining({ stage: "implement", agentStage: "implementation", callKind: "implement", maxTurns: 7 }),
     );
   });
 
@@ -87,6 +87,29 @@ describe("implementStep", () => {
     expect(outputs.tokensUsed).toBe(500);
     expect(outputs.exitCode).toBe(0);
     expect(outputs.subagentCount).toBe(0);
+  });
+
+  it.each([0, 1])("keeps a settled timeout with exit code %i without terminal error status", async (exitCode) => {
+    const failure: FailureRecord = {
+      category: "crash", code: "INVOCATION_TIMEOUT", stage: "implement", attempt: 2,
+      retryable: false, message: "Call deadline reached", evidence: { truncated: false },
+    };
+    const telemetry = { outcome: "error" as const, numTurns: 2, durationMs: 1000, costUsd: null, tokensIn: null, tokensOut: null };
+    const out = await implementStep.run(makeContext({}, makeExecutor({ exitCode, failure, telemetry, attempts: 2, tokensUsed: 17 })),
+      { workspaceDir, prompt: "Do it" }, new NoopStepReporter());
+    expect(out).toMatchObject({ filesChanged: [], tokensUsed: 17, telemetry, attempts: 2, exitCode, invocationFailure: failure });
+  });
+
+  it("gives max_turns precedence over an attached timeout", async () => {
+    const failure: FailureRecord = {
+      category: "crash", code: "INVOCATION_TIMEOUT", stage: "implement", attempt: 1,
+      retryable: false, message: "deadline", evidence: { truncated: false },
+    };
+    const telemetry = { outcome: "max_turns" as const, numTurns: 2, durationMs: 1000, costUsd: null, tokensIn: null, tokensOut: null };
+    const out = await implementStep.run(makeContext({}, makeExecutor({ exitCode: 1, failure, telemetry })),
+      { workspaceDir, prompt: "Do it" }, new NoopStepReporter());
+    expect(out.invocationFailure).toBeUndefined();
+    expect(out.telemetry).toEqual(telemetry);
   });
 
   it("throws when executor returns non-zero exit code", async () => {
@@ -240,6 +263,7 @@ describe("implementStep", () => {
     expect(executor.invoke).toHaveBeenCalledWith(
       expect.objectContaining({
         stage: "implement",
+        callKind: "implement",
         expectsStructuredOutput: false,
         retry: {
           policy: DEFAULT_RETRY_POLICY,

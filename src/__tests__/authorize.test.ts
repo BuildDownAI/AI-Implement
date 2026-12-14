@@ -3,11 +3,10 @@ import type { VerifiedIdentity } from "../oauth/oidc.js";
 import type { AccessEntry } from "../access-entries.js";
 import { testDb } from "./helpers/test-db.js";
 
-// Nothing here calls getDb(), so no database file is ever opened.
 let authz: typeof import("../oauth/authorize.js");
 
 beforeEach(async () => {
-  ({ authz } = (await testDb({ tables: "none", modules: { authz: () => import("../oauth/authorize.js") } })).modules);
+  ({ authz } = (await testDb({ modules: { authz: () => import("../oauth/authorize.js") } })).modules);
 });
 
 const identity = (over: Partial<VerifiedIdentity> = {}): VerifiedIdentity => ({
@@ -128,4 +127,17 @@ describe("authorize", () => {
       expect(authz.authorize(bd("owner"), [domain])).toMatchObject({ ok: true, entry: { role: "admin", kind: "address" } });
     });
   });
+});
+
+it("refuses off BuildDown stored and claim admissions, restores on, and admits Google with the same subject", async () => {
+  const access = await import("../access-entries.js");
+  access.setBuilddownAccess("u-9", false);
+  const bd = identity({ provider: "builddown", sub: "u-9", rawClaims: { builddown_org_role: "admin" } });
+  for (const entries of [[], [entry()]]) {
+    expect(authz.authorize(bd, entries)).toEqual({ ok: false, reason: "BuildDown access is off" });
+  }
+  expect(authz.authorize({ ...bd, rawClaims: {} }, [entry()])).toEqual({ ok: false, reason: "BuildDown access is off" });
+  expect(authz.authorize(identity({ sub: "u-9" }), [entry()]).ok).toBe(true);
+  access.setBuilddownAccess("u-9", true);
+  expect(authz.authorize(bd, []).ok).toBe(true);
 });

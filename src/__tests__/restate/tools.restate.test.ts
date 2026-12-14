@@ -1,3 +1,5 @@
+import { modelSettings } from "../../restate/model-settings.js";
+import { initAccessEntriesTable } from "../../access-entries.js";
 import { kgSearchSidecarFixture, recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
 import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../../openrouter-cost-limits.js";
@@ -45,13 +47,16 @@ import { VARIANTS, journalEntries, journalText, callObject, callService, gate, q
 // Supply valid inputs so registry-wide grant checks reach authorization even for
 // strict schemas, which reject unrelated shared fixture fields at ingress.
 function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  if (name === "set_builddown_access") return { subject: "grant-test", on: true };
   switch (name) {
+    case "set_model_settings": return { backend: "fly-machines", model: "test", entry: {} };
     case "get_fly_setup": return {};
     case "get_run_details": return { jobId: 1 };
     case "check_openrouter_costs": return { dispatchId: "cost-check" };
     case "get_project_stage_settings": return { teamKey: "BDS" };
     case "unpark_issue": return { identifier: "CON-146" };
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
+    case "apply_creation_settings": return { settings: { stageDefaults: "legacy" } };
     case "set_project_execution_mode": return { teamKey: "BDS", mode: "github-actions" };
     case "start_deploy": return { branch: "testing", requestedBy: "test" };
     case "add_model_account": return {
@@ -68,6 +73,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
 // The refusal a caller without authority gets for `name`. Most admin tools require the
 // admin role; `deliver_github_webhook` is grant-only, so its message names the grant.
 function forbiddenText(name: string): string {
+  if (name === "set_builddown_access") return "forbidden: set_builddown_access requires the access grant";
   return name === "deliver_github_webhook"
     ? "forbidden: deliver_github_webhook requires the webhooks grant"
     : `forbidden: ${name} requires the admin role`;
@@ -234,6 +240,7 @@ describe("orchestratorTools (Restate)", () => {
     dedup.getDb();
     // getInFlightJobs (src/log.ts) reads dispatch_log, which getDb() does not create.
     initLogTable();
+    initAccessEntriesTable();
     initKeyBindingsTable();
     initReconciliationTable();
     // get_tenant_health also reads `mappings` (getMappings) and `settings` (getRunnerMode).
@@ -247,11 +254,47 @@ describe("orchestratorTools (Restate)", () => {
     ).run("BDS", "BuildDownAI", "skills", "claude.yml", "testing", JSON.stringify({ SUPER_SECRET: "leak-me" }));
     setKgMemoryProvider(null);
 
-    environments = await startVariants([createModelPrices({ issuer: () => "https://prices.example", fetch: (...args) => fetch(...args) }), orchestratorTools, failingTools, suspendingTools, idempotentTools, replayCounterTools, authorizationTools, selfDeployStub, setupChecks]);
+    environments = await startVariants([modelSettings, createModelPrices({ issuer: () => "https://prices.example", fetch: (...args) => fetch(...args) }), orchestratorTools, failingTools, suspendingTools, idempotentTools, replayCounterTools, authorizationTools, selfDeployStub, setupChecks]);
   }, 60_000);
 
   afterAll(async () => {
     await stopAll(environments);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("model settings JSON text saves, validates and removes (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const backend = "fly-machines";
+    const model = `aii-2402-json-test-${label}`;
+    const invoke = (name: string, args: Record<string, unknown>) =>
+      callService<ToolResponse>(env.baseUrl(), "orchestratorTools", name, { caller: SYSTEM, args });
+    const save = (entry: unknown) => invoke("set_model_settings", { backend, model, entry });
+    const read = async () => JSON.parse((await invoke("get_model_settings", { backend })).content[0].text);
+    const before = await read();
+    try {
+      const objectAnswer = await save({ contextTokens: 1000000 });
+      expect(await read()).toEqual({ ...before, [model]: { contextTokens: 1000000 } });
+      const textAnswer = await save('{"contextTokens":1000000}');
+      expect(textAnswer).toEqual(objectAnswer);
+      const saved = await read();
+      expect(saved).toEqual({ ...before, [model]: { contextTokens: 1000000 } });
+      for (const entry of ["{", "[]", "1", '"text"']) {
+        const answer = await save(entry);
+        expect(JSON.parse(answer.content[0].text)).toEqual({ status: 400, body: { error: expect.stringMatching(/JSON.*object or null/) } });
+        expect(await read()).toEqual(saved);
+      }
+      const invalidObject = await save({ contextTokens: 0 });
+      expect(JSON.parse(invalidObject.content[0].text)).toEqual({ status: 400, body: { error: expect.any(String) } });
+      expect(await save('{"contextTokens":0}')).toEqual(invalidObject);
+      expect(await read()).toEqual(saved);
+      const removed = await save("null");
+      expect(JSON.parse(removed.content[0].text)).toEqual(before);
+      expect(await read()).toEqual(before);
+      await save({ contextTokens: 1000000 });
+      expect(await save(null)).toEqual(removed);
+      expect(await read()).toEqual(before);
+    } finally {
+      await save(null);
+    }
   });
 
   it.each(VARIANTS.map(([label]) => label))("reads stored stage settings with safe accounts (%s)", async (label) => {
@@ -329,6 +372,15 @@ describe("orchestratorTools (Restate)", () => {
     const dispatchId = `estimate-${label}`;
     dedup.getDb().prepare(`INSERT INTO dispatch_log (issue_id, issue_identifier, dispatched_at, phase, status, dispatch_id)
       VALUES (?, ?, 1, 'implementation', 'completed', ?)`).run(identifier, identifier, dispatchId);
+    dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, 'project', ?, '{}', '{}', 1)`).run(dispatchId, dispatchId, JSON.stringify({
+      selection: { implementation: { chosen: 1 }, review: { chosen: 0 } },
+      abTests: [
+        { stage: "implementation", row: "second", issueId: identifier },
+        { stage: "review", row: "first", issueId: identifier, reason: "no-second-row" },
+      ],
+    }));
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'test', 1, 'codex', 'openai', 'a-dated', 'test', 'succeeded', 1, ?)`)
@@ -342,11 +394,20 @@ describe("orchestratorTools (Restate)", () => {
         caller: systemCaller(), args: { issue: identifier },
       });
       expect(result.isError, JSON.stringify(result)).not.toBe(true);
-      expect(JSON.parse(result.content[0]!.text).totals).toEqual({
+      const card = JSON.parse(result.content[0]!.text);
+      expect(card.totals).toEqual({
         dispatches: 1, passes: 0, costUsd: null,
         estimatedCostUsd: available ? 0.00031234567890123456789 : null,
         unpricedCalls: available ? 0 : 1,
+        listPriceCostUsd: available ? 0.00031234567890123456789 : null,
+        listPriceMissingCalls: available ? 0 : 1,
+        tierUnknownCalls: 0,
       });
+      expect(card.runs[0].abTests).toEqual([
+        { stage: "implementation", row: "second" },
+        { stage: "review", row: "first", reason: "no-second-row" },
+      ]);
+      expect(card.runs[0]).not.toHaveProperty("abTest");
     }
   });
 
@@ -505,7 +566,7 @@ describe("orchestratorTools (Restate)", () => {
       backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
     // Only the project tools are reachable with the projects grant.
-    for (const { name } of admins.filter((handler) => handler.name !== "set_project_agent_mode" && handler.name !== "set_project_execution_mode")) {
+    for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
@@ -579,6 +640,45 @@ describe("orchestratorTools (Restate)", () => {
     }
   });
 
+  it.each(VARIANTS.map(([label]) => label))("the access grant reaches only set_builddown_access (%s)", async (label) => {
+    const env = environments.get(label)!;
+    // Bootstrap discovery with a harmless read, then select from the actual registry.
+    await callService(env.baseUrl(), "orchestratorTools", "get_runner_mode", { caller: SYSTEM, args: {} });
+    const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`);
+    expect(response.ok).toBe(true);
+    const { handlers } = await response.json() as { handlers: Array<{ name: string; metadata?: Record<string, string> }> };
+    const admins = handlers.filter((handler) => handler.metadata?.["mcp.role"] === "admin");
+    expect(admins.length).toBeGreaterThan(0);
+    const discovered = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+    expect(discovered.find(t => t.name === "set_builddown_access")).toMatchObject({
+      operation: "write", grant: "access", grantOnly: true,
+    });
+    expect(discovered.filter(t => toolAllowsCaller(t, serviceCaller({ grants: ["access"] })))
+      .map(t => t.name)).toContain("set_builddown_access");
+    expect(discovered.filter(t => toolAllowsCaller(t, systemCaller()))
+      .map(t => t.name)).not.toContain("set_builddown_access");
+    const args = { action: "cancel", attemptId: "test-attempt", pipeline: "kg-refresh",
+      backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
+      paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
+    // The access-only caller reaches the real save handler.
+    const delivered = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "set_builddown_access", {
+      caller: serviceCaller({ grants: ["access"] }), args: adminToolArgs("set_builddown_access", args),
+    });
+    expect(delivered.isError, "set_builddown_access").not.toBe(true);
+    expect(JSON.parse(delivered.content?.[0]?.text as string)).toEqual({ status: "saved" });
+    const invocations = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'orchestratorTools' AND target_handler_name = 'set_builddown_access'");
+    const journals = await Promise.all(invocations.map(invocation => journalEntries(env.adminAPIBaseUrl(), String(invocation.id))));
+    expect(journals.map(entries => journalText(entries)).join("\n")).toContain("save builddown access");
+    // Every other admin tool refuses the access grant with its normal refusal text.
+    for (const { name } of admins.filter((handler) => handler.name !== "set_builddown_access")) {
+      const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
+        caller: serviceCaller({ grants: ["access"] }), args: adminToolArgs(name, args),
+      });
+      expect(result.isError, name).toBe(true);
+      expect(result.content?.[0]?.text).toBe(forbiddenText(name));
+    }
+  });
+
   it.each(VARIANTS.map(([label]) => label))(
     "a direct ingress call with an admin caller returns the health payload (%s)",
     async (label) => {
@@ -627,6 +727,41 @@ describe("orchestratorTools (Restate)", () => {
     } finally {
       setProjectConfigured("BDS", false);
       setOrchestratorDefaults({ version: 1, mode: "legacy" });
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("apply_creation_settings applies for a projects token and refuses other callers (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const previous = {
+      RUNNER_TOKEN_SECRET: process.env.RUNNER_TOKEN_SECRET,
+      CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.RUNNER_TOKEN_SECRET = "restate-creation-test-secret";
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "restate-creation-test-token";
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      setOrchestratorDefaults({ version: 1, mode: "legacy" });
+      const call = (caller: Caller) => callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "apply_creation_settings", {
+        caller, args: { settings: { stageDefaults: "configured" } },
+      });
+      const projects = serviceCaller({ grants: ["projects"] });
+      const applied = await call(projects);
+      expect(applied.isError).toBeFalsy();
+      expect(JSON.parse(applied.content[0].text)).toEqual({ results: { stageDefaults: { status: "applied" } } });
+      const unchanged = await call(projects);
+      expect(JSON.parse(unchanged.content[0].text)).toEqual({ results: { stageDefaults: { status: "unchanged" } } });
+      for (const caller of [serviceCaller(), serviceCaller({ grants: ["deploy"] }), { kind: "human", email: "u@example.com", role: "user", grants: [] } as Caller]) {
+        const refused = await call(caller);
+        expect(refused.isError).toBe(true);
+        expect(refused.content?.[0]?.text).toBe("forbidden: apply_creation_settings requires the admin role");
+      }
+    } finally {
+      setOrchestratorDefaults({ version: 1, mode: "legacy" });
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
   });
 
@@ -1592,6 +1727,59 @@ describe("orchestratorTools (Restate)", () => {
     expect(invocations).toHaveLength(1);
     const entries = await journalEntries(env.adminAPIBaseUrl(), String(invocations[0].id));
     expect(journalText(entries)).toContain("set-kg-base-settings");
+  });
+
+  it("set_project_run_limit changes only the cap and refuses invalid or unauthorized calls", async () => {
+    const env = environments.get("strict")!;
+    const db = dedup.getDb();
+    const teamKey = "RUN-LIMIT";
+    const seeded = makeMapping({
+      owner: "BuildDownAI", repo: "skills", workflowFile: "claude.yml", defaultBranch: "testing",
+      maxInProgressAiIssues: 7, executionMode: "fly-machines", sessionMode: "hybrid",
+      machineCpuKind: "performance", machineCpus: 4, machineMemoryMb: 8192,
+      planningEnabled: true, planningWorkflowFile: "plan.yml", autoApprovePlans: false, autoMerge: true,
+      extraEnv: { SUPER_SECRET: "leak-me", OTHER: "kept" }, provider: "anthropic",
+      paused: true, maxTurns: 12, maxIterations: 3, maxJobMinutes: 45, branchPrefix: "pr",
+      skillsRepo: "BuildDownAI/skills", dependencyTokenScope: "installation", memoryProviderId: "sidecar",
+      reviewers: [{ id: "gap-analysis", gates: true }], prDispatchBudget: 2,
+      reviewFixLifecycle: "restate", trustedReviewAuthors: ["trusted"], reviewProcess: "ai-implement",
+    });
+    const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
+    const invoke = (args: Record<string, unknown>, caller: Caller = systemCaller()) =>
+      callTool("set_project_run_limit", args, caller, {
+        ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true,
+      });
+    try {
+      upsertMapping(teamKey, seeded);
+      const before = row() as Record<string, unknown>;
+      const success = await invoke({ teamKey, maxInProgressAiIssues: 6 });
+      expect(success.status).toBe("ok");
+      if (success.status !== "ok") throw new Error("unreachable");
+      expect(JSON.parse(success.content[0].text)).toEqual({ status: 200, body: { updated: true } });
+      expect(row()).toEqual({ ...before, max_in_progress_ai_issues: 6 });
+      const projects = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "list_projects", { caller: SYSTEM, args: {} });
+      expect(JSON.parse(projects.content[0].text)).toContainEqual(expect.objectContaining({ teamKey, maxInProgressAiIssues: 6 }));
+      const updated = row();
+      for (const max of [0, -1, 1.5, "6"]) {
+        const result = await invoke({ teamKey, maxInProgressAiIssues: max });
+        expect(result.status).toBe("ok");
+        if (result.status !== "ok") throw new Error("unreachable");
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toMatch(/^400/);
+        expect(row()).toEqual(updated);
+      }
+      const missing = await invoke({ teamKey: "NO-SUCH-RUN-LIMIT", maxInProgressAiIssues: 6 });
+      if (missing.status !== "ok") throw new Error("unreachable");
+      expect(JSON.parse(missing.content[0].text)).toEqual({ status: 404, body: { updated: false } });
+      expect(db.prepare("SELECT * FROM mappings WHERE team_key = ?").get("NO-SUCH-RUN-LIMIT")).toBeUndefined();
+      const forbidden = await invoke({ teamKey, maxInProgressAiIssues: 9 }, { ...systemCaller(), role: "user" });
+      if (forbidden.status !== "ok") throw new Error("unreachable");
+      expect(forbidden.isError).toBe(true);
+      expect(forbidden.content[0].text).toBe("forbidden: set_project_run_limit requires the admin role");
+      expect(row()).toEqual(updated);
+    } finally {
+      db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+    }
   });
 
   it("pause_project: a second ingress call with the same idempotency key attaches to the first result instead of running pauseProjectAction again", async () => {

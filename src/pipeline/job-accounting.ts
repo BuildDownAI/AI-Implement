@@ -2,11 +2,12 @@ import type { InvocationRecordV1, OpenRouterGenerations } from "./types.js";
 
 /**
  * Run-scoped accounting state for the one job a runner process executes: every model invocation the
- * stage executor made, and the commits the push step published. `postRunnerResult` reads both, so
+ * stage executor made, and the commits the push and post-push-review steps published. `postRunnerResult` reads both, so
  * every terminal result path (success, failure, planning) reports them without threading parameters.
  */
 let invocations: InvocationRecordV1[] = [];
 let pushedCommits: string[] | null = null;
+let timedOutInvocations: string[] = [];
 let openrouterGenerations: OpenRouterGenerations[] = [];
 let invocationListener: ((record: InvocationRecordV1) => void) | undefined;
 
@@ -36,6 +37,11 @@ export function recordPushedCommits(shas: string[]): void {
   pushedCommits = shas;
 }
 
+/** Append a successfully pushed fix commit; an unknown initial list stays unknown. */
+export function appendPushedCommit(sha: string): void {
+  pushedCommits?.push(sha);
+}
+
 export function collectedPushedCommits(): readonly string[] | null {
   return pushedCommits;
 }
@@ -52,8 +58,18 @@ export function collectedOpenRouterGenerations(): readonly OpenRouterGenerations
   return openrouterGenerations;
 }
 
+/** Invocation ids whose recorded calls reached their time limit. */
+export function recordTimedOutInvocation(invocationId: string): void {
+  timedOutInvocations.push(invocationId);
+}
+
+export function collectedTimedOutInvocations(): readonly string[] {
+  return timedOutInvocations;
+}
+
 export function resetJobAccounting(): void {
   invocations = [];
+  timedOutInvocations = [];
   pushedCommits = null;
   openrouterGenerations = [];
 }

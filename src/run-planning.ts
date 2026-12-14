@@ -5,6 +5,7 @@ import { parseWorkflowMd } from "./workflow-md.js";
 import { postRunnerResult } from "./runner-result.js";
 import { decodeRunConfig, type ResolvedAgentSnapshotV1 } from "./run-config.js";
 import { ConfiguredRunError, hasConfiguredIntent, prepareConfiguredRun, validateBorrowedConfiguredRun, type ConfiguredRun, type ConfiguredRunOptions } from "./run-autonomous.js";
+import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
 import { ClaudeCliExecutor } from "./pipeline/executor.js";
 import type { InvocationAttributionV1, InvokeParams, LLMResult } from "./pipeline/types.js";
 import { DEFAULT_MODEL } from "./pipeline/default-model.js";
@@ -73,6 +74,32 @@ risk: low|medium|high
 -->`;
 }
 
+/**
+ * Appended directly after a repository `PLANNING.md` body. The runner's write policy only allows
+ * Write under `ai-output/comments/`, so a repo file that says to post the plan to the ticketing
+ * system (or not to create files) would leave the run with no readable Markdown plan. This
+ * paragraph restates the output rule and overrides any conflicting instruction in the repo file.
+ * The built-in default prompt already says this and does not receive an appended copy.
+ */
+export const PLANNING_OUTPUT_RULE =
+  "**Plan output (runner instruction):** Write the plan as Markdown files under `ai-output/comments/`, each prefixed with a two-digit sequence number (for example `01-implementation-map.md`). This replaces any other instruction about where to post the plan or whether to create files: do not post to the ticketing system, and do not skip writing the files.";
+
+/**
+ * Appended to every planning prompt — the built-in default and a repository `PLANNING.md` body alike — before any
+ * reference-repository or past-lessons text. It names no tool and no harness, so the same rule is correct for a Claude
+ * Code planning run and a Codex one; the two A/B rows receive identical text.
+ */
+export const PLANNING_READING_RULE =
+  "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.";
+
+/**
+ * The one place both planning entry points add the fixed reading rule, after prompt selection. Applying it here keeps
+ * the rule after the output rule and before the reference-repository and past-lessons sections appended later.
+ */
+function withPlanningReadingRule(prompt: string): string {
+  return `${prompt}\n\n${PLANNING_READING_RULE}`;
+}
+
 export interface RunPlanningOptions {
   workspaceDir?: string;
   executor?: PlanningExecutor;
@@ -97,7 +124,14 @@ function describeConfiguredFailure(err: unknown): string {
   const e = err as { category?: unknown; code?: unknown; reason?: unknown } | null;
   const category =
     (err instanceof ConfiguredRunError ? safeCategory(e?.reason) : null) ?? safeCategory(e?.category) ?? safeCategory(e?.code) ?? "executor_error";
-  return `Configured planning failed (${category})`;
+  return configuredFailureText(category, err);
+}
+
+function configuredFailureText(category: string, source: unknown): string {
+  const e = source as { settingsProblem?: unknown } | null;
+  const reason = source instanceof CodexRecoveryRequiredError ? safeCategory(source.reason) : null;
+  const settings = safeCategory(e?.settingsProblem);
+  return `Configured planning failed (${category}${reason ? `.${reason}` : ""}${settings ? `; settings.${settings}` : ""})`;
 }
 
 /**
@@ -198,6 +232,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         invocationTimeoutMs: selection.invocationTimeoutMs,
         agentStage: "planning",
         stage: "plan",
+        callKind: "plan",
         ...(selection.agent === "claude" ? { maxTurns: 50 } : {}),
       });
     } catch (err) {
@@ -208,7 +243,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
     const attr = attribution ? { attribution } : {};
     if (result.exitCode !== 0 || result.failure) {
       const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
-      return { ok: false, reason: `Configured planning failed (${category})`, ...attr };
+      return { ok: false, reason: configuredFailureText(category, result), ...attr };
     }
     const planningContext = collectLocalPlanningContext(workspaceDir);
     if (!planningContext.trim()) {
@@ -309,8 +344,10 @@ export async function runPlanningLocally(
   if (existsSync(planningMdPath)) {
     const parsed = parseWorkflowMd(readFileSync(planningMdPath, "utf-8"), subs);
     if (parsed.frontMatter.model) model = opts.model ?? parsed.frontMatter.model;
-    if (parsed.body.trim()) prompt = parsed.body;
+    // The fixed output rule follows the repo body so the model always knows where to write.
+    if (parsed.body.trim()) prompt = `${parsed.body}\n\n${PLANNING_OUTPUT_RULE}`;
   }
+  prompt = withPlanningReadingRule(prompt);
   const skills = installPlanningSkills(opts.skillsRepo, opts.agentConfig);
   ({ prompt } = await withPlanningReferenceRepos(prompt, { referenceRepos: opts.referenceRepos, callbackUrl: opts.callbackUrl, workspaceDir: opts.workspaceDir }));
   if (configured) {
@@ -410,6 +447,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   let agentConfig: ResolvedAgentSnapshotV1 | undefined;
   let skillsRepo: string | undefined;
   let referenceRepos: ReferenceRepo[] | undefined;
+  let ignoreRepoPromptFiles = false;
   let malformedConfiguredIntent = false;
   const rawConfig = process.env.AI_IMPLEMENT_RUN_CONFIG;
   if (rawConfig) {
@@ -421,6 +459,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       agentConfig = cfg.agentConfig;
       skillsRepo = cfg.skillsRepo;
       referenceRepos = cfg.referenceRepos;
+      ignoreRepoPromptFiles = cfg.repoPromptFiles === "ignore";
     } catch {
       // Malformed envelope: fall back to env vars without failing — unless it shows configured intent (an
       // `agentConfig` or a protected grant), which is authoritative and must never degrade to legacy execution.
@@ -473,10 +512,18 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   let prompt = buildDefaultPlanningPrompt(subs);
   const planningMdPath = join(workspaceDir, "PLANNING.md");
   if (existsSync(planningMdPath)) {
-    const parsed = parseWorkflowMd(readFileSync(planningMdPath, "utf-8"), subs);
-    if (parsed.frontMatter.model) model = process.env.CLAUDE_MODEL || parsed.frontMatter.model;
-    if (parsed.body.trim()) prompt = parsed.body;
+    if (ignoreRepoPromptFiles) {
+      // The orchestrator asked the runner to ignore the repo prompt file; the built-in prompt and
+      // model stand, and the operator can see why the file had no effect.
+      console.log("[planning] run_config.repoPromptFiles=ignore: skipping the PLANNING.md prompt and model");
+    } else {
+      const parsed = parseWorkflowMd(readFileSync(planningMdPath, "utf-8"), subs);
+      if (parsed.frontMatter.model) model = process.env.CLAUDE_MODEL || parsed.frontMatter.model;
+      // The fixed output rule follows the repo body so the model always knows where to write.
+      if (parsed.body.trim()) prompt = `${parsed.body}\n\n${PLANNING_OUTPUT_RULE}`;
+    }
   }
+  prompt = withPlanningReadingRule(prompt);
   const skills = installPlanningSkills(skillsRepo, agentConfig);
   ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));
   if (typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()) {

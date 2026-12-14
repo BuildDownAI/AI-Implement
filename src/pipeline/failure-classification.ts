@@ -34,6 +34,7 @@ export interface FailureRecord {
   category: FailureCategory;
   /** Open-ended machine code, UPPER_SNAKE, e.g. PROVIDER_OVERLOADED, GIT_LEASE_REJECTED. */
   code: string;
+  causeCode?: string;
   stage: string; // step id or sub-step id, e.g. "feedback-loop/implement-1"
   attempt: number; // 1 until later issues add retries
   retryable: boolean; // transient and budget not yet spent (GIT_PUSH_RETRIES_EXHAUSTED is transient with retryable: false)
@@ -43,8 +44,9 @@ export interface FailureRecord {
   /** Human-readable one-liner, redacted. */
   message: string;
   /** Set only when code is REVIEWER_TURNS_EXHAUSTED — the configured `retryPolicy.reviewMaxTurns`
-   *  cap the reviewer hit, stamped on at the one place it's known (post-push-review.ts) so both
-   *  the callback path and the monitor path render the same cap from the persisted record. */
+   *  cap the reviewer hit, stamped on at the two places it's known (review.ts for the in-loop
+   *  review, post-push-review.ts for the second review) so the callback path and the monitor
+   *  path render the same cap from the persisted record. */
   reviewMaxTurns?: number;
   evidence: {
     stdoutTail?: string; // redacted, <= EVIDENCE_TAIL_BYTES
@@ -62,6 +64,32 @@ export interface FailureRecord {
 }
 
 export const EVIDENCE_TAIL_BYTES = 8 * 1024;
+
+/**
+ * A model call whose saved settings could not be applied. Shared by `stage-executor.ts` and
+ * `codex-executor.ts` (which cannot import the former: that import is a cycle).
+ *
+ * Both parts are required. Planning reports only the `code` property (`describeConfiguredFailure`);
+ * implementation and review take the code from the attached `failure` record (`classifyThrown`),
+ * which classifies an error as `UNKNOWN` when the record is absent.
+ */
+export function modelSettingsNotApplied(
+  stage: string,
+  message: string,
+): Error & { code: "MODEL_SETTINGS_NOT_APPLIED"; failure: FailureRecord } {
+  return Object.assign(new Error(message), {
+    code: "MODEL_SETTINGS_NOT_APPLIED" as const,
+    failure: {
+      category: "config",
+      code: "MODEL_SETTINGS_NOT_APPLIED",
+      stage,
+      attempt: 1,
+      retryable: false,
+      message,
+      evidence: { truncated: false },
+    } satisfies FailureRecord,
+  });
+}
 
 /** The closed set `RunTelemetry["outcome"]` accepts — mirrored here so `isFailureRecord` can
  *  validate `evidence.llmOutcome` against the real union instead of merely `typeof === "string"`,
@@ -404,6 +432,7 @@ export function isFailureRecord(value: unknown): value is FailureRecord {
     return false;
   }
   if (typeof value.code !== "string") return false;
+  if (value.causeCode !== undefined && typeof value.causeCode !== "string") return false;
   if (typeof value.stage !== "string") return false;
   if (typeof value.attempt !== "number") return false;
   if (typeof value.retryable !== "boolean") return false;
@@ -438,9 +467,18 @@ export function isFailureRecord(value: unknown): value is FailureRecord {
  */
 export function projectFailureRecord(value: FailureRecord): FailureRecord {
   const { evidence } = value;
+  const fallback = (raw: unknown): ModelFallback | undefined => {
+    if (!isPlainObject(raw) || typeof raw.stage !== "string" || !["planning", "implementation", "review"].includes(raw.stage) || typeof raw.from !== "string" || typeof raw.to !== "string") return undefined;
+    return { stage: raw.stage as ModelFallback["stage"], from: raw.from, to: raw.to };
+  };
+  const modelFallback = fallback(value.modelFallback);
+  const accountFallback = fallback(value.accountFallback);
   return {
     category: value.category,
     code: value.code,
+    ...(value.causeCode !== undefined ? { causeCode: value.causeCode } : {}),
+    ...(modelFallback ? { modelFallback } : {}),
+    ...(accountFallback ? { accountFallback } : {}),
     stage: value.stage,
     attempt: value.attempt,
     retryable: value.retryable,
@@ -572,6 +610,9 @@ export function classifyLlmResult(
       if (matched) {
         category = matched.category;
         code = matched.code;
+      } else if (/"status"\s*:\s*400\b|\bAPI Error: 400\b|\b400 Bad Request\b/.test(errorMessage)) {
+        category = "transient";
+        code = "PROVIDER_BAD_REQUEST";
       } else {
         category = "crash";
         code = "PROCESS_EXIT_NONZERO";

@@ -1,3 +1,4 @@
+import { collectedPushedCommits, recordPushedCommits, resetJobAccounting } from "../pipeline/job-accounting.js";
 import * as hookScripts from "../pipeline/steps/hooks.js";
 import { IMPLEMENT_CONTINUATION_NOTE } from "../pipeline/feedback-loop-core.js";
 import pr1546 from "./fixtures/claude-review-pr-1546.json";
@@ -11,9 +12,10 @@ import { readFileSync } from "node:fs";
 import fs from "node:fs";
 import path from "node:path";
 import { prepareScratchExclusion } from "../pipeline/scratch-exclude.js";
-import { EXTERNAL_REVIEW_PENDING_NEXT_STEP, isReviewLedgerFindingGating, postPushReviewStep, reportReviewerSelectionFailure } from "../pipeline/steps/post-push-review.js";
+import { EXTERNAL_REVIEW_PENDING_NEXT_STEP, isReviewLedgerFindingGating, postPushReviewStep, reportReviewerSelectionFailure, runReviewOnly } from "../pipeline/steps/post-push-review.js";
 import { RUN_LEARNINGS_INSTRUCTION } from "../pipeline/run-learnings.js";
-import type { LLMExecutor, PipelineContextData } from "../pipeline/types.js";
+import { NoopStepReporter } from "../pipeline/reporter.js";
+import type { InvokeParams, LLMExecutor, PipelineContextData } from "../pipeline/types.js";
 import { OperatorCancelledError, PrMergedError } from "../pipeline/operator-cancelled.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { classifyThrown } from "../pipeline/failure-classification.js";
@@ -127,6 +129,32 @@ function runReview(...[ctx, inputs, reporter]: Parameters<typeof postPushReviewS
 
 // The comment links to the review returned by the publication callback.
 const REVIEW_LINK = "[Full reviewer report](https://github.com/acme/app/pull/42#pullrequestreview-80)";
+
+describe("model-call kind on the roll-up path", () => {
+  it("tags a roll-up reviewer call roll-up:<reviewer id>", async () => {
+    const invoke = vi.fn(async (_params: InvokeParams) => ({
+      stdout: "", exitCode: 0, tokensUsed: 1,
+      terminalStatus: { subtype: "success", isError: false },
+      structuredOutput: {
+        approved: true, findings: [], summary: "Integration checked",
+        checks: [{ check: "Shared contract", result: "passed", evidence: "diff" }],
+      },
+    }));
+    const gh = vi.fn((args: string[]) => ({
+      stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "https://github.com/org/repo/pull/42#issuecomment-99",
+      exitCode: 0,
+    }));
+    const ctx = makeContext(
+      { prNumber: "42", reviewOnly: { reviewers: [{ id: "integration-review", gates: true }] } },
+      { invoke },
+    );
+
+    await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(invoke).mock.calls[0][0]).toMatchObject({ callKind: "roll-up:integration-review" });
+  });
+});
 
 /** The body of the last review the step submitted, which carries the full reviewer report the comment links to. */
 function submittedReview(_ghSpawn: ReturnType<typeof vi.fn>): string {
@@ -612,6 +640,7 @@ describe("postPushReviewStep", () => {
               const continuation = agentStage === "implementation" && index > 0;
               expect(params).toEqual({ ...first, prompt: continuation ? `${first.prompt}\n\n${IMPLEMENT_CONTINUATION_NOTE}` : first.prompt });
               expect(params.prompt.split(IMPLEMENT_CONTINUATION_NOTE)).toHaveLength(continuation ? 2 : 1);
+              expect(params.callKind).toBe(agentStage === "implementation" ? "post-push-fix" : "post-push:code-review");
             }
             expect(out.costUsd).toBe(switches + (recovers ? 0 : 1) || null);
             if (!recovers) {
@@ -693,9 +722,10 @@ describe("postPushReviewStep", () => {
         .mockResolvedValueOnce({ stdout: "fixed", exitCode: 0, tokensUsed: 1 })
         .mockResolvedValue(structuredReviewResult(notApproved));
       await run(makeCtx(invoke, { agentConfig: makeSnapshot() }), 2);
-      expect(invoke.mock.calls[0][0]).toMatchObject({ agentStage: "review" });
-      expect(invoke.mock.calls[2][0]).toMatchObject({ agentStage: "implementation" });
-      expect(invoke.mock.calls[3][0]).toMatchObject({ agentStage: "review" });
+      expect(invoke.mock.calls[0][0]).toMatchObject({ agentStage: "review", callKind: "post-push:gap-analysis" });
+      expect(invoke.mock.calls[1][0]).toMatchObject({ agentStage: "review", callKind: "post-push:code-review" });
+      expect(invoke.mock.calls[2][0]).toMatchObject({ agentStage: "implementation", callKind: "post-push-fix" });
+      expect(invoke.mock.calls[3][0]).toMatchObject({ agentStage: "review", callKind: "post-push:gap-analysis" });
     });
 
     it("states an elapsed-time budget for a Codex review and keeps turns for Claude", async () => {
@@ -791,6 +821,7 @@ describe("postPushReviewStep", () => {
       const advisory = invoke.mock.calls.map((c) => c[0] as any).find((p) => p.stage.includes("branch-advisory"));
       expect(advisory.model).toBe("repo-model");
       expect(advisory.agentStage).toBe("review");
+      expect(advisory.callKind).toBe("post-push:domain-review");
       expect((invoke.mock.calls[0][0] as any).model).toBe("run-model");
       expect(out.approved).toBe(true);
     });
@@ -863,13 +894,13 @@ describe("postPushReviewStep", () => {
       const capacity = "Selected model is at capacity. Please try a different model.";
 
       it.each([
-        { name: "model error", errorMessage: capacity, stderr: warning, stdout: "output", detail: `exit 1: ${capacity}` },
-        { name: "padded model error", errorMessage: `  ${capacity}  `, stderr: warning, stdout: "output", detail: `exit 1: ${capacity}` },
+        { name: "model error", errorMessage: capacity, stderr: warning, stdout: "output", detail: `exit 1: ${capacity} ${warning}` },
+        { name: "padded model error", errorMessage: `  ${capacity}  `, stderr: warning, stdout: "output", detail: `exit 1: ${capacity} ${warning}` },
         { name: "absent model error", stderr: "stderr detail", stdout: "output", detail: "exit 1: stderr detail" },
         { name: "empty model error", errorMessage: "", stderr: "stderr detail", stdout: "output", detail: "exit 1: stderr detail" },
         { name: "stdout fallback", stderr: "", stdout: "  output  ", detail: "exit 1: output" },
         { name: "empty details", stderr: "", stdout: "", detail: "exit 1" },
-        { name: "whitespace model error", errorMessage: "   ", stderr: warning, stdout: "output", detail: "exit 1" },
+        { name: "whitespace model error", errorMessage: "   ", stderr: warning, stdout: "output", detail: `exit 1: ${warning}` },
       ])("reports $name for review and fix failures", async ({ name: _name, detail, ...result }) => {
         for (const stage of ["review", "fix"]) {
           const comments: string[] = [];
@@ -883,8 +914,7 @@ describe("postPushReviewStep", () => {
           await runWith(makeCtx(invoke, { agentConfig: makeSnapshot() }), stage === "fix" ? 2 : 1, {}, gh);
           const message = `${stage === "fix" ? "Fix-pass" : "Reviewer"} LLM failed (${detail})`;
           const report = stage === "fix" ? comments.join("\n") : submittedReview(gh);
-          expect(report).toContain(message);
-          expect(report).not.toContain(warning);
+          expect(report.replace(/\s+/g, " ")).toContain(message.replace(/\s+/g, " "));
         }
       });
     });
@@ -2689,6 +2719,12 @@ describe("postPushReviewStep", () => {
     expect(out.terminationReason).toBe("approved");
     // Gap-analysis retries once, then code-review succeeds; neither enters the fix loop.
     expect(invoke).toHaveBeenCalledTimes(3);
+    // The retry of the failed gap-analysis call keeps the first call's kind.
+    expect(invoke.mock.calls.map((c) => c[0].callKind)).toEqual([
+      "post-push:gap-analysis",
+      "post-push:gap-analysis",
+      "post-push:code-review",
+    ]);
   });
   it("reports provider_unavailable when the reviewer fails transiently on every attempt (stageRetries=1)", async () => {
     const ghComments: string[] = [];
@@ -2723,7 +2759,7 @@ describe("postPushReviewStep", () => {
 
     expect(out.approved).toBe(false);
     expect(out.terminationReason).toBe("provider_unavailable");
-    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", stage: "post-push-review" }));
+    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", causeCode: "PROVIDER_OVERLOADED", stage: "post-push-review" }));
     // 1 initial + 1 retry (stageRetries=1), then exhausted.
     expect(invoke).toHaveBeenCalledTimes(4);
     expect(ghComments.some((c) => c.includes(REVIEW_LINK) && c.includes("The second review is not complete"))).toBe(true);
@@ -2765,6 +2801,12 @@ describe("postPushReviewStep", () => {
     expect(out.terminationReason).toBe("approved");
     // Gap-analysis retries once, then code-review succeeds; neither enters the fix loop.
     expect(invoke).toHaveBeenCalledTimes(3);
+    // The retry of the failed gap-analysis call keeps the first call's kind.
+    expect(invoke.mock.calls.map((c) => c[0].callKind)).toEqual([
+      "post-push:gap-analysis",
+      "post-push:gap-analysis",
+      "post-push:code-review",
+    ]);
   });
   it("retains protocol detail after the reviewer exhausts its retries", async () => {
     const ghComments: string[] = [];
@@ -2799,7 +2841,7 @@ describe("postPushReviewStep", () => {
 
     expect(out.approved).toBe(false);
     expect(out.terminationReason).toBe("provider_unavailable");
-    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", stage: "post-push-review" }));
+    expect(out.failure).toEqual(expect.objectContaining({ code: "PROVIDER_UNAVAILABLE", causeCode: "CODEX_APP_SERVER_PROTOCOL_ERROR", stage: "post-push-review" }));
     // 1 initial + 1 retry (stageRetries=1), then exhausted.
     expect(invoke).toHaveBeenCalledTimes(4);
     expect(ghComments.some((c) => c.includes(REVIEW_LINK) && c.includes("The second review is not complete"))).toBe(true);
@@ -8585,5 +8627,40 @@ describe("verify hook before post-push fixes", () => {
         expect(hookSpy).not.toHaveBeenCalled();
       }
     }
+  });
+});
+
+
+describe("fix-pass pushed commit accounting (AII-2344)", () => {
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it.each([
+    { outcome: "success", pushedSha: undefined },
+    { outcome: "success", pushedSha: "1".repeat(40) },
+    { outcome: "push failure", pushedSha: "1".repeat(40) },
+    { outcome: "HEAD failure", pushedSha: "1".repeat(40) },
+    { outcome: "empty HEAD", pushedSha: "1".repeat(40) },
+  ])("records only freshly resolved, successfully pushed fixes: $outcome (lease=$pushedSha)", async ({ outcome, pushedSha }) => {
+    const initialSha = "1".repeat(40);
+    const fixSha = "2".repeat(40);
+    recordPushedCommits([initialSha]);
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: outcome === "empty HEAD" ? "\n" : `${fixSha}\n`, exitCode: outcome === "HEAD failure" ? 1 : 0 };
+      if (args[0] === "ls-remote") return { stdout: `${initialSha}\trefs/heads/ai-implement/aii-200-x\n`, exitCode: 0 };
+      if (args[0] === "push" && outcome === "push failure") return { stdout: "rejected", exitCode: 1 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const ghSpawn = vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "diff" : "", exitCode: 0 }));
+    const invoke = vi.fn(async () => structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "Fix validation." }], summary: "Fix validation.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the diff." }] }));
+    const run = runReview(makeCtx(invoke), { prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [], pushedSha, ghSpawn, gitSpawn }, { report: vi.fn(async () => undefined) });
+    if (outcome === "push failure") await expect(run).rejects.toThrow("git push");
+    else {
+      const result = await run;
+      expect(result.forcePushedRevisions).toBe(1);
+    }
+    expect(collectedPushedCommits()).toEqual(outcome === "success" ? [initialSha, fixSha] : [initialSha]);
   });
 });

@@ -135,7 +135,7 @@ export const settingsHtml = `
           <input class="input" id="rp-backoffJitter" type="number" min="0" max="1" step="0.05">
         </div>
         <div class="field">
-          <label>Review Max Turns <span class="text-tertiary">(second review)</span></label>
+          <label>Review Max Turns <span class="text-tertiary">(in-loop and second review)</span></label>
           <input class="input" id="rp-reviewMaxTurns" type="number" min="5" max="200" step="1">
         </div>
         <div style="display:flex;gap:6px;margin-top:8px">

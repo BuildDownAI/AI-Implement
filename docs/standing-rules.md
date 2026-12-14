@@ -48,3 +48,19 @@ When working behavior moves into Restate, into a new object, or behind a new cal
 * **In a plan:** for each mechanism that moves, write "same command and arguments as before" and cite the old code (`git show <commit>^:<file>`). List any change to it as its own decision.
 * **When a regression follows a move:** compare against the old code path first, before you add retries or waits.
 * **Redeploys:** every merge into `testing` redeploys the testing orchestrator once. Put a multi-issue change to the orchestrator in a feature branch (`ai-implement/feature/<key>`), so that only the roll-up reaches `testing`.
+
+## 5. Add missing reference data without a confirmation
+
+A model that runs use but that has no price row gets no cost estimate. To add the row is a data step, not a decision.
+
+- Find the models with the BuildDown Control Plane tool `list_unpriced_models`.
+- Add each row with `add_model_price`. Use the recorded model name for `model` and the OpenRouter id for `openrouterId`. The tool reads the rates from OpenRouter.
+- Call `list_unpriced_models` again. The model must not be in the answer.
+- Record what you added in the related issue: a comment, or the learnings comment.
+- When a new model goes into an A/B test row, add its price row in the same step.
+
+Do not ask the operator before you add such a row, and do not file an operator issue for it. More values of this kind will come. Prefer automation to a hand step: file the issue that makes the step automatic (for price rows, CON-260).
+
+The rule applies to additive reference data of this kind only. A setting change of an orchestrator or a project, a deploy, a merge and a pickup label still need the operator's word.
+
+Operator decision, 2026-12-11 (AII-2321): the price rows of `z-ai/glm-5.4` and `moonshotai/kimi-k3.1-pro` waited more than one day for a confirmation that was not necessary.

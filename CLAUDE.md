@@ -1,8 +1,8 @@
 <!--
   MAINTAINER NOTE — why this file is short, and how to keep it that way.
 
-  CLAUDE.md is loaded into EVERY Claude invocation: implement and review on each
-  feedback-loop iteration, plus every post-push-review fix pass. Length is a
+  CLAUDE.md is loaded into every planning and implementation Claude call, and every
+  fix pass — but not a [runner review call](docs/stage-agent-configuration.md#claude-code-review-calls-skip-claudemd). Length is a
   correctness lever, not tidiness — Claude Code's own guidance is to target under
   200 lines, because a longer file reduces adherence to what it says.
 
@@ -56,16 +56,19 @@ The value is a GitHub repo identifier, not a URL; see `docs/kg-sidecar.md`.
 
 ## Standing rules
 
-Four operator rules apply to every plan, issue, ADR, review, and change. **Full reference: [docs/standing-rules.md](docs/standing-rules.md).**
+Five operator rules apply to every plan, issue, ADR, review, and change. **Full reference: [docs/standing-rules.md](docs/standing-rules.md).**
 
 1. Verify each claim in code, or by an experiment against the pinned version, before you present it. A theory is not a finding.
 2. Prefer the design that needs no new GitHub or GitHub Actions right: runner image or orchestrator first, then a `run_config` field, then a template change, then an App permission last.
 3. As Restate use grows, re-check an ADR's rule and its rejection reasons before you rely on them; amend the ADR when a reason no longer holds.
 4. When you move working behavior into Restate or behind a new caller, wrap the proven mechanism as it is (same command, same arguments). Change the mechanism only as a separate, explicit decision by the operator. Every merge into `testing` redeploys the testing orchestrator, so group multi-issue orchestrator changes in a feature branch.
+5. When a model that runs use has no price row, add the row at once with the Control Plane tool `add_model_price`, and record it. Do not ask for confirmation. This applies to additive reference data of this kind only; a setting change, a deploy, a merge or a pickup label still needs the operator's word.
 
 A tool the BuildDown control plane calls is a cross-repo contract: arguments arrive only inside `args`, its paging and `null` rules are documented, and its request and response are recorded from the real handler in `docs/contracts/<tool>/` for the control plane's tests. See `docs/mcp-server.md` § "Tools the control plane calls".
 
 A tool that code calls gives its data in `structuredContent` from a shared zod schema, and code never parses tool text. See `docs/mcp-server.md` § "A tool that code calls".
+
+Model settings are shared by projects on the same runner backend. `set_model_settings({ backend, model, entry })` atomically replaces one model entry (or removes it with `entry: null`), preserving other entries; read back to verify. Never save a test parameter for a model id that a real project uses on that backend. See `docs/stage-agent-configuration.md` § "Saving the map safely".
 
 ## Architecture
 

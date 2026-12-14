@@ -419,6 +419,7 @@ export interface EnvelopeDispatchOpts {
   credentials?: RunCredentialsV1;
   /** Frozen stage snapshot from a managed `launch` decision; rides in `run_config.agentConfig`. */
   agentConfig?: ResolvedAgentSnapshotV1;
+  repoPromptFiles?: "ignore";
   runnerImage?: string | null;
   reviewOnly?: RunConfigV1["reviewOnly"];
   prNumber?: string;

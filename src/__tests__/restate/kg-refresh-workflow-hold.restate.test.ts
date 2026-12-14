@@ -1292,15 +1292,16 @@ describe("KgRefresh durable workflow — decision hold", () => {
       let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
       try {
         const triggerId = await holdRun(env);
-        const releasesBefore = await countSends(env, "FlyMachineProfile", "kg-refresh", "release");
+        await awaitSentInvocations(env.adminAPIBaseUrl(), env.baseUrl(), { service: "FlyMachineProfile", key: "kg-refresh", handler: "release" }, sentByRun(triggerId), 2);
+        expect(state.profileReleases.filter((id) => id === triggerId)).toHaveLength(2);
 
         replacement = await replaceEndpoint(env, [createKgRefreshWorkflow({
           ...workflowDeps, bootstrapDeadlineMs: 30_000, totalDeadlineMs: 60_000, decisionTimeoutMs: DECISION_TIMEOUT_MS,
         }), kgRepo, starter, flyMachineProfile]);
         await env.startedRestateServer.restart();
 
-        expect(await countSends(env, "FlyMachineProfile", "kg-refresh", "release")).toBe(releasesBefore);
         await eventually(() => kgRepoStatus(env.baseUrl()), (marker) => marker?.triggerId === triggerId && marker.held != null, { label: "the hold survives the restart" });
+        expect(state.profileReleases.filter((id) => id === triggerId)).toHaveLength(2);
         await decideAndAttach(env, triggerId, { action: "cancel", actor: "ada@example.com" });
       } finally {
         replacement?.close();

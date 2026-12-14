@@ -3,14 +3,22 @@ import type { ModelPrice } from "../restate/model-prices.js";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type * as DedupModule from "../dedup.js";
 import type * as RcModule from "../report-card.js";
+import type * as AccountingModule from "../job-accounting.js";
 import { testDb } from "./helpers/test-db.js";
 
 let dedup: typeof DedupModule;
 let rc: typeof RcModule;
+let accounting: typeof AccountingModule;
 
 beforeEach(async () => {
-  ({ dedup, rc } = (
-    await testDb({ modules: { dedup: () => import("../dedup.js"), rc: () => import("../report-card.js") } })
+  ({ dedup, rc, accounting } = (
+    await testDb({
+      modules: {
+        dedup: () => import("../dedup.js"),
+        rc: () => import("../report-card.js"),
+        accounting: () => import("../job-accounting.js"),
+      },
+    })
   ).modules);
 
   // Initialise pr_merge_capture manually (normally lazy-init inside capturePrMerge)
@@ -28,6 +36,12 @@ beforeEach(async () => {
       findings_json TEXT NOT NULL DEFAULT '{}',
       review_escape INTEGER NOT NULL DEFAULT 0,
       captured_at INTEGER NOT NULL,
+      capture_rule INTEGER,
+      merge_commit_sha TEXT,
+      head_sha TEXT,
+      additions INTEGER,
+      deletions INTEGER,
+      changed_files INTEGER,
       PRIMARY KEY (repo, pr_number)
     )
   `);
@@ -116,9 +130,140 @@ function insertSubStep(
     .run(jobId, stepId, stepType, JSON.stringify(outputs));
 }
 
+function insertCapture(opts: {
+  issueId: string;
+  prNumber: number;
+  repo?: string;
+  mergedAt?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  changedFiles?: number | null;
+}): void {
+  dedup.getDb().prepare(
+    `INSERT INTO pr_merge_capture
+       (repo, pr_number, issue_id, merged_at, captured_at, additions, deletions, changed_files)
+     VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+  ).run(
+    opts.repo ?? "acme/repo", opts.prNumber, opts.issueId, opts.mergedAt ?? Date.now(),
+    opts.additions ?? null, opts.deletions ?? null, opts.changedFiles ?? null,
+  );
+}
+
+describe("sizeClass", () => {
+  it.each([
+    [45, 45, 4, "small"],
+    [45, 46, 4, "medium"],
+    [45, 45, 5, "medium"],
+    [130, 130, 8, "medium"],
+    [130, 131, 1, "large"],
+    [5, 5, 9, "large"],
+    [null, 5, 1, null],
+    [5, null, 1, null],
+    [5, 5, null, null],
+  ] as const)("classifies additions=%s deletions=%s files=%s as %s", (additions, deletions, files, expected) => {
+    expect(rc.sizeClass(additions, deletions, files)).toBe(expected);
+  });
+});
+
 // ---- getIssueReportCard tests ----
 
 describe("getIssueReportCard", () => {
+  describe("merge metadata", () => {
+    it("returns explicit null without a capture or the lazy-created table", () => {
+      insertDispatch({ issueIdentifier: "AII-MERGE" });
+      expect(rc.getIssueReportCard("AII-MERGE")!.merge).toBeNull();
+      dedup.getDb().exec("DROP TABLE pr_merge_capture");
+      expect(rc.getIssueReportCard("AII-MERGE")!.merge).toBeNull();
+    });
+
+    it("retains a legacy capture with all five nullable columns null", () => {
+      insertDispatch({ issueIdentifier: "AII-MERGE" });
+      dedup.getDb().prepare(`INSERT INTO pr_merge_capture
+        (repo, pr_number, issue_id, merged_at, captured_at) VALUES ('org/r', 1, 'issue-default', 100, 100)`
+      ).run();
+      expect(rc.getIssueReportCard("AII-MERGE")!.merge).toEqual({
+        prNumber: 1, mergeCommitSha: null, headSha: null,
+        additions: null, deletions: null, changedFiles: null, size: null,
+      });
+    });
+
+    it("uses the newest own capture even when unmeasured and inserted before older captures", () => {
+      insertDispatch({ issueIdentifier: "AII-MERGE", issueId: "own" });
+      const insert = dedup.getDb().prepare(`INSERT INTO pr_merge_capture
+        (repo, pr_number, issue_id, merged_at, captured_at, capture_rule, approval_ts,
+         merge_commit_sha, head_sha, additions, deletions, changed_files)
+        VALUES ('org/r', ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?)`);
+      insert.run(2009, "own", 300, null, null, "82962468merge", "head-sha", 200, 52, 15);
+      insert.run(2008, "own", 200, 2, 150, "older-merge", "older-head", 10, 10, 1);
+      insert.run(2010, "other", 400, 2, 350, "other-merge", "other-head", 1, 1, 1);
+      const card = rc.getIssueReportCard("AII-MERGE")!;
+      expect(card.merge).toEqual({
+        prNumber: 2009, mergeCommitSha: "82962468merge", headSha: "head-sha",
+        additions: 200, deletions: 52, changedFiles: 15, size: "large",
+      });
+      expect(card.escape).toEqual({ commitsHuman: 0, commitsBot: 0, findings: {}, reviewEscape: false });
+    });
+  });
+
+  describe("post-push review result", () => {
+    it("projects the parent result separately from feedback-loop stats and child costs", () => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR" });
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "approved", passes: [
+        { iteration: 1, costUsd: 2, implementOutcome: "success", reviewApproved: true },
+      ] });
+      insertSubStep(job, "post-push-review", "custom", {
+        approved: true, iterations: 2, forcePushedRevisions: 1, terminationReason: "approved",
+        internalFindings: [{ reviewerId: "one", severity: "medium" }, { reviewerId: "two", severity: "minor" }],
+      });
+      insertSubStep(job, "post-push-review.1", "custom", { approved: false, iterations: 99, telemetry: { costUsd: 3 } });
+      const card = rc.getIssueReportCard("AII-PPR")!;
+      expect(card.runs[0]!.postPushReview).toEqual({
+        approved: true, iterations: 2, fixPasses: 1, terminationReason: "approved", findings: { medium: 1, minor: 1 },
+      });
+      expect(card.runs[0]).toMatchObject({ iterations: 1, approved: true, costUsd: 5 });
+      expect(card.totals).toMatchObject({ passes: 1, costUsd: 5 });
+    });
+
+    it.each([
+      undefined, "{broken", "null", "[]", '"text"', "42", "true", "{}",
+      '{"approved":"true","iterations":2}', '{"approved":true,"iterations":"2"}',
+      '{"approved":true}', '{"iterations":2}',
+    ])("returns an explicit null for absent or invalid outputs %s", (raw) => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR", phase: "planning" });
+      // A child row must never substitute for the aggregate parent row.
+      insertSubStep(job, "post-push-review.1", "custom", { approved: true, iterations: 2 });
+      if (raw !== undefined) {
+        insertSubStep(job, "post-push-review", "custom", {});
+        dedup.getDb().prepare("UPDATE step_log SET outputs_json = ? WHERE job_id = ? AND step_id = 'post-push-review'").run(raw, job);
+      }
+      expect(rc.getIssueReportCard("AII-PPR")!.runs[0]).toHaveProperty("postPushReview", null);
+    });
+
+    it.each([undefined, null, {}, "invalid", []])("defaults optional fields with internalFindings %s on a gap-analysis run", (internalFindings) => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR", phase: "gap-analysis" });
+      insertSubStep(job, "post-push-review", "custom", {
+        approved: false, iterations: 0, forcePushedRevisions: "1", terminationReason: 42, internalFindings,
+      });
+      expect(rc.getIssueReportCard("AII-PPR")!.runs[0]!.postPushReview).toEqual({
+        approved: false, iterations: 0, fixPasses: 0, terminationReason: null, findings: {},
+      });
+    });
+
+    it("counts only text severities, including repeated and arbitrary names", () => {
+      const job = insertDispatch({ issueIdentifier: "AII-PPR" });
+      insertSubStep(job, "post-push-review", "custom", {
+        approved: true, iterations: 1,
+        internalFindings: [null, false, "medium", {}, { severity: null }, { severity: 2 },
+          { severity: "medium" }, { severity: "medium" }, { severity: "" },
+          { severity: "__proto__" }, { severity: "constructor" }],
+      });
+      expect(rc.getIssueReportCard("AII-PPR")!.runs[0]!.postPushReview).toEqual({
+        approved: true, iterations: 1, fixPasses: 0, terminationReason: null,
+        findings: { medium: 2, "": 1, ["__proto__"]: 1, constructor: 1 },
+      });
+    });
+  });
+
   it("reads each dispatch's A/B row and actual stage invocations", () => {
     const db = dedup.getDb();
     for (const [i, dispatchId] of ["ab", "fallback", "missing", undefined].entries()) {
@@ -134,16 +279,31 @@ describe("getIssueReportCard", () => {
     insert.run("fallback", "ab", "implementation", "openrouter", "fallback");
     insert.run("other", "fallback", "review", "openai", "reviewer");
     const runs = rc.getIssueReportCard("AII-AB")!.runs;
-    expect(runs.map(run => run.abTest)).toEqual([
-      { stage: "implementation", row: "second" },
-      { stage: "implementation", row: "first", reason: "no-second-row" }, null, null,
+    expect(runs.map(run => run.abTests)).toEqual([
+      [{ stage: "implementation", row: "second" }],
+      [{ stage: "implementation", row: "first", reason: "no-second-row" }], [], [],
     ]);
+    expect(runs.some(run => "abTest" in run)).toBe(false);
     expect(runs.map(run => run.invocations)).toEqual([
       [{ stage: "planning", provider: "openai", model: "planner" },
         { stage: "implementation", provider: "openai", model: "primary" },
         { stage: "implementation", provider: "openrouter", model: "fallback" }],
       [{ stage: "review", provider: "openai", model: "reviewer" }], [], [],
     ]);
+  });
+
+  it("reads every A/B record of one run in order", () => {
+    insertDispatch({ issueIdentifier: "AII-2AB", dispatchId: "two-ab", dispatchedAt: 1 });
+    storeSnapshot("two-ab", "frozen", false, [
+      { row: "first", issueId: "issue", stage: "planning" },
+      { row: "second", issueId: "issue", stage: "implementation" },
+    ]);
+    const runs = rc.getIssueReportCard("AII-2AB")!.runs;
+    expect(runs[0]!.abTests).toEqual([
+      { stage: "planning", row: "first" },
+      { stage: "implementation", row: "second" },
+    ]);
+    expect(runs[0]).not.toHaveProperty("abTest");
   });
 
   it("keeps reported totals separate from estimates across dispatches without storing estimates", () => {
@@ -168,12 +328,71 @@ describe("getIssueReportCard", () => {
     const before = db.prepare("SELECT * FROM model_invocation_attribution").all();
     expect(rc.getIssueReportCard("AII-EST", prices)!.totals).toEqual({
       dispatches: 2, passes: 1, costUsd: 2, estimatedCostUsd: 0.00031234567890123456789, unpricedCalls: 2,
+      // Every call with an estimate counts, including the reported call: 2 × the 100/10 estimate.
+      listPriceCostUsd: 0.00062469135780246913578, listPriceMissingCalls: 2, tierUnknownCalls: 0,
     });
-    expect(rc.getIssueReportCard("AII-EST")!.totals).toMatchObject({ costUsd: 2, estimatedCostUsd: null, unpricedCalls: 4 });
+    expect(rc.getIssueReportCard("AII-EST")!.totals).toMatchObject({
+      costUsd: 2, estimatedCostUsd: null, unpricedCalls: 4, listPriceCostUsd: null, listPriceMissingCalls: 5, tierUnknownCalls: 0,
+    });
     expect(db.prepare("SELECT * FROM model_invocation_attribution").all()).toEqual(before);
     db.prepare("DELETE FROM model_invocation_attribution WHERE invocation_id != 'est-2'").run();
-    expect(rc.getIssueReportCard("AII-EST", prices)!.totals.estimatedCostUsd).toBe(0);
+    expect(rc.getIssueReportCard("AII-EST", prices)!.totals).toMatchObject({ estimatedCostUsd: 0, listPriceCostUsd: 0, listPriceMissingCalls: 0 });
     expect(before.map(row => (row as { usage_json: string }).usage_json)).toEqual(usages.map(usage => JSON.stringify(usage)));
+  });
+
+  it("counts a tier-unknown call without adding it to the estimates", () => {
+    insertDispatch({ issueIdentifier: "AII-TIER", dispatchId: "tier-issue" });
+    insertAttribution("tier-report", "tier-issue", "openai", { tokensIn: 100, tokensOut: 10, costStatus: "unavailable" });
+    insertAttribution("tier-known", "tier-issue", "openai", {
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [[100, 0, 0, 10]],
+    });
+    const prices = [{
+      model: "test-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const totals = rc.getIssueReportCard("AII-TIER", prices)!.totals;
+    expect(totals.tierUnknownCalls).toBe(1);
+    expect(totals.listPriceCostUsd).toBe(1200);
+    expect(totals.listPriceMissingCalls).toBe(0);
+    // Only the request-priced call contributes an estimate; the unknown one is counted as unpriced.
+    expect(totals.estimatedCostUsd).toBe(1200);
+    expect(totals.unpricedCalls).toBe(1);
+  });
+
+  it("counts an empty request list as tier-unknown unless the call has no tokens", () => {
+    insertDispatch({ issueIdentifier: "AII-EMPTY-USAGE", dispatchId: "empty-usage" });
+    insertAttribution("empty-tier", "empty-usage", "openai", {
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    });
+    insertAttribution("empty-zero", "empty-usage", "openai", {
+      tokensIn: 0, tokensOut: 0, costStatus: "unavailable", requestUsage: [],
+    });
+    const prices = [{
+      model: "test-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const totals = rc.getIssueReportCard("AII-EMPTY-USAGE", prices)!.totals;
+    expect(totals.tierUnknownCalls).toBe(1);
+    expect(totals.listPriceMissingCalls).toBe(0);
+    // The zero-token call stays a measured zero; the unknown one adds no estimate.
+    expect(totals.listPriceCostUsd).toBe(0);
+    expect(totals.estimatedCostUsd).toBe(0);
+    expect(totals.unpricedCalls).toBe(1);
+  });
+
+  it("parses each call's stored usage once in the issue report loop", () => {
+    insertDispatch({ issueIdentifier: "AII-PARSE-CARD", dispatchId: "parse-card" });
+    insertAttribution("parse-card-one", "parse-card", "openai", { tokensIn: 10, tokensOut: 2 });
+    insertAttribution("parse-card-two", "parse-card", "openai", { tokensIn: 20, tokensOut: 5 });
+    const parse = vi.spyOn(accounting, "toInvocationWithUsage");
+    try {
+      rc.getIssueReportCard("AII-PARSE-CARD");
+      expect(parse).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   describe("review-fix rounds", () => {
@@ -333,6 +552,10 @@ describe("getIssueReportCard", () => {
       // The generation call is reported, so it is not estimated; the other unreported call is.
       expect(card!.totals.estimatedCostUsd).toBeCloseTo(0.002);
       expect(card!.totals.unpricedCalls).toBe(0);
+      // Both calls have an estimate; the reported one is 1000*0.001 + 1000*0.001, the other 1*0.001 + 1*0.001.
+      expect(card!.totals.listPriceCostUsd).toBeCloseTo(2.002);
+      expect(card!.totals.listPriceMissingCalls).toBe(0);
+      expect(card!.totals.tierUnknownCalls).toBe(0);
     });
 
     it("does not turn a generation-cost-only job into an approval record (AII-2248)", () => {
@@ -610,15 +833,15 @@ describe("getIssueReportCard", () => {
       expect(card!.escape).toBeNull();
     });
 
-    it("returns capture data when pr_merge_capture row exists", () => {
+    it("returns capture data when the pr_merge_capture row is measured", () => {
       insertDispatch({ issueId: "issue-e2", issueIdentifier: "AII-E2", repo: "org/repo" });
       dedup.getDb()
         .prepare(
           `INSERT INTO pr_merge_capture
-             (repo, pr_number, issue_id, commits_human, commits_bot, findings_json, review_escape, captured_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run("org/repo", 10, "issue-e2", 2, 0, JSON.stringify({ human: 3, "claude-review": 0, codex: 0 }), 1, Date.now());
+        .run("org/repo", 10, "issue-e2", Date.now(), 2, 0, JSON.stringify({ human: 3, "claude-review": 0, codex: 0 }), 1, Date.now(), 2);
 
       const card = rc.getIssueReportCard("AII-E2");
       expect(card!.escape).not.toBeNull();
@@ -626,6 +849,34 @@ describe("getIssueReportCard", () => {
       expect(card!.escape!.commitsBot).toBe(0);
       expect(card!.escape!.findings).toEqual({ human: 3, "claude-review": 0, codex: 0 });
       expect(card!.escape!.reviewEscape).toBe(true);
+    });
+
+    it("is null for a row captured under the old rule", () => {
+      insertDispatch({ issueId: "issue-e3", issueIdentifier: "AII-E3", repo: "org/repo" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO pr_merge_capture
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("org/repo", 11, "issue-e3", Date.now(), 2, 0, JSON.stringify({ human: 3 }), 1, Date.now(), null);
+
+      const card = rc.getIssueReportCard("AII-E3");
+      expect(card!.escape).toBeNull();
+    });
+
+    it("is null for a rule-2 row with no approval", () => {
+      insertDispatch({ issueId: "issue-e4", issueIdentifier: "AII-E4", repo: "org/repo" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO pr_merge_capture
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("org/repo", 12, "issue-e4", null, 2, 0, JSON.stringify({ human: 3 }), 0, Date.now(), 2);
+
+      const card = rc.getIssueReportCard("AII-E4");
+      expect(card!.escape).toBeNull();
     });
   });
 
@@ -1048,22 +1299,69 @@ describe("getFleetReport", () => {
   });
 
   describe("escape rate", () => {
-    it("returns fraction of captured PRs with review_escape=1", () => {
+    function insertCapture(opts: {
+      prNumber: number;
+      issueId: string;
+      reviewEscape: number;
+      captureRule: number | null;
+      approvalTs: number | null;
+    }): void {
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO pr_merge_capture
+             (repo, pr_number, issue_id, approval_ts, commits_human, commits_bot, findings_json, review_escape, captured_at, capture_rule)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("org/r", opts.prNumber, opts.issueId, opts.approvalTs, 0, 0, "{}", opts.reviewEscape, Date.now(), opts.captureRule);
+    }
+
+    it("returns the escape fraction over measured merges only", () => {
       insertDispatch({ issueId: "esc-a", issueIdentifier: "AII-ESCA", repo: "org/r" });
       insertDispatch({ issueId: "esc-b", issueIdentifier: "AII-ESCB", repo: "org/r" });
+      insertDispatch({ issueId: "esc-c", issueIdentifier: "AII-ESCC", repo: "org/r" });
 
-      const db = dedup.getDb();
-      db.prepare(
-        `INSERT INTO pr_merge_capture (repo, pr_number, issue_id, commits_human, commits_bot, findings_json, review_escape, captured_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run("org/r", 1, "esc-a", 1, 0, "{}", 1, Date.now());
-      db.prepare(
-        `INSERT INTO pr_merge_capture (repo, pr_number, issue_id, commits_human, commits_bot, findings_json, review_escape, captured_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run("org/r", 2, "esc-b", 0, 0, "{}", 0, Date.now());
+      insertCapture({ prNumber: 1, issueId: "esc-a", reviewEscape: 1, captureRule: 2, approvalTs: Date.now() });
+      insertCapture({ prNumber: 2, issueId: "esc-b", reviewEscape: 0, captureRule: 2, approvalTs: Date.now() });
+      // Not measured: an old row with no capture rule.
+      insertCapture({ prNumber: 3, issueId: "esc-c", reviewEscape: 1, captureRule: null, approvalTs: Date.now() });
 
       const report = rc.getFleetReport({ days: 365 });
       expect(report.escapeRate).toBeCloseTo(0.5);
+    });
+
+    it("is null when no capture is measured", () => {
+      insertDispatch({ issueId: "esc-n1", issueIdentifier: "AII-ESCN1", repo: "org/r" });
+      insertDispatch({ issueId: "esc-n2", issueIdentifier: "AII-ESCN2", repo: "org/r" });
+      insertDispatch({ issueId: "esc-n3", issueIdentifier: "AII-ESCN3", repo: "org/r" });
+
+      // Old row with no recorded rule.
+      insertCapture({ prNumber: 10, issueId: "esc-n1", reviewEscape: 1, captureRule: null, approvalTs: Date.now() });
+      // Current rule, but no approval to measure from.
+      insertCapture({ prNumber: 11, issueId: "esc-n2", reviewEscape: 1, captureRule: 2, approvalTs: null });
+      // Earlier rule, approved.
+      insertCapture({ prNumber: 12, issueId: "esc-n3", reviewEscape: 0, captureRule: 1, approvalTs: Date.now() });
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.escapeRate).toBeNull();
+    });
+
+    it("counts a later rule as measured", () => {
+      insertDispatch({ issueId: "esc-l1", issueIdentifier: "AII-ESCL1", repo: "org/r" });
+      insertDispatch({ issueId: "esc-l2", issueIdentifier: "AII-ESCL2", repo: "org/r" });
+
+      insertCapture({ prNumber: 1, issueId: "esc-l1", reviewEscape: 1, captureRule: 3, approvalTs: Date.now() });
+      insertCapture({ prNumber: 2, issueId: "esc-l2", reviewEscape: 0, captureRule: 2, approvalTs: Date.now() });
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.escapeRate).toBeCloseTo(0.5);
+    });
+
+    it("returns a measured zero escape as 0", () => {
+      insertDispatch({ issueId: "esc-z", issueIdentifier: "AII-ESCZ", repo: "org/r" });
+      insertCapture({ prNumber: 1, issueId: "esc-z", reviewEscape: 0, captureRule: 2, approvalTs: Date.now() });
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.escapeRate).toBe(0);
     });
   });
 
@@ -1116,6 +1414,47 @@ describe("getFleetReport", () => {
       const r = report.byRepo.find((x) => x.repo === "org/rfe");
       expect(r!.avgPasses).toBeCloseTo(1.0);
     });
+  });
+
+  it("estimates every call at list price and counts missing and tier-unknown calls", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "list-price" });
+    const insert = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, 'list-price', 'implementation', 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    // A reported call at the tier minimum pays the tier: 100*10 + 10*20.
+    insert.run("reported", "tiered", JSON.stringify({
+      tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported", requestUsage: [[100, 0, 0, 10]],
+    }));
+    // An unavailable call above the minimum also pays the tier: 150*10 + 10*20.
+    insert.run("above", "tiered", JSON.stringify({
+      tokensIn: 150, tokensOut: 10, costStatus: "unavailable", requestUsage: [[150, 0, 0, 10]],
+    }));
+    // An unavailable call below the minimum pays base rates: 50*1 + 10*2.
+    insert.run("below", "tiered", JSON.stringify({ tokensIn: 50, tokensOut: 10, costStatus: "unavailable" }));
+    // An unavailable call at the minimum with no request usage cannot be priced per request.
+    insert.run("unknown", "tiered", JSON.stringify({ tokensIn: 100, tokensOut: 10, costStatus: "unavailable" }));
+    // An empty request list is absent too: tokens no stored request accounts for may reach the tier.
+    insert.run("empty", "tiered", JSON.stringify({
+      tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    }));
+
+    // ModelPrices.current-shaped rows: the report reads the optional tier directly.
+    const prices: ModelPrice[] = [{
+      model: "tiered", version: "2026-10-29", effectiveFrom: "2026-10-29T10:34:56.000Z",
+      inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+    const model = rc.getFleetReport({}, prices).byModel.find((m) => m.model === "tiered")!;
+    // A reported call contributes to both costUsd and listPriceCostUsd; tier and base calls both add.
+    expect(model.costUsd).toBe(1);
+    expect(model.listPriceCostUsd).toBe(2970);
+    expect(model.estimatedCostUsd).toBe(1770);
+    expect(model.listPriceMissingCalls).toBe(0);
+    // The calls with absent or empty request rows at the minimum add no estimate.
+    expect(model.tierUnknownCalls).toBe(2);
+    // No price row at all: no estimates, every call missing, and no measured zero.
+    const without = rc.getFleetReport({}).byModel.find((m) => m.model === "tiered")!;
+    expect(without).toMatchObject({ listPriceCostUsd: null, listPriceMissingCalls: 5, tierUnknownCalls: 0 });
   });
 });
 
@@ -1255,9 +1594,23 @@ describe("getReviewerScorecard", () => {
   });
 });
 
-function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" }, provider = "openai", fallbackModel?: string, projectKey = "project") {
+type StoredAbTestFixture = { row: "first" | "second"; issueId: string; reason?: "no-second-row"; chosen?: number; stage?: "planning" | "implementation" | "review" };
+
+// A part with no issues, jobs or calls: the fixed shape of every empty bySize key.
+const emptySizePart = {
+  issues: 0, jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null,
+  avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+  tierUnknownCalls: 0,
+};
+const emptyBySize = {
+  small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
+};
+
+function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: StoredAbTestFixture | StoredAbTestFixture[], provider = "openai", fallbackModel?: string, projectKey = "project") {
+  const records = abTest === undefined ? [] : Array.isArray(abTest) ? abTest : [abTest];
+  const first = records[0];
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
-    agent: "codex", provider, model: stage === (abTest?.stage ?? "implementation") ? model : stage,
+    agent: "codex", provider, model: stage === (first?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
   }]));
   const sources = Object.fromEntries(Object.entries(stages).map(([stage, selection]) =>
@@ -1266,10 +1619,18 @@ function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, 
     id: "profile", identity: "profile", revision: 1, agent: "codex", provider: "openai", authMode: "openai-api-key",
   }]));
   const revision = { configRevisionId: "revision", revision: 1 };
+  const chosenFor = (record: StoredAbTestFixture) => record.chosen ?? (record.row === "second" && !record.reason ? 1 : 0);
+  const storedAbTest = records.length === 0 ? {} : Array.isArray(abTest) ? {
+    selection: Object.fromEntries(records.map(record => [record.stage ?? "implementation", { chosen: chosenFor(record) }])),
+    abTests: records,
+  } : {
+    selection: { [first!.stage ?? "implementation"]: { chosen: chosenFor(first!) } },
+    abTest: { stage: "implementation", ...first! },
+  };
   dedup.getDb().prepare(`INSERT INTO run_agent_config_snapshots
     (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, 1)`).run(dispatchId, dispatchId, projectKey,
-      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...(abTest ? { selection: { [abTest.stage ?? "implementation"]: { chosen: abTest.chosen ?? (abTest.row === "second" && !abTest.reason ? 1 : 0) } }, abTest: { stage: "implementation", ...abTest } } : {}) }), JSON.stringify(sources),
+      malformed ? "{" : JSON.stringify({ stages, profiles, ...(fallbackModel ? { fallbackModels: { implementation: fallbackModel } } : {}), ...storedAbTest }), JSON.stringify(sources),
       JSON.stringify({ orchestratorDefault: revision, project: revision }));
 }
 
@@ -1312,6 +1673,7 @@ describe("fleet model grouping", () => {
       const report = rc.getFleetReport({ repo: "acme/repo" });
       const empty = { stage: "implementation", agent: "codex", provider: "openai", calls: 0, failedCalls: 0,
         timedOutCalls: 0, tokensIn: null, tokensOut: null, costUsd: null, estimatedCostUsd: null,
+        listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
         oneShotPct: null, approvedJobs: 0, approvedPct: null, avgPasses: null, avgDurationMs: 500 };
       expect(report.byModel).toEqual([
         { ...empty, model: "frozen", jobs: 2, stoppedJobs: 2 },
@@ -1386,10 +1748,10 @@ describe("fleet model grouping", () => {
     const report = rc.getFleetReport({}, prices);
     expect({ ...report, byModel: [] }).toEqual(before);
     const [modelA, modelB, modelC, missing] = report.byModel;
-    expect(modelA).toEqual({ stage: "implementation", agent: "codex", provider: "openai", model: "A", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: 1, estimatedCostUsd: null, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 500, stoppedJobs: 0 });
+    expect(modelA).toEqual({ stage: "implementation", agent: "codex", provider: "openai", model: "A", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: 1, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 2, tierUnknownCalls: 0, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 500, stoppedJobs: 0 });
     expect(modelB).toEqual({ ...modelA, model: "B", calls: 2, failedCalls: 0, timedOutCalls: 1, tokensIn: 30, tokensOut: 6, costUsd: 3, jobs: 2, oneShotPct: 0.5, approvedJobs: 1, approvedPct: 0.5, avgPasses: 2, stoppedJobs: 1 });
-    expect(modelC).toEqual({ ...modelA, stage: "planning", model: "C", calls: 1, failedCalls: 0, costUsd: null, estimatedCostUsd: 1.4, approvedJobs: null, approvedPct: null, oneShotPct: null, avgPasses: null, avgDurationMs: null, stoppedJobs: null });
-    expect(missing).toEqual({ ...modelA, model: "missing", calls: 1, failedCalls: 0, tokensIn: null, tokensOut: null, costUsd: null });
+    expect(modelC).toEqual({ ...modelA, stage: "planning", model: "C", calls: 1, failedCalls: 0, costUsd: null, estimatedCostUsd: 1.4, listPriceCostUsd: 1.4, listPriceMissingCalls: 0, approvedJobs: null, approvedPct: null, oneShotPct: null, avgPasses: null, avgDurationMs: null, stoppedJobs: null });
+    expect(missing).toEqual({ ...modelA, model: "missing", calls: 1, failedCalls: 0, listPriceMissingCalls: 1, tokensIn: null, tokensOut: null, costUsd: null });
     expect(rc.getFleetReport().byModel[2].estimatedCostUsd).toBeNull();
     expect(rc.getFleetReport({}, []).byModel[2].estimatedCostUsd).toBeNull();
     expect(rc.getFleetReport({ repo: "other/repo" }).byModel.map(m => m.model)).toEqual(["excluded"]);
@@ -1446,8 +1808,8 @@ describe("fleet model grouping", () => {
       const prices = [{ model: "another-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       const report = rc.getFleetReport({}, prices);
       expect(report.byModel).toEqual([
-        { stage: "implementation", agent: "codex", provider: "openai", model: "zero", calls: 3, failedCalls: 0, timedOutCalls: 0, tokensIn: 0, tokensOut: 0, costUsd: 0, estimatedCostUsd: null, jobs: 3, oneShotPct: 1, approvedJobs: 2, approvedPct: 2 / 3, avgPasses: 2, avgDurationMs: null, stoppedJobs: 2 },
-        { stage: "implementation", agent: "codex", provider: "openai", model: "unpriced", calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: null, estimatedCostUsd: null, jobs: 1, oneShotPct: null, approvedJobs: 0, approvedPct: 0, avgPasses: 3, avgDurationMs: null, stoppedJobs: 1 },
+        { stage: "implementation", agent: "codex", provider: "openai", model: "zero", calls: 3, failedCalls: 0, timedOutCalls: 0, tokensIn: 0, tokensOut: 0, costUsd: 0, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 3, tierUnknownCalls: 0, jobs: 3, oneShotPct: 1, approvedJobs: 2, approvedPct: 2 / 3, avgPasses: 2, avgDurationMs: null, stoppedJobs: 2 },
+        { stage: "implementation", agent: "codex", provider: "openai", model: "unpriced", calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, jobs: 1, oneShotPct: null, approvedJobs: 0, approvedPct: 0, avgPasses: 3, avgDurationMs: null, stoppedJobs: 1 },
       ]);
     } finally {
       clock.mockRestore();
@@ -1456,6 +1818,159 @@ describe("fleet model grouping", () => {
 });
 
 describe("fleet A/B comparison", () => {
+  it("splits overlapping review dispatches by kind and folds sorted nullable totals", () => {
+    const db = dedup.getDb();
+    for (const id of ["kind-a", "kind-b"]) {
+      insertDispatch({ repo: "acme/repo", dispatchId: id });
+      storeSnapshot(id, "reviewer", false, { row: "first", issueId: id, stage: "review" });
+    }
+    const insert = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'review', 'test', 1, 'codex', 'openai', 'reviewer', 'test', ?, 1, ?)`);
+    const samples = [
+      ["kind-a", "roll-up:integration-review", "succeeded"],
+      ["kind-a", "in-loop-review", "failed"],
+      ["kind-b", "in-loop-review", "timed_out"],
+      ["kind-a", "post-push:gap-analysis", "succeeded"],
+      ["kind-a", "in-loop-review", "succeeded"],
+    ];
+    samples.forEach(([id, kind, status], index) => insert.run(String(index), id, status,
+      JSON.stringify({ kind, tokensIn: 10, tokensOut: 2, cacheReadTokens: index, cacheCreationTokens: 0,
+        costUsd: (index + 1) / 10, costStatus: index === 0 ? "unavailable" : "reported",
+        requestUsage: index === 0 ? [] : [{}, {}], durationMs: index })));
+    for (const [index, usage] of ["{", "null", "[]", JSON.stringify({ kind: 7, durationMs: "3", requestUsage: {}, cacheReadTokens: "2" })].entries())
+      insert.run("bad-" + index, "kind-b", "succeeded", usage);
+    const prices = [{ model: "reviewer", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+    const { first: group, second: empty } = rc.getFleetReport({}, prices).abTest[0]!;
+    expect(group.jobs).toBe(2);
+    expect(group.stageJobs).toBe(2);
+    expect(group.byKind.map(k => [k.kind, k.calls, k.jobs, k.failedCalls, k.timedOutCalls])).toEqual([
+      ["in-loop-review", 3, 2, 1, 1], ["post-push:gap-analysis", 1, 1, 0, 0],
+      ["roll-up:integration-review", 1, 1, 0, 0], [null, 4, 1, 0, 0],
+    ]);
+    expect(group.byKind[0]).toMatchObject({ tokensIn: 30, tokensOut: 6, cacheReadTokens: 7,
+      cacheCreationTokens: 0, costUsd: 0.2 + 0.3 + 0.5, requests: 6, durationMs: 7 });
+    expect(group.byKind[2]).toMatchObject({ costUsd: null, requests: 0, durationMs: 0 });
+    expect(group.byKind[3]).toMatchObject({ tokensIn: null, cacheReadTokens: null, cacheCreationTokens: null,
+      costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 4, tierUnknownCalls: 0, requests: null, durationMs: null });
+    for (const field of ["tokensIn", "tokensOut", "cacheReadTokens", "cacheCreationTokens", "costUsd",
+      "listPriceCostUsd", "listPriceMissingCalls", "tierUnknownCalls"] as const) {
+      const total = group.byKind.reduce<number | null>((sum, entry) =>
+        entry[field] === null ? sum : (sum ?? 0) + entry[field]!, null);
+      expect(group[field]).toBe(total);
+      expect(empty[field]).toBe(field.endsWith("Calls") ? 0 : null);
+    }
+    expect(empty.byKind).toEqual([]);
+  });
+
+  it("adds reported and unavailable stage calls to the group's list price", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "ab-list" });
+    storeSnapshot("ab-list", "ab-model", false, { row: "first", issueId: "ab-issue" });
+    const call = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, 'ab-list', 'implementation', 'test', 1, 'codex', 'openai', 'ab-model', 'test', 'succeeded', 1, ?)`);
+    call.run("ab-reported", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 3, costStatus: "reported" }));
+    call.run("ab-unavailable", JSON.stringify({ tokensIn: 10, tokensOut: 2, costStatus: "unavailable" }));
+    const prices = [{ model: "ab-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    // Both calls are estimated (14 each); the reported one also keeps its real cost.
+    expect(group.costUsd).toBe(3);
+    expect(group.estimatedCostUsd).toBe(14);
+    expect(group.listPriceCostUsd).toBe(28);
+    expect(group.listPriceMissingCalls).toBe(0);
+    expect(group.tierUnknownCalls).toBe(0);
+  });
+
+  it("counts an empty request list at the tier minimum as tier-unknown in byKind", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "empty-kind" });
+    storeSnapshot("empty-kind", "test-model", false, { row: "first", issueId: "empty-kind-issue" });
+    insertAttribution("empty-kind-call", "empty-kind", "openai", {
+      kind: "implement", tokensIn: 100, tokensOut: 10, costStatus: "unavailable", requestUsage: [],
+    });
+    const prices = [{
+      model: "test-model", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 100, inputUsd: "10", outputUsd: "20", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    expect(group.byKind).toMatchObject([{
+      kind: "implement", requests: 0, tierUnknownCalls: 1,
+      listPriceCostUsd: null, listPriceMissingCalls: 0,
+    }]);
+    expect(group.tierUnknownCalls).toBe(1);
+    expect(group.listPriceCostUsd).toBeNull();
+  });
+
+  it("parses each call's stored usage once in the fleet model, size and kind loops", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "parse-fleet" });
+    storeSnapshot("parse-fleet", "test-model", false, { row: "first", issueId: "parse-fleet-issue" });
+    insertAttribution("parse-fleet-call", "parse-fleet", "openai", {
+      kind: "implement", tokensIn: 10, tokensOut: 2,
+    });
+    const parse = vi.spyOn(accounting, "toInvocationWithUsage");
+    try {
+      rc.getFleetReport({});
+      // One parse for byModel, one for bySize and one for byKind.
+      expect(parse).toHaveBeenCalledTimes(3);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it("counts implementation and review-fix outcomes with review-only usage", () => {
+    const db = dedup.getDb();
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    for (const [index, phase] of ["implementation", "review-fix"].entries()) {
+      const dispatchId = `review-${phase}`;
+      const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: "shared", phase });
+      storeSnapshot(dispatchId, "reviewer", false, { row: "first", issueId: "shared", stage: "review" });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(100 + index * 100, job);
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "approved",
+        passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: true }] });
+      call.run(`${dispatchId}-review`, dispatchId, "review", "reviewer",
+        JSON.stringify({ tokensIn: 10 + index, tokensOut: 2 + index, costUsd: 3 + index, costStatus: "reported" }));
+      call.run(`${dispatchId}-impl`, dispatchId, "implementation", "implementer",
+        JSON.stringify({ tokensIn: 999, tokensOut: 888, costUsd: 99, costStatus: "reported" }));
+    }
+    expect(rc.getFleetReport().abTest).toMatchObject([{ stage: "review", first: {
+      issues: 1, movedIssues: 0, jobs: 2, stageJobs: 2, approvedJobs: 2,
+      avgDurationMs: 150, stageAvgDurationMs: 150, costUsd: 7, tokensIn: 21, tokensOut: 5,
+    } }]);
+  });
+
+  it("counts review outcomes from its own jobs rather than linked implementation jobs", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "review-plan", issueId: "shared", phase: "planning", dispatchedAt: Date.now() - 1000 });
+    storeSnapshot("review-plan", "planner", false, { row: "first", issueId: "shared", stage: "planning" });
+    const own = insertDispatch({ repo: "acme/repo", dispatchId: "review-own", issueId: "shared" });
+    storeSnapshot("review-own", "reviewer", false, { row: "first", issueId: "shared", stage: "review" });
+    insertFeedbackLoopStep(own, { approved: true, iterations: 1, terminationReason: "approved",
+      passes: [{ iteration: 1, costUsd: null, implementOutcome: "success", reviewApproved: true }] });
+    const linked = insertDispatch({ repo: "acme/repo", dispatchId: "linked", issueId: "shared", status: "timed_out" });
+    storeSnapshot("linked");
+    insertFeedbackLoopStep(linked, { approved: false, iterations: 3, terminationReason: "timeout",
+      passes: [{ iteration: 1, costUsd: null, implementOutcome: "success", reviewApproved: false }] });
+    expect(rc.getFleetReport().abTest.find(entry => entry.stage === "review")).toMatchObject({ stage: "review", first: {
+      jobs: 1, stageJobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1,
+    } });
+  });
+
+  it("adds a run once per stored record, under each record's project and stage", () => {
+    const at = Date.now() - 10000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "mixed-records", issueId: "dispatch-identity", dispatchedAt: at });
+    storeSnapshot("mixed-records", "mixed-model", false, [
+      { row: "first", issueId: "issue", stage: "implementation" },
+      { row: "second", issueId: "issue", stage: "review", chosen: 1 },
+    ], "openai", undefined, "two-record-project");
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === "two-record-project");
+    expect(entries.map(entry => [entry.stage, entry.first.issues, entry.first.jobs, entry.second.issues, entry.second.jobs]).sort()).toEqual([
+      ["implementation", 1, 1, 0, 0],
+      ["review", 0, 0, 1, 1],
+    ]);
+  });
+
   it("includes PR-scoped review-fix outcomes without implementation A/B metadata", async () => {
     const admission = await import("../dispatch-admission.js");
     const links = await import("../pr-links.js");
@@ -1535,6 +2050,65 @@ describe("fleet A/B comparison", () => {
     for (const entry of entries) expect(entry.first).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1 });
   });
 
+  it("gives one A/B entry per stage when one project stores a planning row and an implementation row", () => {
+    const at = Date.now() - 10000;
+    for (const [dispatchId, phase, stage, row] of [
+      ["plan", "planning", "planning", "first"],
+      ["impl", "implementation", "implementation", "second"],
+    ] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, phase, issueId: "shared", dispatchedAt: at });
+      storeSnapshot(dispatchId, `${stage}-model`, false, { row, issueId: "shared", stage }, "openai", undefined, "two-stage-project");
+    }
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === "two-stage-project");
+    expect(entries).toHaveLength(2);
+    expect(new Set(entries.map(entry => entry.stage))).toEqual(new Set(["planning", "implementation"]));
+  });
+
+  it("compares both stages of one project on balanced cohorts without letting either stage's row decide the other's result", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10000;
+    const projectKey = "two-stage-project";
+    // Four new issues receive the four mixes: planning rows first, first, second,
+    // second and implementation rows first, second, first, second. Outcomes follow
+    // the planning row, so a planning group that wrongly grouped by the
+    // implementation row would report 1/2 approval for both stages instead.
+    for (const [index, { issueId, planRow, implRow, approved }] of ([
+      { issueId: "issue-0", planRow: "first", implRow: "first", approved: true },
+      { issueId: "issue-1", planRow: "first", implRow: "second", approved: true },
+      { issueId: "issue-2", planRow: "second", implRow: "first", approved: false },
+      { issueId: "issue-3", planRow: "second", implRow: "second", approved: false },
+    ] as const).entries()) {
+      const plan = insertDispatch({ repo: "acme/repo", dispatchId: `plan-${index}`, phase: "planning",
+        issueId: `dispatch-${index}`, dispatchedAt: at });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(plan);
+      storeSnapshot(`plan-${index}`, "planner", false,
+        { row: planRow, issueId, stage: "planning" }, "openai", undefined, projectKey);
+      const impl = insertDispatch({ repo: "acme/repo", dispatchId: `impl-${index}`, phase: "implementation",
+        issueId: `dispatch-${index}`, dispatchedAt: at + 100 + index });
+      storeSnapshot(`impl-${index}`, "implementer", false,
+        { row: implRow, issueId, stage: "implementation" }, "openai", undefined, projectKey);
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 200 WHERE id = ?").run(impl);
+      insertFeedbackLoopStep(impl, { approved, iterations: approved ? 1 : 3, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: approved }] });
+    }
+
+    const entries = rc.getFleetReport().abTest.filter(entry => entry.projectKey === projectKey);
+    expect(entries).toHaveLength(2);
+    const byStage = Object.fromEntries(entries.map(entry => [entry.stage, entry]));
+
+    // Both stages split their own issues evenly and use the same outcome measures.
+    expect(byStage.planning!.first).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2, stageJobs: 2,
+      stageAvgDurationMs: 50, approvedJobs: 2, approvedPct: 1, oneShotPct: 1, avgPasses: 1 });
+    expect(byStage.planning!.second).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2, stageJobs: 2,
+      stageAvgDurationMs: 50, approvedJobs: 0, approvedPct: 0, oneShotPct: 0, avgPasses: 3 });
+    // The implementation groups are chosen by the implementation row alone, so each
+    // contains one issue of each planning row.
+    expect(byStage.implementation!.first).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2,
+      approvedJobs: 1, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 2 });
+    expect(byStage.implementation!.second).toMatchObject({ issues: 2, movedIssues: 0, jobs: 2,
+      approvedJobs: 1, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 2 });
+  });
+
   it("does not count a job whose stored project is unknown", () => {
     const at = Date.now() - 10000;
     insertDispatch({ repo: "acme/repo", dispatchId: "plan", phase: "planning", issueId: "shared", dispatchedAt: at });
@@ -1587,7 +2161,8 @@ describe("fleet A/B comparison", () => {
       expect(entries[0]![row]).toMatchObject({ issues: 3, movedIssues: 1, provider: "openai", model: "planner",
         jobs: 4, approvedJobs: 2, approvedPct: 0.5, oneShotPct: 0.5, avgPasses: 1.5,
         avgDurationMs: 100, stoppedJobs: 2, stageJobs: 2, stageAvgDurationMs: 50,
-        tokensIn: 20, tokensOut: 4, costUsd: 3, estimatedCostUsd: 0.14 });
+        tokensIn: 20, tokensOut: 4, costUsd: 3, estimatedCostUsd: 0.14,
+        listPriceCostUsd: 0.28, listPriceMissingCalls: 0, tierUnknownCalls: 0 });
       expect(entries[1]![row].stageJobs).toBe(entries[1]![row].jobs);
       expect(entries[1]![row].stageAvgDurationMs).toBe(entries[1]![row].avgDurationMs);
     }
@@ -1631,13 +2206,19 @@ describe("fleet A/B comparison", () => {
       const empty = { provider: null, model: null, issues: 0, movedIssues: 0,
         jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
         avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
-        costUsd: null, estimatedCostUsd: null, stageJobs: 0, stageAvgDurationMs: null };
+        costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+        tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [], bySize: emptyBySize, stageJobs: 0, stageAvgDurationMs: null };
       const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
           jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
           avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
-          costUsd: 3, estimatedCostUsd: null, stageJobs: 1, stageAvgDurationMs: 50 } }]);
+          costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
+          tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: 1, calls: 1, failedCalls: 0, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, cacheReadTokens: null, cacheCreationTokens: null, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1, tierUnknownCalls: 0, requests: null, durationMs: null }],
+          bySize: { ...emptyBySize, unknown: { issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
+            oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceCostUsd: null, listPriceMissingCalls: 1,
+            tierUnknownCalls: 0 } },
+          stageJobs: 1, stageAvgDurationMs: 50 } }]);
       db.prepare("DELETE FROM run_agent_config_snapshots WHERE dispatch_id = 'stable'").run();
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { ...empty, issues: 1, movedIssues: 1 } }]);
@@ -1719,7 +2300,7 @@ describe("fleet A/B comparison", () => {
       const eligible = fixtures.filter(f => f.row === row && f.issue !== 0);
       const group = baseline.abTest[0]![row];
       expect(baseline.abTest[0]!.stage).toBe("implementation");
-      expect(group).toEqual({ stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
+      expect(group).toEqual({ cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: eligible.length, calls: eligible.length, failedCalls: 0, timedOutCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, requests: null, durationMs: null, tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0), listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0), listPriceMissingCalls: 0, tierUnknownCalls: 0 }], stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
         jobs: eligible.length, oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
         approvedJobs: eligible.filter(f => f.approved).length,
         approvedPct: eligible.filter(f => f.approved).length / eligible.length,
@@ -1727,7 +2308,20 @@ describe("fleet A/B comparison", () => {
         avgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length,
         stoppedJobs: 0, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0),
         estimatedCostUsd: eligible.filter(f => f.issue === 3).reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
-        tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2 });
+        listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
+        listPriceMissingCalls: 0, tierUnknownCalls: 0,
+        tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2,
+        // No size capture is stored in this test, so every eligible issue is unknown.
+        bySize: { ...emptyBySize, unknown: {
+          issues: 3, jobs: eligible.length,
+          approvedJobs: eligible.filter(f => f.approved).length,
+          approvedPct: eligible.filter(f => f.approved).length / eligible.length,
+          oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
+          avgPasses: eligible.reduce((n, f) => n + f.passes, 0) / eligible.length,
+          costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0),
+          listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0),
+          listPriceMissingCalls: 0, tierUnknownCalls: 0,
+        } } });
     }
     db.prepare("DELETE FROM run_agent_config_snapshots").run();
     const without = rc.getFleetReport({}, prices);
@@ -1770,5 +2364,217 @@ describe("fleet A/B comparison", () => {
     expect(project!.second).toMatchObject({ provider: null, model: null, issues: 1, jobs: 0, movedIssues: 1, stoppedJobs: 0,
       approvedJobs: 0, oneShotPct: null, avgPasses: null, avgDurationMs: null, costUsd: null, tokensIn: null });
     expect(project!.first).toMatchObject({ issues: 0, jobs: 0, provider: null, model: null });
+  });
+});
+
+describe("fleet A/B bySize", () => {
+  const sizeKeys = ["small", "medium", "large", "unknown"] as const;
+
+  it("splits a group's issues, jobs and costs by size, with unknown for missing and null sizes", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'implementation', 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    const addJob = (dispatchId: string, issueId: string, model = "model", reason?: "no-second-row") => {
+      const id = insertDispatch({ repo: "acme/repo", dispatchId, dispatchedAt: at });
+      storeSnapshot(dispatchId, model, false, { row: "first", issueId, ...(reason ? { reason } : {}) });
+      return id;
+    };
+    const addCall = (dispatchId: string, invocationId: string, model: string, usage: Record<string, unknown>) =>
+      call.run(invocationId, dispatchId, model, JSON.stringify(usage));
+
+    const small1 = addJob("job-small-1", "issue-small");
+    const small2 = addJob("job-small-2", "issue-small");
+    const large = addJob("job-large", "issue-large", "unpriced");
+    const nullSize = addJob("job-null", "issue-null");
+    addJob("job-unmerged", "issue-unmerged");
+    addJob("job-moved", "issue-moved", "model", "no-second-row");
+    insertFeedbackLoopStep(small1, { approved: true, iterations: 1, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    insertFeedbackLoopStep(small2, { approved: false, iterations: 3, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: false }] });
+    insertFeedbackLoopStep(large, { approved: true, iterations: 2, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    insertFeedbackLoopStep(nullSize, { approved: true, iterations: 1, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+
+    insertCapture({ prNumber: 1, issueId: "issue-small", additions: 50, deletions: 30, changedFiles: 2 });
+    insertCapture({ prNumber: 2, issueId: "issue-large", additions: 300, deletions: 50, changedFiles: 3 });
+    insertCapture({ prNumber: 3, issueId: "issue-null", additions: null, deletions: null, changedFiles: null });
+    insertCapture({ prNumber: 4, issueId: "issue-moved", additions: 10, deletions: 5, changedFiles: 1 });
+    // issue-unmerged has no capture at all.
+    addCall("job-small-1", "c-small-1", "model", { tokensIn: 10, tokensOut: 2, costUsd: 1, costStatus: "reported" });
+    addCall("job-small-2", "c-small-2", "model", { tokensIn: 20, tokensOut: 4, costUsd: 2, costStatus: "reported" });
+    addCall("job-large", "c-large", "unpriced", { tokensIn: 30, tokensOut: 6, costUsd: 3, costStatus: "reported" });
+    addCall("job-null", "c-null", "model", { tokensIn: 40, tokensOut: 8, costUsd: 4, costStatus: "reported" });
+    addCall("job-unmerged", "c-unmerged", "model", { tokensIn: 50, tokensOut: 10, costUsd: 5, costStatus: "reported" });
+    addCall("job-moved", "c-moved", "model", { tokensIn: 999, tokensOut: 0, costUsd: 99, costStatus: "reported" });
+
+    const prices = [{ model: "model", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+
+    // The group's existing keys and values do not change; the moved issue is excluded.
+    expect(group).toMatchObject({ issues: 5, movedIssues: 1, jobs: 5, costUsd: 15,
+      listPriceMissingCalls: 1, tierUnknownCalls: 0 });
+    expect(group.listPriceCostUsd).toBeCloseTo(1.68);
+
+    expect(Object.keys(group.bySize)).toEqual([...sizeKeys]);
+    for (const part of Object.values(group.bySize)) {
+      expect(Object.keys(part)).toEqual(["issues", "jobs", "approvedJobs", "approvedPct",
+        "oneShotPct", "avgPasses", "costUsd", "listPriceCostUsd", "listPriceMissingCalls",
+        "tierUnknownCalls"]);
+    }
+    expect(group.bySize.small).toMatchObject({ issues: 1, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
+      oneShotPct: 0.5, avgPasses: 2, costUsd: 3, listPriceMissingCalls: 0 });
+    expect(group.bySize.small.listPriceCostUsd).toBeCloseTo(0.42);
+    expect(group.bySize.medium).toEqual(emptySizePart);
+    expect(group.bySize.large).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
+      oneShotPct: 1, avgPasses: 2, costUsd: 3, listPriceMissingCalls: 1 });
+    expect(group.bySize.large.listPriceCostUsd).toBeNull();
+    expect(group.bySize.unknown).toMatchObject({ issues: 2, jobs: 2, approvedJobs: 1, approvedPct: 1,
+      oneShotPct: 1, avgPasses: 1, costUsd: 9, listPriceMissingCalls: 0 });
+    expect(group.bySize.unknown.listPriceCostUsd).toBeCloseTo(1.26);
+
+    const parts = sizeKeys.map(key => group.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.issues, 0)).toBe(group.issues - group.movedIssues);
+    expect(parts.reduce((sum, part) => sum + part.jobs, 0)).toBe(group.jobs);
+    expect(parts.reduce((sum, part) => sum + (part.costUsd ?? 0), 0)).toBe(group.costUsd);
+    expect(parts.reduce((sum, part) => sum + (part.listPriceCostUsd ?? 0), 0)).toBe(group.listPriceCostUsd);
+    expect(parts.reduce((sum, part) => sum + part.listPriceMissingCalls, 0)).toBe(group.listPriceMissingCalls);
+    expect(parts.reduce((sum, part) => sum + part.tierUnknownCalls, 0)).toBe(group.tierUnknownCalls);
+  });
+
+  it("counts a tier-unknown call in its size part without adding it to list price", () => {
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    insertDispatch({ repo: "acme/repo", dispatchId: "tier-small", dispatchedAt: at });
+    storeSnapshot("tier-small", "tiered", false, { row: "first", issueId: "tier-issue" });
+    insertCapture({ prNumber: 1, issueId: "tier-issue", additions: 10, deletions: 5, changedFiles: 1 });
+    db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('tier-call', 'tier-small', 'implementation', 'test', 1, 'codex', 'openai', 'tiered', 'test', 'succeeded', 1, ?)`)
+      .run(JSON.stringify({ tokensIn: 1_500_000, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    const prices = [{
+      model: "tiered", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0",
+      tier: { minPromptTokens: 272000, inputUsd: "0.02", outputUsd: "0.04", cacheReadUsd: "0", cacheWriteUsd: "0" },
+    }];
+
+    const group = rc.getFleetReport({}, prices).abTest[0]!.first;
+    // The call is over the tier minimum with no request rows, so it has no estimate.
+    expect(group.bySize.small).toMatchObject({
+      tierUnknownCalls: 1, listPriceMissingCalls: 0, listPriceCostUsd: null,
+    });
+    expect(group.bySize.medium).toEqual(emptySizePart);
+    expect(group.bySize.large).toEqual(emptySizePart);
+    expect(group.bySize.unknown).toEqual(emptySizePart);
+    expect(group.tierUnknownCalls).toBe(1);
+    const parts = sizeKeys.map(key => group.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.tierUnknownCalls, 0)).toBe(group.tierUnknownCalls);
+  });
+
+  it("takes the newest capture's size regardless of insertion order, including a newest null size", () => {
+    const at = Date.now() - 10_000;
+    for (const [dispatchId, issueId] of [["order-a", "order-null-newest"], ["order-b", "order-large-newest"]] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, dispatchedAt: at });
+      storeSnapshot(dispatchId, "model", false, { row: "first", issueId });
+    }
+    // Newest first, then an older small capture.
+    insertCapture({ prNumber: 1, issueId: "order-null-newest", mergedAt: 200,
+      additions: null, deletions: null, changedFiles: null });
+    insertCapture({ prNumber: 2, issueId: "order-null-newest", mergedAt: 100,
+      additions: 10, deletions: 5, changedFiles: 1 });
+    // Older small first, then a newer large capture.
+    insertCapture({ prNumber: 3, issueId: "order-large-newest", mergedAt: 100,
+      additions: 10, deletions: 5, changedFiles: 1 });
+    insertCapture({ prNumber: 4, issueId: "order-large-newest", mergedAt: 200,
+      additions: 300, deletions: 50, changedFiles: 3 });
+
+    const group = rc.getFleetReport().abTest[0]!.first;
+    expect(group.bySize.small.issues).toBe(0);
+    expect(group.bySize.large.issues).toBe(1);
+    expect(group.bySize.unknown.issues).toBe(1);
+  });
+
+  it("marks every issue unknown without throwing when the capture table is absent", () => {
+    const at = Date.now() - 10_000;
+    for (const [dispatchId, issueId] of [["no-table-a", "no-table-a"], ["no-table-b", "no-table-b"]] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId, dispatchedAt: at });
+      storeSnapshot(dispatchId, "model", false, { row: "first", issueId });
+    }
+    dedup.getDb().exec("DROP TABLE pr_merge_capture");
+
+    const group = rc.getFleetReport().abTest[0]!.first;
+    expect(group.bySize.unknown).toEqual({ issues: 2, jobs: 2, approvedJobs: 0, approvedPct: null,
+      oneShotPct: null, avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+      tierUnknownCalls: 0 });
+    expect(group.bySize.small).toEqual(emptySizePart);
+    expect(() => rc.getFleetReport()).not.toThrow();
+  });
+
+  it("puts a planning entry's downstream jobs in their issue's part and keeps planning-only costs", async () => {
+    const admission = await import("../dispatch-admission.js");
+    const links = await import("../pr-links.js");
+    const db = dedup.getDb();
+    const at = Date.now() - 10_000;
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    for (const [issueId, dispatchId] of [["small-issue", "plan-small"], ["large-issue", "plan-large"]] as const) {
+      const plan = insertDispatch({ repo: "acme/repo", dispatchId, phase: "planning",
+        issueId: `dispatch-${issueId}`, dispatchedAt: at });
+      storeSnapshot(dispatchId, "planner", false, { row: "first", issueId, stage: "planning" });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 50 WHERE id = ?").run(plan);
+      call.run(`plan-${issueId}`, dispatchId, "planning", "planner",
+        JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: issueId === "small-issue" ? 2 : 3, costStatus: "reported" }));
+    }
+    insertCapture({ prNumber: 11, issueId: "small-issue", additions: 10, deletions: 5, changedFiles: 1 });
+    insertCapture({ prNumber: 12, issueId: "large-issue", additions: 300, deletions: 50, changedFiles: 3 });
+
+    const addImplementation = (dispatchId: string, issueId: string) => {
+      const job = insertDispatch({ repo: "acme/repo", dispatchId, issueId: "unrelated", dispatchedAt: at + 100 });
+      storeSnapshot(dispatchId, "implementer", false, { row: "first", issueId });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 100 WHERE id = ?").run(job);
+      insertFeedbackLoopStep(job, { approved: true, iterations: 1, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: true }] });
+      call.run(`${dispatchId}-impl`, dispatchId, "implementation", "implementer",
+        JSON.stringify({ tokensIn: 999, costUsd: 99, costStatus: "reported" }));
+      return job;
+    };
+    addImplementation("impl-small", "small-issue");
+    addImplementation("impl-large", "large-issue");
+
+    // A review-fix job's synthetic identity resolves to its linked tracker issue.
+    links.linkPullRequest({ repository: "acme/repo", number: 9, url: "https://github.com/acme/repo/pull/9",
+      role: "implementation", source: "result", issue: { trackerKind: "linear", mappingKey: "project",
+        trackerIssueId: "small-issue", identifier: null, title: null, url: null } });
+    expect(admission.acquire({ dispatchId: "fix-small", mappingKey: "project", kind: "gap-fill",
+      backend: "local-docker", scope: { kind: "pr", issueId: "pr-9", installationId: "1",
+        repository: "acme/repo", prNumber: 9 }, lifecycleOwner: { kind: "restate", attemptId: "fix-small" },
+      cap: 5 }).ok).toBe(true);
+    const fixJob = insertDispatch({ repo: "acme/repo", dispatchId: "fix-small",
+      issueId: "review-fix:fix-small", phase: "review-fix", dispatchedAt: at + 200 });
+    storeSnapshot("fix-small", "implementer", false);
+    db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 100 WHERE id = ?").run(fixJob);
+    insertFeedbackLoopStep(fixJob, { approved: false, iterations: 2, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: false }] });
+    call.run("fix-small-impl", "fix-small", "implementation", "implementer",
+      JSON.stringify({ tokensIn: 999, costUsd: 99, costStatus: "reported" }));
+    admission.releaseByDispatchId("fix-small", "finalized");
+
+    const prices = [{ model: "planner", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+    const entry = rc.getFleetReport({}, prices).abTest.find(candidate => candidate.stage === "planning")!;
+    expect(entry.first).toMatchObject({ issues: 2, movedIssues: 0, jobs: 3, stageJobs: 2 });
+    expect(entry.first.bySize.small).toMatchObject({ issues: 1, jobs: 2, approvedJobs: 1, approvedPct: 0.5,
+      oneShotPct: 0.5, avgPasses: 1.5, costUsd: 2, listPriceMissingCalls: 0 });
+    expect(entry.first.bySize.small.listPriceCostUsd).toBeCloseTo(0.14);
+    expect(entry.first.bySize.large).toMatchObject({ issues: 1, jobs: 1, approvedJobs: 1, approvedPct: 1,
+      oneShotPct: 1, avgPasses: 1, costUsd: 3, listPriceMissingCalls: 0 });
+    expect(entry.first.bySize.large.listPriceCostUsd).toBeCloseTo(0.14);
+    expect(entry.first.bySize.medium).toEqual(emptySizePart);
+    expect(entry.first.bySize.unknown).toEqual(emptySizePart);
+    const parts = sizeKeys.map(key => entry.first.bySize[key]);
+    expect(parts.reduce((sum, part) => sum + part.jobs, 0)).toBe(entry.first.jobs);
+    expect(parts.reduce((sum, part) => sum + (part.costUsd ?? 0), 0)).toBe(entry.first.costUsd);
   });
 });

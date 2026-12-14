@@ -14,7 +14,7 @@ import { read as readAdmission } from "./dispatch-admission.js";
 import { findLinkByPr } from "./pr-links.js";
 import type { IssueModels } from "./issue-config.js";
 import type { StageName } from "./agent-config.js";
-import { abTestStage } from "./agent-config.js";
+import { stagesUnderTest } from "./agent-config.js";
 import { getProjectStageConfig, isProjectConfigured, resolveProjectStageConfig } from "./agent-config-store.js";
 import {
   loadStoredSnapshot,
@@ -23,6 +23,7 @@ import {
 } from "./agent-run-preparation.js";
 import type { ExecutionBackend } from "./runner-mode.js";
 import { parseExecutionPolicy, parseModelAuthContext, type ModelAuthGrantBootstrapV1, type SafeGrantMetadata } from "./model-auth-contract.js";
+import { checkModelSettings, type ModelSettings } from "./model-settings.js";
 import type { ModelAuthRuntime } from "./model-auth-runtime.js";
 import { copyAccountFallbacks, type AccountFallbacks, copyModelFallbacks, type ResolvedAgentSnapshotV1, type RunCredentialsV1 } from "./run-config.js";
 
@@ -38,11 +39,11 @@ export interface ManagedDispatchRequest {
   workflowFile: string;
 }
 
-/** Which stage an admission runs for the A/B test. Review fixes run implementation. */
-function dispatchAbTestStage(admissionKind: "planning" | "implementation" | "gap-fill" | "kg-refresh"): StageName | undefined {
-  if (admissionKind === "planning") return "planning";
-  if (admissionKind === "implementation" || admissionKind === "gap-fill") return "implementation";
-  return undefined;
+/** Which stages an admission runs for the A/B test. An implementation, including a review fix, also runs review. */
+function dispatchAbTestStages(admissionKind: "planning" | "implementation" | "gap-fill" | "kg-refresh"): StageName[] {
+  if (admissionKind === "planning") return ["planning"];
+  if (admissionKind === "implementation" || admissionKind === "gap-fill") return ["implementation", "review"];
+  return [];
 }
 
 export type ManagedDispatchDecision =
@@ -55,6 +56,7 @@ export type ManagedDispatchDecision =
       readonly snapshot: ResolvedAgentSnapshotV1;
       readonly accountFallbacks?: AccountFallbacks;
       readonly fallbackModels: Partial<Record<StageName, string>>;
+      readonly modelSettings?: ModelSettings;
       readonly grant: SafeGrantMetadata;
       readonly takeBootstrap: () => ModelAuthGrantBootstrapV1 | undefined;
     }
@@ -100,24 +102,36 @@ export async function prepareManagedDispatch(
 
   const repository = `${req.owner}/${req.repo}`;
   let result;
+  let modelSettings: ModelSettings | undefined;
   try {
-    let abTest;
+    let abTests;
     // A frozen dispatch needs no new assignment, including while the assignment service is unavailable.
-    const stageUnderTest = abTestStage(getProjectStageConfig(req.projectKey)?.config);
+    const underTest = stagesUnderTest(getProjectStageConfig(req.projectKey)?.config);
     if (loadStoredSnapshot(req.dispatchId) === null
-      && runtime.assignModelAbTestRow && stageUnderTest !== undefined) {
+      && runtime.assignModelAbTestRow && underTest.length > 0) {
       const admission = readAdmission(req.dispatchId);
-      if (admission && dispatchAbTestStage(admission.kind) === stageUnderTest
-        && req.issueModels?.[stageUnderTest] === undefined) {
+      if (admission) {
+        const stages = dispatchAbTestStages(admission.kind)
+          .filter(stage => underTest.includes(stage) && req.issueModels?.[stage] === undefined);
         const scope = admission.scope;
-        const issueId = scope.kind === "issue"
+        const issueId = stages.length === 0 ? undefined : scope.kind === "issue"
           ? scope.issueId
           : findLinkByPr(scope.repository, scope.prNumber)?.issue.trackerIssueId;
         if (issueId) {
-          const row = await runtime.assignModelAbTestRow(req.projectKey, issueId);
-          abTest = { stage: stageUnderTest, row, issueId };
+          abTests = [];
+          for (const stage of stages) {
+            const row = await runtime.assignModelAbTestRow(req.projectKey, issueId, stage, underTest);
+            abTests.push({ stage, row, issueId });
+          }
         }
       }
+    }
+    // Read and check the settings before `prepareAgentRun` stores the snapshot and mints the grant: a read that
+    // fails after it would leave a grant nothing releases. A failed read or bad answer holds the launch (fail closed).
+    if (runtime.readModelSettings) {
+      const checked = checkModelSettings(await runtime.readModelSettings(req.backend));
+      if (!checked.ok) throw new Error("invalid model settings");
+      modelSettings = checked.value;
     }
     result = await prepareAgentRun(
       {
@@ -127,7 +141,7 @@ export async function prepareManagedDispatch(
         workflowRepository: repository,
         workflowFile: req.workflowFile,
         issueModels: req.issueModels,
-        ...(abTest ? { abTest } : {}),
+        ...(abTests ? { abTests } : {}),
       },
       runtime.preparationDeps({ owner: req.owner, repo: req.repo, projectKey: req.projectKey }),
     );
@@ -152,6 +166,7 @@ export async function prepareManagedDispatch(
         backend: req.backend,
         snapshot: result.snapshot,
         fallbackModels: result.fallbackModels,
+        ...(modelSettings !== undefined ? { modelSettings } : {}),
         ...(result.accountFallbacks ? { accountFallbacks: result.accountFallbacks } : {}),
         grant: result.grant,
         takeBootstrap: result.takeBootstrap,
@@ -265,16 +280,23 @@ export function ghaLaunchOutcome(result: { success: boolean; outcome?: string })
 /** Keep the snapshot and its companion model ids together on every managed transport. */
 export function managedRunConfigFields(
   decision:
-    | { kind: "launch"; snapshot: ResolvedAgentSnapshotV1; accountFallbacks?: AccountFallbacks; fallbackModels?: Partial<Record<StageName, string>> }
+    | { kind: "launch"; snapshot: ResolvedAgentSnapshotV1; accountFallbacks?: AccountFallbacks; fallbackModels?: Partial<Record<StageName, string>>; modelSettings?: ModelSettings }
     | { kind: Exclude<ManagedDispatchDecision["kind"], "launch"> }
     | null | undefined,
 ): {
   agentConfig?: ResolvedAgentSnapshotV1;
   modelFallbacks?: Partial<Record<StageName, string>>;
+  modelSettings?: ModelSettings;
   accountFallbacks?: AccountFallbacks;
 } {
   if (decision?.kind !== "launch") return {};
   const modelFallbacks = copyModelFallbacks(decision.fallbackModels);
   const accountFallbacks = copyAccountFallbacks(decision.accountFallbacks);
-  return { ...(accountFallbacks ? { accountFallbacks } : {}), agentConfig: decision.snapshot, ...(modelFallbacks ? { modelFallbacks } : {}) };
+  const modelSettings = decision.modelSettings;
+  return {
+    ...(accountFallbacks ? { accountFallbacks } : {}),
+    agentConfig: decision.snapshot,
+    ...(modelFallbacks ? { modelFallbacks } : {}),
+    ...(modelSettings !== undefined ? { modelSettings } : {}),
+  };
 }

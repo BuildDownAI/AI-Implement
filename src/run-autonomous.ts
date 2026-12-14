@@ -53,8 +53,9 @@ import {
 } from "./model-auth-client.js";
 import { EXECUTION_POLICY_ENV, MODEL_AUTH_BACKENDS, MODEL_AUTH_ENV, type ModelAuthBackend, type ModelAuthFinishHandling } from "./model-auth-contract.js";
 import { STAGE_NAMES } from "./agent-config.js";
-import { ACCOUNT_FALLBACK_CODES, AgentRecoveryRequiredError, createStageExecutor, type StageExecutorOptions } from "./pipeline/stage-executor.js";
+import { ACCOUNT_FALLBACK_CODES, AgentRecoveryRequiredError, createLegacyRecordingExecutor, createStageExecutor, type StageExecutorOptions } from "./pipeline/stage-executor.js";
 import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
+import { DEFAULT_MODEL_SETTINGS, type ModelSettings } from "./model-settings.js";
 import type { ReviewFixMetadataV1, ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
 import { ActivityReporter, type ActivityDetailValue } from "./pipeline/activity-reporter.js";
 import { DEFAULT_RETRY_POLICY, normalizeRetryPolicy, type RetryPolicy } from "./pipeline/retry-backoff.js";
@@ -460,6 +461,7 @@ function writeShellEnvFile(dest: string, before: Record<string, string | undefin
 }
 
 export interface ResolvedRunnerInputs {
+  callDetails?: boolean;
   modelPrices?: RunModelPrices;
   issueId: string;
   issueIdentifier: string;
@@ -478,6 +480,10 @@ export interface ResolvedRunnerInputs {
   sensitiveFiles: { add?: string[]; allow?: string[] } | undefined;
   dependencyTokenScope: "installation" | undefined;
   referenceRepos: ReferenceRepo[] | undefined;
+  /** Present only when the envelope asked the runner to ignore the prompt text and model line of
+   *  the repo `WORKFLOW.md` (run_config.repoPromptFiles === "ignore"). Absent on legacy env runs
+   *  and on every envelope that does not set it. Hooks are still read from `WORKFLOW.md`. */
+  repoPromptFiles?: "ignore";
   reviewers: ReviewerSelection[];
   reviewProcess: ReviewProcessId;
   trustedReviewAuthors: string[];
@@ -709,6 +715,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
   if (!githubToken) throw new Error("Missing required env var: GITHUB_TOKEN");
   const prNumber = cfg.prNumber ?? "";
   return {
+    callDetails: cfg.callDetails,
     issueId: cfg.issue.id,
     issueIdentifier: cfg.issue.identifier,
     issueTitle: cfg.issue.title,
@@ -725,6 +732,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
     sensitiveFiles: cfg.sensitiveFiles,
     dependencyTokenScope: cfg.dependencyTokenScope,
     referenceRepos: cfg.referenceRepos,
+    ...(cfg.repoPromptFiles === "ignore" ? { repoPromptFiles: "ignore" as const } : {}),
     reviewOnly: cfg.reviewOnly,
     reviewers: validReviewerSelectionArray(cfg.reviewers) ? cfg.reviewers : DEFAULT_REVIEWER_SELECTION,
     reviewProcess: cfg.reviewProcess ?? "ai-implement",
@@ -860,8 +868,11 @@ export class ConfiguredRunError extends Error {
 export { MODEL_AUTH_ENV };
 
 export interface ConfiguredRunOptions {
+  callDetails?: boolean;
   modelFallbacks?: StageExecutorOptions["fallbackModels"];
   accountFallbacks?: StageExecutorOptions["accountFallbacks"];
+  /** Per-model saved body parameters and context sizes. Defaults to `DEFAULT_MODEL_SETTINGS`. */
+  modelSettings?: ModelSettings;
   /** Local runs: the resolved snapshot. Managed runs read it from the envelope. */
   agentConfig?: ResolvedAgentSnapshotV1;
   /** Local runs: protected credential source. */
@@ -1124,12 +1135,16 @@ export async function prepareConfiguredRun(input: {
       onDiagnostic: (d) => console.log(`[model-auth] ${JSON.stringify(d)}`),
     });
   }
-  const modelFallbacks = options.modelFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).modelFallbacks
-    : undefined);
-  const accountFallbacks = options.accountFallbacks ?? (env.AI_IMPLEMENT_RUN_CONFIG
-    ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG).accountFallbacks : undefined);
-  return buildConfiguredRun(snapshot, client, { ...options, modelFallbacks, accountFallbacks }, syntheticProvider, implementationFullAccess);
+  const decoded = env.AI_IMPLEMENT_RUN_CONFIG ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG) : undefined;
+  const callDetails = options.callDetails ?? decoded?.callDetails;
+  const modelFallbacks = options.modelFallbacks ?? decoded?.modelFallbacks;
+  const accountFallbacks = options.accountFallbacks ?? decoded?.accountFallbacks;
+  // A local run, the dev harness and a runner started by an older orchestrator carry no settings:
+  // they keep the three default models' context sizes.
+  const modelSettings = options.modelSettings ?? decoded?.modelSettings ?? DEFAULT_MODEL_SETTINGS;
+  return buildConfiguredRun(
+    snapshot, client, { ...options, callDetails, modelFallbacks, accountFallbacks, modelSettings }, syntheticProvider, implementationFullAccess,
+  );
 }
 
 function buildConfiguredRun(
@@ -1186,8 +1201,10 @@ function buildConfiguredRun(
         },
         snapshot,
         openrouterSessionId,
+        callDetails: options.callDetails,
         fallbackModels: options.modelFallbacks,
         accountFallbacks: options.accountFallbacks,
+        modelSettings: options.modelSettings,
         auth,
         logLevel: args.logLevel,
         activityReporting: args.activityReporting,
@@ -1248,6 +1265,20 @@ function buildConfiguredRun(
   return run;
 }
 
+/** The provider a legacy run's model subprocess uses, reported on its invocation records. */
+function legacyRecordingProvider(provider: string | undefined): "anthropic" | "bedrock" {
+  return provider === "bedrock" ? "bedrock" : "anthropic";
+}
+
+/** The credential a legacy run's model subprocess uses, reported on its invocation records. */
+function legacyRecordingAuthMode(
+  provider: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): "bedrock" | "claude-subscription" | "anthropic-api-key" {
+  if (provider === "bedrock") return "bedrock";
+  return env.CLAUDE_CODE_OAUTH_TOKEN ? "claude-subscription" : "anthropic-api-key";
+}
+
 export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<RunAutonomousResult> {
   // A runner process reports one job; drop any invocations or SHAs a previous run in this process collected.
   resetJobAccounting();
@@ -1277,6 +1308,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     sensitiveFiles,
     dependencyTokenScope,
     referenceRepos,
+    repoPromptFiles,
     reviewers,
     reviewProcess,
     trustedReviewAuthors,
@@ -1292,6 +1324,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     reviewFix,
     agentConfig,
     modelPrices,
+    callDetails,
   } = resolveRunnerInputs(process.env);
   // An opted-in run is validated here, before the branch, planning fetch, hooks, clone or any model work.
   // Injection (opts.llmExecutor) never bypasses this; absent a snapshot the run is exactly the legacy one.
@@ -1349,11 +1382,17 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       PR_NUMBER: prNumber,
       PLANNING_CONTEXT: planningContext,
     });
-    workflowModel = parsed.frontMatter.model;
     setupHook = parsed.frontMatter.setup;
     verifyHook = parsed.frontMatter.verify;
     teardownHook = parsed.frontMatter.teardown;
-    if (parsed.body.trim()) implementationPrompt = parsed.body;
+    if (repoPromptFiles === "ignore") {
+      // Ignore only the prompt and model; a repo without its setup hook cannot build, so the
+      // hooks stay (no other file can hold them).
+      console.log("[runner] run_config.repoPromptFiles=ignore: skipping the WORKFLOW.md prompt and model; keeping its setup/verify/teardown hooks");
+    } else {
+      workflowModel = parsed.frontMatter.model;
+      if (parsed.body.trim()) implementationPrompt = parsed.body;
+    }
   }
   implementationPrompt = appendValidationCommandDiscipline(
     appendPipelineOwnedGitInstructions(implementationPrompt, prNumber),
@@ -1365,9 +1404,13 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   const activityReportingConfig: ActivityReportingConfig | undefined = activityReporting
     ? { attemptId: activityReporting.attemptId, sink: activityReporting.sink }
     : undefined;
+  const recordingProvider = legacyRecordingProvider(provider);
   const llmExecutor = configured
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel, activityReporting: activityReportingConfig })
-    : opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig);
+    : createLegacyRecordingExecutor(
+        opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, logLevel, false, undefined, undefined, activityReportingConfig),
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode(provider), callDetails },
+      );
   const orchestratorUrl = process.env.ORCHESTRATOR_URL;
   const nonce = process.env.MACHINE_NONCE ?? "";
   if (orchestratorUrl && !nonce) {
@@ -1709,11 +1752,18 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     const finalFeedback = typeof authoritativeReviewOutputs.finalFeedback === "string"
       ? authoritativeReviewOutputs.finalFeedback
       : "";
-    // The post-push reviewer ran out of its configured turn cap and produced no verdict —
-    // a classified, inconclusive review, never a "did not approve" rejection. Reported with
-    // its own failureCode and the FailureRecord post-push-review.ts attached to its outputs,
-    // rather than folded into the generic REVIEW_UNAPPROVED/MAX_TURNS_EXHAUSTED wording below.
-    const reviewerTurnsExhausted = terminationReason === "reviewer_turns_exhausted";
+    const reviewerFailure = isFailureRecord(authoritativeReviewOutputs.failure)
+      ? authoritativeReviewOutputs.failure
+      : undefined;
+    // A reviewer ran out of its configured turn cap and produced no verdict — a classified,
+    // inconclusive review, never a "did not approve" rejection. The post-push reviewer marks
+    // this with `terminationReason: "reviewer_turns_exhausted"`; the in-loop review instead
+    // stops through feedback-loop's ordinary non-transient `review_error` path, so its
+    // classified `REVIEWER_TURNS_EXHAUSTED` record is what identifies this outcome. Report
+    // both with their own failureCode and FailureRecord rather than folding them into the
+    // generic REVIEW_UNAPPROVED/MAX_TURNS_EXHAUSTED wording below.
+    const reviewerTurnsExhausted = terminationReason === "reviewer_turns_exhausted"
+      || reviewerFailure?.code === "REVIEWER_TURNS_EXHAUSTED";
     // A transient provider outage that outlasted the stage-retry budget: never a
     // rejection, so it gets its own failureCode/wording instead of REVIEW_UNAPPROVED's
     // "did not approve" — the reviewer never ran to a verdict, or the implementer's
@@ -1725,9 +1775,6 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     // it gets its own failureCode/wording instead of REVIEW_UNAPPROVED's "did
     // not approve" (AII-736).
     const checksPermissionDenied = terminationReason === "checks_permission_denied";
-    const reviewerFailure = isFailureRecord(authoritativeReviewOutputs.failure)
-      ? authoritativeReviewOutputs.failure
-      : undefined;
     // The verify hook still failed after the last iteration. Never a review verdict, so it gets
     // its own failureCode/wording; the hook's output tail rides in finalFeedback.
     const verifyFailed = terminationReason === "verify_failed";
@@ -1782,7 +1829,9 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       : verifyFailed
       ? `The repository's verify hook still failed after ${iterations} iteration(s), so the review did not examine the last pass.\n\n${finalFeedback}`
       : reviewerTurnsExhausted
-      ? `🟠 ${SECOND_REVIEW} did not finish. A reviewer used all of its permitted steps (${reviewMaxTurns}), so the review is incomplete.\n\n${finalFeedback.slice(0, 500)}\n\nSee the PR for completed reviewer reports and remaining review work.`
+      ? postPushReviewRejected
+        ? `🟠 ${SECOND_REVIEW} did not finish. A reviewer used all of its permitted steps (${reviewMaxTurns}), so the review is incomplete.\n\n${finalFeedback.slice(0, 500)}\n\nSee the PR for completed reviewer reports and remaining review work.`
+        : `🟠 ${FIRST_REVIEW} did not finish. A reviewer used all of its permitted steps (${reviewMaxTurns}), so the review is incomplete.\n\n${finalFeedback.slice(0, 500)}\n\n${prUrl ? "The implementation work is preserved in a draft pull request." : "The implementation work was not pushed."}`
       : providerUnavailable
         // The outage gets its own first line. The ticket comment renders the FailureRecord, not
         // this reason. When the run opened no PR, the stuck-job "Last run status" cell and the
@@ -2090,9 +2139,14 @@ export async function runAutonomousLocally(
     appendPipelineOwnedGitInstructions(implementationPrompt, ""),
   );
   const model = configured ? configured.snapshot.stages.implementation.model : opts.model ?? workflowModel ?? DEFAULT_MODEL;
+  // Local Docker always invokes the Anthropic path; it has no `PROVIDER` selection.
+  const recordingProvider = legacyRecordingProvider("anthropic");
   const llmExecutor = configured
     ? configured.createExecutor({ workspaceDir, legacy: opts.llmExecutor, logLevel: "summary" })
-    : opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, "summary");
+    : createLegacyRecordingExecutor(
+        opts.llmExecutor ?? new ClaudeCliExecutor(workspaceDir, "summary"),
+        { model, provider: recordingProvider, authMode: legacyRecordingAuthMode("anthropic") },
+      );
   const reporter = opts.reporter ?? new NoopStepReporter();
 
   const context = new DefaultPipelineContext(

@@ -172,11 +172,17 @@ function refreshPrApi(prNumber: number): FakeFetch {
 
 function initGitRepo(dir: string): void {
   execSync("git init", { cwd: dir, stdio: "ignore" });
+  execSync("git config maintenance.auto false", { cwd: dir, stdio: "ignore" });
   execSync("git config user.name bot", { cwd: dir, stdio: "ignore" });
   execSync("git config user.email bot@example.com", { cwd: dir, stdio: "ignore" });
   writeFileSync(join(dir, "README.md"), "# KG\n");
   execSync("git add README.md", { cwd: dir, stdio: "ignore" });
   execSync("git commit -m init", { cwd: dir, stdio: "ignore" });
+}
+
+function initBareRepo(dir: string): void {
+  execSync("git init --bare", { cwd: dir, stdio: "ignore" });
+  execSync("git config maintenance.auto false", { cwd: dir, stdio: "ignore" });
 }
 
 function resolveHead(dir: string): string {
@@ -488,7 +494,7 @@ describe("kgSnapshotPushStep", () => {
 
   it("pushes when a later +00:00 stamp follows an earlier Z stamp", async () => {
     const bareDir = testDir("kgpush-bare-offset");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
 
     initGitRepo(tmpDir);
     mkdirSync(join(tmpDir, "snapshot"), { recursive: true });
@@ -516,7 +522,7 @@ describe("kgSnapshotPushStep", () => {
 
   it("pushes snapshot and returns snapshotPushed=true against a local bare remote", async () => {
     const bareDir = testDir("kgpush-bare");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
 
     initGitRepo(tmpDir);
     execSync(`git remote add origin "${bareDir}"`, { cwd: tmpDir, stdio: "ignore" });
@@ -542,7 +548,7 @@ describe("kgSnapshotPushStep", () => {
     const bareDir = testDir("kgpush-bare2");
     // A path that does not exist yet, so git clone creates it fresh.
     const otherDir = join(testDir("kgpush-other"), "clone");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
     // Point HEAD to main so that clones default to the main branch.
     execSync("git symbolic-ref HEAD refs/heads/main", { cwd: bareDir, stdio: "ignore" });
 
@@ -555,6 +561,7 @@ describe("kgSnapshotPushStep", () => {
     // the push's "--force-with-lease=refs/heads/kg-refresh/<stamp>:" expects the ref to
     // be absent, so a concurrent creation must make our push fail the lease check.
     execSync(`git clone "${bareDir}" "${otherDir}"`, { stdio: "ignore" });
+    execSync("git config maintenance.auto false", { cwd: otherDir, stdio: "ignore" });
     execSync("git config user.name other", { cwd: otherDir, stdio: "ignore" });
     execSync("git config user.email other@example.com", { cwd: otherDir, stdio: "ignore" });
     writeFileSync(join(otherDir, "concurrent.txt"), "concurrent\n");
@@ -580,7 +587,7 @@ describe("kgSnapshotPushStep", () => {
 
   it("warns but accepts push when previous stamp has unrecognised format", async () => {
     const bareDir = testDir("kgpush-bare3");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
 
     initGitRepo(tmpDir);
     // Commit old snapshot with a malformed stamp so the previous-stamp path is exercised.
@@ -903,7 +910,7 @@ describe("kgSnapshotPushStep — content-based regression guard", () => {
 
   it("passes a healthy snapshot where all parts grow", async () => {
     const bareDir = testDir("kgpush-bare-content");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
     initGitRepo(tmpDir);
     commitPreviousSnapshot({ "issue.nt": makeLines(100), "doc.nt": makeLines(200) });
     execSync(`git remote add origin "${bareDir}"`, { cwd: tmpDir, stdio: "ignore" });
@@ -1097,7 +1104,7 @@ describe("kgSnapshotPushStep — soft shrink is held (AII-1253)", () => {
   beforeEach(() => {
     tmpDir = testDir("kgpush-held");
     bareDir = testDir("kgpush-held-bare");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
     delete process.env.AI_IMPLEMENT_WORKSPACE_MODE;
     unrouted = fakeFetch({}).install();
   });
@@ -5879,7 +5886,7 @@ describe("kgSnapshotPushStep — refresh PR flow", () => {
   beforeEach(() => {
     tmpDir = testDir("kgpush-pr");
     bareDir = testDir("kgpush-pr-bare");
-    execSync("git init --bare", { cwd: bareDir, stdio: "ignore" });
+    initBareRepo(bareDir);
     delete process.env.AI_IMPLEMENT_WORKSPACE_MODE;
     unrouted = fakeFetch({}).install();
   });

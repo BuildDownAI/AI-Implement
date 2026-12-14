@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {
+      "subject": "u-9",
+      "on": false
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: set_builddown_access requires the access grant"
+      }
+    ],
+    "isError": true
+  }
+}

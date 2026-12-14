@@ -67,6 +67,15 @@ describe("reports page", () => {
 
 // ---- Render tests ----
 
+const emptySizePart = {
+  issues: 0, jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null,
+  avgPasses: null, costUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+  tierUnknownCalls: 0,
+};
+const emptyBySize = {
+  small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
+};
+
 const baseReport: FleetReport = {
   byModel: [],
   abTest: [],
@@ -256,7 +265,7 @@ describe("reports page render", () => {
   });
 
   it("renders model columns safely and tolerates older reports", async () => {
-    const report = { ...baseReport, byModel: [{ stage: "implementation", agent: "codex", provider: "<provider>", model: "model<x>", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: null, costUsd: 0, estimatedCostUsd: 99, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1, avgDurationMs: 50, stoppedJobs: 0 }] };
+    const report = { ...baseReport, byModel: [{ stage: "implementation", agent: "codex", provider: "<provider>", model: "model<x>", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: null, costUsd: 0, estimatedCostUsd: 99, listPriceCostUsd: 1, listPriceMissingCalls: 0, tierUnknownCalls: 0, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1, avgDurationMs: 50, stoppedJobs: 0 }] };
     const { win, doc } = mountPage(report);
     await win.loadReports();
     const row = doc.querySelector("#reports-model-body tr")!;
@@ -280,8 +289,9 @@ describe("reports page render", () => {
 
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
   const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
-    stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
-    avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null, tokensIn: 10, tokensOut: 2 };
+    byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null, stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
+    avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null,
+    listPriceCostUsd: 2, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: 10, tokensOut: 2 };
   const report: FleetReport = { ...baseReport, abTest: [{ projectKey: "<project>", stage: "planning", first: group, second: group }] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
@@ -317,17 +327,28 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   const implRow = doc.querySelector('#reports-ab-test-body tr:has(td)')!;
   // An implementation entry keeps its earlier presentation: no stage-named cells.
   expect(implRow.querySelectorAll('td')).toHaveLength(16);
+  report.abTest[0]!.stage = "review";
+  await win.loadReports();
+  expect(doc.querySelector("#reports-ab-test-body h4")!.textContent).toBe("<project> — review");
+  expect(doc.querySelector("#reports-ab-test-body p")!.textContent).toBe("Result columns are the implementation results of the issues of each group; usage and cost come from review calls.");
+  expect(doc.querySelector("#reports-ab-test-body th")!.getAttribute("colspan")).toBe("16");
+  const reviewColumns = Array.from(doc.querySelectorAll('#reports-ab-test-body th[scope="col"]'), cell => cell.textContent);
+  expect(reviewColumns).toHaveLength(16);
+  expect(reviewColumns).not.toContain("Review jobs");
+  expect(reviewColumns).not.toContain("Review avg time");
+  for (const row of doc.querySelectorAll('#reports-ab-test-body tr:has(td)')) expect(row.querySelectorAll('td')).toHaveLength(16);
   report.abTest = [];
   await win.loadReports();
   expect(doc.querySelectorAll('#reports-ab-test-body tr')).toHaveLength(0);
   expect(doc.getElementById('reports-ab-test')!.classList.contains('hidden')).toBe(true);
 });
 
-it("names the stage in planning values, shows absent ones as em dashes, and escapes stage text", async () => {
+it("names the stage in planning values and shows absent ones as em dashes", async () => {
   const group = { provider: null, model: null, issues: 0, movedIssues: 0,
-    stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
-    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null };
-  const odd = { projectKey: "p", stage: "<plan>ning" as FleetReport["abTest"][number]["stage"],
+    byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null, stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
+    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
+    listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
+  const odd = { projectKey: "<p>", stage: "planning" as FleetReport["abTest"][number]["stage"],
     first: { ...group, stageJobs: 3, stageAvgDurationMs: 0 },
     // An older or partial report may omit the values; the page shows its absent marker.
     second: { ...group, stageJobs: null as unknown as number } };
@@ -338,7 +359,7 @@ it("names the stage in planning values, shows absent ones as em dashes, and esca
   const columnRows = doc.querySelectorAll('#reports-ab-test-body tr:has(th[scope="col"])');
   expect(columnRows).toHaveLength(2);
   const oddColumns = Array.from(columnRows[0]!.querySelectorAll("th"), cell => cell.textContent);
-  expect(oddColumns.slice(0, 2)).toEqual(["<plan>ning jobs", "<plan>ning avg time"]);
+  expect(oddColumns.slice(0, 2)).toEqual(["Planning jobs", "Planning avg time"]);
   expect(columnRows[0]!.querySelector("plan")).toBeNull();
   const oddRows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
   expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0"]);

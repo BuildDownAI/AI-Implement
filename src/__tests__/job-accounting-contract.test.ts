@@ -381,6 +381,20 @@ describe("list_job_accounting record.schema.json", () => {
     }
   });
 
+  it("shows kind, turns, durationMs and requests on every boundary call, with values on the seeded one", () => {
+    const wrapped = JSON.parse(readFileSync(file, "utf8")) as Array<{ case: string; record: any }>;
+    const invocations = wrapped.flatMap(({ record }) => record.invocations as any[]);
+    expect(invocations.length).toBeGreaterThan(0);
+    for (const inv of invocations) {
+      for (const key of ["kind", "turns", "durationMs", "requests"]) expect(inv, key).toHaveProperty(key);
+      expect(inv).not.toHaveProperty("requestUsage");
+      expect(JSON.stringify(inv)).not.toContain("requestUsage");
+    }
+    const populated = invocations.find((inv) => inv.kind !== null);
+    expect(populated).toMatchObject({ kind: "in-loop-review", turns: 7, durationMs: 1234, requests: 2 });
+    expect(invocations.some((inv) => inv.kind === null && inv.turns === null && inv.durationMs === null && inv.requests === null)).toBe(true);
+  });
+
   it("rejects, by the JSON schema, a record where a text has a NUL or a count is negative", () => {
     const schema = JSON.parse(readFileSync(new URL("record.schema.json", DIR), "utf8"));
     const [{ record }] = JSON.parse(readFileSync(file, "utf8")) as Array<{ record: any }>;

@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {
+      "settings": {
+        "stageDefaults": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "400 {\"code\":400,\"message\":\"Failed to deserialize input: [\\n  {\\n    \\\"origin\\\": \\\"string\\\",\\n    \\\"code\\\": \\\"too_big\\\",\\n    \\\"maximum\\\": 64,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"args\\\",\\n      \\\"settings\\\",\\n      \\\"stageDefaults\\\"\\n    ],\\n    \\\"message\\\": \\\"Too big: expected string to have <=64 characters\\\"\\n  }\\n]\",\"source\":\"invocation\"}"
+      }
+    ],
+    "isError": true
+  }
+}

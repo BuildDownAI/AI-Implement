@@ -24,7 +24,7 @@ Cancellation and deadlines revoke approval authority but retain the occupied slo
 
 `src/restate/review-fix-pr.ts` defines the `ReviewFixPR` Virtual Object keyed by installation, repository, and PR. The caller persists accepted feedback before signaling `feedback`; the object journals only a wakeup, not the feedback body. The first signal reads the effective collection window from its injected configuration provider (default five seconds) and schedules one check; later signals do not extend that timer, and a setting change applies only to later windows. An exclusive, short `check` handler reads current pending work from the injected store and atomically asks the attempt store to admit it. Deferred work gets a durable recheck without an attempt deadline or budget entry. A prepared attempt is sent to `ReviewFixAttempt.run` asynchronously, so the PR object never holds its exclusive handler while a runner waits. The attempt workflow sends `completed` after finalization; this wakes persisted pending feedback, and a stale completion cannot clear a replacement attempt. The `capacityAvailable` handler also supports a wake on release, but production does not call it yet; deferred checks supply the current retry path.
 
-`ModelAbTest` (`src/restate/model-ab-test.ts`) owns each project's alternating A/B test turn and each issue's permanent `first` or `second` row. It holds no stage: the project's stored stage under test decides which dispatch asks for the row, and the dispatch passes that stage through run preparation into the stored record.
+`ModelAbTest` (`src/restate/model-ab-test.ts`) owns one shared turn counter per project and one permanent mix per issue. It gives the row of a named stage from that mix: a new issue is assigned a row for every stage then under test, each reading the bit at its position among those stages, and a set bit means `second`, so one active stage alternates every issue and two active stages use two bits for four mixes. The per-stage rows are persisted and reused, so a later toggle of another stage never moves an issue that already has a row; a stage enabled after the issue started gets a row at its first run and keeps it. A mix stored before rows were persisted is migrated at its old fixed-bit rows. Only a new issue advances the counter. A legacy issue row answers every stage without allocating a mix. The project’s stored stage under test still decides which dispatch asks for a row.
 
 ## Testing
 
@@ -669,14 +669,71 @@ The link is hidden for a `user` session. The Journal page and the drawer's "Rest
 
 For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.0.1:9070/ui/invocations/<id>`.
 
+### ModelSettings
+
+`ModelSettings/<backend>` stores a separate map for each of `fly-machines`,
+`github-actions`, and `local-docker`, keyed by exact model id:
+`Record<string, { body?: Record<string, unknown>; contextTokens?: number; env?: Record<string, string> }>`.
+Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
+`moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
+The shared `get` reads the map; the exclusive, ingress-private `set` takes
+`{ model, entry }` and updates one model. An object replaces that entry; null
+removes it, with absent-key deletion a no-op. Each save starts from stored state
+or defaults and returns the full map. Both handlers reject unknown backend keys
+with terminal 400. There is no seed handler or environment seed.
+The `get_model_settings` user tool reads it and the `set_model_settings` admin tool
+writes it; both return JSON text.
+
+Both tools require `backend`; the writer also requires a nonempty `model` and an
+object or null `entry`. Strict argument schemas reject missing or unknown
+backends, empty models, the old `settings` argument and extra fields before the
+handler runs: Restate ingress answers 400, and the doors show that answer as an
+`isError` envelope. Invalid entries return the JSON `{ status: 400, body: { error } }`
+envelope. Exclusive saves preserve every other model entry. Old state under
+`orchestrator` is neither read nor copied.
+
+`checkModelSettings` in the Restate-free `src/model-settings.ts` validates before
+storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
+serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,
+at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
+`body`, `contextTokens`, and `env`; bodies cannot have an own `__proto__` key.
+`contextTokens` must be an integer from 1 to 10000000. Body parameters have no
+provider-specific rules. `env` must be a plain object with string values; names
+must start with `CLAUDE_CODE_`, must not be in `MODEL_CREDENTIAL_KEYS` or
+`MODEL_SESSION_KEYS` (`src/pipeline/process-env.ts`), and must not start with
+`CLAUDE_CODE_USE_`. Runner-owned `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
+`CLAUDE_CODE_DISABLE_CLAUDE_MDS` are refused. Claude applies the selected model’s
+env on every stage/provider before runner overrides; Codex ignores it. No env
+values are set by default. Invalid writes throw a terminal 400 without changing
+state. Settings and request bodies are never logged. `readModelSettings` reads
+through ingress with a ten-second timeout and propagates failures.
+
+The launch preparation (`prepareManagedDispatch`) reads the object one time for
+the request backend on each configured launch — implementation, planning, gap-fill and review-fix — and
+puts the checked map in the run config's `modelSettings` field. A failed read or a
+map that `checkModelSettings` rejects holds the launch with `preparation_failed`,
+so no run starts without its settings. This read makes no `restateCanServe()`
+check, as the A/B assignment call does not: a read that fails gives the same
+hold. A legacy (unconfigured) project returns before the read and gets no field.
+
 ### ModelPrices
 
 `ModelPrices/builddown` caches public USD-per-token model prices from
-`GET <BUILDDOWN_OIDC_ISSUER>/api/model-prices`. After endpoint registration, boot
-sends `refresh({ reason: "boot" })`. The exclusive handler preserves an existing
-armed timer, so restarts do not multiply the schedule. Every attempted read arms
-another refresh six hours later. Scheduled inputs carry `scheduledFor`; a timer
-superseded by a requested refresh does nothing.
+`GET <BUILDDOWN_OIDC_ISSUER>/api/model-prices?tier=1`. The query asks the Control
+Plane for the optional tier of each price row; a Control Plane on an older release
+ignores it and sends no tier. After endpoint registration, boot sends
+`refresh({ reason: "boot" })`. The exclusive handler preserves an existing armed
+timer, so restarts do not multiply the schedule. Every attempted read arms another
+refresh six hours later. Scheduled inputs carry `scheduledFor`; a timer superseded
+by a requested refresh does nothing.
+
+Each price row carries `model`, `version`, `effectiveFrom`, the four base rates, and
+an optional `tier` with `minPromptTokens` and its own four rates. A request whose
+input tokens are equal to or more than `minPromptTokens` pays the tier rates for all
+of its tokens; every other request pays the base rates. The schema stays strict: a
+tier with a missing rate, an unknown key, a `minPromptTokens` outside 1 to
+9007199254740991, or a rate that is not a non-negative decimal makes the whole
+answer `invalid-body`.
 
 The shared `current` handler returns `{ prices, fetchedAt, lastError }`.
 `fetchedAt` is epoch milliseconds of the last successful read. Failures preserve
@@ -686,20 +743,22 @@ empty. No response text or exception message leaves the bounded `ctx.run` step.
 Requests omit credentials, reject redirects, and have a 30-second fetch timeout.
 Missing or invalid HTTPS issuer configuration disables fetching and scheduling;
 `current` then returns empty prices, a null timestamp and `not-configured`.
-No MCP tool exposes this cache.
+`get_issue_report_card` and `get_fleet_report` both read this cache.
 The Restate tests run both replay variants, check fixed failure codes and journal/state
 sanitization, and inject a short interval to exercise actual delayed retry delivery.
 The production interval remains six hours.
 
 Contract synchronization uses a hand copy from the pinned Control-Plane commit
-`545a6c4`, because the runner cannot read the private `BuildDownAI/Control-Plane`
-repository. Copy `docs/contracts/model-prices/several-models.json`, `empty.json`,
-`unavailable.json`, and `response.schema.json` byte for byte into
+`f654dc7`, because the runner cannot read the private `BuildDownAI/Control-Plane`
+repository. Copy `docs/contracts/model-prices/several-models.json`,
+`several-models-tier.json`, `empty.json`, `unavailable.json`, and
+`response.schema.json` byte for byte into
 `src/__tests__/fixtures/contracts/model-prices/`. Verify the supplied SHA-256 hashes
 before writing the copies, and record the commit and hashes in `contracts.lock.json`.
-Never edit the copied files. The contract test checks all four hashes and validates
+Never edit the copied files. The contract test checks all five hashes and validates
 recorded successful bodies against both the producer schema and the consumer
-validator. Both Restate harness variants replay the producer exchanges.
+validator. Both Restate harness variants replay the producer exchanges, including the
+tiered recording.
 
 ## PostPushReviewPublication
 
@@ -812,6 +871,38 @@ Transient failures store nothing; the next `ClaudeReviewRepair.tick` calls again
 provide send idempotency; the record deduplicates webhook and repair tick calls together.
 Only the head is stored; tokens are minted inside journaled operations and never
 returned by them. See [review start limits](review-fix-rail.md#durable-claude-review-starts).
+
+### MergeCapture
+
+`MergeCapture` (`src/restate/merge-capture.ts`) is an exclusive object keyed by
+`owner/repo#prNumber`, composed in `src/index.ts` and registered beside
+`ClaudeReviewStart`. Its strict input is `{ issueId: string | null }` and its
+result is `"captured"`, `"gone"` or `"failed"`. A capture starts from a stored
+`pr_merge_capture` row, not from the reconciliation job: after `markMerged`,
+`runReconciliations` calls `recordMergeForCapture`, whose `INSERT OR IGNORE`
+writes one row for the merge. At the end of every poll tick, including one with no
+pending reconciliation, `mergesToCapture(5, now)` selects up to five rows not
+captured under the current `CAPTURE_RULE` whose `capture_sent_at` is NULL or at
+least an hour old, with never-sent rows first. Each selected row is sent as one
+one-way `capture` with the idempotency key
+`merge-capture:<repo>#<prNumber>:<sentAt>`, and `markCaptureSent` records the
+accepted send. A send Restate refuses returns `false` and leaves the marker unset;
+a send accepted but never run is sent again after an hour.
+
+The exclusive `capture` handler runs the existing merge capture unchanged in a
+single `ctx.run("capture merge")` step with `maxRetryAttempts: 5`, so a capture
+that throws is tried again outside the poll loop. The step catches
+`MergeGoneError` (GitHub 404 or 410) and returns `"gone"` instead of throwing, so
+the retry policy does not retry a gone pull request; a second step,
+`ctx.run("mark gone", …)`, calls `markCaptureGone` and the handler answers
+`"gone"`. A key that does not parse as `owner/repo#number` answers `"failed"`
+without running either step. An exhausted step (a non-cancellation
+`TerminalError`) logs `[merge-capture] <key> failed` and answers `"failed"`
+without changing any row; the row stays below the rule and is sent again after an
+hour. Cancellation and every other error propagate. The GitHub token is read
+inside the step and the step returns only its outcome, so the token is never
+journaled. See
+[AII-2342](https://linear.app/eudoxus/issue/AII-2342/correct-the-review-escape-and-capture-the-commit-ids-the-size-and-the).
 
 ### ClaudeReviewRepair
 

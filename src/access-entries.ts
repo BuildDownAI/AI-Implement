@@ -81,6 +81,7 @@ const ALLOWLIST_TTL_MS =
   Number.isFinite(CONFIGURED_POLL_MS) && CONFIGURED_POLL_MS > 0 ? CONFIGURED_POLL_MS : 60_000;
 
 export function initAccessEntriesTable(): void {
+  getDb().exec("CREATE TABLE IF NOT EXISTS builddown_access_off (subject TEXT PRIMARY KEY, changed_at INTEGER NOT NULL)");
   getDb().exec(`
     CREATE TABLE IF NOT EXISTS access_entries (
       kind     TEXT NOT NULL,
@@ -126,6 +127,17 @@ export function initAccessEntriesTable(): void {
   `);
 }
 
+/** Apply the control plane's access switch locally, without caching request checks. */
+export function setBuilddownAccess(subject: string, on: boolean): void {
+  if (on) getDb().prepare("DELETE FROM builddown_access_off WHERE subject = ?").run(subject);
+  else getDb().prepare("INSERT INTO builddown_access_off (subject, changed_at) VALUES (?, ?) ON CONFLICT(subject) DO UPDATE SET changed_at = excluded.changed_at").run(subject, Date.now());
+}
+
+export function isBuilddownAccessOff(identity: { provider: string; sub: string }): boolean {
+  if (identity.provider !== "builddown") return false;
+  return !!getDb().prepare("SELECT 1 FROM builddown_access_off WHERE subject = ?").get(identity.sub);
+}
+
 /** Re-check a persisted identity against the list in force, and the organization role its last sign-in recorded. */
 export function recheckIdentity(identity: MatchableIdentity): RecheckResult {
   const allowlist = getEffectiveAllowlist();
@@ -168,6 +180,7 @@ export function matchAccessEntryOrOrgClaim(
   entries: AccessEntry[],
   now: number = Date.now(),
 ): AccessEntry | null {
+  if (isBuilddownAccessOff(identity)) return null;
   const stored = matchAccessEntry(identity, entries);
   if (identity.provider !== "builddown" || stored?.role === "admin") return stored;
   const email = (identity.email ?? "").trim().toLowerCase();

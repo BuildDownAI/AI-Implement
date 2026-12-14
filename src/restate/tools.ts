@@ -8,10 +8,11 @@ import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { listParked, unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
-import { AB_TEST_STAGE_NAMES, STAGE_NAMES } from "../agent-config.js";
+import { STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
+import { applyCreationSettings } from "../creation-settings.js";
 import { modelPrices } from "./model-prices.js";
 // The tools service skeleton (AII-710): a tool() wrapper that attaches a zod input
 // schema, the fixed ToolResponse output shape, and the "mcp.type"/"mcp.role"/"mcp.operation" metadata
@@ -30,7 +31,7 @@ import { modelPrices } from "./model-prices.js";
 import * as restate from "@restatedev/restate-sdk";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
-import type { AccessRole } from "../access-entries.js";
+import { setBuilddownAccess, type AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, resolveReviewProcessId, type RepoMapping } from "../config.js";
@@ -66,6 +67,7 @@ import { runKgRefreshPreflight, MIN_FREE_BYTES, type KgRefreshStage, type KgRefr
 import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
+import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -81,6 +83,7 @@ import {
   setProjectExecutionModeAction,
   setRunnerModeAction,
   pauseProjectAction,
+  setRunLimitAction,
   upsertMappingAction,
   triggerWorkflowSyncAction,
   clearDedupEntryAction,
@@ -95,7 +98,7 @@ const CallerSchema = z.object({
   kind: z.enum(["human", "system", "service"]),
   email: z.string().nullable(),
   role: z.enum(["user", "admin"]).nullable(),
-  grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks"])).readonly().default([]),
+  grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks", "access"])).readonly().default([]),
 });
 
 const ToolResponse = z.object({
@@ -117,7 +120,7 @@ interface ToolOptions<I extends z.ZodType> {
   input: I;
   role: AccessRole;
   /** Alternate authority, accepted only by tools that explicitly request it. */
-  grant?: "deploy" | "projects" | "secrets" | "webhooks";
+  grant?: "deploy" | "projects" | "secrets" | "webhooks" | "access";
   /**
    * When true, the grant is the *only* authority: a role (including `admin`) never admits the
    * caller. `deliver_github_webhook` uses this because it forwards an event with no HMAC check,
@@ -779,7 +782,7 @@ export const getIssueDispatchStatus = tool(
 );
 
 export const GET_ISSUE_REPORT_CARD_DESCRIPTION =
-  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. Each run adds `abTest: { stage, row, reason? } | null` from its stored dispatch record (null with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. Use this to understand the full history and outcome of an issue.";
+  "Returns a full report card for a specific issue: all dispatch runs with per-pass telemetry, totals (dispatches, passes, reported costUsd, estimated estimatedCostUsd, unpricedCalls, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls), approval/merge/escape status, gap-fill rounds, and review-fix rounds. listPriceCostUsd estimates every call, reported or not, at the current price list and applies a price tier per request when the call carries request usage; it is null when no call has an estimate. The list-price estimate uses base rates until a price row has a tier. listPriceMissingCalls counts calls with no price row or no token totals. tierUnknownCalls counts calls whose token total may reach a tier whose per-request usage was not recorded. Each run adds `abTests: Array<{ stage, row, reason? }>` from its stored dispatch records (an empty array with no record or dispatch id), and `invocations: [{ stage, provider, model }]` from stored invocation rows in recorded order, including fallback calls; empty when no invocation exists. The issue’s newest merge capture is `merge: { prNumber, mergeCommitSha, headSha, additions, deletions, changedFiles, size }` (null without a capture; metadata and size may be null). Size uses added plus deleted lines: small at <=90 lines and <=4 files, large at >260 lines or >8 files, medium otherwise. Each run includes `postPushReview: { approved, iterations, fixPasses, terminationReason, findings }` or null when the post-push-review step is absent or invalid. Its iterations are separate from feedback-loop passes; fixPasses counts force-pushed revisions and findings counts internal findings by severity. Use this to understand the full history and outcome of an issue.";
 
 export const getIssueReportCardTool = tool(
   {
@@ -802,7 +805,7 @@ export const getIssueReportCardTool = tool(
 );
 
 export const GET_FLEET_REPORT_DESCRIPTION =
-  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported and estimated costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning or implementation) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. Optional `days` parameter (default 30) controls the look-back window.";
+  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported, estimated and list-price costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning, implementation or review) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. For a review entry, result jobs are its issues' implementation and review-fix jobs carrying the review record; usage, tokens and cost come only from review calls. Review has no job of its own, so stageJobs and stageAvgDurationMs repeat jobs and avgDurationMs. Each abTest group includes cacheReadTokens, cacheCreationTokens and byKind, sorted by kind with null last (missing or invalid stored kind). byKind splits the same stage calls into distinct dispatch jobs, calls, failedCalls, timedOutCalls, input/cache/output tokens, reported costUsd, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls, requests (request-usage row count; null without rows), and durationMs (null without values). Kinds include plan, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> and roll-up:<reviewer id>; jobs may overlap between kinds. Each abTest group also includes bySize, keyed exactly small, medium, large and unknown; each part has that size's distinct unmoved issues, result jobs, approvedJobs, approvedPct, oneShotPct, avgPasses, reported costUsd, listPriceCostUsd, listPriceMissingCalls and tierUnknownCalls. An issue's size comes from its own newest pr_merge_capture row by merged_at: small when lines (additions + deletions) <= 90 and changed files <= 4, large when lines > 260 or files > 8, and medium otherwise; an issue with no capture, or with a null size input, is unknown. Part issues are the group's distinct unmoved issues, part jobs are the group's result jobs for those issues (a planning entry resolves a downstream job's issue through its stored record or PR link), and part costs come only from the stage's calls of those issues' stage jobs. byModel and every abTest group carry listPriceCostUsd (the estimate of every call, reported or not, at the current price list, applying a price tier per request when request usage is recorded), listPriceMissingCalls (calls with no price row or no token totals) and tierUnknownCalls (calls whose token total may reach a tier whose per-request usage is absent). The list-price estimate uses base rates until a price row has a tier. costUsd stays the reported total and is complete only when estimatedCostUsd is null and both listPriceMissingCalls and tierUnknownCalls are 0. Optional `days` parameter (default 30) controls the look-back window.";
 
 export const GetFleetReportArgsSchema = z.object({ days: z.number().optional() });
 
@@ -877,6 +880,28 @@ export function setGithubWebhookToolDeps(deps: (() => GitHubEventDependencies) |
 
 /** The serialized `args` cap for `deliver_github_webhook`: 1 MiB of UTF-8. */
 export const DELIVER_GITHUB_WEBHOOK_MAX_BYTES = 1024 * 1024;
+
+export const SetBuilddownAccessArgsSchema = z.object({
+  subject: z.string().min(1).max(255),
+  on: z.boolean(),
+}).strict();
+
+export const setBuilddownAccessTool = tool(
+  {
+    description: "Sets a BuildDown subject's access on or off. Only the control plane's access grant may call this tool. Answers { status: saved }.",
+    input: SetBuilddownAccessArgsSchema,
+    role: "admin",
+    grant: "access",
+    grantOnly: true,
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+    auditDetail: (input) => `subject=${input.args.subject} on=${input.args.on}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    await ctx.run("save builddown access", () => setBuilddownAccess(input.args.subject, input.args.on));
+    return { content: [{ type: "text", text: JSON.stringify({ status: "saved" }) }] };
+  },
+);
 
 export const DeliverGithubWebhookArgsSchema = z.object({
   event: z.string().min(1),
@@ -1384,7 +1409,7 @@ export const listIssueStatusesTool = tool(
 );
 
 export const LIST_JOB_ACCOUNTING_DESCRIPTION =
-  "Returns one page of finished-job accounting records, oldest change first: dispatch id, phase, status, conclusion, lifecycle owner, times, changedAt, issue, PR, pushed SHAs, every model invocation (tokens, cost, cost status, attempts) and compute (backend, size, start, stop). A job that changes after it was served (a second terminal write, a late review conclusion, a late invocation row) is served again with a newer changedAt: the newest copy of a job replaces older ones. usage is reported only when the runner's invocation list arrived whole, partial when some invocation rows exist without that, unknown when none exist. Args: optional cursor { changedAt, dispatchId }, optional pageSize 1..200 (default 100), optional includeUnsettled (boolean; also serves jobs that changed in the last 10 minutes — only for a caller about to lose the orchestrator; such records may still change and are replaced by changedAt). Returns records, nextCursor, oldestRetainedCompletedAt (information only) and prunedThrough ({ changedAt, dispatchId } of the newest finished job pruned, or null). Without includeUnsettled a record is returned 10 minutes after its last change. Read.";
+  "Returns one page of finished-job accounting records, oldest change first: dispatch id, phase, status, conclusion, lifecycle owner, times, changedAt, issue, PR, pushed SHAs, every model invocation (kind, turns, duration in milliseconds, the number of stored per-request usage rows as requests, tokens, cost, cost status, attempts) and compute (backend, size, start, stop). Each invocation's kind, turns, durationMs and requests are null when the stored value is absent or of the wrong type. A kind is one of plan, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> or roll-up:<reviewer id>. The per-request usage rows themselves are never served. A job that changes after it was served (a second terminal write, a late review conclusion, a late invocation row) is served again with a newer changedAt: the newest copy of a job replaces older ones. usage is reported only when the runner's invocation list arrived whole, partial when some invocation rows exist without that, unknown when none exist. Args: optional cursor { changedAt, dispatchId }, optional pageSize 1..200 (default 100), optional includeUnsettled (boolean; also serves jobs that changed in the last 10 minutes — only for a caller about to lose the orchestrator; such records may still change and are replaced by changedAt). Returns records, nextCursor, oldestRetainedCompletedAt (information only) and prunedThrough ({ changedAt, dispatchId } of the newest finished job pruned, or null). Without includeUnsettled a record is returned 10 minutes after its last change. Read.";
 
 export const listJobAccountingTool = tool(
   {
@@ -1678,6 +1703,53 @@ export const setRunProfileTool = tool(
   },
 );
 
+export const getModelSettingsTool = tool(
+  {
+    description: "Read a runner backend’s model settings map, or its default before the first save.",
+    input: z.object({ backend: modelSettingsBackendSchema }).strict(),
+    role: "user",
+    operation: "read",
+  },
+  async (ctx, input): Promise<ToolResponse> => ({
+    content: [{ type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, input.args.backend).get(), null, 2) }],
+  }),
+);
+
+const modelSettingsEntrySchema = z.record(z.string(), z.unknown()).nullable();
+
+export const setModelSettingsTool = tool(
+  {
+    description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map.",
+    input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    let entry = input.args.entry;
+    if (typeof entry === "string") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(entry);
+      } catch {
+        return reply({ status: 400, body: { error: "entry JSON text must be valid JSON representing an object or null." } });
+      }
+      const checked = modelSettingsEntrySchema.safeParse(parsed);
+      if (!checked.success) {
+        return reply({ status: 400, body: { error: "entry JSON text must represent an object or null." } });
+      }
+      entry = checked.data;
+    }
+    try {
+      return reply(await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry }));
+    } catch (err) {
+      if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
+      throw err;
+    }
+  },
+);
+
 export const SET_RUNNER_BACKEND_DESCRIPTION =
   "Set a runner backend's deployment-wide settings (admin role): backend (fly-machines, github-actions) and patch. fly-machines takes app and region (a string or null); github-actions takes no fields. Given fields merge into the stored state; an unknown backend or field is refused with 400. No secret is accepted. Returns the stored state.";
 
@@ -1826,6 +1898,34 @@ export const pauseProjectTool = tool(
   },
 );
 
+export const SET_PROJECT_RUN_LIMIT_DESCRIPTION =
+  "Set the run limit of a project mapping (admin role). Same as the maxInProgressAiIssues update of PATCH /api/mappings/<teamKey>.";
+
+export const setProjectRunLimitTool = tool(
+  {
+    description: SET_PROJECT_RUN_LIMIT_DESCRIPTION,
+    input: z.object({
+      teamKey: z.string().optional().describe("Team key of the mapping"),
+      maxInProgressAiIssues: z.number().int().min(1).optional().describe("Maximum parallel AI issues for this project"),
+    }),
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    if (typeof input.args.teamKey !== "string" || !input.args.teamKey) {
+      return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: "teamKey is required" } }, null, 2) }] };
+    }
+    if (input.args.maxInProgressAiIssues === undefined) {
+      return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: "maxInProgressAiIssues is required" } }, null, 2) }] };
+    }
+    const teamKey = input.args.teamKey;
+    const max = input.args.maxInProgressAiIssues;
+    const result = await ctx.run("set-project-run-limit", () => setRunLimitAction(teamKey, max), { maxRetryAttempts: 1 });
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
 export const ADD_PROJECT_DESCRIPTION =
   "Create or update a project mapping (admin role). Same as POST /api/mappings, the mapping upsert behind the admin UI's New project stepper.";
 
@@ -1951,9 +2051,11 @@ export const getProjectStageSettingsTool = tool(
   },
 );
 
+export const SET_PROJECT_STAGE_DESCRIPTION = "Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the implementation, planning and review stages; a project may have more than one stage under test.";
+
 export const setProjectStageTool = tool(
   {
-    description: `Overlay one project agent stage, preserving other stages and mode, with the admin UI readiness checks. abTest and fallbackAccountProfileId apply only to the ${AB_TEST_STAGE_NAMES.join(" and ")} stages, and a project may have only one stage under test.`,
+    description: SET_PROJECT_STAGE_DESCRIPTION,
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",
@@ -1991,6 +2093,41 @@ export const setProjectAgentModeTool = tool(
     { maxRetryAttempts: 1 });
     if (!result.ok) return toolError(result.code);
     return { content: [{ type: "text", text: JSON.stringify({ teamKey: result.teamKey, agentMode: result.agentMode }) }] };
+  },
+);
+
+const CREATION_SETTING_NAME = /^[a-zA-Z][a-zA-Z0-9]{0,63}$/;
+const CREATION_SETTINGS_MAX_NAMES = 32;
+const CREATION_SETTING_VALUE_MAX = 64;
+
+export const ApplyCreationSettingsArgsSchema = z.object({
+  settings: z.record(
+    z.string().regex(CREATION_SETTING_NAME),
+    z.string().min(1).max(CREATION_SETTING_VALUE_MAX),
+  ).meta({ minProperties: 1, maxProperties: CREATION_SETTINGS_MAX_NAMES }).refine(
+    (settings) => {
+      const count = Object.keys(settings).length;
+      return count >= 1 && count <= CREATION_SETTINGS_MAX_NAMES;
+    },
+    `settings must hold between 1 and ${CREATION_SETTINGS_MAX_NAMES} names`,
+  ),
+}).strict();
+
+export const applyCreationSettingsTool = tool(
+  {
+    description: "Applies creation settings the control plane sends when it creates an orchestrator or an admin presses Apply. Returns one result per sent setting name; an unknown name or bad value is unsupported for that name only. Idempotent: a repeated call reports unchanged where the first applied. Refusals are per name, never for the whole call.",
+    input: ApplyCreationSettingsArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+    auditDetail: (input) => `names=${Object.keys(input.args.settings).join(",")}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const results = await ctx.run("apply-creation-settings", () =>
+      applyCreationSettings(input.args.settings),
+    { maxRetryAttempts: 1 });
+    return { content: [{ type: "text", text: JSON.stringify({ results }) }] };
   },
 );
 
@@ -2366,6 +2503,7 @@ export const orchestratorTools = restate.service({
     get_fly_setup: getFlySetup,
     get_run_details: getRunDetailsTool,
     deliver_github_webhook: deliverGithubWebhookTool,
+    set_builddown_access: setBuilddownAccessTool,
     get_issue_dispatch_status: getIssueDispatchStatus,
     get_issue_report_card: getIssueReportCardTool,
     get_fleet_report: getFleetReportTool,
@@ -2393,18 +2531,22 @@ export const orchestratorTools = restate.service({
     set_runner_mode: setRunnerModeTool,
     set_fly_machine_profile: setFlyMachineProfileTool,
     set_run_profile: setRunProfileTool,
+    get_model_settings: getModelSettingsTool,
+    set_model_settings: setModelSettingsTool,
     set_runner_backend: setRunnerBackendTool,
     get_runner_backend: getRunnerBackendTool,
     set_pipeline_schedule: setPipelineScheduleTool,
     get_pipeline_schedule: getPipelineScheduleTool,
     import_environment_credential: importEnvironmentCredentialTool,
     pause_project: pauseProjectTool,
+    set_project_run_limit: setProjectRunLimitTool,
     start_deploy: startDeployTool,
     add_project: addProjectTool,
     add_model_account: addModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,
     set_project_stage: setProjectStageTool,
     set_project_agent_mode: setProjectAgentModeTool,
+    apply_creation_settings: applyCreationSettingsTool,
     set_project_execution_mode: setProjectExecutionModeTool,
     trigger_workflow_sync: triggerWorkflowSyncTool,
     clear_dispatch_dedup: clearDispatchDedupTool,

@@ -217,6 +217,8 @@ export interface RunnerResultBody {
   invocations?: InvocationRecordV1[];
   /** How many invocation records the runner dropped (malformed or past the cap) before sending; absent when none. */
   invocationsDropped?: number;
+  /** Additive top-level key; older orchestrators ignore it. */
+  timedOutInvocations?: string[];
   /**
    * Per-invocation OpenRouter generation ids (AII-2189): `{ invocationId, generationIds }` entries, sanitized
    * on intake; absent when none survive. Older orchestrators ignore the unknown key.

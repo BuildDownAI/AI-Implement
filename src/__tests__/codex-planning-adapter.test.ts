@@ -246,14 +246,60 @@ describe("planning protocol driver", () => {
           s.send(capturedTokenUsage);
           const total = { ...capturedTokenUsage.params.tokenUsage.total, inputTokens: 100, cachedInputTokens: 80, outputTokens: 7, totalTokens: 107 };
           const note = { ...capturedTokenUsage, params: bound({ tokenUsage: { ...capturedTokenUsage.params.tokenUsage, total } }) };
-          s.send(note);
-          s.send(note);
+          s.send({ ...note, params: bound({ tokenUsage: { total, last: { inputTokens: 10, cacheWriteInputTokens: 4, outputTokens: 3 } } }) });
+          s.send({ ...note, params: bound({ tokenUsage: { total, last: { inputTokens: 20, cachedInputTokens: 6, outputTokens: 2 } } }) });
           s.send(completed());
         }
       });
       const out = await drive(server, undefined, undefined, undefined, driver());
       expect(out.result.telemetry).toMatchObject({ tokensIn: 100, cacheReadTokens: 80, tokensOut: 7, cacheCreationTokens: null });
       expect(out.result.tokensUsed).toBe(107);
+      expect(out.result.telemetry?.requestUsage).toEqual([[5, 0, 0, 2], [10, 0, 4, 3], [20, 6, 0, 2]]);
+    });
+
+    it.each(["failed", "interrupted", "halted", "malformed_message"])(`${policy}: retains observed usage on %s`, async (status) => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send(capturedTokenUsage);
+          if (status === "halted") s.halt.abort();
+          else if (status === "malformed_message") s.raw("{broken\n");
+          else s.send(completed({ status, error: { message: "failure" } }));
+        }
+      });
+      const out = await drive(server, undefined, undefined, undefined, driver());
+      expect(out.result.exitCode).not.toBe(0);
+      expect(out.result.tokensUsed).toBe(49);
+      expect(out.result.telemetry).toMatchObject({
+        tokensIn: 35, tokensOut: 14, cacheReadTokens: 0,
+        requestUsage: [[5, 0, 0, 2]],
+      });
+    });
+
+    it.each([
+      undefined,
+      {},
+      { outputTokens: 2 },
+      { inputTokens: "5", outputTokens: 2 },
+      { inputTokens: 5 },
+      { inputTokens: 5, outputTokens: "2" },
+    ])(`${policy}: invalid last %j permanently disables request rows without failing`, async (last) => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send(capturedTokenUsage);
+          s.send(tokens(40, 15, { tokenUsage: { total: { inputTokens: 40, outputTokens: 15 }, last } }));
+          s.send(capturedTokenUsage);
+          s.send(completed());
+        }
+      });
+      const out = await drive(server, undefined, undefined, undefined, driver());
+      expect(out.result.exitCode).toBe(0);
+      expect(out.sawUnsafe).toBe(false);
+      expect(out.result.telemetry).toMatchObject({ requestUsage: null, tokensIn: 35, tokensOut: 14, cacheReadTokens: 0 });
+      expect(out.result.tokensUsed).toBe(49);
     });
 
     it.each([undefined, null, "80", -1, NaN, Infinity, 0])(`${policy}: validates cached count %s`, async (cached) => {
@@ -267,7 +313,7 @@ describe("planning protocol driver", () => {
       });
       const out = await drive(server, undefined, undefined, undefined, driver());
       expect(out.result.telemetry?.cacheReadTokens).toBe(cached === 0 ? 0 : null);
-      expect(out.result.telemetry).toMatchObject({ tokensIn: 100, tokensOut: 7 });
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 100, tokensOut: 7, requestUsage: null });
     });
   }
 
@@ -289,7 +335,7 @@ describe("planning protocol driver", () => {
       if (handshake(m, s)) return;
       if (m.method === "turn/start") {
         ack(m, s);
-        s.send(tokens(4, 2, { tokenUsage: { total: { inputTokens: 4, cachedInputTokens: 3, outputTokens: 2 } } }));
+        s.send(tokens(4, 2, { tokenUsage: { total: { inputTokens: 4, cachedInputTokens: 3, outputTokens: 2 }, last: { inputTokens: 4, cachedInputTokens: 3, outputTokens: 2 } } }));
         s.send(completed({ status: "failed", error: { message: "unauthorized", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 401 } } } }));
       }
     });
@@ -299,6 +345,7 @@ describe("planning protocol driver", () => {
     expect(out.result.telemetry?.tokensIn).toBe(4);
     expect(out.result.telemetry?.cacheReadTokens).toBe(3);
     expect(out.result.tokensUsed).toBe(6);
+    expect(out.result.telemetry?.requestUsage).toEqual([[4, 3, 0, 2]]);
   });
 
   it("uses a preceding error notification's 401 and does not flag other failures", async () => {
@@ -308,6 +355,7 @@ describe("planning protocol driver", () => {
         if (m.method === "turn/start") {
           ack(m, s);
           if (errParams) s.send({ method: "error", params: errParams });
+          s.send(capturedTokenUsage);
           s.send(completed({ status: "failed", error: { message: "boom" } }));
         }
       });
@@ -315,7 +363,9 @@ describe("planning protocol driver", () => {
     };
     expect((await run({ error: { message: "x", codexErrorInfo: { httpStatusCode: 401 } }, willRetry: false })).tokenExpired).toBe(true);
     expect((await run({ error: { message: "x", httpStatusCode: 500 } })).tokenExpired).toBeUndefined();
-    expect((await run(null)).tokenExpired).toBeUndefined();
+    const ordinaryFailure = await run(null);
+    expect(ordinaryFailure.tokenExpired).toBeUndefined();
+    expect(ordinaryFailure.result.telemetry).toMatchObject({ tokensIn: 35, tokensOut: 14, requestUsage: [[5, 0, 0, 2]] });
   });
 
   it("resumes a saved thread: initialize, thread/resume, then turn/start with the prompt", async () => {
@@ -343,6 +393,137 @@ describe("planning protocol driver", () => {
     const out = await drive(server, undefined, "chatgpt_plan", "th1");
     expect(out.result.exitCode).toBe(1);
     expect(server.methods()).not.toContain("turn/start");
+  });
+
+  describe("resumed thread usage base", () => {
+    // A resumed app-server session replays the previous turn's last usage before the answer to
+    // turn/start. Numbers from Codex 0.159.2 (experiment of 2026-12-12).
+    const usage = (turnId: string, total: Msg, last?: Msg): Msg => ({
+      method: "thread/tokenUsage/updated",
+      params: { threadId: "th1", turnId, tokenUsage: { total, ...(last ? { last } : {}) } },
+    });
+    const resumedServer = (onTurnStart: (m: Msg, s: FakeServer) => void): FakeServer =>
+      new FakeServer((m, s) => {
+        if (m.method === "initialize") s.send({ id: m.id, result: { userAgent: "x" } });
+        else if (m.method === "thread/resume") s.send({ id: m.id, result: { thread: { id: "th1" } } });
+        else if (m.method === "turn/start") onTurnStart(m, s);
+      });
+    const ackTurn = (m: Msg, s: FakeServer, id: string): void => s.send({ id: m.id, result: { turn: { id } } });
+
+    it("accepts the replayed old-turn copy as a base and reports only this session", async () => {
+      const copy = usage(
+        "tu-old",
+        { inputTokens: 10020, cachedInputTokens: 1000, outputTokens: 100 },
+        { inputTokens: 4005, cachedInputTokens: 400, outputTokens: 40 },
+      );
+      const messages: Array<[number, number, number, number, number, number]> = [
+        [12025, 1200, 120, 5005, 500, 50],
+        [16030, 1600, 160, 6005, 600, 60],
+        [30035, 3000, 300, 7005, 700, 70],
+        [36040, 3600, 360, 8005, 800, 80],
+      ];
+      const server = resumedServer((m, s) => {
+        s.send(copy);
+        for (const [inputTokens, cachedInputTokens, outputTokens, li, lc, lo] of messages) {
+          s.send(usage("tu2", { inputTokens, cachedInputTokens, outputTokens }, { inputTokens: li, cachedInputTokens: lc, outputTokens: lo }));
+        }
+        s.send(completed({ id: "tu2" }));
+        setImmediate(() => ackTurn(m, s, "tu2"));
+      });
+      const out = await drive(server, undefined, "chatgpt_plan", "th1");
+      expect(out.result.exitCode).toBe(0);
+      expect(out.sawUnsafe).toBe(false);
+      expect(out.result.terminalStatus).toEqual({ subtype: "success", isError: false });
+      const telemetry = out.result.telemetry;
+      expect(telemetry).toMatchObject({ tokensIn: 26020, cacheReadTokens: 2600, tokensOut: 260 });
+      const rows = [[5005, 500, 0, 50], [6005, 600, 0, 60], [7005, 700, 0, 70], [8005, 800, 0, 80]];
+      expect(telemetry?.requestUsage).toEqual(rows);
+      const columnSums = (i: number): number => rows.reduce((n, r) => n + r[i], 0);
+      expect(columnSums(0)).toBe(telemetry?.tokensIn);
+      expect(columnSums(1)).toBe(telemetry?.cacheReadTokens);
+      expect(columnSums(3)).toBe(telemetry?.tokensOut);
+    });
+
+    it("keeps today's totals for a resumed session that replays no copy", async () => {
+      const server = resumedServer((m, s) => {
+        ackTurn(m, s, "tu1");
+        completeTurn(s);
+      });
+      const out = await drive(server, undefined, "chatgpt_plan", "th1");
+      expect(out.result.exitCode).toBe(0);
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 7, tokensOut: 3, cacheReadTokens: null, requestUsage: null });
+      expect(out.result.tokensUsed).toBe(10);
+    });
+
+    it("keeps today's totals for a session with no resumeThreadId", async () => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send(tokens(5, 2));
+          s.send(tokens(7, 3));
+          s.send(completed());
+        }
+      });
+      const out = await drive(server);
+      expect(out.result.exitCode).toBe(0);
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 7, tokensOut: 3, cacheReadTokens: null });
+      expect(out.result.tokensUsed).toBe(10);
+    });
+
+    it("uses the last deferred old-turn copy as the base", async () => {
+      const server = resumedServer((m, s) => {
+        s.send(usage("tu-old", { inputTokens: 100, cachedInputTokens: 10, outputTokens: 10 }, { inputTokens: 100, outputTokens: 10 }));
+        s.send(usage("tu-old", { inputTokens: 200, cachedInputTokens: 20, outputTokens: 20 }, { inputTokens: 100, outputTokens: 10 }));
+        s.send(usage("tu2", { inputTokens: 500, cachedInputTokens: 50, outputTokens: 30 }, { inputTokens: 300, cachedInputTokens: 30, outputTokens: 10 }));
+        s.send(completed({ id: "tu2" }));
+        setImmediate(() => ackTurn(m, s, "tu2"));
+      });
+      const out = await drive(server, undefined, "chatgpt_plan", "th1");
+      expect(out.result.exitCode).toBe(0);
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 300, cacheReadTokens: 30, tokensOut: 10, requestUsage: [[300, 30, 0, 10]] });
+    });
+
+    it("treats an early message with the acknowledged turn id as normal usage, not a base", async () => {
+      const server = resumedServer((m, s) => {
+        s.send(usage("tu-old", { inputTokens: 1000, cachedInputTokens: 100, outputTokens: 10 }));
+        s.send(usage("tu2", { inputTokens: 2000, cachedInputTokens: 200, outputTokens: 20 }, { inputTokens: 1000, cachedInputTokens: 100, outputTokens: 10 }));
+        s.send(completed({ id: "tu2" }));
+        setImmediate(() => ackTurn(m, s, "tu2"));
+      });
+      const out = await drive(server, undefined, "chatgpt_plan", "th1");
+      expect(out.result.exitCode).toBe(0);
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 1000, cacheReadTokens: 100, tokensOut: 10, requestUsage: [[1000, 100, 0, 10]] });
+    });
+
+    it.each([
+      ["base without cached input", { inputTokens: 100, outputTokens: 10 }, { inputTokens: 300, cachedInputTokens: 50, outputTokens: 30 }],
+      ["latest without cached input", { inputTokens: 100, cachedInputTokens: 50, outputTokens: 10 }, { inputTokens: 300, outputTokens: 30 }],
+    ])("reports a null cache sum when either side lacks cached input: %s", async (_name, baseTotal, latestTotal) => {
+      const server = resumedServer((m, s) => {
+        s.send(usage("tu-old", baseTotal as Msg));
+        s.send(usage("tu2", latestTotal as Msg));
+        s.send(completed({ id: "tu2" }));
+        setImmediate(() => ackTurn(m, s, "tu2"));
+      });
+      const out = await drive(server, undefined, "chatgpt_plan", "th1");
+      expect(out.result.exitCode).toBe(0);
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 200, tokensOut: 20, cacheReadTokens: null });
+    });
+
+    it("fails malformed when a later total is below the base and keeps the last valid sums", async () => {
+      const server = resumedServer((m, s) => {
+        s.send(usage("tu-old", { inputTokens: 100, cachedInputTokens: 10, outputTokens: 5 }));
+        s.send(usage("tu2", { inputTokens: 200, cachedInputTokens: 20, outputTokens: 10 }, { inputTokens: 100, cachedInputTokens: 10, outputTokens: 5 }));
+        s.send(usage("tu2", { inputTokens: 90, cachedInputTokens: 15, outputTokens: 8 }, { inputTokens: 90, outputTokens: 8 }));
+        s.send(completed({ id: "tu2" }));
+        setImmediate(() => ackTurn(m, s, "tu2"));
+      });
+      const out = await drive(server, undefined, "chatgpt_plan", "th1");
+      expect(out.result.exitCode).toBe(1);
+      expect(out.result.stderr).toContain("malformed_message");
+      expect(out.result.telemetry).toMatchObject({ tokensIn: 100, cacheReadTokens: 10, tokensOut: 5, requestUsage: [[100, 10, 0, 5]] });
+    });
   });
 
   it("sends the supplied model provider in thread/start", async () => {

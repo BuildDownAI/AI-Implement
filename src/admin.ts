@@ -2319,6 +2319,17 @@ export function pauseProjectAction(
   return { status: 200, body: { updated, paused } };
 }
 
+export function setRunLimitAction(
+  teamKey: string,
+  max: unknown,
+): { status: number; body: Record<string, unknown> } {
+  if (!Number.isInteger(max) || (max as number) < 1) {
+    return { status: 400, body: { error: "maxInProgressAiIssues must be a positive integer" } };
+  }
+  const updated = updateMappingCap(teamKey, max as number);
+  return { status: updated ? 200 : 404, body: { updated } };
+}
+
 export type SetProjectExecutionModeResult =
   | { ok: true; teamKey: string; executionMode: ExecutionMode }
   | { ok: false; code: "mapping-not-found" }
@@ -2376,13 +2387,8 @@ async function handlePatchMapping(
       json(res, result.status, result.body);
       return;
     }
-    const max = body.maxInProgressAiIssues;
-    if (!Number.isInteger(max) || (max as number) < 1) {
-      json(res, 400, { error: "maxInProgressAiIssues must be a positive integer" });
-      return;
-    }
-    const updated = updateMappingCap(teamKey, max as number);
-    json(res, updated ? 200 : 404, { updated });
+    const result = setRunLimitAction(teamKey, body.maxInProgressAiIssues);
+    json(res, result.status, result.body);
   } catch {
     json(res, 400, { error: "Invalid request body" });
   }

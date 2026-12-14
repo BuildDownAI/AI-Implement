@@ -32,6 +32,13 @@ vi.mock("../local-docker.js", async (original) => ({
   findLocalContainerIdByName: vi.fn(async () => captured.liveContainer),
 }));
 
+// The production launch preparation reads the ModelSettings object. Stub it here so a managed
+// launch through `getModelAuthRuntime` stays offline; an empty map leaves every run config unchanged.
+vi.mock("../restate/model-settings.js", async (original) => ({
+  ...await original<typeof import("../restate/model-settings.js")>(),
+  readModelSettings: async () => ({}),
+}));
+
 it.each([
   { accepted: false, preIntent: false, configuration: "missing" },
   { accepted: true, preIntent: false, configuration: "missing" },
