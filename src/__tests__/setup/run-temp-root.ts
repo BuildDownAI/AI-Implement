@@ -3,7 +3,7 @@
 // Each test file then gets a directory of its own inside it, which the scrub points TMPDIR, TMP and TEMP at, so whatever a test or a process it starts writes under os.tmpdir() lands there.
 // A directory with anything left in it fails its test file, or the run when the file never ran its own check, and is kept for inspection.
 // Reference: docs/unit-tests.md § Isolation from the machine.
-import { mkdtempSync, readdirSync, rmSync, lstatSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, lstatSync, chmodSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { TestProject } from "vitest/node";
@@ -11,6 +11,7 @@ import type { TestProject } from "vitest/node";
 declare module "vitest" {
   export interface ProvidedContext {
     runTempRoot: string;
+    gitConfigGlobal: string;
   }
 }
 
@@ -62,8 +63,15 @@ export function endFileTempRoot(dir: string): void {
 export default function setupRunTempRoot(project: Pick<TestProject, "provide">): () => void {
   // The main process is never scrubbed, so tmpdir() here is the machine's own temp directory on every OS.
   const root = mkdtempSync(join(tmpdir(), "ai-implement-run-"));
+  const gitConfigDir = mkdtempSync(join(tmpdir(), "ai-implement-gitconfig-"));
+  const gitConfigGlobal = join(gitConfigDir, "gitconfig");
+  writeFileSync(gitConfigGlobal, "[maintenance]\n\tauto = false\n");
+  chmodSync(gitConfigDir, 0o555);
   project.provide("runTempRoot", root);
+  project.provide("gitConfigGlobal", gitConfigGlobal);
   return () => {
+    chmodSync(gitConfigDir, 0o755);
+    rmSync(gitConfigDir, { recursive: true, force: true });
     // vitest runs no afterAll for a file whose tests all skip or that fails to load, so its directory is still here.
     // Empty, it held nothing; anything else is a file that left something behind, named by its directory.
     for (const entry of readdirSync(root)) {

@@ -19,6 +19,10 @@ export interface EnvAllowlist {
 
 export const BASE_ENV_ALLOWLIST: EnvAllowlist = {
   names: {
+    GIT_CONFIG_GLOBAL:
+      "A developer's ~/.gitconfig reaches every git call a test makes, and settings such as commit.gpgsign fail its commits. " +
+      "It also turns the real `git config --global` writes some tests reach into harmless failures, instead of replacing the developer's credential helper. " +
+      "The test run's file turns off maintenance.auto for every repository (rule 7 in docs/unit-tests.md).",
     PATH: "Tests spawn git, bash and other binaries by name, and cannot start them without it.",
     DEDUP_DB_PATH:
       "Both vitest configs set it to :memory: through test.env. " +
@@ -56,12 +60,6 @@ export const BASE_ENV_ALLOWLIST: EnvAllowlist = {
         "Preventive: no test depended on the time zone when this pin was added. " +
         "It keeps a future date-handling test from following the machine's zone.",
     },
-    GIT_CONFIG_GLOBAL: {
-      value: "/dev/null",
-      reason:
-        "A developer's ~/.gitconfig reaches every git call a test makes, and settings such as commit.gpgsign fail its commits. " +
-        "It also turns the real `git config --global` writes some tests reach into harmless failures, instead of replacing the developer's credential helper.",
-    },
     GIT_CONFIG_NOSYSTEM: {
       value: "1",
       reason: "The machine's system gitconfig reaches git the same way, and deleting variables cannot stop git reading it.",
@@ -86,10 +84,11 @@ export function isAllowedEnvName(allowlist: EnvAllowlist, name: string): boolean
   return listed || Object.keys(allowlist.prefixes).some((prefix) => upper.startsWith(prefix.toUpperCase()));
 }
 
-export function scrubAmbientEnv(allowlist: EnvAllowlist, tempRoot: string, env: NodeJS.ProcessEnv = process.env): void {
+export function scrubAmbientEnv(allowlist: EnvAllowlist, tempRoot: string, gitConfigGlobal: string, env: NodeJS.ProcessEnv = process.env): void {
   for (const name of Object.keys(env)) {
     if (!isAllowedEnvName(allowlist, name)) delete env[name];
   }
   for (const [name, { value }] of Object.entries(allowlist.pinned)) env[name] = value;
   for (const name of Object.keys(allowlist.tempRoot)) env[name] = tempRoot;
+  env.GIT_CONFIG_GLOBAL = gitConfigGlobal;
 }

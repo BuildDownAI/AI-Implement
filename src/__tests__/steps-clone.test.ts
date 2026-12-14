@@ -1195,7 +1195,7 @@ describe("cloneStep", () => {
     function runRealGit(args: string[], cwd: string): string {
       const result = realSpawnSync("git", args, {
         cwd,
-        env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+        env: { ...process.env, GIT_CONFIG_SYSTEM: "/dev/null" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       if (result.status !== 0) {
