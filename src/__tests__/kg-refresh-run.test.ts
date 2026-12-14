@@ -172,7 +172,6 @@ function refreshPrApi(prNumber: number): FakeFetch {
 
 function initGitRepo(dir: string): void {
   execSync("git init", { cwd: dir, stdio: "ignore" });
-  execSync("git config maintenance.auto false", { cwd: dir, stdio: "ignore" });
   execSync("git config user.name bot", { cwd: dir, stdio: "ignore" });
   execSync("git config user.email bot@example.com", { cwd: dir, stdio: "ignore" });
   writeFileSync(join(dir, "README.md"), "# KG\n");
@@ -182,7 +181,6 @@ function initGitRepo(dir: string): void {
 
 function initBareRepo(dir: string): void {
   execSync("git init --bare", { cwd: dir, stdio: "ignore" });
-  execSync("git config maintenance.auto false", { cwd: dir, stdio: "ignore" });
 }
 
 function resolveHead(dir: string): string {
@@ -561,7 +559,6 @@ describe("kgSnapshotPushStep", () => {
     // the push's "--force-with-lease=refs/heads/kg-refresh/<stamp>:" expects the ref to
     // be absent, so a concurrent creation must make our push fail the lease check.
     execSync(`git clone "${bareDir}" "${otherDir}"`, { stdio: "ignore" });
-    execSync("git config maintenance.auto false", { cwd: otherDir, stdio: "ignore" });
     execSync("git config user.name other", { cwd: otherDir, stdio: "ignore" });
     execSync("git config user.email other@example.com", { cwd: otherDir, stdio: "ignore" });
     writeFileSync(join(otherDir, "concurrent.txt"), "concurrent\n");
