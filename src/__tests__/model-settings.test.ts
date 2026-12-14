@@ -15,6 +15,7 @@ const MODES = ["save", "use"] as const;
 describe("MODEL_SETTING_KEYS", () => {
   it("publishes each allowed key with its value type, harness and a description", () => {
     expect(MODEL_SETTING_KEYS.map((key) => [key.name, key.valueType, key.harness])).toEqual([
+      ["turnLimits", "object", "claude"],
       ["codexConfig", "object", "codex"],
       ["body", "object", "both"],
       ["contextTokens", "integer", "claude"],
@@ -260,5 +261,46 @@ describe("codexConfig", () => {
         });
       });
     }
+  }
+});
+
+describe("turnLimits", () => {
+  const applied = { status: "applied" };
+  const invalid = { status: "unsupported", reason: "invalid_value" };
+  const unknown = { status: "unsupported", reason: "unknown_setting" };
+  const cases: { value: unknown; clean: Record<string, number>; bad: boolean; results: Record<string, unknown> }[] = [
+    ...[null, [], "20", 20, new Date(), {}].map((value) => ({ value, clean: {}, bad: true, results: { turnLimits: invalid } })),
+    { value: { planning: 1, implementation: 200, review: 5, fix: 200 }, clean: { planning: 1, implementation: 200, review: 5, fix: 200 }, bad: false,
+      results: { turnLimits: applied, "turnLimits.planning": applied, "turnLimits.implementation": applied, "turnLimits.review": applied, "turnLimits.fix": applied } },
+    { value: { future: 20 }, clean: {}, bad: false, results: { turnLimits: unknown, "turnLimits.future": unknown } },
+    { value: { planning: 20, future: 20 }, clean: { planning: 20 }, bad: false,
+      results: { turnLimits: applied, "turnLimits.planning": applied, "turnLimits.future": unknown } },
+  ];
+  for (const name of ["planning", "implementation", "review", "fix"]) {
+    for (const value of ["20", 20.5, name === "review" ? 4 : 0, 201, null, NaN, Infinity]) {
+      for (const besideValid of [false, true]) {
+        const good = name === "fix" ? "planning" : "fix";
+        cases.push({ value: { [name]: value, ...(besideValid ? { [good]: 10 } : {}) },
+          clean: besideValid ? { [good]: 10 } : {}, bad: true,
+          results: { turnLimits: besideValid ? applied : invalid, [`turnLimits.${name}`]: invalid,
+            ...(besideValid ? { [`turnLimits.${good}`]: applied } : {}) } });
+      }
+    }
+    for (const value of [name === "review" ? 5 : 1, 200]) {
+      cases.push({ value: { [name]: value }, clean: { [name]: value }, bad: false,
+        results: { turnLimits: applied, [`turnLimits.${name}`]: applied } });
+    }
+  }
+  for (const mode of MODES) {
+    it.each(cases)(`checks $value (${mode})`, ({ value, clean, bad, results }) => {
+      const out = checkModelSettings({ model: { turnLimits: value } }, mode);
+      if (mode === "save" && bad) {
+        expect(out).toEqual({ ok: false, error: expect.stringContaining("turnLimits") });
+      } else {
+        expect(out).toEqual({ ok: true,
+          value: { model: mode === "save" ? { turnLimits: value } : Object.keys(clean).length ? { turnLimits: clean } : {} },
+          results: { model: results } });
+      }
+    });
   }
 });

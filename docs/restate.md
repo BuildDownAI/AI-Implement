@@ -671,6 +671,17 @@ For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.
 
 ### ModelSettings
 
+`turnLimits` is a nonempty plain object for Claude Code only, saved through
+`set_model_settings` like the other model settings. Its optional names are
+`planning`, `implementation`, and `fix` (integers from 1 to 200), and `review`
+(an integer from 5 to 200, matching `retryPolicy.reviewMaxTurns`). This adds
+storage and validation only; runner consumption is deferred to AII-2417.
+Like `codexConfig`, save rejects non-object, empty, or invalid known values,
+but preserves unknown names. Use removes unknown or invalid names individually
+and removes the parent when none remain. Results include each dotted name;
+the parent is applied when a valid name remains, otherwise unsupported with
+`invalid_value` for invalid/empty values or `unknown_setting` for unknown names only.
+
 `codexConfig` is a nonempty plain object of Codex config names to values.
 
 | Codex config name | Allowed values |
@@ -701,7 +712,7 @@ Orchestrator deployment and runner channel movement have no ordering guarantee
 `ModelSettings/<backend>` stores a separate map for each of `fly-machines`,
 `github-actions`, and `local-docker`, keyed by exact model id:
 `Record<string, Record<string, unknown>>`, whose known keys are `body`,
-`contextTokens`, `env`, and `codexConfig` (above). An entry may also carry a key this version does
+`contextTokens`, `env`, `turnLimits`, and `codexConfig` (above). An entry may also carry a key this version does
 not know, stored so a later version can apply it.
 Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
 `moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
@@ -726,7 +737,7 @@ storage and returns a clean copy plus one result per entry key. The allowed entr
 keys are the exported `MODEL_SETTING_KEYS` constant in that module: `body` (object
 of request parameters, both harnesses), `contextTokens` (integer, Claude), and
 `env` (object of `CLAUDE_CODE_*` names to strings, Claude), and
-`codexConfig` (allowlisted reasoning configuration, Codex). A new tuning value is
+`codexConfig` (allowlisted reasoning configuration, Codex), and `turnLimits` (per-stage integer limits, Claude Code only). A new tuning value is
 a new key there, not a new tool. Maps, entries, and bodies must be plain objects;
 serialized UTF-8 JSON must be at most 8192 bytes, measured on the input map before
 any key is dropped. Model ids must be nonempty, at most 200 characters, unpadded,
