@@ -2531,7 +2531,7 @@ describe("postPushReviewStep", () => {
     expect(out.finalFeedback).toContain("invalid_output/LLM_TERMINAL_ERROR");
     expect(out.finalFeedback).not.toBe("exit 1");
   });
-  it("reports a reviewer that ran out of turns as REVIEWER_TURNS_EXHAUSTED, once", async () => {
+  it("reports a reviewer that ran out of turns as REVIEWER_TURNS_EXHAUSTED after one retry", async () => {
     const ghComments: string[] = [];
     const ghSpawn = vi.fn((args: string[]) => {
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
@@ -2553,6 +2553,7 @@ describe("postPushReviewStep", () => {
       ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
     }, { report });
 
+    expect(out.finalFeedback).toContain("also after one retry");
     expect(out.approved).toBe(false);
     expect(out.terminationReason).toBe("reviewer_turns_exhausted");
     expect(out.failure).toEqual(expect.objectContaining({
@@ -2563,7 +2564,13 @@ describe("postPushReviewStep", () => {
       // classification names the actual cap rather than always guessing DEFAULT_RETRY_POLICY's.
       reviewMaxTurns: DEFAULT_RETRY_POLICY.reviewMaxTurns,
     }));
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(4);
+    for (const index of [0, 2]) {
+      const first = invokeArg(invoke, index);
+      const retry = invokeArg(invoke, index + 1);
+      expect(retry).toMatchObject({ model: first.model, maxTurns: first.maxTurns, stage: first.stage });
+      expect(invoke.mock.calls.filter(call => (call as unknown as [InvokeParams])[0].stage === first.stage)).toHaveLength(2);
+    }
     expect(report).toHaveBeenCalledWith(expect.objectContaining({
       id: "post-push-review.1.reviewer.0.trusted.gap-analysis",
       status: "failed",
@@ -2574,6 +2581,55 @@ describe("postPushReviewStep", () => {
     expect(ghComments.some((c) => c.includes("reviewer-turns-exhausted") && c.includes(REVIEW_LINK))).toBe(true);
     expect(submittedReview(ghSpawn)).toContain("used all of its permitted steps");
     expect(submittedReview(ghSpawn)).toContain("(30)");
+  });
+
+  it.each([false, true])("retries turn exhaustion independently of transient retries (transient first=%s)", async (transientFirst) => {
+    const verdict = structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff", result: "passed", evidence: "Read the diff" }] });
+    const exhausted = { ...turnCapResult(undefined, 7), terminalStatus: { subtype: "success", isError: false }, telemetry: { ...NO_RESULT_TELEMETRY, outcome: "max_turns" as const, costUsd: 0.2 } };
+    const invoke = vi.fn<LLMExecutor["invoke"]>();
+    if (transientFirst) invoke.mockResolvedValueOnce({ stdout: "", stderr: "upstream returned 529 overloaded_error", exitCode: 1, tokensUsed: 0 });
+    invoke.mockResolvedValueOnce(exhausted).mockResolvedValue({ ...verdict, telemetry: { ...NO_RESULT_TELEMETRY, outcome: "success", costUsd: 0.3 } });
+    const report = vi.fn(async (_step: any) => undefined);
+    const sleep = vi.fn(async () => undefined);
+    const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: transientFirst ? 1 : 0 } }), {
+      prNumber: "42", workspaceDir, reviewProviders: [], reviewers: [{ id: "code-review", gates: true, maxTurns: 7 }],
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "the same diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep,
+    }, { report });
+    expect(out.approved).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(transientFirst ? 3 : 2);
+    const calls = invoke.mock.calls.map(([params]) => params);
+    expect(calls.every(call => call.maxTurns === 7 && call.model === calls[0].model && call.stage === calls[0].stage)).toBe(true);
+    expect(calls.at(-1)!.prompt).toBe(calls[0].prompt + "\n\nYour previous attempt used all 7 turns and returned no report. Do not open more files than you need. Return the structured report now, from what the diff and the files you read show, and mark what you did not check as not_verified in checks[].");
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      id: `post-push-review.1.reviewer.0.trusted.code-review.retry${transientFirst ? 2 : 1}`, status: "failed",
+      outputs: expect.objectContaining({ failure: expect.objectContaining({ code: "REVIEWER_TURNS_EXHAUSTED", reviewMaxTurns: 7 }) }),
+    }));
+    expect(out.costUsd).toBe(0.5);
+    expect(sleep).toHaveBeenCalledTimes(transientFirst ? 1 : 0);
+  });
+
+  it.each(["codex", "roll-up", "advisory", "branch"] as const)("does not retry turn exhaustion for %s", async (kind) => {
+    const invoke = vi.fn(async () => turnCapResult(undefined, 7));
+    const ctx = makeCtx(invoke);
+    if (kind === "codex") {
+      const config = makeSnapshot();
+      config.stages.review = { ...config.stages.review, agent: "codex", provider: "openai", model: "gpt-rev", invocationTimeoutMs: 90_000 };
+      ctx.data.agentConfig = config;
+    }
+    if (kind === "roll-up") {
+      ctx.data.prNumber = "42";
+      ctx.data.reviewOnly = { reviewers: [{ id: "integration-review", gates: true }] };
+      await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "", exitCode: 0 })));
+    } else {
+      await runReview(ctx, {
+        prNumber: "42", workspaceDir, reviewProviders: [],
+        reviewers: [{ id: kind === "branch" ? "domain-review" : "code-review", gates: kind !== "advisory" && kind !== "branch" }],
+        ...(kind === "branch" ? { reviewerDefinitions: [configReviewerDefinition("domain-review", "Branch prompt")] } : {}),
+        ghSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+      }, { report: vi.fn(async () => undefined) });
+    }
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 
   it("stamps a non-default reviewMaxTurns onto the REVIEWER_TURNS_EXHAUSTED record (AII-647)", async () => {
@@ -2680,7 +2736,8 @@ describe("postPushReviewStep", () => {
     // The sub-step report for the exhausted iteration carries the explanatory text in
     // `feedback` only — `issues`/`blockingIssues` stay empty rather than packing the whole
     // multi-line feedback into one synthetic blocking issue.
-    const exhaustedReport = reports.find((r) => r.outputs.failure);
+    expect(invoke).toHaveBeenCalledTimes(7);
+    const exhaustedReport = reports.find((r) => r.outputs.failure && r.outputs.issues);
     expect(exhaustedReport?.outputs.issues).toEqual([]);
     expect(exhaustedReport?.outputs.blockingIssues).toEqual([]);
   });
@@ -6778,7 +6835,7 @@ describe("independent incomplete reviewer results", () => {
       reviewers: [{ id: "gap-analysis", gates, maxTurns: 12 }, { id: "code-review", gates: true }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("gap-analysis", { maxTurns: 3 }), selectedReviewerDefinition("code-review")]),
     }, { report });
-    expect(invoke.mock.calls.map(([params]) => params.stage)).toEqual(["post-push-review/gap-analysis-review-1", "post-push-review/code-review-review-1"]);
+    expect(invoke.mock.calls.map(([params]) => params.stage)).toEqual(["post-push-review/gap-analysis-review-1", ...(kind === "turns" && gates ? ["post-push-review/gap-analysis-review-1"] : []), "post-push-review/code-review-review-1"]);
     expect(invoke.mock.calls[0][0].maxTurns).toBe(12);
     expect(invoke.mock.calls[0][0].prompt).toContain("Reserve your final turn");
     expect(out.approved).toBe(!gates);
@@ -6797,7 +6854,7 @@ describe("independent incomplete reviewer results", () => {
       expect(reviews[0]).toContain("Criterion two");
       expect(reviews[0]).toContain("src/b.ts");
       expect(reviews[0]).toContain("incomplete; no approval");
-      const gapRow = report.mock.calls.map(([step]) => step).find(step => step.inputs.reviewerId === "gap-analysis");
+      const gapRow = report.mock.calls.map(([step]) => step).find(step => step.inputs.reviewerId === "gap-analysis" && !step.id.includes(".retry"));
       expect(gapRow.outputs).toMatchObject({ approved: false, maxTurns: 12, partial: { checks: partial.checks } });
     }
   });
@@ -6819,7 +6876,7 @@ describe("independent incomplete reviewer results", () => {
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("gap-analysis"), selectedReviewerDefinition("code-review")]),
     }, { report: vi.fn(async () => undefined) });
     expect(out.approved).toBe(false);
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(3);
     reviews.push(...publicationFetch.calls.map(call => JSON.parse(call.body).body));
     expect(reviews[0]).toContain("Null response crashes src/api.ts.");
     expect(reviews[0]).toContain("No usable partial structured review evidence");
