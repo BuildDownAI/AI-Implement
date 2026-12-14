@@ -148,6 +148,7 @@ describe("dependencyAuthStep successful fetch", () => {
         dependencyTokenScope: "installation",
         callbackUrl: "https://orch.example/",
         fetchImpl: orchestrator.fetch,
+        spawnSyncImpl: vi.fn().mockReturnValue({ status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") }),
       },
       new NoopStepReporter(),
     );
@@ -166,6 +167,7 @@ describe("dependencyAuthStep successful fetch", () => {
         dependencyTokenScope: "installation",
         callbackUrl: "https://orch.example",
         fetchImpl: tokenEndpoint(200, { token: "dep-tok-123", expires_at: "2030-06-01T12:00:00Z" }),
+        spawnSyncImpl: vi.fn().mockReturnValue({ status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") }),
       },
       new NoopStepReporter(),
     );
@@ -245,6 +247,7 @@ describe("dependencyAuthStep GitHub Actions masking", () => {
         dependencyTokenScope: "installation",
         callbackUrl: "https://orch.example",
         fetchImpl: tokenEndpoint(200, { token: "secret-dep-tok", expires_at: "2030-01-01T00:00:00Z" }),
+        spawnSyncImpl: vi.fn().mockReturnValue({ status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") }),
       },
       new NoopStepReporter(),
     );
@@ -262,6 +265,7 @@ describe("dependencyAuthStep GitHub Actions masking", () => {
         dependencyTokenScope: "installation",
         callbackUrl: "https://orch.example",
         fetchImpl: tokenEndpoint(200, { token: "secret-dep-tok", expires_at: "2030-01-01T00:00:00Z" }),
+        spawnSyncImpl: vi.fn().mockReturnValue({ status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") }),
       },
       new NoopStepReporter(),
     );
