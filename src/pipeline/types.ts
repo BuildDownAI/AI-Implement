@@ -1,3 +1,4 @@
+import type { CodexConfig } from "../model-settings.js";
 import type { ReferenceRepo } from "../reference-repos.js";
 import type { ReviewProcessId } from "../review-process.js";
 import type { ReviewerSelection } from "../config.js";
@@ -625,6 +626,7 @@ export interface LLMResult {
 export interface InvokeParams {
   /** Stage-owned OpenRouter meter endpoint for this invocation. */
   openrouterBaseUrl?: string;
+  codexConfig?: CodexConfig;
   prompt: string;
   model: string;
   maxTurns?: number;

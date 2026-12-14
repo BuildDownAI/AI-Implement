@@ -5,6 +5,7 @@ export type ModelSettings = Record<string, {
   body?: Record<string, unknown>;
   contextTokens?: number;
   env?: Record<string, string>;
+  codexConfig?: CodexConfig;
 }>;
 
 /**
@@ -20,7 +21,7 @@ export type ModelSettingValueType = "object" | "integer" | "string-map";
 
 /** One allowed key of a model settings entry. */
 export interface ModelSettingKeyDefinition {
-  readonly name: "body" | "contextTokens" | "env";
+  readonly name: "body" | "contextTokens" | "env" | "codexConfig";
   readonly description: string;
   readonly valueType: ModelSettingValueType;
   readonly harness: ModelSettingHarness;
@@ -31,6 +32,12 @@ export interface ModelSettingKeyDefinition {
  * value is a new key here, not a new tool.
  */
 export const MODEL_SETTING_KEYS: readonly ModelSettingKeyDefinition[] = [
+  {
+    name: "codexConfig",
+    description: "Allowlisted Codex reasoning effort and summary configuration, applied per call.",
+    valueType: "object",
+    harness: "codex",
+  },
   {
     name: "body",
     description: "Request-body parameters added to a model request when the request does not already set them.",
@@ -50,6 +57,44 @@ export const MODEL_SETTING_KEYS: readonly ModelSettingKeyDefinition[] = [
     harness: "claude",
   },
 ];
+
+/** The only model-owned configuration allowed onto trusted Codex argv. */
+export const CODEX_CONFIG_VALUES = {
+  model_reasoning_effort: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  model_reasoning_summary: ["auto", "concise", "detailed", "none"],
+} as const;
+export type CodexConfig = Partial<{ [K in keyof typeof CODEX_CONFIG_VALUES]: (typeof CODEX_CONFIG_VALUES)[K][number] }>;
+
+export function filterCodexConfig(value: unknown): CodexConfig {
+  const clean: CodexConfig = {};
+  if (!isPlainObject(value)) return clean;
+  for (const [name, allowed] of Object.entries(CODEX_CONFIG_VALUES)) {
+    if (Object.hasOwn(value, name) && typeof value[name] === "string"
+      && (allowed as readonly string[]).includes(value[name])) {
+      Object.defineProperty(clean, name, { value: value[name], enumerable: true });
+    }
+  }
+  return clean;
+}
+
+function checkCodexConfig(value: unknown, perKey: Record<string, ModelSettingResult>): { clean: CodexConfig; invalid: boolean } {
+  const clean = filterCodexConfig(value);
+  let invalid = !isPlainObject(value) || Object.keys(value).length === 0;
+  if (isPlainObject(value)) {
+    for (const name of Object.keys(value)) {
+      const known = Object.hasOwn(CODEX_CONFIG_VALUES, name);
+      const applied = Object.hasOwn(clean, name);
+      if (known && !applied) invalid = true;
+      setOwnResult(perKey, `codexConfig.${name}`, applied
+        ? { status: "applied" }
+        : { status: "unsupported", reason: known ? "invalid_value" : "unknown_setting" });
+    }
+  }
+  setOwnResult(perKey, "codexConfig", Object.keys(clean).length
+    ? { status: "applied" }
+    : { status: "unsupported", reason: invalid ? "invalid_value" : "unknown_setting" });
+  return { clean, invalid };
+}
 
 const KNOWN_MODEL_SETTING_KEYS = new Set<string>(MODEL_SETTING_KEYS.map((key) => key.name));
 
@@ -161,6 +206,11 @@ export function checkModelSettings(
       if (!isPlainObject(entry)) return bad(id, "expected a plain object");
       const perKey: Record<string, ModelSettingResult> = {};
       for (const key of Object.keys(entry)) {
+        if (key === "codexConfig") {
+          const { invalid } = checkCodexConfig(entry[key], perKey);
+          if (invalid) return bad(id, "codexConfig must be a nonempty plain object with valid known values");
+          continue;
+        }
         if (!KNOWN_MODEL_SETTING_KEYS.has(key)) {
           setOwnResult(perKey, key, { status: "unsupported", reason: "unknown_setting" });
           continue;
@@ -181,6 +231,11 @@ export function checkModelSettings(
     const perKey: Record<string, ModelSettingResult> = {};
     const cleanedEntry: ModelSettings[string] = {};
     for (const key of Object.keys(entry)) {
+      if (key === "codexConfig") {
+        const { clean } = checkCodexConfig(entry[key], perKey);
+        if (Object.keys(clean).length) cleanedEntry.codexConfig = clean;
+        continue;
+      }
       if (!KNOWN_MODEL_SETTING_KEYS.has(key)) {
         setOwnResult(perKey, key, { status: "unsupported", reason: "unknown_setting" });
         continue;

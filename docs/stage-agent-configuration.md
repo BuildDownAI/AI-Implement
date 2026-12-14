@@ -190,6 +190,33 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 ### Model settings
 
+`codexConfig` is a nonempty plain object of Codex config names to values.
+
+| Codex config name | Allowed values |
+| -- | -- |
+| `model_reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `model_reasoning_summary` | `auto`, `concise`, `detailed`, `none` |
+
+For example, `{"codexConfig":{"model_reasoning_effort":"low","model_reasoning_summary":"concise"}}`.
+Codex applies these as JSON-formatted `-c name=value` arguments on every call and
+sends the saved effort in `turn/start`; absent effort remains `null`. Claude ignores
+this key. Unsupported effort for a particular model fails at the provider.
+Saving rejects non-object, empty, or invalid known values. Unknown names are
+preserved on save but removed on use, with dotted per-name results. On use,
+invalid known values are removed individually; the whole key is removed if no
+valid name remains. The overall key is applied when a valid name remains,
+otherwise unsupported with `invalid_value` (invalid known values or empty/non-object)
+or `unknown_setting` (unknown names only). Each valid name is applied; each other
+name is unsupported with its corresponding reason. Defaults do not change.
+
+Save `codexConfig` only when no project on that backend pins an older image through
+`.ai-implement/image.yml` or `AI_IMPLEMENT_RUNNER_IMAGE`, and `get_deploy_posture`
+shows the runner channel commit includes [AII-2405](https://linear.app/eudoxus/issue/AII-2405).
+For `local-docker`, rebuild the local runner image with `npm run dev:local` first.
+Orchestrator deployment and runner channel movement have no ordering guarantee
+(see [Runner images](runner-images.md)); a runner without AII-2405 refuses an unknown key.
+
+
 The per-model settings are a map from the exact model id a run sends to one entry:
 `{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
 adds to a model request, and `contextTokens` is the Claude Code context size (see
@@ -241,10 +268,12 @@ does not go out when a saved `body` cannot be applied.
 
 | Entry for the model | Agent and provider | Result |
 |---|---|---|
-| None, or no `body`, `contextTokens`, or `env` | any | Today's behaviour, with no context size override |
+| None, or no `body`, `contextTokens`, `env`, or `codexConfig` | any | Today's behaviour, with no context size override |
 | `contextTokens` | `claude`, any provider | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the value as a string |
 | `env` | `claude`, any provider | Added to the selected child environment before runner overrides |
 | `env` | `codex` | Ignored |
+| `codexConfig` | `codex` | `-c` arguments and `turn/start` effort |
+| `codexConfig` | `claude` | Ignored |
 | `contextTokens` | `codex` | Ignored; Codex takes its context size from its model catalog |
 | `body` with one key or more | provider `openrouter`, either agent | The meter starts with that model's body, and adds its missing keys |
 | `body` with one key or more | provider `openrouter`, meter did not start | The call does not go out (`MODEL_SETTINGS_NOT_APPLIED`) |

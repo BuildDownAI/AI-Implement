@@ -671,10 +671,37 @@ For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.
 
 ### ModelSettings
 
+`codexConfig` is a nonempty plain object of Codex config names to values.
+
+| Codex config name | Allowed values |
+| -- | -- |
+| `model_reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `model_reasoning_summary` | `auto`, `concise`, `detailed`, `none` |
+
+For example, `{"codexConfig":{"model_reasoning_effort":"low","model_reasoning_summary":"concise"}}`.
+Codex applies these as JSON-formatted `-c name=value` arguments on every call and
+sends the saved effort in `turn/start`; absent effort remains `null`. Claude ignores
+this key. Unsupported effort for a particular model fails at the provider.
+Saving rejects non-object, empty, or invalid known values. Unknown names are
+preserved on save but removed on use, with dotted per-name results. On use,
+invalid known values are removed individually; the whole key is removed if no
+valid name remains. The overall key is applied when a valid name remains,
+otherwise unsupported with `invalid_value` (invalid known values or empty/non-object)
+or `unknown_setting` (unknown names only). Each valid name is applied; each other
+name is unsupported with its corresponding reason. Defaults do not change.
+
+Save `codexConfig` only when no project on that backend pins an older image through
+`.ai-implement/image.yml` or `AI_IMPLEMENT_RUNNER_IMAGE`, and `get_deploy_posture`
+shows the runner channel commit includes [AII-2405](https://linear.app/eudoxus/issue/AII-2405).
+For `local-docker`, rebuild the local runner image with `npm run dev:local` first.
+Orchestrator deployment and runner channel movement have no ordering guarantee
+(see [Runner images](runner-images.md)); a runner without AII-2405 refuses an unknown key.
+
+
 `ModelSettings/<backend>` stores a separate map for each of `fly-machines`,
 `github-actions`, and `local-docker`, keyed by exact model id:
 `Record<string, Record<string, unknown>>`, whose known keys are `body`,
-`contextTokens` and `env` (below). An entry may also carry a key this version does
+`contextTokens`, `env`, and `codexConfig` (above). An entry may also carry a key this version does
 not know, stored so a later version can apply it.
 Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
 `moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
@@ -698,7 +725,8 @@ envelope. Exclusive saves preserve every other model entry. Old state under
 storage and returns a clean copy plus one result per entry key. The allowed entry
 keys are the exported `MODEL_SETTING_KEYS` constant in that module: `body` (object
 of request parameters, both harnesses), `contextTokens` (integer, Claude), and
-`env` (object of `CLAUDE_CODE_*` names to strings, Claude). A new tuning value is
+`env` (object of `CLAUDE_CODE_*` names to strings, Claude), and
+`codexConfig` (allowlisted reasoning configuration, Codex). A new tuning value is
 a new key there, not a new tool. Maps, entries, and bodies must be plain objects;
 serialized UTF-8 JSON must be at most 8192 bytes, measured on the input map before
 any key is dropped. Model ids must be nonempty, at most 200 characters, unpadded,

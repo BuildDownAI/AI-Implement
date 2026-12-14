@@ -166,10 +166,11 @@ class FakeServer {
   }
 }
 
-function drive(server: FakeServer, redact: (s: string) => string = (s) => s, modelProvider?: string, resumeThreadId?: string, driver = createCodexPlanningDriver()): Promise<CodexTransportResult> {
+function drive(server: FakeServer, redact: (s: string) => string = (s) => s, modelProvider?: string, resumeThreadId?: string, driver = createCodexPlanningDriver(), codexConfig?: import("../model-settings.js").CodexConfig): Promise<CodexTransportResult> {
   return driver.run({
     io: { stdin: server.stdin, stdout: server.stdout, halt: server.halt.signal },
     prompt: "plan it",
+    codexConfig,
     model: "gpt-synthetic",
     ...(modelProvider ? { modelProvider } : {}),
     ...(resumeThreadId ? { resumeThreadId } : {}),
@@ -1699,4 +1700,24 @@ describe.skipIf(!pinnedCodex && !pinnedRequired)("pinned codex accepts the chatg
     const r = await startup(["exec", "--skip-git-repo-check", "--sandbox", "read-only", ...chatgptPlanProviderArgs(), "say ok"]);
     expect(r.stderr).not.toMatch(CONFIG_REJECTION);
   }, 15_000);
+});
+
+describe("saved Codex effort", () => {
+  for (const resume of [undefined, "th1"]) {
+    for (const effort of [undefined, "low"] as const) {
+      it(`sends effort ${effort ?? "null"} with resume=${resume}`, async () => {
+        const server = new FakeServer((m, s) => {
+          if (m.method === "thread/resume") s.send({ id: m.id, result: { thread: { id: "th1" } } });
+          else if (handshake(m, s)) return;
+          else if (m.method === "turn/start") { ack(m, s); completeTurn(s); }
+        });
+        const out = await drive(server, undefined, undefined, resume, createCodexPlanningDriver(),
+          effort ? { model_reasoning_effort: effort } : undefined);
+        expect(out.result.exitCode).toBe(0);
+        expect(server.received.find(m => m.method === "turn/start")!.params).toMatchObject({
+          collaborationMode: { settings: { reasoning_effort: effort ?? null } },
+        });
+      });
+    }
+  }
 });

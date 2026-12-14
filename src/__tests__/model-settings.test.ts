@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { CreationSettingResult } from "../creation-settings.js";
 import {
   checkModelSettings,
+  CODEX_CONFIG_VALUES,
   MODEL_SETTING_KEYS,
   MODEL_SETTINGS_MAX_BYTES,
   unsupportedModelSettingPairs,
@@ -14,6 +15,7 @@ const MODES = ["save", "use"] as const;
 describe("MODEL_SETTING_KEYS", () => {
   it("publishes each allowed key with its value type, harness and a description", () => {
     expect(MODEL_SETTING_KEYS.map((key) => [key.name, key.valueType, key.harness])).toEqual([
+      ["codexConfig", "object", "codex"],
       ["body", "object", "both"],
       ["contextTokens", "integer", "claude"],
       ["env", "string-map", "claude"],
@@ -218,4 +220,45 @@ describe("checkModelSettings", () => {
     const omitted = () => checkModelSettings({});
     expect(omitted).toBeTypeOf("function");
   });
+});
+
+describe("codexConfig", () => {
+  const applied = { status: "applied" };
+  const unsupported = (reason: string) => ({ status: "unsupported", reason });
+  for (const mode of MODES) {
+    it.each([null, [], "low", 123, {}])(`rejects non-object/empty %j (${mode})`, (codexConfig) => {
+      const out = checkModelSettings({ model: { codexConfig } }, mode);
+      expect(out).toEqual(mode === "save" ? { ok: false, error: expect.stringContaining("codexConfig") }
+        : { ok: true, value: { model: {} }, results: { model: { codexConfig: unsupported("invalid_value") } } });
+    });
+    it.each([
+      [{ model_reasoning_effort: "low", model_reasoning_summary: "concise" }, { model_reasoning_effort: "low", model_reasoning_summary: "concise" }, false],
+      [{ future: "anything" }, {}, false],
+      [{ model_reasoning_effort: "low", future: "anything" }, { model_reasoning_effort: "low" }, false],
+      [{ model_reasoning_effort: "bogus" }, {}, true],
+      [{ model_reasoning_effort: 123, model_reasoning_summary: "concise", future: true }, { model_reasoning_summary: "concise" }, true],
+      [{ model_reasoning_summary: "bogus" }, {}, true],
+    ])(`checks nested names and overall results %j (${mode})`, (codexConfig, clean, invalid) => {
+      const out = checkModelSettings({ model: { codexConfig } }, mode);
+      if (mode === "save" && invalid) {
+        expect(out).toEqual({ ok: false, error: expect.stringContaining("codexConfig") });
+        return;
+      }
+      const results: Record<string, unknown> = {};
+      for (const name of Object.keys(codexConfig)) {
+        results[`codexConfig.${name}`] = Object.hasOwn(clean, name) ? applied
+          : unsupported(name === "future" ? "unknown_setting" : "invalid_value");
+      }
+      results.codexConfig = Object.keys(clean).length ? applied : unsupported(invalid ? "invalid_value" : "unknown_setting");
+      expect(out).toEqual({ ok: true, value: { model: mode === "save" ? { codexConfig } : Object.keys(clean).length ? { codexConfig: clean } : {} }, results: { model: results } });
+    });
+    for (const [name, values] of Object.entries(CODEX_CONFIG_VALUES)) {
+      it.each(values)(`accepts ${name}=%s (${mode})`, (value) => {
+        expect(checkModelSettings({ model: { codexConfig: { [name]: value } } }, mode)).toMatchObject({
+          ok: true, value: { model: { codexConfig: { [name]: value } } },
+          results: { model: { codexConfig: applied, [`codexConfig.${name}`]: applied } },
+        });
+      });
+    }
+  }
 });
