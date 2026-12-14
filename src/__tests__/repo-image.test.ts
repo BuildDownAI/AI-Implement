@@ -508,6 +508,295 @@ describe("resolveChannelCommit", () => {
   });
 });
 
+// ── resolveChannelCommit: OCI image index ────────────────────────────────────
+
+describe("resolveChannelCommit on an image index", () => {
+  const IMAGE_BASE = "ghcr.io/builddownai/ai-implement-runner";
+  const CHANNEL_TAG = "next";
+
+  const ATTESTATION_MANIFEST =
+    "GET /v2/builddownai/ai-implement-runner/manifests/sha256:attestationdigest";
+  const UNKNOWN_MANIFEST =
+    "GET /v2/builddownai/ai-implement-runner/manifests/sha256:unknowndigest";
+  const UNKNOWN_CONFIG_BLOB =
+    "GET /v2/builddownai/ai-implement-runner/blobs/sha256:unknownconfig";
+  const LINUX_MANIFEST =
+    "GET /v2/builddownai/ai-implement-runner/manifests/sha256:linuxdigest";
+  const LINUX_CONFIG_BLOB =
+    "GET /v2/builddownai/ai-implement-runner/blobs/sha256:linuxconfig";
+  const PROVENANCE_BLOB =
+    "GET /v2/builddownai/ai-implement-runner/blobs/sha256:provenanceblob";
+  const SBOM_BLOB_PATH = "/v2/builddownai/ai-implement-runner/blobs/sha256:sbomblob";
+
+  const PROVENANCE_SHA = "da3e7e3f35ef3a8c7755fe82f2f28b8abc245c03";
+  const LINUX_SHA = "0123456789abcdef0123456789abcdef01234567";
+  const UNKNOWN_SHA = "ffffffffffffffffffffffffffffffffffffffff";
+
+  const ALL_MANIFEST_TYPES = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+  ];
+
+  const ATTESTATION_ENTRY = {
+    digest: "sha256:attestationdigest",
+    platform: { os: "unknown", architecture: "unknown" },
+    annotations: { "vnd.docker.reference.type": "attestation-manifest" },
+  };
+  // An `unknown/unknown` entry that is not the attestation, ahead of the Linux image:
+  // the fallback must skip it rather than read its config.
+  const UNKNOWN_ENTRY = {
+    digest: "sha256:unknowndigest",
+    platform: { os: "unknown", architecture: "unknown" },
+  };
+  const LINUX_ENTRY = {
+    digest: "sha256:linuxdigest",
+    platform: { os: "linux", architecture: "amd64" },
+  };
+
+  const SBOM_LAYER = {
+    digest: "sha256:sbomblob",
+    mediaType: "application/vnd.in-toto+json",
+    annotations: { "in-toto.io/predicate-type": "https://spdx.dev/Document" },
+  };
+  const PROVENANCE_LAYER = {
+    digest: "sha256:provenanceblob",
+    mediaType: "application/vnd.in-toto+json",
+    annotations: { "in-toto.io/predicate-type": "https://slsa.dev/provenance/v1" },
+  };
+
+  function provenanceStatement(revision: unknown) {
+    return {
+      predicateType: "https://slsa.dev/provenance/v1",
+      predicate: { runDetails: { metadata: { buildkit_metadata: { vcs: { revision } } } } },
+    };
+  }
+
+  /** The channel tag answers an OCI image index; the attestation manifest names an SBOM layer, then a provenance layer. */
+  function indexRegistry(
+    opts: {
+      entries?: unknown[];
+      attestation?: Reply;
+      provenance?: Reply;
+      linuxLabels?: Record<string, unknown>;
+      extra?: Routes;
+    } = {},
+  ): FakeFetch {
+    return fakeFetch({
+      [MANIFEST]: { json: { manifests: opts.entries ?? [ATTESTATION_ENTRY, UNKNOWN_ENTRY, LINUX_ENTRY] } },
+      [ATTESTATION_MANIFEST]: opts.attestation ?? { json: { layers: [SBOM_LAYER, PROVENANCE_LAYER] } },
+      [PROVENANCE_BLOB]: opts.provenance ?? { json: provenanceStatement(PROVENANCE_SHA) },
+      [UNKNOWN_MANIFEST]: { json: { config: { digest: "sha256:unknownconfig" } } },
+      [UNKNOWN_CONFIG_BLOB]: {
+        json: { config: { Labels: { "org.opencontainers.image.revision": UNKNOWN_SHA } } },
+      },
+      [LINUX_MANIFEST]: { json: { config: { digest: "sha256:linuxconfig" } } },
+      [LINUX_CONFIG_BLOB]: {
+        json: {
+          config: {
+            Labels: opts.linuxLabels ?? { "org.opencontainers.image.revision": LINUX_SHA },
+          },
+        },
+      },
+      ...opts.extra,
+    });
+  }
+
+  function challengingIndexRegistry(): FakeFetch {
+    return indexRegistry({
+      extra: {
+        [MANIFEST]: ({ headers }) =>
+          headers.has("authorization")
+            ? { json: { manifests: [ATTESTATION_ENTRY, UNKNOWN_ENTRY, LINUX_ENTRY] } }
+            : { status: 401, json: {}, headers: { "www-authenticate": AUTH_CHALLENGE } },
+        "GET /token": { json: { token: "test-token" } },
+      },
+    });
+  }
+
+  it("returns the SLSA provenance revision from the attestation, skipping the SBOM in-toto layer", async () => {
+    const ghcr = indexRegistry();
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBe(PROVENANCE_SHA);
+    // The SBOM layer is in-toto too, so selection is by the SLSA predicate annotation.
+    expect(ghcr.calls.map((c) => c.path)).not.toContain(SBOM_BLOB_PATH);
+  });
+
+  it("accepts all four manifest media types on the index and attestation reads", async () => {
+    const ghcr = indexRegistry();
+    await resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch);
+    const manifestReads = ghcr.calls.filter(
+      (c) => c.path === "/v2/builddownai/ai-implement-runner/manifests/next"
+        || c.path === "/v2/builddownai/ai-implement-runner/manifests/sha256:attestationdigest",
+    );
+    expect(manifestReads).toHaveLength(2);
+    for (const call of manifestReads) {
+      const accept = call.headers.get("accept") ?? "";
+      for (const type of ALL_MANIFEST_TYPES) expect(accept).toContain(type);
+    }
+  });
+
+  it.each([
+    [
+      "no attestation entry",
+      () => indexRegistry({ entries: [UNKNOWN_ENTRY, LINUX_ENTRY] }),
+    ],
+    [
+      "an attestation entry with no digest",
+      () => indexRegistry({ entries: [{ ...ATTESTATION_ENTRY, digest: undefined }, UNKNOWN_ENTRY, LINUX_ENTRY] }),
+    ],
+    [
+      "no provenance layer (SBOM only)",
+      () => indexRegistry({ attestation: { json: { layers: [SBOM_LAYER] } } }),
+    ],
+    [
+      "an attestation manifest HTTP error",
+      () => indexRegistry({ extra: { [ATTESTATION_MANIFEST]: { status: 500, json: {} } } }),
+    ],
+    [
+      "an attestation manifest fetch that throws",
+      () => indexRegistry({
+        extra: {
+          [ATTESTATION_MANIFEST]: () => {
+            throw new Error("ECONNRESET");
+          },
+        },
+      }),
+    ],
+    [
+      "an attestation manifest with malformed JSON",
+      () => indexRegistry({ extra: { [ATTESTATION_MANIFEST]: { text: "{ not json" } } }),
+    ],
+    [
+      "a provenance blob HTTP error",
+      () => indexRegistry({ extra: { [PROVENANCE_BLOB]: { status: 500, json: {} } } }),
+    ],
+    [
+      "a provenance blob with malformed JSON",
+      () => indexRegistry({ extra: { [PROVENANCE_BLOB]: { text: "{ not json" } } }),
+    ],
+    [
+      "a revision that is not 40 hex characters",
+      () => indexRegistry({ provenance: { json: provenanceStatement("abc123") } }),
+    ],
+    [
+      "a 40-character revision that is not hex",
+      () => indexRegistry({ provenance: { json: provenanceStatement("z".repeat(40)) } }),
+    ],
+    [
+      // `$` alone would match before the final newline; the length check rejects it.
+      "a 40-hex revision followed by a newline",
+      () => indexRegistry({ provenance: { json: provenanceStatement(`${PROVENANCE_SHA}\n`) } }),
+    ],
+    [
+      "a missing revision",
+      () => indexRegistry({ provenance: { json: provenanceStatement(undefined) } }),
+    ],
+  ] as const)("falls back to the linux image labels with %s", async (_name, make) => {
+    const ghcr = make();
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBe(LINUX_SHA);
+    // The `unknown/unknown` entry ahead of Linux is never read.
+    expect(ghcr.calls.map((c) => c.path)).not.toContain(
+      "/v2/builddownai/ai-implement-runner/manifests/sha256:unknowndigest",
+    );
+  });
+
+  it("returns null when the fallback linux image has no commit labels", async () => {
+    const ghcr = indexRegistry({ entries: [UNKNOWN_ENTRY, LINUX_ENTRY], linuxLabels: {} });
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBeNull();
+  });
+
+  it("returns null when the index manifest itself fails", async () => {
+    const ghcr = indexRegistry({ extra: { [MANIFEST]: { status: 500, json: {} } } });
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBeNull();
+  });
+
+  it("returns null when the index JSON is malformed", async () => {
+    const ghcr = indexRegistry({ extra: { [MANIFEST]: { text: "{ not json" } } });
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBeNull();
+  });
+
+  it("returns null when the linux manifest read fails", async () => {
+    const ghcr = indexRegistry({
+      entries: [UNKNOWN_ENTRY, LINUX_ENTRY],
+      extra: { [LINUX_MANIFEST]: { status: 500, json: {} } },
+    });
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBeNull();
+  });
+
+  it("returns null when the fallback config blob JSON is malformed", async () => {
+    const ghcr = indexRegistry({
+      entries: [UNKNOWN_ENTRY, LINUX_ENTRY],
+      extra: { [LINUX_CONFIG_BLOB]: { text: "{ not json" } },
+    });
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBeNull();
+  });
+
+  it("gets one token and reuses it for the attestation and provenance reads", async () => {
+    const ghcr = challengingIndexRegistry();
+    await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch)).resolves.toBe(PROVENANCE_SHA);
+
+    expect(ghcr.calls.filter((c) => c.path === "/token")).toHaveLength(1);
+    const authed = ghcr.calls.filter((c) => c.headers.has("authorization"));
+    expect(authed.map((c) => c.path)).toEqual([
+      "/v2/builddownai/ai-implement-runner/manifests/next",
+      ATTESTATION_MANIFEST.slice("GET ".length),
+      PROVENANCE_BLOB.slice("GET ".length),
+    ]);
+    for (const call of authed) expect(call.headers.get("authorization")).toBe("Bearer test-token");
+  });
+
+  it("passes one abort signal to every index read", async () => {
+    const ghcr = challengingIndexRegistry();
+    await resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch);
+    const signals = ghcr.calls.map((c) => c.signal);
+    expect(signals.every((s) => s instanceof AbortSignal)).toBe(true);
+    expect(new Set(signals).size).toBe(1);
+  });
+
+  it("schedules one timeout budget for the whole index read", async () => {
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    try {
+      const ghcr = indexRegistry();
+      await expect(resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch, 7_777)).resolves.toBe(PROVENANCE_SHA);
+      expect(schedule.mock.calls.filter(([, ms]) => ms === 7_777)).toHaveLength(1);
+    } finally {
+      schedule.mockRestore();
+    }
+  });
+
+  it("returns null when the provenance read hangs past the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghcr = indexRegistry({ extra: { [PROVENANCE_BLOB]: hangUntilAborted } });
+      const resultPromise = resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch, 5_000);
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expect(resultPromise).resolves.toBeNull();
+      // The exhausted budget aborts the label fallback too.
+      expect(ghcr.calls.map((c) => c.path)).not.toContain(
+        "/v2/builddownai/ai-implement-runner/manifests/sha256:linuxdigest",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns null when the fallback linux read hangs past the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const ghcr = indexRegistry({
+        entries: [UNKNOWN_ENTRY, LINUX_ENTRY],
+        extra: { [LINUX_MANIFEST]: hangUntilAborted },
+      });
+      const resultPromise = resolveChannelCommit(IMAGE_BASE, CHANNEL_TAG, ghcr.fetch, 5_000);
+      await vi.advanceTimersByTimeAsync(5_001);
+      await expect(resultPromise).resolves.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("isRunnerImageAllowed", () => {
   it("trusts the built-in prefixes and the lowercased owner", () => {
     expect(isRunnerImageAllowed("ghcr.io/builddownai/r:1", "acme", [])).toBe(true);
