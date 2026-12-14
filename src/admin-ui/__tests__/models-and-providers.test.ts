@@ -8,6 +8,15 @@ describe("models-and-providers page", () => {
       expect(modelsAndProvidersHtml).toContain(`id="${id}"`);
     }
   });
+  it("points review turn cap guidance to model settings", () => {
+    const dom = new JSDOM(modelsAndProvidersHtml);
+    const hint = dom.window.document.querySelector("#mp-stage-card .text-tertiary")!.textContent;
+    expect(hint).toContain("review model’s turnLimits.review in the Model settings card above (default 30)");
+    expect(hint).toContain("Max Turns per project remains an override");
+    expect(hint).not.toContain("Retry Policy");
+    expect(hint).not.toContain("Settings page");
+    dom.window.close();
+  });
   it("registers the 'models' route and exposes loadModelsAndProviders", () => {
     expect(modelsAndProvidersScript).toContain("window.registerPage('models'");
     expect(modelsAndProvidersScript).toContain("window.loadModelsAndProviders = loadModelsAndProviders");
