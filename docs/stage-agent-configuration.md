@@ -215,6 +215,26 @@ with `CLAUDE_CODE_`, must not occur in `MODEL_CREDENTIAL_KEYS` or `MODEL_SESSION
 because the runner owns them. The selected model’s env applies on every Claude stage
 and provider; runner-set values win. Codex ignores `env`. Defaults contain no env
 or effort setting. Deploy both the orchestrator and runner image before saving env.
+Do the same before the first save of any new key: a runner image without the change
+still refuses an unknown key, and the orchestrator deploy and the runner channel
+move have no order
+([runner-images.md](runner-images.md)). Before the first save of a new key, check
+two things: `get_deploy_posture` shows the runner channel commit includes this
+change, and no project on that backend pins an older image (`.ai-implement/image.yml`
+or `AI_IMPLEMENT_RUNNER_IMAGE`, [runner-images.md](runner-images.md)). The map is
+shared by every project on a backend.
+
+An unknown key in an entry is stored and ignored until a version that knows it is
+deployed. A new tuning value is a new key of the model entry, added to the
+allowed-keys constant (`MODEL_SETTING_KEYS` in `src/model-settings.ts`), not a new
+tool. On save, the entry being written is checked strictly, so a bad value for a
+known key is still an error; the rest of the map is checked only for shape and
+size. At launch and in the runner, a key this version cannot apply is dropped with
+a warning naming `model:key (reason)` and never a value, so the launch and the run
+continue. A structural fault or an over-size map still fails closed. Before
+reverting to a version without this change, remove every unknown key from each
+runner's map with `set_model_settings`; the older code refuses one at launch and
+in the runner.
 
 It never logs the settings or a request body. The rules are fail-closed: a call
 does not go out when a saved `body` cannot be applied.
@@ -280,8 +300,9 @@ Each backend has a separate map shared by every project that launches on that
 backend. The exclusive save updates only the named model: an object replaces its
 entry, and `entry: null` removes it (an absent key is a no-op). Other entries are
 preserved, including entries saved since the caller's last read. A first save
-starts from the three built-in default entries. The full resulting map is
-validated before storage; an invalid entry leaves stored state unchanged.
+starts from the three built-in default entries. The saved entry is checked in save
+mode; the rest of the map only for shape and size, so a version-skew key or value
+never blocks a later save. An invalid saved entry leaves stored state unchanged.
 Old state under `ModelSettings/orchestrator` is neither read nor copied.
 See [ModelSettings](restate.md#modelsettings) for validation and error details.
 

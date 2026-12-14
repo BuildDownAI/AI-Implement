@@ -1,5 +1,5 @@
 import type { ModelPriceRates } from "./model-price-estimate.js";
-import { checkModelSettings, type ModelSettings } from "./model-settings.js";
+import { checkModelSettings, unsupportedModelSettingPairs, type ModelSettings } from "./model-settings.js";
 import type { ReferenceRepo } from "./reference-repos.js";
 import { DEFAULT_RETRY_POLICY, type RetryPolicy } from "./pipeline/retry-backoff.js";
 import type { RepoMapping, ReviewerSelection } from "./config.js";
@@ -780,9 +780,14 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   const fallbacks = copyModelFallbacks(cfg.modelFallbacks);
   if (fallbacks) out.modelFallbacks = fallbacks;
   if (cfg.modelSettings !== undefined) {
-    // Fail closed: a run must never start with settings the runner cannot read.
-    const checked = checkModelSettings(cfg.modelSettings);
+    // Only structural faults fail closed; a key this runner cannot apply is dropped with a warning.
+    const checked = checkModelSettings(cfg.modelSettings, "use");
     if (!checked.ok) throw new Error(`invalid run_config.modelSettings: ${checked.error}`);
+    const unsupported = unsupportedModelSettingPairs(checked.results);
+    if (unsupported.length > 0) {
+      // Names only: a setting value never reaches a log line.
+      console.warn(`[run-config] Ignoring unsupported model settings keys: ${unsupported.join(", ")}`);
+    }
     out.modelSettings = checked.value;
   }
   const accounts = copyAccountFallbacks(cfg.accountFallbacks);

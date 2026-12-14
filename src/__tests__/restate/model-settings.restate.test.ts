@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_MODEL_SETTINGS } from "../../model-settings.js";
 import { modelSettings, readModelSettings } from "../../restate/model-settings.js";
 import { orchestratorTools } from "../../restate/tools.js";
-import { VARIANTS, callObject, callService, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+import { VARIANTS, callObject, callService, setObjectState, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
 
 const caller = restate.service({
   name: "ModelSettingsPrivateCaller",
@@ -81,5 +81,28 @@ describe("ModelSettings", () => {
     }
     await expect(get("unknown")).rejects.toThrow(/400/);
     await expect(set("unknown", { model: "test", entry: {} })).rejects.toThrow(/400/);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("stores an unknown key and returns it from a later get (%s)", async label => {
+    const baseUrl = envs.get(label)!.baseUrl();
+    const get = (backend: string) => callObject<Record<string, unknown>>(baseUrl, "ModelSettings", backend, "get", undefined);
+    const set = (backend: string, value: unknown) => callService(baseUrl, "ModelSettingsPrivateCaller", "set", { backend, value });
+    const before = await get("fly-machines");
+    const entry = { contextTokens: 123, futureTuning: { enabled: true } };
+    expect(await set("fly-machines", { model: "future-model", entry })).toEqual({ ...before, "future-model": entry });
+    expect(await get("fly-machines")).toEqual({ ...before, "future-model": entry });
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("saves one model while another stored entry holds a bad value for a known key (%s)", async label => {
+    const env = envs.get(label)!;
+    const baseUrl = env.baseUrl();
+    const get = (backend: string) => callObject(baseUrl, "ModelSettings", backend, "get", undefined);
+    const set = (backend: string, value: unknown) => callService(baseUrl, "ModelSettingsPrivateCaller", "set", { backend, value });
+    // A version that did not know `contextTokens` stored this entry, so its value was never checked.
+    const seeded = { "stale/model": { contextTokens: "abc", futureTuning: true } };
+    await setObjectState(env.adminAPIBaseUrl(), "ModelSettings", "local-docker", "state", seeded);
+    const entry = { contextTokens: 42 };
+    expect(await set("local-docker", { model: "fresh/model", entry })).toEqual({ ...seeded, "fresh/model": entry });
+    expect(await get("local-docker")).toEqual({ ...seeded, "fresh/model": entry });
   });
 });

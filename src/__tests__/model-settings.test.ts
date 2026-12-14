@@ -1,63 +1,221 @@
 import { MODEL_CREDENTIAL_KEYS, MODEL_SESSION_KEYS } from "../pipeline/process-env.js";
 import { describe, expect, it } from "vitest";
-import { checkModelSettings, MODEL_SETTINGS_MAX_BYTES } from "../model-settings.js";
+import type { CreationSettingResult } from "../creation-settings.js";
+import {
+  checkModelSettings,
+  MODEL_SETTING_KEYS,
+  MODEL_SETTINGS_MAX_BYTES,
+  unsupportedModelSettingPairs,
+} from "../model-settings.js";
 
 const example = { "moonshotai/kimi-k3.1-pro": { body: { provider: { only: ["relace/fp4"], sort: "price", allow_fallbacks: false } }, contextTokens: 1000000 } };
+const MODES = ["save", "use"] as const;
+
+describe("MODEL_SETTING_KEYS", () => {
+  it("publishes each allowed key with its value type, harness and a description", () => {
+    expect(MODEL_SETTING_KEYS.map((key) => [key.name, key.valueType, key.harness])).toEqual([
+      ["body", "object", "both"],
+      ["contextTokens", "integer", "claude"],
+      ["env", "string-map", "claude"],
+    ]);
+    for (const key of MODEL_SETTING_KEYS) expect(key.description.length).toBeGreaterThan(0);
+  });
+});
+
 describe("checkModelSettings", () => {
-  it("accepts the provider example, empty map, integer endpoints and 200-character ids", () => {
-    for (const value of [example, {}, { model: { contextTokens: 1 } }, { ["x".repeat(200)]: { contextTokens: 10000000 } }]) {
-      expect(checkModelSettings(value)).toEqual({ ok: true, value });
+  it.each(MODES)("accepts the provider example, empty map, integer endpoints and 200-character ids (%s)", (mode) => {
+    const checked = checkModelSettings(example, mode);
+    expect(checked).toEqual({
+      ok: true,
+      value: example,
+      results: { "moonshotai/kimi-k3.1-pro": { body: { status: "applied" }, contextTokens: { status: "applied" } } },
+    });
+    expect(checkModelSettings({}, mode)).toEqual({ ok: true, value: {}, results: {} });
+    expect(checkModelSettings({ model: { contextTokens: 1 } }, mode)).toEqual({
+      ok: true, value: { model: { contextTokens: 1 } }, results: { model: { contextTokens: { status: "applied" } } },
+    });
+    expect(checkModelSettings({ ["x".repeat(200)]: { contextTokens: 10000000 } }, mode)).toEqual({
+      ok: true,
+      value: { ["x".repeat(200)]: { contextTokens: 10000000 } },
+      results: { ["x".repeat(200)]: { contextTokens: { status: "applied" } } },
+    });
+  });
+
+  it.each(MODES)("applies every known key with a good value (%s)", (mode) => {
+    const value = { model: { body: { temperature: 0.2 }, contextTokens: 1000, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } } };
+    expect(checkModelSettings(value, mode)).toEqual({
+      ok: true,
+      value,
+      results: { model: {
+        body: { status: "applied" },
+        contextTokens: { status: "applied" },
+        env: { status: "applied" },
+      } },
+    });
+  });
+
+  it("keeps an unknown key on save and drops it on use", () => {
+    const value = { model: { contextTokens: 10, cache: true } };
+    expect(checkModelSettings(value, "save")).toEqual({
+      ok: true,
+      value,
+      results: { model: { contextTokens: { status: "applied" }, cache: { status: "unsupported", reason: "unknown_setting" } } },
+    });
+    expect(checkModelSettings(value, "use")).toEqual({
+      ok: true,
+      value: { model: { contextTokens: 10 } },
+      results: { model: { contextTokens: { status: "applied" }, cache: { status: "unsupported", reason: "unknown_setting" } } },
+    });
+  });
+
+  // A JSON-parsed `__proto__` key is an own key of the entry; its result must be an own property
+  // too, or assigning it to a normal object would set the prototype and hide it from enumeration.
+  it.each(MODES)("reports a JSON-parsed __proto__ key as an unsupported own result (%s)", (mode) => {
+    const value = JSON.parse('{"model":{"__proto__":true,"contextTokens":10}}');
+    const checked = checkModelSettings(value, mode);
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(Object.hasOwn(checked.results.model!, "__proto__")).toBe(true);
+    expect(checked.results.model!["__proto__"]).toEqual({ status: "unsupported", reason: "unknown_setting" });
+    expect(checked.results.model!.contextTokens).toEqual({ status: "applied" });
+    expect(unsupportedModelSettingPairs(checked.results)).toEqual(["model:__proto__ (unknown_setting)"]);
+    if (mode === "save") {
+      expect(Object.hasOwn(checked.value.model!, "__proto__")).toBe(true);
+    } else {
+      expect(Object.hasOwn(checked.value.model!, "__proto__")).toBe(false);
+      expect(checked.value).toEqual({ model: { contextTokens: 10 } });
     }
   });
-  it("accepts and independently copies Claude Code env", () => {
+
+  it("rejects a bad value for a known key on save and drops it on use", () => {
+    for (const contextTokens of [0, 10000001, 1.5, "1", null, NaN, Infinity]) {
+      const value = { model: { contextTokens, body: { temperature: 0.2 } } };
+      const saved = checkModelSettings(value, "save");
+      expect(saved.ok).toBe(false);
+      if (!saved.ok) expect(saved.error).toContain("contextTokens");
+      expect(checkModelSettings(value, "use")).toEqual({
+        ok: true,
+        value: { model: { body: { temperature: 0.2 } } },
+        results: { model: {
+          contextTokens: { status: "unsupported", reason: "invalid_value" },
+          body: { status: "applied" },
+        } },
+      });
+    }
+    for (const body of [null, [], new Date(), JSON.parse('{"__proto__":{}}')]) {
+      expect(checkModelSettings({ model: { body } }, "save").ok).toBe(false);
+      expect(checkModelSettings({ model: { body } }, "use")).toEqual({
+        ok: true,
+        value: { model: {} },
+        results: { model: { body: { status: "unsupported", reason: "invalid_value" } } },
+      });
+    }
+  });
+
+  it("rejects a blocked env name on save and drops the whole env key on use", () => {
+    const env = { CLAUDE_CODE_EFFORT_LEVEL: "SENTINEL-ENV", CLAUDE_CODE_USE_FUTURE_PROVIDER: "1" };
+    const saved = checkModelSettings({ model: { env, contextTokens: 5 } }, "save");
+    expect(saved.ok).toBe(false);
+    if (!saved.ok) expect(saved.error).not.toContain("SENTINEL-ENV");
+    expect(checkModelSettings({ model: { env, contextTokens: 5 } }, "use")).toEqual({
+      ok: true,
+      value: { model: { contextTokens: 5 } },
+      results: { model: {
+        env: { status: "unsupported", reason: "invalid_value" },
+        contextTokens: { status: "applied" },
+      } },
+    });
+    // A non-string value blocks the whole env key too.
+    expect(checkModelSettings({ model: { env: { CLAUDE_CODE_EFFORT_LEVEL: 1 } } }, "save").ok).toBe(false);
+    expect(checkModelSettings({ model: { env: { CLAUDE_CODE_EFFORT_LEVEL: 1 } } }, "use")).toEqual({
+      ok: true,
+      value: { model: {} },
+      results: { model: { env: { status: "unsupported", reason: "invalid_value" } } },
+    });
+  });
+
+  it.each(MODES)("accepts and independently copies Claude Code env (%s)", (mode) => {
     const value = { model: { env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } } };
-    const checked = checkModelSettings(value);
-    expect(checked).toEqual({ ok: true, value });
+    const checked = checkModelSettings(value, mode);
+    expect(checked).toEqual({ ok: true, value, results: { model: { env: { status: "applied" } } } });
     value.model.env.CLAUDE_CODE_EFFORT_LEVEL = "high";
     if (checked.ok) expect(checked.value.model.env).toEqual({ CLAUDE_CODE_EFFORT_LEVEL: "low" });
   });
-  it.each([
-    null, [], "env", new Date(), Object.create({ inherited: "value" }),
-    ...[1, null, undefined, false, {}].map(value => ({ CLAUDE_CODE_EFFORT_LEVEL: value })),
-    ...["EFFORT_LEVEL", ...MODEL_CREDENTIAL_KEYS, ...MODEL_SESSION_KEYS,
-      "CLAUDE_CODE_USE_FUTURE_PROVIDER", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"]
-      .map(name => ({ [name]: "do-not-echo" })),
-  ])("rejects disallowed env %#", env => {
-    const checked = checkModelSettings({ model: { env } });
-    expect(checked.ok).toBe(false);
-    if (!checked.ok) expect(checked.error).not.toContain("do-not-echo");
+
+  it("rejects disallowed env names on save without echoing the value", () => {
+    for (const env of [
+      ...[1, null, undefined, false, {}].map((value) => ({ CLAUDE_CODE_EFFORT_LEVEL: value })),
+      ...["EFFORT_LEVEL", ...MODEL_CREDENTIAL_KEYS, ...MODEL_SESSION_KEYS,
+        "CLAUDE_CODE_USE_FUTURE_PROVIDER", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"]
+        .map((name) => ({ [name]: "do-not-echo" })),
+    ]) {
+      const checked = checkModelSettings({ model: { env } }, "save");
+      expect(checked.ok).toBe(false);
+      if (!checked.ok) expect(checked.error).not.toContain("do-not-echo");
+      // Every env name above is blocked, so use mode drops the whole key rather than failing.
+      expect(checkModelSettings({ model: { env } }, "use")).toEqual({
+        ok: true,
+        value: { model: {} },
+        results: { model: { env: { status: "unsupported", reason: "invalid_value" } } },
+      });
+    }
   });
-  it.each([
+
+  const structural: unknown[] = [
     null, [], "map", new Date(),
     { "": {} }, { ["x".repeat(201)]: {} }, { " padded": {} }, { "padded ": {} },
     JSON.parse('{"__proto__":{}}'), { model: null }, { model: [] }, { model: new Date() },
-    { model: { other: "do-not-echo" } }, { model: { body: null } }, { model: { body: [] } },
-    { model: { body: new Date() } }, JSON.parse('{"model":{"body":{"__proto__":{}}}}'),
-    ...[0, 10000001, 1.5, "1", null, NaN, Infinity].map(contextTokens => ({ model: { contextTokens } })),
-  ])("rejects invalid input %# without echoing parameter values", value => {
-    const result = checkModelSettings(value);
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.error).toContain("entry");
-      if (value && typeof value === "object" && Object.hasOwn(value, "model")) expect(result.error).toContain('"model"');
-      expect(result.error).not.toContain("do-not-echo");
+  ];
+
+  it.each(MODES)("rejects structural faults without echoing parameter values (%s)", (mode) => {
+    for (const value of structural) {
+      const result = checkModelSettings(value, mode);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain("entry");
+        if (value && typeof value === "object" && Object.hasOwn(value, "model")) expect(result.error).toContain('"model"');
+      }
     }
   });
-  it("measures serialized UTF-8 bytes including the exact limit and multibyte overflow", () => {
+
+  it.each(MODES)("measures serialized UTF-8 bytes including the exact limit and multibyte overflow (%s)", (mode) => {
     const overhead = Buffer.byteLength(JSON.stringify({ model: { body: { x: "" } } }));
     const exact = { model: { body: { x: "x".repeat(MODEL_SETTINGS_MAX_BYTES - overhead) } } };
     expect(Buffer.byteLength(JSON.stringify(exact))).toBe(8192);
-    expect(checkModelSettings(exact).ok).toBe(true);
-    expect(checkModelSettings({ model: { body: { x: exact.model.body.x + "x" } } }).ok).toBe(false);
-    expect(checkModelSettings({ model: { body: { x: "é".repeat(4096) } } }).ok).toBe(false);
+    expect(checkModelSettings(exact, mode).ok).toBe(true);
+    expect(checkModelSettings({ model: { body: { x: exact.model.body.x + "x" } } }, mode).ok).toBe(false);
+    expect(checkModelSettings({ model: { body: { x: "é".repeat(4096) } } }, mode).ok).toBe(false);
   });
-  it("returns independent nested copies", () => {
+
+  it.each(MODES)("measures an oversized unknown key before dropping it (%s)", (mode) => {
+    for (const unknownSetting of ["x".repeat(MODEL_SETTINGS_MAX_BYTES), "é".repeat(4096)]) {
+      const checked = checkModelSettings({ model: { unknownSetting } }, mode);
+      expect(checked.ok).toBe(false);
+      if (!checked.ok) expect(checked.error).toContain("8192");
+    }
+  });
+
+  it.each(MODES)("returns independent nested copies (%s)", (mode) => {
     const value = structuredClone(example);
-    const checked = checkModelSettings(value);
+    const checked = checkModelSettings(value, mode);
     expect(checked.ok).toBe(true);
     if (!checked.ok) return;
     expect(checked.value).toEqual(value);
     value["moonshotai/kimi-k3.1-pro"].body.provider.only.push("other");
     expect(checked.value).toEqual(example);
+  });
+
+  it("reports per-key results assignable to CreationSettingResult", () => {
+    const checked = checkModelSettings({ model: { contextTokens: 10, cache: true } }, "save");
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    const perKey: CreationSettingResult = checked.results.model!.cache!;
+    expect(perKey).toEqual({ status: "unsupported", reason: "unknown_setting" });
+  });
+
+  it("requires an explicit mode at compile time", () => {
+    // @ts-expect-error `mode` is required so every call site must choose save or use.
+    const omitted = () => checkModelSettings({});
+    expect(omitted).toBeTypeOf("function");
   });
 });
