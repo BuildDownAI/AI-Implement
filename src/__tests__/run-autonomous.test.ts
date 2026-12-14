@@ -2013,6 +2013,36 @@ describe("runAutonomous", () => {
         expect(body.events.map((e) => e.kind)).toEqual(["activity_stream_empty"]);
         expect(body.finalSequence).toBe(0);
       });
+
+      it("sends unapplied for the model-settings step only and keeps every other step's outputs on the runner", async () => {
+        const at = new Date(NOW).toISOString();
+        const unapplied = [{ model: "m", key: "cache", status: "unsupported", reason: "unknown_setting" }];
+        const fake = fakeFetch({ [ACTIVITY]: activityAccepted("attempt-activity-1") });
+        const sink = new RunnerActivitySink("https://orchestrator.example", "ptok", "attempt-activity-1", fake.fetch);
+
+        sink.recordStep({
+          id: "model-settings", type: "custom", status: "completed", started_at: at, ended_at: at,
+          parent_step_id: null, inputs: {}, outputs: { unapplied, leaked: "SENTINEL-MODEL-SETTINGS" }, logs_url: null,
+        });
+        sink.recordStep({
+          id: "implement", type: "implement", status: "completed", started_at: at, ended_at: at,
+          parent_step_id: null, inputs: {}, outputs: { unapplied, leaked: "SENTINEL-STEP-OUTPUT" }, logs_url: null,
+        });
+        await sink.shutdown();
+
+        const body = JSON.parse(fake.calls[0].body) as {
+          events: Array<{ kind: string; payload: string }>;
+        };
+        const details = new Map(body.events.filter((e) => e.kind === "pipeline_step").map((e) => {
+          const parsed = JSON.parse(e.payload) as { action: string; detail: Record<string, unknown> };
+          return [parsed.action, parsed.detail] as const;
+        }));
+        expect(details.get("model-settings")).toEqual({
+          type: "custom", status: "completed", started_at: at, ended_at: at, parent_step_id: null, unapplied,
+        });
+        expect(Object.keys(details.get("implement")!).sort()).toEqual(["ended_at", "parent_step_id", "started_at", "status", "type"]);
+        expect(fake.calls[0].body).not.toContain("SENTINEL");
+      });
     });
 
     describe("attempt step reporting through the activity stream", () => {
@@ -5281,8 +5311,8 @@ describe("configured (opted-in) autonomous runs", () => {
         inputs: {},
         outputs: {
           unapplied: [
-            { model: "gpt-impl", key: "cache", status: "unsupported", reason: "unknown_setting" },
             { model: "gpt-impl", key: "codexConfig.futureTuning", status: "unsupported", reason: "unknown_setting" },
+            { model: "gpt-impl", key: "cache", status: "unsupported", reason: "unknown_setting" },
             { model: "claude-review", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
           ],
         },
@@ -5291,6 +5321,32 @@ describe("configured (opted-in) autonomous runs", () => {
       expect(JSON.stringify(reported[0])).not.toContain("SENTINEL");
       expect(warn).toHaveBeenCalled();
       for (const [line] of warn.mock.calls) expect(String(line)).not.toContain("SENTINEL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("decodes the envelope once, so the unsupported-keys warning appears once per run", async () => {
+    stubConfiguredEnvWithModelSettings({ "gpt-impl": { futureTuning: "SENTINEL-WARN" } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { reporter, steps } = recordingReporter();
+      const c = capture();
+      const result = await runAutonomous({
+        workspaceDir, ...c, reporter,
+        configured: { modelAuthClient: fakeClient(), now: () => NOW },
+      });
+      expect(result.exitCode).toBe(0);
+      const lines = warn.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain("SENTINEL-WARN");
+      const reported = steps.filter((step) => step.id === "model-settings");
+      expect(reported).toHaveLength(1);
+      expect(reported[0].outputs).toEqual({
+        unapplied: [{ model: "gpt-impl", key: "futureTuning", status: "unsupported", reason: "unknown_setting" }],
+      });
     } finally {
       warn.mockRestore();
     }

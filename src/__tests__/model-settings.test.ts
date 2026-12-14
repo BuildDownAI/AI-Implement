@@ -304,3 +304,47 @@ describe("turnLimits", () => {
     });
   }
 });
+
+describe("dotted top-level keys", () => {
+  // Dotted names are reserved for nested results, so a literal top-level key of that shape is
+  // refused on save. On use it is an unknown key, and it must win over the nested result it shares
+  // a name with whatever the entry's key order.
+  const collisions = [
+    {
+      nested: { codexConfig: { model_reasoning_effort: "low" } },
+      literal: { "codexConfig.model_reasoning_effort": "high" },
+      cleaned: { codexConfig: { model_reasoning_effort: "low" } },
+      key: "codexConfig.model_reasoning_effort",
+      parent: "codexConfig",
+    },
+    {
+      nested: { turnLimits: { planning: 20 } },
+      literal: { "turnLimits.planning": 99 },
+      cleaned: { turnLimits: { planning: 20 } },
+      key: "turnLimits.planning",
+      parent: "turnLimits",
+    },
+  ];
+
+  it.each(collisions)("refuses a top-level $key key on save", ({ literal, key }) => {
+    for (const entry of [literal, { ...literal, codexConfig: { model_reasoning_effort: "low" }, turnLimits: { planning: 20 } }]) {
+      const out = checkModelSettings({ model: entry }, "save");
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.error).toContain("dot");
+    }
+    expect(key).toContain(".");
+  });
+
+  it.each(collisions)("reports $key unsupported in both key orders on use and keeps the nested value", ({ nested, literal, cleaned, key, parent }) => {
+    for (const entry of [{ ...literal, ...nested }, { ...nested, ...literal }]) {
+      expect(checkModelSettings({ model: entry }, "use")).toEqual({
+        ok: true,
+        value: { model: cleaned },
+        results: { model: {
+          [key]: { status: "unsupported", reason: "unknown_setting" },
+          [parent]: { status: "applied" },
+        } },
+      });
+    }
+  });
+});

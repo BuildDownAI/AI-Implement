@@ -3144,4 +3144,11 @@ describe("trusted per-call Codex configuration", () => {
     expect(run.mock.calls[0][0].codexConfig).toEqual({});
     expect(log[0].args.join(" ")).not.toContain("model_reasoning_");
   });
+
+  it("logs no applied-codexConfig line when no name applies", async () => {
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { executor } = make([{ dieOn: ["SIGTERM"] }]);
+    await executor.invoke({ ...base, agentStage: "implementation", codexConfig: { future: "secret" } as never });
+    expect(logged.mock.calls.map((call) => call.join(" ")).filter((line) => line.includes("applied codexConfig"))).toEqual([]);
+  });
 });
