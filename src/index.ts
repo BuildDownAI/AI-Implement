@@ -48,6 +48,7 @@ import { breakerSetupChecks, surfaceDispatchFailure } from "./dispatch-failure.j
 import { providerConfigFromEnv, ProviderRegistry } from "./providers/index.js";
 import { dispatchLocalGapfill } from "./local-gapfill.js";
 import { getIssueEnrichment, getLatestDispatchForPr, getLatestPrUrlForIssue, getLatestTeamKeyForIssue, hasPlanningRowNewerThanLatestPr } from "./log.js";
+import { listOpenLinksForIssue, type TrackerKind } from "./pr-links.js";
 import type { TicketingProvider, FeatureNodeRollUp } from "./providers/types.js";
 import type { TicketIssue } from "./providers/types.js";
 import { logSkipReasons, rememberCandidates, mappingForProvider, fetchProviderSnapshots, trackerReadChecks, resolveInFlightSiblings, selectIssuesToDispatch, selectFileOverlapDeferrals, getOrFetchPlanningContexts } from "./poll-selection.js";
@@ -423,18 +424,35 @@ function parseGitHubPrUrl(url: string): { owner: string; repo: string; prNumber:
  * the issue's newest recorded PR and, when it is still open, routes the issue to a
  * review-fix run instead. Never called for planning dispatches.
  * Returns true when the caller must skip dispatching an implementation this tick.
+ *
+ * The job row's PR URL is read first. A run that times out after its push never sends the
+ * result callback that writes that column, so when it is absent the newest open stored link
+ * with the `implementation` role supplies the PR — the branch sweep links it before the
+ * restarted issue is considered. A `roll-up` link belongs to the parent's feature branch and
+ * must never route a child to a review-fix run.
  */
 export async function guardOpenPrBeforeImplementationDispatch(
   ghToken: string,
   issue: DispatchableIssue,
+  trackerKind: TrackerKind,
 ): Promise<boolean> {
+  let target: { owner: string; repo: string; prNumber: number } | null = null;
+
   const prUrl = getLatestPrUrlForIssue(issue.id);
-  if (!prUrl) return false;
+  if (prUrl) {
+    target = parseGitHubPrUrl(prUrl);
+    if (!target) return false;
+  } else {
+    // listOpenLinksForIssue orders by ascending id, so the last implementation match is newest.
+    const links = listOpenLinksForIssue(trackerKind, issue.id).filter((link) => link.role === "implementation");
+    const link = links[links.length - 1];
+    if (!link) return false;
+    const [owner, repo] = link.repository.split("/");
+    if (!owner || !repo) return false;
+    target = { owner, repo, prNumber: link.number };
+  }
 
-  const parsed = parseGitHubPrUrl(prUrl);
-  if (!parsed) return false;
-
-  const prState = await getPullRequestState(ghToken, parsed.owner, parsed.repo, parsed.prNumber);
+  const prState = await getPullRequestState(ghToken, target.owner, target.repo, target.prNumber);
   if (prState === null) {
     console.log(`[poll] ${issue.identifier}: PR state unavailable; retrying next poll`);
     return true;
@@ -442,28 +460,28 @@ export async function guardOpenPrBeforeImplementationDispatch(
 
   if (prState.merged) {
     if (hasPlanningRowNewerThanLatestPr(issue.id)) {
-      console.log(`[poll] ${issue.identifier}: PR #${parsed.prNumber} is merged but a newer planning run exists; dispatching a fresh implementation`);
+      console.log(`[poll] ${issue.identifier}: PR #${target.prNumber} is merged but a newer planning run exists; dispatching a fresh implementation`);
       return false;
     }
-    console.log(`[poll] ${issue.identifier}: PR #${parsed.prNumber} is merged; skipping dispatch, reconciliation will complete the issue`);
+    console.log(`[poll] ${issue.identifier}: PR #${target.prNumber} is merged; skipping dispatch, reconciliation will complete the issue`);
     return true;
   }
 
   if (prState.state === "open") {
-    const previousDispatch = getLatestDispatchForPr(parsed.owner, parsed.repo, parsed.prNumber);
+    const previousDispatch = getLatestDispatchForPr(target.owner, target.repo, target.prNumber);
     acceptReviewFixWebhookEvent({
       // A poll retry sees the same source dispatch. A new fix run gets a new log id,
       // so an open PR can legitimately be queued again after that run.
-      eventId: `internal:open_pr:${issue.id}:${parsed.prNumber}:${previousDispatch?.id ?? "initial"}`,
+      eventId: `internal:open_pr:${issue.id}:${target.prNumber}:${previousDispatch?.id ?? "initial"}`,
       issueId: issue.id,
       issueIdentifier: issue.identifier,
-      repo: `${parsed.owner}/${parsed.repo}`,
-      prNumber: parsed.prNumber,
+      repo: `${target.owner}/${target.repo}`,
+      prNumber: target.prNumber,
       reason: "open_pr",
       actor: null,
     });
     markDispatched(issue.id, issue.scopeKey, issue.identifier, issue.title);
-    console.log(`[poll] ${issue.identifier} has open PR #${parsed.prNumber}; routed to a review-fix run`);
+    console.log(`[poll] ${issue.identifier} has open PR #${target.prNumber}; routed to a review-fix run`);
     return true;
   }
 
@@ -917,7 +935,7 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
           // AII-752: an issue with an already-open PR is never re-implemented — route it
           // to a review-fix run instead. Checked before any of the dispatch prep below so
           // a redirected issue doesn't also validate/resolve a base branch it won't use.
-          if (await guardOpenPrBeforeImplementationDispatch(baseGhToken, issue)) {
+          if (await guardOpenPrBeforeImplementationDispatch(baseGhToken, issue, mapping.ticketingConfig.kind)) {
             continue;
           }
 
