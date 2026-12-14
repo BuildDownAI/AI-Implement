@@ -1,4 +1,5 @@
 import { modelSettings } from "../../restate/model-settings.js";
+import { MODEL_SETTING_KEYS } from "../../model-settings.js";
 import { initAccessEntriesTable } from "../../access-entries.js";
 import { kgSearchSidecarFixture, recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
@@ -268,29 +269,49 @@ describe("orchestratorTools (Restate)", () => {
     const invoke = (name: string, args: Record<string, unknown>) =>
       callService<ToolResponse>(env.baseUrl(), "orchestratorTools", name, { caller: SYSTEM, args });
     const save = (entry: unknown) => invoke("set_model_settings", { backend, model, entry });
+    // The read helper keeps selecting content[0]: the map must stay the first item.
     const read = async () => JSON.parse((await invoke("get_model_settings", { backend })).content[0].text);
+    const beforeAnswer = await invoke("get_model_settings", { backend });
+    expect(beforeAnswer.content).toHaveLength(2);
+    expect(JSON.parse(beforeAnswer.content[1].text)).toEqual({ allowedKeys: MODEL_SETTING_KEYS });
     const before = await read();
     try {
       const objectAnswer = await save({ contextTokens: 1000000 });
+      expect(objectAnswer.content).toHaveLength(2);
+      expect(JSON.parse(objectAnswer.content[1].text)).toEqual({ results: { contextTokens: { status: "applied" } } });
       expect(await read()).toEqual({ ...before, [model]: { contextTokens: 1000000 } });
       const textAnswer = await save('{"contextTokens":1000000}');
       expect(textAnswer).toEqual(objectAnswer);
+      const unknownAnswer = await save({ contextTokens: 1000000, aii2410Unknown: true });
+      expect(unknownAnswer.content).toHaveLength(2);
+      expect(JSON.parse(unknownAnswer.content[0].text)).toEqual({ ...before, [model]: { contextTokens: 1000000, aii2410Unknown: true } });
+      expect(JSON.parse(unknownAnswer.content[1].text)).toEqual({
+        results: {
+          contextTokens: { status: "applied" },
+          aii2410Unknown: { status: "unsupported", reason: "unknown_setting" },
+        },
+      });
       const saved = await read();
-      expect(saved).toEqual({ ...before, [model]: { contextTokens: 1000000 } });
+      expect(saved).toEqual({ ...before, [model]: { contextTokens: 1000000, aii2410Unknown: true } });
       for (const entry of ["{", "[]", "1", '"text"']) {
         const answer = await save(entry);
+        expect(answer.content).toHaveLength(1);
         expect(JSON.parse(answer.content[0].text)).toEqual({ status: 400, body: { error: expect.stringMatching(/JSON.*object or null/) } });
         expect(await read()).toEqual(saved);
       }
       const invalidObject = await save({ contextTokens: 0 });
+      expect(invalidObject.content).toHaveLength(1);
       expect(JSON.parse(invalidObject.content[0].text)).toEqual({ status: 400, body: { error: expect.any(String) } });
       expect(await save('{"contextTokens":0}')).toEqual(invalidObject);
       expect(await read()).toEqual(saved);
       const removed = await save("null");
+      expect(removed.content).toHaveLength(1);
       expect(JSON.parse(removed.content[0].text)).toEqual(before);
       expect(await read()).toEqual(before);
       await save({ contextTokens: 1000000 });
-      expect(await save(null)).toEqual(removed);
+      const removedObject = await save(null);
+      expect(removedObject.content).toHaveLength(1);
+      expect(removedObject).toEqual(removed);
       expect(await read()).toEqual(before);
     } finally {
       await save(null);

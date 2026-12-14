@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as restate from "@restatedev/restate-sdk";
 import { z } from "zod";
+import { MODEL_SETTING_KEYS } from "../model-settings.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   tool,
@@ -3666,22 +3667,64 @@ describe("model settings tools", () => {
     const objectClient = vi.fn().mockReturnValue({ get, set });
     const ctx = { ...fakeContext("get_model_settings"), objectClient } as unknown as restate.Context;
     const result = await getModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines" } });
-    expect(result).toEqual({ content: [{ type: "text", text: JSON.stringify(settings, null, 2) }] });
+    expect(result.content).toHaveLength(2);
+    expect(result.content[0]).toEqual({ type: "text", text: JSON.stringify(settings, null, 2) });
+    expect(JSON.parse(result.content[1].text)).toEqual({ allowedKeys: MODEL_SETTING_KEYS });
+    expect(JSON.parse(result.content[1].text).allowedKeys).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "body", description: expect.any(String), valueType: "object", harness: "both" }),
+      expect.objectContaining({ name: "contextTokens", description: expect.any(String), valueType: "integer", harness: "claude" }),
+      expect.objectContaining({ name: "env", description: expect.any(String), valueType: "string-map", harness: "claude" }),
+    ]));
     expect(objectClient).toHaveBeenCalledWith(expect.objectContaining({ name: "ModelSettings" }), "fly-machines");
     expect((await setModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines", model: "model", entry: settings.model } })).isError).toBe(true);
     expect(set).not.toHaveBeenCalled();
-    expect(await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } })).toEqual(result);
+    const saved = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } });
+    expect(saved.content).toHaveLength(2);
+    expect(saved.content[0]).toEqual(result.content[0]);
+    expect(JSON.parse(saved.content[1].text)).toEqual({ results: { contextTokens: { status: "applied" } } });
     expect(set).toHaveBeenCalledWith({ model: "model", entry: settings.model });
     set.mockRejectedValue(new restate.TerminalError('Invalid entry "model".', { errorCode: 400 }));
     const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } });
+    expect(bad.content).toHaveLength(1);
     expect(JSON.parse(bad.content[0].text)).toEqual({ status: 400, body: { error: 'Invalid entry "model".' } });
+  });
+  it("reports one result per key of a save, including a JSON-text entry", async () => {
+    const { setModelSettingsTool } = await import("../restate/tools.js");
+    const entry = { contextTokens: 123, aii2410Unknown: true };
+    const stored = { model: entry };
+    const set = vi.fn().mockResolvedValue(stored);
+    const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
+    for (const input of [entry, JSON.stringify(entry)]) {
+      const result = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: input } });
+      expect(result.content).toHaveLength(2);
+      expect(JSON.parse(result.content[0].text)).toEqual(stored);
+      expect(JSON.parse(result.content[1].text)).toEqual({
+        results: {
+          contextTokens: { status: "applied" },
+          aii2410Unknown: { status: "unsupported", reason: "unknown_setting" },
+        },
+      });
+    }
+    expect(set).toHaveBeenCalledWith({ model: "model", entry });
   });
   it.each(['{"contextTokens":1000000}', "null"])("normalizes JSON text %s before saving", async (entry) => {
     const { setModelSettingsTool } = await import("../restate/tools.js");
     const set = vi.fn().mockResolvedValue({});
     const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
-    await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
+    const result = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
     expect(set).toHaveBeenCalledWith({ model: "test-json", entry: JSON.parse(entry) });
+    // A removal answers with the map alone; a save adds the per-key results.
+    expect(result.content).toHaveLength(JSON.parse(entry) === null ? 1 : 2);
+  });
+  it("answers a removal and a refused save with one text item", async () => {
+    const { setModelSettingsTool } = await import("../restate/tools.js");
+    const before = { model: { contextTokens: 123 } };
+    const set = vi.fn().mockResolvedValue(before);
+    const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
+    const removed = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: null } });
+    expect(removed.content).toHaveLength(1);
+    expect(removed.content[0]).toEqual({ type: "text", text: JSON.stringify(before, null, 2) });
+    expect(set).toHaveBeenCalledWith({ model: "model", entry: null });
   });
 
   it.each(["{", "[]", "1", '"text"'])("refuses bad JSON entry %s without saving", async (entry) => {
@@ -3689,6 +3732,7 @@ describe("model settings tools", () => {
     const set = vi.fn();
     const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
     const result = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
+    expect(result.content).toHaveLength(1);
     expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: expect.stringMatching(/JSON.*object or null/) } });
     expect(set).not.toHaveBeenCalled();
   });

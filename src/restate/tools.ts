@@ -68,6 +68,7 @@ import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
+import { MODEL_SETTING_KEYS, checkModelSettings } from "../model-settings.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -1705,13 +1706,16 @@ export const setRunProfileTool = tool(
 
 export const getModelSettingsTool = tool(
   {
-    description: "Read a runner backend’s model settings map, or its default before the first save.",
+    description: "Read a runner backend’s model settings map, or its default before the first save. Returns two text items: the map as JSON, then {\"allowedKeys\": [...]} naming every key an entry may carry, each with its description, valueType and harness.",
     input: z.object({ backend: modelSettingsBackendSchema }).strict(),
     role: "user",
     operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => ({
-    content: [{ type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, input.args.backend).get(), null, 2) }],
+    content: [
+      { type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, input.args.backend).get(), null, 2) },
+      { type: "text", text: JSON.stringify({ allowedKeys: MODEL_SETTING_KEYS }, null, 2) },
+    ],
   }),
 );
 
@@ -1719,7 +1723,7 @@ const modelSettingsEntrySchema = z.record(z.string(), z.unknown()).nullable();
 
 export const setModelSettingsTool = tool(
   {
-    description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map.",
+    description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map. A save also returns a second text item, {\"results\": {<key>: {status, reason?}}}, with one result per key of the saved entry; a removal returns only the map.",
     input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
     role: "admin",
     operation: "write",
@@ -1741,12 +1745,25 @@ export const setModelSettingsTool = tool(
       }
       entry = checked.data;
     }
+    let saved: unknown;
     try {
-      return reply(await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry }));
+      saved = await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry });
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
       throw err;
     }
+    const mapReply = reply(saved);
+    if (entry === null) return mapReply;
+    // The set succeeded, so this repeats the object's own check: a result per key of the saved
+    // entry, unknown keys reported rather than dropped.
+    const checkedEntry = checkModelSettings({ [input.args.model]: entry }, "save");
+    if (!checkedEntry.ok) return mapReply;
+    return {
+      content: [
+        ...mapReply.content,
+        { type: "text", text: JSON.stringify({ results: checkedEntry.results[input.args.model] }, null, 2) },
+      ],
+    };
   },
 );
 
