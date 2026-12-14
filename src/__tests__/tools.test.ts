@@ -3676,6 +3676,23 @@ describe("model settings tools", () => {
     const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } });
     expect(JSON.parse(bad.content[0].text)).toEqual({ status: 400, body: { error: 'Invalid entry "model".' } });
   });
+  it.each(['{"contextTokens":1000000}', "null"])("normalizes JSON text %s before saving", async (entry) => {
+    const { setModelSettingsTool } = await import("../restate/tools.js");
+    const set = vi.fn().mockResolvedValue({});
+    const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
+    await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
+    expect(set).toHaveBeenCalledWith({ model: "test-json", entry: JSON.parse(entry) });
+  });
+
+  it.each(["{", "[]", "1", '"text"'])("refuses bad JSON entry %s without saving", async (entry) => {
+    const { setModelSettingsTool } = await import("../restate/tools.js");
+    const set = vi.fn();
+    const ctx = { ...fakeContext("set_model_settings"), objectClient: vi.fn().mockReturnValue({ set }) } as unknown as restate.Context;
+    const result = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "test-json", entry } });
+    expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: expect.stringMatching(/JSON.*object or null/) } });
+    expect(set).not.toHaveBeenCalled();
+  });
+
   it("declares read/write roles and retry behavior", () => {
     const source = readFileSync("src/restate/tools.ts", "utf8");
     const read = source.split("export const getModelSettingsTool = tool(")[1].split("\n  async (")[0];
@@ -3683,6 +3700,7 @@ describe("model settings tools", () => {
     expect(read).toContain('role: "user"');
     expect(read).toContain('operation: "read"');
     expect(read).not.toContain("retryPolicy");
+    expect(write).toContain("JSON text");
     expect(write).toContain('role: "admin"');
     expect(write).toContain('operation: "write"');
     expect(write).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
