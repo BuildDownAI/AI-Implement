@@ -9,6 +9,9 @@ import {
   type ConfiguredRunOptions,
 } from "../run-autonomous.js";
 import { collectedInvocations, resetJobAccounting } from "../pipeline/job-accounting.js";
+import { reviewStep } from "../pipeline/steps/review.js";
+import { NoopStepReporter } from "../pipeline/reporter.js";
+import { makeContext } from "./helpers/builders.js";
 import { AgentStageError } from "../pipeline/stage-executor.js";
 import type { LLMExecutor } from "../pipeline/types.js";
 import { EXPECTED, NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
@@ -855,6 +858,7 @@ describe("prepareConfiguredRun", () => {
       AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
         v: 1,
         issue: { id: "i1", identifier: "AII-1", title: "t", description: "d" },
+        modelSettings: { "claude-review": { turnLimits: { review: 20 } }, "claude-review-fallback": { turnLimits: { review: 90 } } },
         agentConfig: snap,
         credentials: { version: 1, modelAuthGrant: makeGrant(snap) },
         ...(configured ? { modelFallbacks: { review: "claude-review-fallback" } } : {}),
@@ -877,7 +881,7 @@ describe("prepareConfiguredRun", () => {
       },
     });
     const ex = run.createExecutor({ workspaceDir: "/tmp/ws-x", legacy });
-    const params = { prompt: "p", model: "caller", agentStage: "review" as const };
+    const params = { prompt: "You have a maximum of 20 turns for this review.", maxTurns: run.turnLimit("review"), model: "caller", agentStage: "review" as const };
     const failed = await ex.invoke(params);
     expect(failed.attribution?.model).toBe("claude-review");
     expect(failed.failure?.code).toBe("PROVIDER_OVERLOADED");
@@ -887,6 +891,9 @@ describe("prepareConfiguredRun", () => {
     const next = await ex.invoke(params);
     const expectedModel = configured ? "claude-review-fallback" : "claude-review";
     expect(vi.mocked(legacy.invoke).mock.calls.map(([call]) => call.model)).toEqual(["claude-review", expectedModel]);
+    expect(vi.mocked(legacy.invoke).mock.calls.map(([call]) => ({ maxTurns: call.maxTurns, prompt: call.prompt }))).toEqual([
+      { maxTurns: 20, prompt: params.prompt }, { maxTurns: 20, prompt: params.prompt },
+    ]);
     expect(next.attribution).toMatchObject({ model: expectedModel, profileId: "p-rev", agent: "claude", provider: "anthropic" });
     await run.finish("completed");
   });
@@ -948,6 +955,47 @@ describe("prepareConfiguredRun", () => {
       await ex.invoke({ prompt: "p", model: "caller", agentStage: "review" });
       return seen[0];
     };
+
+    it("resolves each Claude stage's limit from its own model, with fix using implementation", async () => {
+      const s = structuredClone(snap);
+      s.stages.implementation = { ...s.stages.implementation, agent: "claude", provider: "anthropic" };
+      s.profiles.implementation = { ...s.profiles.implementation, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" };
+      const modelSettings = {
+        [s.stages.planning.model]: { turnLimits: { planning: 40, fix: 99 } },
+        [s.stages.implementation.model]: { turnLimits: { implementation: 70, fix: 30 } },
+        [s.stages.review.model]: { turnLimits: { review: 20, implementation: 99 } },
+      };
+      const run = (await prepare(envelopeWith(s, modelSettings), { modelAuthClient: fakeClient() }, s))!;
+      expect(["planning", "implementation", "review", "fix"].map(stage => run.turnLimit(stage as "planning" | "implementation" | "review" | "fix"))).toEqual([40, 70, 20, 30]);
+    });
+
+    it("ignores missing and inherited model settings and every Codex stage", async () => {
+      for (const stage of ["planning", "implementation", "review"] as const) {
+        const s = structuredClone(snap);
+        const model = s.stages[stage].model;
+        const entry = { turnLimits: { planning: 40, implementation: 70, review: 20, fix: 30 } };
+        for (const modelSettings of [{}, Object.create({ [model]: entry })]) {
+          const run = (await prepare(envelopeWith(s), { modelAuthClient: fakeClient(), modelSettings }, s))!;
+          expect(run.turnLimit(stage)).toBeUndefined();
+        }
+        s.stages[stage] = { ...s.stages[stage], agent: "codex", provider: "openai" };
+        s.profiles[stage] = { ...s.profiles[stage], agent: "codex", provider: "openai", authMode: "openai-api-key" };
+        const run = (await prepare(envelopeWith(s), { modelAuthClient: fakeClient(), modelSettings: { [model]: entry } }, s))!;
+        expect(run.turnLimit(stage)).toBeUndefined();
+        const codex = makeExecutor();
+        const executable = (await prepare(envelopeWith(s), { modelAuthClient: fakeClient(), modelSettings: { [model]: entry }, createCodex: () => codex }, s))!;
+        const executor = executable.createExecutor({ workspaceDir: "/tmp/ws-x", legacy: makeExecutor() });
+        await executor.invoke({ prompt: "p", model, agentStage: stage, maxTurns: 50 });
+        expect(vi.mocked(codex.invoke).mock.calls[0][0].maxTurns).toBeUndefined();
+        if (stage === "review") {
+          const ctx = makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY } }, executor);
+          await reviewStep.run(ctx, {}, new NoopStepReporter()).catch(() => undefined);
+          expect(vi.mocked(codex.invoke).mock.calls[1][0]).toMatchObject({ prompt: expect.stringContaining("maximum of 30 turns") });
+          expect(vi.mocked(codex.invoke).mock.calls[1][0].maxTurns).toBeUndefined();
+        }
+        if (stage === "implementation") expect(run.turnLimit("fix")).toBeUndefined();
+      }
+    });
 
     it("applies the envelope's map to the stage executor, replacing the defaults", async () => {
       const s = withReviewModel(KIMI);

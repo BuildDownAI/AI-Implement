@@ -19,6 +19,8 @@ import { decideCleanExitOutcome } from "../monitor-status.js";
 import { DEFAULT_PIPELINE } from "../pipeline/default-pipeline.js";
 import { PipelineRunner } from "../pipeline/runner.js";
 import { loadPipelineDefinition } from "../pipeline/pipeline-loader.js";
+import { reviewStep } from "../pipeline/steps/review.js";
+import { implementStep } from "../pipeline/steps/implement.js";
 import { verifyStep } from "../pipeline/steps/verify.js";
 import { runHookScript } from "../pipeline/steps/hooks.js";
 import { setupStep } from "../pipeline/steps/setup.js";
@@ -5354,6 +5356,47 @@ describe("configured (opted-in) autonomous runs", () => {
     });
     return { seen, pipeline, runner };
   }
+
+  it.each([
+    { project: undefined, saved: 70, expected: 70 },
+    { project: 200, saved: 70, expected: 200 },
+    { project: undefined, saved: undefined, expected: 50 },
+  ])("resolves implementation turns $expected with project $project and model $saved", async ({ project, saved, expected }) => {
+    const s = structuredClone(snap);
+    s.stages.implementation = { ...s.stages.implementation, agent: "claude", provider: "anthropic" };
+    s.profiles.implementation = { ...s.profiles.implementation, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" };
+    const env = envelopeEnv(s, makeGrant(s));
+    const cfg = JSON.parse(Buffer.from(env.AI_IMPLEMENT_RUN_CONFIG!, "base64").toString());
+    delete cfg.maxTurns;
+    if (project !== undefined) cfg.maxTurns = project;
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", Buffer.from(JSON.stringify(cfg)).toString("base64"));
+    const executor = makeExecutor();
+    const c = makeSingleStepPipeline("capture", { run: async (ctx) => {
+      await implementStep.run(ctx, { workspaceDir, prompt: "Implement", maxTurns: ctx.data.maxTurns ?? 50 }, new NoopStepReporter());
+      expect(ctx.data.fixMaxTurns).toBe(saved === undefined ? undefined : 30);
+      return {};
+    } });
+    await runAutonomous({ workspaceDir, ...c, reporter: new NoopStepReporter(), llmExecutor: executor,
+      configured: { modelAuthClient: fakeClient(), now: () => NOW,
+        modelSettings: saved === undefined ? {} : { [s.stages.implementation.model]: { turnLimits: { implementation: saved, fix: 30 } } } },
+    });
+    expect(executor.invoke).toHaveBeenCalledWith(expect.objectContaining({ maxTurns: expected }), expect.anything());
+  });
+
+  it("uses the review model limit in the real in-loop prompt, cap and failure record", async () => {
+    stubConfiguredEnvWithModelSettings({ [snap.stages.review.model]: { turnLimits: { review: 20 } } });
+    const executor = makeExecutor({ telemetry: { outcome: "max_turns", numTurns: 20, durationMs: 1, costUsd: null, tokensIn: 1, tokensOut: 1 } });
+    const c = makeSingleStepPipeline("capture", { run: async (ctx) => {
+      expect(ctx.data.retryPolicy?.reviewMaxTurns).toBe(20);
+      await expect(reviewStep.run(ctx, {}, new NoopStepReporter())).rejects.toMatchObject({ failure: { reviewMaxTurns: 20 } });
+      return {};
+    } });
+    await runAutonomous({ workspaceDir, ...c, reporter: new NoopStepReporter(), llmExecutor: executor,
+      configured: { modelAuthClient: fakeClient(), now: () => NOW },
+    });
+    expect(executor.invoke).toHaveBeenCalledWith(expect.objectContaining({ maxTurns: 20, prompt: expect.stringContaining("maximum of 20 turns") }), expect.anything());
+  });
 
   it("managed and local runs receive the same resolved stage settings, overriding every legacy model source", async () => {
     writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nmodel: workflow-model\n---\nDo it.\n");

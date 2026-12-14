@@ -233,7 +233,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         agentStage: "planning",
         stage: "plan",
         callKind: "plan",
-        ...(selection.agent === "claude" ? { maxTurns: 50 } : {}),
+        ...(selection.agent === "claude" ? { maxTurns: configured.turnLimit("planning") ?? 50 } : {}),
       });
     } catch (err) {
       const attribution = (err as { attribution?: InvocationAttributionV1 } | null)?.attribution;

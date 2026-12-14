@@ -68,6 +68,8 @@ export interface PipelineContextData {
   provider?: string;
   /** Autonomous runner: cap on Claude turns per implement pass (from env). */
   maxTurns?: number;
+  /** Configured implementation model turn limit for post-review fixes. */
+  fixMaxTurns?: number;
   /** Autonomous runner: cap on implement/review iterations (from env). */
   maxIterations?: number;
   /** Autonomous runner: optional branch-name prefix (from AI_IMPLEMENT_BRANCH_PREFIX). */
