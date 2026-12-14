@@ -19,6 +19,8 @@ import { decideCleanExitOutcome } from "../monitor-status.js";
 import { DEFAULT_PIPELINE } from "../pipeline/default-pipeline.js";
 import { PipelineRunner } from "../pipeline/runner.js";
 import { loadPipelineDefinition } from "../pipeline/pipeline-loader.js";
+import { reviewStep } from "../pipeline/steps/review.js";
+import { implementStep } from "../pipeline/steps/implement.js";
 import { verifyStep } from "../pipeline/steps/verify.js";
 import { runHookScript } from "../pipeline/steps/hooks.js";
 import { setupStep } from "../pipeline/steps/setup.js";
@@ -2010,6 +2012,36 @@ describe("runAutonomous", () => {
         expect(body.producerId).toBe("never-touched");
         expect(body.events.map((e) => e.kind)).toEqual(["activity_stream_empty"]);
         expect(body.finalSequence).toBe(0);
+      });
+
+      it("sends unapplied for the model-settings step only and keeps every other step's outputs on the runner", async () => {
+        const at = new Date(NOW).toISOString();
+        const unapplied = [{ model: "m", key: "cache", status: "unsupported", reason: "unknown_setting" }];
+        const fake = fakeFetch({ [ACTIVITY]: activityAccepted("attempt-activity-1") });
+        const sink = new RunnerActivitySink("https://orchestrator.example", "ptok", "attempt-activity-1", fake.fetch);
+
+        sink.recordStep({
+          id: "model-settings", type: "custom", status: "completed", started_at: at, ended_at: at,
+          parent_step_id: null, inputs: {}, outputs: { unapplied, leaked: "SENTINEL-MODEL-SETTINGS" }, logs_url: null,
+        });
+        sink.recordStep({
+          id: "implement", type: "implement", status: "completed", started_at: at, ended_at: at,
+          parent_step_id: null, inputs: {}, outputs: { unapplied, leaked: "SENTINEL-STEP-OUTPUT" }, logs_url: null,
+        });
+        await sink.shutdown();
+
+        const body = JSON.parse(fake.calls[0].body) as {
+          events: Array<{ kind: string; payload: string }>;
+        };
+        const details = new Map(body.events.filter((e) => e.kind === "pipeline_step").map((e) => {
+          const parsed = JSON.parse(e.payload) as { action: string; detail: Record<string, unknown> };
+          return [parsed.action, parsed.detail] as const;
+        }));
+        expect(details.get("model-settings")).toEqual({
+          type: "custom", status: "completed", started_at: at, ended_at: at, parent_step_id: null, unapplied,
+        });
+        expect(Object.keys(details.get("implement")!).sort()).toEqual(["ended_at", "parent_step_id", "started_at", "status", "type"]);
+        expect(fake.calls[0].body).not.toContain("SENTINEL");
       });
     });
 
@@ -5279,8 +5311,8 @@ describe("configured (opted-in) autonomous runs", () => {
         inputs: {},
         outputs: {
           unapplied: [
-            { model: "gpt-impl", key: "cache", status: "unsupported", reason: "unknown_setting" },
             { model: "gpt-impl", key: "codexConfig.futureTuning", status: "unsupported", reason: "unknown_setting" },
+            { model: "gpt-impl", key: "cache", status: "unsupported", reason: "unknown_setting" },
             { model: "claude-review", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
           ],
         },
@@ -5289,6 +5321,32 @@ describe("configured (opted-in) autonomous runs", () => {
       expect(JSON.stringify(reported[0])).not.toContain("SENTINEL");
       expect(warn).toHaveBeenCalled();
       for (const [line] of warn.mock.calls) expect(String(line)).not.toContain("SENTINEL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("decodes the envelope once, so the unsupported-keys warning appears once per run", async () => {
+    stubConfiguredEnvWithModelSettings({ "gpt-impl": { futureTuning: "SENTINEL-WARN" } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { reporter, steps } = recordingReporter();
+      const c = capture();
+      const result = await runAutonomous({
+        workspaceDir, ...c, reporter,
+        configured: { modelAuthClient: fakeClient(), now: () => NOW },
+      });
+      expect(result.exitCode).toBe(0);
+      const lines = warn.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain("SENTINEL-WARN");
+      const reported = steps.filter((step) => step.id === "model-settings");
+      expect(reported).toHaveLength(1);
+      expect(reported[0].outputs).toEqual({
+        unapplied: [{ model: "gpt-impl", key: "futureTuning", status: "unsupported", reason: "unknown_setting" }],
+      });
     } finally {
       warn.mockRestore();
     }
@@ -5354,6 +5412,47 @@ describe("configured (opted-in) autonomous runs", () => {
     });
     return { seen, pipeline, runner };
   }
+
+  it.each([
+    { project: undefined, saved: 70, expected: 70 },
+    { project: 200, saved: 70, expected: 200 },
+    { project: undefined, saved: undefined, expected: 50 },
+  ])("resolves implementation turns $expected with project $project and model $saved", async ({ project, saved, expected }) => {
+    const s = structuredClone(snap);
+    s.stages.implementation = { ...s.stages.implementation, agent: "claude", provider: "anthropic" };
+    s.profiles.implementation = { ...s.profiles.implementation, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" };
+    const env = envelopeEnv(s, makeGrant(s));
+    const cfg = JSON.parse(Buffer.from(env.AI_IMPLEMENT_RUN_CONFIG!, "base64").toString());
+    delete cfg.maxTurns;
+    if (project !== undefined) cfg.maxTurns = project;
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", Buffer.from(JSON.stringify(cfg)).toString("base64"));
+    const executor = makeExecutor();
+    const c = makeSingleStepPipeline("capture", { run: async (ctx) => {
+      await implementStep.run(ctx, { workspaceDir, prompt: "Implement", maxTurns: ctx.data.maxTurns ?? 50 }, new NoopStepReporter());
+      expect(ctx.data.fixMaxTurns).toBe(saved === undefined ? undefined : 30);
+      return {};
+    } });
+    await runAutonomous({ workspaceDir, ...c, reporter: new NoopStepReporter(), llmExecutor: executor,
+      configured: { modelAuthClient: fakeClient(), now: () => NOW,
+        modelSettings: saved === undefined ? {} : { [s.stages.implementation.model]: { turnLimits: { implementation: saved, fix: 30 } } } },
+    });
+    expect(executor.invoke).toHaveBeenCalledWith(expect.objectContaining({ maxTurns: expected }), expect.anything());
+  });
+
+  it("uses the review model limit in the real in-loop prompt, cap and failure record", async () => {
+    stubConfiguredEnvWithModelSettings({ [snap.stages.review.model]: { turnLimits: { review: 20 } } });
+    const executor = makeExecutor({ telemetry: { outcome: "max_turns", numTurns: 20, durationMs: 1, costUsd: null, tokensIn: 1, tokensOut: 1 } });
+    const c = makeSingleStepPipeline("capture", { run: async (ctx) => {
+      expect(ctx.data.retryPolicy?.reviewMaxTurns).toBe(20);
+      await expect(reviewStep.run(ctx, {}, new NoopStepReporter())).rejects.toMatchObject({ failure: { reviewMaxTurns: 20 } });
+      return {};
+    } });
+    await runAutonomous({ workspaceDir, ...c, reporter: new NoopStepReporter(), llmExecutor: executor,
+      configured: { modelAuthClient: fakeClient(), now: () => NOW },
+    });
+    expect(executor.invoke).toHaveBeenCalledWith(expect.objectContaining({ maxTurns: 20, prompt: expect.stringContaining("maximum of 20 turns") }), expect.anything());
+  });
 
   it("managed and local runs receive the same resolved stage settings, overriding every legacy model source", async () => {
     writeFileSync(join(workspaceDir, "WORKFLOW.md"), "---\nmodel: workflow-model\n---\nDo it.\n");

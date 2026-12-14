@@ -205,12 +205,14 @@ set_model_settings({ "backend": "github-actions", "model": "gpt-6.1-sol", "entry
 get_model_settings({ "backend": "github-actions" })
 ```
 
-The save's second text item reports one result per key of the entry; the read
-returns the map in its first text item and the allowed keys in its second. The
-same two calls on another backend change only that backend's map.
+The save's second text item reports one result per key of the entry and one
+dotted result `<key>.<name>` for each nested `codexConfig` or `turnLimits` name;
+a top-level key that contains a dot is refused. The read returns the map in its
+first text item and the allowed keys in its second. The same two calls on
+another backend change only that backend's map.
 
 An entry's key is one tuning value. Today the allowed keys are `body`,
-`contextTokens`, `env` and `codexConfig`; `get_model_settings` returns them as
+`contextTokens`, `env`, `turnLimits` and `codexConfig`; `get_model_settings` returns them as
 `allowedKeys`, and `set_model_settings` names each saved key as applied or
 unsupported. A later tuning value adds one key to the allowed-keys constant
 (`MODEL_SETTING_KEYS` in `src/model-settings.ts`) and to the runner code that
@@ -228,6 +230,19 @@ carries the selected backend’s map to the runner, and the runner
 applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
 own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
 warning.
+
+`turnLimits` is a nonempty plain object for Claude Code only, saved through
+`set_model_settings` like the other model settings. Its optional names are
+`planning`, `implementation`, and `fix` (integers from 1 to 200), and `review`
+(an integer from 5 to 200). The runner consumes these limits at run start;
+review uses the review model’s `turnLimits.review`, with a built-in default of 30.
+The Settings page retry policy does not configure the review limit.
+See [Turn limits](#turn-limits) below.
+Like `codexConfig`, save rejects non-object, empty, or invalid known values,
+but preserves unknown names. Use removes unknown or invalid names individually
+and removes the parent when none remain. Results include each dotted name;
+the parent is applied when a valid name remains, otherwise unsupported with
+`invalid_value` for invalid/empty values or `unknown_setting` for unknown names only.
 
 `codexConfig` is a nonempty plain object of Codex config names to values.
 
@@ -709,3 +724,24 @@ network-failure 502, even if a later retry succeeded. A refusal takes precedence
 `upstream.<status>` does not prove that a saved parameter caused the error: 401 and 429
 are also errors. No body, header value, or key is included. Recovery errors retain their
 identity and held profiles. With no saved parameters or proxy problem, no settings part is added.
+
+## Turn limits
+
+The runner resolves limits once at run start from the settings of each stage's
+snapshot model. `turnLimits` can contain `planning`, `implementation`, `review`,
+and `fix`; fix uses the implementation model. Only own model keys are read.
+
+| Stage | Limit precedence |
+| --- | --- |
+| Implementation | Project `maxTurns`, model `turnLimits.implementation`, 50 |
+| In-loop review | Model `turnLimits.review`, built-in default 30; no cap or budget sentence when the context has no `retryPolicy` |
+| Second and roll-up review | Reviewer `maxTurns`, definition `maxTurns`, model `turnLimits.review`, built-in default 30 |
+| Fix | Implementation model `turnLimits.fix`, 45 |
+| Claude planning | Planning model `turnLimits.planning`, 50 |
+
+The review model override is stored in the run's copied
+`retryPolicy.reviewMaxTurns`, so prompts, calls and failure reporting agree.
+A fallback model keeps the original stage's limit. Codex stages ignore saved
+turn limits and receive no turn cap; their existing review budget sentence is
+unchanged. Without saved settings or a configured run, existing limits apply.
+The local full loop keeps `opts.maxTurns ?? 50` and no review policy.

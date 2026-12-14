@@ -156,6 +156,31 @@ describe("getRetryPolicy", () => {
     expect(settings.getRetryPolicy()).toEqual(settings.DEFAULT_RETRY_POLICY);
   });
 
+  it.each([undefined, 30, 4, 201, 40.5, "40", null])("ignores stored reviewMaxTurns %s without warning", (value) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    if (value !== undefined) {
+      dedup.getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+        .run("retry_policy", JSON.stringify({ reviewMaxTurns: value, stageRetries: 0 }));
+    }
+    expect(settings.getRetryPolicy().reviewMaxTurns).toBe(30);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it.each([5, 40, 200])("warns once per process about stored reviewMaxTurns %s", (value) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const save = (reviewMaxTurns: number) => dedup.getDb()
+      .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+      .run("retry_policy", JSON.stringify({ reviewMaxTurns, stageRetries: 0 }));
+    save(value);
+    expect(settings.getRetryPolicy()).toEqual({ ...settings.DEFAULT_RETRY_POLICY, stageRetries: 0 });
+    expect(settings.getRetryPolicy().reviewMaxTurns).toBe(30);
+    save(60);
+    expect(settings.getRetryPolicy().reviewMaxTurns).toBe(30);
+    expect(warn.mock.calls).toEqual([[`[orchestrator-settings] Ignoring stored global reviewMaxTurns ${value}; save turnLimits.review on each model with set_model_settings`]]);
+    warn.mockRestore();
+  });
+
   it("merges a partial stored row over the defaults", () => {
     const db = dedup.getDb();
     db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(
@@ -172,7 +197,7 @@ describe("getRetryPolicy", () => {
       JSON.stringify({ reviewMaxTurns: 60, junk: "x" }),
     );
     const result = settings.getRetryPolicy();
-    expect(result).toEqual({ ...settings.DEFAULT_RETRY_POLICY, reviewMaxTurns: 60 });
+    expect(result).toEqual(settings.DEFAULT_RETRY_POLICY);
     expect(Object.keys(result).sort()).toEqual(
       [
         "backoffInitialMs",
@@ -221,13 +246,14 @@ describe("setRetryPolicy", () => {
     expect(settings.getRetryPolicy()).toEqual(settings.DEFAULT_RETRY_POLICY);
   });
 
-  it("rejects a reviewMaxTurns below the 5-turn floor", () => {
-    expect(() => settings.setRetryPolicy({ reviewMaxTurns: 2 })).toThrow(/reviewMaxTurns/);
-  });
-
-  it("accepts a valid reviewMaxTurns and persists it", () => {
-    settings.setRetryPolicy({ reviewMaxTurns: 60 });
-    expect(settings.getRetryPolicy().reviewMaxTurns).toBe(60);
+  it.each([2, 40, 201, 40.5])("drops legacy reviewMaxTurns %s while saving other fields", (reviewMaxTurns) => {
+    const input = { reviewMaxTurns, stageRetries: 0 };
+    settings.setRetryPolicy(input);
+    expect(input.reviewMaxTurns).toBe(reviewMaxTurns);
+    expect(settings.getRetryPolicy()).toEqual({ ...settings.DEFAULT_RETRY_POLICY, stageRetries: 0 });
+    const row = dedup.getDb().prepare("SELECT value FROM settings WHERE key = ?").get("retry_policy") as { value: string };
+    expect(JSON.parse(row.value)).not.toHaveProperty("reviewMaxTurns");
+    expect(JSON.parse(row.value).stageRetries).toBe(0);
   });
 
   it("rejects backoffMaxMs below backoffInitialMs", () => {
@@ -252,10 +278,10 @@ describe("setRetryPolicy", () => {
   });
 
   it("an absent key means default, even when a prior save set it explicitly", () => {
-    settings.setRetryPolicy({ reviewMaxTurns: 60 });
-    expect(settings.getRetryPolicy().reviewMaxTurns).toBe(60);
+    settings.setRetryPolicy({ stageRetries: 0 });
+    expect(settings.getRetryPolicy().stageRetries).toBe(0);
     settings.setRetryPolicy({});
-    expect(settings.getRetryPolicy().reviewMaxTurns).toBe(30);
+    expect(settings.getRetryPolicy().stageRetries).toBe(settings.DEFAULT_RETRY_POLICY.stageRetries);
   });
 });
 

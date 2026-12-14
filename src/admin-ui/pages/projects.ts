@@ -341,7 +341,7 @@ export const projectsHtml = `
               <input class="input mono" id="md-reviewer-id" placeholder="reviewer id" style="flex:1;min-width:0">
               <button class="btn btn-sm" type="button" onclick="addProjectReviewer()">Add reviewer</button>
             </div>
-            <div class="field-hint">Blank = gap-analysis and code-review both run and gate. Reviewer Max turns blank = inherit the reviewer default or global limit.</div>
+            <div class="field-hint">Blank = gap-analysis and code-review both run and gate. Reviewer Max turns blank = inherit the reviewer default or the review model’s turn limit.</div>
           </div>
           <div class="field">
             <label class="field-label" data-setting="maxJobMinutes">Job Timeout (min)</label>
@@ -700,7 +700,7 @@ export const projectsScript = `
         + '<span class="mono" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + window.escAttr(reviewer.id) + '">' + window.esc(reviewer.id) + '</span>'
         + '<label class="checkbox-row" style="margin:0"><input type="checkbox" aria-label="Runs ' + window.escAttr(reviewer.id) + '" onchange="setProjectReviewerRuns(' + i + ', this.checked)"' + (reviewer.runs ? ' checked' : '') + '> Runs</label>'
         + '<label class="checkbox-row" style="margin:0"><input type="checkbox" aria-label="Gates ' + window.escAttr(reviewer.id) + '" onchange="setProjectReviewerGates(' + i + ', this.checked)"' + (reviewer.gates ? ' checked' : '') + '> Gates</label>'
-        + '<label style="display:grid;gap:2px;margin:0;font-size:11px;color:var(--fg-tertiary)">Max turns<input class="input" type="number" min="1" max="200" step="1" placeholder="inherit" aria-label="Max turns for ' + window.escAttr(reviewer.id) + ', blank inherits reviewer default or global limit" value="' + window.escAttr(reviewer.maxTurns || '') + '" onchange="setProjectReviewerMaxTurns(' + i + ', this.value)" style="height:30px;padding:4px 8px"></label>'
+        + '<label style="display:grid;gap:2px;margin:0;font-size:11px;color:var(--fg-tertiary)">Max turns<input class="input" type="number" min="1" max="200" step="1" placeholder="inherit" aria-label="Max turns for ' + window.escAttr(reviewer.id) + ', blank inherits reviewer default or the review model’s turn limit" value="' + window.escAttr(reviewer.maxTurns || '') + '" onchange="setProjectReviewerMaxTurns(' + i + ', this.value)" style="height:30px;padding:4px 8px"></label>'
         + remove
         + '</div>';
     }).join('');

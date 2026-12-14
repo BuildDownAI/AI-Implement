@@ -109,7 +109,7 @@ export const settingsHtml = `
     <div class="card">
       <div class="card-header"><h2 class="card-title">Retry Policy</h2></div>
       <div class="card-body">
-        <p class="text-secondary" style="margin-bottom:12px">Global retry/backoff policy and second review turn cap. Blank fields fall back to the default shown as a placeholder.</p>
+        <p class="text-secondary" style="margin-bottom:12px">Global retry/backoff policy. Blank fields fall back to the default shown as a placeholder. Review turn caps are configured per model (turnLimits.review) in the Model settings card on Models &amp; providers.</p>
         <div class="field">
           <label>Request Retries <span class="text-tertiary">(re-spawns of one Claude invocation)</span></label>
           <input class="input" id="rp-requestRetries" type="number" min="0" max="10" step="1">
@@ -133,10 +133,6 @@ export const settingsHtml = `
         <div class="field">
           <label>Backoff Jitter <span class="text-tertiary">(fraction subtracted, 0 = none, 1 = up to &minus;100%)</span></label>
           <input class="input" id="rp-backoffJitter" type="number" min="0" max="1" step="0.05">
-        </div>
-        <div class="field">
-          <label>Review Max Turns <span class="text-tertiary">(in-loop and second review)</span></label>
-          <input class="input" id="rp-reviewMaxTurns" type="number" min="5" max="200" step="1">
         </div>
         <div style="display:flex;gap:6px;margin-top:8px">
           <button class="btn btn-primary btn-sm" onclick="saveRetryPolicy()">Save</button>
@@ -176,7 +172,7 @@ export const settingsHtml = `
 
 export const settingsScript = `
 (function () {
-  var RETRY_POLICY_FIELDS = ['requestRetries', 'stageRetries', 'pushRetries', 'backoffInitialMs', 'backoffMaxMs', 'backoffJitter', 'reviewMaxTurns'];
+  var RETRY_POLICY_FIELDS = ['requestRetries', 'stageRetries', 'pushRetries', 'backoffInitialMs', 'backoffMaxMs', 'backoffJitter'];
 
   function populateRetryPolicy(policy, defaults) {
     RETRY_POLICY_FIELDS.forEach(function (field) {

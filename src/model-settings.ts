@@ -6,6 +6,7 @@ export type ModelSettings = Record<string, {
   contextTokens?: number;
   env?: Record<string, string>;
   codexConfig?: CodexConfig;
+  turnLimits?: TurnLimits;
 }>;
 
 /**
@@ -21,7 +22,7 @@ export type ModelSettingValueType = "object" | "integer" | "string-map";
 
 /** One allowed key of a model settings entry. */
 export interface ModelSettingKeyDefinition {
-  readonly name: "body" | "contextTokens" | "env" | "codexConfig";
+  readonly name: "body" | "contextTokens" | "env" | "codexConfig" | "turnLimits";
   readonly description: string;
   readonly valueType: ModelSettingValueType;
   readonly harness: ModelSettingHarness;
@@ -32,6 +33,12 @@ export interface ModelSettingKeyDefinition {
  * value is a new key here, not a new tool.
  */
 export const MODEL_SETTING_KEYS: readonly ModelSettingKeyDefinition[] = [
+  {
+    name: "turnLimits",
+    description: "Claude Code turn limits for planning, implementation, review and fix.",
+    valueType: "object",
+    harness: "claude",
+  },
   {
     name: "codexConfig",
     description: "Allowlisted Codex reasoning effort and summary configuration, applied per call.",
@@ -77,7 +84,10 @@ export function filterCodexConfig(value: unknown): CodexConfig {
   return clean;
 }
 
-function checkCodexConfig(value: unknown, perKey: Record<string, ModelSettingResult>): { clean: CodexConfig; invalid: boolean } {
+function checkCodexConfig(
+  value: unknown,
+  perKey: Record<string, ModelSettingResult>,
+): { clean: CodexConfig; invalid: boolean; result: ModelSettingResult } {
   const clean = filterCodexConfig(value);
   let invalid = !isPlainObject(value) || Object.keys(value).length === 0;
   if (isPlainObject(value)) {
@@ -90,10 +100,53 @@ function checkCodexConfig(value: unknown, perKey: Record<string, ModelSettingRes
         : { status: "unsupported", reason: known ? "invalid_value" : "unknown_setting" });
     }
   }
-  setOwnResult(perKey, "codexConfig", Object.keys(clean).length
-    ? { status: "applied" }
-    : { status: "unsupported", reason: invalid ? "invalid_value" : "unknown_setting" });
-  return { clean, invalid };
+  return {
+    clean,
+    invalid,
+    // The parent result is written after every nested result, so a literal top-level key of the
+    // same dotted name is never overwritten by it.
+    result: Object.keys(clean).length
+      ? { status: "applied" }
+      : { status: "unsupported", reason: invalid ? "invalid_value" : "unknown_setting" },
+  };
+}
+
+/** Review matches retryPolicy.reviewMaxTurns: normalization rejects values below 5. */
+export const TURN_LIMIT_RANGES = {
+  planning: [1, 200],
+  implementation: [1, 200],
+  review: [5, 200],
+  fix: [1, 200],
+} as const;
+export type TurnLimits = Partial<Record<keyof typeof TURN_LIMIT_RANGES, number>>;
+
+function checkTurnLimits(
+  value: unknown,
+  perKey: Record<string, ModelSettingResult>,
+): { clean: TurnLimits; invalid: boolean; result: ModelSettingResult } {
+  const clean: TurnLimits = {};
+  let invalid = !isPlainObject(value) || Object.keys(value).length === 0;
+  if (isPlainObject(value)) {
+    for (const [name, limit] of Object.entries(value)) {
+      const known = Object.hasOwn(TURN_LIMIT_RANGES, name);
+      const range = known ? TURN_LIMIT_RANGES[name as keyof TurnLimits] : undefined;
+      const applied = range !== undefined && typeof limit === "number"
+        && Number.isInteger(limit) && limit >= range[0] && limit <= range[1];
+      if (applied) setOwnResult(clean, name, limit);
+      else if (known) invalid = true;
+      setOwnResult(perKey, `turnLimits.${name}`, applied
+        ? { status: "applied" }
+        : { status: "unsupported", reason: known ? "invalid_value" : "unknown_setting" });
+    }
+  }
+  return {
+    clean,
+    invalid,
+    // Parent result after the nested results, matching checkCodexConfig.
+    result: Object.keys(clean).length
+      ? { status: "applied" }
+      : { status: "unsupported", reason: invalid ? "invalid_value" : "unknown_setting" },
+  };
 }
 
 const KNOWN_MODEL_SETTING_KEYS = new Set<string>(MODEL_SETTING_KEYS.map((key) => key.name));
@@ -204,11 +257,34 @@ export function checkModelSettings(
     for (const [id, entry] of Object.entries(value)) {
       if (!isValidModelId(id)) return bad(id, "invalid model id");
       if (!isPlainObject(entry)) return bad(id, "expected a plain object");
+      const keys = Object.keys(entry);
+      // Dotted names are reserved for the nested results below (codexConfig.<name>,
+      // turnLimits.<name>); a literal top-level key of that shape would collide with one.
+      for (const key of keys) {
+        if (key.includes(".")) {
+          return bad(id, `key ${JSON.stringify(key)} contains a dot; dotted names are reserved for nested results`);
+        }
+      }
       const perKey: Record<string, ModelSettingResult> = {};
-      for (const key of Object.keys(entry)) {
+      const nestedResults: Record<string, ModelSettingResult> = {};
+      for (const key of keys) {
+        if (key === "turnLimits") {
+          const { invalid, result } = checkTurnLimits(entry[key], perKey);
+          if (invalid) return bad(id, "turnLimits must be a nonempty plain object with valid known values");
+          setOwnResult(nestedResults, key, result);
+          continue;
+        }
         if (key === "codexConfig") {
-          const { invalid } = checkCodexConfig(entry[key], perKey);
+          const { invalid, result } = checkCodexConfig(entry[key], perKey);
           if (invalid) return bad(id, "codexConfig must be a nonempty plain object with valid known values");
+          setOwnResult(nestedResults, key, result);
+        }
+      }
+      // Every top-level result comes after the nested results, so a literal key that shares a
+      // nested result's name is reported as its own (unsupported) key.
+      for (const key of keys) {
+        if (key === "turnLimits" || key === "codexConfig") {
+          setOwnResult(perKey, key, nestedResults[key]!);
           continue;
         }
         if (!KNOWN_MODEL_SETTING_KEYS.has(key)) {
@@ -228,12 +304,29 @@ export function checkModelSettings(
   for (const [id, entry] of Object.entries(value)) {
     if (!isValidModelId(id)) return bad(id, "invalid model id");
     if (!isPlainObject(entry)) return bad(id, "expected a plain object");
+    const keys = Object.keys(entry);
     const perKey: Record<string, ModelSettingResult> = {};
     const cleanedEntry: ModelSettings[string] = {};
-    for (const key of Object.keys(entry)) {
+    const nestedResults: Record<string, ModelSettingResult> = {};
+    for (const key of keys) {
+      if (key === "turnLimits") {
+        const { clean, result } = checkTurnLimits(entry[key], perKey);
+        if (Object.keys(clean).length) cleanedEntry.turnLimits = clean;
+        setOwnResult(nestedResults, key, result);
+        continue;
+      }
       if (key === "codexConfig") {
-        const { clean } = checkCodexConfig(entry[key], perKey);
+        const { clean, result } = checkCodexConfig(entry[key], perKey);
         if (Object.keys(clean).length) cleanedEntry.codexConfig = clean;
+        setOwnResult(nestedResults, key, result);
+      }
+    }
+    // Same ordering rule as save mode. A literal top-level `codexConfig.<name>` (or
+    // `turnLimits.<name>`) is unknown here and replaces the nested result of the same name; the
+    // valid nested values still apply.
+    for (const key of keys) {
+      if (key === "turnLimits" || key === "codexConfig") {
+        setOwnResult(perKey, key, nestedResults[key]!);
         continue;
       }
       if (!KNOWN_MODEL_SETTING_KEYS.has(key)) {

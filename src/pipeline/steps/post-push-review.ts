@@ -2813,7 +2813,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
       const invokeFix = (continuation = false) => context.llmExecutor.invoke({
         prompt: continuation ? `${fixPrompt}\n\n${IMPLEMENT_CONTINUATION_NOTE}` : fixPrompt,
         model,
-        maxTurns: FIX_MAX_TURNS,
+        maxTurns: context.data.fixMaxTurns ?? FIX_MAX_TURNS,
         stage: `post-push-review/fix-${iteration}`,
         agentStage: "implementation",
         callKind: "post-push-fix",

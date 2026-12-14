@@ -1262,8 +1262,8 @@ describe("modelSettings", () => {
       for (const decoded of [decodeRunConfig(raw), decodeTrustedRunConfig(raw)]) {
         expect(decoded.modelSettingsUnapplied).toEqual([
           { model: "deepseek/deepseek-v4.1-flash-1017", key: "futureTuning", status: "unsupported", reason: "unknown_setting" },
-          { model: "openai/gpt-5", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
           { model: "openai/gpt-5", key: "codexConfig.futureTuning", status: "unsupported", reason: "unknown_setting" },
+          { model: "openai/gpt-5", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
         ]);
         expect(JSON.stringify(decoded.modelSettingsUnapplied)).not.toContain("SENTINEL");
       }

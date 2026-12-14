@@ -175,8 +175,15 @@ export class RunnerActivitySink implements ActivitySink {
     this.reporterFor(identity.producerId).finalize();
   }
 
-  /** Records one pipeline step as a `pipeline_step` event on the `pipeline-steps` producer. */
+  /**
+   * Records one pipeline step as a `pipeline_step` event on the `pipeline-steps` producer.
+   *
+   * Only the `model-settings` step contributes an output, and only its `unapplied` list (names
+   * and reasons, never a setting value). Every other step's outputs stay on the runner because
+   * they can be large or hold data that must not leave it.
+   */
   recordStep(step: Step): void {
+    const unapplied = step.id === "model-settings" ? toActivityDetail(step.outputs.unapplied) : undefined;
     this.reporterFor(PIPELINE_STEPS_PRODUCER).record({
       cycle: 1,
       kind: "pipeline_step",
@@ -187,6 +194,7 @@ export class RunnerActivitySink implements ActivitySink {
         started_at: step.started_at,
         ended_at: step.ended_at,
         parent_step_id: step.parent_step_id,
+        ...(unapplied !== undefined ? { unapplied } : {}),
       },
     });
   }
@@ -462,6 +470,9 @@ function writeShellEnvFile(dest: string, before: Record<string, string | undefin
 }
 
 export interface ResolvedRunnerInputs {
+  /** The decoded envelope this run was resolved from (envelope mode only). Carried so
+   *  `prepareConfiguredRun` can reuse it instead of decoding `AI_IMPLEMENT_RUN_CONFIG` again. */
+  runConfig?: RunConfigV1;
   callDetails?: boolean;
   modelPrices?: RunModelPrices;
   issueId: string;
@@ -718,6 +729,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
   if (!githubToken) throw new Error("Missing required env var: GITHUB_TOKEN");
   const prNumber = cfg.prNumber ?? "";
   return {
+    runConfig: cfg,
     callDetails: cfg.callDetails,
     issueId: cfg.issue.id,
     issueIdentifier: cfg.issue.identifier,
@@ -810,6 +822,7 @@ export function resolveRunnerInputs(env: NodeJS.ProcessEnv): ResolvedRunnerInput
     .filter(Boolean);
   const assigneeName = env.AI_IMPLEMENT_ASSIGNEE_NAME?.trim() || undefined;
   return {
+    runConfig: undefined,
     issueId,
     issueIdentifier,
     issueTitle,
@@ -919,6 +932,7 @@ export interface ConfiguredRun {
   readonly provider: "anthropic" | "bedrock";
   /** Model settings keys the envelope decode dropped on use (AII-2414); names only, never values. */
   readonly modelSettingsUnapplied: UnappliedModelSetting[];
+  turnLimit(stage: "planning" | "implementation" | "review" | "fix"): number | undefined;
   createExecutor(args: ConfiguredExecutorArgs): LLMExecutor;
   /** Safe finish/dispose. Holds (does nothing) when a child may be live or a checkpoint is uncertain. */
   finish(handling: ModelAuthFinishHandling): Promise<boolean>;
@@ -993,7 +1007,7 @@ function readEnvelopeGrant(env: NodeJS.ProcessEnv): unknown {
   const raw = env.AI_IMPLEMENT_RUN_CONFIG;
   if (!raw) return undefined;
   try {
-    return decodeTrustedRunConfig(raw).credentials?.modelAuthGrant;
+    return decodeTrustedRunConfig(raw, { quietModelSettings: true }).credentials?.modelAuthGrant;
   } catch {
     // Only configured intent is fail-closed; an envelope with no snapshot/grant signal is the caller's
     // legacy problem (resolveRunnerInputs / the KG warn-and-continue path).
@@ -1016,7 +1030,7 @@ function readEnvelopeExecutionPolicy(env: NodeJS.ProcessEnv): unknown {
   const raw = env.AI_IMPLEMENT_RUN_CONFIG;
   if (!raw) return undefined;
   try {
-    return decodeTrustedRunConfig(raw).credentials?.executionPolicy;
+    return decodeTrustedRunConfig(raw, { quietModelSettings: true }).credentials?.executionPolicy;
   } catch {
     return undefined;
   }
@@ -1070,6 +1084,8 @@ export async function prepareConfiguredRun(input: {
   snapshot?: ResolvedAgentSnapshotV1;
   workspaceDir: string;
   options?: ConfiguredRunOptions;
+  /** An already-decoded envelope. When absent, the environment is decoded as before. */
+  runConfig?: RunConfigV1;
 }): Promise<ConfiguredRun | undefined> {
   const { env, options = {} } = input;
   const grantRaw = readEnvelopeGrant(env);
@@ -1142,7 +1158,8 @@ export async function prepareConfiguredRun(input: {
       onDiagnostic: (d) => console.log(`[model-auth] ${JSON.stringify(d)}`),
     });
   }
-  const decoded = env.AI_IMPLEMENT_RUN_CONFIG ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG) : undefined;
+  const decoded = input.runConfig
+    ?? (env.AI_IMPLEMENT_RUN_CONFIG ? decodeRunConfig(env.AI_IMPLEMENT_RUN_CONFIG) : undefined);
   const callDetails = options.callDetails ?? decoded?.callDetails;
   const modelFallbacks = options.modelFallbacks ?? decoded?.modelFallbacks;
   const accountFallbacks = options.accountFallbacks ?? decoded?.accountFallbacks;
@@ -1201,6 +1218,14 @@ function buildConfiguredRun(
     snapshot,
     provider,
     modelSettingsUnapplied,
+    turnLimit(stage) {
+      const selection = snapshot.stages[stage === "fix" ? "implementation" : stage];
+      if (selection.agent === "codex") return undefined;
+      const settings = options.modelSettings;
+      return settings && Object.hasOwn(settings, selection.model)
+        ? settings[selection.model].turnLimits?.[stage]
+        : undefined;
+    },
     createExecutor(args) {
       const selected = createStageExecutor({
         workspaceDir: args.workspaceDir,
@@ -1299,6 +1324,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
 
   const workspaceDir = opts.workspaceDir ?? process.env.WORKSPACE_DIR ?? "/workspace";
   const {
+    runConfig,
     issueId,
     issueIdentifier,
     issueTitle,
@@ -1311,7 +1337,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     runnerPhase,
     callbackUrl,
     progressToken,
-    maxTurns,
+    maxTurns: projectMaxTurns,
     maxIterations,
     branchPrefix,
     skillsRepo,
@@ -1329,7 +1355,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     provider,
     claudeModel,
     groupingParent,
-    retryPolicy,
+    retryPolicy: globalRetryPolicy,
     reviewOnly,
     reviewFix,
     agentConfig,
@@ -1344,7 +1370,14 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     snapshot: agentConfig,
     workspaceDir,
     options: opts.configured,
+    runConfig,
   });
+  const maxTurns = projectMaxTurns ?? configured?.turnLimit("implementation");
+  const reviewMaxTurns = configured?.turnLimit("review");
+  const retryPolicy = reviewMaxTurns === undefined
+    ? globalRetryPolicy
+    : { ...globalRetryPolicy, reviewMaxTurns };
+  const fixMaxTurns = configured?.turnLimit("fix");
   const branch = resolveBranch(workspaceDir, baseBranch, prNumber);
   const trustedReviewerDefinitions = await resolveTrustedReviewerDefinitions(reviewOnly?.reviewers ?? reviewers);
 
@@ -1480,6 +1513,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       provider: configured ? configured.provider : provider,
       agentConfig: configured?.snapshot,
       maxTurns,
+      fixMaxTurns,
       maxIterations,
       branchPrefix,
       skillsRepo,

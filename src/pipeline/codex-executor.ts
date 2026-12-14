@@ -524,7 +524,10 @@ export class CodexExecutor implements LLMExecutor {
 
   async invoke(params: InvokeParams): Promise<LLMResult> {
     params = { ...params, codexConfig: filterCodexConfig(params.codexConfig) };
-    console.log(`[codex] applied codexConfig names: ${Object.keys(params.codexConfig!).join(", ")}`);
+    const configNames = Object.keys(params.codexConfig!);
+    if (configNames.length > 0) {
+      console.log(`[codex] applied codexConfig names: ${configNames.join(", ")}`);
+    }
     if (this.held) throw new CodexRecoveryRequiredError("held");
     // Planning and review each require the app-server driver of their own policy; neither may fall back to exec.
     // A policy-less driver is accepted for planning only (pre-existing injected drivers); review demands its own.

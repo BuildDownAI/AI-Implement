@@ -750,6 +750,16 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     }).install();
   }
 
+  it.each([40, undefined])("uses planning model turn limit %s with the default of 50", async (limit) => {
+    configure("claude");
+    const { impl, argv } = fakeSpawn({ plan: true });
+    const result = await runPlanning({ workspaceDir: ws, spawnImpl: impl, fetchImpl: orchestrator.fetch,
+      configured: { modelAuthClient: fakeClient(), modelSettings: limit === undefined ? {} : { "claude-plan": { turnLimits: { planning: limit } } } },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(argv[0][argv[0].indexOf("--max-turns") + 1]).toBe(String(limit ?? 50));
+  });
+
   it("default managed entrypoint (no options): bootstrap -> checkout -> guarded Claude child -> plan -> finish", async () => {
     configure("claude");
     writeFileSync(join(ws, "PLANNING.md"), "---\nmodel: md-model\n---\nPlan ${ISSUE_IDENTIFIER} ${PARENT}/${SIBLINGS}/${DEPENDENCIES}");

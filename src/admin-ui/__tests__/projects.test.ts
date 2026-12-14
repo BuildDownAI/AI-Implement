@@ -396,7 +396,7 @@ describe("projects page reviewer control", () => {
     expect(projectsHtml).toContain("Reviewer Max turns blank = inherit");
     expect(projectsScript).toContain('title="\' + window.escAttr(reviewer.id) + \'"');
     expect(projectsScript).toContain('aria-label="Runs \' + window.escAttr(reviewer.id) + \'"');
-    expect(projectsScript).toContain('aria-label="Max turns for \' + window.escAttr(reviewer.id) + \', blank inherits reviewer default or global limit"');
+    expect(projectsScript).toContain('aria-label="Max turns for \' + window.escAttr(reviewer.id) + \', blank inherits reviewer default or the review model’s turn limit"');
     expect(projectsScript).toContain("+ window.esc(reviewer.id) +");
   });
 

@@ -506,7 +506,12 @@ describe("classificationForFailure — REVIEWER_TURNS_EXHAUSTED", () => {
     expect(c.summary).not.toContain("The second review");
     expect(c.detail).toContain(`The work so far is preserved in a draft PR: ${PR}`);
     expect(c.detail).not.toContain("open and ready for human review");
-    expect(c.remediation).toContain("/admin#settings");
+    expect(c.remediation).toContain("/admin#models");
+    expect(c.remediation).toContain("turnLimits.review");
+    expect(c.remediation).toContain("Model settings card on Models & providers");
+    expect(c.remediation).toContain("built-in default 30");
+    expect(c.remediation).not.toContain("/admin#settings");
+    expect(c.remediation).not.toContain("Review Max Turns");
   });
 
   it("links the PR when present, and says no PR was opened when absent", () => {
@@ -516,10 +521,15 @@ describe("classificationForFailure — REVIEWER_TURNS_EXHAUSTED", () => {
     );
   });
 
-  it("points at the admin Settings page to raise the cap, not a generic re-dispatch instruction", () => {
+  it("points at model settings and preserves the Projects reviewer override to raise the cap", () => {
     const c = classificationForFailure(reviewerTurnsExhaustedFailure(30), PR);
-    expect(c.remediation).toContain("/admin#settings");
-    expect(c.remediation).toContain("Review Max Turns");
+    expect(c.remediation).toContain("/admin#models");
+    expect(c.remediation).toContain("turnLimits.review");
+    expect(c.remediation).toContain("Model settings card on Models & providers");
+    expect(c.remediation).toContain("built-in default 30");
+    expect(c.remediation).not.toContain("/admin#settings");
+    expect(c.remediation).not.toContain("Review Max Turns");
+    expect(c.remediation).toContain("Max turns in Projects (/admin#projects)");
   });
 });
 

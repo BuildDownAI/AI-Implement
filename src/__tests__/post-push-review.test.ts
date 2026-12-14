@@ -145,14 +145,14 @@ describe("model-call kind on the roll-up path", () => {
       exitCode: 0,
     }));
     const ctx = makeContext(
-      { prNumber: "42", reviewOnly: { reviewers: [{ id: "integration-review", gates: true }] } },
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 20 }, reviewOnly: { reviewers: [{ id: "integration-review", gates: true }] } },
       { invoke },
     );
 
     await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
 
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(invoke).mock.calls[0][0]).toMatchObject({ callKind: "roll-up:integration-review" });
+    expect(vi.mocked(invoke).mock.calls[0][0]).toMatchObject({ callKind: "roll-up:integration-review", maxTurns: 20 });
   });
 });
 
@@ -1133,7 +1133,7 @@ describe("postPushReviewStep", () => {
     ]);
 
     const out = await runReview(
-      makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 45 } }),
+      makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 20 } }),
       {
         prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), reviewProviders: [],
         reviewers: [
@@ -1154,7 +1154,7 @@ describe("postPushReviewStep", () => {
       "post-push-review/code-review-review-1",
       "post-push-review/custom-review-review-1",
     ]);
-    expect(invokeCalls.map((call) => call[0].maxTurns)).toEqual([3, 45, 7]);
+    expect(invokeCalls.map((call) => call[0].maxTurns)).toEqual([3, 20, 7]);
     expect(invokeCalls.map((call) => call[0].model)).toEqual(["claude-sonnet-4-6", "claude-sonnet-4-6", "custom-model"]);
     expect(invokeCalls.map((call) => call[0].prompt).join("\n")).not.toContain("unselected-review prompt");
     expect(reportCalls.filter((call) => call[0].inputs.reviewerId).map((call) => call[0].id)).toEqual([
@@ -4171,7 +4171,7 @@ describe("postPushReviewStep", () => {
     expect(ghSpawn).not.toHaveBeenCalledWith(expect.arrayContaining(["PATCH"]));
   });
 
-  it("passes reviewer issues through a guarded fix prompt", async () => {
+  it.each([undefined, 30])("passes reviewer issues through a guarded fix prompt with fix limit %s", async (fixMaxTurns) => {
     const notApproved = { approved: false, findings: [{ severity: "blocking", body: "Fix auth flow" }, { severity: "blocking", body: "Add regression test" }], summary: "The implementation is incomplete.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
     const gitSpawn = vi.fn((args: string[]) => {
       if (args[0] === "status") return { stdout: "", exitCode: 0 };
@@ -4186,7 +4186,7 @@ describe("postPushReviewStep", () => {
       return { stdout: "", exitCode: 0 };
     });
     const invoke = vi.fn(async () => (structuredReviewResult(notApproved)));
-    const ctx = makeCtx(invoke);
+    const ctx = makeCtx(invoke, { fixMaxTurns });
 
     await runReview(
       ctx,
@@ -4197,7 +4197,7 @@ describe("postPushReviewStep", () => {
     expect(invoke).toHaveBeenNthCalledWith(
       3,
       expect.objectContaining({
-        maxTurns: 45,
+        maxTurns: fixMaxTurns ?? 45,
         prompt: expect.stringContaining("<reviewer_feedback>"),
       }),
     );

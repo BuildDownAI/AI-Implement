@@ -189,3 +189,20 @@ describe("runner backend source line", () => {
     expect(settingsScript).not.toContain("Restate not read yet");
   });
 });
+
+it("omits the legacy global review turn setting from markup and script", () => {
+  for (const source of [settingsHtml, settingsScript]) {
+    expect(source).not.toContain("rp-reviewMaxTurns");
+    expect(source).not.toContain("reviewMaxTurns");
+  }
+});
+
+it("describes the Retry Policy card as retry/backoff only and points review caps at the model settings", () => {
+  const cardStart = settingsHtml.indexOf("Retry Policy");
+  const card = settingsHtml.slice(cardStart, settingsHtml.indexOf("Global Machine Secrets"));
+  expect(card).toContain("Global retry/backoff policy.");
+  expect(card).toContain(
+    "Review turn caps are configured per model (turnLimits.review) in the Model settings card on Models &amp; providers.",
+  );
+  expect(card).not.toContain("second review turn cap");
+});

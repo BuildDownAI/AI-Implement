@@ -273,7 +273,7 @@ function providerUnavailableClassification(
  * REVIEWER_TURNS_EXHAUSTED — the second-review reviewer burned its whole turn cap
  * (`retryPolicy.reviewMaxTurns`, stamped onto the record by post-push-review.ts) without
  * reaching a verdict. Never a rejection, so — like PROVIDER_UNAVAILABLE above — this bypasses
- * CATEGORY_NEXT_STEPS: the actionable step is raising the cap in Settings, not fixing code.
+ * CATEGORY_NEXT_STEPS: the actionable step is raising the cap in model settings, not fixing code.
  * `failure.reviewMaxTurns` is only absent for a record from before this field existed, or one
  * that failed validation and was stripped — DEFAULT_RETRY_POLICY.reviewMaxTurns is the same
  * fallback `formatRunAutopsy` uses for the same gap.
@@ -306,8 +306,8 @@ function reviewerTurnsExhaustedClassification(
     summary: `🟠 ${stage} did not finish. A reviewer used all of its permitted steps (${cap}), so the review is incomplete.`,
     detail: detailParts.join("\n\n"),
     remediation: secondReview
-      ? `Complete the missing review before merging. Adjust the reviewer's Max turns in Projects (/admin#projects), or the inherited Review Max Turns in Settings (/admin#settings). Completed reviewer reports remain on the existing PR.`
-      : `The change was not reviewed to a verdict. Raise the inherited Review Max Turns in Settings (/admin#settings) if 30 is too low for this diff, then reset the AI-Implement status or label on the ticket to start a new run. The draft PR preserves the work.`,
+      ? `Complete the missing review before merging. Adjust the reviewer's Max turns in Projects (/admin#projects), or the review model's turnLimits.review in the Model settings card on Models & providers (/admin#models; built-in default 30). Completed reviewer reports remain on the existing PR.`
+      : `The change was not reviewed to a verdict. Raise the review model's turnLimits.review in the Model settings card on Models & providers (/admin#models; built-in default 30) if the current cap is too low for this diff, then reset the AI-Implement status or label on the ticket to start a new run. The draft PR preserves the work.`,
     docsUrl: TROUBLESHOOTING_URL,
     ...(runUrl ? { runUrl } : {}),
   };

@@ -1723,7 +1723,7 @@ const modelSettingsEntrySchema = z.record(z.string(), z.unknown()).nullable();
 
 export const setModelSettingsTool = tool(
   {
-    description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map. A save also returns a second text item, {\"results\": {<key>: {status, reason?}}}, with one result per key of the saved entry; a removal returns only the map.",
+    description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map. A save also returns a second text item, {\"results\": {<key>: {status, reason?}}}, with one result per key of the saved entry and one dotted result <key>.<name> for each nested name of codexConfig or turnLimits; a top-level key that contains a dot is refused with 400, because dotted names are reserved for nested results; a removal returns only the map.",
     input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
     role: "admin",
     operation: "write",
@@ -1989,7 +1989,7 @@ export const addProjectArgsSchema = z.object({
     id: z.string(),
     gates: z.boolean(),
     maxTurns: z.number().int().min(1).max(200).optional().describe(
-      "Optional per-reviewer turn cap. Omit to inherit the reviewer default or global limit.",
+      "Optional per-reviewer turn cap. Omit to inherit the reviewer default or the review model's turn limit.",
     ),
   })).nullable().optional().describe(
     "Which reviewers run on this project's PRs. Omit to keep the stored value; pass null to reset to the default (gap-analysis and code-review, both gating).",
