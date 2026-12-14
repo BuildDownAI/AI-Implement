@@ -673,7 +673,9 @@ For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.
 
 `ModelSettings/<backend>` stores a separate map for each of `fly-machines`,
 `github-actions`, and `local-docker`, keyed by exact model id:
-`Record<string, { body?: Record<string, unknown>; contextTokens?: number; env?: Record<string, string> }>`.
+`Record<string, Record<string, unknown>>`, whose known keys are `body`,
+`contextTokens` and `env` (below). An entry may also carry a key this version does
+not know, stored so a later version can apply it.
 Before any save, `get` returns the default: `deepseek/deepseek-v4.1-flash-1017`,
 `moonshotai/kimi-k3.1-pro`, and `z-ai/glm-5.4`, each with `contextTokens: 1000000`.
 The shared `get` reads the map; the exclusive, ingress-private `set` takes
@@ -693,10 +695,14 @@ envelope. Exclusive saves preserve every other model entry. Old state under
 `orchestrator` is neither read nor copied.
 
 `checkModelSettings` in the Restate-free `src/model-settings.ts` validates before
-storage and returns a clean copy. Maps, entries, and bodies must be plain objects;
-serialized UTF-8 JSON must be at most 8192 bytes. Model ids must be nonempty,
-at most 200 characters, unpadded, and cannot be `__proto__`. Entries allow only
-`body`, `contextTokens`, and `env`; bodies cannot have an own `__proto__` key.
+storage and returns a clean copy plus one result per entry key. The allowed entry
+keys are the exported `MODEL_SETTING_KEYS` constant in that module: `body` (object
+of request parameters, both harnesses), `contextTokens` (integer, Claude), and
+`env` (object of `CLAUDE_CODE_*` names to strings, Claude). A new tuning value is
+a new key there, not a new tool. Maps, entries, and bodies must be plain objects;
+serialized UTF-8 JSON must be at most 8192 bytes, measured on the input map before
+any key is dropped. Model ids must be nonempty, at most 200 characters, unpadded,
+and cannot be `__proto__`. Bodies cannot have an own `__proto__` key.
 `contextTokens` must be an integer from 1 to 10000000. Body parameters have no
 provider-specific rules. `env` must be a plain object with string values; names
 must start with `CLAUDE_CODE_`, must not be in `MODEL_CREDENTIAL_KEYS` or
@@ -704,17 +710,39 @@ must start with `CLAUDE_CODE_`, must not be in `MODEL_CREDENTIAL_KEYS` or
 `CLAUDE_CODE_USE_`. Runner-owned `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and
 `CLAUDE_CODE_DISABLE_CLAUDE_MDS` are refused. Claude applies the selected model’s
 env on every stage/provider before runner overrides; Codex ignores it. No env
-values are set by default. Invalid writes throw a terminal 400 without changing
-state. Settings and request bodies are never logged. `readModelSettings` reads
-through ingress with a ten-second timeout and propagates failures.
+values are set by default. Settings and request bodies are never logged.
+
+The check takes a required `mode`, so every call site chooses:
+
+- `save` keeps an unknown key for a later version and reports it as `unsupported`
+  with reason `unknown_setting`. A known key with a bad value is a terminal 400.
+  Each applied key reports `applied`.
+- `use` removes what this version cannot apply and reports it. An unknown key is
+  dropped as `unsupported`/`unknown_setting`; a known key with a bad value, and the
+  whole `env` key when any name is blocked, are dropped as
+  `unsupported`/`invalid_value`. The launch or run continues.
+- A map or entry that is not a plain object, an invalid model id, and a map over
+  8192 bytes fail closed in both modes.
+
+The `set` handler checks only the saved entry in `save` mode, so a bad value for a
+known key is still refused. It then checks the whole resulting map in `use` mode
+for shape and size only, and stores the map as it was stored, unknown keys
+included. Checking the whole map in `save` mode would let one version-skew value
+block every later save of any model on that backend. `get` and `set` therefore
+return the stored map (`Record<string, Record<string, unknown>>`), not the cleaned
+`use` value. Invalid writes throw a terminal 400 without changing state.
+`readModelSettings` reads through ingress with a ten-second timeout and propagates
+failures.
 
 The launch preparation (`prepareManagedDispatch`) reads the object one time for
 the request backend on each configured launch — implementation, planning, gap-fill and review-fix — and
-puts the checked map in the run config's `modelSettings` field. A failed read or a
-map that `checkModelSettings` rejects holds the launch with `preparation_failed`,
-so no run starts without its settings. This read makes no `restateCanServe()`
-check, as the A/B assignment call does not: a read that fails gives the same
-hold. A legacy (unconfigured) project returns before the read and gets no field.
+puts the `use` value in the run config's `modelSettings` field, so the runner
+receives only applied keys. It logs one line naming each `model:key (reason)` pair
+it drops. A failed read, a structural fault, or an over-size map holds the launch
+with `preparation_failed`; a key or value this version cannot use does not. This
+read makes no `restateCanServe()` check, as the A/B assignment call does not: a
+read that fails gives the same hold. A legacy (unconfigured) project returns
+before the read and gets no field.
 
 ### ModelPrices
 

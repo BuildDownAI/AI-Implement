@@ -293,7 +293,7 @@ describe("model settings read (AII-2338)", () => {
 
   const failCases: Array<[string, () => Promise<unknown>]> = [
     ["rejects", async () => { throw new Error("ingress unavailable"); }],
-    ["answers an invalid map", async () => ({ "some/model": { contextTokens: 0 } })],
+    ["answers a structurally invalid map", async () => ({ "some/model": null })],
   ];
   it.each(failCases)("holds with preparation_failed and prepares nothing when the reader %s", async (_name, answer) => {
     runtime.readModelSettings = vi.fn(answer);
@@ -302,6 +302,37 @@ describe("model settings read (AII-2338)", () => {
     expect(prepare).not.toHaveBeenCalled();
     expect(prepMod.loadStoredSnapshot("d1")).toBeNull();
     expect(count("model_credential_grants")).toBe(0);
+  });
+
+  it("drops an unknown key from the run config, launches, and warns with the model id and key only", async () => {
+    runtime.readModelSettings = vi.fn(async () => ({
+      "some/model": { contextTokens: 100_000, futureTuning: "SENTINEL-VALUE" },
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    const decision = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(decision.modelSettings).toEqual({ "some/model": { contextTokens: 100_000 } });
+    expect(adapter.managedRunConfigFields(decision).modelSettings).toEqual({ "some/model": { contextTokens: 100_000 } });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toContain("some/model:futureTuning (unknown_setting)");
+    expect(warn.mock.calls[0]![0]).not.toContain("SENTINEL-VALUE");
+  });
+
+  it("drops a bad value for a known key from the run config, launches, and warns", async () => {
+    runtime.readModelSettings = vi.fn(async () => ({ "some/model": { contextTokens: 0 } }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    const decision = launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(decision.modelSettings).toEqual({ "some/model": {} });
+    expect(warn.mock.calls[0]![0]).toContain("some/model:contextTokens (invalid_value)");
+  });
+
+  it("logs nothing when every stored key is applied", async () => {
+    runtime.readModelSettings = vi.fn(async () => SETTINGS);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    launchOf(await adapter.prepareManagedDispatch(req(), runtime));
+    expect(warn).not.toHaveBeenCalled();
   });
 
   it("carries no map when the runtime has no reader", async () => {
