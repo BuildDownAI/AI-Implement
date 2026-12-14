@@ -299,14 +299,79 @@ function parseImageRef(image: string): { host: string; name: string; tag: string
   return { host, name: rest.slice(0, colonIdx), tag: rest.slice(colonIdx + 1) };
 }
 
+// Every media type a channel tag may resolve to: an image index or a single image,
+// in OCI or Docker form. GHCR answers an OCI image index with 404 unless the request
+// accepts that type, so leaving the index types out makes the read fail wholesale.
+// The same four types are listed in deploy-availability.ts (`MANIFEST_TYPES`).
+const CHANNEL_MANIFEST_ACCEPT = [
+  "application/vnd.oci.image.index.v1+json",
+  "application/vnd.oci.image.manifest.v1+json",
+  "application/vnd.docker.distribution.manifest.list.v2+json",
+  "application/vnd.docker.distribution.manifest.v2+json",
+].join(", ");
+
+// The provenance layer is selected by its SLSA predicate annotation, not by its
+// in-toto media type, because an SBOM attestation uses that media type too.
+const SLSA_PROVENANCE_PREFIX = "https://slsa.dev/provenance/";
+const ATTESTATION_ANNOTATION = "vnd.docker.reference.type";
+const PREDICATE_TYPE_ANNOTATION = "in-toto.io/predicate-type";
+// `$` alone also matches before a final line terminator, so the length check is
+// what makes "exactly 40 hex characters" strict.
+const COMMIT_RE = /^[0-9a-f]{40}$/i;
+const isCommitRevision = (revision: unknown): revision is string =>
+  typeof revision === "string" && revision.length === 40 && COMMIT_RE.test(revision);
+
+type ManifestEntry = {
+  digest?: unknown;
+  platform?: { os?: unknown; architecture?: unknown };
+  annotations?: Record<string, unknown>;
+};
+
+type Manifest = {
+  manifests?: unknown;
+  config?: { digest?: unknown };
+  layers?: unknown;
+};
+
+function isManifestEntry(value: unknown): value is ManifestEntry {
+  return typeof value === "object" && value !== null;
+}
+
+function isAttestationEntry(entry: ManifestEntry): boolean {
+  return entry.annotations?.[ATTESTATION_ANNOTATION] === "attestation-manifest";
+}
+
+/** The index entry a run would execute: a Linux image that is not the attestation's `unknown/unknown` stub. */
+function isLinuxImageEntry(entry: ManifestEntry): boolean {
+  return entry.platform?.os === "linux" && entry.platform?.architecture !== "unknown";
+}
+
+function isProvenanceLayer(layer: ManifestEntry): boolean {
+  const predicateType = layer.annotations?.[PREDICATE_TYPE_ANNOTATION];
+  return typeof predicateType === "string" && predicateType.startsWith(SLSA_PROVENANCE_PREFIX);
+}
+
+function labelCommit(labels: Record<string, unknown> | null | undefined): string | null {
+  if (!labels || typeof labels !== "object") return null;
+  const revision = labels["org.opencontainers.image.revision"];
+  if (typeof revision === "string" && revision) return revision;
+  const stamp = labels["AI_IMPLEMENT_SOURCE_COMMIT"];
+  if (typeof stamp === "string" && stamp) return stamp;
+  return null;
+}
+
 /**
- * Resolves the source commit baked into a runner channel image by fetching its
- * OCI config labels. Returns null on any error (network, auth, missing label)
- * so the caller always gets a usable value without needing to handle exceptions.
+ * Resolves the source commit baked into a runner channel image. The channel tag
+ * is usually an OCI image index, so the commit comes from the SLSA provenance
+ * attestation the build publishes (`vcs.revision`); a missing or unusable
+ * attestation falls back to the OCI config labels, which `Dockerfile.session`
+ * does not currently set.
  *
  * Checks `org.opencontainers.image.revision` first (OCI standard), then falls
- * back to the custom `AI_IMPLEMENT_SOURCE_COMMIT` label. A missing label or
+ * back to the custom `AI_IMPLEMENT_SOURCE_COMMIT` label. A missing value or
  * registry failure both yield null — the tool degrades gracefully in both cases.
+ *
+ * One anonymous registry token and one timeout budget cover every request.
  */
 export async function resolveChannelCommit(
   imageBase: string,
@@ -320,15 +385,68 @@ export async function resolveChannelCommit(
   if (!parsed) return null;
   const { host, name, tag } = parsed;
   const manifestUrl = `https://${host}/v2/${name}/manifests/${tag}`;
-  const accept =
-    "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json";
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+  let token: string | null = null;
+
+  const getJson = async (url: string, accept?: string): Promise<unknown> => {
+    // An exhausted budget aborts the fallback too, matching a real fetch, which
+    // rejects every request carrying an aborted signal.
+    if (controller.signal.aborted) throw new Error("channel lookup aborted");
+    const headers: Record<string, string> = {};
+    if (accept) headers["Accept"] = accept;
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const res = await fetchFn(url, { headers, signal: controller.signal });
+    if (controller.signal.aborted) throw new Error("channel lookup aborted");
+    if (!res.ok) throw new Error(`registry returned HTTP ${res.status} for ${url}`);
+    return res.json();
+  };
+
+  const readConfigLabels = async (imageManifest: Manifest): Promise<string | null> => {
+    // Parse the image manifest to get the config blob digest.
+    const configDigest = imageManifest?.config?.digest;
+    if (typeof configDigest !== "string") return null;
+
+    const config = (await getJson(
+      `https://${host}/v2/${name}/blobs/${configDigest}`,
+    )) as { config?: { Labels?: Record<string, unknown> | null } };
+    return labelCommit(config?.config?.Labels);
+  };
+
+  const readAttestationCommit = async (indexEntries: ManifestEntry[]): Promise<string | null> => {
+    const attestation = indexEntries.find(isAttestationEntry);
+    if (!attestation || typeof attestation.digest !== "string") return null;
+
+    const attestationManifest = (await getJson(
+      `https://${host}/v2/${name}/manifests/${attestation.digest}`,
+      CHANNEL_MANIFEST_ACCEPT,
+    )) as Manifest;
+    const layers = Array.isArray(attestationManifest?.layers)
+      ? attestationManifest.layers.filter(isManifestEntry)
+      : [];
+    const provenance = layers.find(isProvenanceLayer);
+    if (!provenance || typeof provenance.digest !== "string") return null;
+
+    const statement = (await getJson(
+      `https://${host}/v2/${name}/blobs/${provenance.digest}`,
+    )) as {
+      predicate?: {
+        runDetails?: {
+          metadata?: { buildkit_metadata?: { vcs?: { revision?: unknown } } };
+        };
+      };
+    };
+    const revision = statement?.predicate?.runDetails?.metadata?.buildkit_metadata?.vcs?.revision;
+    return isCommitRevision(revision) ? revision : null;
+  };
+
   try {
-    let token: string | null = null;
-    let res = await fetchFn(manifestUrl, { headers: { Accept: accept }, signal: controller.signal });
+    let res = await fetchFn(manifestUrl, {
+      headers: { Accept: CHANNEL_MANIFEST_ACCEPT },
+      signal: controller.signal,
+    });
 
     if (res.status === 401) {
       const wwwAuth = res.headers.get("www-authenticate") ?? "";
@@ -347,39 +465,44 @@ export async function resolveChannelCommit(
       token = bearerToken;
 
       res = await fetchFn(manifestUrl, {
-        headers: { Accept: accept, Authorization: `Bearer ${token}` },
+        headers: { Accept: CHANNEL_MANIFEST_ACCEPT, Authorization: `Bearer ${token}` },
         signal: controller.signal,
       });
     }
 
     if (!res.ok) return null;
 
-    // Parse manifest to get config layer digest.
-    const manifest = (await res.json()) as { config?: { digest?: unknown } };
-    const configDigest = manifest?.config?.digest;
-    if (typeof configDigest !== "string") return null;
+    const manifest = (await res.json()) as Manifest;
 
-    // Fetch the config blob to read image labels.
-    const configUrl = `https://${host}/v2/${name}/blobs/${configDigest}`;
-    const configHeaders: Record<string, string> = {};
-    if (token) configHeaders["Authorization"] = `Bearer ${token}`;
+    // A single image keeps the label read; an index needs a per-image manifest first.
+    // `await` keeps the timeout alive until the read finishes: the `finally` below
+    // clears it when this block is left, which for a bare `return promise` would be
+    // before the promise settles.
+    if (!Array.isArray(manifest.manifests)) {
+      return await readConfigLabels(manifest);
+    }
 
-    const configRes = await fetchFn(configUrl, { headers: configHeaders, signal: controller.signal });
-    if (!configRes.ok) return null;
+    const entries = manifest.manifests.filter(isManifestEntry);
 
-    const config = (await configRes.json()) as {
-      config?: { Labels?: Record<string, unknown> | null };
-    };
-    const labels = config?.config?.Labels;
-    if (!labels || typeof labels !== "object") return null;
+    // The index's attestation entry names a manifest whose layer is the SLSA
+    // provenance statement. Every failure here is local, so the label fallback
+    // still runs; only a registry or label-path error gives null.
+    let attestationCommit: string | null = null;
+    try {
+      attestationCommit = await readAttestationCommit(entries);
+    } catch {
+      attestationCommit = null;
+    }
+    if (attestationCommit) return attestationCommit;
+    if (controller.signal.aborted) return null;
 
-    const revision = labels["org.opencontainers.image.revision"];
-    if (typeof revision === "string" && revision) return revision;
-
-    const stamp = labels["AI_IMPLEMENT_SOURCE_COMMIT"];
-    if (typeof stamp === "string" && stamp) return stamp;
-
-    return null;
+    const linuxEntry = entries.find(isLinuxImageEntry);
+    if (!linuxEntry || typeof linuxEntry.digest !== "string") return null;
+    const linuxManifest = (await getJson(
+      `https://${host}/v2/${name}/manifests/${linuxEntry.digest}`,
+      CHANNEL_MANIFEST_ACCEPT,
+    )) as Manifest;
+    return await readConfigLabels(linuxManifest);
   } catch {
     return null;
   } finally {
