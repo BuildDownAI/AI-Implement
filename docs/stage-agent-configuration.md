@@ -720,3 +720,24 @@ network-failure 502, even if a later retry succeeded. A refusal takes precedence
 `upstream.<status>` does not prove that a saved parameter caused the error: 401 and 429
 are also errors. No body, header value, or key is included. Recovery errors retain their
 identity and held profiles. With no saved parameters or proxy problem, no settings part is added.
+
+## Turn limits
+
+The runner resolves limits once at run start from the settings of each stage's
+snapshot model. `turnLimits` can contain `planning`, `implementation`, `review`,
+and `fix`; fix uses the implementation model. Only own model keys are read.
+
+| Stage | Limit precedence |
+| --- | --- |
+| Implementation | Project `maxTurns`, model `turnLimits.implementation`, 50 |
+| In-loop review | Model `turnLimits.review`, global `reviewMaxTurns`; no cap or budget sentence when the context has no `retryPolicy` |
+| Second and roll-up review | Reviewer `maxTurns`, definition `maxTurns`, model `turnLimits.review`, global `reviewMaxTurns` |
+| Fix | Implementation model `turnLimits.fix`, 45 |
+| Claude planning | Planning model `turnLimits.planning`, 50 |
+
+The review model override is stored in the run's copied
+`retryPolicy.reviewMaxTurns`, so prompts, calls and failure reporting agree.
+A fallback model keeps the original stage's limit. Codex stages ignore saved
+turn limits and receive no turn cap; their existing review budget sentence is
+unchanged. Without saved settings or a configured run, existing limits apply.
+The local full loop keeps `opts.maxTurns ?? 50` and no review policy.

@@ -919,6 +919,7 @@ export interface ConfiguredRun {
   readonly provider: "anthropic" | "bedrock";
   /** Model settings keys the envelope decode dropped on use (AII-2414); names only, never values. */
   readonly modelSettingsUnapplied: UnappliedModelSetting[];
+  turnLimit(stage: "planning" | "implementation" | "review" | "fix"): number | undefined;
   createExecutor(args: ConfiguredExecutorArgs): LLMExecutor;
   /** Safe finish/dispose. Holds (does nothing) when a child may be live or a checkpoint is uncertain. */
   finish(handling: ModelAuthFinishHandling): Promise<boolean>;
@@ -1201,6 +1202,14 @@ function buildConfiguredRun(
     snapshot,
     provider,
     modelSettingsUnapplied,
+    turnLimit(stage) {
+      const selection = snapshot.stages[stage === "fix" ? "implementation" : stage];
+      if (selection.agent === "codex") return undefined;
+      const settings = options.modelSettings;
+      return settings && Object.hasOwn(settings, selection.model)
+        ? settings[selection.model].turnLimits?.[stage]
+        : undefined;
+    },
     createExecutor(args) {
       const selected = createStageExecutor({
         workspaceDir: args.workspaceDir,
@@ -1311,7 +1320,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     runnerPhase,
     callbackUrl,
     progressToken,
-    maxTurns,
+    maxTurns: projectMaxTurns,
     maxIterations,
     branchPrefix,
     skillsRepo,
@@ -1329,7 +1338,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     provider,
     claudeModel,
     groupingParent,
-    retryPolicy,
+    retryPolicy: globalRetryPolicy,
     reviewOnly,
     reviewFix,
     agentConfig,
@@ -1345,6 +1354,12 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     workspaceDir,
     options: opts.configured,
   });
+  const maxTurns = projectMaxTurns ?? configured?.turnLimit("implementation");
+  const reviewMaxTurns = configured?.turnLimit("review");
+  const retryPolicy = reviewMaxTurns === undefined
+    ? globalRetryPolicy
+    : { ...globalRetryPolicy, reviewMaxTurns };
+  const fixMaxTurns = configured?.turnLimit("fix");
   const branch = resolveBranch(workspaceDir, baseBranch, prNumber);
   const trustedReviewerDefinitions = await resolveTrustedReviewerDefinitions(reviewOnly?.reviewers ?? reviewers);
 
@@ -1480,6 +1495,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
       provider: configured ? configured.provider : provider,
       agentConfig: configured?.snapshot,
       maxTurns,
+      fixMaxTurns,
       maxIterations,
       branchPrefix,
       skillsRepo,
