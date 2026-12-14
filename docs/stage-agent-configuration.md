@@ -190,6 +190,45 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 ### Model settings
 
+Every per-model tuning value is held in the `ModelSettings/<backend>` Restate
+object: one map for each runner backend (`fly-machines`, `github-actions`, or
+`local-docker`), from the exact model id a run sends to one entry. An agent can
+read and change that map through the orchestrator's MCP, for one backend at a
+time, with no admin page step. Read it with
+`get_model_settings({ backend })` and save or remove one model with
+`set_model_settings({ backend, model, entry })`. For example, an agent sets
+Codex's reasoning effort for `gpt-6.1-sol` on GitHub Actions, then reads the map
+back:
+
+```text
+set_model_settings({ "backend": "github-actions", "model": "gpt-6.1-sol", "entry": { "codexConfig": { "model_reasoning_effort": "high" } } })
+get_model_settings({ "backend": "github-actions" })
+```
+
+The save's second text item reports one result per key of the entry; the read
+returns the map in its first text item and the allowed keys in its second. The
+same two calls on another backend change only that backend's map.
+
+An entry's key is one tuning value. Today the allowed keys are `body`,
+`contextTokens`, `env` and `codexConfig`; `get_model_settings` returns them as
+`allowedKeys`, and `set_model_settings` names each saved key as applied or
+unsupported. A later tuning value adds one key to the allowed-keys constant
+(`MODEL_SETTING_KEYS` in `src/model-settings.ts`) and to the runner code that
+applies it. The tools, the Restate object and the admin card stay as they are:
+they read the map and the constant, so a new key needs neither a new tool nor a
+page change.
+
+The per-model settings are a map from the exact model id a run sends to one entry:
+`{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
+adds to a model request, and `contextTokens` is the Claude Code context size (see
+[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)).
+The Models & providers page has a Model settings card with a runner selector, a
+read-only map, and controls to save or remove one model. At launch, the run config
+carries the selected backend’s map to the runner, and the runner
+applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
+own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
+warning.
+
 `codexConfig` is a nonempty plain object of Codex config names to values.
 
 | Codex config name | Allowed values |
@@ -216,20 +255,6 @@ For `local-docker`, rebuild the local runner image with `npm run dev:local` firs
 Orchestrator deployment and runner channel movement have no ordering guarantee
 (see [Runner images](runner-images.md)); a runner without AII-2405 refuses an unknown key.
 
-
-The per-model settings are a map from the exact model id a run sends to one entry:
-`{ "body": { ... }, "contextTokens": 1000000, "env": { "CLAUDE_CODE_EFFORT_LEVEL": "low" } }`. `body` holds request parameters the runner
-adds to a model request, and `contextTokens` is the Claude Code context size (see
-[Claude Code context size for OpenRouter](#claude-code-context-size-for-openrouter)). Each runner backend (`fly-machines`, `github-actions`, or `local-docker`) has its own map.
-Read it with `get_model_settings({ backend })` and save one model with
-`set_model_settings({ backend, model, entry })`. The Models & providers page has
-a Model settings card with a runner selector, a read-only map, and controls to
-save or remove one model. At launch, the run config carries the selected
-backend’s map to the runner, and the runner
-applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
-own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
-warning.
-
 The runner adds only the `body` keys a request does not already have; a key the request sets is
 left as it is. Claude Code already sends `output_config`, so a saved
 `body.output_config` has no effect: the meter’s `spliceAddedKeys` only adds missing keys.
@@ -252,12 +277,11 @@ or `AI_IMPLEMENT_RUNNER_IMAGE`, [runner-images.md](runner-images.md)). The map i
 shared by every project on a backend.
 
 An unknown key in an entry is stored and ignored until a version that knows it is
-deployed. A new tuning value is a new key of the model entry, added to the
-allowed-keys constant (`MODEL_SETTING_KEYS` in `src/model-settings.ts`), not a new
-tool. On save, the entry being written is checked strictly, so a bad value for a
-known key is still an error; the rest of the map is checked only for shape and
-size. At launch and in the runner, a key this version cannot apply is dropped with
-a warning naming `model:key (reason)` and never a value, so the launch and the run
+deployed; a save keeps it and reports it as unsupported, and neither the launch nor
+the run fails. On save, the entry being written is checked strictly, so a bad value
+for a known key is still an error; the rest of the map is checked only for shape and
+size. At launch and in the runner, a key this version cannot apply is dropped with a
+warning naming `model:key (reason)` and never a value, so the launch and the run
 continue. A structural fault or an over-size map still fails closed. Before
 reverting to a version without this change, remove every unknown key from each
 runner's map with `set_model_settings`; the older code refuses one at launch and
