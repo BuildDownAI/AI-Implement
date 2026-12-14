@@ -1,3 +1,4 @@
+import type { CodexConfig } from "../model-settings.js";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -101,6 +102,7 @@ export interface CodexTransportRunInput {
   model: string;
   /** Provider id for `thread/start`; "openai" when absent. */
   modelProvider?: string;
+  codexConfig?: CodexConfig;
   /** When set, the session sends `thread/resume` for this thread instead of `thread/start`. */
   resumeThreadId?: string;
   workspaceDir: string;
@@ -482,7 +484,7 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
         input: [{ type: "text", text: input.prompt }],
         model: input.model,
         approvalPolicy: "never",
-        collaborationMode: { mode: "default", settings: { model: input.model, reasoning_effort: null, developer_instructions: null } },
+        collaborationMode: { mode: "default", settings: { model: input.model, reasoning_effort: input.codexConfig?.model_reasoning_effort ?? null, developer_instructions: null } },
         ...(input.jsonSchema ? { outputSchema: input.jsonSchema } : {}),
       });
     };

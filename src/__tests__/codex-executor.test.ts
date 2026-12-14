@@ -3107,3 +3107,41 @@ describe("exec session request usage", () => {
     expect(result.telemetry?.requestUsage).toBeNull();
   });
 });
+
+describe("trusted per-call Codex configuration", () => {
+  it.each(["implementation", "planning", "review"] as const)("filters configuration for %s argv and transport and logs names once", async (agentStage) => {
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
+    const clean = { model_reasoning_effort: "low", model_reasoning_summary: "concise" } as const;
+    const run = vi.fn(async (_input: CodexTransportRunInput): Promise<CodexTransportResult> => ({
+      result: { stdout: "done", exitCode: 0, tokensUsed: 0 },
+      sawUnsafe: false, stopReason: null,
+    }));
+    const { executor, log } = make([{ stdout: message("done"), dieOn: ["SIGTERM"] }], {
+      ...(agentStage === "implementation" ? {} : { protocolDriver: { policy: agentStage, run } }),
+    });
+    await executor.invoke({ ...base, agentStage, codexConfig: { ...clean, sandbox_mode: "danger-full-access", future: "secret" } as never });
+    const args = log[0].args;
+    for (const [name, value] of Object.entries(clean)) {
+      const index = args.indexOf(`${name}=${JSON.stringify(value)}`);
+      expect(index).toBeGreaterThan(0);
+      expect(args[index - 1]).toBe("-c");
+      expect(index).toBeLessThan(args.findIndex(a => a.startsWith("model_provider=")));
+    }
+    expect(args.join(" ")).not.toContain("secret");
+    if (agentStage !== "implementation") expect(run.mock.calls[0][0].codexConfig).toEqual(clean);
+    const lines = logged.mock.calls.map(c => c.join(" ")).filter(s => s.includes("applied codexConfig"));
+    expect(lines).toEqual(["[codex] applied codexConfig names: model_reasoning_effort, model_reasoning_summary"]);
+    expect(lines[0]).not.toContain("low");
+    expect(lines[0]).not.toContain("concise");
+  });
+
+  it("drops disallowed values before argv and transport", async () => {
+    const run = vi.fn(async (_input: CodexTransportRunInput): Promise<CodexTransportResult> => ({
+      result: { stdout: "done", exitCode: 0, tokensUsed: 0 }, sawUnsafe: false, stopReason: null,
+    }));
+    const { executor, log } = make([{ dieOn: ["SIGTERM"] }], { protocolDriver: { policy: "planning", run } });
+    await executor.invoke({ ...base, agentStage: "planning", codexConfig: { model_reasoning_effort: 123, model_reasoning_summary: "bogus" } as never });
+    expect(run.mock.calls[0][0].codexConfig).toEqual({});
+    expect(log[0].args.join(" ")).not.toContain("model_reasoning_");
+  });
+});

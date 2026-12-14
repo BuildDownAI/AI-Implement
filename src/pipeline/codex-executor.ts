@@ -1,3 +1,4 @@
+import { filterCodexConfig } from "../model-settings.js";
 import fsPromises, { open, lstat } from "node:fs/promises";
 import { parseCodexSessionUsage } from "./codex-session-usage.js";
 import { spawn } from "node:child_process";
@@ -522,6 +523,8 @@ export class CodexExecutor implements LLMExecutor {
   }
 
   async invoke(params: InvokeParams): Promise<LLMResult> {
+    params = { ...params, codexConfig: filterCodexConfig(params.codexConfig) };
+    console.log(`[codex] applied codexConfig names: ${Object.keys(params.codexConfig!).join(", ")}`);
     if (this.held) throw new CodexRecoveryRequiredError("held");
     // Planning and review each require the app-server driver of their own policy; neither may fall back to exec.
     // A policy-less driver is accepted for planning only (pre-existing injected drivers); review demands its own.
@@ -862,6 +865,7 @@ export class CodexExecutor implements LLMExecutor {
       "--json",
       "--ignore-user-config",
       "--ignore-rules",
+      ...Object.entries(params.codexConfig ?? {}).flatMap(([name, value]) => ["-c", `${name}=${JSON.stringify(value)}`]),
       "--model",
       params.model,
       ...(provider === "openrouter" ? openrouterProviderArgs(this.options.openrouterSessionId, meterBaseUrl) : provider === "chatgpt-plan" ? chatgptPlanProviderArgs(meterBaseUrl) : meterBaseUrl ? openaiApiKeyProviderArgs(meterBaseUrl) : ["-c", `model_provider="${CODEX_PROVIDER}"`]),
@@ -877,7 +881,7 @@ export class CodexExecutor implements LLMExecutor {
     return args;
   }
 
-  /** Trusted app-server argv. Nothing here is model- or repository-controlled; config comes only from argv. */
+  /** Trusted app-server argv, including only allowlisted per-model configuration. */
   private buildAppServerArgs(params: InvokeParams, provider?: CodexProviderKind, apiKey = false, baseUrl?: string, modelCatalogPath?: string, meterBaseUrl?: string): string[] {
     // The pinned app-server accepts only --stdio/--strict-config/-c: no --ignore-* flags. Isolation comes
     // from the executor-owned trusted CODEX_HOME and empty cwd (see createAppServerView); --strict-config
@@ -885,6 +889,7 @@ export class CodexExecutor implements LLMExecutor {
     return [
       "app-server",
       "--strict-config",
+      ...Object.entries(params.codexConfig ?? {}).flatMap(([name, value]) => ["-c", `${name}=${JSON.stringify(value)}`]),
       "-c",
       `model=${JSON.stringify(params.model)}`,
       ...(provider === "openrouter"
@@ -1226,6 +1231,7 @@ export class CodexExecutor implements LLMExecutor {
           io: { stdin: proc.stdin, stdout: proc.stdout, halt: haltController.signal },
           prompt: params.prompt,
           model: params.model,
+          codexConfig: params.codexConfig,
           ...(provider === "openrouter"
             ? { modelProvider: OPENROUTER_PROVIDER }
             : provider === "chatgpt-plan"

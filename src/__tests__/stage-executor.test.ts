@@ -2239,3 +2239,44 @@ describe("call details contract", () => {
     }
   });
 });
+
+describe("per-call codexConfig", () => {
+  it.each(["planning", "implementation", "review"] as const)("uses only the selected %s model, including a cached fallback", async (stage) => {
+    const snap = structuredClone(snapshot);
+    snap.stages[stage] = { ...snap.stages.planning, model: "primary" };
+    snap.profiles[stage] = snap.profiles.planning;
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce({ ...ok, exitCode: 1, failure: {
+      category: "transient", code: "PROVIDER_OVERLOADED", stage,
+      attempt: 1, retryable: false, message: "overloaded", evidence: { truncated: false },
+    } }).mockResolvedValue(ok);
+    const createCodex = vi.fn(() => codex);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(), createCodex,
+      fallbackModels: { [stage]: "fallback" },
+      modelSettings: {
+        primary: { codexConfig: { model_reasoning_effort: "low" } },
+        fallback: { codexConfig: { model_reasoning_summary: "concise" } },
+      },
+    });
+    for (let n = 0; n < 2; n++) await ex.invoke({ ...base, agentStage: stage, codexConfig: { model_reasoning_effort: "max" } });
+    expect(codex.invoke.mock.calls.map(([p]) => p.codexConfig)).toEqual([
+      { model_reasoning_effort: "low" }, { model_reasoning_summary: "concise" },
+    ]);
+    expect(createCodex).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards caller config for Claude and for a Codex model without settings", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createClaude: () => claude as never, createCodex: () => codex,
+      modelSettings: { "claude-impl": { codexConfig: { model_reasoning_effort: "low" } } },
+    });
+    for (const stage of ["implementation", "planning"] as const)
+      await ex.invoke({ ...base, agentStage: stage, codexConfig: { model_reasoning_effort: "max" } });
+    expect(claude.invoke.mock.calls[0][0]).not.toHaveProperty("codexConfig");
+    expect(codex.invoke.mock.calls[0][0]).not.toHaveProperty("codexConfig");
+  });
+});

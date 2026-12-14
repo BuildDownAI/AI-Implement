@@ -277,6 +277,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       // Snapshot values always win; caller and repository model/timeout values are discarded.
       const call: InvokeParams = { ...params, model: selection.model, invocationTimeoutMs: selection.invocationTimeoutMs };
       delete call.openrouterBaseUrl;
+      delete call.codexConfig;
       // Codex has a timeout, not a native turn cap: never forward one.
       if (selection.agent === "codex") delete call.maxTurns;
 
@@ -286,6 +287,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       const settings = options.modelSettings && Object.hasOwn(options.modelSettings, selection.model)
         ? options.modelSettings[selection.model]
         : undefined;
+      if (selection.agent === "codex" && settings?.codexConfig) call.codexConfig = settings.codexConfig;
       // An empty body asks for nothing, so it behaves like no body.
       const addBody = settings?.body && Object.keys(settings.body).length > 0 ? settings.body : undefined;
       const contextTokens = settings?.contextTokens;
