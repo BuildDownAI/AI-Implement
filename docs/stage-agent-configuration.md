@@ -205,9 +205,11 @@ set_model_settings({ "backend": "github-actions", "model": "gpt-6.1-sol", "entry
 get_model_settings({ "backend": "github-actions" })
 ```
 
-The save's second text item reports one result per key of the entry; the read
-returns the map in its first text item and the allowed keys in its second. The
-same two calls on another backend change only that backend's map.
+The save's second text item reports one result per key of the entry and one
+dotted result `<key>.<name>` for each nested `codexConfig` or `turnLimits` name;
+a top-level key that contains a dot is refused. The read returns the map in its
+first text item and the allowed keys in its second. The same two calls on
+another backend change only that backend's map.
 
 An entry's key is one tuning value. Today the allowed keys are `body`,
 `contextTokens`, `env`, `turnLimits` and `codexConfig`; `get_model_settings` returns them as
@@ -235,6 +237,7 @@ warning.
 (an integer from 5 to 200). The runner consumes these limits at run start;
 review uses the review model’s `turnLimits.review`, with a built-in default of 30.
 The Settings page retry policy does not configure the review limit.
+See [Turn limits](#turn-limits) below.
 Like `codexConfig`, save rejects non-object, empty, or invalid known values,
 but preserves unknown names. Use removes unknown or invalid names individually
 and removes the parent when none remain. Results include each dotted name;

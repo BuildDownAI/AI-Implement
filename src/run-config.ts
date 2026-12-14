@@ -512,11 +512,15 @@ export function decodeRunConfig(encoded: string): RunConfigV1 {
 }
 
 /** Trusted-transport decoder: also returns the validated credentials namespace when present. */
-export function decodeTrustedRunConfig(encoded: string): RunConfigV1 {
-  return decodeEnvelope(encoded, true);
+export function decodeTrustedRunConfig(encoded: string, options: { quietModelSettings?: boolean } = {}): RunConfigV1 {
+  return decodeEnvelope(encoded, true, options);
 }
 
-function decodeEnvelope(encoded: string, trusted: boolean): RunConfigV1 {
+function decodeEnvelope(
+  encoded: string,
+  trusted: boolean,
+  options: { quietModelSettings?: boolean } = {},
+): RunConfigV1 {
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8"));
@@ -543,7 +547,7 @@ function decodeEnvelope(encoded: string, trusted: boolean): RunConfigV1 {
   if (cfg.agentConfig !== undefined) cfg.agentConfig = validateResolvedAgentSnapshot(cfg.agentConfig);
   // Independent of agentConfig; validated whenever present so malformed credentials never pass silently.
   const credentials = cfg.credentials === undefined ? undefined : validateRunCredentials(cfg.credentials);
-  const picked = pickKnownKeysWithModelSettingsResults(cfg as RunConfigV1);
+  const picked = pickKnownKeysWithModelSettingsResults(cfg as RunConfigV1, options.quietModelSettings !== true);
   const known = picked.config;
   if (picked.modelSettingsUnapplied.length > 0) known.modelSettingsUnapplied = picked.modelSettingsUnapplied;
   if (trusted && credentials !== undefined) known.credentials = credentials;
@@ -806,6 +810,7 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
 
 function pickKnownKeysWithModelSettingsResults(
   cfg: RunConfigV1,
+  reportUnsupportedModelSettings = true,
 ): { config: RunConfigV1; modelSettingsUnapplied: UnappliedModelSetting[] } {
   const { v, issue, prNumber, baseBranch, runnerPhase, branchPrefix, skillsRepo,
     runnerCallbackUrl, maxTurns, maxIterations, commentInstruction, sensitiveFiles,
@@ -824,8 +829,9 @@ function pickKnownKeysWithModelSettingsResults(
     if (!checked.ok) throw new Error(`invalid run_config.modelSettings: ${checked.error}`);
     modelSettingsUnapplied = unappliedModelSettings(checked.results);
     const unsupported = unsupportedModelSettingPairs(checked.results);
-    if (unsupported.length > 0) {
-      // Names only: a setting value never reaches a log line.
+    if (unsupported.length > 0 && reportUnsupportedModelSettings) {
+      // Names only: a setting value never reaches a log line. A trusted decode that only reads
+      // credentials passes reportUnsupportedModelSettings=false, so a run logs this once.
       console.warn(`[run-config] Ignoring unsupported model settings keys: ${unsupported.join(", ")}`);
     }
     out.modelSettings = checked.value;
