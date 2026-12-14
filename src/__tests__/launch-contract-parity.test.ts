@@ -81,7 +81,7 @@ const TOKEN_SECRET = "parity-token-secret-parity-token-secret";
 const CALLBACK_URL = "https://orch.example";
 
 /** A non-default policy: a path that sends DEFAULT_RETRY_POLICY instead of getRetryPolicy() fails. */
-const STORED_RETRY_POLICY: RetryPolicy = { ...DEFAULT_RETRY_POLICY, requestRetries: 5, stageRetries: 3, reviewMaxTurns: 44 };
+const STORED_RETRY_POLICY: RetryPolicy = { ...DEFAULT_RETRY_POLICY, requestRetries: 5, stageRetries: 3 };
 
 /** A mapping with every field the envelope reads set to a non-default value. */
 const MAPPING = makeMapping({

@@ -156,8 +156,8 @@ reviewer appears as an advisory preview. Test both directions of disagreement.
 
 In **Projects**, edit the project's reviewer settings to set **Max turns** for
 each internal reviewer. A blank value inherits the reviewer's own default, or
-the global **Review Max Turns** under **Settings**. Both built-in reviewers
-inherit that global limit (30 by default). These limits are separate from the
+the review model’s `turnLimits.review` in **Models & providers · Model settings**.
+Both built-in reviewers inherit that model limit (30 by default). These limits are separate from the
 implementation's Max Turns.
 
 If a reviewer reaches its limit or cannot return a valid report, the remaining
