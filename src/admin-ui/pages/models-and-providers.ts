@@ -25,9 +25,10 @@ export const modelsAndProvidersHtml = `
         <label for="mp-settings-backend">Runner</label>
         <select class="input" id="mp-settings-backend"><option>fly-machines</option><option>github-actions</option><option>local-docker</option></select>
         <pre id="mp-settings-view" aria-label="Runner model settings"></pre>
+        <ul id="mp-settings-allowed-keys" class="field-hint" hidden></ul>
         <div id="mp-settings-controls"></div>
         <div id="mp-settings-status" role="status"></div>
-        <div class="field-hint">Settings apply to every project on the selected runner. The key is the exact model id. body holds request body parameters that the runner adds when the request does not have them. contextTokens is the context size for Claude Code. env holds Claude Code environment variables.</div>
+        <div class="field-hint">Settings apply to every project on the selected runner. The key is the exact model id.</div>
       </div>
     </div>
 
@@ -155,9 +156,14 @@ export const modelsAndProvidersScript = `(function () {
     const selector = document.getElementById('mp-settings-backend');
     const view = document.getElementById('mp-settings-view');
     const status = document.getElementById('mp-settings-status');
+    const allowedKeys = document.getElementById('mp-settings-allowed-keys');
     const current = function () { return generation === mpSettingsGeneration && selector.value === backend; };
     status.textContent = 'Loading…';
-    if (tool === 'get_model_settings') view.textContent = '';
+    if (!mutation) {
+      view.textContent = '';
+      allowedKeys.replaceChildren();
+      allowedKeys.hidden = true;
+    }
     try {
       const res = await window.api('/api/tools/' + tool, { method: 'POST', body: JSON.stringify({ args: args }) });
       const answer = await res.json();
@@ -168,9 +174,31 @@ export const modelsAndProvidersScript = `(function () {
       try { map = JSON.parse(text); } catch (_) { throw new Error('Invalid model settings response'); }
       if (map && map.status >= 400) throw new Error((map.body && map.body.error) || 'Model settings tool failed');
       if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('Invalid model settings response');
+      // The second item is optional; older runners and malformed metadata must
+      // not turn an otherwise successful request into an error.
+      let metadata;
+      try { metadata = JSON.parse(answer.content[1].text); } catch (_) {}
       if (!current()) return;
+      if (!mutation && metadata && Array.isArray(metadata.allowedKeys)) {
+        metadata.allowedKeys.forEach(function (key) {
+          if (!key || typeof key !== 'object') return;
+          const item = document.createElement('li');
+          item.textContent = key.name + ' (' + key.harness + '): ' + key.description;
+          allowedKeys.appendChild(item);
+        });
+        allowedKeys.hidden = !allowedKeys.firstChild;
+      }
       view.textContent = JSON.stringify(map, null, 2);
-      status.textContent = tool === 'get_model_settings' ? '' : (args.entry === null ? 'Removed.' : 'Saved.');
+      let message = !mutation ? '' : (args.entry === null ? 'Removed.' : 'Saved.');
+      if (mutation && args.entry !== null && metadata && metadata.results && typeof metadata.results === 'object') {
+        const unsupported = Object.entries(metadata.results).filter(function (pair) {
+          return pair[1] && pair[1].status === 'unsupported';
+        }).map(function (pair) {
+          return pair[0] + (pair[1].reason ? ' (' + pair[1].reason + ')' : '');
+        });
+        if (unsupported.length) message += ' Not applied: ' + unsupported.join(', ');
+      }
+      status.textContent = message;
     } catch (err) {
       if (current()) status.textContent = err.message;
     } finally {
