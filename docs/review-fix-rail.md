@@ -353,11 +353,19 @@ decision 4). Instead the issue is routed into this same queue with reason `open_
 A **merged** PR gets no dispatch and no queue row — merge reconciliation completes the issue.
 The exception is a restarted issue: when the issue has a planning run newer than that merged PR
 (`hasPlanningRowNewerThanLatestPr`, `src/log.ts`), the guard dispatches a fresh implementation
-instead, because the reconciliation it would otherwise wait for already ran. A PR state lookup
-that fails (network/API error) blocks dispatch for that tick only, so the issue is
-re-evaluated on the next poll rather than falling through to a fresh implementation. A **closed,
+instead, because the reconciliation it would otherwise wait for already ran. A **closed,
 unmerged** PR still gets a fresh implementation, on the assumption a human closed it to start over.
-This check only applies to implementation dispatches, never planning.
+A PR state lookup that fails (network/API error) blocks dispatch for that tick only, so the issue
+is re-evaluated on the next poll rather than falling through to a fresh implementation.
+
+Both fresh-implementation outcomes share one exception. Before dispatching, the guard looks up
+the newest open stored `implementation` link again (the same selection the fallback uses). When
+that link names a different PR than the job-row PR, it reads that PR's state from GitHub: an open
+PR routes the issue to a review-fix run for it, exactly as the job-row open path does; an
+unavailable state blocks the tick; and a closed or merged linked PR keeps the fresh dispatch.
+This catches the timed-out restart whose newer PR never reached the job row (AII-2409). A link
+naming the job-row PR itself changes nothing, since its state is already known. This check only
+applies to implementation dispatches, never planning.
 
 ## Post-run: universal Restate routing
 

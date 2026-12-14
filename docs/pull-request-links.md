@@ -63,7 +63,7 @@ Backfill cannot recover already-pruned jobs or closed PRs with no surviving job 
 
 ## Readers and outcomes
 
-- `src/index.ts`: the open-PR guard `guardOpenPrBeforeImplementationDispatch` reads the job row's PR URL first and, when the job row has no PR URL, falls back to the newest open stored link with the `implementation` role.
+- `src/index.ts`: the open-PR guard `guardOpenPrBeforeImplementationDispatch` reads the job row's PR URL first and, when the job row has no PR URL, falls back to the newest open stored link with the `implementation` role. When the job-row PR is closed, or merged behind a newer planning run, the guard checks that same newest open link before dispatching fresh: a different open PR routes to a review-fix run, an unavailable state blocks the tick, and a closed or merged link — or one naming the job-row PR itself — leaves the fresh dispatch in place.
 - `src/open-pulls.ts`: `listOpenPulls` uses `findLinkByPr` for `tracked`, issue metadata, mapping ownership and `pr.role`. Job history supplies optional `lastJob` only. A stored link with a null identifier can still be tracked while returning `issue: null`. See [Spotter status tools](spotter-status-tools.md) for the response contract and five-minute fallback rules for both status tools.
 - `src/poll-merged-prs.ts`: `detectMergedPrs` walks `listLinksByOutcome("open")`, independent of job retention, and checks GitHub for terminal PRs. Missing mappings and unreadable PR states leave links open for retry.
 - `src/webhook.ts`: the merged-PR webhook reads `findLinkByPr`; an unknown PR is ignored. Both merge detectors use the stored issue identity for reconciliation.
