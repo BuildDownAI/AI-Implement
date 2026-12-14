@@ -26,7 +26,7 @@ import { NoopStepReporter } from "../pipeline/reporter.js";
 import { buildImplRunConfig, encodeRunConfig } from "../run-config.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { sanitizeAttribution } from "../pipeline/types.js";
-import type { PipelineContext, PipelineDefinition, StepModule, StepReporter } from "../pipeline/types.js";
+import type { PipelineContext, PipelineDefinition, Step, StepModule, StepReporter } from "../pipeline/types.js";
 import { __resetPublicationCredentialForTests } from "../publication-credential.js";
 import { DISPOSITIONS_FILE, stableReviewFindingKey, type FindingDisposition } from "../pipeline/finding-dispositions.js";
 import { CYCLE_SUMMARY_FILE, type CycleSummary } from "../pipeline/cycle-summary.js";
@@ -5232,6 +5232,115 @@ describe("configured (opted-in) autonomous runs", () => {
   function stubConfiguredEnv(): void {
     for (const [k, v] of Object.entries(envelopeEnv(snap, makeGrant(snap)))) vi.stubEnv(k, v);
   }
+
+  /** Stubs a configured envelope carrying raw modelSettings; encode would drop an unknown key first. */
+  function stubConfiguredEnvWithModelSettings(modelSettings: unknown): void {
+    const env = envelopeEnv(snap, makeGrant(snap));
+    const cfg = JSON.parse(Buffer.from(env.AI_IMPLEMENT_RUN_CONFIG!, "base64").toString("utf-8")) as Record<string, unknown>;
+    cfg.modelSettings = modelSettings;
+    env.AI_IMPLEMENT_RUN_CONFIG = Buffer.from(JSON.stringify(cfg), "utf-8").toString("base64");
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+  }
+
+  function recordingReporter(): { reporter: StepReporter; steps: Step[] } {
+    const steps: Step[] = [];
+    return {
+      reporter: { report: vi.fn(async (step: Step) => { steps.push(step); }) },
+      steps,
+    };
+  }
+
+  it("reports one completed model-settings step for dropped keys without values", async () => {
+    const modelSettings = {
+      "gpt-impl": {
+        cache: "SENTINEL-CACHE",
+        codexConfig: { futureTuning: "SENTINEL-CODEX", model_reasoning_effort: "low" },
+      },
+      "claude-review": { contextTokens: 0 },
+      "claude-plan": { contextTokens: 1000 },
+    };
+    stubConfiguredEnvWithModelSettings(modelSettings);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { reporter, steps } = recordingReporter();
+      const c = capture();
+      const result = await runAutonomous({
+        workspaceDir, ...c, reporter,
+        configured: { modelAuthClient: fakeClient(), now: () => NOW },
+      });
+      expect(result.exitCode).toBe(0);
+      const reported = steps.filter((step) => step.id === "model-settings");
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toMatchObject({
+        id: "model-settings",
+        type: "custom",
+        status: "completed",
+        parent_step_id: null,
+        inputs: {},
+        outputs: {
+          unapplied: [
+            { model: "gpt-impl", key: "cache", status: "unsupported", reason: "unknown_setting" },
+            { model: "gpt-impl", key: "codexConfig.futureTuning", status: "unsupported", reason: "unknown_setting" },
+            { model: "claude-review", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
+          ],
+        },
+        logs_url: null,
+      });
+      expect(JSON.stringify(reported[0])).not.toContain("SENTINEL");
+      expect(warn).toHaveBeenCalled();
+      for (const [line] of warn.mock.calls) expect(String(line)).not.toContain("SENTINEL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["empty", {}],
+    ["all valid", { "gpt-impl": { contextTokens: 1000 } }],
+  ])("reports no model-settings step when modelSettings is %s", async (_label, modelSettings) => {
+    stubConfiguredEnvWithModelSettings(modelSettings);
+    const { reporter, steps } = recordingReporter();
+    const c = capture();
+    const result = await runAutonomous({
+      workspaceDir, ...c, reporter,
+      configured: { modelAuthClient: fakeClient(), now: () => NOW },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(steps.filter((step) => step.id === "model-settings")).toEqual([]);
+  });
+
+  it("reports dropped keys from a legacy envelope with no configured snapshot", async () => {
+    const envelope = {
+      v: 1,
+      issue: { id: "i1", identifier: "AII-1", title: "t", description: "d" },
+      modelSettings: { m: { futureTuning: "SENTINEL-LEGACY" } },
+    };
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", Buffer.from(JSON.stringify(envelope), "utf-8").toString("base64"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { reporter, steps } = recordingReporter();
+      const { pipeline, runner } = makeSingleStepPipeline("noop", { run: vi.fn().mockResolvedValue({}) });
+      const result = await runAutonomous({ workspaceDir, pipeline, runner, reporter, llmExecutor: makeExecutor() });
+      expect(result.exitCode).toBe(0);
+      const reported = steps.filter((step) => step.id === "model-settings");
+      expect(reported).toHaveLength(1);
+      expect(reported[0]).toMatchObject({
+        id: "model-settings",
+        type: "custom",
+        status: "completed",
+        inputs: {},
+        outputs: {
+          unapplied: [{ model: "m", key: "futureTuning", status: "unsupported", reason: "unknown_setting" }],
+        },
+      });
+      expect(JSON.stringify(reported[0])).not.toContain("SENTINEL");
+      expect(warn).toHaveBeenCalled();
+      for (const [line] of warn.mock.calls) expect(String(line)).not.toContain("SENTINEL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   /** Captures the context the runner builds; optionally invokes the executor from inside a step. */
   function capture(invokeStage?: "implementation" | "review") {

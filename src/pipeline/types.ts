@@ -9,7 +9,7 @@ import type { FailureRecord } from "./failure-classification.js";
 import { STAGE_NAMES, type AccountAuthMode, type StageName } from "../agent-config.js";
 import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
 
-export type StepStatus = "running" | "passed" | "failed" | "skipped" | "cancelled";
+export type StepStatus = "running" | "passed" | "failed" | "skipped" | "cancelled" | "completed";
 
 export type StepType =
   | "clone"

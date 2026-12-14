@@ -263,6 +263,13 @@ reverting to a version without this change, remove every unknown key from each
 runner's map with `set_model_settings`; the older code refuses one at launch and
 in the runner.
 
+When the runner drops a key, the run records one `model-settings` step
+(`type: "custom"`, `status: "completed"`, empty inputs, and `outputs.unapplied`
+listing each dropped `{ model, key, status: "unsupported", reason }` — model id,
+key name, status and reason only, never a value). Read it with `get_run_details`
+and `stepId: "model-settings"`. A planning run has no step reporter and logs the
+warning only.
+
 It never logs the settings or a request body. The rules are fail-closed: a call
 does not go out when a saved `body` cannot be applied.
 
