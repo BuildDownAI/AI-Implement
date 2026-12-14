@@ -189,3 +189,10 @@ describe("runner backend source line", () => {
     expect(settingsScript).not.toContain("Restate not read yet");
   });
 });
+
+it("omits the legacy global review turn setting from markup and script", () => {
+  for (const source of [settingsHtml, settingsScript]) {
+    expect(source).not.toContain("rp-reviewMaxTurns");
+    expect(source).not.toContain("reviewMaxTurns");
+  }
+});

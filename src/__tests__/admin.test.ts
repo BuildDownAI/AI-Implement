@@ -2913,7 +2913,7 @@ describe("admin settings", () => {
       ["an empty path segment", "ghcr.io//", undefined],
     ])("POST rejects %s with 400 and writes nothing", async (_label, value, message) => {
       const token = await login("secret");
-      const res = await post(token, { runnerImageAllowedPrefixes: value, retryPolicy: { reviewMaxTurns: 60 } });
+      const res = await post(token, { runnerImageAllowedPrefixes: value, retryPolicy: { stageRetries: 0 } });
       expect(res.statusCode).toBe(400);
       if (message) expect(JSON.parse(res.body).error).toBe(message);
       const after = await get(token);
@@ -3052,24 +3052,27 @@ describe("admin settings", () => {
     expect(JSON.parse(after.body).retryPolicy).toEqual(JSON.parse(after.body).retryPolicyDefaults);
   });
 
-  it("POST /api/settings with retryPolicy.reviewMaxTurns = 2 returns 400", async () => {
+  it("POST /api/settings with legacy retryPolicy.reviewMaxTurns = 2 is ignored", async () => {
     const token = await login("secret");
     const res = await request("/api/settings", "POST", "secret", { retryPolicy: { reviewMaxTurns: 2 } }, token);
-    expect(res.statusCode).toBe(400);
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body).retryPolicy.reviewMaxTurns).toBe(30);
   });
 
-  it("POST /api/settings with retryPolicy.reviewMaxTurns = 60 persists and is returned by GET", async () => {
+  it("POST /api/settings with legacy reviewMaxTurns saves other fields and returns the default", async () => {
     const token = await login("secret");
-    const res = await request("/api/settings", "POST", "secret", { retryPolicy: { reviewMaxTurns: 60 } }, token);
+    const res = await request("/api/settings", "POST", "secret", { retryPolicy: { reviewMaxTurns: 40, stageRetries: 0 } }, token);
     expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.body).retryPolicy.reviewMaxTurns).toBe(60);
+    expect(JSON.parse(res.body).retryPolicy.reviewMaxTurns).toBe(30);
+    expect(JSON.parse(res.body).retryPolicy.stageRetries).toBe(0);
     const after = await request("/api/settings", "GET", "secret", undefined, token);
-    expect(JSON.parse(after.body).retryPolicy.reviewMaxTurns).toBe(60);
+    expect(JSON.parse(after.body).retryPolicy.reviewMaxTurns).toBe(30);
+    expect(JSON.parse(after.body).retryPolicy.stageRetries).toBe(0);
   });
 
   it("POST /api/settings with retryPolicy: null resets to defaults", async () => {
     const token = await login("secret");
-    await request("/api/settings", "POST", "secret", { retryPolicy: { reviewMaxTurns: 60 } }, token);
+    await request("/api/settings", "POST", "secret", { retryPolicy: { stageRetries: 0 } }, token);
     const res = await request("/api/settings", "POST", "secret", { retryPolicy: null }, token);
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body).retryPolicy).toEqual(JSON.parse(res.body).retryPolicyDefaults);
@@ -3089,14 +3092,14 @@ describe("admin settings", () => {
     expect(res.statusCode).toBe(400);
   });
 
-  it("saving {} after reviewMaxTurns was set to 60 resets it to the default of 30", async () => {
+  it("saving {} resets previously saved retry fields to defaults", async () => {
     const token = await login("secret");
-    await request("/api/settings", "POST", "secret", { retryPolicy: { reviewMaxTurns: 60 } }, token);
+    await request("/api/settings", "POST", "secret", { retryPolicy: { stageRetries: 0 } }, token);
     const res = await request("/api/settings", "POST", "secret", { retryPolicy: {} }, token);
     expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.body).retryPolicy.reviewMaxTurns).toBe(30);
+    expect(JSON.parse(res.body).retryPolicy).toEqual(JSON.parse(res.body).retryPolicyDefaults);
     const after = await request("/api/settings", "GET", "secret", undefined, token);
-    expect(JSON.parse(after.body).retryPolicy.reviewMaxTurns).toBe(30);
+    expect(JSON.parse(after.body).retryPolicy).toEqual(JSON.parse(after.body).retryPolicyDefaults);
   });
 
   it("GET /api/settings returns linearPickupLabel with value/effective/default", async () => {

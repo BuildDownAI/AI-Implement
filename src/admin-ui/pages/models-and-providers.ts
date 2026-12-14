@@ -46,7 +46,7 @@ export const modelsAndProvidersHtml = `
           <tbody id="mp-stage-rows"></tbody>
         </table>
         </div>
-        <div class="text-tertiary" style="font-size:11px;margin-top:6px">Blank fields inherit. The limit is an elapsed time in milliseconds for either agent. Claude turn caps are separate: Max Turns per project, and Review Max Turns under Retry Policy on the Settings page.</div>
+        <div class="text-tertiary" style="font-size:11px;margin-top:6px">Blank fields inherit. The limit is an elapsed time in milliseconds for either agent. Turn caps are separate: configure the review model’s turnLimits.review in the Model settings card above (default 30). Max Turns per project remains an override.</div>
         <div class="field-hint">The first account is the stage account; later accounts are fallbacks. A fallback model may be blank only when its profile uses the same agent as the first account.</div>
         <div class="field-hint">A project that overrides the account profile on its Agents tab uses these defaults as fallbacks after its project account, subject to subscription ordering.</div>
         <div id="mp-stage-hints" class="text-tertiary" style="font-size:11px;margin-top:6px"></div>

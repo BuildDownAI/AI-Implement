@@ -134,10 +134,6 @@ export const settingsHtml = `
           <label>Backoff Jitter <span class="text-tertiary">(fraction subtracted, 0 = none, 1 = up to &minus;100%)</span></label>
           <input class="input" id="rp-backoffJitter" type="number" min="0" max="1" step="0.05">
         </div>
-        <div class="field">
-          <label>Review Max Turns <span class="text-tertiary">(in-loop and second review)</span></label>
-          <input class="input" id="rp-reviewMaxTurns" type="number" min="5" max="200" step="1">
-        </div>
         <div style="display:flex;gap:6px;margin-top:8px">
           <button class="btn btn-primary btn-sm" onclick="saveRetryPolicy()">Save</button>
           <button class="btn btn-sm" onclick="resetRetryPolicy()">Reset to defaults</button>
@@ -176,7 +172,7 @@ export const settingsHtml = `
 
 export const settingsScript = `
 (function () {
-  var RETRY_POLICY_FIELDS = ['requestRetries', 'stageRetries', 'pushRetries', 'backoffInitialMs', 'backoffMaxMs', 'backoffJitter', 'reviewMaxTurns'];
+  var RETRY_POLICY_FIELDS = ['requestRetries', 'stageRetries', 'pushRetries', 'backoffInitialMs', 'backoffMaxMs', 'backoffJitter'];
 
   function populateRetryPolicy(policy, defaults) {
     RETRY_POLICY_FIELDS.forEach(function (field) {

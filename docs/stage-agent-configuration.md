@@ -234,8 +234,10 @@ warning.
 `turnLimits` is a nonempty plain object for Claude Code only, saved through
 `set_model_settings` like the other model settings. Its optional names are
 `planning`, `implementation`, and `fix` (integers from 1 to 200), and `review`
-(an integer from 5 to 200, matching `retryPolicy.reviewMaxTurns`). The runner
-consumes them at run start; see [Turn limits](#turn-limits) below.
+(an integer from 5 to 200). The runner consumes these limits at run start;
+review uses the review model’s `turnLimits.review`, with a built-in default of 30.
+The Settings page retry policy does not configure the review limit.
+See [Turn limits](#turn-limits) below.
 Like `codexConfig`, save rejects non-object, empty, or invalid known values,
 but preserves unknown names. Use removes unknown or invalid names individually
 and removes the parent when none remain. Results include each dotted name;
@@ -732,8 +734,8 @@ and `fix`; fix uses the implementation model. Only own model keys are read.
 | Stage | Limit precedence |
 | --- | --- |
 | Implementation | Project `maxTurns`, model `turnLimits.implementation`, 50 |
-| In-loop review | Model `turnLimits.review`, global `reviewMaxTurns`; no cap or budget sentence when the context has no `retryPolicy` |
-| Second and roll-up review | Reviewer `maxTurns`, definition `maxTurns`, model `turnLimits.review`, global `reviewMaxTurns` |
+| In-loop review | Model `turnLimits.review`, built-in default 30; no cap or budget sentence when the context has no `retryPolicy` |
+| Second and roll-up review | Reviewer `maxTurns`, definition `maxTurns`, model `turnLimits.review`, built-in default 30 |
 | Fix | Implementation model `turnLimits.fix`, 45 |
 | Claude planning | Planning model `turnLimits.planning`, 50 |
 

@@ -674,9 +674,10 @@ For Restate's own UI, run `fly proxy 9070:9070 -a <app>` and open `http://127.0.
 `turnLimits` is a nonempty plain object for Claude Code only, saved through
 `set_model_settings` like the other model settings. Its optional names are
 `planning`, `implementation`, and `fix` (integers from 1 to 200), and `review`
-(an integer from 5 to 200, matching `retryPolicy.reviewMaxTurns`). The runner
-consumes these limits at run start. Like `codexConfig`, save rejects
-non-object, empty, or invalid known values,
+(an integer from 5 to 200). The runner consumes these limits at run start;
+review uses the review model’s `turnLimits.review`, with a built-in default of 30.
+The Settings page retry policy does not configure the review limit.
+Like `codexConfig`, save rejects non-object, empty, or invalid known values,
 but preserves unknown names. Use removes unknown or invalid names individually
 and removes the parent when none remain. Results include each dotted name;
 the parent is applied when a valid name remains, otherwise unsupported with
