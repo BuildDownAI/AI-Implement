@@ -40,6 +40,7 @@ import {
   validateResolvedAgentSnapshot,
   type ResolvedAgentSnapshotV1,
   type RunConfigV1,
+  type UnappliedModelSetting,
 } from "./run-config.js";
 import {
   acceptModelAuthBootstrap,
@@ -510,6 +511,8 @@ export interface ResolvedRunnerInputs {
   /** Immutable resolved stage snapshot (run_config.agentConfig). Undefined = legacy run. The
    *  model-auth grant is deliberately not carried here; it is read separately and never enters context data. */
   agentConfig: ResolvedAgentSnapshotV1 | undefined;
+  /** Model settings keys the envelope decode dropped on use (AII-2414); names only, never values. */
+  modelSettingsUnapplied: UnappliedModelSetting[];
 }
 
 function parseEnvInt(raw: string | undefined, name: string): number | undefined {
@@ -752,6 +755,7 @@ function inputsFromConfig(cfg: RunConfigV1, env: NodeJS.ProcessEnv): ResolvedRun
     reviewFix: cfg.reviewFix,
     agentConfig: cfg.agentConfig,
     modelPrices: cfg.modelPrices,
+    modelSettingsUnapplied: cfg.modelSettingsUnapplied ?? [],
   };
 }
 
@@ -837,6 +841,7 @@ export function resolveRunnerInputs(env: NodeJS.ProcessEnv): ResolvedRunnerInput
     retryPolicy: { ...DEFAULT_RETRY_POLICY },
     reviewFix: undefined,
     agentConfig: undefined,
+    modelSettingsUnapplied: [],
   };
 }
 
@@ -911,6 +916,8 @@ export interface ConfiguredRun {
   readonly snapshot: ResolvedAgentSnapshotV1;
   /** Provider label for legacy `PipelineContextData.provider`; the stage executor does the real selection. */
   readonly provider: "anthropic" | "bedrock";
+  /** Model settings keys the envelope decode dropped on use (AII-2414); names only, never values. */
+  readonly modelSettingsUnapplied: UnappliedModelSetting[];
   createExecutor(args: ConfiguredExecutorArgs): LLMExecutor;
   /** Safe finish/dispose. Holds (does nothing) when a child may be live or a checkpoint is uncertain. */
   finish(handling: ModelAuthFinishHandling): Promise<boolean>;
@@ -1143,6 +1150,7 @@ export async function prepareConfiguredRun(input: {
   const modelSettings = options.modelSettings ?? decoded?.modelSettings ?? DEFAULT_MODEL_SETTINGS;
   return buildConfiguredRun(
     snapshot, client, { ...options, callDetails, modelFallbacks, accountFallbacks, modelSettings }, syntheticProvider, implementationFullAccess,
+    decoded?.modelSettingsUnapplied ?? [],
   );
 }
 
@@ -1152,6 +1160,7 @@ function buildConfiguredRun(
   options: ConfiguredRunOptions,
   syntheticProvider?: { url: string; profileIds: Set<string> },
   implementationFullAccess = false,
+  modelSettingsUnapplied: UnappliedModelSetting[] = [],
 ): ConfiguredRun {
   const modes = new Map(STAGE_NAMES.map((s) => [snapshot.profiles[s].id, snapshot.profiles[s].authMode] as const));
   for (const entries of Object.values(options.accountFallbacks ?? {})) {
@@ -1190,6 +1199,7 @@ function buildConfiguredRun(
   const run: ConfiguredRun = {
     snapshot,
     provider,
+    modelSettingsUnapplied,
     createExecutor(args) {
       const selected = createStageExecutor({
         workspaceDir: args.workspaceDir,
@@ -1324,6 +1334,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
     agentConfig,
     modelPrices,
     callDetails,
+    modelSettingsUnapplied: envelopeModelSettingsUnapplied,
   } = resolveRunnerInputs(process.env);
   // An opted-in run is validated here, before the branch, planning fetch, hooks, clone or any model work.
   // Injection (opts.llmExecutor) never bypasses this; absent a snapshot the run is exactly the legacy one.
@@ -1426,6 +1437,23 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
 
   const timing = new TimingCollector(logLevel);
   const reporter: StepReporter = new TimingStepReporter(baseReporter, timing);
+  // A run whose envelope decode dropped a model settings key records why: names and reason only,
+  // never a value. Legacy runs carry no ConfiguredRun, so the resolved envelope list backs it.
+  const modelSettingsUnapplied = configured?.modelSettingsUnapplied ?? envelopeModelSettingsUnapplied;
+  if (modelSettingsUnapplied.length > 0) {
+    const at = new Date().toISOString();
+    await reporter.report({
+      id: "model-settings",
+      type: "custom",
+      status: "completed",
+      started_at: at,
+      ended_at: at,
+      parent_step_id: null,
+      inputs: {},
+      outputs: { unapplied: modelSettingsUnapplied },
+      logs_url: null,
+    });
+  }
 
   const context = new DefaultPipelineContext(
     {

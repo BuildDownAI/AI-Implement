@@ -1,5 +1,11 @@
 import type { ModelPriceRates } from "./model-price-estimate.js";
-import { checkModelSettings, unsupportedModelSettingPairs, type ModelSettings } from "./model-settings.js";
+import {
+  checkModelSettings,
+  unsupportedModelSettingPairs,
+  type ModelSettings,
+  type ModelSettingResultReason,
+  type ModelSettingResults,
+} from "./model-settings.js";
 import type { ReferenceRepo } from "./reference-repos.js";
 import { DEFAULT_RETRY_POLICY, type RetryPolicy } from "./pipeline/retry-backoff.js";
 import type { RepoMapping, ReviewerSelection } from "./config.js";
@@ -146,6 +152,10 @@ export interface RunConfigV1 {
    *  An explicit empty map clears all overrides; a present-but-invalid map fails encode/decode rather than
    *  being dropped, since a run must not start with settings the runner cannot read. */
   modelSettings?: ModelSettings;
+  /** Decode-only (AII-2414): each `modelSettings` key the runner dropped in `use` mode, naming the
+   *  model id, key, status and reason only — never a setting value. `encodeRunConfig` never writes
+   *  it and `pickKnownKeys` ignores a copy in input JSON, so it never crosses the envelope. */
+  modelSettingsUnapplied?: UnappliedModelSetting[];
   accountFallbacks?: AccountFallbacks;
   v: 1;
   issue: { id: string; identifier: string; title: string; description: string };
@@ -533,9 +543,19 @@ function decodeEnvelope(encoded: string, trusted: boolean): RunConfigV1 {
   if (cfg.agentConfig !== undefined) cfg.agentConfig = validateResolvedAgentSnapshot(cfg.agentConfig);
   // Independent of agentConfig; validated whenever present so malformed credentials never pass silently.
   const credentials = cfg.credentials === undefined ? undefined : validateRunCredentials(cfg.credentials);
-  const known = pickKnownKeys(cfg as RunConfigV1);
+  const picked = pickKnownKeysWithModelSettingsResults(cfg as RunConfigV1);
+  const known = picked.config;
+  if (picked.modelSettingsUnapplied.length > 0) known.modelSettingsUnapplied = picked.modelSettingsUnapplied;
   if (trusted && credentials !== undefined) known.credentials = credentials;
   return known;
+}
+
+/** One `modelSettings` key dropped on use, carrying names and reason only — never a value. */
+export interface UnappliedModelSetting {
+  model: string;
+  key: string;
+  status: "unsupported";
+  reason: ModelSettingResultReason;
 }
 
 /** Parameters accepted by a portable task document (subset of RunConfigV1). */
@@ -768,7 +788,25 @@ function validReviewerMaxTurns(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 200;
 }
 
+function unappliedModelSettings(results: ModelSettingResults): UnappliedModelSetting[] {
+  const out: UnappliedModelSetting[] = [];
+  for (const [model, keys] of Object.entries(results)) {
+    for (const [key, result] of Object.entries(keys)) {
+      if (result.status === "unsupported") {
+        out.push({ model, key, status: "unsupported", reason: result.reason ?? "unknown_setting" });
+      }
+    }
+  }
+  return out;
+}
+
 function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
+  return pickKnownKeysWithModelSettingsResults(cfg).config;
+}
+
+function pickKnownKeysWithModelSettingsResults(
+  cfg: RunConfigV1,
+): { config: RunConfigV1; modelSettingsUnapplied: UnappliedModelSetting[] } {
   const { v, issue, prNumber, baseBranch, runnerPhase, branchPrefix, skillsRepo,
     runnerCallbackUrl, maxTurns, maxIterations, commentInstruction, sensitiveFiles,
     profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, repoPromptFiles, kgSourceRepo,
@@ -779,10 +817,12 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (prices) out.modelPrices = prices;
   const fallbacks = copyModelFallbacks(cfg.modelFallbacks);
   if (fallbacks) out.modelFallbacks = fallbacks;
+  let modelSettingsUnapplied: UnappliedModelSetting[] = [];
   if (cfg.modelSettings !== undefined) {
     // Only structural faults fail closed; a key this runner cannot apply is dropped with a warning.
     const checked = checkModelSettings(cfg.modelSettings, "use");
     if (!checked.ok) throw new Error(`invalid run_config.modelSettings: ${checked.error}`);
+    modelSettingsUnapplied = unappliedModelSettings(checked.results);
     const unsupported = unsupportedModelSettingPairs(checked.results);
     if (unsupported.length > 0) {
       // Names only: a setting value never reaches a log line.
@@ -859,5 +899,5 @@ function pickKnownKeys(cfg: RunConfigV1): RunConfigV1 {
   if (retryPolicy !== undefined) out.retryPolicy = retryPolicy;
   if (reviewFix !== undefined) out.reviewFix = reviewFix;
   if (agentConfig !== undefined) out.agentConfig = validateResolvedAgentSnapshot(agentConfig);
-  return out;
+  return { config: out, modelSettingsUnapplied };
 }

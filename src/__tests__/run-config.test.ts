@@ -1248,6 +1248,59 @@ describe("modelSettings", () => {
     }
   });
 
+  it("returns dropped keys as modelSettingsUnapplied on decode, including dotted Codex results, without values", () => {
+    const bad = {
+      "deepseek/deepseek-v4.1-flash-1017": { contextTokens: 1_000_000, futureTuning: "SENTINEL-FUTURE" },
+      "openai/gpt-5": {
+        contextTokens: 0,
+        codexConfig: { futureTuning: "SENTINEL-CODEX", model_reasoning_effort: "low" },
+      },
+    };
+    const raw = Buffer.from(JSON.stringify({ ...full, modelSettings: bad })).toString("base64");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const decoded of [decodeRunConfig(raw), decodeTrustedRunConfig(raw)]) {
+        expect(decoded.modelSettingsUnapplied).toEqual([
+          { model: "deepseek/deepseek-v4.1-flash-1017", key: "futureTuning", status: "unsupported", reason: "unknown_setting" },
+          { model: "openai/gpt-5", key: "contextTokens", status: "unsupported", reason: "invalid_value" },
+          { model: "openai/gpt-5", key: "codexConfig.futureTuning", status: "unsupported", reason: "unknown_setting" },
+        ]);
+        expect(JSON.stringify(decoded.modelSettingsUnapplied)).not.toContain("SENTINEL");
+      }
+      for (const [line] of warn.mock.calls) expect(String(line)).not.toContain("SENTINEL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("never writes modelSettingsUnapplied and ignores a forged decode-only field", () => {
+    const rawDropping = Buffer.from(JSON.stringify({ ...full, modelSettings: { m: { cache: "SENTINEL-CACHE" } } })).toString("base64");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const decoded = decodeRunConfig(rawDropping);
+      expect(decoded.modelSettingsUnapplied).toEqual([
+        { model: "m", key: "cache", status: "unsupported", reason: "unknown_setting" },
+      ]);
+      for (const encoded of [encodeRunConfig(decoded), encodeTrustedRunConfig(decoded)]) {
+        const json = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8")) as Record<string, unknown>;
+        expect(json).not.toHaveProperty("modelSettingsUnapplied");
+        expect(JSON.stringify(json)).not.toContain("SENTINEL");
+      }
+      const forged = [{ model: "forged", key: "cache", status: "unsupported", reason: "unknown_setting" }];
+      for (const modelSettings of [undefined, {}, settings]) {
+        const input = {
+          ...full,
+          ...(modelSettings !== undefined ? { modelSettings } : {}),
+          modelSettingsUnapplied: forged,
+        };
+        const decodedForged = decodeRunConfig(Buffer.from(JSON.stringify(input)).toString("base64"));
+        expect(decodedForged.modelSettingsUnapplied).toBeUndefined();
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("keeps no-modelSettings envelopes byte-for-byte unchanged", () => {
     const input = { issue: full.issue, mapping: makeMapping(), retryPolicy: null, runnerPhase: "planning" as const };
     expect(encodeRunConfig(buildRunConfig({ ...input, modelSettings: undefined }))).toBe(encodeRunConfig(buildRunConfig(input)));
