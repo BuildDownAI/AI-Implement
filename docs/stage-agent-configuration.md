@@ -210,7 +210,7 @@ returns the map in its first text item and the allowed keys in its second. The
 same two calls on another backend change only that backend's map.
 
 An entry's key is one tuning value. Today the allowed keys are `body`,
-`contextTokens`, `env` and `codexConfig`; `get_model_settings` returns them as
+`contextTokens`, `env`, `turnLimits` and `codexConfig`; `get_model_settings` returns them as
 `allowedKeys`, and `set_model_settings` names each saved key as applied or
 unsupported. A later tuning value adds one key to the allowed-keys constant
 (`MODEL_SETTING_KEYS` in `src/model-settings.ts`) and to the runner code that
@@ -228,6 +228,17 @@ carries the selected backend’s map to the runner, and the runner
 applies it to each call by the exact model id of that call, so a fallback or A/B model uses its
 own entry. A model id with a suffix or a typing error has no entry and gets no settings, with no
 warning.
+
+`turnLimits` is a nonempty plain object for Claude Code only, saved through
+`set_model_settings` like the other model settings. Its optional names are
+`planning`, `implementation`, and `fix` (integers from 1 to 200), and `review`
+(an integer from 5 to 200, matching `retryPolicy.reviewMaxTurns`). This adds
+storage and validation only; runner consumption is deferred to AII-2417.
+Like `codexConfig`, save rejects non-object, empty, or invalid known values,
+but preserves unknown names. Use removes unknown or invalid names individually
+and removes the parent when none remain. Results include each dotted name;
+the parent is applied when a valid name remains, otherwise unsupported with
+`invalid_value` for invalid/empty values or `unknown_setting` for unknown names only.
 
 `codexConfig` is a nonempty plain object of Codex config names to values.
 

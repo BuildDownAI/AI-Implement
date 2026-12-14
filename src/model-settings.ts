@@ -6,6 +6,7 @@ export type ModelSettings = Record<string, {
   contextTokens?: number;
   env?: Record<string, string>;
   codexConfig?: CodexConfig;
+  turnLimits?: TurnLimits;
 }>;
 
 /**
@@ -21,7 +22,7 @@ export type ModelSettingValueType = "object" | "integer" | "string-map";
 
 /** One allowed key of a model settings entry. */
 export interface ModelSettingKeyDefinition {
-  readonly name: "body" | "contextTokens" | "env" | "codexConfig";
+  readonly name: "body" | "contextTokens" | "env" | "codexConfig" | "turnLimits";
   readonly description: string;
   readonly valueType: ModelSettingValueType;
   readonly harness: ModelSettingHarness;
@@ -32,6 +33,12 @@ export interface ModelSettingKeyDefinition {
  * value is a new key here, not a new tool.
  */
 export const MODEL_SETTING_KEYS: readonly ModelSettingKeyDefinition[] = [
+  {
+    name: "turnLimits",
+    description: "Claude Code turn limits for planning, implementation, review and fix; runner consumption is pending.",
+    valueType: "object",
+    harness: "claude",
+  },
   {
     name: "codexConfig",
     description: "Allowlisted Codex reasoning effort and summary configuration, applied per call.",
@@ -91,6 +98,37 @@ function checkCodexConfig(value: unknown, perKey: Record<string, ModelSettingRes
     }
   }
   setOwnResult(perKey, "codexConfig", Object.keys(clean).length
+    ? { status: "applied" }
+    : { status: "unsupported", reason: invalid ? "invalid_value" : "unknown_setting" });
+  return { clean, invalid };
+}
+
+/** Review matches retryPolicy.reviewMaxTurns: normalization rejects values below 5. */
+export const TURN_LIMIT_RANGES = {
+  planning: [1, 200],
+  implementation: [1, 200],
+  review: [5, 200],
+  fix: [1, 200],
+} as const;
+export type TurnLimits = Partial<Record<keyof typeof TURN_LIMIT_RANGES, number>>;
+
+function checkTurnLimits(value: unknown, perKey: Record<string, ModelSettingResult>): { clean: TurnLimits; invalid: boolean } {
+  const clean: TurnLimits = {};
+  let invalid = !isPlainObject(value) || Object.keys(value).length === 0;
+  if (isPlainObject(value)) {
+    for (const [name, limit] of Object.entries(value)) {
+      const known = Object.hasOwn(TURN_LIMIT_RANGES, name);
+      const range = known ? TURN_LIMIT_RANGES[name as keyof TurnLimits] : undefined;
+      const applied = range !== undefined && typeof limit === "number"
+        && Number.isInteger(limit) && limit >= range[0] && limit <= range[1];
+      if (applied) setOwnResult(clean, name, limit);
+      else if (known) invalid = true;
+      setOwnResult(perKey, `turnLimits.${name}`, applied
+        ? { status: "applied" }
+        : { status: "unsupported", reason: known ? "invalid_value" : "unknown_setting" });
+    }
+  }
+  setOwnResult(perKey, "turnLimits", Object.keys(clean).length
     ? { status: "applied" }
     : { status: "unsupported", reason: invalid ? "invalid_value" : "unknown_setting" });
   return { clean, invalid };
@@ -206,6 +244,11 @@ export function checkModelSettings(
       if (!isPlainObject(entry)) return bad(id, "expected a plain object");
       const perKey: Record<string, ModelSettingResult> = {};
       for (const key of Object.keys(entry)) {
+        if (key === "turnLimits") {
+          const { invalid } = checkTurnLimits(entry[key], perKey);
+          if (invalid) return bad(id, "turnLimits must be a nonempty plain object with valid known values");
+          continue;
+        }
         if (key === "codexConfig") {
           const { invalid } = checkCodexConfig(entry[key], perKey);
           if (invalid) return bad(id, "codexConfig must be a nonempty plain object with valid known values");
@@ -231,6 +274,11 @@ export function checkModelSettings(
     const perKey: Record<string, ModelSettingResult> = {};
     const cleanedEntry: ModelSettings[string] = {};
     for (const key of Object.keys(entry)) {
+      if (key === "turnLimits") {
+        const { clean } = checkTurnLimits(entry[key], perKey);
+        if (Object.keys(clean).length) cleanedEntry.turnLimits = clean;
+        continue;
+      }
       if (key === "codexConfig") {
         const { clean } = checkCodexConfig(entry[key], perKey);
         if (Object.keys(clean).length) cleanedEntry.codexConfig = clean;
