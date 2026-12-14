@@ -1715,18 +1715,34 @@ export const getModelSettingsTool = tool(
   }),
 );
 
+const modelSettingsEntrySchema = z.record(z.string(), z.unknown()).nullable();
+
 export const setModelSettingsTool = tool(
   {
-    description: "Save one model entry for a runner backend; null removes that model. Returns the full runner map.",
-    input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.record(z.string(), z.unknown()).nullable() }).strict(),
+    description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map.",
+    input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
     role: "admin",
     operation: "write",
     retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    let entry = input.args.entry;
+    if (typeof entry === "string") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(entry);
+      } catch {
+        return reply({ status: 400, body: { error: "entry JSON text must be valid JSON representing an object or null." } });
+      }
+      const checked = modelSettingsEntrySchema.safeParse(parsed);
+      if (!checked.success) {
+        return reply({ status: 400, body: { error: "entry JSON text must represent an object or null." } });
+      }
+      entry = checked.data;
+    }
     try {
-      return reply(await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry: input.args.entry }));
+      return reply(await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry }));
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
       throw err;

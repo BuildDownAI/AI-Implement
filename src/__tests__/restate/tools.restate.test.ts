@@ -1,3 +1,4 @@
+import { modelSettings } from "../../restate/model-settings.js";
 import { initAccessEntriesTable } from "../../access-entries.js";
 import { kgSearchSidecarFixture, recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import { expectDurationMs } from "./kg-refresh-workflow-fixture.js";
@@ -253,11 +254,47 @@ describe("orchestratorTools (Restate)", () => {
     ).run("BDS", "BuildDownAI", "skills", "claude.yml", "testing", JSON.stringify({ SUPER_SECRET: "leak-me" }));
     setKgMemoryProvider(null);
 
-    environments = await startVariants([createModelPrices({ issuer: () => "https://prices.example", fetch: (...args) => fetch(...args) }), orchestratorTools, failingTools, suspendingTools, idempotentTools, replayCounterTools, authorizationTools, selfDeployStub, setupChecks]);
+    environments = await startVariants([modelSettings, createModelPrices({ issuer: () => "https://prices.example", fetch: (...args) => fetch(...args) }), orchestratorTools, failingTools, suspendingTools, idempotentTools, replayCounterTools, authorizationTools, selfDeployStub, setupChecks]);
   }, 60_000);
 
   afterAll(async () => {
     await stopAll(environments);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("model settings JSON text saves, validates and removes (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const backend = "fly-machines";
+    const model = `aii-2402-json-test-${label}`;
+    const invoke = (name: string, args: Record<string, unknown>) =>
+      callService<ToolResponse>(env.baseUrl(), "orchestratorTools", name, { caller: SYSTEM, args });
+    const save = (entry: unknown) => invoke("set_model_settings", { backend, model, entry });
+    const read = async () => JSON.parse((await invoke("get_model_settings", { backend })).content[0].text);
+    const before = await read();
+    try {
+      const objectAnswer = await save({ contextTokens: 1000000 });
+      expect(await read()).toEqual({ ...before, [model]: { contextTokens: 1000000 } });
+      const textAnswer = await save('{"contextTokens":1000000}');
+      expect(textAnswer).toEqual(objectAnswer);
+      const saved = await read();
+      expect(saved).toEqual({ ...before, [model]: { contextTokens: 1000000 } });
+      for (const entry of ["{", "[]", "1", '"text"']) {
+        const answer = await save(entry);
+        expect(JSON.parse(answer.content[0].text)).toEqual({ status: 400, body: { error: expect.stringMatching(/JSON.*object or null/) } });
+        expect(await read()).toEqual(saved);
+      }
+      const invalidObject = await save({ contextTokens: 0 });
+      expect(JSON.parse(invalidObject.content[0].text)).toEqual({ status: 400, body: { error: expect.any(String) } });
+      expect(await save('{"contextTokens":0}')).toEqual(invalidObject);
+      expect(await read()).toEqual(saved);
+      const removed = await save("null");
+      expect(JSON.parse(removed.content[0].text)).toEqual(before);
+      expect(await read()).toEqual(before);
+      await save({ contextTokens: 1000000 });
+      expect(await save(null)).toEqual(removed);
+      expect(await read()).toEqual(before);
+    } finally {
+      await save(null);
+    }
   });
 
   it.each(VARIANTS.map(([label]) => label))("reads stored stage settings with safe accounts (%s)", async (label) => {
