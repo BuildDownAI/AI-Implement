@@ -1843,15 +1843,25 @@ async function runSelectedInternalReviewers(params: {
     let transientRetries = 0;
     let reviewStageClassified: FailureRecord | undefined;
     let invocationThrew = false;
-    while (!params.context.data.reviewOnly && reviewResult.telemetry?.outcome !== "max_turns" && reviewFailureMessage(reviewResult) !== null) {
-      reviewStageClassified = reviewResult.failure ?? classifyLlmResult(reviewResult, {
+    let turnCapRetried = false;
+    const turnCapFailure = (): FailureRecord => ({
+      ...classifyLlmResult(reviewResult, { stage, attempt: reviewResult.attempts ?? 1, expectsStructuredOutput: true, elapsedMs: reviewResult.telemetry?.durationMs ?? undefined }),
+      category: "invalid_output",
+      code: "REVIEWER_TURNS_EXHAUSTED",
+      retryable: false,
+      reviewMaxTurns: maxTurns,
+    });
+    while (!params.context.data.reviewOnly && (reviewResult.telemetry?.outcome === "max_turns" || reviewFailureMessage(reviewResult) !== null)) {
+      const exhausted = reviewResult.telemetry?.outcome === "max_turns";
+      if (exhausted && (turnCapRetried || isTimeBudget || !reviewerGates(selection, provenance))) break;
+      reviewStageClassified = exhausted ? turnCapFailure() : reviewResult.failure ?? classifyLlmResult(reviewResult, {
         stage,
         attempt: reviewResult.attempts ?? 1,
         expectsStructuredOutput: true,
         elapsedMs: reviewResult.telemetry?.durationMs ?? undefined,
       });
       const accountSwitched = reviewStageClassified.accountFallback?.stage === "review";
-      if (!accountSwitched && (reviewStageClassified.category !== "transient" || transientRetries >= params.retryPolicy.stageRetries)) break;
+      if (!exhausted && !accountSwitched && (reviewStageClassified.category !== "transient" || transientRetries >= params.retryPolicy.stageRetries)) break;
       await params.reporter.report({
         id: `${reportId}.retry${reviewStageAttempt}`,
         type: "custom",
@@ -1864,7 +1874,10 @@ async function runSelectedInternalReviewers(params: {
         logs_url: null,
       });
       costUsd = addExtraCost(costUsd, reviewResult.telemetry?.costUsd);
-      if (!accountSwitched) {
+      if (exhausted) {
+        turnCapRetried = true;
+        prompt += `\n\nYour previous attempt used all ${maxTurns} turns and returned no report. Do not open more files than you need. Return the structured report now, from what the diff and the files you read show, and mark what you did not check as not_verified in checks[].`;
+      } else if (!accountSwitched) {
         transientRetries++;
         await params.sleep(computeBackoffMs(transientRetries, params.retryPolicy));
       }
@@ -1900,18 +1913,12 @@ async function runSelectedInternalReviewers(params: {
     }
 
     if (reviewResult.telemetry?.outcome === "max_turns") {
-      const failure = {
-        ...classifyLlmResult(reviewResult, { stage, attempt: reviewResult.attempts ?? 1, expectsStructuredOutput: true, elapsedMs: reviewResult.telemetry?.durationMs ?? undefined }),
-        category: "invalid_output" as const,
-        code: "REVIEWER_TURNS_EXHAUSTED" as const,
-        retryable: false,
-        reviewMaxTurns: maxTurns,
-      };
+      const failure = turnCapFailure();
       const partialVerdict = parsePartialReviewerVerdict(reviewResult.structuredOutput, definition.outputSchema);
       const partialReport = partialVerdict
         ? `\n\n${reviewerEvidenceReport(label, partialVerdict, true)}`
         : "\n\nNo usable partial structured review evidence was returned before the cap.";
-      const feedback = `${label} used all of its permitted steps (${maxTurns}). ${summaryLine(reviewResult.telemetry)}${partialReport}`;
+      const feedback = `${label} used all of its permitted steps (${maxTurns})${turnCapRetried ? ", also after one retry" : ""}. ${summaryLine(reviewResult.telemetry)}${partialReport}`;
       if (reviewerGates(selection, provenance) && !firstTerminationReason) firstTerminationReason = "reviewer_turns_exhausted";
       await reportIncompleteFailure(
         feedback,
