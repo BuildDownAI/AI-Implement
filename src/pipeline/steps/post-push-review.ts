@@ -1969,6 +1969,23 @@ async function runSelectedInternalReviewers(params: {
       continue;
     }
 
+    // A failed check with no finding is the same contract break as approved=false without
+    // findings[]: the reviewer says something is still open but left it out of the gating
+    // channel. Turn each failed check into a blocking finding so the normal gate and fix pass
+    // run. A roll-up review keeps its advisory behaviour: a synthetic finding there would file
+    // a follow-up issue for a check, not a defect. A failed check alongside findings keeps the
+    // findings' severity — a minor-only result stays advisory.
+    if (!params.context.data.reviewOnly && verdict.findings.length === 0) {
+      const failedChecks = (verdict.checks ?? []).filter((check) => check.result === "failed");
+      if (failedChecks.length > 0) {
+        verdict = {
+          ...verdict,
+          approved: false,
+          findings: failedChecks.map((check) => ({ severity: "blocking" as const, body: `${check.check}: ${check.evidence}` })),
+        };
+      }
+    }
+
     const reviewerFindings = verdict.findings.map((finding) => reviewerFindingToLedgerFinding(reviewerId, finding, provenance));
     findings.push(...reviewerFindings);
     if (selection.gates && provenance !== "branch") {
@@ -2233,14 +2250,40 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
     }
     const selectedInternalReviewers = selectedReviewerResolution.reviewers;
 
+    // The commit a fix pass pushed, carried across iterations so the next review reads only
+    // that head. GitHub can still serve the previous diff for a moment after a push, so a
+    // review taken then can miss the fix (or report it as absent). Null until a fix pass
+    // pushes; a failed or empty `rev-parse HEAD` also leaves it null and the check off.
+    let lastPushedFixSha: string | null = null;
+
     while (iteration < maxIterations && !approved) {
       iteration++;
       // Probe before the LLM call: a merge/close between iterations exits immediately rather than burning a full reviewer turn.
       assertPrWritable(ghSpawn, prNumber);
 
-      const publicationHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
-      const diffRes = ghSpawn(["pr", "diff", prNumber]);
-      if (diffRes.exitCode !== 0) throw new Error(`gh pr diff failed: ${resultMessage(diffRes)}`);
+      let publicationHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
+      // A pass after a fix pass reviews the pushed head or nothing. A fixed count of three
+      // reads (not retryPolicy.stageRetries, which may be 0) rides out GitHub's short lag
+      // without making every later pass incomplete.
+      let reviewHeadMismatchFeedback: string | null = null;
+      if (lastPushedFixSha !== null && publicationHeadSha !== lastPushedFixSha) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          await sleep(computeBackoffMs(attempt, retryPolicy));
+          const rereadHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
+          if (rereadHeadSha !== null) publicationHeadSha = rereadHeadSha;
+          if (publicationHeadSha === lastPushedFixSha) break;
+        }
+        if (publicationHeadSha !== lastPushedFixSha) {
+          reviewHeadMismatchFeedback = `The pull request head is ${publicationHeadSha}, not the pushed commit ${lastPushedFixSha}; the review did not read the pushed change.`;
+        }
+      }
+      // On a mismatch the diff is never read: reviewing the old diff is the failure this
+      // check prevents. The empty result keeps the later inline-comment builder safe.
+      let diffRes: SpawnResult = { stdout: "", exitCode: 0 };
+      if (reviewHeadMismatchFeedback === null) {
+        diffRes = ghSpawn(["pr", "diff", prNumber]);
+        if (diffRes.exitCode !== 0) throw new Error(`gh pr diff failed: ${resultMessage(diffRes)}`);
+      }
 
       const previousFindings = formatReviewHistory(reviewHistory.map(finding => ({
         ...finding,
@@ -2257,20 +2300,32 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         ...configuredReviewerSelection,
         ...advisoryConfigReviewers.map((reviewer) => reviewer.selection),
       ];
-      const selectedReviewerResult = await runSelectedInternalReviewers({
-        context,
-        reporter,
-        reviewers: activeInternalReviewers,
-        retryPolicy,
-        prNumber,
-        iteration,
-        diff: diffRes.stdout,
-        previousFindings,
-        humanComments,
-        model,
-        sleep,
-        referenceRepoResults: inputs.referenceRepoResults,
-      });
+      // The head never matched the pushed commit, so no reviewer ran. Reuse the existing
+      // incomplete-review path so the pass reports, posts, and breaks exactly as any other
+      // unfinished review does rather than growing a second terminal branch.
+      const selectedReviewerResult: SelectedReviewerPassResult = reviewHeadMismatchFeedback !== null
+        ? {
+            approved: false,
+            findings: [],
+            feedback: reviewHeadMismatchFeedback,
+            costUsd: null,
+            terminationReason: "review_failed",
+            incompleteReviews: [{ reviewerId: "pr-head", label: "PR head", gates: true, feedback: reviewHeadMismatchFeedback }],
+          }
+        : await runSelectedInternalReviewers({
+            context,
+            reporter,
+            reviewers: activeInternalReviewers,
+            retryPolicy,
+            prNumber,
+            iteration,
+            diff: diffRes.stdout,
+            previousFindings,
+            humanComments,
+            model,
+            sleep,
+            referenceRepoResults: inputs.referenceRepoResults,
+          });
       costUsd = addExtraCost(costUsd, selectedReviewerResult.costUsd);
       if (selectedReviewerResult.failure) reviewerFailure = selectedReviewerResult.failure;
       if (selectedReviewerResult.priorLlmFailure) priorLlmFailure = true;
@@ -3069,6 +3124,10 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
         appendPushedCommit(pushedFixSha);
         if (hasPushedShaLease) leaseSha = pushedFixSha;
       }
+      // Carry the pushed head into the next iteration. Assign even when null (a failed or
+      // empty `rev-parse HEAD`): retaining an earlier SHA would gate a later pass on a head
+      // this push did not produce.
+      lastPushedFixSha = pushedFixSha;
       // Preserve the cycle summary's existing lease fallback, but only account for a
       // freshly resolved HEAD above: a cached lease may refer to the previous push.
       const fixCycleOutputCommit = hasPushedShaLease ? (leaseSha ?? null) : pushedFixSha;

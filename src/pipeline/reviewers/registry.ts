@@ -20,7 +20,11 @@ export interface ReviewerVerdict {
   findings: ReviewerFinding[];
   /** Short human-readable review summary. Informational only; findings[] remains the gating channel. */
   summary?: string;
-  /** Concrete checks the reviewer applied, with evidence and honest limits. Informational only. */
+  /**
+   * Concrete checks the reviewer applied, with evidence and honest limits. Informational only,
+   * except that a `failed` check with no finding becomes a blocking finding (a roll-up review
+   * is exempt).
+   */
   checks?: ReviewerCheck[];
 }
 
