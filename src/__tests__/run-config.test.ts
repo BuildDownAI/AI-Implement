@@ -58,6 +58,52 @@ describe("run-config envelope", () => {
     const min: RunConfigV1 = { v: 1, issue: { id: "i", identifier: "AII-2", title: "t", description: "" } };
     expect(decodeRunConfig(encodeRunConfig(min))).toEqual(min);
   });
+
+  /** `encodeRunConfig` drops an unknown model-settings key, so raw-write it after encoding. */
+  const rawWithModelSettings = (modelSettings: unknown, extra: Record<string, unknown> = {}): string => {
+    const cfg = JSON.parse(Buffer.from(encodeRunConfig(full), "base64").toString("utf-8")) as Record<string, unknown>;
+    cfg.modelSettings = modelSettings;
+    Object.assign(cfg, extra);
+    return Buffer.from(JSON.stringify(cfg), "utf-8").toString("base64");
+  };
+
+  it("quiet decode skips only the unsupported model settings warning", () => {
+    const encoded = rawWithModelSettings({ "gpt-impl": { futureTuning: "SENTINEL-WARN" } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const noisy = decodeRunConfig(encoded);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain("[run-config] Ignoring unsupported model settings keys");
+      expect(String(warn.mock.calls[0][0])).not.toContain("SENTINEL-WARN");
+
+      const quiet = decodeRunConfig(encoded, { quietModelSettings: true });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(quiet).toEqual(noisy);
+      expect(quiet.modelSettingsUnapplied).toEqual([
+        { model: "gpt-impl", key: "futureTuning", status: "unsupported", reason: "unknown_setting" },
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("quiet decode still rejects malformed settings and validates/omits credentials as before", () => {
+    expect(() => decodeRunConfig(rawWithModelSettings({ "gpt-impl": "not-an-object" }), { quietModelSettings: true }))
+      .toThrow(/modelSettings/);
+
+    const valid = rawWithModelSettings(
+      { "gpt-impl": { futureTuning: "SENTINEL-WARN" } },
+      { credentials: { version: 1, resultToken: "tok" } },
+    );
+    const decoded = decodeRunConfig(valid, { quietModelSettings: true });
+    expect(decoded).not.toHaveProperty("credentials");
+
+    const malformed = rawWithModelSettings(
+      { "gpt-impl": { futureTuning: "SENTINEL-WARN" } },
+      { credentials: { version: 9 } },
+    );
+    expect(() => decodeRunConfig(malformed, { quietModelSettings: true })).toThrow(/credentials/);
+  });
   it("ignores unknown keys (forward compat)", () => {
     const withExtra = { ...full, futureField: { nested: true } };
     const b64 = Buffer.from(JSON.stringify(withExtra), "utf-8").toString("base64");

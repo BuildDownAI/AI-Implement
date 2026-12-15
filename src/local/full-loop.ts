@@ -13,7 +13,7 @@ import { ConfiguredRunError, hasConfiguredIntent, prepareConfiguredRun, type Con
 import type { LocalRunPass, LocalRunTokenSummary } from "./run-result.js";
 import type { InvocationAttributionV1, LLMExecutor, PipelineDefinition, StepReporter } from "../pipeline/types.js";
 import type { PipelineRunner } from "../pipeline/runner.js";
-import type { ResolvedAgentSnapshotV1 } from "../run-config.js";
+import type { ResolvedAgentSnapshotV1, RunConfigV1 } from "../run-config.js";
 
 export type LocalExitClassification =
   | "success"
@@ -46,6 +46,8 @@ export interface LocalFullLoopOptions {
   configured?: ConfiguredRunOptions;
   /** Trusted env source for hosted configured grants; absent means local legacy/config options only. */
   configuredEnv?: NodeJS.ProcessEnv;
+  /** Already-decoded envelope for the hosted grant, so preparation does not decode it again. */
+  configuredRunConfig?: RunConfigV1;
   /** Called after the full-loop-owned configured run is finished; false means held or cleanup failed. */
   onConfiguredFinish?: (safe: boolean) => Promise<void>;
   /** Asynchronous stage executor for configured planning. */
@@ -129,6 +131,7 @@ export async function runLocalFullLoop(
         snapshot: opts.agentConfig,
         workspaceDir: opts.workspaceDir,
         options: opts.configured,
+        runConfig: opts.configuredRunConfig,
       });
       if (!configured) throw new ConfiguredRunError("bootstrap_missing");
       const expectedSnapshot = opts.agentConfig ?? opts.configured?.agentConfig;

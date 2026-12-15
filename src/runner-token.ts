@@ -37,7 +37,7 @@ function executionHeaders(owner: string, repo: string): Record<string, string> {
  * fail closed rather than silently falling through to Legacy publication. */
 function isPilotRun(): boolean {
   const encoded = process.env.AI_IMPLEMENT_RUN_CONFIG;
-  return Boolean(encoded && decodeRunConfig(encoded).reviewFix);
+  return Boolean(encoded && decodeRunConfig(encoded, { quietModelSettings: true }).reviewFix);
 }
 
 export async function assertRunnerPublicationAuthority(input: {
