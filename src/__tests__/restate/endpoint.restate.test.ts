@@ -47,6 +47,14 @@ const declinedWindowProbe = restate.service({
   name: "declinedWindowProbe",
   handlers: { ping: async (_ctx: restate.Context) => "pong" },
 });
+// The control that pins the old deployment. It is a raw handler with no retry policy, not a tool:
+// every tool is killed after one attempt (AII-2447), so a tool call would leave the non-completed
+// set on its own and make the control a race. The new service set lacks this service, so a call
+// reaches the new endpoint, fails with RT0018, and Restate retries it forever.
+const declinedWindowControl = restate.service({
+  name: "declinedWindowControl",
+  handlers: { ping: async (_ctx: restate.Context) => "pong" },
+});
 const newOrchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
@@ -63,7 +71,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
   let ingressBaseUrl: string;
   let changedServer: http2.Http2Server;
   let changedPort: number;
-  let changedHandler = createEndpointHandler({ services: RESTATE_SERVICES });
+  let changedHandler = createEndpointHandler({ services: [...RESTATE_SERVICES, declinedWindowControl] });
 
   beforeAll(async () => {
     dedup.getDb();
@@ -189,14 +197,14 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
       const declined = await register({ adminBaseUrl });
       expect(declined.outcome).toBe("declined-conflict");
 
-      // Same scope as queryNonCompletedInvocations (src/restate/endpoint.ts), narrowed to the tool
-      // service: only orchestratorTools invocations on the deployment under test, never the Operator call.
+      // Same scope as queryNonCompletedInvocations (src/restate/endpoint.ts), narrowed to one
+      // service: only that service's invocations on the deployment under test, never the Operator call.
       const oldDeployments = `(SELECT id FROM sys_deployment WHERE endpoint = '${oldUri}' OR endpoint = '${oldUri}/')`;
-      const pinnedToolInvocations = async (): Promise<string[]> =>
+      const pinnedInvocations = async (service: string): Promise<string[]> =>
         (
           await queryInvocations(
             adminBaseUrl,
-            "target_service_name = 'orchestratorTools' AND status != 'completed' AND status != 'scheduled' AND (" +
+            `target_service_name = '${service}' AND status != 'completed' AND status != 'scheduled' AND (` +
               `pinned_deployment_id IN ${oldDeployments} OR ` +
               `last_attempt_deployment_id IN ${oldDeployments} OR ` +
               "(pinned_deployment_id IS NULL AND last_attempt_deployment_id IS NULL AND " +
@@ -206,21 +214,17 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
 
       setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "declined-conflict" } });
       try {
-        // Control: with the admission check bypassed, the call reaches a handler the live
-        // endpoint lacks, retries forever on the old deployment, and pins the drain (AII-1281).
+        // Control: a call that reaches a handler the live endpoint lacks retries forever on the
+        // old deployment and pins the drain (AII-1281). The handler has no retry policy, so the
+        // retries do not end on their own.
         const pinnedIds: string[] = [];
         try {
-          void callTool("get_tenant_health", {}, systemCaller(), {
-            ingressBaseUrl,
-            permitsExternalCall: () => true,
-            restateReady: () => true,
-            fetchImpl: ((input: RequestInfo | URL, init?: RequestInit) =>
-              fetch(input, { ...init, signal: AbortSignal.timeout(2_000) })) as typeof fetch,
-          }).catch(() => undefined);
+          const sent = await fetch(`${ingressBaseUrl}/declinedWindowControl/ping/send`, { method: "POST" });
+          expect(sent.ok).toBe(true);
           const ids = await eventually(
-            pinnedToolInvocations,
+            () => pinnedInvocations("declinedWindowControl"),
             (found) => found.length > 0,
-            { label: "a pinned orchestratorTools invocation" },
+            { label: "a pinned declinedWindowControl invocation" },
           );
           pinnedIds.push(...ids);
           expect(await queryNonCompletedInvocations(fetch, adminBaseUrl, oldUri)).toBeGreaterThanOrEqual(1);
@@ -232,7 +236,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
             await fetch(`${adminBaseUrl}/invocations/${id}/kill`, { method: "PATCH" });
           }
         }
-        await eventually(pinnedToolInvocations, (found) => found.length === 0, {
+        await eventually(() => pinnedInvocations("declinedWindowControl"), (found) => found.length === 0, {
           label: "the killed control invocation to leave the non-completed set",
         });
 
@@ -247,7 +251,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
         expect(answer).toEqual({ status: "unavailable" });
         expect(spy).not.toHaveBeenCalled();
         expect(await queryNonCompletedInvocations(fetch, adminBaseUrl, oldUri)).toBeLessThanOrEqual(beforeFixed ?? 0);
-        expect(await pinnedToolInvocations()).toEqual([]);
+        expect(await pinnedInvocations("orchestratorTools")).toEqual([]);
       } finally {
         resetRestateStatus();
       }

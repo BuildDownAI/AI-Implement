@@ -62,7 +62,7 @@ Every owned-run result uses the authenticated dispatch id as its forwarding idem
 | Durable promises (`ctx.promise` get/peek/resolve) | yes (`report`, `cancel`, `progress`) | yes | — | RF uses peek-then-resolve (§ 6 P1) |
 | `ctx.run` named steps | yes | yes (28 sites in `ReviewFixAttempt`, 5 in `ReviewFixPR`; § 2.1) | yes (one per write) | RF kinds are tabulated in § 2.1 |
 | `ctx.run` retry options | `maxRetryAttempts: 3` on the gate, `dispatch`, `outcome`, `merge` and `delete-branch` steps | none | `maxRetryAttempts: 1` | No `initialRetryInterval`, `maxRetryDuration` anywhere |
-| Handler `retryPolicy` | none | none | `{ maxAttempts: 1, onMaxAttempts: "kill" }` on writes | |
+| Handler `retryPolicy` | none | none | `{ maxAttempts: 1, onMaxAttempts: "kill" }` on every tool | |
 | `ctx.sleep` | yes (race arm, cancel watch) | yes (1 s polling loops) | test seam only | |
 | `RestatePromise.race` | yes | no | no | KG races report / cancel / progress / tick |
 | `.orTimeout` | no | yes (once) | no | |
