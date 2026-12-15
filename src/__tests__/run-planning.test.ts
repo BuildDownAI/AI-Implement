@@ -152,7 +152,7 @@ describe("runPlanning", () => {
 
   it("exports the reading rule, which names no tool or harness", () => {
     expect(PLANNING_READING_RULE).toBe(
-      "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.",
+      "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.\n\n**Reading the issue (runner instruction):** The issue text can be wrong or incomplete. Find the code and docs that use what the issue changes, and the other paths that reach the same result. When the goal of the issue needs a case that the text leaves out, add the case to the Acceptance Bar as a claim and name the goal that it serves. Such a case is in scope, also when no acceptance criterion names it. When the issue is wrong about how the code works now, or a step in it does not reach the goal, record that and the code location in the risks, and add the claim that the goal needs to the Acceptance Bar. Do not widen the goal of the issue, and do not add work that a sibling issue or a dependency covers.",
     );
     for (const named of ["Glob", "Grep", "Read tool", "Claude", "Codex", "OpenAI", "Anthropic"]) {
       expect(PLANNING_READING_RULE).not.toContain(named);
