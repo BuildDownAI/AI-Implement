@@ -243,7 +243,7 @@ export interface RunAutonomousOptions {
   resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
   /**
    * Serve-mode tool request (AII-2240). The runner service supplies this; the run uses
-   * it once to fetch past lessons from the knowledge graph (AII-2241).
+   * it for up to 4 past lessons searches from the knowledge graph (AII-2241).
    */
   callTool?: RunnerCallTool;
   workspaceDir?: string;
@@ -1397,8 +1397,14 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   // tool call. One fetch per run, before any repository hook; every state that
   // cannot use them (no serve-mode tool call, review-only, review-fix, or a
   // missing/duplicated title) skips it.
+  const plan = parsePlanningBlock(planningContext);
   const pastLessons = opts.callTool && !reviewOnly && !reviewFix && hasDistinctIssueTitle(issueTitle, issueIdentifier, issueId)
-    ? await fetchPastLessons(opts.callTool, { issueIdentifier, issueTitle })
+    ? await fetchPastLessons(opts.callTool, {
+        issueIdentifier,
+        issueTitle,
+        files: plan?.files ?? [],
+        plannerQueries: plan?.kgQueries,
+      })
     : undefined;
 
   let workflowModel: string | undefined;

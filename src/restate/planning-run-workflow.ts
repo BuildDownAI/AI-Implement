@@ -9,7 +9,7 @@
  * `finally` release. Contract: ADR 034 / ADR 035, `docs/restate.md` § "The owned-run wait".
  * No production path calls it yet; a later change supplies the real deps and registers it.
  */
-import { pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
+import { LESSON_SEARCH_LIMIT, pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
 import { serviceCaller } from "../mcp-identity.js";
 import type { orchestratorTools } from "./tools.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
@@ -26,6 +26,24 @@ import { restateRetentionMs } from "./retention.js";
 
 export const PLANNING_CONTEXT_ISSUE_TITLE_KEY = "issueTitle";
 export const PLANNING_CONTEXT_PAST_LESSONS_KEY = "pastLessons";
+/** The short queries (JSON string list) the submitter built from the title and declared files. */
+export const PLANNING_CONTEXT_LESSON_QUERIES_KEY = "lessonQueries";
+
+/**
+ * The key's value as a list of queries, or `undefined` when it is absent or not a
+ * list of strings. Absent and malformed both fall back to the legacy title query, which
+ * keeps the journal of a run started before this key existed valid.
+ */
+export function parseLessonQueries(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed) || !parsed.every((query) => typeof query === "string")) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
 
 const ORCHESTRATOR_TOOLS: { name: "orchestratorTools" } = { name: "orchestratorTools" };
 
@@ -241,21 +259,43 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
 
     try {
       let launchInput = input;
-      const title = input.planningContext[PLANNING_CONTEXT_ISSUE_TITLE_KEY];
-      if (title) {
-        try {
-          const answer = await ctx.serviceClient<typeof orchestratorTools>(ORCHESTRATOR_TOOLS)
-            .kg_hybrid_search({ caller: serviceCaller(), args: pastLessonsSearchArgs(title) })
-            .orTimeout(deps.lessonsTimeoutMs ?? 20_000);
-          const block = renderPastLessons(answer, input);
-          if (block) {
-            launchInput = { ...input, planningContext: {
-              ...input.planningContext,
-              [PLANNING_CONTEXT_PAST_LESSONS_KEY]: `${block}\n\nA past lesson is context. Use it to find risks and code that already exists. Do not add an acceptance criterion only because of a past lesson. In your plan, name each past lesson that you used.`,
-            } };
+      const applyLessons = (answers: unknown[]): void => {
+        const block = renderPastLessons(answers, input);
+        if (block) {
+          launchInput = { ...input, planningContext: {
+            ...input.planningContext,
+            [PLANNING_CONTEXT_PAST_LESSONS_KEY]: `${block}\n\nA past lesson is context. Use it to find risks and code that already exists. Do not add an acceptance criterion only because of a past lesson. In your plan, name each past lesson that you used.`,
+          } };
+        }
+      };
+      const lessonQueries = parseLessonQueries(input.planningContext[PLANNING_CONTEXT_LESSON_QUERIES_KEY]);
+      if (lessonQueries !== undefined) {
+        // One independent search for each short query, in the order the submitter built them.
+        // A failed or timed-out query gives no rows and does not stop the ones after it.
+        const answers: unknown[] = [];
+        // Short queries share the runner limit; legacy title arguments stay unchanged for replay.
+        for (const query of lessonQueries) {
+          try {
+            answers.push(await ctx.serviceClient<typeof orchestratorTools>(ORCHESTRATOR_TOOLS)
+              .kg_hybrid_search({ caller: serviceCaller(), args: { query, limit: LESSON_SEARCH_LIMIT } })
+              .orTimeout(deps.lessonsTimeoutMs ?? 20_000));
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
           }
-        } catch (err) {
-          if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+        }
+        applyLessons(answers);
+      } else {
+        // No short queries: the legacy single title query, unchanged so an older journal replays.
+        const title = input.planningContext[PLANNING_CONTEXT_ISSUE_TITLE_KEY];
+        if (title) {
+          try {
+            const answer = await ctx.serviceClient<typeof orchestratorTools>(ORCHESTRATOR_TOOLS)
+              .kg_hybrid_search({ caller: serviceCaller(), args: pastLessonsSearchArgs(title) })
+              .orTimeout(deps.lessonsTimeoutMs ?? 20_000);
+            applyLessons([answer]);
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+          }
         }
       }
       const dispatchedAt = await ctx.date.now();

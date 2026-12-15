@@ -5,7 +5,7 @@
 //
 // Run with `npm run test:restate`; excluded from `npm test`.
 import { randomUUID } from "node:crypto";
-import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
+import { createFakeOrchestratorTools, type FakeOrchestratorToolAnswer } from "./fake-orchestrator-tools.js";
 import { renderPastLessons } from "../../pipeline/past-lessons.js";
 import { serviceCaller } from "../../mcp-identity.js";
 import { getDb } from "../../dedup.js";
@@ -20,6 +20,7 @@ import type { DispatchAdmissionReleaseReason } from "../../dispatch-admission.js
 import type { OwnedRunStatus } from "../../restate/owned-run-wait.js";
 import {
   createPlanningRunWorkflow,
+  PLANNING_CONTEXT_LESSON_QUERIES_KEY,
   type PlanningFinishOutcome,
   type PlanningLaunchResult,
   type PlanningRunDependencies,
@@ -246,7 +247,7 @@ describe("PlanningRun durable workflow", () => {
     expect(await w.done).toEqual({ reason: "finalized" });
     expect(tools.calls).toEqual([{ caller: serviceCaller(), args: { query: "build-down learnings Plan title", limit: 30 } }]);
     expect(launched?.planningContext).toEqual({ issueTitle: "Plan title", other: "preserved",
-      pastLessons: renderPastLessons(lessonAnswer, { issueIdentifier: "ENG-1" }) + "\n\n" + guidance });
+      pastLessons: renderPastLessons([lessonAnswer], { issueIdentifier: "ENG-1" }) + "\n\n" + guidance });
   });
 
   it.each(labels)("keeps old inputs without a title free of search calls (%s)", async (label) => {
@@ -255,6 +256,136 @@ describe("PlanningRun durable workflow", () => {
     await w.done;
     expect(tools.callCount()).toBe(0);
     expect(w.sc.launchCalls).toBe(1);
+  });
+
+  /** One answer carrying one Learning row; the title does not start with the issue identifier. */
+  const answerWith = (identifier: string, snippet: string): FakeOrchestratorToolAnswer => ({
+    content: [],
+    structuredContent: { results: [
+      { type: "Learning", title: `${identifier} build-down learnings`, iri: `kg:lesson:${identifier}`, snippet },
+    ] },
+  });
+
+  it.each(labels)("searches once per lesson query without a title and launches with one combined block (%s)", async (label) => {
+    tools.reset();
+    const first = answerWith("ENG-2", "Reuse existing code.");
+    const second = answerWith("ENG-3", "Check the journal.");
+    tools.queueAnswers([first, second]);
+    const queries = ["runs search knowledge graph", "planning-run-workflow"];
+    let launched: PlanningRunInput | undefined;
+    const w = begin(lessons, label, {
+      planningContext: { other: "preserved", [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: JSON.stringify(queries) },
+      status: "ended",
+      launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; },
+    });
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(tools.calls).toEqual([
+      { caller: serviceCaller(), args: { query: queries[0], limit: 30 } },
+      { caller: serviceCaller(), args: { query: queries[1], limit: 30 } },
+    ]);
+    expect(launched?.planningContext).toEqual({
+      other: "preserved",
+      [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: JSON.stringify(queries),
+      pastLessons: renderPastLessons([first, second], { issueIdentifier: "ENG-1" }) + "\n\n" + guidance,
+    });
+    expect(launched?.planningContext.pastLessons).toContain("Reuse existing code.");
+    expect(launched?.planningContext.pastLessons).toContain("Check the journal.");
+  });
+
+  it.each(labels)("makes no search for an empty lesson query list and does not fall back to the title (%s)", async (label) => {
+    tools.reset();
+    let launched: PlanningRunInput | undefined;
+    const w = begin(lessons, label, {
+      planningContext: { issueTitle: "Plan title", [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: "[]" },
+      status: "ended",
+      launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; },
+    });
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(tools.callCount()).toBe(0);
+    expect(launched?.planningContext).toEqual({ issueTitle: "Plan title", [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: "[]" });
+  });
+
+  it.each(labels)("continues past an error answer and renders the rows of the other queries (%s)", async (label) => {
+    tools.reset();
+    const first = answerWith("ENG-2", "First query row.");
+    const failed = { ...answerWith("ENG-3", "Never rendered."), isError: true };
+    const third = answerWith("ENG-4", "Third query row.");
+    tools.queueAnswers([first, failed, third]);
+    const queries = ["first query", "second query", "third query"];
+    let launched: PlanningRunInput | undefined;
+    const w = begin(lessons, label, {
+      planningContext: { [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: JSON.stringify(queries) },
+      status: "ended",
+      launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; },
+    });
+    expect(await w.done).toEqual({ reason: "finalized" });
+    // The other calls still run, in order, after the error answer.
+    expect(tools.calls.map((call) => call.args)).toEqual(queries.map((query) => ({ query, limit: 30 })));
+    expect(launched?.planningContext.pastLessons).toContain("First query row.");
+    expect(launched?.planningContext.pastLessons).toContain("Third query row.");
+    expect(launched?.planningContext.pastLessons).not.toContain("Never rendered.");
+  });
+
+  it.each(labels)("continues after a killed query and renders the rows of the other queries (%s)", async (label) => {
+    tools.reset();
+    const first = answerWith("ENG-2", "First query row.");
+    const second = answerWith("ENG-3", "Second query row.");
+    const third = answerWith("ENG-4", "Third query row.");
+    tools.queueAnswers([first, second, third]);
+    const queries = ["first query", "second query", "third query"];
+    const held = tools.holdNextCall();
+    let launched: PlanningRunInput | undefined;
+    const w = begin(lessons, label, {
+      planningContext: { [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: JSON.stringify(queries) },
+      status: "ended",
+      launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; },
+    });
+    try {
+      await held.reached();
+      const env = lessons.get(label)!;
+      const rows = await eventually(() => queryInvocations(env.adminAPIBaseUrl(),
+        "target_service_name = 'orchestratorTools' AND target_handler_name = 'kg_hybrid_search' AND status != 'completed'"),
+        (found) => found.length === 1, { label: "held search invocation" });
+      await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+      expect(await w.done).toEqual({ reason: "finalized" });
+      // The killed call took its own queued answer; the two after it ran and rendered.
+      expect(tools.calls.map((call) => call.args)).toEqual(queries.map((query) => ({ query, limit: 30 })));
+      expect(launched?.planningContext.pastLessons).toContain("Second query row.");
+      expect(launched?.planningContext.pastLessons).toContain("Third query row.");
+      expect(launched?.planningContext.pastLessons).not.toContain("First query row.");
+    } finally { held.release(); }
+  });
+
+  it.each(["not json", JSON.stringify(["ok", 5]), JSON.stringify({ query: "x" })])(
+    "falls back to the single title search for an unusable lessonQueries value (%s)", async (value) => {
+      tools.reset();
+      tools.setAnswer(lessonAnswer);
+      let launched: PlanningRunInput | undefined;
+      const w = begin(lessons, labels[0], {
+        planningContext: { issueTitle: "Plan title", [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: value },
+        status: "ended",
+        launchImpl: async (input) => { launched = input; return { outcome: "accepted", jobId: "lesson-job" }; },
+      });
+      expect(await w.done).toEqual({ reason: "finalized" });
+      expect(tools.calls).toEqual([
+        { caller: serviceCaller(), args: { query: "build-down learnings Plan title", limit: 30 } },
+      ]);
+      expect(launched?.planningContext.pastLessons).toContain("Reuse existing code.");
+    });
+
+  it.each(labels)("cancellation during a short-query search releases the reservation without launching (%s)", async (label) => {
+    tools.reset();
+    tools.queueAnswers([answerWith("ENG-2", "First query row."), answerWith("ENG-3", "Second query row.")]);
+    const held = tools.holdNextCall();
+    const w = begin(lessons, label, { planningContext: { [PLANNING_CONTEXT_LESSON_QUERIES_KEY]: JSON.stringify(["first query", "second query"]) } });
+    try {
+      await held.reached();
+      await cancelRun(lessons, label, w.dispatchId);
+      await w.done.catch(() => undefined);
+      await eventually(() => releasesOf(w.dispatchId), (reasons) => reasons.length === 1, { label: "cancelled reservation release" });
+      expect(releasesOf(w.dispatchId)).toEqual(["cancelled"]);
+      expect(w.sc.launchCalls).toBe(0);
+    } finally { held.release(); }
   });
 
   it.each(["error", "killed", "timeout"] as const)("launches without lessons after a %s search", async (kind) => {
