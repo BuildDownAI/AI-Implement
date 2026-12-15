@@ -197,7 +197,8 @@ export const APPROVED_WITHOUT_PR =
 // wording on every surface, pr_merged ends a run approved, and operator_cancelled re-throws, so
 // their entries here are fallbacks that today's callers never reach.
 const REASON_SENTENCES: Record<string, string> = {
-  external_review_pending: "The external review check did not finish in the time limit.",
+  head_moved: "AI-Implement could not confirm that the review read the newest commit on the pull request.",
+  external_review_pending: "The external review has not approved the change yet.",
   invalid_review: "AI-Implement could not read the result of the review.",
   review_failed: "The review stopped because of an error.",
   review_error: "The review stopped because of an error.",

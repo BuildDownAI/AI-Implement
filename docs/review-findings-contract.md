@@ -195,7 +195,7 @@ Inline comments count only from a trusted author of type `Bot`, on the head comm
 
 For `ai-implement`, a completed review check triggers a separate findings read.
 The ledger first restricts eligible top-level comments to those created at or after
-the review check started on the resolved PR head. It then selects the newest by `updated_at`
+the review check started on the commit that the run pushed last. It then selects the newest by `updated_at`
 (falling back to `created_at`, then API order for ties). It reads a fenced contract
 first, then legacy review headings. Both a combined tracking/review comment and a
 separate `## Claude review` comment are eligible; `**Claude finished**` is not
@@ -216,8 +216,7 @@ heading-only findings also gate approval under `ai-implement`, without requiring
 `claude-review-summary` in the reviewer selection; minor findings remain
 advisory. The step logs the selected comment id and parse kind beside its review
 process verdict log. Top-level comments do not supply commit identity. The step uses all matching
-checks with real review conclusions, fetched from the current head's check-runs
-endpoint, and validates their `started_at` and `completed_at` timestamps. The review window spans
+checks with real review conclusions, fetched from the check-runs endpoint for the commit that the run pushed last, and validates their `started_at` and `completed_at` timestamps. The review window spans
 the earliest start to the latest completion. Comment creation
 must be at or after `started_at`; editing an older head's approval cannot bring it
 into the current review. Missing/invalid check timing,
@@ -323,7 +322,7 @@ change lands there; manual comment-triggered reviews still load it from `main`.
 ## When the in-run step reads the outside verdict
 
 The `post-push-review` step starts its outside-review wait after the internal
-review returns. It polls the PR head's matching review checks every five seconds,
+review returns. Every pass polls matching review checks for the commit that the run pushed last every five seconds. It waits
 for up to **ten minutes** (600,000 ms of requested sleeps). Time already spent
 on the outside review while the internal review ran is additional time in its
 favor; GitHub API latency does not consume the sleep budget. The limit is a
@@ -350,7 +349,7 @@ For `ai-implement`, a completed check also probes the trusted current-review
 comment. A standalone “Claude is working…” tracker keeps the wait pending; a
 combined tracker and readable final review counts as final. Missing comments
 and failed comment reads, incomplete verdicts, and temporarily unparseable reviews
-retry within the same budget. Comments must be created since the current head’s
+retry within the same budget. Comments must be created since the last pushed commit’s
 check started; final publication or tracker edits may follow check completion.
 Editing a comment created before that check cannot make it current. A newer trusted tracker
 supersedes an older verdict; foreign authors cannot supply either state.
@@ -360,14 +359,13 @@ The wait preserves these outcomes:
 | State | Meaning and gate behavior |
 |---|---|
 | `completed` | A matching check finished with a real verdict and its current-review comment is final. Read its findings and apply the normal approval gates. Completion alone does not grant approval. |
-| `running` | A review is still pending, or its check/head could not be read before the budget expired. Fail closed with `external_review_pending` and no approval. |
-| `absent` | No matching external check exists. Require two consecutive probes before failing open. With no internal reviewer, an absent external check still fails closed because no review was obtained. Once a matching check has been seen, a later empty result is treated as unreadable and cannot fail open. A successfully read PR with no head SHA retains its immediate `absent` behavior. |
-| `no-real-verdict` | Matching checks finished without a usable verdict. Require two consecutive probes, then fail closed. |
+| `running` | A review is still pending, or its check could not be read before the budget expired. Fail closed with `external_review_pending` and no approval. |
+| `absent` | No matching external check exists. Require two consecutive probes before failing open. With no internal reviewer, an absent external check still fails closed because no review was obtained. Once a matching check has been seen, a later empty result is treated as unreadable and cannot fail open. |
+| `no-real-verdict` | Matching checks finished without a usable verdict. Require two consecutive probes, then fail closed; with a clean internal review, the run ends `invalid_review`. When the pull request head is different or unreadable, it ends `head_moved`, or `external_review_pending` under `claude-code-review-repository-fix`. |
 | `permission-denied` | The App cannot read checks. Stop immediately and fail closed with `CHECKS_PERMISSION_DENIED`. |
 
 An intervening running or unreadable probe resets the consecutive-probe
-settling rule for `absent` and `no-real-verdict`. A transient head-read failure
-is retried within the same budget. Non-default review processes keep their
+settling rule for `absent` and `no-real-verdict`. Non-default review processes keep their
 existing verdict readers: an incomplete contract keeps waiting, while a
 completed check without a readable real verdict fails closed. Reaching the
 limit does not turn a pending check into a completed review or approval.
@@ -378,7 +376,7 @@ comments fetched by the last probe when available; otherwise the collector
 fetches them. The collector also reads formal reviews and unresolved review
 threads. For `ai-implement`, a completed check requires a current-review comment
 under [the comment rules above](#which-claude-comments-the-pipeline-reads). For
-a review process other than `ai-implement`, the step passes the wait's head SHA
+a review process other than `ai-implement`, the step passes the commit that the run pushed last
 to scope the findings read to that head. The wait follows both check completion and comment finality, and passes the
 last probe’s issue comments to the findings collector without another verdict
 fetch. The findings read must still produce a usable verdict before approval. A check

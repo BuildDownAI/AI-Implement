@@ -92,7 +92,9 @@ function githubReply(args: string[]): string | undefined {
   if (args[0] !== "api") return undefined;
   const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
   const pull = /^repos\/:owner\/:repo\/pulls\/(\d+)(\/reviews)?$/.exec(path);
-  if (pull && !pull[2]) return JSON.stringify({ number: Number(pull[1]), state: "open", head: { ref: "ai-implement/aii-200-x", sha: PR_HEAD_SHA } });
+  if (pull && !pull[2] && args.includes("--jq")) return "base-sha";
+  if (pull && !pull[2]) return JSON.stringify({ number: Number(pull[1]), state: "open", base: { sha: "base-sha" }, head: { ref: "ai-implement/aii-200-x", sha: PR_HEAD_SHA } });
+  if (path.startsWith("repos/:owner/:repo/compare/")) return "diff --git a/file.ts b/file.ts\n";
   if (/\/commits\/[^/]+\/check-runs/.test(path)) {
     const page = { total_count: 0, check_runs: [] };
     return JSON.stringify(args.includes("--slurp") ? [page] : page);
@@ -103,10 +105,11 @@ function githubReply(args: string[]): string | undefined {
 /**
  * Runs the step as the pipeline does: with the push step's commit, the PR's head, as `pushedSha`; with no real waiting
  * between review-check probes; and with GitHub's replies where the test's own fake leaves them empty. A test of the
- * ls-remote lease fallback passes `pushedSha: undefined`.
+ * workspace HEAD fallback passes `pushedSha: undefined`.
  */
 function runReview(...[ctx, inputs, reporter]: Parameters<typeof postPushReviewStep.run>) {
   const ghSpawn = inputs.ghSpawn;
+  const gitSpawn = inputs.gitSpawn;
   return postPushReviewStep.run(
     ctx,
     {
@@ -114,10 +117,18 @@ function runReview(...[ctx, inputs, reporter]: Parameters<typeof postPushReviewS
       pushedSha: PR_HEAD_SHA,
       sleep: async () => undefined,
       ...inputs,
+      ...(gitSpawn && { gitSpawn: (args: string[]) => {
+        const result = gitSpawn(args);
+        return args.length === 2 && args[0] === "rev-parse" && args[1] === "HEAD" && result.exitCode === 0 && result.stdout === ""
+          ? { ...result, stdout: PR_HEAD_SHA } : result;
+      } }),
       ...(ghSpawn && {
         ghSpawn: (args: string[]) => {
           if (args[0] === "api" && args.includes("POST") && args.some(arg => /\/reviews$/.test(arg))) throw new Error("Runner must not publish GitHub reviews");
-          const result = ghSpawn(args);
+          let result = ghSpawn(args);
+          if (args.some(arg => arg.startsWith("repos/:owner/:repo/compare/")) && result.exitCode === 0 && result.stdout.trim() === "") {
+            result = ghSpawn(["pr", "diff", inputs.prNumber]);
+          }
           const reply = result.exitCode === 0 && result.stdout.trim() === "" ? githubReply(args) : undefined;
           return reply === undefined ? result : { ...result, stdout: reply };
         },
@@ -297,15 +308,15 @@ describe("postPushReviewStep", () => {
     }
   });
 
-  it.each(["external", "moved-head", "unreadable-head", "unreadable-head-oversized", "overflow", "oversized", "multilingual-oversized", "multilingual-byte-only-oversized", "multilingual-update-oversized"])("bounds publication and preserves evidence: %s", async (scenario) => {
+  it.each(["external", "moved-head", "overflow", "oversized", "multilingual-oversized", "multilingual-byte-only-oversized", "multilingual-update-oversized"])("bounds publication and preserves evidence: %s", async (scenario) => {
     const warn = vi.spyOn(console, "warn");
     const statusComments: string[] = [];
     let diffRead = false;
     const fullReport = scenario.startsWith("multilingual") ? "漢字😀".repeat(scenario === "multilingual-byte-only-oversized" ? 14000 : 20000) + "REPORT END" : scenario.endsWith("oversized") ? 'Evidence "\\\n😀'.repeat(9000) + "REPORT END" : "Complete reviewer evidence";
     const ghSpawn = vi.fn((args: string[]) => {
       if (args[0] === "api" && args[1] === "repos/:owner/:repo/pulls/42") {
-        if (scenario.startsWith("unreadable-head")) return { stdout: "", exitCode: 1 };
-        return { stdout: JSON.stringify({ state: "open", head: { sha: diffRead ? "b".repeat(40) : PR_HEAD_SHA } }), exitCode: 0 };
+
+        return { stdout: JSON.stringify({ state: "open", head: { sha: diffRead && scenario === "moved-head" ? "b".repeat(40) : PR_HEAD_SHA } }), exitCode: 0 };
       }
       if (args[0] === "pr" && args[1] === "diff") {
         diffRead = true;
@@ -345,13 +356,6 @@ describe("postPushReviewStep", () => {
       gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
       reviewers: [{ id: "code-review", gates: true }], trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
     }, { report: vi.fn(async () => undefined) });
-    if (scenario.startsWith("unreadable-head")) {
-      expect(warn).toHaveBeenCalledWith("[post-push-review] Review publication fallback: head unreadable");
-      warn.mockRestore();
-      expect(publicationFetch.calls).toHaveLength(0);
-      expect(statusComments.map((body) => body.replace(/^<!--[^\n]*continuation:\d+ -->\n/, "")).join("")).toContain(fullReport);
-      return;
-    }
     warn.mockRestore();
     expect(publicationFetch.calls).toHaveLength(1);
     const serialized = publicationFetch.calls[0].body;
@@ -1051,16 +1055,28 @@ describe("postPushReviewStep", () => {
       }
       return structuredReviewResult({ approved: true, findings: second && mode !== "repeated" ? [] : [finding] });
     });
+    // After the fix pass pushes, the PR head is the fix commit (this fixture's `rev-parse HEAD`
+    // output), so the next pass reads the pushed head instead of ending with head_moved.
+    let fixPushed = false;
     const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 } }), {
-      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      prNumber: "42", pushedSha: "ai-implement/aii-200-x", workspaceDir, maxIterations: 2, reviewProviders: [],
       reviewers: [{ id: "code-review", gates: true }, { id: "gap-analysis", gates: mode === "gating-incomplete" }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review"), selectedReviewerDefinition("gap-analysis")]),
-      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
-      gitSpawn: vi.fn((args: string[]) => ({
-        stdout: args[0] === "status" ? "M file.ts\n"
-          : args[0] === "rev-parse" ? "ai-implement/aii-200-x\n"
-          : args[0] === "ls-remote" ? "beadfeed\trefs/heads/ai-implement/aii-200-x\n" : "", exitCode: 0,
-      })),
+      ghSpawn: vi.fn((args: string[]) => {
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+          return { stdout: JSON.stringify({ head: { sha: "ai-implement/aii-200-x" } }), exitCode: 0 };
+        }
+        return { stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 };
+      }),
+      gitSpawn: vi.fn((args: string[]) => {
+        if (args[0] === "push") fixPushed = true;
+        return {
+          stdout: args[0] === "status" ? "M file.ts\n"
+            : args[0] === "rev-parse" ? "ai-implement/aii-200-x\n"
+            : args[0] === "ls-remote" ? "beadfeed\trefs/heads/ai-implement/aii-200-x\n" : "", exitCode: 0,
+        };
+      }),
     }, { report: vi.fn(async () => undefined) });
     expect(out.internalFindings).toEqual([expect.objectContaining(finding)]);
     if (mode === "advisory-incomplete") {
@@ -1070,6 +1086,283 @@ describe("postPushReviewStep", () => {
       }));
     } else {
       expect(out.findingDispositions.filter(d => d.disposition === "fixed")).toEqual([]);
+    }
+  });
+
+  it.each([true, false])("synthesizes a failed-check finding for a negative verdict (gates=%s)", async (gates) => {
+    const invoke = vi.fn(async (params: InvokeParams) => params.stage?.includes("/fix-")
+      ? { stdout: "fixed", exitCode: 0, tokensUsed: 1 }
+      : structuredReviewResult({ approved: false, findings: [], summary: "Check failed", checks: [{ check: "Tests", result: "failed", evidence: "Missing regression" }] }));
+    const report = vi.fn(async () => undefined);
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn: () => ({ stdout: "", exitCode: 0 }),
+      gitSpawn: () => ({ stdout: "", exitCode: 0 }),
+    }, { report });
+    expect(out.fixPassRan).toBe(gates);
+    expect(invoke.mock.calls.some(([params]) => params.stage?.includes("/fix-"))).toBe(gates);
+    expect(out.approved).toBe(!gates);
+    expect(report.mock.calls).toEqual(expect.arrayContaining([
+      [expect.objectContaining({ outputs: expect.objectContaining({ findings: expect.arrayContaining([
+        expect.objectContaining({ severity: "blocking", body: "Tests: Missing regression" }),
+      ]) }) })],
+    ]));
+    expect(JSON.stringify(report.mock.calls)).not.toContain("review incomplete");
+  });
+
+  it.each([true, false])("turns a gating reviewer's failed check with no finding into a blocking finding (approved=%s)", async (approved) => {
+    const fixSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
+    const checkText = "Verify the previous uppercase-checkbox finding is fixed";
+    const evidence = "countDeclaredCriteria still uses [ xX]";
+    const invoke = vi.fn(async (params: any) => {
+      if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (params.stage === "post-push-review/code-review-review-1") {
+        return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "countDeclaredCriteria accepts uppercase [X]" }], summary: "blocking", checks: [{ check: "Diff review", result: "passed", evidence: "read diff" }] });
+      }
+      if (params.stage === "post-push-review/gap-analysis-review-1") {
+        return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Criteria", result: "passed", evidence: "diff" }] });
+      }
+      if (params.stage === "post-push-review/gap-analysis-review-2") {
+        return structuredReviewResult({
+          approved, findings: [], summary: "The previous uppercase-checkbox defect remains, but code defects are outside this review's scope.",
+          checks: [{ check: checkText, result: "failed", evidence }],
+        });
+      }
+      if (params.stage === "post-push-review/code-review-review-2") {
+        return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff review", result: "passed", evidence: "diff" }] });
+      }
+      throw new Error(`unexpected stage ${params.stage}`);
+    });
+    const report = vi.fn(async () => undefined);
+    const gitSpawnBase = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: `${fixSha}\n`, exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      reviewers: [{ id: "gap-analysis", gates: true }, { id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review"), selectedReviewerDefinition("gap-analysis")]),
+      ghSpawn: vi.fn((args: string[]) => {
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+          return { stdout: JSON.stringify({ head: { sha: fixSha } }), exitCode: 0 };
+        }
+        if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+        return { stdout: "", exitCode: 0 };
+      }),
+      gitSpawn: vi.fn((args: string[]) => {
+        if (args[0] === "push") fixPushed = true;
+        return gitSpawnBase(args);
+      }),
+    }, { report });
+
+    expect(out.approved).toBe(false);
+    const expectedBody = `${checkText}: ${evidence}`;
+    expect(out.internalFindings).toContainEqual(expect.objectContaining({
+      reviewerId: "gap-analysis", severity: "blocking", body: expectedBody,
+    }));
+    const iteration2 = report.mock.calls.map((call: any[]) => call[0]).find((row: any) => row.id === "post-push-review.2.reviewer.0.trusted.gap-analysis");
+    expect(iteration2?.outputs.findings).toContainEqual(expect.objectContaining({
+      reviewerId: "gap-analysis", severity: "blocking", body: expectedBody,
+    }));
+  });
+
+  it("keeps a failed check advisory when the same verdict already carries a minor finding", async () => {
+    const minor = { severity: "minor" as const, body: "Nit: rename the helper" };
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: true, findings: [minor], summary: "one nit",
+      checks: [{ check: "Diff review", result: "failed", evidence: "nit only" }],
+    }));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(out.approved).toBe(true);
+    expect(out.internalFindings).toEqual([expect.objectContaining(minor)]);
+    expect((out.internalFindings ?? []).some((finding) => finding.severity === "blocking")).toBe(false);
+  });
+
+  it("adds no synthetic finding for a failed check in a roll-up review", async () => {
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: true, findings: [], summary: "ok",
+      checks: [{ check: "Shared contract", result: "failed", evidence: "advisory only" }],
+    }));
+    const gh = vi.fn((args: string[]) => {
+      if (args[1] === "view") return { stdout: "a".repeat(40), exitCode: 0 };
+      if (args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const ctx = makeContext(
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 20 }, reviewOnly: { reviewers: [{ id: "integration-review", gates: true }] } },
+      { invoke },
+    );
+
+    const result = await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    expect(result.internalFindings).toEqual([]);
+    expect(result.approved).toBe(true);
+  });
+
+  it.each([
+    ["ai-implement", "same"], ["ai-implement", "different"], ["ai-implement", "unreadable"],
+    ["claude-code-review-repository-fix", "same"], ["claude-code-review-repository-fix", "different"], ["claude-code-review-repository-fix", "unreadable"],
+  ] as const)("checks the first pushed commit before approval: %s %s", async (reviewProcess, head) => {
+    const pushedSha = "run-pushed-sha";
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args.some(arg => arg.includes("/compare/"))) return { stdout: "diff", exitCode: 0 };
+      if (args.includes(".base.sha")) return { stdout: "base-sha", exitCode: 0 };
+      if (args.includes("repos/:owner/:repo/pulls/42")) return head === "unreadable"
+        ? { stdout: "", exitCode: 1 } : { stdout: JSON.stringify({ head: { sha: head === "same" ? pushedSha : "other" } }), exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi.fn(async () => {
+      expect(ghSpawn.mock.calls.filter(([args]) => args.includes(".base.sha"))).toHaveLength(1);
+      return structuredReviewResult({ approved: true, findings: [], summary: "Clean", checks: [{ check: "Diff", result: "passed", evidence: "Read diff" }] });
+    });
+    const out = await runReview(makeCtx(invoke, { issueId: "filesystem:test" }), {
+      prNumber: "42", workspaceDir, pushedSha, reviewProcess,
+      reviewProviders: undefined, maxIterations: 1, ghSpawn, gitSpawn: () => ({ stdout: "", exitCode: 0 }),
+    }, { report: vi.fn(async () => undefined) });
+    expect(ghSpawn.mock.calls.some(([args]) => args.includes(`repos/:owner/:repo/compare/base-sha...${pushedSha}`))).toBe(true);
+    expect(ghSpawn.mock.calls.some(([args]) => args[0] === "pr" && args[1] === "diff")).toBe(false);
+    expect(ghSpawn.mock.calls.some(([args]) => args.includes(`repos/:owner/:repo/commits/${pushedSha}/check-runs?per_page=100`))).toBe(true);
+    expect(out.approved).toBe(head === "same");
+    if (head !== "same") {
+      const delegated = reviewProcess === "claude-code-review-repository-fix";
+      expect(out.terminationReason).toBe(delegated ? "external_review_pending" : "head_moved");
+      expect(out.reviewedHeadSha).toBe(delegated ? pushedSha : undefined);
+      expect(out.finalFeedback).toMatch(/^AI-Implement could not confirm that run-pushed-sha/);
+      if (delegated) expect(JSON.stringify(ghSpawn.mock.calls)).toContain("**Merge readiness:** Waiting for the late external review to decide.");
+    }
+  });
+
+  it.each(["empty", "failure"])("rejects an unreadable workspace HEAD before review: %s", async outcome => {
+    const invoke = vi.fn();
+    await expect(runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, pushedSha: undefined, ghSpawn: () => ({ stdout: "", exitCode: 0 }),
+      gitSpawn: () => ({ stdout: outcome === "empty" ? " " : "", exitCode: outcome === "failure" ? 1 : 0 }),
+    }, { report: vi.fn(async () => undefined) })).rejects.toThrow("git rev-parse HEAD failed:");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "base retry", "compare retry", "filesystem", "polling", "different run branch", "external pending with moved head", "base failure", "base missing"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
+    const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    const order: string[] = [];
+    let fixPushed = false;
+    let headReads = 0;
+    let baseReads = 0;
+    let compareRetried = false;
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (!fixPushed) return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "bug" }], summary: "needs fix", checks: [{ check: "Diff", result: "passed", evidence: "read" }] });
+      order.push("review");
+      expect(JSON.stringify(params)).toContain("exact commit diff");
+      return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff", result: "passed", evidence: "read" }] });
+    });
+    const ghSpawn = vi.fn((args: string[]) => {
+      const route = args.find(arg => arg.startsWith("repos/")) ?? "";
+      if (route === "repos/:owner/:repo/pulls/42" && args.includes("--jq")) {
+        baseReads++;
+        if (outcome === "base retry" && baseReads === 1) return { stdout: "", exitCode: 1 };
+        return { stdout: outcome === "base missing" ? "null" : "base-sha", exitCode: outcome === "base failure" ? 1 : 0 };
+      }
+      if (route === "repos/:owner/:repo/pulls/42") {
+        if (!fixPushed) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
+        order.push("head");
+        headReads++;
+        if (outcome === "unreadable" || (outcome === "retry" && headReads === 1)) return { stdout: "", exitCode: 1 };
+        return { stdout: JSON.stringify({ head: { sha: ["moved", "external pending with moved head"].includes(outcome) ? PR_HEAD_SHA : outcome === "missing" ? "" : pushedSha } }), exitCode: 0 };
+      }
+      if (route.startsWith("repos/:owner/:repo/compare/")) {
+        order.push("compare");
+        expect(args).toEqual(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/base-sha...${fixPushed ? pushedSha : PR_HEAD_SHA}`]);
+        if (outcome === "compare failure" && fixPushed) return { stdout: "", exitCode: 1 };
+        if (outcome === "compare retry" && fixPushed && !compareRetried) {
+          compareRetried = true;
+          return { stdout: "", exitCode: 1 };
+        }
+        return { stdout: "exact commit diff", exitCode: 0 };
+      }
+      if (route.includes("/check-runs" ) && fixPushed) {
+        order.push("checks");
+        expect(route).toContain(`/commits/${pushedSha}/check-runs`);
+        if (outcome === "external pending with moved head") {
+          return { stdout: JSON.stringify({ check_runs: [{ name: "claude-review", status: "in_progress", conclusion: null }] }), exitCode: 0 };
+        }
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: pushedSha, exitCode: 0 };
+      if (args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const report = vi.fn(async () => undefined);
+    const run = runReview(makeCtx(invoke, { branch: outcome === "different run branch" ? "ai-implement/aii-200-x" : "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
+      prNumber: "42", workspaceDir, maxIterations: 2,
+      ...(["filesystem", "polling", "external pending with moved head"].includes(outcome) ? {} : { reviewProviders: [] }),
+      ...(outcome === "external pending with moved head" ? { reviewWaitTimeoutMs: 0 } : {}),
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn, gitSpawn,
+    }, { report });
+    if (outcome === "base failure" || outcome === "base missing") {
+      await expect(run).rejects.toThrow("PR base commit");
+      expect(order).toEqual([]);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(baseReads).toBe(outcome === "base failure" ? 2 : 1);
+      return;
+    }
+    if (outcome === "compare failure") {
+      await expect(run).rejects.toThrow("diff failed");
+      expect(order).toEqual(["compare", "compare", "compare"]);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      return;
+    }
+    const out = await run;
+    expect(ghSpawn.mock.calls.filter(([args]) => args.includes(".base.sha"))).toHaveLength(outcome === "base retry" ? 2 : 1);
+    expect(ghSpawn.mock.calls.some(([args]) => args[0] === "pr" && args[1] === "diff")).toBe(false);
+    if (["polling", "filesystem"].includes(outcome)) {
+      expect(ghSpawn.mock.calls.some(([args]) => args.includes(`repos/:owner/:repo/commits/${PR_HEAD_SHA}/check-runs?per_page=100`))).toBe(true);
+    }
+    if (outcome === "external pending with moved head") {
+      expect(order).toContain("checks");
+      expect(out.approved).toBe(false);
+      expect(out.terminationReason).toBe("external_review_pending");
+      expect(out.reviewedHeadSha).toBe(pushedSha);
+      expect(headReads).toBe(0);
+      expect(invoke).toHaveBeenCalledTimes(3);
+      return;
+    }
+    if (outcome === "polling") expect(order).toContain("checks");
+    expect(order).toContain("review");
+    const moved = ["moved", "unreadable", "missing"].includes(outcome);
+    expect(out.approved).toBe(!moved);
+    expect(headReads).toBe(outcome === "unreadable" || outcome === "retry" ? 2 : 1);
+    if (moved) {
+      const reason = `AI-Implement could not confirm that ${pushedSha}, the commit that the review read, is the newest commit on the pull request.`;
+      expect(out.terminationReason).toBe("head_moved");
+      expect(out.reviewedHeadSha).toBeUndefined();
+      expect(out.finalFeedback).toBe(reason);
+      const comments = JSON.stringify(ghSpawn.mock.calls);
+      expect(comments).toContain(reason);
+      expect(comments).toContain("head-moved");
+      expect(comments).toContain("**Merge readiness:** Manual review required; AI-Implement could not confirm that the review read the newest commit.");
+      expect(JSON.stringify(publicationFetch.calls)).toContain(reason);
     }
   });
 
@@ -1303,6 +1596,9 @@ describe("postPushReviewStep", () => {
       };
       let commentReads = 0;
       const ghSpawn = vi.fn((args: string[]): { stdout: string; exitCode: number; stderr?: string } => {
+        if (args.includes(".base.sha")) return { stdout: "base-sha", exitCode: 0 };
+        if (args.some(arg => arg.includes("/compare/"))) return { stdout: "diff", exitCode: 0 };
+        if (args.includes("repos/:owner/:repo/pulls/42")) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
         if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
         if (args[0] === "api" && args.includes("repos/:owner/:repo/issues/42/comments?per_page=100")) {
           const reply = commentReply(commentReads++);
@@ -1315,7 +1611,7 @@ describe("postPushReviewStep", () => {
       const out = await runStep(
         makeCtx(invoke),
         {
-          prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn,
+          prNumber: "42", pushedSha: PR_HEAD_SHA, workspaceDir, maxIterations: 1, ghSpawn,
           gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), reviewProviders: [],
           reviewers: [{ id: "code-review", gates: true }],
           trustedReviewerDefinitions: reviewerMap([definition]),
@@ -1559,7 +1855,7 @@ describe("postPushReviewStep", () => {
     const out = await runReview(
       makeCtx(invoke),
       {
-        prNumber: "42", workspaceDir, maxIterations: 2, ghSpawn, gitSpawn,
+        prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn, gitSpawn,
         reviewers: [{ id: "code-review", gates: true }, { id: "gap-analysis", gates: true }],
         trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review"), selectedReviewerDefinition("gap-analysis")]),
       },
@@ -2531,7 +2827,7 @@ describe("postPushReviewStep", () => {
     expect(out.finalFeedback).toContain("invalid_output/LLM_TERMINAL_ERROR");
     expect(out.finalFeedback).not.toBe("exit 1");
   });
-  it("reports a reviewer that ran out of turns as REVIEWER_TURNS_EXHAUSTED, once", async () => {
+  it("reports a reviewer that ran out of turns as REVIEWER_TURNS_EXHAUSTED after one retry", async () => {
     const ghComments: string[] = [];
     const ghSpawn = vi.fn((args: string[]) => {
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
@@ -2553,6 +2849,7 @@ describe("postPushReviewStep", () => {
       ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
     }, { report });
 
+    expect(out.finalFeedback).toContain("also after one retry");
     expect(out.approved).toBe(false);
     expect(out.terminationReason).toBe("reviewer_turns_exhausted");
     expect(out.failure).toEqual(expect.objectContaining({
@@ -2563,7 +2860,13 @@ describe("postPushReviewStep", () => {
       // classification names the actual cap rather than always guessing DEFAULT_RETRY_POLICY's.
       reviewMaxTurns: DEFAULT_RETRY_POLICY.reviewMaxTurns,
     }));
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(4);
+    for (const index of [0, 2]) {
+      const first = invokeArg(invoke, index);
+      const retry = invokeArg(invoke, index + 1);
+      expect(retry).toMatchObject({ model: first.model, maxTurns: first.maxTurns, stage: first.stage });
+      expect(invoke.mock.calls.filter(call => (call as unknown as [InvokeParams])[0].stage === first.stage)).toHaveLength(2);
+    }
     expect(report).toHaveBeenCalledWith(expect.objectContaining({
       id: "post-push-review.1.reviewer.0.trusted.gap-analysis",
       status: "failed",
@@ -2574,6 +2877,55 @@ describe("postPushReviewStep", () => {
     expect(ghComments.some((c) => c.includes("reviewer-turns-exhausted") && c.includes(REVIEW_LINK))).toBe(true);
     expect(submittedReview(ghSpawn)).toContain("used all of its permitted steps");
     expect(submittedReview(ghSpawn)).toContain("(30)");
+  });
+
+  it.each([false, true])("retries turn exhaustion independently of transient retries (transient first=%s)", async (transientFirst) => {
+    const verdict = structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff", result: "passed", evidence: "Read the diff" }] });
+    const exhausted = { ...turnCapResult(undefined, 7), terminalStatus: { subtype: "success", isError: false }, telemetry: { ...NO_RESULT_TELEMETRY, outcome: "max_turns" as const, costUsd: 0.2 } };
+    const invoke = vi.fn<LLMExecutor["invoke"]>();
+    if (transientFirst) invoke.mockResolvedValueOnce({ stdout: "", stderr: "upstream returned 529 overloaded_error", exitCode: 1, tokensUsed: 0 });
+    invoke.mockResolvedValueOnce(exhausted).mockResolvedValue({ ...verdict, telemetry: { ...NO_RESULT_TELEMETRY, outcome: "success", costUsd: 0.3 } });
+    const report = vi.fn(async (_step: any) => undefined);
+    const sleep = vi.fn(async () => undefined);
+    const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: transientFirst ? 1 : 0 } }), {
+      prNumber: "42", workspaceDir, reviewProviders: [], reviewers: [{ id: "code-review", gates: true, maxTurns: 7 }],
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "the same diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep,
+    }, { report });
+    expect(out.approved).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(transientFirst ? 3 : 2);
+    const calls = invoke.mock.calls.map(([params]) => params);
+    expect(calls.every(call => call.maxTurns === 7 && call.model === calls[0].model && call.stage === calls[0].stage)).toBe(true);
+    expect(calls.at(-1)!.prompt).toBe(calls[0].prompt + "\n\nYour previous attempt used all 7 turns and returned no report. Do not open more files than you need. Return the structured report now, from what the diff and the files you read show, and mark what you did not check as not_verified in checks[].");
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      id: `post-push-review.1.reviewer.0.trusted.code-review.retry${transientFirst ? 2 : 1}`, status: "failed",
+      outputs: expect.objectContaining({ failure: expect.objectContaining({ code: "REVIEWER_TURNS_EXHAUSTED", reviewMaxTurns: 7 }) }),
+    }));
+    expect(out.costUsd).toBe(0.5);
+    expect(sleep).toHaveBeenCalledTimes(transientFirst ? 1 : 0);
+  });
+
+  it.each(["codex", "roll-up", "advisory", "branch"] as const)("does not retry turn exhaustion for %s", async (kind) => {
+    const invoke = vi.fn(async () => turnCapResult(undefined, 7));
+    const ctx = makeCtx(invoke);
+    if (kind === "codex") {
+      const config = makeSnapshot();
+      config.stages.review = { ...config.stages.review, agent: "codex", provider: "openai", model: "gpt-rev", invocationTimeoutMs: 90_000 };
+      ctx.data.agentConfig = config;
+    }
+    if (kind === "roll-up") {
+      ctx.data.prNumber = "42";
+      ctx.data.reviewOnly = { reviewers: [{ id: "integration-review", gates: true }] };
+      await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "", exitCode: 0 })));
+    } else {
+      await runReview(ctx, {
+        prNumber: "42", workspaceDir, reviewProviders: [],
+        reviewers: [{ id: kind === "branch" ? "domain-review" : "code-review", gates: kind !== "advisory" && kind !== "branch" }],
+        ...(kind === "branch" ? { reviewerDefinitions: [configReviewerDefinition("domain-review", "Branch prompt")] } : {}),
+        ghSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+      }, { report: vi.fn(async () => undefined) });
+    }
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 
   it("stamps a non-default reviewMaxTurns onto the REVIEWER_TURNS_EXHAUSTED record (AII-647)", async () => {
@@ -2680,7 +3032,8 @@ describe("postPushReviewStep", () => {
     // The sub-step report for the exhausted iteration carries the explanatory text in
     // `feedback` only — `issues`/`blockingIssues` stay empty rather than packing the whole
     // multi-line feedback into one synthetic blocking issue.
-    const exhaustedReport = reports.find((r) => r.outputs.failure);
+    expect(invoke).toHaveBeenCalledTimes(7);
+    const exhaustedReport = reports.find((r) => r.outputs.failure && r.outputs.issues);
     expect(exhaustedReport?.outputs.issues).toEqual([]);
     expect(exhaustedReport?.outputs.blockingIssues).toEqual([]);
   });
@@ -3997,7 +4350,15 @@ describe("postPushReviewStep", () => {
       }
       return { stdout: "", exitCode: 0 };
     });
-    const ghSpawn = vi.fn(() => ({ stdout: "diff", exitCode: 0 }));
+    // After the first fix pass pushes, GitHub reports that commit as the PR head, so the
+    // second pass reviews it rather than ending with head_moved.
+    const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (pushCalls.length > 0 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: "fixcommit1" } }), exitCode: 0 };
+      }
+      return { stdout: "diff", exitCode: 0 };
+    });
     const ctx = makeCtx(vi.fn(async () => (structuredReviewResult(notApproved))));
 
     await runReview(
@@ -4011,44 +4372,6 @@ describe("postPushReviewStep", () => {
     expect(pushCalls[1]).toContain("--force-with-lease=refs/heads/ai-implement/aii-200-x:fixcommit1");
   });
 
-  it("falls back to ls-remote and logs once when pushedSha is absent", async () => {
-    const notApproved = { approved: false, findings: [{ severity: "blocking", body: "x" }], summary: "fix", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
-    const pushCalls: string[][] = [];
-    const lsRemoteCalls: string[][] = [];
-    const gitSpawn = vi.fn((args: string[]) => {
-      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
-      if (args[0] === "ls-remote") {
-        lsRemoteCalls.push(args);
-        return { stdout: "beadfeed\trefs/heads/ai-implement/aii-200-x\n", exitCode: 0 };
-      }
-      if (args[0] === "push") {
-        pushCalls.push(args);
-        return { stdout: "", exitCode: 0 };
-      }
-      return { stdout: "", exitCode: 0 };
-    });
-    const ghSpawn = vi.fn(() => ({ stdout: "diff", exitCode: 0 }));
-    const ctx = makeCtx(vi.fn(async () => (structuredReviewResult(notApproved))));
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    await runReview(
-      ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 3, ghSpawn, gitSpawn, pushedSha: undefined },
-      { report: vi.fn(async () => undefined) },
-    );
-
-    expect(pushCalls).toHaveLength(2);
-    expect(lsRemoteCalls).toHaveLength(2);
-    expect(pushCalls[0]).toContain("--force-with-lease=refs/heads/ai-implement/aii-200-x:beadfeed");
-    expect(pushCalls[1]).toContain("--force-with-lease=refs/heads/ai-implement/aii-200-x:beadfeed");
-    const fallbackLogs = warnSpy.mock.calls.filter((call) =>
-      call.some((arg) => typeof arg === "string" && arg.includes("No pushedSha input; lease falls back to ls-remote")),
-    );
-    expect(fallbackLogs).toHaveLength(1);
-    warnSpy.mockRestore();
-  });
 
   it("stops without pushing when the fix pass makes no changes", async () => {
     const notApproved = { approved: false, findings: [{ severity: "blocking", body: "x" }], summary: "fix", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
@@ -4647,7 +4970,7 @@ describe("postPushReviewStep", () => {
     });
     const out = await runReview(
       makeCtx(vi.fn(async () => structuredReviewResult(reviewerOutput))),
-      { prNumber: "42", workspaceDir, maxIterations: 2, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), reviewProcess: "claude-code-review" } as never,
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), reviewProcess: "claude-code-review" } as never,
       { report: vi.fn(async () => undefined) },
     );
     expect(out.approved).toBe(false);
@@ -4672,7 +4995,7 @@ describe("postPushReviewStep", () => {
       html_url: "https://example.com/unreadable",
     };
 
-    async function runTable(opts: { comments: unknown[]; conclusion?: string; process?: string }) {
+    async function runTable(opts: { comments: unknown[]; conclusion?: string; process?: string; prHead?: string }) {
       const ghComments: string[] = [];
       const ghSpawn = vi.fn((args: string[]) => {
         if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
@@ -4681,10 +5004,10 @@ describe("postPushReviewStep", () => {
           return { stdout: "", exitCode: 0 };
         }
         if (args[0] === "api" && args.some((a) => a === "repos/:owner/:repo/pulls/42")) {
-          return { stdout: JSON.stringify({ head: { sha: "deadbeef" } }), exitCode: 0 };
+          return { stdout: JSON.stringify({ head: { sha: opts.prHead ?? "deadbeef" } }), exitCode: 0 };
         }
         if (args[0] === "api" && args.some((a) => a.includes("commits/deadbeef/check-runs"))) {
-          return { stdout: JSON.stringify({ check_runs: [opts.process ? { name: "Claude Code Review", app: { slug: "claude" }, status: "completed", conclusion: opts.conclusion ?? "success" } : { name: "claude-review", status: "completed", conclusion: opts.conclusion ?? "success" }] }), exitCode: 0 };
+          return { stdout: JSON.stringify({ check_runs: [opts.process ? { name: "Claude Code Review", app: { slug: "claude" }, status: "completed", conclusion: opts.conclusion ?? "success" } : { name: "claude-review", status: "completed", conclusion: opts.conclusion ?? "success", started_at: "2026-10-06T14:55:00Z", completed_at: "2026-10-06T15:10:00Z" }] }), exitCode: 0 };
         }
         if (args[0] === "api" && args.includes("repos/:owner/:repo/pulls/42/reviews?per_page=100")) return { stdout: "[]", exitCode: 0 };
         if (args[0] === "api" && args.includes("repos/:owner/:repo/issues/42/comments?per_page=100")) {
@@ -4695,7 +5018,7 @@ describe("postPushReviewStep", () => {
       const reviewerOutput = { approved: true, findings: [], summary: "ok", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
       const out = await runReview(
         makeCtx(vi.fn(async () => structuredReviewResult(reviewerOutput))),
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {}, ...(opts.process ? { reviewProcess: opts.process } : {}) } as never,
+        { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {}, ...(opts.process ? { reviewProcess: opts.process } : {}) } as never,
         { report: vi.fn(async () => undefined) },
       );
       return { out, ghComments };
@@ -4723,6 +5046,19 @@ describe("postPushReviewStep", () => {
     it("another process: unreadable findings end invalid_review", async () => {
       const { out, ghComments } = await runTable({ comments: [unreadableComment], process: "claude-code-review" });
       expectInvalidReview(out, ghComments);
+    });
+
+    it("another process: unreadable findings end invalid_review when the head moved", async () => {
+      const { out, ghComments } = await runTable({ comments: [unreadableComment], process: "claude-code-review", prHead: "other-sha" });
+      expectInvalidReview(out, ghComments);
+    });
+
+    it("ai-implement: a blocking verdict goes to the late review when the head moved", async () => {
+      const { out, ghComments } = await runTable({ comments: [blockingComment], prHead: "other-sha" });
+      expect(out.approved).toBe(false);
+      expect(out.terminationReason).toBe("external_review_pending");
+      expect(out.reviewedHeadSha).toBe("deadbeef");
+      expect(ghComments.some((c) => c.includes("invalid-external-review"))).toBe(true);
     });
   });
 
@@ -4791,7 +5127,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 2, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -4833,7 +5169,7 @@ describe("postPushReviewStep", () => {
       ctx,
       {
         prNumber: "42",
-        workspaceDir,
+        pushedSha: "deadbeef", workspaceDir,
         maxIterations: 2,
         ghSpawn,
         gitSpawn,
@@ -4898,7 +5234,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -4938,7 +5274,7 @@ describe("postPushReviewStep", () => {
     try {
       await runReview(
         ctx,
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn },
+        { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn },
         { report: vi.fn(async () => undefined) },
       );
       warnings = warn.mock.calls.map((call) => call.join(" ")).join("\n");
@@ -4982,7 +5318,7 @@ describe("postPushReviewStep", () => {
     const invoke = vi.fn(async () => (structuredReviewResult(f.reviewerOutput)));
     return runReview(
       makeCtx(invoke),
-      { prNumber: "42", workspaceDir, maxIterations, ghSpawn: withCurrentReview(f.ghSpawn),
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations, ghSpawn: withCurrentReview(f.ghSpawn),
         gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: vi.fn(async () => undefined),
         reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 },
       { report: vi.fn(async () => undefined) },
@@ -5003,7 +5339,7 @@ describe("postPushReviewStep", () => {
     });
     const out = await runReview(
       makeCtx(vi.fn(async () => structuredReviewResult(f.reviewerOutput))),
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(f.ghSpawn),
+      { prNumber: "42", workspaceDir, maxIterations: 1, pushedSha: "deadbeef", ghSpawn: withCurrentReview(f.ghSpawn),
         gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep },
       { report: vi.fn(async () => undefined) },
     );
@@ -5072,7 +5408,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 300000 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 300000 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5111,7 +5447,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 300000 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 300000 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5145,7 +5481,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5237,7 +5573,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep: vi.fn(async () => undefined), reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep: vi.fn(async () => undefined), reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5267,50 +5603,7 @@ describe("postPushReviewStep", () => {
     expect(out.approved).toBe(true);
   });
 
-  it("recovers when the PR metadata read fails once and then succeeds", async () => {
-    // The point of moving the head-SHA read inside the loop is that a TRANSIENT failure
-    // recovers. Pins the retry itself, not only the permanent-failure path.
-    let headReads = 0;
-    // Two probes, not one: the second is what makes the exact count below load-bearing. The
-    // read is cached once it succeeds, so the third loop pass must NOT read again — dropping
-    // the `if (!headSha)` guard costs one API call per probe and nothing else observable.
-    const f = gateFixture((n) => runs([
-      { name: "claude-review", status: n === 1 ? "in_progress" : "completed", conclusion: n === 1 ? null : "success" },
-    ]));
-    const inner = f.ghSpawn.getMockImplementation()!;
-    f.ghSpawn.mockImplementation((args: string[]) => {
-      if (args[0] === "api" && args.some((a) => a === "repos/:owner/:repo/pulls/42")) {
-        headReads++;
-        if (headReads === 1) return { stdout: "", exitCode: 1, stderr: "HTTP 502" };
-      }
-      return inner(args);
-    });
-    const out = await runGate(f);
-    expect(headReads).toBe(2);   // fail, recover, then cached across the remaining probes
-    expect(f.probes()).toBe(2);
-    expect(out.approved).toBe(true);
-  });
 
-  it("treats an answered-but-headless PR payload as absent", async () => {
-    // The load-bearing distinction: null means the call failed, "" means it answered without a
-    // head.sha. Only the fixture fallthrough covered this, which is the coverage shape that
-    // hides a regression.
-    const f = gateFixture(() => runs([]));
-    const inner = f.ghSpawn.getMockImplementation()!;
-    f.ghSpawn.mockImplementation((args: string[]) => {
-      if (args[0] === "api" && args.some((a) => a === "repos/:owner/:repo/pulls/42")) {
-        return { stdout: JSON.stringify({ number: 42 }), exitCode: 0 };
-      }
-      return inner(args);
-    });
-    const out = await runGate(f);
-    expect(out.approved).toBe(true); // absent => fail open, unchanged
-    // Resolved in ONE pass: an answered-but-headless payload is information, so the loop returns
-    // without ever reaching the check-runs endpoint. Folding "" into the null retry path would
-    // spin to the timeout instead, and probes would still be 0 — so assert the head read too.
-    expect(f.probes()).toBe(0);
-    expect(f.ghSpawn.mock.calls.filter((c) => (c[0] as string[]).some((a) => a === "repos/:owner/:repo/pulls/42")).length).toBe(2);
-  });
 
   it("warns once per condition per wait, and does not carry that state between waits", async () => {
     // Two failure modes in one assertion, because they pull in opposite directions.
@@ -5356,20 +5649,18 @@ describe("postPushReviewStep", () => {
   });
 
   it("does not approve when the PR metadata read fails", async () => {
-    // The same hole as the unreadable check-runs probe, one gh call earlier — and the likelier
-    // one, since the installation token can expire during the review pass that precedes this.
-    // A failed read used to short-circuit to "absent" (fail OPEN) before the loop, so none of
-    // the hardening could act. A successful read carrying no head.sha still means "absent".
+    // Only the approval head read fails; the pushed commit has a successful review.
     const reviewerOutput = { approved: true, findings: [], summary: "Internal reviewer approves.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
     let checkProbes = 0;
     const ghSpawn = vi.fn((args: string[]) => {
+      if (args.includes(".base.sha")) return { stdout: "base-sha", exitCode: 0 };
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       if (args[0] === "api" && args.some((a) => a === "repos/:owner/:repo/pulls/42")) {
         return { stdout: "", exitCode: 1, stderr: "HTTP 502" };
       }
       if (args[0] === "api" && args.some((a) => a.includes("check-runs"))) {
         checkProbes++;
-        return { stdout: JSON.stringify({ check_runs: [{ name: "code-review-plugin", status: "in_progress", conclusion: null }] }), exitCode: 0 };
+        return { stdout: JSON.stringify({ check_runs: [{ name: "code-review-plugin", status: "completed", conclusion: "success" }] }), exitCode: 0 };
       }
       if (args[0] === "api" && args.includes("repos/:owner/:repo/pulls/42/reviews")) return { stdout: "[]", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
@@ -5377,18 +5668,14 @@ describe("postPushReviewStep", () => {
     const invoke = vi.fn(async () => (structuredReviewResult(reviewerOutput)));
     const out = await runReview(
       makeCtx(invoke),
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn,
+      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn),
         gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: vi.fn(async () => undefined),
         reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 },
       { report: vi.fn(async () => undefined) },
     );
     expect(out.approved).toBe(false);
-    // This counter is the ONLY thing that pins the `headSha ? probe : "unreadable"` ternary.
-    // Probing with an empty SHA queries `commits//check-runs`, which 404s in production — but
-    // this fixture matches on `includes("check-runs")`, so the empty-SHA URL still hits it,
-    // returns in_progress, and the loop times out to "running" with approved === false. The
-    // assertion above survives that mutation; this one does not.
-    expect(checkProbes).toBe(0);
+    expect(out.terminationReason).toBe("head_moved");
+    expect(checkProbes).toBeGreaterThan(0);
   });
 
   it("does not fail closed when a matching check appears only on the second probe", async () => {
@@ -5470,7 +5757,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 2, ghSpawn, gitSpawn, sleep },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn, gitSpawn, sleep },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5507,7 +5794,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5547,7 +5834,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5577,7 +5864,7 @@ describe("postPushReviewStep", () => {
     try {
       await runReview(
         ctx,
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn },
+        { prNumber: "42", pushedSha: "sha1234abc", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn },
         { report: vi.fn(async () => undefined) },
       );
       warnings = warn.mock.calls.map((call) => call.join(" ")).join("\n");
@@ -5611,7 +5898,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5649,7 +5936,7 @@ describe("postPushReviewStep", () => {
 
       const out = await runReview(
         ctx,
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
+        { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
         { report: vi.fn(async () => undefined) },
       );
 
@@ -5685,7 +5972,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep, reviewWaitTimeoutMs: 1000, reviewWaitPollMs: 100 },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5724,7 +6011,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn, sleep },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5779,7 +6066,7 @@ describe("postPushReviewStep", () => {
       });
       const out = await runReview(
         makeCtx(vi.fn(async () => structuredReviewResult(reviewerOutput))),
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+        { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
         { report: vi.fn(async () => undefined) },
       );
       return { out, ghComments };
@@ -5875,7 +6162,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5915,7 +6202,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep, reviewCheckNames: ["my-custom-review"] },
+      { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn, sleep, reviewCheckNames: ["my-custom-review"] },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -5970,7 +6257,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+      { prNumber: "42", pushedSha: "abc123def456", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6021,7 +6308,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+      { prNumber: "42", pushedSha: "def567abc890", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6077,7 +6364,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+      { prNumber: "42", pushedSha: "deadbeef42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6138,7 +6425,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+      { prNumber: "42", pushedSha: "deadbeef43", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6183,7 +6470,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+      { prNumber: "42", pushedSha: "deadbeef44", workspaceDir, maxIterations: 1, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6228,7 +6515,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       ctx,
-      { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+      { prNumber: "42", pushedSha: "deadbeef45", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6393,7 +6680,7 @@ describe("postPushReviewStep", () => {
     await expect(
       runReview(
         ctx,
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
+        { prNumber: "42", pushedSha: "deadbeef44", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep: async () => {} },
         { report: vi.fn(async () => undefined) },
       ),
     ).rejects.toThrow(OperatorCancelledError);
@@ -6434,7 +6721,7 @@ describe("postPushReviewStep", () => {
     const reviewerOutput = { approved: true, findings: [], summary: "lgtm", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
     const ghSpawn = vi.fn((args: string[]) => {
       if (args[0] === "api" && args[1]?.includes("/pulls/")) {
-        return { stdout: '{"merged":false,"locked":true}', exitCode: 0 };
+        return { stdout: JSON.stringify({ merged: false, locked: true, head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
       }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
@@ -6455,9 +6742,8 @@ describe("postPushReviewStep", () => {
 
   it("continues normally when the PR state read fails (fail-open)", async () => {
     // assertPrWritable fails open on a transient `gh pr view` error — a network blip must not
-    // cancel the run. Only that read fails here: a failed `GET /pulls/{n}` would instead hit
-    // the review gate's head-SHA read, which retries until its wait budget is exhausted and
-    // fails CLOSED (see "does not approve when the PR metadata read fails").
+    // cancel the run. Only that read fails here: an unreadable approval head
+    // fails closed (see "does not approve when the PR metadata read fails").
     const reviewerOutput = { approved: true, findings: [], summary: "lgtm", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
     const ghSpawn = vi.fn((args: string[]) => {
       if (args[0] === "pr" && args[1] === "view") {
@@ -6484,7 +6770,7 @@ describe("postPushReviewStep", () => {
     const reviewerOutput = { approved: true, findings: [], summary: "lgtm", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] };
     const ghSpawn = vi.fn((args: string[]) => {
       if (args[0] === "api" && args[1]?.includes("/pulls/")) {
-        return { stdout: '{"merged":false,"locked":false}', exitCode: 0 };
+        return { stdout: JSON.stringify({ merged: false, locked: false, head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
       }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
@@ -6600,6 +6886,12 @@ describe("postPushReviewStep", () => {
       }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       if (args[0] === "pr" && args[1] === "comment") return { stdout: "", exitCode: 0 };
+      // After the fix pass pushed ("abc1234"), GitHub reports it as the PR head so the
+      // follow-up pass reads the pushed change.
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (invokeCount >= 3 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: "abc1234" } }), exitCode: 0 };
+      }
       return { stdout: "", exitCode: 0 };
     });
     const invoke = vi.fn(async () => {
@@ -6620,7 +6912,7 @@ describe("postPushReviewStep", () => {
 
     const out = await runReview(
       makeCtx(invoke),
-      { prNumber: "42", workspaceDir, maxIterations: 3, reviewProviders: [], ghSpawn, gitSpawn },
+      { prNumber: "42", pushedSha: "abc1234", workspaceDir, maxIterations: 3, reviewProviders: [], ghSpawn, gitSpawn },
       { report: vi.fn(async () => undefined) },
     );
 
@@ -6722,6 +7014,11 @@ describe("postPushReviewStep", () => {
 describe("post-push-review structural invariants", () => {
   const source = readFileSync("src/pipeline/steps/post-push-review.ts", "utf-8");
 
+  it("does not wait for the PR head before reviewing a pushed fix", () => {
+    expect(source).not.toContain("pr-head");
+    expect(source).not.toContain("reviewHeadMismatchFeedback");
+  });
+
   it("probeIfPrClosed does not appear in the step source", () => {
     expect(source).not.toContain("probeIfPrClosed(");
   });
@@ -6778,7 +7075,7 @@ describe("independent incomplete reviewer results", () => {
       reviewers: [{ id: "gap-analysis", gates, maxTurns: 12 }, { id: "code-review", gates: true }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("gap-analysis", { maxTurns: 3 }), selectedReviewerDefinition("code-review")]),
     }, { report });
-    expect(invoke.mock.calls.map(([params]) => params.stage)).toEqual(["post-push-review/gap-analysis-review-1", "post-push-review/code-review-review-1"]);
+    expect(invoke.mock.calls.map(([params]) => params.stage)).toEqual(["post-push-review/gap-analysis-review-1", ...(kind === "turns" && gates ? ["post-push-review/gap-analysis-review-1"] : []), "post-push-review/code-review-review-1"]);
     expect(invoke.mock.calls[0][0].maxTurns).toBe(12);
     expect(invoke.mock.calls[0][0].prompt).toContain("Reserve your final turn");
     expect(out.approved).toBe(!gates);
@@ -6797,7 +7094,7 @@ describe("independent incomplete reviewer results", () => {
       expect(reviews[0]).toContain("Criterion two");
       expect(reviews[0]).toContain("src/b.ts");
       expect(reviews[0]).toContain("incomplete; no approval");
-      const gapRow = report.mock.calls.map(([step]) => step).find(step => step.inputs.reviewerId === "gap-analysis");
+      const gapRow = report.mock.calls.map(([step]) => step).find(step => step.inputs.reviewerId === "gap-analysis" && !step.id.includes(".retry"));
       expect(gapRow.outputs).toMatchObject({ approved: false, maxTurns: 12, partial: { checks: partial.checks } });
     }
   });
@@ -6819,7 +7116,7 @@ describe("independent incomplete reviewer results", () => {
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("gap-analysis"), selectedReviewerDefinition("code-review")]),
     }, { report: vi.fn(async () => undefined) });
     expect(out.approved).toBe(false);
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(3);
     reviews.push(...publicationFetch.calls.map(call => JSON.parse(call.body).body));
     expect(reviews[0]).toContain("Null response crashes src/api.ts.");
     expect(reviews[0]).toContain("No usable partial structured review evidence");
@@ -6978,8 +7275,9 @@ describe("finding dispositions in the fix pass (AII-751)", () => {
     }
   });
 
-  function makeGitSpawn(opts: { pushFails?: boolean } = {}) {
+  function makeGitSpawn(opts: { pushFails?: boolean; headSha?: string } = {}) {
     return vi.fn((args: string[]) => {
+      if (args[0] === "rev-parse" && args[1] === "HEAD" && opts.headSha) return { stdout: opts.headSha, exitCode: 0 };
       if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
       if (args[0] === "push" && opts.pushFails) {
@@ -7241,7 +7539,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
       if (fixed && failure === "invalid") return structuredReviewResult({ malformed: true });
       return structuredReviewResult({ approved: true, findings: [], summary: "Checked the diff.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] });
     });
-    const out = await runReview(makeCtx(invoke), { prNumber: "42", workspaceDir, maxIterations: 2, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: makeGitSpawn() }, { report: vi.fn(async () => undefined) });
+    const out = await runReview(makeCtx(invoke), { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: makeGitSpawn({ headSha: "deadbeef" }) }, { report: vi.fn(async () => undefined) });
     expect(out.terminationReason).toBe(failure === "invalid" ? "invalid_review" : "checks_permission_denied");
     const terminal = base.ghComments.at(-1)!;
     expect(terminal).toContain("Rejected by the fix pass");
@@ -7307,7 +7605,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
       }
       return structuredReviewResult({ approved: true, findings: [], summary: "Checked the diff.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] });
     });
-    const out = await runReview(makeCtx(invoke), { prNumber: "42", workspaceDir, maxIterations: 2, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: makeGitSpawn(), reviewProcess }, { report: vi.fn(async () => undefined) });
+    const out = await runReview(makeCtx(invoke), { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn: withCurrentReview(ghSpawn), gitSpawn: makeGitSpawn({ headSha: "deadbeef" }), reviewProcess }, { report: vi.fn(async () => undefined) });
     expect(fixPasses).toBe(1);
     expect(out.approved).toBe(true);
     expect(out.terminationReason).toBe("approved");
@@ -7505,15 +7803,22 @@ describe("postPushReviewStep — cycle summaries (AII-801)", () => {
   }
 
   it("records a committed cycle summary with an unobserved (not inferred-passed) test status after a successful fix-pass push", async () => {
+    const fixCommit = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
     const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: fixCommit } }), exitCode: 0 };
+      }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
     const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
       // The fix pass's commit: HEAD once it has committed, after the push step's commit (PR_HEAD_SHA).
       if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "9c3e5a7", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: fixCommit, exitCode: 0 };
       if (args[0] === "status") return { stdout: "M file.ts", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
@@ -7623,14 +7928,21 @@ describe("postPushReviewStep — cycle summaries (AII-801)", () => {
   });
 
   it("caps an oversized fix-pass testing/notes block instead of silently dropping it", async () => {
+    const fixCommit = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
     const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: fixCommit } }), exitCode: 0 };
+      }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
     const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
       if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "9c3e5a7", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: fixCommit, exitCode: 0 };
       if (args[0] === "status") return { stdout: "M file.ts", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
@@ -7732,7 +8044,7 @@ describe("postPushReviewStep review process gate", () => {
     try {
       const out = await runReview(
         makeCtx(invoke),
-        { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn: f.ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+        { prNumber: "42", pushedSha: SHA, workspaceDir, maxIterations: 1, ghSpawn: f.ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
           sleep: vi.fn(async () => undefined), reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000,
           reviewProcess: "claude-code-review", reviewers: [], ...extra },
         { report: vi.fn(async () => undefined) },
@@ -7831,6 +8143,71 @@ describe("postPushReviewStep review process gate", () => {
   });
 
   const actions = (conclusion: string | null): Run => ({ name: "review", app: "github-actions", conclusion });
+
+  it.each([
+    { reviewProcess: "claude-code-review", head: "same", reason: "invalid_review", reviewedHeadSha: undefined },
+    { reviewProcess: "claude-code-review", head: "moved", reason: "head_moved", reviewedHeadSha: undefined },
+    { reviewProcess: "claude-code-review-repository-fix", head: "same", reason: "invalid_review", reviewedHeadSha: undefined },
+    { reviewProcess: "claude-code-review-repository-fix", head: "moved", reason: "external_review_pending", reviewedHeadSha: SHA },
+  ] as const)("cancelled check with a clean internal review: $reviewProcess, head $head ends $reason", async ({ reviewProcess, head, reason, reviewedHeadSha }) => {
+    const f = fixture({ runs: [actions("cancelled")] });
+    if (head === "moved") {
+      const base = f.ghSpawn.getMockImplementation()!;
+      f.ghSpawn.mockImplementation((args: string[]) => {
+        if (args[0] === "api" && args.includes("repos/:owner/:repo/pulls/42") && !args.includes("--jq")) {
+          return { stdout: JSON.stringify({ head: { sha: "other-sha" } }), exitCode: 0 };
+        }
+        return base(args);
+      });
+    }
+    const { out } = await run(f, { reviewProcess, reviewers: DEFAULT_REVIEWER_SELECTION });
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe(reason);
+    expect(out.reviewedHeadSha).toBe(reviewedHeadSha);
+  });
+
+  it("reads external findings of the current commit in the pass after a fix", async () => {
+    const SHA2 = "cafebabe";
+    let fixPushed = false;
+    const f = fixture({
+      runs: [actions("success")],
+      inlineComments: [inline("🔴 null deref")],
+      threads: [thread("🔴 null deref")],
+    });
+    const base = f.ghSpawn.getMockImplementation()!;
+    f.ghSpawn.mockImplementation((args: string[]) => {
+      if (args[0] === "api" && args.some((a) => a.includes(`commits/${SHA2}/check-runs`))) {
+        return { stdout: JSON.stringify({ check_runs: [{ name: "review", status: "completed", conclusion: "success" }] }), exitCode: 0 };
+      }
+      if (args[0] === "api" && args.includes("repos/:owner/:repo/pulls/42") && !args.includes("--jq")) {
+        return { stdout: JSON.stringify({ head: { sha: fixPushed ? SHA2 : SHA } }), exitCode: 0 };
+      }
+      return base(args);
+    });
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the supplied diff." }] });
+    });
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
+      if (args[0] === "status" && args[1] === "--porcelain") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: SHA2, exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "cafebab", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const out = await runReview(
+      makeCtx(invoke),
+      {
+        prNumber: "42", pushedSha: SHA, workspaceDir, maxIterations: 2, ghSpawn: f.ghSpawn, gitSpawn,
+        sleep: vi.fn(async () => undefined), reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000,
+        reviewProcess: "claude-code-review", reviewers: DEFAULT_REVIEWER_SELECTION,
+      },
+      { report: vi.fn(async () => undefined) },
+    );
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+  });
 
   it("approves: review/github-actions success with no findings", async () => {
     const { out, logs } = await run(fixture({ runs: [actions("success")] }));
@@ -8441,7 +8818,7 @@ describe("completed check comment finality", () => {
     });
     const invoke = vi.fn(async () => structuredReviewResult({ approved: true, findings: [], summary: "lgtm", checks: [{ check: "Diff review", result: "passed", evidence: "Read diff." }] }));
     const sleep = vi.fn(async () => undefined);
-    const out = await runReview(makeCtx(invoke), { prNumber: "42", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 }, { report: vi.fn(async () => undefined) });
+    const out = await runReview(makeCtx(invoke), { prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 1, ghSpawn, gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep, reviewWaitPollMs: 1000, reviewWaitTimeoutMs: 3000 }, { report: vi.fn(async () => undefined) });
     expect(out.approved).toBe(approves);
     expect(sleep).toHaveBeenCalled();
     if (settles) expect(reads).toBe(3);
@@ -8639,27 +9016,40 @@ describe("fix-pass pushed commit accounting (AII-2344)", () => {
     { outcome: "success", pushedSha: undefined },
     { outcome: "success", pushedSha: "1".repeat(40) },
     { outcome: "push failure", pushedSha: "1".repeat(40) },
+    { outcome: "push failure", pushedSha: undefined },
     { outcome: "HEAD failure", pushedSha: "1".repeat(40) },
     { outcome: "empty HEAD", pushedSha: "1".repeat(40) },
   ])("records only freshly resolved, successfully pushed fixes: $outcome (lease=$pushedSha)", async ({ outcome, pushedSha }) => {
     const initialSha = "1".repeat(40);
     const fixSha = "2".repeat(40);
     recordPushedCommits([initialSha]);
+    let headReads = 0;
     const gitSpawn = vi.fn((args: string[]) => {
       if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD" && !pushedSha && headReads++ === 0) return { stdout: initialSha, exitCode: 0 };
       if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: outcome === "empty HEAD" ? "\n" : `${fixSha}\n`, exitCode: outcome === "HEAD failure" ? 1 : 0 };
-      if (args[0] === "ls-remote") return { stdout: `${initialSha}\trefs/heads/ai-implement/aii-200-x\n`, exitCode: 0 };
+      if (args[0] === "ls-remote") return { stdout: `other-sha\trefs/heads/ai-implement/aii-200-x\n`, exitCode: 0 };
       if (args[0] === "push" && outcome === "push failure") return { stdout: "rejected", exitCode: 1 };
       return { stdout: "", exitCode: 0 };
     });
     const ghSpawn = vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? "diff" : "", exitCode: 0 }));
     const invoke = vi.fn(async () => structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "Fix validation." }], summary: "Fix validation.", checks: [{ check: "Diff review", result: "passed", evidence: "Inspected the diff." }] }));
     const run = runReview(makeCtx(invoke), { prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [], pushedSha, ghSpawn, gitSpawn }, { report: vi.fn(async () => undefined) });
-    if (outcome === "push failure") await expect(run).rejects.toThrow("git push");
-    else {
+    if (outcome === "push failure") await expect(run).rejects.toThrow(`expected remote ${initialSha}`);
+    else if (outcome === "HEAD failure" || outcome === "empty HEAD") {
+      await expect(run).rejects.toThrow("git rev-parse HEAD failed");
+      expect(gitSpawn.mock.calls.some(([args]) => args[0] === "push")).toBe(false);
+    } else {
       const result = await run;
       expect(result.forcePushedRevisions).toBe(1);
+    }
+    if (["success", "push failure"].includes(outcome)) {
+      const pushIndex = gitSpawn.mock.calls.findIndex(([args]) => args[0] === "push");
+      expect(gitSpawn.mock.calls[pushIndex][0]).toContain(`--force-with-lease=refs/heads/ai-implement/aii-200-x:${initialSha}`);
+      expect(gitSpawn.mock.calls.slice(0, pushIndex).some(([args]) => args[0] === "ls-remote")).toBe(false);
+      if (outcome === "push failure") expect(gitSpawn.mock.calls.slice(pushIndex + 1).some(([args]) => args[0] === "ls-remote")).toBe(true);
+      expect(ghSpawn.mock.calls.some(([args]) => args.includes(`repos/:owner/:repo/compare/base-sha...${initialSha}`))).toBe(true);
     }
     expect(collectedPushedCommits()).toEqual(outcome === "success" ? [initialSha, fixSha] : [initialSha]);
   });

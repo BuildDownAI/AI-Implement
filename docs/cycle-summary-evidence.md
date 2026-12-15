@@ -159,7 +159,7 @@ interface CycleSummary {
   later, so every feedback-loop record carries the run's starting HEAD
   (`runStartHead`) as `inputCommit`, a `null` `outputCommit`, and
   `outputCommitStatus: "pending_push"`. A post-push-review fix pass commits
-  and pushes for itself (via `leaseSha`/`rev-parse HEAD`), so a successful fix
+  and pushes for itself (`reviewSha`), so a successful fix
   push carries a real `outputCommit` and `outputCommitStatus: "committed"`; a
   fix pass that fails or produces no changes carries `outputCommitStatus:
   "not_applicable"` instead, with `outputCommit: null`.
