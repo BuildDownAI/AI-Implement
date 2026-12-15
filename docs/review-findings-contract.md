@@ -361,7 +361,7 @@ The wait preserves these outcomes:
 | `completed` | A matching check finished with a real verdict and its current-review comment is final. Read its findings and apply the normal approval gates. Completion alone does not grant approval. |
 | `running` | A review is still pending, or its check could not be read before the budget expired. Fail closed with `external_review_pending` and no approval. |
 | `absent` | No matching external check exists. Require two consecutive probes before failing open. With no internal reviewer, an absent external check still fails closed because no review was obtained. Once a matching check has been seen, a later empty result is treated as unreadable and cannot fail open. |
-| `no-real-verdict` | Matching checks finished without a usable verdict. Require two consecutive probes, then fail closed; with a clean internal review and a different or unreadable pull request head, the run ends as for a moved head. |
+| `no-real-verdict` | Matching checks finished without a usable verdict. Require two consecutive probes, then fail closed; with a clean internal review, the run ends `invalid_review`. When the pull request head is different or unreadable, it ends `head_moved`, or `external_review_pending` under `claude-code-review-repository-fix`. |
 | `permission-denied` | The App cannot read checks. Stop immediately and fail closed with `CHECKS_PERMISSION_DENIED`. |
 
 An intervening running or unreadable probe resets the consecutive-probe
