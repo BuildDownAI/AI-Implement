@@ -18,6 +18,17 @@ const connectionRefused: Reply = () => {
   throw new Error("connection refused");
 };
 
+/** `encodeRunConfig` drops an unknown model-settings key, so raw-write it after encoding. */
+function withUnknownModelSetting(encoded: string): string {
+  const cfg = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8")) as Record<string, unknown>;
+  cfg.modelSettings = { "gpt-impl": { futureTuning: "SENTINEL-WARN" } };
+  return Buffer.from(JSON.stringify(cfg), "utf-8").toString("base64");
+}
+
+const unknownSettingWarnings = (warn: { mock: { calls: unknown[][] } }): string[] =>
+  warn.mock.calls.map(([line]) => String(line))
+    .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"));
+
 describe("refreshRunnerGithubToken", () => {
   it("rechecks pilot authority for the exact GitHub execution before publication", async () => {
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({ repository: "acme/app" })));
@@ -36,6 +47,38 @@ describe("refreshRunnerGithubToken", () => {
     await expect(assertRunnerPublicationAuthority({ callbackUrl: "https://orchestrator.example", owner: "acme", repo: "app", fetchImpl: orchestrator.fetch }))
       .rejects.toThrow(/authority rejected with HTTP 403/);
   });
+
+  it("reads the pilot marker without warning about an unsupported model setting", async () => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", withUnknownModelSetting(
+      encodeRunConfig(makeReviewFixRunConfig({ repository: "acme/app" })),
+    ));
+    vi.stubEnv("RUN_TOKEN", "result-token");
+    const orchestrator = fakeFetch({ "POST /api/runner/publication-authority": [{ json: { authorized: true } }] });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await assertRunnerPublicationAuthority({ callbackUrl: "https://orchestrator.example", owner: "acme", repo: "app", fetchImpl: orchestrator.fetch });
+      expect(orchestrator.calls).toHaveLength(1);
+      expect(unknownSettingWarnings(warn)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("returns early for a non-pilot envelope without warning about an unsupported model setting", async () => {
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", withUnknownModelSetting(
+      encodeRunConfig({ v: 1, issue: { id: "i", identifier: "AII-1", title: "t", description: "d" } }),
+    ));
+    const orchestrator = fakeFetch({});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await assertRunnerPublicationAuthority({ callbackUrl: "https://orchestrator.example", owner: "acme", repo: "app", fetchImpl: orchestrator.fetch });
+      expect(orchestrator.calls).toHaveLength(0);
+      expect(unknownSettingWarnings(warn)).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
   });

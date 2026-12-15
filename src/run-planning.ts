@@ -453,7 +453,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   const rawConfig = process.env.AI_IMPLEMENT_RUN_CONFIG;
   if (rawConfig) {
     try {
-      const cfg = decodeRunConfig(rawConfig);
+      const cfg = decodeRunConfig(rawConfig, { quietModelSettings: true });
       envelopeIssue = cfg.issue;
       if (cfg.planningContext) envelopePlanningContext = cfg.planningContext;
       envelopeCallbackUrl = cfg.runnerCallbackUrl;

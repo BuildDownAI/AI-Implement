@@ -12,8 +12,8 @@ import type { LLMExecutor, PipelineDefinition, StepModule } from "../pipeline/ty
 import { getDiff } from "../pipeline/steps/feedback-loop.js";
 import { makeExecutor, makeFeedbackLoopOutputs } from "./helpers/builders.js";
 import { testDir } from "./helpers/test-dir.js";
-import { fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
-import { encodeTrustedRunConfig, type ResolvedAgentSnapshotV1 } from "../run-config.js";
+import { EXPECTED, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
+import { encodeTrustedRunConfig, type ResolvedAgentSnapshotV1, type RunConfigV1 } from "../run-config.js";
 
 function planningExecutorWithPlan() {
   return (_prompt: string, _args: string[], cwd: string) => {
@@ -566,6 +566,58 @@ describe("runLocalFullLoop", () => {
     expect(result.classification).toBe("plan_failed");
     expect(result.planDiagnostics).toContain("bootstrap_missing");
     expect(planningExecutor).not.toHaveBeenCalled();
+  });
+
+  it("uses configuredRunConfig for preparation instead of decoding configuredEnv again", async () => {
+    const snapshot = makeClaudeSnapshot();
+    const env = {
+      AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
+        v: 1,
+        issue: { id: "issue-1", identifier: "LOCAL-1", title: "T", description: "D" },
+        runnerPhase: "implementation",
+        agentConfig: snapshot,
+        modelSettings: { "claude-plan": { turnLimits: { planning: 40 } } },
+        credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 60_000 }) },
+      }),
+      AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID: EXPECTED.dispatchId,
+      AI_IMPLEMENT_MODEL_AUTH_PROJECT_KEY: EXPECTED.projectKey,
+      AI_IMPLEMENT_MODEL_AUTH_BACKEND: EXPECTED.backend,
+      AI_IMPLEMENT_MODEL_AUTH_URL: "https://orchestrator.invalid/model-auth",
+    };
+    // The env envelope says 40; the already-decoded config says 20 and must win.
+    const configuredRunConfig: RunConfigV1 = {
+      v: 1,
+      issue: { id: "issue-1", identifier: "LOCAL-1", title: "T", description: "D" },
+      modelSettings: { "claude-plan": { turnLimits: { planning: 20 } } },
+    };
+    const argv: string[][] = [];
+    const spawnImpl = ((_cmd: string, args: readonly string[]) => {
+      argv.push([...args]);
+      const proc = new EventEmitter() as EventEmitter & Record<string, unknown>;
+      const stream = () => Object.assign(new EventEmitter(), { destroy: () => {}, end: () => {} });
+      proc.stdout = stream();
+      proc.stderr = stream();
+      proc.stdin = Object.assign(stream(), { write: () => undefined, end: () => undefined });
+      proc.pid = 0;
+      proc.kill = () => true;
+      setImmediate(() => proc.emit("close", 1, null));
+      return proc;
+    }) as unknown as typeof spawn;
+
+    const result = await runLocalFullLoop({
+      workspaceDir: ws,
+      issueIdentifier: "TEST-1",
+      issueTitle: "Test",
+      issueDescription: "Desc",
+      agentConfig: snapshot,
+      configuredEnv: env as NodeJS.ProcessEnv,
+      configuredRunConfig,
+      configured: { modelAuthClient: fakeClient() },
+      spawnImpl,
+    });
+
+    expect(result.classification).toBe("plan_failed");
+    expect(argv[0][argv[0].indexOf("--max-turns") + 1]).toBe("20");
   });
 
   it("logs a static category when configured finish callback fails", async () => {
