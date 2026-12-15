@@ -51,7 +51,8 @@ import { getIssueEnrichment, getLatestDispatchForPr, getLatestPrUrlForIssue, get
 import { listOpenLinksForIssue, type TrackerKind } from "./pr-links.js";
 import type { TicketingProvider, FeatureNodeRollUp } from "./providers/types.js";
 import type { TicketIssue } from "./providers/types.js";
-import { logSkipReasons, rememberCandidates, mappingForProvider, fetchProviderSnapshots, trackerReadChecks, resolveInFlightSiblings, selectIssuesToDispatch, selectFileOverlapDeferrals, getOrFetchPlanningContexts } from "./poll-selection.js";
+import { logSkipReasons, rememberCandidates, mappingForProvider, fetchProviderSnapshots, trackerReadChecks, resolveInFlightSiblings, selectIssuesToDispatch, selectFileOverlapDeferrals, getOrFetchPlanningContexts, parseDeclaredFiles } from "./poll-selection.js";
+import { pastLessonsQueries } from "./pipeline/past-lessons.js";
 import { notify, notifyCompletion, notifyText, notifyKgRefreshOutcome } from "./notify.js";
 import type { KgRefreshOutcomeNotification } from "./notify.js";
 import { isKgDegraded, onSelfDeployOutcome, postAvailableNotice, postBootNotice, postShutdownNotice, recordShutdown } from "./deploy-notify.js";
@@ -184,6 +185,7 @@ import { createKgRepo } from "./restate/kg-repo.js";
 import { IMPLEMENTATION_CONTEXT_BASE_BRANCH_KEY, IMPLEMENTATION_CONTEXT_BASE_BRANCH_FIELD_VALUE_KEY, IMPLEMENTATION_CONTEXT_RUNNER_MODE_KEY, IMPLEMENTATION_CONTEXT_GROUPING_PARENT_KEY, IMPLEMENTATION_CONTEXT_ISSUE_MODELS_KEY, createProductionImplementationRunServices } from "./restate/implementation-run-production.js";
 import { createImplementationAdmissionTerminationHook, createImplementationRunIngressClient } from "./restate/implementation-run-client.js";
 import { createProductionPlanningRunServices, PLANNING_CONTEXT_ISSUE_TITLE_KEY, PLANNING_CONTEXT_BRANCH_KEY, PLANNING_CONTEXT_FIELD_VALUE_KEY } from "./restate/planning-run-production.js";
+import { PLANNING_CONTEXT_LESSON_QUERIES_KEY } from "./restate/planning-run-workflow.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "./restate/planning-run-client.js";
 import { setKgRefreshToolDeps, setKgGraphSourceToolDeps, STARDOG_TEST_PAUSE_MS, type KgGraphSourceToolDeps } from "./restate/tools.js";
 import { setGithubWebhookToolDeps } from "./restate/tools.js";
@@ -1770,7 +1772,13 @@ export async function dispatchPlanning(
   });
   if (!decision.ok) return;
   const planningContext: Record<string, string> = { [PLANNING_CONTEXT_BRANCH_KEY]: resolvedPlanningBranch };
-  if (backend !== "github-actions") planningContext[PLANNING_CONTEXT_ISSUE_TITLE_KEY] = issue.title;
+  if (backend !== "github-actions") {
+    planningContext[PLANNING_CONTEXT_ISSUE_TITLE_KEY] = issue.title;
+    // Short queries from the title and the issue's declared files; a list with no query keeps
+    // the workflow on its legacy single title search (AII-2427).
+    const lessonQueries = pastLessonsQueries({ title: issue.title, files: [...parseDeclaredFiles(issue.description)] });
+    if (lessonQueries.length > 0) planningContext[PLANNING_CONTEXT_LESSON_QUERIES_KEY] = JSON.stringify(lessonQueries);
+  }
   if (planningFieldValue) planningContext[PLANNING_CONTEXT_FIELD_VALUE_KEY] = planningFieldValue;
   const submitted = await createPlanningRunIngressClient().submit(dispatchId, {
     dispatchId,

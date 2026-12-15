@@ -1483,6 +1483,52 @@ describe("dispatchPlanning — PlanningRun for every project", () => {
     expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
   });
 
+  // The title yields "runs search knowledge graph"; the Files list yields the non-index module name.
+  const lessonIssue = makeIssue({
+    identifier: "AII-2427", scopeKey: "AII", nativeStatus: "Ready", baseBranch: "release/1.0",
+    title: "Planning runs search the knowledge graph with the same short queries",
+    description: "## Files\n\n- Modify: `src/index.ts`\n- Modify: `src/restate/planning-run-workflow.ts`\n",
+  });
+  const lessonQueries = ["runs search knowledge graph", "planning-run-workflow"];
+
+  it.each(["fly-machines", "local-docker"] as const)("sets lessonQueries from the title and declared files for %s", async (backend) => {
+    await indexModule.dispatchPlanning(config, provider, lessonIssue, pilot, ctxFor(backend));
+    expect(planningIngress.submit).toHaveBeenCalledTimes(1);
+    const [dispatchId, input] = planningIngress.submit.mock.calls[0];
+    expect(input).toEqual({
+      dispatchId, teamKey: "AII", issueId: lessonIssue.id, issueIdentifier: lessonIssue.identifier, backend,
+      planningContext: {
+        resolvedPlanningBranch: "release/1.0", planningFieldValue: "release/1.0",
+        issueTitle: lessonIssue.title, lessonQueries: JSON.stringify(lessonQueries),
+      },
+    });
+    expect(activeRows()).toEqual([]);
+  });
+
+  it("does not send lessonQueries to GitHub Actions", async () => {
+    await indexModule.dispatchPlanning(config, provider, lessonIssue, pilot, ctxFor("github-actions"));
+    expect(planningIngress.submit).toHaveBeenCalledTimes(1);
+    const [dispatchId, input] = planningIngress.submit.mock.calls[0];
+    expect(input).toEqual({
+      dispatchId, teamKey: "AII", issueId: lessonIssue.id, issueIdentifier: lessonIssue.identifier, backend: "github-actions",
+      planningContext: { resolvedPlanningBranch: "release/1.0", planningFieldValue: "release/1.0" },
+    });
+  });
+
+  it.each(["fly-machines", "local-docker"] as const)("omits lessonQueries when the title and files give none, keeping issueTitle (%s)", async (backend) => {
+    const noQueries = makeIssue({
+      identifier: "AII-2428", scopeKey: "AII", nativeStatus: "Ready", baseBranch: "release/1.0",
+      title: "Fix bug", description: "No files declared.",
+    });
+    await indexModule.dispatchPlanning(config, provider, noQueries, pilot, ctxFor(backend));
+    const [dispatchId, input] = planningIngress.submit.mock.calls[0];
+    expect(input).toEqual({
+      dispatchId, teamKey: "AII", issueId: noQueries.id, issueIdentifier: noQueries.identifier, backend,
+      planningContext: { resolvedPlanningBranch: "release/1.0", planningFieldValue: "release/1.0", issueTitle: "Fix bug" },
+    });
+    expect(input.planningContext).not.toHaveProperty("lessonQueries");
+  });
+
   it.each(cases)("with Restate not ready, no reservation, submit, or launch ($backend, $reviewFixLifecycle)", async ({ backend, reviewFixLifecycle }) => {
     restateStatus.setRestateStatus({ sidecar: { state: "starting" } });
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
