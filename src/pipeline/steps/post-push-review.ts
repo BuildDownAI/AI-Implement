@@ -84,11 +84,8 @@ interface PostPushReviewInputs extends Record<string, unknown> {
   /** Injectable credential refresh for tests. */
   refreshCredentials?: () => Promise<void>;
   /**
-   * SHA the `push` step last pushed to the branch. Seeds the fix pass's lease so it
-   * protects against a concurrent writer instead of re-reading `ls-remote` right
-   * before the push (which would simply adopt whatever is on the remote, protecting
-   * nothing). Absent for direct callers and pre-upgrade loaders, which fall back to
-   * the ls-remote-right-before-push behavior.
+   * Commit last pushed by this run, used for every review and fix-push lease.
+   * Direct callers may omit it when the workspace HEAD is the pushed commit.
    */
   pushedSha?: string;
   referenceRepoResults?: ReferenceRepoResult[];
@@ -976,9 +973,7 @@ function readProcessVerdict(
  * - "no-real-verdict": every matching check finished without a verdict (failed, cancelled, skipped,
  *   etc.) on two consecutive probes — fails closed as an unavailable verdict.
  *
- * After a fix pass, the caller passes the pushed commit as `headSha`; the wait uses
- * that commit, not the PR's current head. Otherwise it resolves the PR's current head.
- * `headSha` is "" when the wait ended before the PR's head SHA could be resolved.
+ * Every pass waits for the commit last pushed by this run, supplied as `headSha`.
  */
 async function waitForExternalReviewCompletion(
   ghSpawn: (args: string[]) => SpawnResult,
@@ -990,21 +985,15 @@ async function waitForExternalReviewCompletion(
     configuredCheckNames: string[] | undefined;
     process?: ReviewProcessDefinition;
     extraAuthors?: readonly string[];
-    headSha?: string;
+    headSha: string;
   },
-): Promise<{ state: ExternalReviewState; headSha: string; reviewVerdict?: ReviewVerdictResult; issueComments?: SpawnResult; reviewWindow?: { startedAt: string; completedAt: string } }> {
+): Promise<{ state: ExternalReviewState; reviewVerdict?: ReviewVerdictResult; issueComments?: SpawnResult; reviewWindow?: { startedAt: string; completedAt: string } }> {
   const probeOpts = {
     configuredCheckNames: opts.configuredCheckNames,
     process: opts.process ?? resolveReviewProcess(null),
     extraAuthors: opts.extraAuthors ?? [],
   };
-  // The head-SHA read is retried inside the loop, not resolved once above it. A failed read
-  // used to short-circuit to "absent" — the fail-OPEN state — BEFORE the loop, so none of the
-  // hardening below could act. That is the same defect the "unreadable" probe state fixes, one
-  // gh call earlier, and it is the likelier one: the installation token can expire during the
-  // multi-minute review pass that precedes this, and token expiry, secondary rate limiting and
-  // 5xx all hit GET /pulls/{n} first.
-  let headSha = opts.headSha ?? "";
+  const headSha = opts.headSha;
   let elapsed = 0;
   // "no-real-verdict" is final for the runs seen in ONE probe, not for the SHA: check runs are
   // created asynchronously, which is the race this loop exists to tolerate. Returning on the
@@ -1022,22 +1011,7 @@ async function waitForExternalReviewCompletion(
   // downgrades to "absent" and fails OPEN.
   let sawMatching = false;
   for (;;) {
-    if (!headSha) {
-      const read = resolvePrHeadSha(ghSpawn, prNumber);
-      if (read === null) {
-        warnOnce(`head-unreadable:${prNumber}`, `[post-push-review] Could not read PR #${prNumber} to resolve its head SHA; retrying until the wait budget is exhausted`);
-      } else if (read === "") {
-        // The API answered and the PR genuinely carries no head SHA. That IS information, and
-        // it is the pre-existing meaning of "absent" — unchanged.
-        return { state: "absent", headSha: "" };
-      } else {
-        headSha = read;
-      }
-    }
-
-    const probe: ExternalReviewProbe = headSha
-      ? probeExternalReviewCheck(ghSpawn, prNumber, headSha, probeOpts, warnOnce)
-      : { state: "unreadable" };
+    const probe = probeExternalReviewCheck(ghSpawn, prNumber, headSha, probeOpts, warnOnce);
     const state = probe.state;
     const reviewVerdict = {
       ...(probe.reviewWindow ? { reviewWindow: probe.reviewWindow } : {}),
@@ -1050,7 +1024,7 @@ async function waitForExternalReviewCompletion(
     // read for "absent" (fail open); a permission denial is neither transient nor ambiguous,
     // so routing it through the same settling logic could let it be reinterpreted as "absent"
     // on a later probe instead of stopping the wait right away (AII-736).
-    if (state === "permission-denied") return { state: "permission-denied", headSha };
+    if (state === "permission-denied") return { state: "permission-denied" };
 
     if (state === "running" || state === "completed" || state === "no-real-verdict") sawMatching = true;
 
@@ -1072,13 +1046,13 @@ async function waitForExternalReviewCompletion(
     // local to this code, and nothing fails if it stops holding — a cached verdict, an early
     // exit, or a cheap review model would quietly narrow the real protection to these 5s.
     if (observed === "absent" || observed === "no-real-verdict") {
-      if (pendingSettle === observed) return { state: observed, headSha, ...reviewVerdict };
+      if (pendingSettle === observed) return { state: observed, ...reviewVerdict };
       pendingSettle = observed;
     } else {
       pendingSettle = null;
-      if (observed !== "running" && observed !== "unreadable") return { state: observed, headSha, ...reviewVerdict };
+      if (observed !== "running" && observed !== "unreadable") return { state: observed, ...reviewVerdict };
     }
-    if (elapsed >= opts.timeoutMs) return { state: "running", headSha, ...reviewVerdict };
+    if (elapsed >= opts.timeoutMs) return { state: "running", ...reviewVerdict };
     await opts.sleep(opts.pollMs);
     elapsed += opts.pollMs;
   }
@@ -1128,6 +1102,14 @@ function formatFixSummaryBlock(summary: FixSummary | null): string {
 
 function toCycleDispositions(dispositions: FindingDisposition[]): CycleDisposition[] {
   return dispositions.map((d) => ({ key: d.findingKey, disposition: d.disposition }));
+}
+
+function readHeadCommit(gitSpawn: (args: string[]) => SpawnResult): string {
+  const result = gitSpawn(["rev-parse", "HEAD"]);
+  if (result.exitCode !== 0 || !result.stdout.trim()) {
+    throw new Error(`git rev-parse HEAD failed: ${resultMessage(result)}`);
+  }
+  return result.stdout.trim();
 }
 
 function currentBranchName(gitSpawn: (args: string[]) => SpawnResult): string {
@@ -1250,14 +1232,13 @@ async function submitPrReview(
   ghSpawn: (args: string[]) => SpawnResult,
   prNumber: string,
   body: string,
-  publication: { callbackUrl?: string; progressToken?: string; owner: string; repo: string; headSha: string | null; iteration: number; inline: ReturnType<typeof buildInlineReviewComments> },
+  publication: { callbackUrl?: string; progressToken?: string; owner: string; repo: string; headSha: string; iteration: number; inline: ReturnType<typeof buildInlineReviewComments> },
 ): Promise<{ url: string; truncated: boolean } | undefined> {
   assertPrWritable(ghSpawn, prNumber);
   const fallback = (reason: string): undefined => {
     console.warn(`[post-push-review] Review publication fallback: ${reason}`);
     return undefined;
   };
-  if (!publication.headSha) return fallback("head unreadable");
   if (!publication.callbackUrl || !publication.progressToken) return fallback("missing callback URL or progress token");
   const overflow = publication.inline.comments.slice(MAX_PUBLICATION_COMMENTS);
   const outside = [
@@ -2121,14 +2102,6 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
     // Retained after any fix invocation, including a failed fix and any later review, so the
     // run can record that this step fixed review feedback.
     let fixPassRan = false;
-    // Lease for the fix pass's force-with-lease push. Seeded from the push step's own
-    // last-pushed SHA (this run's own writes) rather than a fresh `ls-remote`, so a
-    // concurrent writer's commits are never adopted as "expected" and then destroyed.
-    // Absent `pushedSha` (a direct caller or a pre-upgrade loader) falls back to the
-    // previous ls-remote-right-before-push behavior.
-    const hasPushedShaLease = inputs.pushedSha !== undefined;
-    let leaseSha: string | undefined = inputs.pushedSha;
-    let loggedLeaseFallback = false;
     let terminationReason: PostPushReviewTerminationReason = "iterations_exhausted";
     let reviewerFailure: FailureRecord | undefined;
     let reviewedHeadSha: string | undefined;
@@ -2254,28 +2227,21 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
     }
     const selectedInternalReviewers = selectedReviewerResolution.reviewers;
 
-    // Subsequent passes review the exact commit successfully pushed by the fix pass.
-    let lastPushedFixSha: string | null = null;
+    let reviewSha: string = inputs.pushedSha ?? readHeadCommit(gitSpawn);
+    // A reused PR can have a different base from context.data.branch.
+    const baseRes = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`, "--jq", ".base.sha"]);
+    const reviewBaseSha = baseRes.stdout.trim();
+    if (baseRes.exitCode !== 0 || !reviewBaseSha || reviewBaseSha === "null") {
+      throw new Error(`Unable to resolve PR base commit for review: ${resultMessage(baseRes)}`);
+    }
 
     while (iteration < maxIterations && !approved) {
       iteration++;
       // Probe before the LLM call: a merge/close between iterations exits immediately rather than burning a full reviewer turn.
       assertPrWritable(ghSpawn, prNumber);
 
-      const publicationHeadSha = lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber);
-      // Read the base commit from the PR: a re-run can reuse an open PR whose base differs from context.data.branch.
-      let reviewBaseSha: string | undefined;
-      if (lastPushedFixSha !== null) {
-        const baseRes = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`, "--jq", ".base.sha"]);
-        reviewBaseSha = baseRes.stdout.trim();
-        if (baseRes.exitCode !== 0 || !reviewBaseSha || reviewBaseSha === "null") {
-          throw new Error(`Unable to resolve PR base commit for review: ${resultMessage(baseRes)}`);
-        }
-      }
-      const diffRes = lastPushedFixSha !== null
-        ? ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(reviewBaseSha ?? "")}...${lastPushedFixSha}`])
-        : ghSpawn(["pr", "diff", prNumber]);
-      if (diffRes.exitCode !== 0) throw new Error(`gh ${lastPushedFixSha !== null ? "compare diff" : "pr diff"} failed: ${resultMessage(diffRes)}`);
+      const diffRes = ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(reviewBaseSha)}...${reviewSha}`]);
+      if (diffRes.exitCode !== 0) throw new Error(`gh compare diff failed: ${resultMessage(diffRes)}`);
 
       const previousFindings = formatReviewHistory(reviewHistory.map(finding => ({
         ...finding,
@@ -2337,7 +2303,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
 
       // The external review (e.g. Claude Code Review) runs concurrently and finishes
       // around the same time as the internal LLM review above. Wait for its check run
-      // on the pushed fix commit (or the PR's current head on the first pass) to finish, then read its findings,
+      // on the commit this run pushed last to finish, then read its findings,
       // so merge readiness is decided against the real external verdict rather than the
       // empty snapshot that exists when both reviews start.
       // Filesystem test projects have no implicit external review provider. Explicit
@@ -2354,11 +2320,10 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
             configuredCheckNames: inputs.reviewCheckNames,
             process: reviewProcess,
             extraAuthors: trustedReviewAuthors,
-            headSha: lastPushedFixSha ?? undefined,
+            headSha: reviewSha,
           })
         : {
             state: "skipped" as ExternalReviewState,
-            headSha: filesystemWithoutExternalReviewer ? (lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber) ?? "") : "",
           };
       const externalReviewState = externalReviewResult.state;
       // A permission error is stable for the run — the App's grant does not change mid-wait —
@@ -2389,7 +2354,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
             ...(ownLogin ? { ownLogin } : {}),
             ...(reviewProcess.id === "ai-implement" && externalReviewState === "completed"
               ? { requireCurrentReview: true, reviewWindow: "reviewWindow" in externalReviewResult ? externalReviewResult.reviewWindow : undefined } : {}),
-            ...(externalReviewResult.headSha && reviewProcess.id !== "ai-implement" ? { headSha: externalReviewResult.headSha } : {}),
+            ...(reviewProcess.id !== "ai-implement" ? { headSha: reviewSha } : {}),
             ...("issueComments" in externalReviewResult && externalReviewResult.issueComments ? { issueComments: externalReviewResult.issueComments } : {}),
           });
       if ("selectedComment" in externalFindingsResult && externalFindingsResult.selectedComment) {
@@ -2416,8 +2381,8 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       // CI gate: collect failing non-review checks so a red build can never produce
       // "Ready to merge". Filesystem projects still check CI when external review is
       // unconfigured, including CI jobs whose names happen to resemble review checks.
-      const ciChecksResult = ((externalReviewState !== "skipped" || filesystemWithoutExternalReviewer) && externalReviewResult.headSha)
-        ? findFailingCiChecks(ghSpawn, externalReviewResult.headSha, inputs.reviewCheckNames, !filesystemWithoutExternalReviewer, reviewProcess)
+      const ciChecksResult = (externalReviewState !== "skipped" || filesystemWithoutExternalReviewer)
+        ? findFailingCiChecks(ghSpawn, reviewSha, inputs.reviewCheckNames, !filesystemWithoutExternalReviewer, reviewProcess)
         : { failingChecks: [] as string[], unreadable: false, permissionDenied: false };
 
       if (ciChecksResult.permissionDenied) {
@@ -2435,7 +2400,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         // rather than silently approving on missing evidence.
         internalIssues.push({
           title: CI_CHECK_UNVERIFIED_TITLE,
-          problem: `Could not read check runs at ${externalReviewResult.headSha} to determine whether CI checks passed.`,
+          problem: `Could not read check runs at ${reviewSha} to determine whether CI checks passed.`,
           requiredFix: "Investigate the check-runs read failure (transient API error or credential issue), then re-run review once check runs can be read.",
         });
       }
@@ -2469,7 +2434,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       const publishReview = (spawn: typeof ghSpawn, number: string, body: string) => submitPrReview(spawn, number, body, {
         callbackUrl: context.data.callbackUrl, progressToken: context.data.progressToken,
         owner: context.data.githubOwner ?? "", repo: context.data.githubRepo ?? "",
-        headSha: publicationHeadSha, iteration, inline,
+        headSha: reviewSha, iteration, inline,
       });
       const gatingReviewFindings = reviewLedger.filter(findingGates);
       const advisoryReviewFindings = reviewLedger.filter((finding) => !findingGates(finding));
@@ -2578,7 +2543,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         if (!internalBlocking) {
           // The LateExternalReview workflow follows the auto-fix to its new commit and approves from there.
           terminationReason = "external_review_pending";
-          reviewedHeadSha = externalReviewResult.headSha || undefined;
+          reviewedHeadSha = reviewSha;
           feedback = "Claude's review found blocking issues; the repository's auto-fix owns the fix. Not auto-approving.";
           await reporter.report({
             id: `post-push-review.${iteration}`,
@@ -2623,16 +2588,16 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       }
 
       let headMoved = false;
-      if (lastPushedFixSha !== null && internalApprovable && !externalReviewPending) {
+      if (internalApprovable && !externalReviewPending) {
         let approvalHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
         if (approvalHeadSha === null) approvalHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
-        headMoved = approvalHeadSha !== lastPushedFixSha;
+        headMoved = approvalHeadSha !== reviewSha;
       }
       if ((cleanInternalNoGatingFindings && externalReviewPending) || headMoved) {
-        terminationReason = headMoved ? "head_moved" : "external_review_pending";
-        reviewedHeadSha = headMoved ? undefined : externalReviewResult.headSha || undefined;
+        terminationReason = headMoved && reviewProcess.fixer !== "repository" ? "head_moved" : "external_review_pending";
+        reviewedHeadSha = headMoved && reviewProcess.fixer !== "repository" ? undefined : reviewSha;
         feedback = headMoved
-          ? `AI-Implement could not confirm that ${lastPushedFixSha}, the commit that the review read, is the newest commit on the pull request.`
+          ? `AI-Implement could not confirm that ${reviewSha}, the commit that the review read, is the newest commit on the pull request.`
           : EXTERNAL_REVIEW_PENDING_NEXT_STEP;
         await reporter.report({
           id: `post-push-review.${iteration}`,
@@ -2654,7 +2619,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         postPrComment(
           ghSpawn,
           prNumber,
-          `${marker}\n⚠️ ${headMoved ? feedback : "The AI-Implement reviewers found no problems. But the external review check did not finish in the time limit. AI-Implement did not approve the change."}${internalReviewSummaryBlock(reviewReportForComment(reviewUrl, verdict.feedback))}${rejectedCommentBlock()}\n\n**Merge readiness:** Manual review required; ${headMoved ? "AI-Implement could not confirm that the review read the newest commit." : "the external review check did not finish."}`,
+          `${marker}\n⚠️ ${headMoved ? feedback : "The AI-Implement reviewers found no problems. But the external review check did not finish in the time limit. AI-Implement did not approve the change."}${internalReviewSummaryBlock(reviewReportForComment(reviewUrl, verdict.feedback))}${rejectedCommentBlock()}\n\n**Merge readiness:** ${headMoved && reviewProcess.fixer === "repository" ? "Waiting for the late external review to decide." : `Manual review required; ${headMoved ? "AI-Implement could not confirm that the review read the newest commit." : "the external review check did not finish."}`}`,
           marker,
         );
         break;
@@ -2670,7 +2635,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         && reviewProcess.id === "ai-implement";
       if (handOffToLateReview) {
         terminationReason = "external_review_pending";
-        reviewedHeadSha = externalReviewResult.headSha || undefined;
+        reviewedHeadSha = reviewSha;
         feedback = externalVerdictUnavailableFeedback({ noVerdict: false, verdictBlocks: true });
         await reporter.report({
           id: `post-push-review.${iteration}`,
@@ -2857,10 +2822,7 @@ ${externalFindingsFixBlock}
 
 ${RUN_LEARNINGS_INSTRUCTION}`;
 
-      // Snapshot before this cycle's invoke/commit/push mutate `leaseSha` below — this is the
-      // commit the fix pass started from, reported as the cycle summary's `inputCommit`.
-      const inputHead = leaseSha ? null : gitSpawn(["rev-parse", "HEAD"]);
-      const fixCycleInputCommit = leaseSha ?? (inputHead?.exitCode === 0 && inputHead.stdout.trim() ? inputHead.stdout.trim() : null);
+      const fixCycleInputCommit = reviewSha;
       const invokeFix = (continuation = false) => context.llmExecutor.invoke({
         prompt: continuation ? `${fixPrompt}\n\n${IMPLEMENT_CONTINUATION_NOTE}` : fixPrompt,
         model,
@@ -3046,11 +3008,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
 
       const commit = gitSpawn(["commit", "-m", `fix: address review feedback (iter ${iteration})`]);
       if (commit.exitCode !== 0) throw new Error(`git commit failed: ${resultMessage(commit)}`);
-      const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
-      if (revParseHead.exitCode !== 0 || !revParseHead.stdout.trim()) {
-        throw new Error(`git rev-parse HEAD failed: ${resultMessage(revParseHead)}`);
-      }
-      const pushedFixSha = revParseHead.stdout.trim();
+      const pushedFixSha = readHeadCommit(gitSpawn);
 
       const revParse = gitSpawn(["rev-parse", "--short", "HEAD"]);
       const commitLabel = revParse.exitCode === 0 && revParse.stdout.trim()
@@ -3068,16 +3026,6 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
       // the latest token already present in the environment and origin URL.
       assertPrWritable(ghSpawn, prNumber);
       await refreshCredentialsBeforePush(context, inputs);
-      let expectedRemoteSha: string | null;
-      if (hasPushedShaLease) {
-        expectedRemoteSha = leaseSha ?? null;
-      } else {
-        if (!loggedLeaseFallback) {
-          console.warn("[post-push-review] No pushedSha input; lease falls back to ls-remote");
-          loggedLeaseFallback = true;
-        }
-        expectedRemoteSha = remoteBranchSha(gitSpawn, branchName);
-      }
       await assertRunnerPublicationAuthority({
         callbackUrl: context.data.callbackUrl,
         owner: context.data.githubOwner ?? "",
@@ -3087,32 +3035,29 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
         "push",
         "origin",
         `HEAD:${remoteRef}`,
-        `--force-with-lease=${remoteRef}:${expectedRemoteSha ?? ""}`,
+        `--force-with-lease=${remoteRef}:${reviewSha}`,
       ]);
       if (push.exitCode !== 0) {
         const originalFailure = new Error(`git push --force-with-lease rejected: ${resultMessage(push)}`);
-        if (hasPushedShaLease) {
-          let actualRemoteSha: string | null;
-          try {
-            actualRemoteSha = remoteBranchSha(gitSpawn, branchName);
-          } catch (lsRemoteErr) {
-            console.warn(
-              `[post-push-review] Diagnostic ls-remote after rejected push failed; reporting the original push failure: ${lsRemoteErr instanceof Error ? lsRemoteErr.message : String(lsRemoteErr)}`,
-            );
-            throw originalFailure;
-          }
-          if (actualRemoteSha !== expectedRemoteSha) {
-            throw new Error(
-              `git push --force-with-lease rejected (stale info): expected remote ${expectedRemoteSha ?? "<none>"}, found ${actualRemoteSha ?? "<none>"}. ${resultMessage(push)}`,
-            );
-          }
+        let actualRemoteSha: string | null;
+        try {
+          actualRemoteSha = remoteBranchSha(gitSpawn, branchName);
+        } catch (lsRemoteErr) {
+          console.warn(
+            `[post-push-review] Diagnostic ls-remote after rejected push failed; reporting the original push failure: ${lsRemoteErr instanceof Error ? lsRemoteErr.message : String(lsRemoteErr)}`,
+          );
+          throw originalFailure;
+        }
+        if (actualRemoteSha !== reviewSha) {
+          throw new Error(
+            `git push --force-with-lease rejected (stale info): expected remote ${reviewSha}, found ${actualRemoteSha ?? "<none>"}. ${resultMessage(push)}`,
+          );
         }
         throw originalFailure;
       }
 
       appendPushedCommit(pushedFixSha);
-      if (hasPushedShaLease) leaseSha = pushedFixSha;
-      lastPushedFixSha = pushedFixSha;
+      reviewSha = pushedFixSha;
 
       // Only asked the fix agent for dispositions when it saw gating external findings — no
       // file is expected otherwise. Runs only once the push above has succeeded (AII-751): a

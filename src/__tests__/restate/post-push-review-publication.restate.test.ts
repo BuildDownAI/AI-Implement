@@ -111,7 +111,8 @@ describe("PostPushReviewPublication", () => {
           trustedReviewerDefinitions: new Map([["code-review", { id: "code-review", buildPrompt: () => "Review", outputSchema: { type: "object" } }]]),
           gitSpawn: () => ({ stdout: "", exitCode: 0 }),
           ghSpawn: (args) => {
-            if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3 +3 @@\n-old\n+new", exitCode: 0 };
+            if (args.includes(".base.sha")) return { stdout: "base-sha", exitCode: 0 };
+            if (args.some(arg => arg.includes("/compare/"))) return { stdout: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -3 +3 @@\n-old\n+new", exitCode: 0 };
             if (args[0] === "pr" && args[1] === "comment") statusComments.push(args[args.indexOf("--body") + 1]!);
             if (args.includes("POST") && args.some((arg) => /\/reviews$/.test(arg))) throw new Error("Runner review write forbidden");
             if (args[0] === "api" && args[1] === "repos/:owner/:repo/pulls/1") return { stdout: JSON.stringify({ state: "open", head: { sha: SHA } }), exitCode: 0 };
