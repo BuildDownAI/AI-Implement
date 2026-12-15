@@ -11,6 +11,18 @@ import { makeAppConfig, makeAppendLogEntry, makeAppPrivateKey, makeMapping, make
 import { fakeFetch, type Routes } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
+// Only the reader is faked: the whole-cycle tests must not depend on the disk of the machine.
+// `MIN_FREE_BYTES` stays real because `src/kg-refresh.ts` re-exports it.
+const disk = vi.hoisted(() => ({
+  reading: { state: "pass", freeBytes: 3_000_000_000, totalBytes: 3_000_000_000 } as
+    { state: "pass" | "warn" | "fail" | "cannot-verify"; freeBytes: number | null; totalBytes: number | null },
+}));
+
+vi.mock("../disk-space.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../disk-space.js")>(),
+  readDiskSpace: () => disk.reading,
+}));
+
 let config: typeof ConfigModule;
 let policy: typeof DeployPolicyModule;
 let index: typeof IndexModule;
@@ -19,6 +31,7 @@ let status: typeof StatusModule;
 let log: typeof LogModule;
 
 beforeEach(async () => {
+  disk.reading = { state: "pass", freeBytes: 3_000_000_000, totalBytes: 3_000_000_000 };
   ({ config, policy, index, checks, status, log } = (await testDb({
     modules: {
       config: () => import("../config.js"),
@@ -64,6 +77,30 @@ describe("a poll cycle's setup checks", () => {
     await cycle();
     expect(setupCheckPaths(fake.calls)).toEqual(["/SetupChecks/orchestrator/get", "/SetupChecks/orchestrator/get"]);
     await vi.waitFor(() => expect(checks.getCachedSetupCheckRun()).toEqual(stored));
+  });
+});
+
+describe("a poll cycle's disk check", () => {
+  it("sends one check while the disk is low, with no knowledge graph services bound", async () => {
+    disk.reading = { state: "warn", freeBytes: 500 * 1024 * 1024, totalBytes: 3 * 1024 * 1024 * 1024 };
+    const fake = fakeFetch({
+      ...EVERY_CYCLE,
+      "POST /SetupChecks/orchestrator/get": { json: null },
+      "POST /DiskSpace/volume/check/send": SENT,
+    }).install();
+    await cycle();
+    const diskCalls = fake.calls.filter((call) => call.path === "/DiskSpace/volume/check/send");
+    expect(diskCalls).toHaveLength(1);
+    expect(diskCalls[0].method).toBe("POST");
+  });
+
+  it("sends no check while the disk is healthy", async () => {
+    const fake = fakeFetch({
+      ...EVERY_CYCLE,
+      "POST /SetupChecks/orchestrator/get": { json: null },
+    }).install();
+    await cycle();
+    expect(fake.calls.filter((call) => call.path === "/DiskSpace/volume/check/send")).toHaveLength(0);
   });
 });
 
