@@ -243,7 +243,7 @@ export interface RunAutonomousOptions {
   resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
   /**
    * Serve-mode tool request (AII-2240). The runner service supplies this; the run uses
-   * it once to fetch past lessons from the knowledge graph (AII-2241).
+   * it for up to 4 past lessons searches from the knowledge graph (AII-2241).
    */
   callTool?: RunnerCallTool;
   workspaceDir?: string;

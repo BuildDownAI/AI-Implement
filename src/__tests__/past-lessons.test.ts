@@ -78,6 +78,21 @@ describe("pastLessonsQueries", () => {
       .toEqual(["alpha beta", "one"]);
   });
 
+  it("splits paths and leading verbs at slashes and dots", () => {
+    expect(pastLessonsQueries({ title: "Fix src/run-planning.ts", files: [] })).toEqual(["run-planning"]);
+    expect(pastLessonsQueries({ title: "Add/remove alpha", files: [] })).toEqual(["remove alpha"]);
+  });
+
+  it("deduplicates exact title and file queries", () => {
+    expect(pastLessonsQueries({ title: "Fix alpha; alpha", files: ["src/alpha.ts", "src/bravo.ts"] }))
+      .toEqual(["alpha", "bravo"]);
+  });
+
+  it("deduplicates planner and file queries before the four-query cap", () => {
+    expect(pastLessonsQueries({ title: "Fix ignored", plannerQueries: ["alpha", "alpha", "bravo"],
+      files: ["src/bravo.ts", "src/charlie.ts"] })).toEqual(["alpha", "bravo", "charlie"]);
+  });
+
   it("replaces title queries and keeps file queries in order", () => {
     expect(pastLessonsQueries({ title: "Fix ignored title", files: ["src/one.ts", "src/two.ts"],
       plannerQueries: ["gamma delta", "alpha beta"] }))
@@ -155,7 +170,7 @@ describe("pastLessonsQueries", () => {
 });
 
 describe("fetchPastLessons", () => {
-  it("searches parser-derived planner queries before files with limit 8", async () => {
+  it("searches parser-derived planner queries before files with limit 30", async () => {
     const plan = parsePlanningBlock(`<!-- ai-implement-planning
 v: 1
 files: ["src/one.ts", "src/two.ts"]
@@ -166,10 +181,10 @@ kgQueries: ["gamma delta", "alpha beta", "epsilon zeta"]
       ...ISSUE, files: plan.files, plannerQueries: plan.kgQueries,
     });
     expect(callTool.mock.calls).toEqual([
-      ["kg_hybrid_search", { query: "gamma delta", limit: 8 }],
-      ["kg_hybrid_search", { query: "alpha beta", limit: 8 }],
-      ["kg_hybrid_search", { query: "epsilon zeta", limit: 8 }],
-      ["kg_hybrid_search", { query: "one", limit: 8 }],
+      ["kg_hybrid_search", { query: "gamma delta", limit: 30 }],
+      ["kg_hybrid_search", { query: "alpha beta", limit: 30 }],
+      ["kg_hybrid_search", { query: "epsilon zeta", limit: 30 }],
+      ["kg_hybrid_search", { query: "one", limit: 30 }],
     ]);
     expect(result).toBe(block([entry(row())]));
   });
@@ -178,7 +193,7 @@ kgQueries: ["gamma delta", "alpha beta", "epsilon zeta"]
     expect(pastLessonsSearchArgs(ISSUE.issueTitle)).toEqual({ query: "build-down learnings Fetch past lessons", limit: 30 });
   });
 
-  it("makes one ordered limit-8 call per query", async () => {
+  it("makes one ordered limit-30 call per query", async () => {
     const callTool = callMock(answerFor([row()]));
     await fetchPastLessons(callTool, {
       issueIdentifier: "AII-2241",
@@ -187,10 +202,10 @@ kgQueries: ["gamma delta", "alpha beta", "epsilon zeta"]
     });
     expect(callTool).toHaveBeenCalledTimes(4);
     expect(callTool.mock.calls.map((call) => call[1])).toEqual([
-      { query: "global review turn limit", limit: 8 },
-      { query: "model settings hold", limit: 8 },
-      { query: "completion-classification", limit: 8 },
-      { query: "orchestrator-settings", limit: 8 },
+      { query: "global review turn limit", limit: 30 },
+      { query: "model settings hold", limit: 30 },
+      { query: "completion-classification", limit: 30 },
+      { query: "orchestrator-settings", limit: 30 },
     ]);
     for (const call of callTool.mock.calls) expect(call[0]).toBe("kg_hybrid_search");
   });
@@ -268,7 +283,35 @@ kgQueries: ["gamma delta", "alpha beta", "epsilon zeta"]
 });
 
 describe("renderPastLessons", () => {
-  it("combines answers in query order and caps Learning at 3, Decision at 1 and docs at 2", () => {
+  it("takes kept rows in turn so a later query contributes before the learning cap", () => {
+    const first = [1, 2, 3, 4].map(n => row({ iri: `kg:first:${n}`, title: `First ${n}` }));
+    const later = row({ iri: "kg:later", title: "Later query" });
+    expect(renderPastLessons([
+      answerFor(first),
+      answerFor([row({ type: "Issue" }), row({ title: "AII-2241 Own" }), later]),
+    ], ISSUE)).toBe(block([entry(first[0]), entry(later), entry(first[1])]));
+  });
+
+  it("drops own decisions with a colon before applying the decision cap", () => {
+    const other = row({ iri: "kg:other", type: "Decision", title: "AII-22410: Other decision" });
+    expect(renderPastLessons([answerFor([
+      row({ type: "Decision", title: "AII-2241: Own decision" }), other,
+    ])], ISSUE)).toBe(block([entry(other)]));
+  });
+
+  it("filters own and unsupported rows before IRI deduplication", () => {
+    const kept = [
+      row({ iri: "kg:own", title: "Keep after own row" }),
+      row({ iri: "kg:unsupported", title: "Keep after issue row" }),
+    ];
+    expect(renderPastLessons([
+      answerFor([row({ iri: "kg:own", title: "AII-2241 Own" }),
+        row({ iri: "kg:unsupported", type: "Issue" })]),
+      answerFor(kept),
+    ], ISSUE)).toBe(block(kept.map(entry)));
+  });
+
+  it("combines answers in turn and caps Learning at 3, Decision at 1 and docs at 2", () => {
     const first = answerFor([
       row({ iri: "kg:l:1", title: "Learning one" }),
       row({ iri: "kg:l:2", title: "Learning two" }),
@@ -289,9 +332,9 @@ describe("renderPastLessons", () => {
     expect(renderPastLessons([first, second], ISSUE)).toBe(block([
       entry({ title: "Learning one", iri: "kg:l:1", snippet: "Do the thing." }),
       entry({ title: "Learning two", iri: "kg:l:2", snippet: "Do the thing." }),
+      entry({ title: "Learning three", iri: "kg:l:3", snippet: "Do the thing." }),
       entry({ title: "Decision one", iri: "kg:d:1", snippet: "Do the thing." }),
       entry({ title: "Doc section", iri: "kg:ds:1", snippet: "Do the thing." }),
-      entry({ title: "Learning three", iri: "kg:l:3", snippet: "Do the thing." }),
       entry({ title: "Doc one", iri: "kg:doc:1", snippet: "Do the thing." }),
     ]));
   });

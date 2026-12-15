@@ -6,7 +6,7 @@ const PAST_LESSONS_TAG = /<\s*\/?\s*past_lessons\b[^>]*>/gi;
 const TAG_REPLACEMENT = "[past_lessons tag removed]";
 
 const MAX_ENTRIES_CHARS = 6_000;
-const SEARCH_LIMIT = 8;
+export const LESSON_SEARCH_LIMIT = 30;
 
 const MAX_TITLE_QUERIES = 2;
 const MAX_FILE_QUERIES = 2;
@@ -74,15 +74,16 @@ function fileQueryName(path: string): string | undefined {
 /**
  * Short knowledge-graph queries: planner queries replace up to two from the
  * title (the leading verb dropped from the first part) and up to two from the
- * planned file names. Never carries the old `build-down learnings` prefix,
+ * planned file names. Exact duplicate queries keep their first occurrence.
+ * Never carries the old `build-down learnings` prefix,
  * which pulled every query toward general lessons.
  */
 export function pastLessonsQueries({ title, files, plannerQueries }: { title: string; files: string[]; plannerQueries?: string[] }): string[] {
-  const queries: string[] = plannerQueries?.length ? plannerQueries.slice(0, 4) : [];
+  const queries: string[] = plannerQueries?.length ? [...plannerQueries] : [];
 
   const parts = (plannerQueries?.length ? "" : title).split(/[;:,]/).slice(0, MAX_TITLE_QUERIES);
   parts.forEach((part, index) => {
-    const words = part.trim().split(/\s+/).filter((word) => word !== "");
+    const words = part.trim().split(/[\s/.]+/).filter((word) => word !== "");
     // Issue titles start with a verb; the first part is more useful without it.
     const candidates = index === 0 ? words.slice(1) : words;
     const kept = candidates
@@ -102,7 +103,7 @@ export function pastLessonsQueries({ title, files, plannerQueries }: { title: st
     if (seen.size >= MAX_FILE_QUERIES) break;
   }
 
-  return queries.slice(0, 4);
+  return [...new Set(queries)].slice(0, 4);
 }
 
 /**
@@ -121,7 +122,7 @@ export async function fetchPastLessons(
   const answers: unknown[] = [];
   for (const query of queries) {
     try {
-      answers.push(await callTool("kg_hybrid_search", { query, limit: SEARCH_LIMIT }));
+      answers.push(await callTool("kg_hybrid_search", { query, limit: LESSON_SEARCH_LIMIT }));
     } catch {
       // A failed query does not stop the ones after it.
     }
@@ -150,9 +151,9 @@ export function renderPastLessons(
   try {
     if (!Array.isArray(answers)) return undefined;
 
-    const ownPrefix = `${issue.issueIdentifier} `;
+    const ownPrefixes = [`${issue.issueIdentifier} `, `${issue.issueIdentifier}:`];
     const seenIris = new Set<string>();
-    const rows: KgSearchAnswer["results"] = [];
+    const answerRows: KgSearchAnswer["results"][] = [];
 
     for (const answer of answers) {
       try {
@@ -161,13 +162,21 @@ export function renderPastLessons(
         if (toolAnswer.isError) continue;
         const search = readKgSearchAnswer(toolAnswer.structuredContent);
         if (!search) continue;
-        for (const result of search.results) {
-          if (seenIris.has(result.iri)) continue;
-          seenIris.add(result.iri);
-          rows.push(result);
-        }
+        answerRows.push(search.results.filter(result =>
+          !ownPrefixes.some(prefix => result.title.startsWith(prefix)) && capBucket(result.type) !== undefined));
       } catch {
         // One bad answer is skipped; the other answers still render.
+      }
+    }
+
+    const rows: KgSearchAnswer["results"] = [];
+    const longest = Math.max(0, ...answerRows.map(results => results.length));
+    for (let index = 0; index < longest; index++) {
+      for (const results of answerRows) {
+        const result = results[index];
+        if (!result || seenIris.has(result.iri)) continue;
+        seenIris.add(result.iri);
+        rows.push(result);
       }
     }
 
@@ -175,7 +184,6 @@ export function renderPastLessons(
     const counts: Record<string, number> = {};
     const kept: KgSearchAnswer["results"] = [];
     for (const result of rows) {
-      if (result.title.startsWith(ownPrefix)) continue;
       const bucket = capBucket(result.type);
       if (!bucket) continue;
       const used = counts[bucket] ?? 0;

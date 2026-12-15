@@ -9,7 +9,7 @@
  * `finally` release. Contract: ADR 034 / ADR 035, `docs/restate.md` § "The owned-run wait".
  * No production path calls it yet; a later change supplies the real deps and registers it.
  */
-import { pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
+import { LESSON_SEARCH_LIMIT, pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
 import { serviceCaller } from "../mcp-identity.js";
 import type { orchestratorTools } from "./tools.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
@@ -28,9 +28,6 @@ export const PLANNING_CONTEXT_ISSUE_TITLE_KEY = "issueTitle";
 export const PLANNING_CONTEXT_PAST_LESSONS_KEY = "pastLessons";
 /** The short queries (JSON string list) the submitter built from the title and declared files. */
 export const PLANNING_CONTEXT_LESSON_QUERIES_KEY = "lessonQueries";
-
-/** The search limit for each short query; the legacy title query keeps its own `limit: 30`. */
-const LESSON_QUERY_SEARCH_LIMIT = 8;
 
 /**
  * The key's value as a list of queries, or `undefined` when it is absent or not a
@@ -276,10 +273,11 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         // One independent search for each short query, in the order the submitter built them.
         // A failed or timed-out query gives no rows and does not stop the ones after it.
         const answers: unknown[] = [];
+        // Short queries share the runner limit; legacy title arguments stay unchanged for replay.
         for (const query of lessonQueries) {
           try {
             answers.push(await ctx.serviceClient<typeof orchestratorTools>(ORCHESTRATOR_TOOLS)
-              .kg_hybrid_search({ caller: serviceCaller(), args: { query, limit: LESSON_QUERY_SEARCH_LIMIT } })
+              .kg_hybrid_search({ caller: serviceCaller(), args: { query, limit: LESSON_SEARCH_LIMIT } })
               .orTimeout(deps.lessonsTimeoutMs ?? 20_000));
           } catch (err) {
             if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
