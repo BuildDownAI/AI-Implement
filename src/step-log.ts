@@ -1,5 +1,5 @@
 import { getDb } from "./dedup.js";
-import { redactStepCredentials } from "./pipeline/step-redaction.js";
+import { limitStepOutputs, redactStepCredentials } from "./pipeline/step-redaction.js";
 import type { Step } from "./pipeline/types.js";
 
 export interface StepRecord {
@@ -60,7 +60,7 @@ export function upsertStepRecord(jobId: number, step: Step): void {
     endedAt: step.ended_at,
     parentStepId: step.parent_step_id,
     inputsJson: JSON.stringify(step.inputs),
-    outputsJson: JSON.stringify(step.outputs),
+    outputsJson: JSON.stringify(limitStepOutputs(step).outputs),
     logsUrl: step.logs_url,
   });
 }
