@@ -235,3 +235,53 @@ describe("legacy step read redaction", () => {
     }
   });
 });
+
+
+describe("output size safety", () => {
+  it("limits raw stored outputs on insert and running to passed update", async () => {
+    const { getDb } = await import("../dedup.js");
+    const jobId = log.appendLog({ issueId: "limited" });
+    for (const status of ["running", "passed"] as const) {
+      const text = status.repeat(20_000);
+      const original = makeStep({ status, inputs: { text }, outputs: { text } });
+      const before = structuredClone(original);
+      stepLog.upsertStepRecord(jobId, original);
+      const row = getDb().prepare("SELECT outputs_json, status FROM step_log WHERE job_id = ?").get(jobId);
+      expect(row).toEqual({ status, outputs_json: JSON.stringify({
+        text: `[truncated: ${text.length - 63_900} characters removed]\n` + text.slice(-63_900),
+      }) });
+      expect(original).toEqual(before);
+    }
+  });
+
+  it("limits both legacy reads while preserving raw storage and long inputs", async () => {
+    const { getDb } = await import("../dedup.js");
+    const jobId = log.appendLog({ issueId: "legacy-large" });
+    stepLog.upsertStepRecord(jobId, makeStep());
+    const raw = JSON.stringify({ text: "x".repeat(64_001) });
+    getDb().prepare("UPDATE step_log SET inputs_json = ?, outputs_json = ? WHERE job_id = ?").run(raw, raw, jobId);
+    for (const row of [stepLog.getStepRecord(jobId, "clone")!, ...stepLog.getStepsByJobId(jobId)]) {
+      expect(row.inputsJson).toBe(raw);
+      expect(JSON.parse(row.outputsJson)).toEqual({ text: "[truncated: 101 characters removed]\n" + "x".repeat(63_900) });
+    }
+    expect(getDb().prepare("SELECT inputs_json, outputs_json FROM step_log WHERE job_id = ?").get(jobId))
+      .toEqual({ inputs_json: raw, outputs_json: raw });
+  });
+
+  it("preserves normal feedback-loop and post-push-review report-card results", async () => {
+    const report = await import("../report-card.js");
+    const jobId = log.appendLog({ issueId: "normal", issueIdentifier: "AII-NORMAL" });
+    const feedback = { approved: true, iterations: 1, terminationReason: "approved",
+      passes: [{ iteration: 1, costUsd: 2, implementOutcome: "success", reviewApproved: true }] };
+    const review = { approved: true, iterations: 2, forcePushedRevisions: 1, terminationReason: "approved",
+      internalFindings: [{ reviewerId: "one", severity: "medium" }] };
+    for (const [id, outputs] of [["feedback-loop", feedback], ["post-push-review", review]] as const) {
+      stepLog.upsertStepRecord(jobId, makeStep({ id, type: "custom", status: "passed", outputs }));
+      expect(JSON.parse(stepLog.getStepRecord(jobId, id)!.outputsJson)).toEqual(outputs);
+    }
+    const card = report.getIssueReportCard("AII-NORMAL")!;
+    expect(card.runs[0]).toMatchObject({ approved: true, iterations: 1, terminationReason: "approved", costUsd: 2,
+      postPushReview: { approved: true, iterations: 2, fixPasses: 1, terminationReason: "approved", findings: { medium: 1 } } });
+    expect(card.totals).toMatchObject({ passes: 1, costUsd: 2 });
+  });
+});

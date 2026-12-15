@@ -365,7 +365,7 @@ Restate retries a handler that throws until it succeeds. A tool handler that let
 
 `restate-server` records the bytes of every ingress request and response in its journal, and a journaled value outlives the call. A raw refresh token sent as a handler argument would sit in the journal past its own rotation. The `Operator` object accepts only hashes as input and returns no token; the orchestrator derives the next refresh token outside Restate (`docs/restate.md` § "The Operator object", ADR 025). Treat the journal as durable, readable storage: a credential has no business in it, which is also why `caller` (an already-verified identity) travels with a tool call instead of the bearer token.
 
-The kg-refresh step bodies are redacted by `redactStepCredentials` (`src/pipeline/step-redaction.ts`) on both sides of the callback: in the runner's `TokenStepReporter` before the body leaves the machine, and in `handleRunnerProgress` before `kgRefreshClient.progress` — a handler-side redaction would be too late, because the ingress has already journaled the request.
+The kg-refresh step bodies have credential keys removed and each output string recursively limited to 64,000 UTF-16 code units (tail preserved with a truncation marker; inputs are not limited) by `redactStepCredentials` (`src/pipeline/step-redaction.ts`) on both sides of the callback: in the runner's `TokenStepReporter` before the body leaves the machine, and in `handleRunnerProgress` before `kgRefreshClient.progress` — a handler-side redaction would be too late, because the ingress has already journaled the request.
 
 ### Never interpolate a caller-supplied segment into an ingress URL
 
