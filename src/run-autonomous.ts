@@ -1397,12 +1397,13 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   // tool call. One fetch per run, before any repository hook; every state that
   // cannot use them (no serve-mode tool call, review-only, review-fix, or a
   // missing/duplicated title) skips it.
+  const plan = parsePlanningBlock(planningContext);
   const pastLessons = opts.callTool && !reviewOnly && !reviewFix && hasDistinctIssueTitle(issueTitle, issueIdentifier, issueId)
     ? await fetchPastLessons(opts.callTool, {
         issueIdentifier,
         issueTitle,
-        files: parsePlanningBlock(planningContext)?.files ?? [],
-        plannerQueries: parsePlanningBlock(planningContext)?.kgQueries,
+        files: plan?.files ?? [],
+        plannerQueries: plan?.kgQueries,
       })
     : undefined;
 

@@ -382,6 +382,15 @@ describe("renderPastLessons", () => {
     ])], ISSUE)).toBe(block([entry(doc)]));
   });
 
+  it("lets a short row take the slot when an earlier same-type row is oversized", () => {
+    const oversized = { title: "Huge", iri: "kg:huge", snippet: "x".repeat(6_001) };
+    const short = { title: "Short", iri: "kg:short", snippet: "Fits." };
+    expect(renderPastLessons([answerFor([
+      row({ ...oversized, type: "Decision" }),
+      row({ ...short, type: "Decision" }),
+    ])], ISSUE)).toBe(block([entry(short)]));
+  });
+
   it("returns undefined when every kept entry is oversized", () => {
     const oversized = { title: "Huge", iri: "kg:huge", snippet: "x".repeat(6_001) };
     expect(renderPastLessons([answerFor([row(oversized)])], ISSUE)).toBeUndefined();

@@ -182,24 +182,19 @@ export function renderPastLessons(
 
     const caps = { Learning: LEARNING_CAP, Decision: DECISION_CAP, Doc: DOC_CAP };
     const counts: Record<string, number> = {};
-    const kept: KgSearchAnswer["results"] = [];
+    const entries: string[] = [];
+    let joined = "";
     for (const result of rows) {
       const bucket = capBucket(result.type);
       if (!bucket) continue;
       const used = counts[bucket] ?? 0;
       if (used >= caps[bucket]) continue;
-      counts[bucket] = used + 1;
-      kept.push(result);
-    }
-    if (kept.length === 0) return undefined;
-
-    const entries: string[] = [];
-    let joined = "";
-    for (const result of kept) {
       const entry = renderEntry(result);
       const candidate = joined ? `${joined}\n\n${entry}` : entry;
-      // Skip only this entry; later, shorter ones still fit.
+      // A slot is spent only by an accepted entry; an oversized one is skipped
+      // and later, shorter rows of the same type can still fill the slot.
       if (candidate.length > MAX_ENTRIES_CHARS) continue;
+      counts[bucket] = used + 1;
       entries.push(entry);
       joined = candidate;
     }
