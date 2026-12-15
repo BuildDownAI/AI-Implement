@@ -13,6 +13,7 @@ import { bindKey, clearKeyBinding } from "./restate/key-binding.js";
 import { initKeyBindingsTable } from "./key-bindings.js";
 import { checkTrackerWrites } from "./tracker-write-gate.js";
 import { buildHealthBody } from "./health-body.js";
+import { readDiskSpace } from "./disk-space.js";
 import { BEFORE_FIRST_SYNC, getCachedSetupCheckRun, getSetupCheckProgress, runProjectSetupChecks, setupChecksHealthField } from "./setup-checks/index.js";
 import { gitHubAppErrorChecks, pointAtSetupChecks, readOnSetupPage, setSetupCheckRecheckSender } from "./setup-checks/recheck.js";
 import { createSetupCheckChangeDetector, readSavedSetup } from "./setup-checks/change-detector.js";
@@ -196,6 +197,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { checkPipelineSchedules } from "./restate/pipeline-schedule.js";
 import { checkKgSidecarHealth, probeKgSidecarAfterBoot } from "./restate/kg-sidecar-health.js";
+import { checkDiskSpace } from "./restate/disk-space.js";
 import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/endpoint.js";
 import { resolveReviewProcess } from "./review-process.js";
 import { createProductionTrackerExportServices, createTrackerExportIngressClient } from "./restate/tracker-export.js";
@@ -610,6 +612,8 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     await checkPipelineSchedules(["kg-refresh"]);
     await checkKgSidecarHealth();
   }
+  // Outside the KG guard: every orchestrator has a data volume. Outside the cycle deadline too.
+  await checkDiskSpace();
   // Outside the cycle deadline too: neither throws, and each bounds its own reads.
   void hydrateSetupChecks();
   await setupCheckChangeDetector.onPollCycle();
@@ -4595,6 +4599,7 @@ export function startServer(
         sourceCommit: () => process.env.AI_IMPLEMENT_SOURCE_COMMIT || null,
         pollStats: getPollStats,
         kgDegraded: isKgDegraded,
+        disk: readDiskSpace,
         sidecarHealthFields,
         restateStatus: getRestateStatus,
         deployHealth,

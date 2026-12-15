@@ -13,6 +13,7 @@ function readers(): HealthBodyReaders {
     sourceCommit: () => "abc123",
     pollStats: () => ({ pollCount: 42, lastPollStartedAt: new Date(1000), lastPollFinishedAt: new Date(2000) }),
     kgDegraded: () => true,
+    disk: () => ({ state: "warn", freeBytes: 600 * 1024 * 1024, totalBytes: 3 * 1024 * 1024 * 1024 }),
     sidecarHealthFields: () => ({ kgUnavailable: true, sidecar: { reachable: false, toolsListed: false, lastError: "probe failed", checkedAt: 123 } }),
     restateStatus: () => ({ sidecar: { state: "exited", code: 1, signal: null }, registration: { state: "unreachable" } }),
     deployHealth: () => ({ held: true, startedAt: 456 }),
@@ -45,6 +46,18 @@ describe("public health body", () => {
     expect(read.restateStatus).toHaveBeenCalledOnce();
   });
 
+  it.each(["pass", "warn", "fail", "cannot-verify"] as const)("publishes disk state %s alone and keeps a serving Restate ok", async (state) => {
+    const read = readers();
+    const snapshot: RestateStatus = { sidecar: { state: "ready" }, registration: { state: "registered" } };
+    read.restateStatus = () => snapshot;
+    read.disk = vi.fn(() => ({ state, freeBytes: 123, totalBytes: 456 }));
+
+    const body = await buildHealthBody(read);
+    expect(body.status).toBe("ok");
+    expect(body.disk).toEqual({ state });
+    expect(read.disk).toHaveBeenCalledOnce();
+  });
+
   it("lets the request boundary finish a failed health build without sending 200", async () => {
     const read = readers();
     read.setupChecks = () => { throw new Error("setup checks unavailable"); };
@@ -72,6 +85,7 @@ describe("public health body", () => {
   it("preserves every legacy field and adds the setup checks' field and this process's identifier", async () => {
     expect(await buildHealthBody(readers())).toEqual({
       status: "unavailable", sourceCommit: "abc123", instanceId: ORCHESTRATOR_INSTANCE_ID, polls: 42, kgDegraded: true,
+      disk: { state: "warn" },
       kgUnavailable: true, sidecar: { reachable: false, toolsListed: false, lastError: "probe failed", checkedAt: 123 },
       restate: { sidecar: { state: "exited", code: 1, signal: null }, registration: { state: "unreachable" } },
       deploy: { held: true, startedAt: 456 }, lastPollStartedAt: new Date(1000).toISOString(), lastPollFinishedAt: new Date(2000).toISOString(),

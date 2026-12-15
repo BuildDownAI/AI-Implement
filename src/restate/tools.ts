@@ -56,7 +56,8 @@ import {
   type StaleAdmissionCandidate,
 } from "../dispatch-admission.js";
 import { isKgDegraded } from "../deploy-notify.js";
-import { sidecarHealthFields, getKgMemoryProvider, KG_TOOL_CAPABILITY } from "../kg-provider.js";
+import { readDiskSpace } from "../disk-space.js";
+import { isKgUnavailable, sidecarHealthFields, getKgMemoryProvider, KG_TOOL_CAPABILITY } from "../kg-provider.js";
 import { getStardogValues, type KgGraphSource } from "../kg-graph-source.js";
 import { isRemoteKgStore } from "../kg-sidecar.js";
 import { getRestateRetentionDays, getVolumeSnapshotRetentionDays } from "./retention.js";
@@ -306,6 +307,40 @@ export const getTenantHealth = tool(
       setupChecks,
     };
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
+export const LIST_ORCHESTRATOR_WARNINGS_DESCRIPTION =
+  "Returns one short list of what is wrong on this orchestrator: low disk space on the data volume, a knowledge graph fault, and each setup check whose last stored state is warn or fail. Each warning has `id`, `title`, `state`, `checkedAt` (epoch milliseconds) and, for a check of one project, `project`. The list is the same for every caller and carries no detail or fix text (an admin reads those on the Setup page). An empty list means that no source reports a warning; a cannot-verify check is not a warning.";
+
+export const listOrchestratorWarnings = tool(
+  { description: LIST_ORCHESTRATOR_WARNINGS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
+  async (ctx): Promise<ToolResponse> => {
+    const now = Date.now();
+    const warnings: { id: string; title: string; state: string; project?: string; checkedAt: number }[] = [];
+    const disk = readDiskSpace();
+    if (disk.state === "warn" || disk.state === "fail") {
+      warnings.push({ id: "disk.free-space", title: "Free disk space is low", state: disk.state, checkedAt: now });
+    }
+    if (isKgUnavailable()) {
+      warnings.push({ id: "kg.unavailable", title: "Knowledge graph unavailable", state: "fail", checkedAt: now });
+    }
+    if (isKgDegraded()) {
+      warnings.push({ id: "kg.degraded", title: "Knowledge graph degraded", state: "warn", checkedAt: now });
+    }
+    const run = await ctx.objectClient(SetupChecks, SETUP_CHECKS_KEY).get();
+    // Named fields only: detail, fix, fixUrl and cause are for admins (ADR 047).
+    for (const row of run?.results ?? []) {
+      if (row.state !== "warn" && row.state !== "fail") continue;
+      warnings.push({
+        id: row.id,
+        title: row.title,
+        state: row.state,
+        ...(row.project === undefined ? {} : { project: row.project }),
+        checkedAt: row.checkedAt ?? run!.checkedAt,
+      });
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ warnings }, null, 2) }] };
   },
 );
 
@@ -2511,6 +2546,7 @@ export const orchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
     get_tenant_health: getTenantHealth,
+    list_orchestrator_warnings: listOrchestratorWarnings,
     get_runner_mode: getRunnerModeTool,
     list_projects: listProjects,
     get_project_binding: getProjectBinding,
