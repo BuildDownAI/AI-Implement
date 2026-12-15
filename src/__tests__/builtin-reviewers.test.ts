@@ -27,7 +27,7 @@ describe("built-in reviewers", () => {
 
   it.each([
     ["code-review", "8a359a1f53c59801382d40470d784ef2f25eaed7b9d2c2e06925b9798b89ce2a"],
-    ["gap-analysis", "58ebc67b5390c314d31f3bec5f57c2fcdabe15f924635602898f1b21ededd1ac"],
+    ["gap-analysis", "bae797860e15bf6a8768040d1c0303ee8de29b75126bc229c278af425ad7b8d9"],
     ["integration-review", "f9fd27629a5e691d8c0361312c1df3923023f838e022ef20ff813ab362934a1a"],
   ])("preserves the pre-change %s prompt without lessons", async (id, hash) => {
     const reviewer = await resolveReviewer(id, { customRoot: "/workspace", existsSyncImpl: () => false });
@@ -146,7 +146,7 @@ describe("built-in reviewers", () => {
     const gap = await resolveReviewer("gap-analysis", { customRoot: "/workspace", existsSyncImpl: () => false });
     const prompt = gap!.buildPrompt({ ...input, groupingParent });
     // SHA-256 of the pre-change prompt for this fixture.
-    expect(createHash("sha256").update(prompt).digest("hex")).toBe("58ebc67b5390c314d31f3bec5f57c2fcdabe15f924635602898f1b21ededd1ac");
+    expect(createHash("sha256").update(prompt).digest("hex")).toBe("bae797860e15bf6a8768040d1c0303ee8de29b75126bc229c278af425ad7b8d9");
   });
 
   it("gap-analysis prompt is scoped to acceptance-criteria coverage", async () => {
@@ -170,6 +170,18 @@ describe("built-in reviewers", () => {
     expect(prompt).toContain("checks must be top-level");
     expect(prompt).toContain(input.issueDescription);
     expect(prompt).toContain(input.diff);
+  });
+
+  it("gap-analysis prompt can re-report an open previous finding from any reviewer", async () => {
+    const gap = await resolveReviewer("gap-analysis", { customRoot: "/workspace", existsSyncImpl: () => false });
+    const prompt = gap!.buildPrompt(input);
+
+    expect(prompt).toContain("Previous findings from all reviewers:");
+    expect(prompt).toContain(
+      'when a previous blocking or medium finding is still not fixed in the diff, report it again in findings[] with severity "blocking", whatever its scope',
+    );
+    // The code-defect prohibition stays present for the existing scope assertion.
+    expect(prompt).toContain("Do not report style problems, code defects, security issues, test gaps");
   });
 
   it("gap-analysis prompt separates code deliverables from operator-owned execution evidence", async () => {

@@ -1051,16 +1051,28 @@ describe("postPushReviewStep", () => {
       }
       return structuredReviewResult({ approved: true, findings: second && mode !== "repeated" ? [] : [finding] });
     });
+    // After the fix pass pushes, the PR head is the fix commit (this fixture's `rev-parse HEAD`
+    // output), so the next pass reads the pushed head instead of ending incomplete.
+    let fixPushed = false;
     const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 } }), {
       prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
       reviewers: [{ id: "code-review", gates: true }, { id: "gap-analysis", gates: mode === "gating-incomplete" }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review"), selectedReviewerDefinition("gap-analysis")]),
-      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
-      gitSpawn: vi.fn((args: string[]) => ({
-        stdout: args[0] === "status" ? "M file.ts\n"
-          : args[0] === "rev-parse" ? "ai-implement/aii-200-x\n"
-          : args[0] === "ls-remote" ? "beadfeed\trefs/heads/ai-implement/aii-200-x\n" : "", exitCode: 0,
-      })),
+      ghSpawn: vi.fn((args: string[]) => {
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+          return { stdout: JSON.stringify({ head: { sha: "ai-implement/aii-200-x" } }), exitCode: 0 };
+        }
+        return { stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 };
+      }),
+      gitSpawn: vi.fn((args: string[]) => {
+        if (args[0] === "push") fixPushed = true;
+        return {
+          stdout: args[0] === "status" ? "M file.ts\n"
+            : args[0] === "rev-parse" ? "ai-implement/aii-200-x\n"
+            : args[0] === "ls-remote" ? "beadfeed\trefs/heads/ai-implement/aii-200-x\n" : "", exitCode: 0,
+        };
+      }),
     }, { report: vi.fn(async () => undefined) });
     expect(out.internalFindings).toEqual([expect.objectContaining(finding)]);
     if (mode === "advisory-incomplete") {
@@ -1071,6 +1083,213 @@ describe("postPushReviewStep", () => {
     } else {
       expect(out.findingDispositions.filter(d => d.disposition === "fixed")).toEqual([]);
     }
+  });
+
+  it("turns a gating reviewer's failed check with no finding into a blocking finding", async () => {
+    const fixSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
+    const checkText = "Verify the previous uppercase-checkbox finding is fixed";
+    const evidence = "countDeclaredCriteria still uses [ xX]";
+    const invoke = vi.fn(async (params: any) => {
+      if (params.stage.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (params.stage === "post-push-review/code-review-review-1") {
+        return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "countDeclaredCriteria accepts uppercase [X]" }], summary: "blocking", checks: [{ check: "Diff review", result: "passed", evidence: "read diff" }] });
+      }
+      if (params.stage === "post-push-review/gap-analysis-review-1") {
+        return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Criteria", result: "passed", evidence: "diff" }] });
+      }
+      if (params.stage === "post-push-review/gap-analysis-review-2") {
+        return structuredReviewResult({
+          approved: true, findings: [], summary: "The previous uppercase-checkbox defect remains, but code defects are outside this review's scope.",
+          checks: [{ check: checkText, result: "failed", evidence }],
+        });
+      }
+      if (params.stage === "post-push-review/code-review-review-2") {
+        return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff review", result: "passed", evidence: "diff" }] });
+      }
+      throw new Error(`unexpected stage ${params.stage}`);
+    });
+    const report = vi.fn(async () => undefined);
+    const gitSpawnBase = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: `${fixSha}\n`, exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      reviewers: [{ id: "gap-analysis", gates: true }, { id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review"), selectedReviewerDefinition("gap-analysis")]),
+      ghSpawn: vi.fn((args: string[]) => {
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+          return { stdout: JSON.stringify({ head: { sha: fixSha } }), exitCode: 0 };
+        }
+        if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+        return { stdout: "", exitCode: 0 };
+      }),
+      gitSpawn: vi.fn((args: string[]) => {
+        if (args[0] === "push") fixPushed = true;
+        return gitSpawnBase(args);
+      }),
+    }, { report });
+
+    expect(out.approved).toBe(false);
+    const expectedBody = `${checkText}: ${evidence}`;
+    expect(out.internalFindings).toContainEqual(expect.objectContaining({
+      reviewerId: "gap-analysis", severity: "blocking", body: expectedBody,
+    }));
+    const iteration2 = report.mock.calls.map((call: any[]) => call[0]).find((row: any) => row.id === "post-push-review.2.reviewer.0.trusted.gap-analysis");
+    expect(iteration2?.outputs.findings).toContainEqual(expect.objectContaining({
+      reviewerId: "gap-analysis", severity: "blocking", body: expectedBody,
+    }));
+  });
+
+  it("keeps a failed check advisory when the same verdict already carries a minor finding", async () => {
+    const minor = { severity: "minor" as const, body: "Nit: rename the helper" };
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: true, findings: [minor], summary: "one nit",
+      checks: [{ check: "Diff review", result: "failed", evidence: "nit only" }],
+    }));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(out.approved).toBe(true);
+    expect(out.internalFindings).toEqual([expect.objectContaining(minor)]);
+    expect((out.internalFindings ?? []).some((finding) => finding.severity === "blocking")).toBe(false);
+  });
+
+  it("adds no synthetic finding for a failed check in a roll-up review", async () => {
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: true, findings: [], summary: "ok",
+      checks: [{ check: "Shared contract", result: "failed", evidence: "advisory only" }],
+    }));
+    const gh = vi.fn((args: string[]) => {
+      if (args[1] === "view") return { stdout: "a".repeat(40), exitCode: 0 };
+      if (args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const ctx = makeContext(
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 20 }, reviewOnly: { reviewers: [{ id: "integration-review", gates: true }] } },
+      { invoke },
+    );
+
+    const result = await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    expect(result.internalFindings).toEqual([]);
+    expect(result.approved).toBe(true);
+  });
+
+  it("ends a pass after a fix as incomplete when the PR head never reaches the pushed commit", async () => {
+    const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
+    let diffCalls = 0;
+    let headReadsAfterFix = 0;
+    const invoke = vi.fn(async (params: any) => {
+      if (params.stage.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "bug" }], summary: "needs fix", checks: [{ check: "c", result: "passed", evidence: "e" }] });
+    });
+    const report = vi.fn(async () => undefined);
+    const gitSpawnBase = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: `${pushedSha}\n`, exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+
+    const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (/^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        if (fixPushed) headReadsAfterFix++;
+        return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
+      }
+      if (args[0] === "pr" && args[1] === "diff") {
+        diffCalls++;
+        return { stdout: "diff", exitCode: 0 };
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 3, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn,
+      gitSpawn: vi.fn((args: string[]) => {
+        if (args[0] === "push") fixPushed = true;
+        return gitSpawnBase(args);
+      }),
+    }, { report });
+
+    const feedback = `The pull request head is ${PR_HEAD_SHA}, not the pushed commit ${pushedSha}; the review did not read the pushed change.`;
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("review_failed");
+    expect(out.finalFeedback).toContain(feedback);
+    expect(invoke).toHaveBeenCalledTimes(2); // iteration-1 reviewer + its fix pass only
+    expect(diffCalls).toBe(1); // the old diff is never read again
+    expect(headReadsAfterFix).toBe(3); // the initial read plus two retries
+    const incomplete = report.mock.calls.map((call: any[]) => call[0]).find((row: any) => row.id === "post-push-review.2");
+    expect(incomplete?.outputs.incompleteReviews).toContainEqual(expect.objectContaining({ reviewerId: "pr-head", gates: true }));
+    expect(ghSpawn.mock.calls.some(([args]) => args[0] === "pr" && args[1] === "comment"
+      && String(args[4] ?? "").includes("post-push iter=2 review-failed"))).toBe(true);
+  });
+
+  it("reads the diff only after a reread matches the pushed commit", async () => {
+    const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    const order: string[] = [];
+    let fixPushed = false;
+    let headReads = 0;
+    const invoke = vi.fn(async (params: any) => {
+      if (params.stage.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (params.stage.endsWith("review-1")) {
+        return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "bug" }], summary: "needs fix", checks: [{ check: "c", result: "passed", evidence: "e" }] });
+      }
+      return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "c", result: "passed", evidence: "e" }] });
+    });
+    const gitSpawnBase = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: `${pushedSha}\n`, exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn: vi.fn((args: string[]) => {
+        const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+        if (/^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+          headReads++;
+          order.push(`head${headReads}`);
+          const sha = fixPushed && headReads >= 3 ? pushedSha : PR_HEAD_SHA;
+          return { stdout: JSON.stringify({ head: { sha } }), exitCode: 0 };
+        }
+        if (args[0] === "pr" && args[1] === "diff") {
+          order.push("diff");
+          return { stdout: "diff", exitCode: 0 };
+        }
+        return { stdout: "", exitCode: 0 };
+      }),
+      gitSpawn: vi.fn((args: string[]) => {
+        if (args[0] === "push") fixPushed = true;
+        return gitSpawnBase(args);
+      }),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(out.approved).toBe(true);
+    expect(out.iterations).toBe(2);
+    expect(order).toEqual(["head1", "diff", "head2", "head3", "diff"]);
   });
 
   it("runs a fix pass when reviewer approves but reports actionable issues", async () => {
@@ -4054,7 +4273,15 @@ describe("postPushReviewStep", () => {
       }
       return { stdout: "", exitCode: 0 };
     });
-    const ghSpawn = vi.fn(() => ({ stdout: "diff", exitCode: 0 }));
+    // After the first fix pass pushes, GitHub reports that commit as the PR head, so the
+    // second pass reviews it rather than ending incomplete.
+    const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (pushCalls.length > 0 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: "fixcommit1" } }), exitCode: 0 };
+      }
+      return { stdout: "diff", exitCode: 0 };
+    });
     const ctx = makeCtx(vi.fn(async () => (structuredReviewResult(notApproved))));
 
     await runReview(
@@ -6657,6 +6884,12 @@ describe("postPushReviewStep", () => {
       }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       if (args[0] === "pr" && args[1] === "comment") return { stdout: "", exitCode: 0 };
+      // After the fix pass pushed ("abc1234"), GitHub reports it as the PR head so the
+      // follow-up pass reads the pushed change.
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (invokeCount >= 3 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: "abc1234" } }), exitCode: 0 };
+      }
       return { stdout: "", exitCode: 0 };
     });
     const invoke = vi.fn(async () => {
@@ -7562,15 +7795,22 @@ describe("postPushReviewStep — cycle summaries (AII-801)", () => {
   }
 
   it("records a committed cycle summary with an unobserved (not inferred-passed) test status after a successful fix-pass push", async () => {
+    const fixCommit = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
     const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: fixCommit } }), exitCode: 0 };
+      }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
     const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
       // The fix pass's commit: HEAD once it has committed, after the push step's commit (PR_HEAD_SHA).
       if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "9c3e5a7", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: fixCommit, exitCode: 0 };
       if (args[0] === "status") return { stdout: "M file.ts", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
@@ -7680,14 +7920,21 @@ describe("postPushReviewStep — cycle summaries (AII-801)", () => {
   });
 
   it("caps an oversized fix-pass testing/notes block instead of silently dropping it", async () => {
+    const fixCommit = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
     const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: fixCommit } }), exitCode: 0 };
+      }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
     const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
       if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
       if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "9c3e5a7", exitCode: 0 };
-      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: fixCommit, exitCode: 0 };
       if (args[0] === "status") return { stdout: "M file.ts", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
     });
