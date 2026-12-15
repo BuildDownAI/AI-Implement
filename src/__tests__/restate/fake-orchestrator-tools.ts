@@ -15,12 +15,20 @@ export interface FakeOrchestratorToolCall {
   args: Record<string, unknown>;
 }
 
+export interface FakeOrchestratorToolAnswer {
+  content: { type: string; text: string }[];
+  isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+}
+
 export interface FakeOrchestratorTools {
   service: ReturnType<typeof restate.service>;
   calls: FakeOrchestratorToolCall[];
   callCount(): number;
   /** Replace the answer; defaults to a successful text result. */
-  setAnswer(answer: { content: { type: string; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> }): void;
+  setAnswer(answer: FakeOrchestratorToolAnswer): void;
+  /** Queue one answer per call, consumed in order as each call arrives. */
+  queueAnswers(answers: FakeOrchestratorToolAnswer[]): void;
   /** Hold the next call on a gate. `reached()` fires after the call arrives. */
   holdNextCall(): Gate<void>;
   reset(): void;
@@ -33,9 +41,10 @@ export interface FakeOrchestratorTools {
  */
 export function createFakeOrchestratorTools(): FakeOrchestratorTools {
   const calls: FakeOrchestratorToolCall[] = [];
-  let answer: { content: { type: string; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> } = {
+  let answer: FakeOrchestratorToolAnswer = {
     structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ results: [] }) }],
   };
+  let queued: FakeOrchestratorToolAnswer[] = [];
   let hold: Gate<void> | undefined;
 
   const service = restate.service({
@@ -43,10 +52,13 @@ export function createFakeOrchestratorTools(): FakeOrchestratorTools {
     handlers: {
       kg_hybrid_search: async (_ctx: restate.Context, input: FakeOrchestratorToolCall) => {
         calls.push(input);
+        // Take the queued answer at arrival, before any gate: a held or killed call must not
+        // shift the answer a later call receives.
+        const next = queued.shift() ?? answer;
         const held = hold;
         hold = undefined;
         if (held) await held.wait();
-        return answer;
+        return next;
       },
     },
     options: {
@@ -61,6 +73,7 @@ export function createFakeOrchestratorTools(): FakeOrchestratorTools {
     calls,
     callCount: () => calls.length,
     setAnswer: (next) => { answer = next; },
+    queueAnswers: (answers) => { queued = [...answers]; },
     holdNextCall: () => {
       const held = gate("orchestratorTools.kg_hybrid_search");
       hold = held;
@@ -69,6 +82,7 @@ export function createFakeOrchestratorTools(): FakeOrchestratorTools {
     reset: () => {
       calls.length = 0;
       answer = { structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ results: [] }) }] };
+      queued = [];
       hold = undefined;
     },
   };
