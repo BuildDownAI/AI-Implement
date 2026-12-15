@@ -2276,6 +2276,9 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       assertPrWritable(ghSpawn, prNumber);
 
       const publicationHeadSha = lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber);
+      // context.data.branch is the implementation branch on a gap-fill run, so it cannot serve as
+      // the comparison base: after the fix push it equals the pinned head and the diff is empty.
+      // Read the PR's actual base branch from GitHub instead.
       let diffRes: SpawnResult;
       if (lastPushedFixSha !== null) {
         const baseBranch = resolvePrBaseBranch(ghSpawn, prNumber);

@@ -1218,7 +1218,7 @@ describe("postPushReviewStep", () => {
     expect(result.approved).toBe(true);
   });
 
-  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "filesystem", "polling"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
+  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "filesystem", "polling", "gap-fill", "base failure", "base missing"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
     const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
     const order: string[] = [];
     let fixPushed = false;
@@ -1237,6 +1237,8 @@ describe("postPushReviewStep", () => {
         if (!fixPushed) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA }, base: { ref: "feature/base" } }), exitCode: 0 };
         if (!baseResolved) {
           baseResolved = true;
+          if (outcome === "base failure") return { stdout: "", exitCode: 1 };
+          if (outcome === "base missing") return { stdout: JSON.stringify({ head: { sha: pushedSha } }), exitCode: 0 };
           return { stdout: JSON.stringify({ head: { sha: pushedSha }, base: { ref: "feature/base" } }), exitCode: 0 };
         }
         order.push("head");
@@ -1267,13 +1269,19 @@ describe("postPushReviewStep", () => {
       return { stdout: "", exitCode: 0 };
     });
     const report = vi.fn(async () => undefined);
-    const run = runReview(makeCtx(invoke, { branch: "ai-implement/aii-200-x", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
+    const run = runReview(makeCtx(invoke, { branch: outcome === "gap-fill" ? "ai-implement/aii-200-x" : "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
       prNumber: "42", workspaceDir, maxIterations: 2,
       ...(["filesystem", "polling"].includes(outcome) ? {} : { reviewProviders: [] }),
       reviewers: [{ id: "code-review", gates: true }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
       ghSpawn, gitSpawn,
     }, { report });
+    if (outcome === "base failure" || outcome === "base missing") {
+      await expect(run).rejects.toThrow("could not resolve the base branch");
+      expect(order).toEqual([]);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      return;
+    }
     if (outcome === "compare failure") {
       await expect(run).rejects.toThrow("diff failed");
       expect(order).toEqual(["compare"]);
