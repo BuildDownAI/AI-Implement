@@ -3,6 +3,7 @@
  * The body reads local state only, including during a Restate outage.
  */
 import { randomUUID } from "node:crypto";
+import type { DiskSpaceReading } from "./disk-space.js";
 import { restateCanServe, type RestateStatus } from "./restate/status.js";
 
 /**
@@ -22,6 +23,7 @@ export interface HealthBodyReaders {
   sourceCommit(): string | null;
   pollStats(): { pollCount: number; lastPollStartedAt: Date | null; lastPollFinishedAt: Date | null };
   kgDegraded(): boolean;
+  disk(): DiskSpaceReading;
   sidecarHealthFields(): object;
   restateStatus(): RestateStatus;
   deployHealth(): unknown;
@@ -38,6 +40,7 @@ export async function buildHealthBody(read: HealthBodyReaders) {
     instanceId: ORCHESTRATOR_INSTANCE_ID,
     polls,
     kgDegraded: read.kgDegraded(),
+    disk: { state: read.disk().state },
     ...read.sidecarHealthFields(),
     restate,
     deploy: read.deployHealth(),

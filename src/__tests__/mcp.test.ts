@@ -15,6 +15,7 @@ import { fakeFetch, type Reply } from "./helpers/fake-fetch.js";
 import {
   GET_TENANT_HEALTH_DESCRIPTION,
   getTenantHealth,
+  listOrchestratorWarnings,
   getRunnerModeTool,
   listProjects,
   listInFlightJobs,
@@ -100,6 +101,7 @@ type FixtureToolHandler = {
 }["invoke"];
 const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   get_tenant_health: getTenantHealth,
+  list_orchestrator_warnings: listOrchestratorWarnings,
   get_runner_mode: getRunnerModeTool,
   list_projects: listProjects,
   list_in_flight_jobs: listInFlightJobs,
@@ -1654,6 +1656,7 @@ describe("handleMcpRequest", () => {
     it("lists get_session_identity and every existing read tool for both roles", async () => {
       const expectedReads = [
         "get_tenant_health",
+        "list_orchestrator_warnings",
         "get_runner_mode",
         "list_projects",
         "list_in_flight_jobs",

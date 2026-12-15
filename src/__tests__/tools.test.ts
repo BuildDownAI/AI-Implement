@@ -25,6 +25,7 @@ import {
   getKgStatusTool,
   setFlyMachineProfileTool,
   getTenantHealth,
+  listOrchestratorWarnings,
   getIssueReportCardTool,
   getFleetReportTool,
   triggerKgRefreshTool,
@@ -90,10 +91,18 @@ import type { SetupCheckId, SetupCheckResult } from "../setup-checks/contract.js
 import type { SetupCheckRun } from "../setup-checks/index.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
+import { readDiskSpace } from "../disk-space.js";
+import { sidecarHealth } from "../kg-provider.js";
 
 vi.mock("../report-card.js", () => ({
   getIssueReportCard: vi.fn(),
   getFleetReport: vi.fn(),
+}));
+
+// Only the disk reader is replaced: kg-refresh.ts re-exports MIN_FREE_BYTES from this module.
+vi.mock("../disk-space.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../disk-space.js")>()),
+  readDiskSpace: vi.fn(() => ({ state: "pass", freeBytes: null, totalBytes: null })),
 }));
 
 vi.mock("../fly-machines.js", async (importOriginal) => ({
@@ -1512,6 +1521,81 @@ describe("get_tenant_health restate health field (AII-807)", () => {
     const parsed = JSON.parse(result.content[0].text) as { restate: unknown };
 
     expect(parsed.restate).toEqual({ sidecar: { state: "exited", code: 1, signal: null }, registration: { state: "unreachable" } });
+  });
+});
+
+describe("list_orchestrator_warnings", () => {
+  const NOW = 1_700_000_000_000;
+  const admin: Caller = SYSTEM_ADMIN;
+  const user: Caller = { kind: "human", email: "u@example.com", role: "user", grants: [] };
+
+  function ctxWith(run: unknown): restate.Context {
+    return { ...fakeContext("list_orchestrator_warnings"), objectClient: () => ({ get: async () => run }) } as unknown as restate.Context;
+  }
+  async function warnings(run: unknown, caller: Caller = admin) {
+    const result = await listOrchestratorWarnings(ctxWith(run), { caller, args: {} });
+    return JSON.parse(result.content[0].text).warnings;
+  }
+  const row = (fields: Record<string, unknown>) => ({ group: "orchestrator", tier: "core", onAdminPath: false, detail: "secret-detail", fix: "secret-fix", fixUrl: "https://x", cause: "secret-cause", ...fields });
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    Object.assign(sidecarHealth, { reachable: true, toolsListed: true, lastError: null });
+    vi.mocked(readDiskSpace).mockReturnValue({ state: "pass", freeBytes: null, totalBytes: null });
+    vi.stubEnv("KG_EMBEDDINGS_DEGRADED", "");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  it("lists the disk, KG and stored warnings in order, with only the public keys", async () => {
+    vi.mocked(readDiskSpace).mockReturnValue({ state: "warn", freeBytes: 1, totalBytes: 10 });
+    Object.assign(sidecarHealth, { reachable: false, lastError: "down" });
+    vi.stubEnv("KG_EMBEDDINGS_DEGRADED", "1");
+    const run = {
+      checkedAt: 5000,
+      results: [
+        row({ id: "a", title: "A", state: "pass" }),
+        row({ id: "b", title: "B", state: "warn" }),
+        row({ id: "c", title: "C", state: "cannot-verify" }),
+        row({ id: "d", title: "D", state: "not-applicable" }),
+        row({ id: "e", title: "E", state: "fail", project: "ENG", checkedAt: 4000 }),
+      ],
+    };
+    expect(await warnings(run)).toStrictEqual([
+      { id: "disk.free-space", title: "Free disk space is low", state: "warn", checkedAt: NOW },
+      { id: "kg.unavailable", title: "Knowledge graph unavailable", state: "fail", checkedAt: NOW },
+      { id: "kg.degraded", title: "Knowledge graph degraded", state: "warn", checkedAt: NOW },
+      { id: "b", title: "B", state: "warn", checkedAt: 5000 },
+      { id: "e", title: "E", state: "fail", project: "ENG", checkedAt: 4000 },
+    ]);
+  });
+
+  it.each([
+    ["fail", true],
+    ["warn", true],
+    ["pass", false],
+    ["cannot-verify", false],
+  ] as const)("disk state %s", async (state, listed) => {
+    vi.mocked(readDiskSpace).mockReturnValue({ state, freeBytes: null, totalBytes: null });
+    const result = await warnings(null);
+    expect(result).toStrictEqual(listed ? [{ id: "disk.free-space", title: "Free disk space is low", state, checkedAt: NOW }] : []);
+  });
+
+  it("still answers the live warnings before the first setup-check run", async () => {
+    vi.mocked(readDiskSpace).mockReturnValue({ state: "fail", freeBytes: 1, totalBytes: 10 });
+    expect((await warnings(null)).map((w: { id: string }) => w.id)).toStrictEqual(["disk.free-space"]);
+  });
+
+  it("answers an empty list when no source reports a warning", async () => {
+    expect(await warnings(null)).toStrictEqual([]);
+  });
+
+  it("gives an admin and a user the same answer", async () => {
+    const run = { checkedAt: 5000, results: [row({ id: "b", title: "B", state: "warn" })] };
+    expect(await warnings(run, user)).toStrictEqual(await warnings(run, admin));
   });
 });
 

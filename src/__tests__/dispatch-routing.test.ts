@@ -100,6 +100,13 @@ vi.mock("../restate/implementation-run-client.js", async (importOriginal) => {
   return { ...actual, createImplementationRunIngressClient: () => implementationIngress };
 });
 
+// Whole poll cycles read the host's disk only through this reader; fake it as healthy so a poll
+// cycle's disk check never depends on the machine, and never makes an unrouted request.
+vi.mock("../disk-space.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../disk-space.js")>(),
+  readDiskSpace: () => ({ state: "pass", freeBytes: 3_000_000_000, totalBytes: 3_000_000_000 }),
+}));
+
 /** A Jira project's mapping, its tracker config as validation stores it, for the describes whose provider is Jira. */
 function jiraMapping(project: string, overrides: Partial<RepoMapping> = {}): RepoMapping {
   return makeMapping({
