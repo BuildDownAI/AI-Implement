@@ -135,7 +135,7 @@ export function isConfiguredModelRun(env: NodeJS.ProcessEnv): boolean {
   const encoded = env.AI_IMPLEMENT_RUN_CONFIG;
   if (!encoded) return false;
   try {
-    const decoded = decodeTrustedRunConfig(encoded);
+    const decoded = decodeTrustedRunConfig(encoded, { quietModelSettings: true });
     return decoded.agentConfig !== undefined || decoded.credentials?.modelAuthGrant !== undefined;
   } catch {
     return true;

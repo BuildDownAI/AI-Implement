@@ -147,7 +147,7 @@ interface RunConfigV1 {
   };
   agentConfig?: ResolvedAgentSnapshotV1; // AII-944, see "Resolved agent snapshot"
   modelFallbacks?: Partial<Record<StageName, string>>; // Public per-stage fallback model ids
-  modelSettings?: Record<string, { body?: Record<string, unknown>; contextTokens?: number; env?: Record<string, string>; codexConfig?: CodexConfig }>; // Saved per-model settings keyed by exact model id
+  modelSettings?: Record<string, { body?: Record<string, unknown>; contextTokens?: number; env?: Record<string, string>; codexConfig?: CodexConfig; turnLimits?: TurnLimits }>; // Saved per-model settings keyed by exact model id
   accountFallbacks?: Partial<Record<StageName, StageAccount[]>>; // Ordered frozen public account entries
   modelPrices?: RunModelPrices; // Public cached prices and fetchedAt (epoch milliseconds)
 }

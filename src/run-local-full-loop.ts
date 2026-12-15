@@ -84,7 +84,7 @@ export async function runLocalFullLoopFromEnv(
 
   const config = decodeRunConfig(encoded);
   const configuredIntent = hasConfiguredIntent(encoded) || hasLocalBootstrapPointer(env);
-  if (configuredIntent && !decodeTrustedRunConfig(encoded).agentConfig) {
+  if (configuredIntent && !decodeTrustedRunConfig(encoded, { quietModelSettings: true }).agentConfig) {
     throw CONFIGURED_BOOTSTRAP_ERROR;
   }
   const bootstrap = config.agentConfig && env[LOCAL_AUTH_BOOTSTRAP_ENV]
@@ -104,6 +104,7 @@ export async function runLocalFullLoopFromEnv(
     agentConfig: config.agentConfig,
     configured: bootstrap?.configured,
     configuredEnv: bootstrap ? undefined : env,
+    configuredRunConfig: bootstrap ? undefined : config,
     onConfiguredFinish: bootstrap?.onConfiguredFinish,
   });
   writeLatestAttributionFile(workspaceDir, result.attribution);

@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
-import { encodeRunConfig, decodeRunConfig, buildKgRefreshRunConfig, type KgRefreshRunConfigInput, type RunConfigV1 } from "../run-config.js";
+import { encodeRunConfig, encodeTrustedRunConfig, decodeRunConfig, buildKgRefreshRunConfig, type KgRefreshRunConfigInput, type RunConfigV1 } from "../run-config.js";
 import { buildEnvelopeDispatchInputs, buildKgRefreshGhaDispatchBody } from "../github.js";
 import { resolveRunnerImageForDispatch, __clearRepoImageCacheForTests } from "../repo-image.js";
 import { makeContext as makeBaseContext, makeExecutor, makeMapping } from "./helpers/builders.js";
@@ -3031,6 +3031,58 @@ describe("runKgRefresh", () => {
     for (const k of ["GITHUB_OWNER", "GITHUB_REPO", "GITHUB_TOKEN", "GITHUB_DEFAULT_BRANCH", "WORKSPACE_DIR", "RUN_TOKEN", "RUNNER_CALLBACK_URL", "RUN_PROGRESS_TOKEN", "AI_IMPLEMENT_RUN_CONFIG"]) {
       if (originalEnv[k] === undefined) delete process.env[k];
       else process.env[k] = originalEnv[k];
+    }
+  });
+
+  /** A valid configured envelope with raw modelSettings; encoding would drop an unknown key first. */
+  function configuredEnvelopeWithModelSettings(modelSettings: unknown): string {
+    const snapshot = makeSnapshot();
+    const encoded = encodeTrustedRunConfig({
+      v: 1,
+      issue: baseIssue,
+      runnerPhase: "kg-refresh",
+      agentConfig: snapshot,
+      credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 60_000 }) },
+    });
+    const cfg = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8")) as Record<string, unknown>;
+    cfg.modelSettings = modelSettings;
+    return Buffer.from(JSON.stringify(cfg), "utf-8").toString("base64");
+  }
+  const unknownSettingWarnings = (warn: { mock: { calls: unknown[][] } }): string[] =>
+    warn.mock.calls.map(([line]) => String(line))
+      .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"));
+
+  it.each([
+    ["one unknown key", { "gpt-impl": { futureTuning: "SENTINEL-WARN" } }, 1],
+    ["known keys only", { "gpt-impl": { turnLimits: { implementation: 40 } } }, 0],
+  ])("logs the unsupported model settings warning %s once per run", async (_label, modelSettings, expected) => {
+    process.env.AI_IMPLEMENT_RUN_CONFIG = configuredEnvelopeWithModelSettings(modelSettings);
+    process.env.AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID = EXPECTED.dispatchId;
+    process.env.AI_IMPLEMENT_MODEL_AUTH_PROJECT_KEY = EXPECTED.projectKey;
+    process.env.AI_IMPLEMENT_MODEL_AUTH_BACKEND = EXPECTED.backend;
+    process.env.AI_IMPLEMENT_MODEL_AUTH_URL = "https://orchestrator.invalid/model-auth";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await runKgRefresh({
+        workspaceDir: tmpDir,
+        configured: { modelAuthClient: fakeClient() },
+        stepsOverride: {
+          clone: makeStepModule({ workspaceDir: tmpDir, repoOwner: "org", repoRepo: "kg-repo", githubToken: "tok", clonedRef: "abc" }),
+          kgIngest: makeStepModule({ statsFile: null }),
+          kgSnapshotPush: makeStepModule({ snapshotPushed: true, commitSha: "sha123" }),
+        },
+        reporter: { report: async () => undefined },
+      });
+      expect(result.exitCode).toBe(0);
+      const lines = unknownSettingWarnings(warn);
+      expect(lines).toHaveLength(expected);
+      if (expected > 0) expect(lines[0]).not.toContain("SENTINEL-WARN");
+    } finally {
+      warn.mockRestore();
+      for (const key of [
+        "AI_IMPLEMENT_RUN_CONFIG", "AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID", "AI_IMPLEMENT_MODEL_AUTH_PROJECT_KEY",
+        "AI_IMPLEMENT_MODEL_AUTH_BACKEND", "AI_IMPLEMENT_MODEL_AUTH_URL",
+      ]) delete process.env[key];
     }
   });
 
@@ -6805,7 +6857,7 @@ describe("makeDevHarnessDependencyAuthStep", () => {
 
 // ── runKgRefresh() with stage configuration (AII-960) ─────────────────────────
 
-import { NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
+import { EXPECTED, NOW, SENTINEL_BEARER, envelopeEnv, fakeClient, makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
 import type { LLMExecutor, PipelineContext } from "../pipeline/types.js";
 
 describe("runKgRefresh stage configuration", () => {

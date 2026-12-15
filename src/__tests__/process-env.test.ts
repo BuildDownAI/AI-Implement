@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { repoProcessEnv, modelProcessEnv, gitProcessEnv, gitDependencyProcessEnv, isConfiguredModelRun, MODEL_SESSION_KEYS, RUNNER_CREDENTIAL_KEYS } from "../pipeline/process-env.js";
+import { encodeTrustedRunConfig } from "../run-config.js";
+import { makeGrant, makeSnapshot } from "./helpers/fixtures/configured-run.js";
 import { testDir } from "./helpers/test-dir.js";
 
 const SAVED: Record<string, string | undefined> = {};
@@ -466,6 +468,52 @@ describe("configured runs and selected authentication (AII-951)", () => {
       const env = repoProcessEnv();
       expect(env.OPENAI_API_KEY).toBe("SENTINEL-openai");
       expect(env).not.toHaveProperty("AI_IMPLEMENT_RUN_CONFIG");
+    });
+  });
+
+  describe("an unknown model settings key never re-logs on classification-only decodes", () => {
+    /** `encodeTrustedRunConfig` drops an unknown model-settings key, so raw-write it after encoding. */
+    const withUnknownModelSetting = (encoded: string): string => {
+      const cfg = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8")) as Record<string, unknown>;
+      cfg.modelSettings = { "gpt-impl": { futureTuning: "SENTINEL-WARN" } };
+      return Buffer.from(JSON.stringify(cfg), "utf-8").toString("base64");
+    };
+    const issue = { id: "1", identifier: "A-1", title: "t", description: "d" };
+    const snapshot = makeSnapshot();
+    const configured = withUnknownModelSetting(encodeTrustedRunConfig({
+      v: 1,
+      issue,
+      agentConfig: snapshot,
+      credentials: { version: 1, modelAuthGrant: makeGrant(snapshot) },
+    }));
+    const legacy = withUnknownModelSetting(encodeTrustedRunConfig({ v: 1, issue }));
+
+    it("keeps the configured classification and stays quiet across repeated env builds", () => {
+      process.env.AI_IMPLEMENT_RUN_CONFIG = configured;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(isConfiguredModelRun(process.env)).toBe(true);
+        expect(isConfiguredModelRun(process.env)).toBe(true);
+        expect(repoProcessEnv()).not.toHaveProperty("OPENAI_API_KEY");
+        expect(repoProcessEnv()).not.toHaveProperty("OPENAI_API_KEY");
+        expect(warn.mock.calls.map(([line]) => String(line))
+          .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"))).toHaveLength(0);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("keeps the legacy classification quiet too", () => {
+      process.env.AI_IMPLEMENT_RUN_CONFIG = legacy;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(isConfiguredModelRun(process.env)).toBe(false);
+        expect(repoProcessEnv().OPENAI_API_KEY).toBe("SENTINEL-openai");
+        expect(warn.mock.calls.map(([line]) => String(line))
+          .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"))).toHaveLength(0);
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 
