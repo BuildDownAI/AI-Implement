@@ -4995,7 +4995,7 @@ describe("postPushReviewStep", () => {
       html_url: "https://example.com/unreadable",
     };
 
-    async function runTable(opts: { comments: unknown[]; conclusion?: string; process?: string }) {
+    async function runTable(opts: { comments: unknown[]; conclusion?: string; process?: string; prHead?: string }) {
       const ghComments: string[] = [];
       const ghSpawn = vi.fn((args: string[]) => {
         if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
@@ -5004,10 +5004,10 @@ describe("postPushReviewStep", () => {
           return { stdout: "", exitCode: 0 };
         }
         if (args[0] === "api" && args.some((a) => a === "repos/:owner/:repo/pulls/42")) {
-          return { stdout: JSON.stringify({ head: { sha: "deadbeef" } }), exitCode: 0 };
+          return { stdout: JSON.stringify({ head: { sha: opts.prHead ?? "deadbeef" } }), exitCode: 0 };
         }
         if (args[0] === "api" && args.some((a) => a.includes("commits/deadbeef/check-runs"))) {
-          return { stdout: JSON.stringify({ check_runs: [opts.process ? { name: "Claude Code Review", app: { slug: "claude" }, status: "completed", conclusion: opts.conclusion ?? "success" } : { name: "claude-review", status: "completed", conclusion: opts.conclusion ?? "success" }] }), exitCode: 0 };
+          return { stdout: JSON.stringify({ check_runs: [opts.process ? { name: "Claude Code Review", app: { slug: "claude" }, status: "completed", conclusion: opts.conclusion ?? "success" } : { name: "claude-review", status: "completed", conclusion: opts.conclusion ?? "success", started_at: "2026-10-06T14:55:00Z", completed_at: "2026-10-06T15:10:00Z" }] }), exitCode: 0 };
         }
         if (args[0] === "api" && args.includes("repos/:owner/:repo/pulls/42/reviews?per_page=100")) return { stdout: "[]", exitCode: 0 };
         if (args[0] === "api" && args.includes("repos/:owner/:repo/issues/42/comments?per_page=100")) {
@@ -5046,6 +5046,19 @@ describe("postPushReviewStep", () => {
     it("another process: unreadable findings end invalid_review", async () => {
       const { out, ghComments } = await runTable({ comments: [unreadableComment], process: "claude-code-review" });
       expectInvalidReview(out, ghComments);
+    });
+
+    it("another process: unreadable findings end invalid_review when the head moved", async () => {
+      const { out, ghComments } = await runTable({ comments: [unreadableComment], process: "claude-code-review", prHead: "other-sha" });
+      expectInvalidReview(out, ghComments);
+    });
+
+    it("ai-implement: a blocking verdict goes to the late review when the head moved", async () => {
+      const { out, ghComments } = await runTable({ comments: [blockingComment], prHead: "other-sha" });
+      expect(out.approved).toBe(false);
+      expect(out.terminationReason).toBe("external_review_pending");
+      expect(out.reviewedHeadSha).toBe("deadbeef");
+      expect(ghComments.some((c) => c.includes("invalid-external-review"))).toBe(true);
     });
   });
 
