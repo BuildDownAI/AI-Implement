@@ -757,7 +757,7 @@ describe("runAutonomous", () => {
     it("fetches once and stores the guarded block for an implementation run with callTool", async () => {
       const { data, callTool } = await runCapturing();
       expect(callTool).toHaveBeenCalledTimes(1);
-      expect(callTool).toHaveBeenCalledWith("kg_hybrid_search", { query: "issue", limit: 8 });
+      expect(callTool).toHaveBeenCalledWith("kg_hybrid_search", { query: "issue", limit: 30 });
       expect(data.pastLessons).toBe(PAST_LESSON_BLOCK);
     });
 
@@ -776,9 +776,31 @@ describe("runAutonomous", () => {
       const { callTool } = await runCapturing({ fetchImpl: fake.fetch });
 
       expect(callTool.mock.calls.map((call) => call[1])).toEqual([
-        { query: "issue", limit: 8 },
-        { query: "completion-classification", limit: 8 },
-        { query: "orchestrator-settings", limit: 8 },
+        { query: "issue", limit: 30 },
+        { query: "completion-classification", limit: 30 },
+        { query: "orchestrator-settings", limit: 30 },
+      ]);
+    });
+
+    it("passes planner kgQueries before planned file names to the search tool", async () => {
+      vi.stubEnv("RUNNER_CALLBACK_URL", "https://orch.example.com");
+      vi.stubEnv("RUN_PROGRESS_TOKEN", "ptok");
+      const fake = fakeFetch({
+        [PLANNING_CONTEXT]: {
+          json: {
+            planningContext:
+              "## Planning Context\n\n<!-- ai-implement-planning\nv: 1\nfiles: [\"src/completion-classification.ts\", \"src/orchestrator-settings.ts\"]\nkgQueries: [\"runner channels\", \"deploy posture\"]\nrisk: low\n-->",
+          },
+        },
+      });
+
+      const { callTool } = await runCapturing({ fetchImpl: fake.fetch });
+
+      expect(callTool.mock.calls.map((call) => call[1])).toEqual([
+        { query: "runner channels", limit: 30 },
+        { query: "deploy posture", limit: 30 },
+        { query: "completion-classification", limit: 30 },
+        { query: "orchestrator-settings", limit: 30 },
       ]);
     });
 

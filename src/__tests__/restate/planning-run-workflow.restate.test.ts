@@ -280,8 +280,8 @@ describe("PlanningRun durable workflow", () => {
     });
     expect(await w.done).toEqual({ reason: "finalized" });
     expect(tools.calls).toEqual([
-      { caller: serviceCaller(), args: { query: queries[0], limit: 8 } },
-      { caller: serviceCaller(), args: { query: queries[1], limit: 8 } },
+      { caller: serviceCaller(), args: { query: queries[0], limit: 30 } },
+      { caller: serviceCaller(), args: { query: queries[1], limit: 30 } },
     ]);
     expect(launched?.planningContext).toEqual({
       other: "preserved",
@@ -320,7 +320,7 @@ describe("PlanningRun durable workflow", () => {
     });
     expect(await w.done).toEqual({ reason: "finalized" });
     // The other calls still run, in order, after the error answer.
-    expect(tools.calls.map((call) => call.args)).toEqual(queries.map((query) => ({ query, limit: 8 })));
+    expect(tools.calls.map((call) => call.args)).toEqual(queries.map((query) => ({ query, limit: 30 })));
     expect(launched?.planningContext.pastLessons).toContain("First query row.");
     expect(launched?.planningContext.pastLessons).toContain("Third query row.");
     expect(launched?.planningContext.pastLessons).not.toContain("Never rendered.");
@@ -349,7 +349,7 @@ describe("PlanningRun durable workflow", () => {
       await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
       expect(await w.done).toEqual({ reason: "finalized" });
       // The killed call took its own queued answer; the two after it ran and rendered.
-      expect(tools.calls.map((call) => call.args)).toEqual(queries.map((query) => ({ query, limit: 8 })));
+      expect(tools.calls.map((call) => call.args)).toEqual(queries.map((query) => ({ query, limit: 30 })));
       expect(launched?.planningContext.pastLessons).toContain("Second query row.");
       expect(launched?.planningContext.pastLessons).toContain("Third query row.");
       expect(launched?.planningContext.pastLessons).not.toContain("First query row.");

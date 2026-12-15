@@ -5,10 +5,11 @@
  *   <!-- ai-implement-planning
  *   v: 1
  *   files: ["src/a.ts", "src/b.ts"]
+ *   kgQueries: ["runner channels", "deploy posture"]
  *   risk: low
  *   -->
  *
- * Field order is flexible; whitespace is tolerated. Returns null on any
+ * The kgQueries line is optional. Field order is flexible; whitespace is tolerated. Returns null on any
  * required-field parse error or unrecognised version. Never throws.
  */
 export function parsePlanningBlock(
