@@ -1398,7 +1398,11 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   // cannot use them (no serve-mode tool call, review-only, review-fix, or a
   // missing/duplicated title) skips it.
   const pastLessons = opts.callTool && !reviewOnly && !reviewFix && hasDistinctIssueTitle(issueTitle, issueIdentifier, issueId)
-    ? await fetchPastLessons(opts.callTool, { issueIdentifier, issueTitle })
+    ? await fetchPastLessons(opts.callTool, {
+        issueIdentifier,
+        issueTitle,
+        files: parsePlanningBlock(planningContext)?.files ?? [],
+      })
     : undefined;
 
   let workflowModel: string | undefined;

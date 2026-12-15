@@ -246,7 +246,7 @@ describe("PlanningRun durable workflow", () => {
     expect(await w.done).toEqual({ reason: "finalized" });
     expect(tools.calls).toEqual([{ caller: serviceCaller(), args: { query: "build-down learnings Plan title", limit: 30 } }]);
     expect(launched?.planningContext).toEqual({ issueTitle: "Plan title", other: "preserved",
-      pastLessons: renderPastLessons(lessonAnswer, { issueIdentifier: "ENG-1" }) + "\n\n" + guidance });
+      pastLessons: renderPastLessons([lessonAnswer], { issueIdentifier: "ENG-1" }) + "\n\n" + guidance });
   });
 
   it.each(labels)("keeps old inputs without a title free of search calls (%s)", async (label) => {
