@@ -247,7 +247,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           const answer = await ctx.serviceClient<typeof orchestratorTools>(ORCHESTRATOR_TOOLS)
             .kg_hybrid_search({ caller: serviceCaller(), args: pastLessonsSearchArgs(title) })
             .orTimeout(deps.lessonsTimeoutMs ?? 20_000);
-          const block = renderPastLessons(answer, input);
+          const block = renderPastLessons([answer], input);
           if (block) {
             launchInput = { ...input, planningContext: {
               ...input.planningContext,
