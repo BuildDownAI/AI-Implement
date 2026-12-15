@@ -92,7 +92,8 @@ function githubReply(args: string[]): string | undefined {
   if (args[0] !== "api") return undefined;
   const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
   const pull = /^repos\/:owner\/:repo\/pulls\/(\d+)(\/reviews)?$/.exec(path);
-  if (pull && !pull[2]) return JSON.stringify({ number: Number(pull[1]), state: "open", head: { ref: "ai-implement/aii-200-x", sha: PR_HEAD_SHA } });
+  if (pull && !pull[2] && args.includes("--jq")) return "base-sha";
+  if (pull && !pull[2]) return JSON.stringify({ number: Number(pull[1]), state: "open", base: { sha: "base-sha" }, head: { ref: "ai-implement/aii-200-x", sha: PR_HEAD_SHA } });
   if (path.startsWith("repos/:owner/:repo/compare/")) return "diff --git a/file.ts b/file.ts\n";
   if (/\/commits\/[^/]+\/check-runs/.test(path)) {
     const page = { total_count: 0, check_runs: [] };
@@ -1218,7 +1219,7 @@ describe("postPushReviewStep", () => {
     expect(result.approved).toBe(true);
   });
 
-  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "filesystem", "polling"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
+  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "filesystem", "polling", "gap-fill", "base failure", "base missing"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
     const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
     const order: string[] = [];
     let fixPushed = false;
@@ -1232,6 +1233,9 @@ describe("postPushReviewStep", () => {
     });
     const ghSpawn = vi.fn((args: string[]) => {
       const route = args.find(arg => arg.startsWith("repos/")) ?? "";
+      if (route === "repos/:owner/:repo/pulls/42" && args.includes("--jq")) {
+        return { stdout: outcome === "base missing" ? "null" : "base-sha", exitCode: outcome === "base failure" ? 1 : 0 };
+      }
       if (route === "repos/:owner/:repo/pulls/42") {
         if (!fixPushed) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
         order.push("head");
@@ -1241,7 +1245,7 @@ describe("postPushReviewStep", () => {
       }
       if (route.startsWith("repos/:owner/:repo/compare/")) {
         order.push("compare");
-        expect(args).toEqual(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/feature%2Fbase...${pushedSha}`]);
+        expect(args).toEqual(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/base-sha...${pushedSha}`]);
         return { stdout: "exact commit diff", exitCode: outcome === "compare failure" ? 1 : 0 };
       }
       if (args[0] === "pr" && args[1] === "diff") {
@@ -1262,13 +1266,19 @@ describe("postPushReviewStep", () => {
       return { stdout: "", exitCode: 0 };
     });
     const report = vi.fn(async () => undefined);
-    const run = runReview(makeCtx(invoke, { branch: "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
+    const run = runReview(makeCtx(invoke, { branch: outcome === "gap-fill" ? "ai-implement/aii-200-x" : "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
       prNumber: "42", workspaceDir, maxIterations: 2,
       ...(["filesystem", "polling"].includes(outcome) ? {} : { reviewProviders: [] }),
       reviewers: [{ id: "code-review", gates: true }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
       ghSpawn, gitSpawn,
     }, { report });
+    if (outcome === "base failure" || outcome === "base missing") {
+      await expect(run).rejects.toThrow("PR base commit");
+      expect(order).toEqual([]);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      return;
+    }
     if (outcome === "compare failure") {
       await expect(run).rejects.toThrow("diff failed");
       expect(order).toEqual(["compare"]);

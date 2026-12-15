@@ -2261,8 +2261,18 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       assertPrWritable(ghSpawn, prNumber);
 
       const publicationHeadSha = lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber);
+      // context.data.branch is the implementation branch on gap-fill runs. Read the
+      // PR's actual base commit so a just-pushed branch cannot compare against itself.
+      let reviewBaseSha: string | undefined;
+      if (lastPushedFixSha !== null) {
+        const baseRes = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`, "--jq", ".base.sha"]);
+        reviewBaseSha = baseRes.stdout.trim();
+        if (baseRes.exitCode !== 0 || !reviewBaseSha || reviewBaseSha === "null") {
+          throw new Error(`Unable to resolve PR base commit for review: ${resultMessage(baseRes)}`);
+        }
+      }
       const diffRes = lastPushedFixSha !== null
-        ? ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(context.data.branch ?? "")}...${lastPushedFixSha}`])
+        ? ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(reviewBaseSha ?? "")}...${lastPushedFixSha}`])
         : ghSpawn(["pr", "diff", prNumber]);
       if (diffRes.exitCode !== 0) throw new Error(`gh ${lastPushedFixSha !== null ? "compare diff" : "pr diff"} failed: ${resultMessage(diffRes)}`);
 
