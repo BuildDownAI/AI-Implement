@@ -76,7 +76,7 @@ describe("formatRunAutopsy", () => {
     it("names the second review and explains the reason code in the headline", () => {
       const md = formatRunAutopsy(POST_PUSH_STOP);
       expect(md).toContain(
-        "AI-Implement opened the pull request. Then the second review (on the pull request) stopped the run. It did not approve the change. The external review check did not finish in the time limit. (Code: `external_review_pending`)",
+        "AI-Implement opened the pull request. Then the second review (on the pull request) stopped the run. It did not approve the change. The external review has not approved the change yet. (Code: `external_review_pending`)",
       );
       expect(md).not.toContain("first review (before the pull request) did not approve");
     });
@@ -347,7 +347,7 @@ const STAT_PASSES = [
 
 describe("terminationReasonSentence", () => {
   it("explains each reason code in one plain sentence", () => {
-    expect(terminationReasonSentence("external_review_pending", 1)).toBe("The external review check did not finish in the time limit.");
+    expect(terminationReasonSentence("external_review_pending", 1)).toBe("The external review has not approved the change yet.");
     expect(terminationReasonSentence("head_moved", 1)).toBe("AI-Implement could not confirm that the review read the newest commit on the pull request.");
     expect(terminationReasonSentence("invalid_review", 1)).toBe("AI-Implement could not read the result of the review.");
     expect(terminationReasonSentence("review_failed", 1)).toBe("The review stopped because of an error.");
