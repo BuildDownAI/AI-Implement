@@ -3826,7 +3826,7 @@ describe("unapproved-run failure codes", () => {
     // not a draft, and the ticket's scope is not the likely cause.
     const comment = formatFailureComment(
       "REVIEW_UNAPPROVED",
-      "The second review (on the pull request) did not approve the change. The external review check did not finish in the time limit. (Code: `external_review_pending`)",
+      "The second review (on the pull request) did not approve the change. The external review has not approved the change yet. (Code: `external_review_pending`)",
       { prUrl: "https://github.com/o/r/pull/9" },
     );
     expect(comment).toContain("🟡 AI-Implement made the change, but a review did not approve it.");

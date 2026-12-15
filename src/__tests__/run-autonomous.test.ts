@@ -2700,7 +2700,7 @@ describe("runAutonomous", () => {
 
     const body = resultBody(fake) as { failureReason: string };
     const count = (text: string) => body.failureReason.split(text).length - 1;
-    expect(count("The external review check did not finish in the time limit.")).toBe(1);
+    expect(count("The external review has not approved the change yet.")).toBe(1);
     expect(count("(Code: `external_review_pending`)")).toBe(1);
     expect(count("did not approve")).toBe(1);
     expect(body.failureReason).toContain(`Review notes: ${EXTERNAL_REVIEW_PENDING_NEXT_STEP}`);
