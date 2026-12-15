@@ -624,7 +624,6 @@ function findFailingCiChecks(
   excludeExternalReviewChecks = true,
   process: ReviewProcessDefinition = resolveReviewProcess(null),
 ): CiChecksReadResult {
-  if (!headSha) return { failingChecks: [], unreadable: false, permissionDenied: false };
   const res = ghSpawn(["api", `repos/:owner/:repo/commits/${headSha}/check-runs?per_page=100`]);
   if (res.exitCode !== 0) {
     // No console.warn here for the transient case: this re-reads the same endpoint the wait
@@ -689,12 +688,16 @@ function expectedPairNames(names: string[] | "project-review-check-names", confi
   return configured && configured.length > 0 ? configured : DEFAULT_REVIEW_CHECK_NAMES;
 }
 
-/** The PR's head SHA, or "" when the API answered but carried no head.sha, or null when the
- *  call itself failed. The distinction matters: "" is information, null is the ABSENCE of
- *  information and must never be read as "this PR has no reviewer". */
-function resolvePrHeadSha(ghSpawn: (args: string[]) => SpawnResult, prNumber: string): string | null {
-  const res = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`]);
-  if (res.exitCode !== 0) return null;
+/** Run a GitHub read, and run it one more time when it fails. */
+function ghRead(ghSpawn: (args: string[]) => SpawnResult, args: string[]): SpawnResult {
+  const result = ghSpawn(args);
+  return result.exitCode === 0 ? result : ghSpawn(args);
+}
+
+/** The PR's head SHA, or "" when it cannot be read. */
+function resolvePrHeadSha(ghSpawn: (args: string[]) => SpawnResult, prNumber: string): string {
+  const res = ghRead(ghSpawn, ["api", `repos/:owner/:repo/pulls/${prNumber}`]);
+  if (res.exitCode !== 0) return "";
   try {
     const head = recordProp(asRecord(JSON.parse(res.stdout)), "head");
     return stringProp(head, "sha");
@@ -2229,7 +2232,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
 
     let reviewSha: string = inputs.pushedSha ?? readHeadCommit(gitSpawn);
     // A reused PR can have a different base from context.data.branch.
-    const baseRes = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`, "--jq", ".base.sha"]);
+    const baseRes = ghRead(ghSpawn, ["api", `repos/:owner/:repo/pulls/${prNumber}`, "--jq", ".base.sha"]);
     const reviewBaseSha = baseRes.stdout.trim();
     if (baseRes.exitCode !== 0 || !reviewBaseSha || reviewBaseSha === "null") {
       throw new Error(`Unable to resolve PR base commit for review: ${resultMessage(baseRes)}`);
@@ -2240,7 +2243,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       // Probe before the LLM call: a merge/close between iterations exits immediately rather than burning a full reviewer turn.
       assertPrWritable(ghSpawn, prNumber);
 
-      const diffRes = ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(reviewBaseSha)}...${reviewSha}`]);
+      const diffRes = ghRead(ghSpawn, ["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(reviewBaseSha)}...${reviewSha}`]);
       if (diffRes.exitCode !== 0) throw new Error(`gh compare diff failed: ${resultMessage(diffRes)}`);
 
       const previousFindings = formatReviewHistory(reviewHistory.map(finding => ({
@@ -2587,12 +2590,9 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         break;
       }
 
-      let headMoved = false;
-      if (internalApprovable && !externalReviewPending) {
-        let approvalHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
-        if (approvalHeadSha === null) approvalHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
-        headMoved = approvalHeadSha !== reviewSha;
-      }
+      // A push can also cancel the external check of this commit, so a check without a verdict asks for the head too.
+      const headMoved = cleanInternalNoGatingFindings && !findingsUnavailable && !externalReviewVerdictBlocks
+        && !externalReviewPending && resolvePrHeadSha(ghSpawn, prNumber) !== reviewSha;
       if ((cleanInternalNoGatingFindings && externalReviewPending) || headMoved) {
         terminationReason = headMoved && reviewProcess.fixer !== "repository" ? "head_moved" : "external_review_pending";
         reviewedHeadSha = headMoved && reviewProcess.fixer !== "repository" ? undefined : reviewSha;
