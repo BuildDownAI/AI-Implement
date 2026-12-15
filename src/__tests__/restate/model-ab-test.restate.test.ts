@@ -1,25 +1,49 @@
 import { STAGE_NAMES, type StageName } from "../../agent-config.js";
 import { randomUUID } from "node:crypto";
+import * as restate from "@restatedev/restate-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { assignModelAbTestRow, modelAbTest, type ModelAbTestRow } from "../../restate/model-ab-test.js";
+import { orchestratorTools } from "../../restate/tools.js";
 import { getDb } from "../../dedup.js";
-import { initMappingsTable } from "../../config.js";
+import { initMappingsTable, upsertMapping } from "../../config.js";
 import { initKeyBindingsTable } from "../../key-bindings.js";
 import * as profiles from "../../agent-config-store.js";
 import { acquire, releaseByDispatchId } from "../../dispatch-admission.js";
 import { prepareManagedDispatch } from "../../managed-dispatch-auth.js";
 import { getModelAuthRuntime, __resetModelAuthRuntimeForTests } from "../../model-auth-runtime.js";
-import { VARIANTS, callObject, setObjectStates, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+import { makeMapping } from "../helpers/builders.js";
+import { VARIANTS, callObject, callService, setObjectStates, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+
+// `setEvery` is ingressPrivate: this forwarder plays the tools service's part for object-level checks.
+const modelAbTestPrivateCaller = restate.service({
+  name: "ModelAbTestPrivateCaller",
+  handlers: {
+    setEvery: async (ctx: restate.Context, body: { project: string; value: unknown }): Promise<unknown> => ctx.genericCall({
+      service: "ModelAbTest", method: "setEvery", key: body.project, parameter: body.value,
+      inputSerde: restate.serde.json, outputSerde: restate.serde.json,
+    }),
+  },
+});
+
+interface ToolResult { content: Array<{ type: string; text: string }>; isError?: boolean }
+const USER = { kind: "human", email: "user@example.com", role: "user" };
+const ADMIN = { ...USER, role: "admin" };
 
 describe("ModelAbTest project assignments", () => {
   let environments: Map<string, RestateEnvironment>;
-  beforeAll(async () => { environments = await startVariants([modelAbTest]); }, 60_000);
+  beforeAll(async () => {
+    initMappingsTable();
+    environments = await startVariants([modelAbTest, orchestratorTools, modelAbTestPrivateCaller]);
+  }, 60_000);
   afterAll(async () => { await stopAll(environments); });
 
   for (const [variant] of VARIANTS) describe(variant, () => {
     const env = () => environments.get(variant)!;
     const assign = (project: string, issueId: string, stage: StageName, stagesUnderTest: StageName[] = [stage]) =>
       callObject<ModelAbTestRow>(env().baseUrl(), "ModelAbTest", project, "assign", { issueId, stage, stagesUnderTest });
+    const invoke = (name: string, caller: typeof USER, args: unknown) =>
+      callService<ToolResult>(env().baseUrl(), "orchestratorTools", name, { caller, args });
+    const map = (teamKey: string) => upsertMapping(teamKey, makeMapping());
 
     it("alternates ten sequential issues in strict turn", async () => {
       const project = randomUUID();
@@ -129,6 +153,112 @@ describe("ModelAbTest project assignments", () => {
       expect(await assignModelAbTestRow(project, "two", "implementation", ["implementation"], deps)).toBe("second");
       expect(requests).toHaveLength(2);
       expect(requests.every(url => url.startsWith(`${deps.baseUrl}/ModelAbTest/`))).toBe(true);
+    });
+
+    it("saves every 3 mid-sequence, keeps assigned rows, and gives the next three issues one second each", async () => {
+      const project = randomUUID();
+      map(project);
+      const active: StageName[] = ["implementation", "planning", "review"];
+      const assignAll = async (issueId: string) => {
+        const rows: ModelAbTestRow[] = [];
+        for (const stage of active) rows.push(await assign(project, issueId, stage, active));
+        return rows;
+      };
+      expect(await assignAll("i0")).toEqual(["first", "first", "first"]);
+      expect(await assignAll("i1")).toEqual(["second", "first", "first"]);
+
+      const saved = await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 3 });
+      expect(saved.isError).not.toBe(true);
+      expect(JSON.parse(saved.content[0].text)).toEqual({ teamKey: project, every: 3 });
+
+      // Issues that already have rows keep them after the save.
+      expect(await assignAll("i0")).toEqual(["first", "first", "first"]);
+      expect(await assignAll("i1")).toEqual(["second", "first", "first"]);
+
+      // The next three new issues take mixes 2, 3 and 4: each issue has one second, and
+      // each stage has one second across the three. The turn advances once per issue.
+      const next: ModelAbTestRow[][] = [];
+      for (const issueId of ["n0", "n1", "n2"]) next.push(await assignAll(issueId));
+      expect(next).toEqual([
+        ["second", "first", "first"],
+        ["first", "first", "second"],
+        ["first", "second", "first"],
+      ]);
+      for (const rows of next) expect(rows.filter(row => row === "second")).toHaveLength(1);
+      for (const index of [0, 1, 2]) {
+        expect(next.map(rows => rows[index]).filter(row => row === "second")).toHaveLength(1);
+      }
+      // Repeat calls stay on their stored rows.
+      expect(await assignAll("n1")).toEqual(["first", "first", "second"]);
+      expect(await assignAll("n2")).toEqual(["first", "second", "first"]);
+    });
+
+    it("ignores every for a frozen mix and a legacy row", async () => {
+      const project = randomUUID();
+      map(project);
+      await setObjectStates(env().adminAPIBaseUrl(), "ModelAbTest", project, {
+        "mix:existing": 6, turn: 7, "issue:legacy": "second",
+      });
+      const saved = await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 10 });
+      expect(JSON.parse(saved.content[0].text)).toEqual({ teamKey: project, every: 10 });
+      expect(await assign(project, "existing", "implementation", ["implementation", "planning"])).toBe("first");
+      expect(await assign(project, "existing", "planning", ["planning"])).toBe("second");
+      expect(await assign(project, "existing", "review", ["planning", "review"])).toBe("second");
+      expect(await assign(project, "legacy", "planning", ["planning"])).toBe("second");
+      // A later new issue takes turn 7 under the new rule: 7 % 10 is not 9, so first.
+      expect(await assign(project, "next", "planning", ["planning"])).toBe("first");
+    });
+
+    it("reads and saves the share through the tools and refuses invalid or unknown calls", async () => {
+      const teamKey = `share-${randomUUID()}`;
+      map(teamKey);
+      const share = async () => JSON.parse((await invoke("get_ab_test_share", USER, { teamKey })).content[0].text);
+      const getEvery = () => callObject<number>(env().baseUrl(), "ModelAbTest", teamKey, "getEvery", undefined);
+      expect(await share()).toEqual({ teamKey, every: 2 });
+      expect(await getEvery()).toBe(2);
+
+      const saved = await invoke("set_ab_test_share", ADMIN, { teamKey, every: 4 });
+      expect(saved.isError).not.toBe(true);
+      expect(JSON.parse(saved.content[0].text)).toEqual({ teamKey, every: 4 });
+      expect(await share()).toEqual({ teamKey, every: 4 });
+      expect(await getEvery()).toBe(4);
+
+      for (const every of [1, 11, 2.5]) {
+        await expect(invoke("set_ab_test_share", ADMIN, { teamKey, every })).rejects.toThrow(/400/);
+        expect(await share()).toEqual({ teamKey, every: 4 });
+      }
+
+      const unknown = `unknown-${randomUUID()}`;
+      expect(await invoke("get_ab_test_share", USER, { teamKey: unknown }))
+        .toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+      expect(await invoke("set_ab_test_share", ADMIN, { teamKey: unknown, every: 3 }))
+        .toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+
+      const refused = await invoke("set_ab_test_share", USER, { teamKey, every: 3 });
+      expect(refused.isError).toBe(true);
+      expect(await share()).toEqual({ teamKey, every: 4 });
+    });
+
+    it("refuses invalid values in the object and blocks direct ingress to setEvery", async () => {
+      const project = randomUUID();
+      const getEvery = () => callObject<number>(env().baseUrl(), "ModelAbTest", project, "getEvery", undefined);
+      const setEvery = (value: unknown) =>
+        callService<number>(env().baseUrl(), "ModelAbTestPrivateCaller", "setEvery", { project, value });
+
+      const direct = await fetch(`${env().baseUrl()}/ModelAbTest/${project}/setEvery`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(3),
+      });
+      expect(direct.status).toBe(400);
+      expect(await getEvery()).toBe(2);
+
+      expect(await setEvery(5)).toBe(5);
+      expect(await callObject<number>(env().baseUrl(), "ModelAbTest", project, "getEvery", undefined)).toBe(5);
+      for (const value of [1, 11, 2.5, "3"]) {
+        await expect(setEvery(value)).rejects.toThrow(/400/);
+        expect(await getEvery()).toBe(5);
+      }
     });
   });
 });

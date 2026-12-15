@@ -25,6 +25,27 @@ describe("abTestRowFor", () => {
   it.each(STAGE_NAMES)("treats mix zero as first for %s", stage => {
     expect(abTestRowFor({ mix: 0 }, stage, [stage])).toBe("first");
   });
+
+  it("gives the documented rows for every 3 and every 10 across implementation, planning and review", () => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    const bits = (every: number, mixes: number[]) => mixes.map(mix =>
+      active.map(stage => abTestRowFor({ mix }, stage, active, every) === "second" ? "1" : "0").join(""));
+    expect(bits(3, [0, 1, 2])).toEqual(["001", "010", "100"]);
+    expect(bits(10, Array.from({ length: 10 }, (_, mix) => mix)))
+      .toEqual(["000", "000", "000", "000", "000", "000", "000", "001", "010", "100"]);
+  });
+
+  it.each([3, 4, 5, 6, 7, 8, 9, 10])("gives each stage exactly one second in every %i consecutive issues", every => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    for (const stage of active) {
+      for (let start = 0; start <= every * 2; start++) {
+        const seconds = Array.from({ length: every }, (_, offset) =>
+          abTestRowFor({ mix: start + offset }, stage, active, every))
+          .filter(row => row === "second");
+        expect(seconds, `${stage} from mix ${start} with every ${every}`).toHaveLength(1);
+      }
+    }
+  });
 });
 
 describe("resolveAbTestAssignment", () => {
@@ -91,5 +112,16 @@ describe("resolveAbTestAssignment", () => {
   it("returns a legacy issue's row for every stage without allocating a mix", () => {
     expect(resolveAbTestAssignment({ legacy: "second" }, 0, "planning", ["planning"]))
       .toEqual({ row: "second", allocate: false });
+  });
+
+  it("uses the stored every for a new issue and for a stage enabled later", () => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    const first = resolveAbTestAssignment({}, 0, "implementation", active, 3);
+    expect(first).toMatchObject({ mix: 0, allocate: true });
+    expect(first.rows).toEqual({ implementation: "first", planning: "first", review: "second" });
+
+    const later = resolveAbTestAssignment(
+      { mix: 0, rows: { implementation: "first", planning: "first" } }, 0, "review", active, 3);
+    expect(later).toMatchObject({ row: "second", allocate: false });
   });
 });
