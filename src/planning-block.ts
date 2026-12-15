@@ -44,7 +44,9 @@ export function parsePlanningBlock(
       try {
         const queries: unknown = JSON.parse(queriesLine[1]);
         if (Array.isArray(queries) && queries.every((query) => typeof query === "string")) {
-          kgQueries = queries.filter((query) => query.trim() !== "").slice(0, 3);
+          kgQueries = queries
+            .filter((query) => query.trim() !== "" && query.length <= 100)
+            .slice(0, 3);
         }
       } catch {
         // Optional metadata must not disable the files guard for older or bad plans.

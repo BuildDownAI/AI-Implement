@@ -19,6 +19,46 @@ v: 1
 -->`)).toEqual({ v: 1, files: ["src/a.ts"], risk: "high", kgQueries: ["alpha beta", "gamma delta", "epsilon zeta"] });
   });
 
+  it("keeps a query of exactly 100 characters and drops one of 101 before files and risk are kept", () => {
+    const atLimit = "a".repeat(100);
+    expect(parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: ["src/a.ts"]
+risk: low
+kgQueries: ${JSON.stringify([atLimit])}
+-->`)).toEqual({ v: 1, files: ["src/a.ts"], risk: "low", kgQueries: [atLimit] });
+
+    expect(parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: ["src/a.ts"]
+risk: low
+kgQueries: ${JSON.stringify(["a".repeat(101)])}
+-->`)).toEqual({ v: 1, files: ["src/a.ts"], risk: "low", kgQueries: [] });
+  });
+
+  it("drops a query over 100 characters before keeping the first three", () => {
+    expect(parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: ["src/a.ts"]
+risk: low
+kgQueries: ${JSON.stringify(["b".repeat(101), "alpha beta", "gamma delta", "epsilon zeta"])}
+-->`)).toEqual({
+      v: 1,
+      files: ["src/a.ts"],
+      risk: "low",
+      kgQueries: ["alpha beta", "gamma delta", "epsilon zeta"],
+    });
+  });
+
+  it("returns an empty query list when every query is longer than 100 characters", () => {
+    expect(parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: ["src/a.ts"]
+risk: low
+kgQueries: ${JSON.stringify(["c".repeat(101), "d".repeat(150)])}
+-->`)).toEqual({ v: 1, files: ["src/a.ts"], risk: "low", kgQueries: [] });
+  });
+
   it.each(['["alpha beta"]', '[]'])("accepts string lists %s", (value) => {
     expect(parsePlanningBlock(`<!-- ai-implement-planning
 v: 1
