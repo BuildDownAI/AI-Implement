@@ -93,12 +93,15 @@ export const PLANNING_OUTPUT_RULE =
 export const PLANNING_READING_RULE =
   "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.\n\n**Reading the issue (runner instruction):** The issue text can be wrong or incomplete. Find the code and docs that use what the issue changes, and the other paths that reach the same result. When the goal of the issue needs a case that the text leaves out, add the case to the Acceptance Bar as a claim and name the goal that it serves. Such a case is in scope, also when no acceptance criterion names it. When the issue is wrong about how the code works now, or a step in it does not reach the goal, record that and the code location in the risks, and add the claim that the goal needs to the Acceptance Bar. Do not widen the goal of the issue, and do not add work that a sibling issue or a dependency covers.";
 
+export const PLANNING_KG_QUERIES_RULE =
+  "**Knowledge graph queries (runner instruction):** After inspecting the code, settings, docs and risks relevant to the plan, add one line to the ai-implement-planning machine block: `kgQueries: [\"…\", \"…\"]`. Use a JSON list of 2 or 3 short queries, each 2 to 4 words, about what the plan found. The implementation run searches the project knowledge graph for past lessons with these queries.";
+
 /**
- * The one place both planning entry points add the fixed reading rule, after prompt selection. Applying it here keeps
+ * The one place both planning entry points add the fixed reading and knowledge-graph rules, after prompt selection. Applying it here keeps
  * the rule after the output rule and before the reference-repository and past-lessons sections appended later.
  */
 function withPlanningReadingRule(prompt: string): string {
-  return `${prompt}\n\n${PLANNING_READING_RULE}`;
+  return `${prompt}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`;
 }
 
 export interface RunPlanningOptions {

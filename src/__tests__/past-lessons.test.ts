@@ -5,6 +5,7 @@ import {
   pastLessonsSearchArgs,
   renderPastLessons,
 } from "../pipeline/past-lessons.js";
+import { parsePlanningBlock } from "../planning-block.js";
 import type { RunnerCallTool, RunnerToolAnswer } from "../run-autonomous.js";
 
 const ISSUE = { issueIdentifier: "AII-2241", issueTitle: "Fetch past lessons", files: [] };
@@ -72,6 +73,23 @@ function block(entries: string[]): string {
 }
 
 describe("pastLessonsQueries", () => {
+  it.each([undefined, []])("keeps title fallback for planner queries %j", (plannerQueries) => {
+    expect(pastLessonsQueries({ title: "Fix alpha beta", files: ["src/one.ts"], plannerQueries }))
+      .toEqual(["alpha beta", "one"]);
+  });
+
+  it("replaces title queries and keeps file queries in order", () => {
+    expect(pastLessonsQueries({ title: "Fix ignored title", files: ["src/one.ts", "src/two.ts"],
+      plannerQueries: ["gamma delta", "alpha beta"] }))
+      .toEqual(["gamma delta", "alpha beta", "one", "two"]);
+  });
+
+  it("leaves room for only one file query with three planner queries", () => {
+    expect(pastLessonsQueries({ title: "Fix ignored title", files: ["src/one.ts", "src/two.ts"],
+      plannerQueries: ["gamma delta", "alpha beta", "epsilon zeta"] }))
+      .toEqual(["gamma delta", "alpha beta", "epsilon zeta", "one"]);
+  });
+
   it("builds the issue's example queries in order", () => {
     expect(pastLessonsQueries({
       title: "Remove the global review turn limit; the model settings hold it",
@@ -137,6 +155,25 @@ describe("pastLessonsQueries", () => {
 });
 
 describe("fetchPastLessons", () => {
+  it("searches parser-derived planner queries before files with limit 8", async () => {
+    const plan = parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: ["src/one.ts", "src/two.ts"]
+kgQueries: ["gamma delta", "alpha beta", "epsilon zeta"]
+-->`)!;
+    const callTool = callMock(answerFor([row()]));
+    const result = await fetchPastLessons(callTool, {
+      ...ISSUE, files: plan.files, plannerQueries: plan.kgQueries,
+    });
+    expect(callTool.mock.calls).toEqual([
+      ["kg_hybrid_search", { query: "gamma delta", limit: 8 }],
+      ["kg_hybrid_search", { query: "alpha beta", limit: 8 }],
+      ["kg_hybrid_search", { query: "epsilon zeta", limit: 8 }],
+      ["kg_hybrid_search", { query: "one", limit: 8 }],
+    ]);
+    expect(result).toBe(block([entry(row())]));
+  });
+
   it("exports the unchanged planning search arguments", () => {
     expect(pastLessonsSearchArgs(ISSUE.issueTitle)).toEqual({ query: "build-down learnings Fetch past lessons", limit: 30 });
   });

@@ -10,6 +10,43 @@ const VALID_BLOCK = [
 ].join("\n");
 
 describe("parsePlanningBlock", () => {
+  it("parses optional queries in any field order, drops empties before capping at three", () => {
+    expect(parsePlanningBlock(`<!-- ai-implement-planning
+  kgQueries: ["", "alpha beta", "   ", "gamma delta", "epsilon zeta", "ignored query"]
+risk: high
+files: ["src/a.ts"]
+v: 1
+-->`)).toEqual({ v: 1, files: ["src/a.ts"], risk: "high", kgQueries: ["alpha beta", "gamma delta", "epsilon zeta"] });
+  });
+
+  it.each(['["alpha beta"]', '[]'])("accepts string lists %s", (value) => {
+    expect(parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: []
+kgQueries: ${value}
+-->`)?.kgQueries).toEqual(JSON.parse(value));
+  });
+
+  it.each(["", "[bad]", "null", "{}", '"query"', '["valid query", 2]'])(
+    "ignores bad optional metadata %s without losing files or risk", (value) => {
+      expect(parsePlanningBlock(`<!-- ai-implement-planning
+v: 1
+files: ["src/a.ts"]
+risk: low
+kgQueries: ${value}
+-->`)).toEqual({ v: 1, files: ["src/a.ts"], risk: "low" });
+    },
+  );
+
+  it.each(['v: 2\nfiles: []', 'v: 1\nfiles: [2]', 'v: 1'])(
+    "still rejects invalid required fields with valid queries: %s", (fields) => {
+      expect(parsePlanningBlock(`<!-- ai-implement-planning
+${fields}
+kgQueries: ["alpha beta", "gamma delta"]
+-->`)).toBeNull();
+    },
+  );
+
   it("parses a valid block", () => {
     const result = parsePlanningBlock(VALID_BLOCK);
     expect(result).toEqual({ v: 1, files: ["src/a.ts", "src/b.ts"], risk: "low" });

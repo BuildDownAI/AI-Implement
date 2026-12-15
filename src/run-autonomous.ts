@@ -1402,6 +1402,7 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
         issueIdentifier,
         issueTitle,
         files: parsePlanningBlock(planningContext)?.files ?? [],
+        plannerQueries: parsePlanningBlock(planningContext)?.kgQueries,
       })
     : undefined;
 

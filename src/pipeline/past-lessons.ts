@@ -72,15 +72,15 @@ function fileQueryName(path: string): string | undefined {
 }
 
 /**
- * Short knowledge-graph queries built without a model call: up to two from the
+ * Short knowledge-graph queries: planner queries replace up to two from the
  * title (the leading verb dropped from the first part) and up to two from the
  * planned file names. Never carries the old `build-down learnings` prefix,
  * which pulled every query toward general lessons.
  */
-export function pastLessonsQueries({ title, files }: { title: string; files: string[] }): string[] {
-  const queries: string[] = [];
+export function pastLessonsQueries({ title, files, plannerQueries }: { title: string; files: string[]; plannerQueries?: string[] }): string[] {
+  const queries: string[] = plannerQueries?.length ? plannerQueries.slice(0, 4) : [];
 
-  const parts = title.split(/[;:,]/).slice(0, MAX_TITLE_QUERIES);
+  const parts = (plannerQueries?.length ? "" : title).split(/[;:,]/).slice(0, MAX_TITLE_QUERIES);
   parts.forEach((part, index) => {
     const words = part.trim().split(/\s+/).filter((word) => word !== "");
     // Issue titles start with a verb; the first part is more useful without it.
@@ -102,7 +102,7 @@ export function pastLessonsQueries({ title, files }: { title: string; files: str
     if (seen.size >= MAX_FILE_QUERIES) break;
   }
 
-  return queries;
+  return queries.slice(0, 4);
 }
 
 /**
@@ -113,9 +113,9 @@ export function pastLessonsQueries({ title, files }: { title: string; files: str
  */
 export async function fetchPastLessons(
   callTool: RunnerCallTool,
-  issue: { issueIdentifier: string; issueTitle: string; files: string[] },
+  issue: { issueIdentifier: string; issueTitle: string; files: string[]; plannerQueries?: string[] },
 ): Promise<string | undefined> {
-  const queries = pastLessonsQueries({ title: issue.issueTitle, files: issue.files });
+  const queries = pastLessonsQueries({ title: issue.issueTitle, files: issue.files, plannerQueries: issue.plannerQueries });
   if (queries.length === 0) return undefined;
 
   const answers: unknown[] = [];
