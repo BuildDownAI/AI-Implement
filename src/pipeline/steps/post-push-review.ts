@@ -103,6 +103,7 @@ type PostPushReviewTerminationReason =
   | "reviewer_turns_exhausted"
   | "provider_unavailable"
   | "invalid_review"
+  | "head_moved"
   | "external_review_pending"
   | "fix_failed"
   | "no_changes"
@@ -987,6 +988,7 @@ async function waitForExternalReviewCompletion(
     configuredCheckNames: string[] | undefined;
     process?: ReviewProcessDefinition;
     extraAuthors?: readonly string[];
+    headSha?: string;
   },
 ): Promise<{ state: ExternalReviewState; headSha: string; reviewVerdict?: ReviewVerdictResult; issueComments?: SpawnResult; reviewWindow?: { startedAt: string; completedAt: string } }> {
   const probeOpts = {
@@ -1000,7 +1002,7 @@ async function waitForExternalReviewCompletion(
   // gh call earlier, and it is the likelier one: the installation token can expire during the
   // multi-minute review pass that precedes this, and token expiry, secondary rate limiting and
   // 5xx all hit GET /pulls/{n} first.
-  let headSha = "";
+  let headSha = opts.headSha ?? "";
   let elapsed = 0;
   // "no-real-verdict" is final for the runs seen in ONE probe, not for the SHA: check runs are
   // created asynchronously, which is the race this loop exists to tolerate. Returning on the
@@ -1962,13 +1964,6 @@ async function runSelectedInternalReviewers(params: {
       continue;
     }
 
-    if (verdict.findings.length === 0 && verdict.approved === false) {
-      const feedback = `Reviewer ${label} returned approved=false without findings[].`;
-      if (reviewerGates(selection, provenance) && !firstTerminationReason) firstTerminationReason = "invalid_review";
-      await reportIncompleteFailure(feedback, reviewResult.telemetry, {}, reviewStartedAt, reviewEndedAt);
-      continue;
-    }
-
     // A failed check with no finding is the same contract break as approved=false without
     // findings[]: the reviewer says something is still open but left it out of the gating
     // channel. Turn each failed check into a blocking finding so the normal gate and fix pass
@@ -1984,6 +1979,13 @@ async function runSelectedInternalReviewers(params: {
           findings: failedChecks.map((check) => ({ severity: "blocking" as const, body: `${check.check}: ${check.evidence}` })),
         };
       }
+    }
+
+    if (verdict.findings.length === 0 && verdict.approved === false) {
+      const feedback = `Reviewer ${label} returned approved=false without findings[].`;
+      if (reviewerGates(selection, provenance) && !firstTerminationReason) firstTerminationReason = "invalid_review";
+      await reportIncompleteFailure(feedback, reviewResult.telemetry, {}, reviewStartedAt, reviewEndedAt);
+      continue;
     }
 
     const reviewerFindings = verdict.findings.map((finding) => reviewerFindingToLedgerFinding(reviewerId, finding, provenance));
@@ -2250,10 +2252,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
     }
     const selectedInternalReviewers = selectedReviewerResolution.reviewers;
 
-    // The commit a fix pass pushed, carried across iterations so the next review reads only
-    // that head. GitHub can still serve the previous diff for a moment after a push, so a
-    // review taken then can miss the fix (or report it as absent). Null until a fix pass
-    // pushes; a failed or empty `rev-parse HEAD` also leaves it null and the check off.
+    // Subsequent passes review the exact commit successfully pushed by the fix pass.
     let lastPushedFixSha: string | null = null;
 
     while (iteration < maxIterations && !approved) {
@@ -2261,29 +2260,11 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       // Probe before the LLM call: a merge/close between iterations exits immediately rather than burning a full reviewer turn.
       assertPrWritable(ghSpawn, prNumber);
 
-      let publicationHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
-      // A pass after a fix pass reviews the pushed head or nothing. A fixed count of three
-      // reads (not retryPolicy.stageRetries, which may be 0) rides out GitHub's short lag
-      // without making every later pass incomplete.
-      let reviewHeadMismatchFeedback: string | null = null;
-      if (lastPushedFixSha !== null && publicationHeadSha !== lastPushedFixSha) {
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          await sleep(computeBackoffMs(attempt, retryPolicy));
-          const rereadHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
-          if (rereadHeadSha !== null) publicationHeadSha = rereadHeadSha;
-          if (publicationHeadSha === lastPushedFixSha) break;
-        }
-        if (publicationHeadSha !== lastPushedFixSha) {
-          reviewHeadMismatchFeedback = `The pull request head is ${publicationHeadSha}, not the pushed commit ${lastPushedFixSha}; the review did not read the pushed change.`;
-        }
-      }
-      // On a mismatch the diff is never read: reviewing the old diff is the failure this
-      // check prevents. The empty result keeps the later inline-comment builder safe.
-      let diffRes: SpawnResult = { stdout: "", exitCode: 0 };
-      if (reviewHeadMismatchFeedback === null) {
-        diffRes = ghSpawn(["pr", "diff", prNumber]);
-        if (diffRes.exitCode !== 0) throw new Error(`gh pr diff failed: ${resultMessage(diffRes)}`);
-      }
+      const publicationHeadSha = lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber);
+      const diffRes = lastPushedFixSha !== null
+        ? ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(context.data.branch ?? "")}...${lastPushedFixSha}`])
+        : ghSpawn(["pr", "diff", prNumber]);
+      if (diffRes.exitCode !== 0) throw new Error(`gh ${lastPushedFixSha !== null ? "compare diff" : "pr diff"} failed: ${resultMessage(diffRes)}`);
 
       const previousFindings = formatReviewHistory(reviewHistory.map(finding => ({
         ...finding,
@@ -2300,32 +2281,20 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         ...configuredReviewerSelection,
         ...advisoryConfigReviewers.map((reviewer) => reviewer.selection),
       ];
-      // The head never matched the pushed commit, so no reviewer ran. Reuse the existing
-      // incomplete-review path so the pass reports, posts, and breaks exactly as any other
-      // unfinished review does rather than growing a second terminal branch.
-      const selectedReviewerResult: SelectedReviewerPassResult = reviewHeadMismatchFeedback !== null
-        ? {
-            approved: false,
-            findings: [],
-            feedback: reviewHeadMismatchFeedback,
-            costUsd: null,
-            terminationReason: "review_failed",
-            incompleteReviews: [{ reviewerId: "pr-head", label: "PR head", gates: true, feedback: reviewHeadMismatchFeedback }],
-          }
-        : await runSelectedInternalReviewers({
-            context,
-            reporter,
-            reviewers: activeInternalReviewers,
-            retryPolicy,
-            prNumber,
-            iteration,
-            diff: diffRes.stdout,
-            previousFindings,
-            humanComments,
-            model,
-            sleep,
-            referenceRepoResults: inputs.referenceRepoResults,
-          });
+      const selectedReviewerResult = await runSelectedInternalReviewers({
+        context,
+        reporter,
+        reviewers: activeInternalReviewers,
+        retryPolicy,
+        prNumber,
+        iteration,
+        diff: diffRes.stdout,
+        previousFindings,
+        humanComments,
+        model,
+        sleep,
+        referenceRepoResults: inputs.referenceRepoResults,
+      });
       costUsd = addExtraCost(costUsd, selectedReviewerResult.costUsd);
       if (selectedReviewerResult.failure) reviewerFailure = selectedReviewerResult.failure;
       if (selectedReviewerResult.priorLlmFailure) priorLlmFailure = true;
@@ -2357,7 +2326,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
 
       // The external review (e.g. Claude Code Review) runs concurrently and finishes
       // around the same time as the internal LLM review above. Wait for its check run
-      // on the PR's current head SHA to reach a terminal state, then read its findings,
+      // on the pushed fix commit (or the PR's current head on the first pass) to finish, then read its findings,
       // so merge readiness is decided against the real external verdict rather than the
       // empty snapshot that exists when both reviews start.
       // Filesystem test projects have no implicit external review provider. Explicit
@@ -2374,10 +2343,11 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
             configuredCheckNames: inputs.reviewCheckNames,
             process: reviewProcess,
             extraAuthors: trustedReviewAuthors,
+            headSha: lastPushedFixSha ?? undefined,
           })
         : {
             state: "skipped" as ExternalReviewState,
-            headSha: filesystemWithoutExternalReviewer ? (resolvePrHeadSha(ghSpawn, prNumber) ?? "") : "",
+            headSha: filesystemWithoutExternalReviewer ? (lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber) ?? "") : "",
           };
       const externalReviewState = externalReviewResult.state;
       // A permission error is stable for the run — the App's grant does not change mid-wait —
@@ -2641,10 +2611,18 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         break;
       }
 
-      if (cleanInternalNoGatingFindings && externalReviewPending) {
-        terminationReason = "external_review_pending";
-        reviewedHeadSha = externalReviewResult.headSha || undefined;
-        feedback = EXTERNAL_REVIEW_PENDING_NEXT_STEP;
+      let headMoved = false;
+      if (lastPushedFixSha !== null && internalApprovable && !externalReviewPending) {
+        let approvalHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
+        if (approvalHeadSha === null) approvalHeadSha = resolvePrHeadSha(ghSpawn, prNumber);
+        headMoved = approvalHeadSha !== lastPushedFixSha;
+      }
+      if ((cleanInternalNoGatingFindings && externalReviewPending) || headMoved) {
+        terminationReason = headMoved ? "head_moved" : "external_review_pending";
+        reviewedHeadSha = headMoved ? undefined : externalReviewResult.headSha || undefined;
+        feedback = headMoved
+          ? `AI-Implement could not confirm that ${lastPushedFixSha}, the commit that the review read, is the newest commit on the pull request.`
+          : EXTERNAL_REVIEW_PENDING_NEXT_STEP;
         await reporter.report({
           id: `post-push-review.${iteration}`,
           type: "custom",
@@ -2656,16 +2634,16 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
           outputs: { approved: false, feedback, issues: [], blockingIssues: [], telemetry: reviewResult.telemetry, ...(reviewedHeadSha ? { reviewedHeadSha } : {}) },
           logs_url: null,
         });
-        const marker = `<!-- ai-implement post-push iter=${iteration} external-pending -->`;
+        const marker = `<!-- ai-implement post-push iter=${iteration} ${headMoved ? "head-moved" : "external-pending"} -->`;
         const reviewUrl = await publishReview(
           ghSpawn,
           prNumber,
-          `${AI_IMPLEMENT_NATIVE_REVIEW_MARKER}\nAI-Implement second review: the AI-Implement reviewers found no problems, but the external review check did not finish in the time limit. Manual review required.${internalReviewSummaryBlock(verdict.feedback)}`,
+          `${AI_IMPLEMENT_NATIVE_REVIEW_MARKER}\n${headMoved ? feedback : "AI-Implement second review: the AI-Implement reviewers found no problems, but the external review check did not finish in the time limit. Manual review required."}${internalReviewSummaryBlock(verdict.feedback)}`,
         );
         postPrComment(
           ghSpawn,
           prNumber,
-          `${marker}\n⚠️ The AI-Implement reviewers found no problems. But the external review check did not finish in the time limit. AI-Implement did not approve the change.${internalReviewSummaryBlock(reviewReportForComment(reviewUrl, verdict.feedback))}${rejectedCommentBlock()}\n\n**Merge readiness:** Manual review required; the external review check did not finish.`,
+          `${marker}\n⚠️ ${headMoved ? feedback : "The AI-Implement reviewers found no problems. But the external review check did not finish in the time limit. AI-Implement did not approve the change."}${internalReviewSummaryBlock(reviewReportForComment(reviewUrl, verdict.feedback))}${rejectedCommentBlock()}\n\n**Merge readiness:** Manual review required; ${headMoved ? "AI-Implement could not confirm that the review read the newest commit." : "the external review check did not finish."}`,
           marker,
         );
         break;
@@ -3057,6 +3035,11 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
 
       const commit = gitSpawn(["commit", "-m", `fix: address review feedback (iter ${iteration})`]);
       if (commit.exitCode !== 0) throw new Error(`git commit failed: ${resultMessage(commit)}`);
+      const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
+      if (revParseHead.exitCode !== 0 || !revParseHead.stdout.trim()) {
+        throw new Error(`git rev-parse HEAD failed: ${resultMessage(revParseHead)}`);
+      }
+      const pushedFixSha = revParseHead.stdout.trim();
 
       const revParse = gitSpawn(["rev-parse", "--short", "HEAD"]);
       const commitLabel = revParse.exitCode === 0 && revParse.stdout.trim()
@@ -3116,21 +3099,9 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
         throw originalFailure;
       }
 
-      const revParseHead = gitSpawn(["rev-parse", "HEAD"]);
-      const pushedFixSha = revParseHead.exitCode === 0 && revParseHead.stdout.trim()
-        ? revParseHead.stdout.trim()
-        : null;
-      if (pushedFixSha) {
-        appendPushedCommit(pushedFixSha);
-        if (hasPushedShaLease) leaseSha = pushedFixSha;
-      }
-      // Carry the pushed head into the next iteration. Assign even when null (a failed or
-      // empty `rev-parse HEAD`): retaining an earlier SHA would gate a later pass on a head
-      // this push did not produce.
+      appendPushedCommit(pushedFixSha);
+      if (hasPushedShaLease) leaseSha = pushedFixSha;
       lastPushedFixSha = pushedFixSha;
-      // Preserve the cycle summary's existing lease fallback, but only account for a
-      // freshly resolved HEAD above: a cached lease may refer to the previous push.
-      const fixCycleOutputCommit = hasPushedShaLease ? (leaseSha ?? null) : pushedFixSha;
 
       // Only asked the fix agent for dispositions when it saw gating external findings — no
       // file is expected otherwise. Runs only once the push above has succeeded (AII-751): a
@@ -3150,7 +3121,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
         stage: "post-push-review-fix",
         cycle: iteration,
         inputCommit: fixCycleInputCommit,
-        outputCommit: fixCycleOutputCommit,
+        outputCommit: pushedFixSha,
         outputCommitStatus: "committed",
         dispositions: toCycleDispositions(pushedDispositions),
         tests: inferTestResults([...toolTraceLines(fixResult.telemetry), ...(fixSummary?.testing ?? [])], undefined, fixResult.telemetry?.executedCommands),
