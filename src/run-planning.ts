@@ -85,12 +85,13 @@ export const PLANNING_OUTPUT_RULE =
   "**Plan output (runner instruction):** Write the plan as Markdown files under `ai-output/comments/`, each prefixed with a two-digit sequence number (for example `01-implementation-map.md`). This replaces any other instruction about where to post the plan or whether to create files: do not post to the ticketing system, and do not skip writing the files.";
 
 /**
+ * Rules for reading files and checking the issue text.
  * Appended to every planning prompt — the built-in default and a repository `PLANNING.md` body alike — before any
  * reference-repository or past-lessons text. It names no tool and no harness, so the same rule is correct for a Claude
  * Code planning run and a Codex one; the two A/B rows receive identical text.
  */
 export const PLANNING_READING_RULE =
-  "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.";
+  "**Reading files (runner instruction):** Search first to find the relevant lines. For a file of more than about 400 lines, read only the line range that you need, not the whole file. Read more of the file when the plan needs it. Do not read the same lines again.\n\n**Reading the issue (runner instruction):** The issue text can be wrong or incomplete. Find the code and docs that use what the issue changes, and the other paths that reach the same result. When the goal of the issue needs a case that the text leaves out, add the case to the Acceptance Bar as a claim and name the goal that it serves. Such a case is in scope, also when no acceptance criterion names it. When the issue is wrong about how the code works now, or a step in it does not reach the goal, record that and the code location in the risks, and add the claim that the goal needs to the Acceptance Bar. Do not widen the goal of the issue, and do not add work that a sibling issue or a dependency covers.";
 
 /**
  * The one place both planning entry points add the fixed reading rule, after prompt selection. Applying it here keeps
