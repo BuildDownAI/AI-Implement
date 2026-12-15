@@ -29,11 +29,9 @@ const execFile = promisify(execFileCb);
 export const DATA_ROOT = "/data/kg";
 export const SIDECAR_MCP_URL = "http://127.0.0.1:8765/mcp";
 
-/**
- * Refuse to stage below this much free space on the volume. The volume also
- * holds the SQLite database; a full disk corrupts more than a failed refresh.
- */
-export const MIN_FREE_BYTES = 200 * 1024 * 1024;
+// Re-exported from disk-space.ts so health reads and KG staging share one limit without this
+// module's import cycle reaching the health path. Keep the export for `src/restate/tools.ts`.
+export { MIN_FREE_BYTES } from "./disk-space.js";
 
 /** Canary warm-up budget: the sidecar's first semantic query loads the model. */
 export const CANARY_DEADLINE_MS = 120_000;
