@@ -1060,7 +1060,7 @@ describe("postPushReviewStep", () => {
       return structuredReviewResult({ approved: true, findings: second && mode !== "repeated" ? [] : [finding] });
     });
     // After the fix pass pushes, the PR head is the fix commit (this fixture's `rev-parse HEAD`
-    // output), so the next pass reads the pushed head instead of ending incomplete.
+    // output), so the next pass reads the pushed head instead of ending with head_moved.
     let fixPushed = false;
     const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 } }), {
       prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
@@ -1219,7 +1219,7 @@ describe("postPushReviewStep", () => {
     expect(result.approved).toBe(true);
   });
 
-  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "filesystem", "polling", "gap-fill", "base failure", "base missing"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
+  it.each(["match", "moved", "unreadable", "missing", "retry", "compare failure", "filesystem", "polling", "different run branch", "external pending with moved head", "base failure", "base missing"])("reviews the pushed commit and checks approval: %s", async (outcome) => {
     const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
     const order: string[] = [];
     let fixPushed = false;
@@ -1241,7 +1241,7 @@ describe("postPushReviewStep", () => {
         order.push("head");
         headReads++;
         if (outcome === "unreadable" || (outcome === "retry" && headReads === 1)) return { stdout: "", exitCode: 1 };
-        return { stdout: JSON.stringify({ head: { sha: outcome === "moved" ? PR_HEAD_SHA : outcome === "missing" ? "" : pushedSha } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ head: { sha: ["moved", "external pending with moved head"].includes(outcome) ? PR_HEAD_SHA : outcome === "missing" ? "" : pushedSha } }), exitCode: 0 };
       }
       if (route.startsWith("repos/:owner/:repo/compare/")) {
         order.push("compare");
@@ -1255,6 +1255,9 @@ describe("postPushReviewStep", () => {
       if (route.includes("/check-runs" ) && fixPushed) {
         order.push("checks");
         expect(route).toContain(`/commits/${pushedSha}/check-runs`);
+        if (outcome === "external pending with moved head") {
+          return { stdout: JSON.stringify({ check_runs: [{ name: "claude-review", status: "in_progress", conclusion: null }] }), exitCode: 0 };
+        }
       }
       return { stdout: "", exitCode: 0 };
     });
@@ -1266,9 +1269,10 @@ describe("postPushReviewStep", () => {
       return { stdout: "", exitCode: 0 };
     });
     const report = vi.fn(async () => undefined);
-    const run = runReview(makeCtx(invoke, { branch: outcome === "gap-fill" ? "ai-implement/aii-200-x" : "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
+    const run = runReview(makeCtx(invoke, { branch: outcome === "different run branch" ? "ai-implement/aii-200-x" : "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
       prNumber: "42", workspaceDir, maxIterations: 2,
-      ...(["filesystem", "polling"].includes(outcome) ? {} : { reviewProviders: [] }),
+      ...(["filesystem", "polling", "external pending with moved head"].includes(outcome) ? {} : { reviewProviders: [] }),
+      ...(outcome === "external pending with moved head" ? { reviewWaitTimeoutMs: 0 } : {}),
       reviewers: [{ id: "code-review", gates: true }],
       trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
       ghSpawn, gitSpawn,
@@ -1286,6 +1290,15 @@ describe("postPushReviewStep", () => {
       return;
     }
     const out = await run;
+    if (outcome === "external pending with moved head") {
+      expect(order.slice(0, 3)).toEqual(["compare", "review", "checks"]);
+      expect(out.approved).toBe(false);
+      expect(out.terminationReason).toBe("external_review_pending");
+      expect(out.reviewedHeadSha).toBe(pushedSha);
+      expect(headReads).toBe(0);
+      expect(invoke).toHaveBeenCalledTimes(3);
+      return;
+    }
     if (outcome === "polling") expect(order).toContain("checks");
     expect(order.slice(0, 2)).toEqual(["compare", "review"]);
     const moved = ["moved", "unreadable", "missing"].includes(outcome);
@@ -4286,7 +4299,7 @@ describe("postPushReviewStep", () => {
       return { stdout: "", exitCode: 0 };
     });
     // After the first fix pass pushes, GitHub reports that commit as the PR head, so the
-    // second pass reviews it rather than ending incomplete.
+    // second pass reviews it rather than ending with head_moved.
     const ghSpawn = vi.fn((args: string[]) => {
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (pushCalls.length > 0 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {

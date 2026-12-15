@@ -964,7 +964,7 @@ function readProcessVerdict(
 }
 
 /**
- * Waits until the external review provider's check run for the PR's current head SHA
+ * Waits until the external review provider's check run for the selected head SHA
  * reaches a terminal state, so the merge-readiness decision is made against a real
  * external verdict instead of the empty snapshot that exists when both reviews start.
  *
@@ -976,6 +976,8 @@ function readProcessVerdict(
  * - "no-real-verdict": every matching check finished without a verdict (failed, cancelled, skipped,
  *   etc.) on two consecutive probes — fails closed as an unavailable verdict.
  *
+ * After a fix pass, the caller passes the pushed commit as `headSha`; the wait uses
+ * that commit, not the PR's current head. Otherwise it resolves the PR's current head.
  * `headSha` is "" when the wait ended before the PR's head SHA could be resolved.
  */
 async function waitForExternalReviewCompletion(
@@ -2261,8 +2263,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       assertPrWritable(ghSpawn, prNumber);
 
       const publicationHeadSha = lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber);
-      // context.data.branch is the implementation branch on gap-fill runs. Read the
-      // PR's actual base commit so a just-pushed branch cannot compare against itself.
+      // Read the base commit from the PR: a re-run can reuse an open PR whose base differs from context.data.branch.
       let reviewBaseSha: string | undefined;
       if (lastPushedFixSha !== null) {
         const baseRes = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`, "--jq", ".base.sha"]);
