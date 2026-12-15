@@ -105,3 +105,7 @@ Project, tracker and repository checks are never named on `GET /`. Projects are 
 ## Amendment (2026-12-15): the disk state on `GET /`
 
 **`GET /` also carries `disk: { state }`, one word and no size.** The state is `pass`, `warn` (free space is below 20% of the volume), `fail` (free space is below 200 MB), or `cannot-verify` (the volume could not be read). This is additive under decision 4 and stays within decision 2's public row: it discloses the orchestrator's own volume state and nothing else — no size, path or free-byte count. It is read live on each request rather than as a setup check, since a stored check's row is old when the disk fills and cannot be written when it is full. `status` and the HTTP status do not depend on it.
+
+## Amendment (2026-12-15): the MCP tool `list_orchestrator_warnings`
+
+**`list_orchestrator_warnings` gives every allowlisted identity the stored rows in state `warn` or `fail`, with `id`, `title`, `state`, `project` and `checkedAt` only, after the live disk and knowledge graph warnings.** It picks fields by name, so `detail`, `fix`, `fixUrl` and `cause` stay with admins under decision 2, as in the summary of 2026-11-13.
