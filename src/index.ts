@@ -13,6 +13,7 @@ import { bindKey, clearKeyBinding } from "./restate/key-binding.js";
 import { initKeyBindingsTable } from "./key-bindings.js";
 import { checkTrackerWrites } from "./tracker-write-gate.js";
 import { buildHealthBody } from "./health-body.js";
+import { readDiskSpace } from "./disk-space.js";
 import { BEFORE_FIRST_SYNC, getCachedSetupCheckRun, getSetupCheckProgress, runProjectSetupChecks, setupChecksHealthField } from "./setup-checks/index.js";
 import { gitHubAppErrorChecks, pointAtSetupChecks, readOnSetupPage, setSetupCheckRecheckSender } from "./setup-checks/recheck.js";
 import { createSetupCheckChangeDetector, readSavedSetup } from "./setup-checks/change-detector.js";
@@ -4587,6 +4588,7 @@ export function startServer(
         sourceCommit: () => process.env.AI_IMPLEMENT_SOURCE_COMMIT || null,
         pollStats: getPollStats,
         kgDegraded: isKgDegraded,
+        disk: readDiskSpace,
         sidecarHealthFields,
         restateStatus: getRestateStatus,
         deployHealth,

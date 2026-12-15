@@ -450,6 +450,7 @@ To repair a degraded image, re-deploy with `--no-cache` and a working `--build-s
 | `polls` | Poll cycles since boot |
 | `lastPollStartedAt`, `lastPollFinishedAt` | ISO times, or `null` before the first poll |
 | `kgDegraded` | Embeddings missing; search is lexical only |
+| `disk` | `{ state }` of the volume holding the database, read live on each request: `pass`, `warn` (free space is below 20% of the volume), `fail` (free space is below 200 MB), or `cannot-verify` (the volume could not be read). No size is published |
 | `kgUnavailable` | The last KG sidecar probe failed (`false` when never probed) |
 | `sidecar` | `{ reachable, toolsListed, lastError, checkedAt }` for the KG sidecar (`checkedAt` is epoch milliseconds, `null` before the first probe) |
 | `restate.sidecar.state` | `starting`, `ready`, `timeout`, `exited` (with `code`, `signal`), or `missing-binary` |
