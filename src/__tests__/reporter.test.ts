@@ -150,3 +150,24 @@ describe("RestateStepReporter", () => {
     expect(step.inputs.githubToken).toBe("secret");
   });
 });
+
+
+it.each(["token", "restate"])("%s reporter removes credentials and limits outputs without mutation", async kind => {
+  const original = { ...STEP, inputs: { githubToken: "secret" },
+    outputs: { machineNonce: "nonce", text: "x".repeat(64_001) } };
+  const before = structuredClone(original);
+  let sent: Step;
+  if (kind === "token") {
+    const orchestrator = fakeFetch({ "POST /runner/progress": { status: 200 } });
+    await new TokenStepReporter("https://orchestrator.example", "token", {
+      fetchImpl: orchestrator.fetch, retryDelaysMs: [],
+    }).report(original);
+    sent = JSON.parse(orchestrator.calls[0].body).step;
+  } else {
+    const push = vi.fn();
+    await new RestateStepReporter(push).report(original);
+    sent = push.mock.calls[0][0].step;
+  }
+  expect(sent).toEqual({ ...STEP, outputs: { text: "[truncated: 101 characters removed]\n" + "x".repeat(63_900) } });
+  expect(original).toEqual(before);
+});

@@ -83,7 +83,9 @@ it("isolates steps by job", async () => {
 it.each(["inputs", "outputs"] as const)("truncates %s independently only above 100000 after redaction", async field => {
   const { getDb } = await import("../dedup.js");
   for (const size of [100000, 100001]) {
-    const raw = JSON.stringify({ text: "x".repeat(size - 11) });
+    const raw = field === "inputs"
+      ? JSON.stringify({ text: "x".repeat(size - 11) })
+      : JSON.stringify({ text: "x".repeat(50_000), tail: "y".repeat(size - 50_021) });
     expect(raw).toHaveLength(size);
     getDb().prepare(`UPDATE step_log SET ${field}_json = ? WHERE job_id = ?`).run(raw, id);
     const { step } = await call({ jobId: id, stepId: "clone" });
@@ -109,4 +111,13 @@ it("redacts before applying payload limits", async () => {
 it("returns an empty step list for a KG refresh", async () => {
   const kg = log.appendLog({ issueId: "kg", dispatchId: "kg-dispatch", phase: "kg-refresh" });
   expect(await call({ jobId: kg })).toMatchObject({ steps: [], restate: { service: "KgRefresh", key: "kg-dispatch", calls: [] } });
+});
+
+it("returns a legacy oversized output string with the per-string marker", async () => {
+  const { getDb } = await import("../dedup.js");
+  getDb().prepare("UPDATE step_log SET outputs_json = ? WHERE job_id = ?")
+    .run(JSON.stringify({ text: "x".repeat(64_001) }), id);
+  expect((await call({ jobId: id, stepId: "clone" })).step).toMatchObject({
+    outputs: { text: "[truncated: 101 characters removed]\n" + "x".repeat(63_900) }, outputsTruncated: false,
+  });
 });
