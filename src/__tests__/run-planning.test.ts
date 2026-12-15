@@ -669,6 +669,13 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     vi.stubEnv("AI_IMPLEMENT_MODEL_AUTH_URL", "https://orchestrator.invalid/model-auth");
     vi.stubEnv("AI_IMPLEMENT_MODEL_AUTH_ROOT", authRoot);
   }
+  /** `encodeTrustedRunConfig` drops an unknown model-settings key, so raw-write it after `configure`. */
+  function stubModelSettings(modelSettings: unknown): void {
+    const encoded = process.env.AI_IMPLEMENT_RUN_CONFIG!;
+    const cfg = JSON.parse(Buffer.from(encoded, "base64").toString("utf-8")) as Record<string, unknown>;
+    cfg.modelSettings = modelSettings;
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", Buffer.from(JSON.stringify(cfg), "utf-8").toString("base64"));
+  }
   const clearLegacyIssueEnv = () => {
     for (const k of ["ISSUE_ID", "ISSUE_IDENTIFIER", "ISSUE_TITLE", "ISSUE_DESCRIPTION"]) vi.stubEnv(k, undefined);
   };
@@ -758,6 +765,27 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     });
     expect(result.exitCode).toBe(0);
     expect(argv[0][argv[0].indexOf("--max-turns") + 1]).toBe(String(limit ?? 50));
+  });
+
+  it.each([
+    ["one unknown key", { "claude-plan": { futureTuning: "SENTINEL-WARN" } }, 1],
+    ["known keys only", { "claude-plan": { turnLimits: { planning: 40 } } }, 0],
+  ])("logs the unsupported model settings warning %s once per run", async (_label, modelSettings, expected) => {
+    configure("claude");
+    stubModelSettings(modelSettings);
+    stubModelAuthService();
+    const { impl } = fakeSpawn({ plan: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch });
+      expect(r.exitCode).toBe(0);
+      const lines = warn.mock.calls.map(([line]) => String(line))
+        .filter((line) => line.includes("[run-config] Ignoring unsupported model settings keys"));
+      expect(lines).toHaveLength(expected);
+      if (expected > 0) expect(lines[0]).not.toContain("SENTINEL-WARN");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("default managed entrypoint (no options): bootstrap -> checkout -> guarded Claude child -> plan -> finish", async () => {

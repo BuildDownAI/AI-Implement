@@ -196,7 +196,7 @@ export function resolveKgRefreshInputs(env: NodeJS.ProcessEnv): {
 
   if (rawConfig) {
     try {
-      const cfg = decodeRunConfig(rawConfig);
+      const cfg = decodeRunConfig(rawConfig, { quietModelSettings: true });
       issueId = cfg.issue.id;
       issueIdentifier = cfg.issue.identifier;
       issueTitle = cfg.issue.title;

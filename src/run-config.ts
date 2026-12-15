@@ -507,8 +507,8 @@ export function diagnosticProjection(config: RunConfigV1): RunConfigV1 & { crede
  * Generic decoder. A present `credentials` namespace is validated (fail closed) but never
  * returned; `decodeTrustedRunConfig` is the only reader.
  */
-export function decodeRunConfig(encoded: string): RunConfigV1 {
-  return decodeEnvelope(encoded, false);
+export function decodeRunConfig(encoded: string, options: { quietModelSettings?: boolean } = {}): RunConfigV1 {
+  return decodeEnvelope(encoded, false, options);
 }
 
 /** Trusted-transport decoder: also returns the validated credentials namespace when present. */
