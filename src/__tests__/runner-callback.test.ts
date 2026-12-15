@@ -4982,7 +4982,7 @@ describe("handleRunnerResult — deferred findings (AII-756)", () => {
         prNumber: "11", workspaceDir: testDir("callback-final-review"), reviewers: DEFAULT_REVIEWER_SELECTION,
         pushedSha: "head", reviewProviders: [], sleep: async () => undefined,
         ghSpawn: (args) => ({ exitCode: 0, stdout: args.some(a => /^repos\/:owner\/:repo\/pulls\/11$/.test(a))
-          ? JSON.stringify({ state: "open", head: { sha: "head", ref: "branch" } })
+          ? JSON.stringify({ state: "open", head: { sha: "head", ref: "branch" }, base: { ref: "feature/base" } })
           : args.some(a => a.includes("/check-runs")) ? JSON.stringify([{ total_count: 0, check_runs: [] }])
           : args[0] === "pr" && args[1] === "diff" ? "diff" : "" }),
         gitSpawn: (args) => ({ exitCode: 0, stdout: args[0] === "status" ? "M file.ts\n" : args[0] === "show" ? "M\tfile.ts\n" : "head" }),

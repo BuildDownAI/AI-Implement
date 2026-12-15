@@ -92,7 +92,7 @@ function githubReply(args: string[]): string | undefined {
   if (args[0] !== "api") return undefined;
   const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
   const pull = /^repos\/:owner\/:repo\/pulls\/(\d+)(\/reviews)?$/.exec(path);
-  if (pull && !pull[2]) return JSON.stringify({ number: Number(pull[1]), state: "open", head: { ref: "ai-implement/aii-200-x", sha: PR_HEAD_SHA } });
+  if (pull && !pull[2]) return JSON.stringify({ number: Number(pull[1]), state: "open", head: { ref: "ai-implement/aii-200-x", sha: PR_HEAD_SHA }, base: { ref: "feature/base" } });
   if (path.startsWith("repos/:owner/:repo/compare/")) return "diff --git a/file.ts b/file.ts\n";
   if (/\/commits\/[^/]+\/check-runs/.test(path)) {
     const page = { total_count: 0, check_runs: [] };
@@ -1068,7 +1068,7 @@ describe("postPushReviewStep", () => {
       ghSpawn: vi.fn((args: string[]) => {
         const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
         if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
-          return { stdout: JSON.stringify({ head: { sha: "ai-implement/aii-200-x" } }), exitCode: 0 };
+          return { stdout: JSON.stringify({ head: { sha: "ai-implement/aii-200-x" }, base: { ref: "feature/base" } }), exitCode: 0 };
         }
         return { stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 };
       }),
@@ -1155,7 +1155,7 @@ describe("postPushReviewStep", () => {
       ghSpawn: vi.fn((args: string[]) => {
         const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
         if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
-          return { stdout: JSON.stringify({ head: { sha: fixSha } }), exitCode: 0 };
+          return { stdout: JSON.stringify({ head: { sha: fixSha }, base: { ref: "feature/base" } }), exitCode: 0 };
         }
         if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
         return { stdout: "", exitCode: 0 };
@@ -1222,6 +1222,7 @@ describe("postPushReviewStep", () => {
     const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
     const order: string[] = [];
     let fixPushed = false;
+    let baseResolved = false;
     let headReads = 0;
     const invoke = vi.fn(async (params: InvokeParams) => {
       if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
@@ -1233,7 +1234,11 @@ describe("postPushReviewStep", () => {
     const ghSpawn = vi.fn((args: string[]) => {
       const route = args.find(arg => arg.startsWith("repos/")) ?? "";
       if (route === "repos/:owner/:repo/pulls/42") {
-        if (!fixPushed) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
+        if (!fixPushed) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA }, base: { ref: "feature/base" } }), exitCode: 0 };
+        if (!baseResolved) {
+          baseResolved = true;
+          return { stdout: JSON.stringify({ head: { sha: pushedSha }, base: { ref: "feature/base" } }), exitCode: 0 };
+        }
         order.push("head");
         headReads++;
         if (outcome === "unreadable" || (outcome === "retry" && headReads === 1)) return { stdout: "", exitCode: 1 };
@@ -1262,7 +1267,7 @@ describe("postPushReviewStep", () => {
       return { stdout: "", exitCode: 0 };
     });
     const report = vi.fn(async () => undefined);
-    const run = runReview(makeCtx(invoke, { branch: "feature/base", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
+    const run = runReview(makeCtx(invoke, { branch: "ai-implement/aii-200-x", ...(outcome === "filesystem" ? { issueId: "filesystem:test" } : {}) }), {
       prNumber: "42", workspaceDir, maxIterations: 2,
       ...(["filesystem", "polling"].includes(outcome) ? {} : { reviewProviders: [] }),
       reviewers: [{ id: "code-review", gates: true }],
@@ -1292,6 +1297,104 @@ describe("postPushReviewStep", () => {
       expect(comments).toContain("**Merge readiness:** Manual review required; AI-Implement could not confirm that the review read the newest commit.");
       expect(JSON.stringify(publicationFetch.calls)).toContain(reason);
     }
+  });
+
+  it("compares a pushed fix against the PR's base branch rather than the implementation branch", async () => {
+    const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
+    const compareCalls: string[][] = [];
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (!fixPushed) return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "earlier blocker" }], summary: "needs fix", checks: [{ check: "Diff", result: "passed", evidence: "read" }] });
+      return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff", result: "passed", evidence: "read" }] });
+    });
+    const ghSpawn = vi.fn((args: string[]) => {
+      const route = args.find(arg => arg.startsWith("repos/")) ?? "";
+      if (route === "repos/:owner/:repo/pulls/42") {
+        return {
+          stdout: JSON.stringify({
+            head: { sha: fixPushed ? pushedSha : PR_HEAD_SHA },
+            base: { ref: "feature/base" },
+          }),
+          exitCode: 0,
+        };
+      }
+      if (route.startsWith("repos/:owner/:repo/compare/")) {
+        compareCalls.push(args);
+        return { stdout: "exact commit diff", exitCode: 0 };
+      }
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "first diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: pushedSha, exitCode: 0 };
+      if (args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const run = runReview(makeCtx(invoke, { branch: "ai-implement/aii-200-x" }), {
+      prNumber: "42", workspaceDir, maxIterations: 2,
+      reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn, gitSpawn,
+    }, { report: vi.fn(async () => undefined) });
+
+    const out = await run;
+
+    expect(out.approved).toBe(true);
+    expect(compareCalls).toEqual([
+      ["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/feature%2Fbase...${pushedSha}`],
+    ]);
+    expect(compareCalls.some(args => args.some(arg => arg.includes("ai-implement%2Faii-200-x")))).toBe(false);
+    expect(invokePrompt(invoke, 2)).toContain("exact commit diff");
+    expect(invokePrompt(invoke, 2)).toContain("earlier blocker");
+  });
+
+  it.each(["exit failure", "malformed json", "missing base.ref", "empty base.ref"])("does not fall back to the implementation branch when the PR base is unreadable: %s", async (outcome) => {
+    const pushedSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
+    const compareCalls: string[][] = [];
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (!fixPushed) return structuredReviewResult({ approved: false, findings: [{ severity: "blocking", body: "earlier blocker" }], summary: "needs fix", checks: [{ check: "Diff", result: "passed", evidence: "read" }] });
+      return structuredReviewResult({ approved: true, findings: [], summary: "ok", checks: [{ check: "Diff", result: "passed", evidence: "read" }] });
+    });
+    const ghSpawn = vi.fn((args: string[]) => {
+      const route = args.find(arg => arg.startsWith("repos/")) ?? "";
+      if (route === "repos/:owner/:repo/pulls/42") {
+        if (!fixPushed) return { stdout: JSON.stringify({ head: { sha: PR_HEAD_SHA }, base: { ref: "feature/base" } }), exitCode: 0 };
+        if (outcome === "exit failure") return { stdout: "", exitCode: 1 };
+        if (outcome === "malformed json") return { stdout: "not json", exitCode: 0 };
+        if (outcome === "missing base.ref") return { stdout: JSON.stringify({ head: { sha: pushedSha } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ head: { sha: pushedSha }, base: { ref: "" } }), exitCode: 0 };
+      }
+      if (route.startsWith("repos/:owner/:repo/compare/")) {
+        compareCalls.push(args);
+        return { stdout: "exact commit diff", exitCode: 0 };
+      }
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "first diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: pushedSha, exitCode: 0 };
+      if (args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const run = runReview(makeCtx(invoke, { branch: "ai-implement/aii-200-x" }), {
+      prNumber: "42", workspaceDir, maxIterations: 2,
+      reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn, gitSpawn,
+    }, { report: vi.fn(async () => undefined) });
+
+    await expect(run).rejects.toThrow(`could not resolve the base branch of pull request #42`);
+    expect(compareCalls).toEqual([]);
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 
   it("runs a fix pass when reviewer approves but reports actionable issues", async () => {
@@ -4280,7 +4383,7 @@ describe("postPushReviewStep", () => {
     const ghSpawn = vi.fn((args: string[]) => {
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (pushCalls.length > 0 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
-        return { stdout: JSON.stringify({ head: { sha: "fixcommit1" } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ head: { sha: "fixcommit1" }, base: { ref: "feature/base" } }), exitCode: 0 };
       }
       return { stdout: "diff", exitCode: 0 };
     });
@@ -4315,7 +4418,13 @@ describe("postPushReviewStep", () => {
       }
       return { stdout: "", exitCode: 0 };
     });
-    const ghSpawn = vi.fn(() => ({ stdout: "diff", exitCode: 0 }));
+    const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (/^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: "beadfeed" }, base: { ref: "feature/base" } }), exitCode: 0 };
+      }
+      return { stdout: "diff", exitCode: 0 };
+    });
     const ctx = makeCtx(vi.fn(async () => (structuredReviewResult(notApproved))));
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -6890,7 +6999,7 @@ describe("postPushReviewStep", () => {
       // follow-up pass reads the pushed change.
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (invokeCount >= 3 && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
-        return { stdout: JSON.stringify({ head: { sha: "abc1234" } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ head: { sha: "abc1234" }, base: { ref: "feature/base" } }), exitCode: 0 };
       }
       return { stdout: "", exitCode: 0 };
     });
@@ -7520,7 +7629,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
     let fixed = false;
     let checkReads = 0;
     const ghSpawn = vi.fn((args: string[]) => {
-      if (args.includes("repos/:owner/:repo/pulls/42")) return { stdout: JSON.stringify({ head: { sha: "deadbeef" } }), exitCode: 0 };
+      if (args.includes("repos/:owner/:repo/pulls/42")) return { stdout: JSON.stringify({ head: { sha: "deadbeef" }, base: { ref: "feature/base" } }), exitCode: 0 };
       if (args.some(arg => arg.includes("commits/deadbeef/check-runs"))) {
         checkReads++;
         if (fixed && (failure === "wait-permission" || (failure === "ci-permission" && checkReads % 2 === 0))) {
@@ -7585,7 +7694,7 @@ ${RUN_LEARNINGS_INSTRUCTION}`;
     const key = stableReviewFindingKey({ source: "review-contract", ...blocker });
     const base = ghSpawnWithOneExternalFinding();
     const ghSpawn = vi.fn((args: string[]) => {
-      if (args.includes("repos/:owner/:repo/pulls/42")) return { stdout: JSON.stringify({ head: { sha: "deadbeef" } }), exitCode: 0 };
+      if (args.includes("repos/:owner/:repo/pulls/42")) return { stdout: JSON.stringify({ head: { sha: "deadbeef" }, base: { ref: "feature/base" } }), exitCode: 0 };
       if (args.some(arg => arg.includes("commits/deadbeef/check-runs"))) return { stdout: JSON.stringify({ check_runs: [{ name: "Claude Code Review", app: { slug: "claude" }, status: "completed", conclusion: "success" }] }), exitCode: 0 };
       if (args.includes("repos/:owner/:repo/issues/42/comments?per_page=100")) return {
         stdout: JSON.stringify([{ user: { login: "claude[bot]", type: "Bot" }, body: [
@@ -7808,7 +7917,7 @@ describe("postPushReviewStep — cycle summaries (AII-801)", () => {
     const ghSpawn = vi.fn((args: string[]) => {
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
-        return { stdout: JSON.stringify({ head: { sha: fixCommit } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ head: { sha: fixCommit }, base: { ref: "feature/base" } }), exitCode: 0 };
       }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };
@@ -7933,7 +8042,7 @@ describe("postPushReviewStep — cycle summaries (AII-801)", () => {
     const ghSpawn = vi.fn((args: string[]) => {
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
-        return { stdout: JSON.stringify({ head: { sha: fixCommit } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ head: { sha: fixCommit }, base: { ref: "feature/base" } }), exitCode: 0 };
       }
       if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
       return { stdout: "", exitCode: 0 };

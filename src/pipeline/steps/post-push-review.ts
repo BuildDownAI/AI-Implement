@@ -706,6 +706,21 @@ function resolvePrHeadSha(ghSpawn: (args: string[]) => SpawnResult, prNumber: st
   }
 }
 
+/** The PR's base branch name, or null when the call failed or answered without base.ref. Never
+ *  substitutes the checked-out branch: on a gap-fill run that is the PR's implementation branch,
+ *  which would compare the pushed commit against itself and yield an empty diff. */
+function resolvePrBaseBranch(ghSpawn: (args: string[]) => SpawnResult, prNumber: string): string | null {
+  const res = ghSpawn(["api", `repos/:owner/:repo/pulls/${prNumber}`]);
+  if (res.exitCode !== 0) return null;
+  try {
+    const base = recordProp(asRecord(JSON.parse(res.stdout)), "base");
+    const ref = stringProp(base, "ref");
+    return ref || null;
+  } catch {
+    return null;
+  }
+}
+
 interface ParsedCheckRun {
   name: string;
   status: string;
@@ -2261,9 +2276,16 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
       assertPrWritable(ghSpawn, prNumber);
 
       const publicationHeadSha = lastPushedFixSha ?? resolvePrHeadSha(ghSpawn, prNumber);
-      const diffRes = lastPushedFixSha !== null
-        ? ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(context.data.branch ?? "")}...${lastPushedFixSha}`])
-        : ghSpawn(["pr", "diff", prNumber]);
+      let diffRes: SpawnResult;
+      if (lastPushedFixSha !== null) {
+        const baseBranch = resolvePrBaseBranch(ghSpawn, prNumber);
+        if (baseBranch === null) {
+          throw new Error(`gh compare diff failed: could not resolve the base branch of pull request #${prNumber}`);
+        }
+        diffRes = ghSpawn(["api", "-H", "Accept: application/vnd.github.diff", `repos/:owner/:repo/compare/${encodeURIComponent(baseBranch)}...${lastPushedFixSha}`]);
+      } else {
+        diffRes = ghSpawn(["pr", "diff", prNumber]);
+      }
       if (diffRes.exitCode !== 0) throw new Error(`gh ${lastPushedFixSha !== null ? "compare diff" : "pr diff"} failed: ${resultMessage(diffRes)}`);
 
       const previousFindings = formatReviewHistory(reviewHistory.map(finding => ({

@@ -196,7 +196,7 @@ describe("implement prompt — lesson instruction", () => {
       }
       const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
       if (args[0] === "api" && /\/pulls\/42$/.test(path)) {
-        return { stdout: JSON.stringify({ state: "open", head: { sha: PR_HEAD_SHA } }), exitCode: 0 };
+        return { stdout: JSON.stringify({ state: "open", head: { sha: PR_HEAD_SHA }, base: { ref: "feature/base" } }), exitCode: 0 };
       }
       if (args[0] === "api" && args.some((arg) => arg.includes("check-runs"))) {
         return { stdout: JSON.stringify([{ total_count: 0, check_runs: [] }]), exitCode: 0 };
