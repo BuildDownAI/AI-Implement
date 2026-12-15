@@ -69,6 +69,7 @@ import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
+import { ModelAbTestObject } from "./model-ab-test.js";
 import { MODEL_SETTING_KEYS, checkModelSettings } from "../model-settings.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
@@ -1802,6 +1803,53 @@ export const setModelSettingsTool = tool(
   },
 );
 
+export const GET_AB_TEST_SHARE_DESCRIPTION =
+  "Read a project's A/B test share: how often row 2 gets a new issue. Returns { teamKey, every }; 2 is 50/50 and 10 is 90/10. An unknown project answers mapping-not-found.";
+
+export const getAbTestShareTool = tool(
+  {
+    description: GET_AB_TEST_SHARE_DESCRIPTION,
+    input: z.object({ teamKey: z.string() }).strict(),
+    role: "user",
+    operation: "read",
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { teamKey } = input.args;
+    const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
+    if (!known) return toolError("mapping-not-found");
+    const every = await ctx.objectClient(ModelAbTestObject, teamKey).getEvery();
+    return { content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }] };
+  },
+);
+
+export const SET_AB_TEST_SHARE_DESCRIPTION =
+  "Set a project's A/B test share: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
+
+export const setAbTestShareTool = tool(
+  {
+    description: SET_AB_TEST_SHARE_DESCRIPTION,
+    input: z.object({ teamKey: z.string(), every: z.number().int().min(2).max(10) }).strict(),
+    role: "admin",
+    operation: "write",
+    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { teamKey, every } = input.args;
+    const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
+    if (!known) return toolError("mapping-not-found");
+    let saved: number;
+    try {
+      saved = await ctx.objectClient(ModelAbTestObject, teamKey).setEvery(every);
+    } catch (err) {
+      if (err instanceof restate.TerminalError && err.code === 400) {
+        return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: err.message } }, null, 2) }] };
+      }
+      throw err;
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }] };
+  },
+);
+
 export const SET_RUNNER_BACKEND_DESCRIPTION =
   "Set a runner backend's deployment-wide settings (admin role): backend (fly-machines, github-actions) and patch. fly-machines takes app and region (a string or null); github-actions takes no fields. Given fields merge into the stored state; an unknown backend or field is refused with 400. No secret is accepted. Returns the stored state.";
 
@@ -2586,6 +2634,8 @@ export const orchestratorTools = restate.service({
     set_run_profile: setRunProfileTool,
     get_model_settings: getModelSettingsTool,
     set_model_settings: setModelSettingsTool,
+    get_ab_test_share: getAbTestShareTool,
+    set_ab_test_share: setAbTestShareTool,
     set_runner_backend: setRunnerBackendTool,
     get_runner_backend: getRunnerBackendTool,
     set_pipeline_schedule: setPipelineScheduleTool,
