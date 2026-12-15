@@ -39,7 +39,7 @@ function payload(recorded: Exchange) {
 }
 
 describe("recorded get_tenant_health exchanges", () => {
-  it.each(["healthy", "degraded", "stage-agents"])("%s", async (scenario) => {
+  it.each(["healthy", "degraded", "stage-agents", "setup-checks"])("%s", async (scenario) => {
     vi.stubEnv("KG_EMBEDDINGS_DEGRADED", scenario === "degraded" ? "1" : "");
     if (scenario === "stage-agents") {
       const store = await import("../agent-config-store.js");
@@ -50,7 +50,15 @@ describe("recorded get_tenant_health exchanges", () => {
       dedup.getDb().prepare("INSERT INTO mappings (team_key, owner, repo, workflow_file, default_branch) VALUES (?, 'acme', 'widgets', 'claude.yml', 'main')").run("AII");
     }
     const { SetupChecks, SETUP_CHECKS_KEY } = await import("../restate/setup-checks.js");
-    const get = vi.fn(async () => null);
+    const storedRun = {
+      checkedAt: NOW,
+      results: [
+        { id: "restate", title: "Restate engine", group: "orchestrator", tier: "core", onAdminPath: true, state: "pass", detail: "ready" },
+        { id: "kg.snapshot", title: "Knowledge graph snapshot", group: "kg", tier: "feature", onAdminPath: false, state: "warn", detail: "old", fix: "refresh" },
+        { id: "tracker.linear.team-access", title: "Linear team access", group: "tracker", tier: "core", onAdminPath: false, project: "AII", state: "fail", detail: "no access", fix: "grant" },
+      ],
+    };
+    const get = vi.fn(async () => (scenario === "setup-checks" ? storedRun : null));
     const recorded = await recordExchange("get_tenant_health", { args: {} }, {
       objectClient: (definition, key) => {
         expect(definition).toBe(SetupChecks);
@@ -60,6 +68,9 @@ describe("recorded get_tenant_health exchanges", () => {
     });
     expect(get).toHaveBeenCalledOnce();
     expect(payload(recorded).kgDegraded).toBe(scenario === "degraded");
+    if (scenario === "setup-checks") {
+      expect(payload(recorded).setupChecks.rows.map((r: { state: string; project?: string }) => [r.state, r.project])).toStrictEqual([["pass", undefined], ["warn", undefined], ["fail", "AII"]]);
+    }
     checkExchange("get_tenant_health", scenario, recorded);
   });
 });
