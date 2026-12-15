@@ -323,7 +323,8 @@ change lands there; manual comment-triggered reviews still load it from `main`.
 ## When the in-run step reads the outside verdict
 
 The `post-push-review` step starts its outside-review wait after the internal
-review returns. It polls the PR head's matching review checks every five seconds,
+review returns. It polls the PR head's matching review checks every five seconds;
+after a fix pass, it uses the commit that the fix pass pushed. It waits
 for up to **ten minutes** (600,000 ms of requested sleeps). Time already spent
 on the outside review while the internal review ran is additional time in its
 favor; GitHub API latency does not consume the sleep budget. The limit is a

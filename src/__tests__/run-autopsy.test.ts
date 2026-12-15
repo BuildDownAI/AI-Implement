@@ -348,6 +348,7 @@ const STAT_PASSES = [
 describe("terminationReasonSentence", () => {
   it("explains each reason code in one plain sentence", () => {
     expect(terminationReasonSentence("external_review_pending", 1)).toBe("The external review check did not finish in the time limit.");
+    expect(terminationReasonSentence("head_moved", 1)).toBe("AI-Implement could not confirm that the review read the newest commit on the pull request.");
     expect(terminationReasonSentence("invalid_review", 1)).toBe("AI-Implement could not read the result of the review.");
     expect(terminationReasonSentence("review_failed", 1)).toBe("The review stopped because of an error.");
     expect(terminationReasonSentence("review_error", 1)).toBe("The review stopped because of an error.");
