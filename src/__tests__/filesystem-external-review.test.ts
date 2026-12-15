@@ -6,6 +6,8 @@ import { testDir } from "./helpers/test-dir.js";
 
 function fixture({ failingCi = "", pendingReview = "", issueId = "filesystem:SAN2:SAN2-001" } = {}) {
   const ghSpawn = vi.fn((args: string[]) => {
+    if (args.includes(".base.sha")) return { stdout: "base-sha", exitCode: 0 };
+    if (args.some(arg => arg.includes("/compare/"))) return { stdout: "diff", exitCode: 0 };
     if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
     if (args[0] === "api" && args[1] === "repos/:owner/:repo/pulls/42") {
       return { stdout: JSON.stringify({ state: "open", merged: false, head: { sha: "head123" } }), exitCode: 0 };
@@ -29,7 +31,7 @@ function fixture({ failingCi = "", pendingReview = "", issueId = "filesystem:SAN
   const run = (extra: Record<string, unknown> = {}) => {
     return postPushReviewStep.run(ctx, {
       reviewers: DEFAULT_REVIEWER_SELECTION,
-      prNumber: "42", workspaceDir: testDir("filesystem-review"), maxIterations: 1,
+      pushedSha: "head123", prNumber: "42", workspaceDir: testDir("filesystem-review"), maxIterations: 1,
       ghSpawn, gitSpawn: () => ({ stdout: "", exitCode: 0 }), sleep,
       trustedReviewerDefinitions: new Map(["gap-analysis", "code-review"].map(id => [
         id, { id, buildPrompt: () => "Review the diff", outputSchema: { type: "object" } },

@@ -21,6 +21,8 @@ const summary = "The requested animation change is implemented in the shared pul
 
 async function runReview(verdict: Record<string, unknown>, externalPending = false, maxIterations = 1, options: { groupingParent?: boolean; buildPrompt?: (input: ReviewerPromptInput) => string; strictReport?: boolean; outputSchema?: Record<string, unknown>; reviewUrl?: string; reviewFailure?: boolean } = {}) {
   const ghSpawn = vi.fn((args: string[]) => {
+    if (args.includes(".base.sha")) return { stdout: "base-sha", exitCode: 0 };
+    if (args.some(arg => arg.includes("/compare/"))) return { stdout: "diff", exitCode: 0 };
     if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
     if (args.includes("POST") && args.some(arg => /\/reviews$/.test(arg))) throw new Error("Runner must not publish GitHub reviews");
     if (args.includes("repos/:owner/:repo/pulls/42")) {
@@ -42,7 +44,7 @@ async function runReview(verdict: Record<string, unknown>, externalPending = fal
   const context = makeContext({ groupingParent: options.groupingParent, callbackUrl: "https://orchestrator.test", progressToken: "progress-token" }, { invoke });
   const report = vi.fn(async (_row: Record<string, any>) => {});
   const result = await postPushReviewStep.run(context, {
-    prNumber: "42", workspaceDir: testDir("reviewer-reporting"), maxIterations, ghSpawn,
+    pushedSha: "head123", prNumber: "42", workspaceDir: testDir("reviewer-reporting"), maxIterations, ghSpawn,
     gitSpawn: () => ({ stdout: "", exitCode: 0 }),
     reviewProviders: externalPending ? ["github-claude-code-review"] : [],
     sleep: async () => {}, reviewWaitPollMs: 1, reviewWaitTimeoutMs: 2,

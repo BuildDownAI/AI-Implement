@@ -385,14 +385,15 @@ describe("gh diff buffer limit", () => {
     const realSpawn = (await vi.importActual<typeof import("node:child_process")>("node:child_process")).spawnSync;
     const spawn = vi.mocked(childProcess.spawnSync).mockClear().mockImplementation(((command: string, args: string[]) => {
       if (command === "git") return { status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") };
-      if (args[0] === "pr" && args[1] === "diff") return { status: 0, stdout: Buffer.from(diff), stderr: Buffer.from("") };
+      if (args.some(arg => arg.includes("/compare/"))) return { status: 0, stdout: Buffer.from(diff), stderr: Buffer.from("") };
+      if (args.includes(".base.sha")) return { status: 0, stdout: Buffer.from("base-sha"), stderr: Buffer.from("") };
       return { status: 0, stdout: Buffer.from(""), stderr: Buffer.from("") };
     }) as typeof childProcess.spawnSync);
     try {
       const invoke = vi.fn(async () => ({ stdout: "", exitCode: 1, tokensUsed: 0, errorMessage: "reviewer unavailable" }));
       const ctx = makeContext({ issueId: "filesystem:buffer", workspaceDir, prNumber: "42" }, { invoke });
       await postPushReviewStep.run(ctx, {
-        prNumber: "42",
+        prNumber: "42", pushedSha: "pushed-sha",
         workspaceDir,
         maxIterations: 1,
         reviewers: [{ id: "code-review", gates: true }],
@@ -400,7 +401,7 @@ describe("gh diff buffer limit", () => {
         gitSpawn: () => ({ stdout: "", exitCode: 0 }),
         sleep: async () => undefined,
       }, new NoopStepReporter());
-      expect(diffOptions(spawn, "gh", "diff")).toBe(GH_MAX_BUFFER_BYTES);
+      expect(spawn.mock.calls.find(([command, args]) => command === "gh" && (args as string[]).includes("repos/:owner/:repo/compare/base-sha...pushed-sha"))?.[2]?.maxBuffer).toBe(GH_MAX_BUFFER_BYTES);
     } finally {
       spawn.mockImplementation(realSpawn);
     }
