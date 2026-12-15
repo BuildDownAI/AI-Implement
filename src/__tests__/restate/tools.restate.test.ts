@@ -43,7 +43,8 @@ import { EPHEMERAL_FULL_ACCESS_EXTRA_ENV, EPHEMERAL_FULL_ACCESS_ASSERTION } from
 import { setKgMemoryProvider, type KgToolResult, type MemoryProvider } from "../../kg-provider.js";
 import { createSetupChecks } from "../../restate/setup-checks.js";
 import type { SetupCheckRun } from "../../setup-checks/index.js";
-import { VARIANTS, journalEntries, journalText, callObject, callService, gate, queryInvocations, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { VARIANTS, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
 
 // Supply valid inputs so registry-wide grant checks reach authorization even for
 // strict schemas, which reject unrelated shared fixture fields at ingress.
@@ -1403,17 +1404,15 @@ describe("orchestratorTools (Restate)", () => {
     },
   );
 
-  // AII-717: the retry policy that keeps a dead attempt from ever being re-delivered
-  // (tool()'s ToolOptions.retryPolicy, threaded to restate.handlers.handler) has to actually
-  // reach the deployed handler's config, not just exist in our source. The per-handler admin
-  // route (`GET /services/{service}/handlers/{handler}`, restate-server 1.7.10) is the
-  // deployment record for one handler; its handler list uses snake_case keys for every
-  // multi-word field observed elsewhere in this suite (`input_json_schema`,
-  // `output_json_schema` above), so `retry_policy`/`max_attempts`/`on_max_attempts` is the
-  // pinned path here, consistent with that convention. restate-server 1.7.10 reports
-  // on_max_attempts as "Kill" (capitalised enum), so the comparison below is case-insensitive.
+  // AII-717, AII-2447: the retry policy that keeps a dead attempt from ever being re-delivered
+  // (applied inside tool(), for every tool) has to actually reach each deployed handler's config,
+  // not just exist in our source. The per-handler admin route
+  // (`GET /services/{service}/handlers/{handler}`, restate-server 1.7.10) is the deployment record
+  // for one handler; it uses snake_case keys (`retry_policy`, `max_attempts`, `on_max_attempts`),
+  // consistent with `input_json_schema` above. restate-server 1.7.10 reports on_max_attempts as
+  // "Kill" (capitalised enum), so the comparison below is case-insensitive.
   it.each(VARIANTS.map(([label]) => label))(
-    "the admin API's per-handler record for pause_project carries retryPolicy: { maxAttempts: 1, onMaxAttempts: \"kill\" } (%s)",
+    "the admin API's per-handler record of every orchestratorTools handler carries max_attempts 1 and on_max_attempts kill (%s)",
     async (label) => {
       const env = environments.get(label);
       if (!env) throw new Error(`environment "${label}" did not start`);
@@ -1423,13 +1422,22 @@ describe("orchestratorTools (Restate)", () => {
         caller: SYSTEM,
         args: { teamKey: "no-such-team", paused: true },
       });
-      const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/pause_project`);
-      expect(response.ok).toBe(true);
-      const handler = (await response.json()) as Record<string, unknown>;
-      const retryPolicy = (handler.retry_policy ?? handler.retryPolicy) as Record<string, unknown> | undefined;
-      expect(retryPolicy, `no retry_policy/retryPolicy field on the handler record: ${JSON.stringify(handler)}`).toBeDefined();
-      expect(retryPolicy?.max_attempts ?? retryPolicy?.maxAttempts).toBe(1);
-      expect(String(retryPolicy?.on_max_attempts ?? retryPolicy?.onMaxAttempts).toLowerCase()).toBe("kill");
+      const service = (await (await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`)).json()) as {
+        handlers: Array<{ name: string }>;
+      };
+      const names = service.handlers.map((h) => h.name);
+      // A read, a write and the set is not empty: the loop below must not pass vacuously.
+      expect(names).toEqual(expect.arrayContaining(["get_tenant_health", "pause_project"]));
+      expect(names.length).toBeGreaterThanOrEqual(26);
+      for (const name of names) {
+        const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/${name}`);
+        expect(response.ok, `handler record for ${name}`).toBe(true);
+        const handler = (await response.json()) as Record<string, unknown>;
+        const retryPolicy = (handler.retry_policy ?? handler.retryPolicy) as Record<string, unknown> | undefined;
+        expect(retryPolicy, `${name}: no retry_policy field on the handler record: ${JSON.stringify(handler)}`).toBeDefined();
+        expect(retryPolicy?.max_attempts ?? retryPolicy?.maxAttempts, `${name} max_attempts`).toBe(1);
+        expect(String(retryPolicy?.on_max_attempts ?? retryPolicy?.onMaxAttempts).toLowerCase(), `${name} on_max_attempts`).toBe("kill");
+      }
     },
   );
 
@@ -1867,4 +1875,53 @@ describe("orchestratorTools (Restate)", () => {
     },
     30_000,
   );
+});
+
+// AII-2447: a read that a restart cuts off is killed, not retried forever, so it cannot hold the
+// next version's registration. The server is the retry-enabled one (not `strict`, whose
+// server-wide single attempt would pass without the policy). The replacement endpoint lacks the
+// handler, so Restate's retry reaches RT0018: without the policy the invocation keeps backing off.
+describe("a read cut off by a restart (AII-2447)", () => {
+  const held = gate("held read");
+  const heldRead = tool(
+    { description: "a read held open by a gate", input: z.object({}), role: "user", operation: "read" },
+    async (): Promise<ToolResponse> => {
+      await held.wait();
+      return { content: [{ type: "text", text: "released" }] };
+    },
+  );
+  const heldTools = restate.service({ name: "restartReadTools", handlers: { held_read: heldRead } });
+  const changedTools = restate.service({
+    name: "restartReadTools",
+    handlers: { other_read: tool({ description: "changed", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [{ type: "text", text: "changed" }] })) },
+  });
+
+  it("is completed (killed) after the restart and leaves no non-completed invocation", async () => {
+    const env = await startRetryEnabled([heldTools]);
+    let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
+    try {
+      const uri = `http://127.0.0.1:${env.endpointPort()}`;
+      const sent = await fetch(`${env.baseUrl()}/restartReadTools/held_read/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ caller: SYSTEM, args: {} }),
+      });
+      expect(sent.ok).toBe(true);
+      const { invocationId } = (await sent.json()) as { invocationId: string };
+      await held.reached();
+      replacement = await replaceEndpoint(env, [changedTools]);
+      await env.startedRestateServer.restart();
+      const rows = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocationId}'`),
+        (found) => found.length === 1 && found[0].status === "completed",
+        { label: "the cut-off read to be completed", timeoutMs: 30_000 },
+      );
+      expect(rows[0].status).toBe("completed");
+      expect(await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri)).toBe(0);
+    } finally {
+      held.release();
+      replacement?.close();
+      await env.stop();
+    }
+  }, 90_000);
 });

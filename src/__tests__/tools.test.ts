@@ -1800,9 +1800,8 @@ describe("get_issue_report_card and get_fleet_report thread their arguments (AII
 // scenario and the forbidden-role case over a real ingress.
 //
 // AII-717: every one of these writes also now runs its side effect through ctx.run with
-// { maxRetryAttempts: 1 } and declares retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }
-// on its tool() definition — see the "retryPolicy declarations (AII-717)" describe below for
-// the latter. fakeContext's `run` records each call so a scenario here can assert the step
+// { maxRetryAttempts: 1 }; tool() gives it the one-attempt retry policy — see the "the tool
+// retry policy (AII-2447)" describe below. fakeContext's `run` records each call so a scenario here can assert the step
 // name and options the closure was reached through, not just the closure's own return value.
 describe("migrated write handlers (AII-713)", () => {
   const admin: Caller = SYSTEM_ADMIN;
@@ -2433,39 +2432,20 @@ describe("migrated write handlers (AII-713)", () => {
   });
 });
 
-// ---- AII-717: every write's tool() options object declares the retry policy that keeps a
-// dead attempt from ever being re-delivered; no read handler does. Read off the handler
-// function's own closed-over options isn't possible from outside the module, so this checks
-// the same thing restate-boundary.test.ts's static check does — the declaration is present in
-// source — for the write definitions specifically, plus a negative check on a read.
-describe("retryPolicy declarations (AII-717)", () => {
+// ---- AII-717, AII-2447: the retry policy lives once, inside tool(), and every tool gets it.
+// Read off the handler function's own closed-over options isn't possible from outside the
+// module, so this checks the source; tools.restate.test.ts reads Restate's own record.
+describe("the tool retry policy (AII-2447)", () => {
   const TOOLS_SOURCE = readFileSync("src/restate/tools.ts", "utf8");
 
-  function optionsBlockFor(exportName: string): string {
-    const start = TOOLS_SOURCE.indexOf(`export const ${exportName} = tool(`);
-    if (start === -1) throw new Error(`could not locate export const ${exportName} = tool( in src/restate/tools.ts`);
-    const end = TOOLS_SOURCE.indexOf("\n  async (", start);
-    if (end === -1) throw new Error(`could not locate the handler body following ${exportName}'s options`);
-    return TOOLS_SOURCE.slice(start, end);
-  }
-
-  it.each([
-    "triggerKgRefreshTool",
-    "setRunnerModeTool",
-    "pauseProjectTool",
-    "setProjectRunLimitTool",
-    "addProjectTool",
-    "setProjectAgentModeTool",
-    "triggerWorkflowSyncTool",
-    "clearDispatchDedupTool",
-  ])("%s declares retryPolicy: { maxAttempts: 1, onMaxAttempts: \"kill\" }", (exportName) => {
-    const block = optionsBlockFor(exportName);
-    expect(block).toMatch(/retryPolicy:\s*\{\s*maxAttempts:\s*1,\s*onMaxAttempts:\s*"kill"\s*\}/);
+  it("tool() holds { maxAttempts: 1, onMaxAttempts: \"kill\" } once and passes it to the handler", () => {
+    expect(TOOLS_SOURCE.match(/maxAttempts:\s*1/g)).toHaveLength(1);
+    expect(TOOLS_SOURCE).toMatch(/const TOOL_RETRY_POLICY[^=]*=\s*\{\s*maxAttempts:\s*1,\s*onMaxAttempts:\s*"kill"\s*\}/);
+    expect(TOOLS_SOURCE).toMatch(/retryPolicy:\s*TOOL_RETRY_POLICY,/);
   });
 
-  it("a read handler (get_tenant_health) declares no retryPolicy", () => {
-    const block = optionsBlockFor("getTenantHealth");
-    expect(block).not.toContain("retryPolicy");
+  it("no tool declares its own retryPolicy and ToolOptions has no such option", () => {
+    expect(TOOLS_SOURCE.match(/retryPolicy/g)).toHaveLength(1);
   });
 });
 
@@ -3737,7 +3717,6 @@ describe("set_builddown_access", () => {
       expect(block).toContain('grant: "access"');
       expect(block).toContain('grantOnly: true');
       expect(block).toContain('operation: "write"');
-      expect(block).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
     } finally { audit.mockRestore(); }
   });
 });
@@ -3821,16 +3800,14 @@ describe("model settings tools", () => {
     expect(set).not.toHaveBeenCalled();
   });
 
-  it("declares read/write roles and retry behavior", () => {
+  it("declares read/write roles", () => {
     const source = readFileSync("src/restate/tools.ts", "utf8");
     const read = source.split("export const getModelSettingsTool = tool(")[1].split("\n  async (")[0];
     const write = source.split("export const setModelSettingsTool = tool(")[1].split("\n  async (")[0];
     expect(read).toContain('role: "user"');
     expect(read).toContain('operation: "read"');
-    expect(read).not.toContain("retryPolicy");
     expect(write).toContain("JSON text");
     expect(write).toContain('role: "admin"');
     expect(write).toContain('operation: "write"');
-    expect(write).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
   });
 });
