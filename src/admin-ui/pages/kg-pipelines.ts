@@ -66,9 +66,9 @@ export const kgPipelinesHtml = `
         <div class="kpi-trend text-secondary" id="kg-gha-note" hidden>Runner size comes from the KG repo's \`AI_IMPLEMENT_RUNNER_LABEL\` Actions variable. GitHub owns the machines, so there is no kept machine or idle time.</div>
         <div style="margin-top: 12px; display:flex; align-items:center; gap:12px; flex-wrap:wrap" id="kg-schedule-controls">
           <span class="kpi-trend text-secondary">Schedule:</span>
-          <label class="kpi-trend text-secondary"><input type="checkbox" id="kg-schedule-enabled" onchange="window.refreshKgScheduleSave()"> On</label>
-          <label class="kpi-trend text-secondary">Daily at <input type="time" id="kg-schedule-time" style="width: 110px" oninput="window.refreshKgScheduleSave()"></label>
-          <label class="kpi-trend text-secondary">Zone <input type="text" id="kg-schedule-zone" style="width: 200px" oninput="window.refreshKgScheduleSave()"></label>
+          <label class="kpi-trend text-secondary"><input type="checkbox" id="kg-schedule-enabled"> On</label>
+          <label class="kpi-trend text-secondary">Daily at <input type="time" id="kg-schedule-time" style="width: 110px"></label>
+          <label class="kpi-trend text-secondary">Zone <input type="text" id="kg-schedule-zone" style="width: 200px"></label>
           <button class="btn btn-sm" id="btn-kg-schedule-save" onclick="window.saveKgSchedule()">Save</button>
           <span class="kpi-trend text-secondary" id="kg-schedule-error" hidden></span>
         </div>
@@ -961,7 +961,6 @@ export const kgPipelinesScript = `
   // A poll repaints only while the inputs match what was last painted, so a typed or
   // just-rejected edit survives.
   let savedKgSchedule = null;
-  let kgScheduleHeld = false;
 
   function kgScheduleInputs() {
     return {
@@ -977,18 +976,11 @@ export const kgPipelinesScript = `
     return now.enabled !== savedKgSchedule.enabled || now.time !== savedKgSchedule.time || now.zone !== savedKgSchedule.zone;
   }
 
-  function refreshKgScheduleSave() {
-    document.getElementById('btn-kg-schedule-save').disabled = kgScheduleHeld;
-  }
-  window.refreshKgScheduleSave = refreshKgScheduleSave;
-
   function showKgScheduleError(text) {
     const el = document.getElementById('kg-schedule-error');
     el.textContent = text || '';
     el.hidden = !text;
   }
-
-  var KG_DEPLOY_HELD_TEXT = 'A deploy is in progress — try again after it completes.';
 
   function renderKgScheduleResult(schedule, nextOccurrence) {
     document.getElementById('kg-schedule-next').textContent =
@@ -1007,18 +999,10 @@ export const kgPipelinesScript = `
     try {
       const res = await window.api('/api/tools/get_pipeline_schedule', { method: 'POST', body: JSON.stringify({ args: { pipeline: 'kg-refresh' } }) });
       const out = unwrapToolAnswer(res, await res.json().catch(function () { return {}; }));
-      if (out.status === 409 && out.body.error === 'deploy-in-progress') {
-        kgScheduleHeld = true;
-        refreshKgScheduleSave();
-        showKgScheduleError(KG_DEPLOY_HELD_TEXT);
-        return;
-      }
       if (!out.ok) {
         showKgScheduleError('schedule unavailable (' + (out.status === 403 ? 'admin only' : out.status) + ')');
         return;
       }
-      kgScheduleHeld = false;
-      refreshKgScheduleSave();
       if (!kgScheduleDirty()) showKgScheduleError('');
       const schedule = out.body.schedule || null;
       renderKgScheduleResult(schedule, out.body.nextOccurrence);
@@ -1036,18 +1020,11 @@ export const kgPipelinesScript = `
   }
 
   window.saveKgSchedule = async function () {
-    if (kgScheduleHeld) return;
     const patch = kgScheduleInputs();
     try {
       const args = { pipeline: 'kg-refresh', patch: patch };
       const res = await window.api('/api/tools/set_pipeline_schedule', { method: 'POST', body: JSON.stringify({ args: args }) });
       const out = unwrapToolAnswer(res, await res.json().catch(function () { return {}; }));
-      if (out.status === 409 && out.body.error === 'deploy-in-progress') {
-        kgScheduleHeld = true;
-        refreshKgScheduleSave();
-        showKgScheduleError(KG_DEPLOY_HELD_TEXT);
-        return;
-      }
       if (out.status === 403) { showKgScheduleError('admin only'); return; }
       if (!out.ok) {
         showKgScheduleError(String(out.body.error || out.status));

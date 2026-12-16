@@ -287,7 +287,7 @@ describe("refresh (real handler, via a fake ObjectContext) — stale-hash clearA
   });
 });
 
-describe("RestateRefreshAuthority — unavailable against an unroutable ingress", () => {
+describe("RestateRefreshAuthority — calls the ingress during a real deploy hold", () => {
   it("calls the ingress during a real deploy hold", async () => {
     const { setDeployHold, clearDeployHold } = deployHold;
     const sidecar = ingress({ describe: { json: { expiresAt: null } } });
@@ -329,7 +329,9 @@ describe("RestateRefreshAuthority — unavailable against an unroutable ingress"
       clearDeployHold();
     }
   });
+});
 
+describe("RestateRefreshAuthority — unavailable against an unroutable ingress", () => {
   it("rotate() resolves to unavailable (cause restate) rather than throwing", async () => {
     const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, accessTokenTtlMs: 3600_000 });
     await expect(authority.rotate({ refreshToken: "sometoken", clientId: "client-1" })).resolves.toEqual({

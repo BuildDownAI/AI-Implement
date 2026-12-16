@@ -63,7 +63,7 @@ describe("recorded start_deploy exchanges", () => {
 
   it("already-active", async () => {
     const active = { ...started, alreadyActive: true };
-    // SelfDeploy.start sets the hold, so a retry during a drain goes through the real gate.
+    // SelfDeploy.start sets the hold; a retry during a drain still reaches the handler (AII-2448).
     setDeployHold();
     const object = selfDeploy(active, record());
     const recorded = await recordExchange("start_deploy", { args: ARGS }, { ...DEPLOY, objectClient: object.objectClient });

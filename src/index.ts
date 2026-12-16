@@ -4302,7 +4302,7 @@ function kgToolAnswer(
   }
 }
 
-/** An unreachable Restate: 409 `deploy-in-progress` while a deploy hold is set (the call is withheld), else 503. */
+/** An unreachable Restate: 409 `deploy-in-progress` while a deploy hold is set (the restart is the likely cause), else 503. */
 function kgUnavailableAnswer(isDeployHeld: () => boolean): { status: number; body: Record<string, unknown> } {
   return isDeployHeld()
     ? { status: 409, body: { error: "deploy-in-progress" } }
