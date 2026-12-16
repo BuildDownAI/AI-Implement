@@ -1944,7 +1944,7 @@ describe("a read cut off by a restart (AII-2447)", () => {
       await held.reached();
       replacement = await replaceEndpoint(env, [changedTools]);
       await env.startedRestateServer.restart();
-      await expect(attachInvocation(env.baseUrl(), invocationId)).rejects.toThrow();
+      await expect(attachInvocation(env.baseUrl(), invocationId)).rejects.toThrow(/attach .* failed/);
       await eventually(
         () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri),
         (n) => n === 0,
