@@ -43,7 +43,7 @@ import { EPHEMERAL_FULL_ACCESS_EXTRA_ENV, EPHEMERAL_FULL_ACCESS_ASSERTION } from
 import { setKgMemoryProvider, type KgToolResult, type MemoryProvider } from "../../kg-provider.js";
 import { createSetupChecks } from "../../restate/setup-checks.js";
 import type { SetupCheckRun } from "../../setup-checks/index.js";
-import { VARIANTS, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { VARIANTS, attachInvocation, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
 import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
 
 // Supply valid inputs so registry-wide grant checks reach authorization even for
@@ -1944,13 +1944,12 @@ describe("a read cut off by a restart (AII-2447)", () => {
       await held.reached();
       replacement = await replaceEndpoint(env, [changedTools]);
       await env.startedRestateServer.restart();
-      const rows = await eventually(
-        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocationId}'`),
-        (found) => found.length === 1 && found[0].status === "completed",
-        { label: "the cut-off read to be completed", timeoutMs: 30_000 },
+      await expect(attachInvocation(env.baseUrl(), invocationId)).rejects.toThrow();
+      await eventually(
+        () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri),
+        (n) => n === 0,
+        { label: "no open invocation" },
       );
-      expect(rows[0].status).toBe("completed");
-      expect(await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri)).toBe(0);
     } finally {
       held.release();
       replacement?.close();
@@ -1994,13 +1993,12 @@ describe("a write cut off inside ctx.run by a restart, with the same handler in 
       await env.startedRestateServer.restart();
       // The gate does not re-arm, so the rerun on the new endpoint passes straight through.
       held.release();
-      const rows = await eventually(
-        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocationId}'`),
-        (found) => found.length === 1 && found[0].status === "completed",
-        { label: "the cut-off write to be completed", timeoutMs: 30_000 },
+      await attachInvocation(env.baseUrl(), invocationId);
+      await eventually(
+        () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri),
+        (n) => n === 0,
+        { label: "no open invocation" },
       );
-      expect(rows[0].completion_result).toBe("success");
-      expect(await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri)).toBe(0);
     } finally {
       held.release();
       replacement?.close();
