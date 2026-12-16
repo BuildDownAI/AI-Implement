@@ -38,6 +38,7 @@ import { MODEL_AUTH_ENV } from "../model-auth-contract.js";
 import { makeMapping } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type ReplyInit } from "./helpers/fake-fetch.js";
 import { flySecretsUpdated } from "./helpers/replies/fly.js";
+import { RUNNER_SERVICE_PORT } from "../runner-service.js";
 
 const TOKEN = "fly-test-token";
 const APP = "ai-implement-sessions-test";
@@ -148,7 +149,7 @@ describe("getMachineRunnerAddress", () => {
   it.each(["fdaa:0:1234::2", undefined])("returns the Fly hostname once a private IP is assigned (%s)", async (private_ip) => {
     const fly = fakeFetch({ [`GET ${MACHINE}`]: { json: { ...mockMachine, private_ip } } }).install();
     expect(await getMachineRunnerAddress(TOKEN, APP, "machine-123"))
-      .toBe(private_ip ? `http://machine-123.vm.${APP}.internal:9080` : null);
+      .toBe(private_ip ? `http://machine-123.vm.${APP}.internal:${RUNNER_SERVICE_PORT}` : null);
     expect(fly.calls).toHaveLength(1);
   });
 

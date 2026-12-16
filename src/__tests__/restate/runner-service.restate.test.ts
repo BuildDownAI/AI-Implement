@@ -1183,23 +1183,29 @@ describe("runner-service listen host (AII-2272)", () => {
 
   it("binds the Fly private address so a test can bind 127.0.0.1 on that port", async () => {
     vi.stubEnv(FLY_PRIVATE_IP_ENV, "::1");
-    const server = startRunnerServiceServer(endpointConfig(), {}, 0);
+    // Take the port on 127.0.0.1 first. A system-given port is free only on the
+    // address that asked for it, so a port chosen by the runner on ::1 is not
+    // promised to be free on loopback while this listener is open.
     const testListener = net.createServer();
+    let server: http2.Http2Server | undefined;
     try {
+      await new Promise<void>((resolve, reject) => {
+        testListener.once("error", reject);
+        testListener.listen(0, "127.0.0.1", resolve);
+      });
+      const port = (testListener.address() as net.AddressInfo).port;
+      server = startRunnerServiceServer(endpointConfig(), {}, port);
       const address = await listeningAddress(server);
       expect(address.address).toBe("::1");
       expect(address.family).toBe("IPv6");
       // The point of the change: while the runner keeps listening, a project's
-      // test can still bind loopback on the same port.
-      await new Promise<void>((resolve, reject) => {
-        testListener.once("error", reject);
-        testListener.listen(address.port, "127.0.0.1", resolve);
-      });
-      expect((testListener.address() as net.AddressInfo).port).toBe(address.port);
+      // test still holds the same port on loopback.
+      expect(address.port).toBe(port);
+      expect(testListener.listening).toBe(true);
       expect(server.listening).toBe(true);
     } finally {
       if (testListener.listening) await closeTcp(testListener);
-      await closeTcp(server);
+      if (server) await closeTcp(server);
       vi.unstubAllEnvs();
     }
   });
@@ -1274,8 +1280,8 @@ describe("runner-service process entry (AII-2034)", () => {
     };
   }
 
-  async function startEntry(runId: string, identityKey: string, extra: NodeJS.ProcessEnv = {}): Promise<{ proc: ChildProcess; port: number; host: string }> {
-    const proc = spawn(process.execPath, [entry, "--test-port=0"], {
+  async function startEntry(runId: string, identityKey: string, extra: NodeJS.ProcessEnv = {}, testPort = 0): Promise<{ proc: ChildProcess; port: number; host: string }> {
+    const proc = spawn(process.execPath, [entry, `--test-port=${testPort}`], {
       env: childEnv({ [RUNNER_ID_ENV]: runId, [RUNNER_IDENTITY_KEY_ENV]: identityKey, ...extra }),
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -1380,19 +1386,29 @@ describe("runner-service process entry (AII-2034)", () => {
   });
 
   it("names the Fly private address in the listening line and leaves 127.0.0.1 free", async () => {
-    const { proc, port, host } = await startEntry(randomUUID(), envs.get("strict")!.identityKey()!, { [FLY_PRIVATE_IP_ENV]: "::1" });
-    expect(host).toBe("::1");
+    // Take the port on 127.0.0.1 first. A system-given port is free only on the
+    // address that asked for it, so the runner cannot be started on ::1 with port
+    // 0 and then expect the same port free on loopback.
     const testListener = net.createServer();
     try {
       await new Promise<void>((resolve, reject) => {
         testListener.once("error", reject);
-        testListener.listen(port, "127.0.0.1", resolve);
+        testListener.listen(0, "127.0.0.1", resolve);
       });
-      expect((testListener.address() as net.AddressInfo).port).toBe(port);
+      const port = (testListener.address() as net.AddressInfo).port;
+      const { proc, port: runnerPort, host } = await startEntry(
+        randomUUID(),
+        envs.get("strict")!.identityKey()!,
+        { [FLY_PRIVATE_IP_ENV]: "::1" },
+        port,
+      );
+      expect(host).toBe("::1");
+      expect(runnerPort).toBe(port);
+      expect(testListener.listening).toBe(true);
+      expect(proc.exitCode).toBeNull();
     } finally {
       if (testListener.listening) await new Promise<void>(resolve => testListener.close(() => resolve()));
     }
-    expect(proc.exitCode).toBeNull();
   });
 
   it("reports a failed bind without announcing readiness", async () => {
