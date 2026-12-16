@@ -72,15 +72,6 @@ export class RestateDrainCoordinator {
     return this.snapshot();
   }
 
-  permitsExternalCall(): boolean {
-    return this.state === "admission-open";
-  }
-
-  /** Callback/result/cancel delivery and already-running internal completion can drain. */
-  permitsCompletion(): boolean {
-    return true;
-  }
-
   snapshot(): RestateDrainStatus {
     return { state: this.state, counts: { ...this.counts } };
   }

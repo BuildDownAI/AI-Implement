@@ -185,7 +185,8 @@ export interface CallToolDeps {
 
 /**
  * Posts `{ caller, args }` to the ingress at `<service>/<name>` and returns the handler's
- * ToolResponse. A deploy hold does not stop a call: Restate ends a call a restart cuts off, and the code that
+ * ToolResponse. A deploy hold does not stop a call: a call a restart cuts off does not stay open (Restate kills it,
+ * or runs it once more when the new version is already up and still has the handler), and the code that
  * starts work makes its own hold check. While Restate is not ready and registered it
  * answers `{ status: "unavailable" }` without contacting the ingress. A connection failure or a 5xx response answers `{ status: "unavailable" }`
  * — the signal src/mcp.ts maps to `503 { error: "restate-unavailable" }`.
