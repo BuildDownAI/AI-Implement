@@ -25,7 +25,7 @@ function rowAtBit(mix: number, bit: number): ModelAbTestRow {
  * stage's position among the stages currently under test: with `every` 2 it is the bit
  * at that position, so one active stage alternates every issue and two use two bits for
  * all four mixes. With `every` 3 to 10 the stage is `second` once in every `every` issues
- * at `(mix + position) % every === every - 1`, so a single stage is evenly divided.
+ * at `(mix + position) % every === every - 1`.
  */
 export function abTestRowFor(
   stored: { mix?: number; legacy?: ModelAbTestRow },

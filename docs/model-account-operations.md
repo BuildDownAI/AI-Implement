@@ -315,9 +315,11 @@ every new issue the next mix of rows for the stages under test. With the default
 so a single stage alternates every issue and two stages under test give four mixes. With
 `every` 3 to 10, a stage gets row 2 when `(mix + position) % every === every - 1`: one new
 issue in every `every`, so 2 is 50/50 and 10 is 90/10, saved per project and applied at the
-next new issue with no deploy. Each stage therefore splits its own issues evenly between row 1
-and row 2, whether one stage or both are under test; with more than one stage under test, use
-2 or 10. An issue keeps its mix and its per-stage rows for every later run; toggling another
+next new issue with no deploy. Each stage therefore gets row 2 once in every `every` issues,
+an even split only at 2, whether one stage or more are under test; with more than one stage
+under test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
+stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9. An issue
+keeps its mix and its per-stage rows for every later run; toggling another
 stage or saving a new share does not move a row that was already assigned.
 
 `get_fleet_report` returns one `abTest` entry per stored project and stage under test
