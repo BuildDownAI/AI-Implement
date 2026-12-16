@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolveIdentityKeys, restateBindAddress, register, queryNonCompletedInvocations, RESTATE_SERVICES } from "../restate/endpoint.js";
+import { canonicalManifest, resolveIdentityKeys, restateBindAddress, register, queryNonCompletedInvocations, RESTATE_SERVICES } from "../restate/endpoint.js";
 import { createProductionReviewFixServices } from "../restate/review-fix-production.js";
 import { makeRegistry } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
@@ -64,6 +64,55 @@ function deployments(...replies: Reply[]) {
   return fakeFetch({ "POST /deployments": replies });
 }
 
+// ---------------------------------------------------------------------------
+// Deployment manifests, in the shape restate-server 1.7.10 answers a registration with
+// (probed 2026-12-16): `revision` sits on each service, and the dry run answers the next
+// revision while every list and key can come back in another order.
+// ---------------------------------------------------------------------------
+
+interface ManifestService {
+  name: string;
+  handlers: string[];
+  revision?: number;
+  journal_retention?: string;
+}
+
+function manifest(services: ManifestService[]) {
+  return {
+    id: "dp_1",
+    services: services.map((service) => ({
+      name: service.name,
+      ty: "Service",
+      handlers: service.handlers.map((name) => ({ name, public: true })),
+      deployment_id: "dp_1",
+      revision: service.revision ?? 1,
+      journal_retention: service.journal_retention ?? "1d",
+      public: true,
+    })),
+    min_protocol_version: 5,
+    max_protocol_version: 7,
+    sdk_version: "restate-sdk-typescript/1.17.1",
+  };
+}
+
+/** What the duplicate-URI 200 answers: the manifest Restate already knows. */
+const KNOWN_MANIFEST = manifest([
+  { name: "alphaProbe", handlers: ["two", "ping"] },
+  { name: "betaProbe", handlers: ["ping"] },
+]);
+
+/** The same services re-read by the dry run: keys and lists in another order, next revision. */
+const UNCHANGED_DRY_RUN = {
+  services: [
+    { journal_retention: "1d", revision: 2, public: true, deployment_id: "dp_1", handlers: [{ public: true, name: "ping" }], ty: "Service", name: "betaProbe" },
+    { ty: "Service", name: "alphaProbe", handlers: [{ name: "ping", public: true }, { public: true, name: "two" }], revision: 2, deployment_id: "dp_1", journal_retention: "1d", public: true },
+  ],
+  sdk_version: "restate-sdk-typescript/1.17.1",
+  max_protocol_version: 7,
+  min_protocol_version: 5,
+  id: "dp_1",
+};
+
 /**
  * vitest's fake timers do not intercept Node's AbortSignal.timeout — verified empirically,
  * it schedules through an internal timer rather than the patchable global setTimeout — so
@@ -114,7 +163,91 @@ describe("register", () => {
     expect(result).toEqual({ outcome: "registered-drained-force" });
   });
 
+  // AII-2471: an active call alone no longer declines — the dry run now also runs, and a
+  // changed service set is what declines.
   it("an existing URI (200) with active work declines force", async () => {
+    const fake = deployments(
+      { json: KNOWN_MANIFEST },
+      { json: manifest([{ name: "alphaProbe", handlers: ["two", "ping", "three"] }, { name: "betaProbe", handlers: ["ping"] }]) },
+    );
+    const result = await register({
+      adminBaseUrl: "http://127.0.0.1:9070",
+      fetchImpl: fake.fetch,
+      queryNonCompletedInvocations: async () => 1,
+    });
+
+    expect(fake.calls).toHaveLength(2);
+    expect(JSON.parse(fake.calls[1].body)).toEqual({ uri: "http://127.0.0.1:9080", force: true, dry_run: true });
+    expect(result.outcome).toBe("declined-conflict");
+  });
+
+  it.each([
+    ["a nonzero count", 2, "2 non-completed invocation(s)"],
+    ["an unknown count", null, "an unknown number of non-completed invocations"],
+  ] as const)(
+    "an existing URI (200) with %s and the same services in another order registers without forcing",
+    async (_label, count, openCalls) => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fake = deployments({ json: KNOWN_MANIFEST }, { json: UNCHANGED_DRY_RUN });
+      const result = await register({
+        adminBaseUrl: "http://127.0.0.1:9070",
+        fetchImpl: fake.fetch,
+        queryNonCompletedInvocations: async () => count,
+      });
+
+      expect(result).toEqual({ outcome: "registered-no-force", detail: "services unchanged" });
+      expect(fake.calls).toHaveLength(2);
+      // The probe is the same request with both flags, and it is never a real registration.
+      expect(JSON.parse(fake.calls[1].body)).toEqual({ uri: "http://127.0.0.1:9080", force: true, dry_run: true });
+      // One log line naming the address and the open calls.
+      expect(errors).toHaveBeenCalledTimes(1);
+      const line = String(errors.mock.calls[0][0]);
+      expect(line).toContain("http://127.0.0.1:9080");
+      expect(line).toContain(openCalls);
+    },
+  );
+
+  it("an existing URI (200) with a still-unknown count from a failed query also probes for unchanged services", async () => {
+    const fake = deployments({ json: KNOWN_MANIFEST }, { json: UNCHANGED_DRY_RUN });
+    const result = await register({
+      adminBaseUrl: "http://127.0.0.1:9070",
+      fetchImpl: fake.fetch,
+      queryNonCompletedInvocations: async () => {
+        throw new Error("admin API query failed: HTTP 503");
+      },
+    });
+
+    expect(result).toEqual({ outcome: "registered-no-force", detail: "services unchanged" });
+    expect(JSON.parse(fake.calls[1].body)).toMatchObject({ force: true, dry_run: true });
+  });
+
+  it.each([
+    ["a changed handler", { json: manifest([{ name: "alphaProbe", handlers: ["two", "ping", "three"] }, { name: "betaProbe", handlers: ["ping"] }]) }],
+    ["a changed service", { json: manifest([{ name: "alphaProbe", handlers: ["two", "ping"] }, { name: "gammaProbe", handlers: ["ping"] }]) }],
+    ["another retention", { json: manifest([{ name: "alphaProbe", handlers: ["two", "ping"] }, { name: "betaProbe", handlers: ["ping"], journal_retention: "2d" }]) }],
+    ["a dry run answering an error", { status: 500, json: { message: "internal error" } }],
+    ["a dry run answering a META0004 conflict", META0004],
+    ["a dry run that throws", () => { throw new Error("connect ECONNRESET 127.0.0.1:9070"); }],
+    ["a dry run whose body is not JSON", { text: "not json", headers: { "content-type": "text/plain" } }],
+    ["a dry run with no services list", { json: { id: "dp_1" } }],
+  ] as const)("an existing URI (200) with an open call and %s declines force", async (_label, dryRun) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fake = deployments({ json: KNOWN_MANIFEST }, dryRun);
+    const result = await register({
+      adminBaseUrl: "http://127.0.0.1:9070",
+      fetchImpl: fake.fetch,
+      queryNonCompletedInvocations: async () => 1,
+    });
+
+    expect(result.outcome).toBe("declined-conflict");
+    // Whatever the dry run answered, a forced registration was never sent.
+    for (const call of fake.calls) {
+      const body = JSON.parse(call.body) as Record<string, unknown>;
+      if (body.force === true) expect(body.dry_run).toBe(true);
+    }
+  });
+
+  it("an existing URI (200) whose answer has no services declines without a dry run", async () => {
     const fake = deployments({ json: { id: "dp_1" } });
     const result = await register({
       adminBaseUrl: "http://127.0.0.1:9070",
@@ -123,7 +256,7 @@ describe("register", () => {
     });
 
     expect(fake.calls).toHaveLength(1);
-    expect(result.outcome).toBe("declined-conflict");
+    expect(result).toEqual({ outcome: "declined-conflict", detail: "1 non-completed invocation(s)" });
   });
 
   it("META0004 conflict with zero non-completed invocations on the old deployment retries with force:true and succeeds", async () => {
@@ -140,7 +273,7 @@ describe("register", () => {
     expect(result).toEqual({ outcome: "registered-drained-force" });
   });
 
-  it("META0004 conflict with a nonzero non-completed-invocation count declines force — no second call", async () => {
+  it("META0004 conflict with a nonzero non-completed-invocation count declines force — no second call, no dry run", async () => {
     const fake = deployments(META0004);
 
     const result = await register({
@@ -150,6 +283,7 @@ describe("register", () => {
     });
 
     expect(fake.calls).toHaveLength(1);
+    expect(JSON.parse(fake.calls[0].body)).toEqual({ uri: "http://127.0.0.1:9080" });
     expect(result.outcome).toBe("declined-conflict");
   });
 
@@ -237,6 +371,34 @@ describe("register", () => {
     expect(result.outcome).toBe("unreachable");
     expect(errorSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy.mock.calls[0][0]).toContain("unreachable");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// canonicalManifest() — what the AII-2471 dry-run comparison ignores
+// ---------------------------------------------------------------------------
+
+describe("canonicalManifest", () => {
+  it("treats reordered keys and lists, and a new revision at any depth, as the same manifest", () => {
+    const before = {
+      services: [
+        { name: "a", revision: 1, handlers: [{ name: "x", meta: { input: "json", output: "json" } }, { name: "y" }] },
+        { name: "b", revision: 1, handlers: [{ name: "z" }] },
+      ],
+    };
+    const after = {
+      services: [
+        { handlers: [{ name: "z" }], revision: 7, name: "b" },
+        { revision: 2, handlers: [{ name: "y" }, { meta: { output: "json", input: "json" }, name: "x" }], name: "a" },
+      ],
+    };
+    expect(canonicalManifest(after)).toBe(canonicalManifest(before));
+  });
+
+  it("sees a change nested below the service, which a shallow comparison would miss", () => {
+    const before = { services: [{ name: "a", handlers: [{ name: "x", meta: { input: "json" } }] }] };
+    const after = { services: [{ name: "a", handlers: [{ name: "x", meta: { input: "text" } }] }] };
+    expect(canonicalManifest(after)).not.toBe(canonicalManifest(before));
   });
 });
 

@@ -231,14 +231,21 @@ export async function queryNonCompletedInvocations(
  * Registers the SDK endpoint with Restate. On pinned server 1.7.10, the first
  * registration answers 201, but re-registering an existing URI answers 200
  * without re-discovering the endpoint at all — even if its service set changed.
- * Treat that duplicate 200 like META0004: only force discovery after confirming
+ * For an existing URI, before deciding whether a forced discovery is needed, ask
+ * Restate to re-read the endpoint with `force: true, dry_run: true`, which
+ * compares the real services without registering anything (AII-2471). If that
+ * manifest equals the one the 200 answered with — ignoring `revision` and the
+ * order of lists and keys — nothing changed, so register as `registered-no-force`
+ * and let the open calls run on the new code: the endpoint is already serving.
+ * Otherwise treat the 200 like META0004: only force discovery after confirming
  * zero non-completed invocations on the deployment it would replace. A forced
  * replacement with active invocations could strand their journals. The deploy
  * interlock normally drains them first; a caller that finds registration
  * declined should retry on a timer (createRestateRegistrationGate, src/index.ts).
- * Every path is logged once. Boot waits for successful registration and its hook;
- * unreachable is fatal, while declined conflicts retry. Per-call checks still answer
- * 503 restate-unavailable during the boot wait and runtime transients.
+ * The probe is only for an existing URI's 200 — a META0004 conflict never sends a
+ * dry run. Every path is logged once. Boot waits for successful registration and
+ * its hook; unreachable is fatal, while declined conflicts retry. Per-call checks
+ * still answer 503 restate-unavailable during the boot wait and runtime transients.
  */
 export async function register(deps: RegisterDeps = {}): Promise<RestateRegisterResult> {
   const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
@@ -261,7 +268,9 @@ export async function register(deps: RegisterDeps = {}): Promise<RestateRegister
     return { outcome: "registered-no-force" };
   }
 
-  const body = response.ok ? undefined : await safeJson(response);
+  // An existing URI's 200 carries the manifest Restate already knows, which the dry-run
+  // probe below compares against. An error answer carries the restate_code instead.
+  const body = await safeJson(response);
   const code = typeof body?.restate_code === "string" ? body.restate_code : undefined;
 
   if (!response.ok && code !== META0004_CONFLICT) {
@@ -270,29 +279,39 @@ export async function register(deps: RegisterDeps = {}): Promise<RestateRegister
     return { outcome: "unreachable", detail: message };
   }
 
+  const existingUri = response.ok;
+
   let nonCompleted: number | null;
+  let countFailure: string | undefined;
   try {
     nonCompleted = await queryInvocations(fetchImpl, adminBaseUrl, uri);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    console.error(
-      `[restate] endpoint registration conflict at ${uri} — invocation query threw (${message}), declining force`,
-    );
-    return { outcome: "declined-conflict", detail: "invocation count unknown" };
+    countFailure = `invocation query threw (${message})`;
+    nonCompleted = null;
+  }
+  if (nonCompleted === null && countFailure === undefined) {
+    countFailure = "could not determine non-completed invocations on the old deployment";
   }
 
-  if (nonCompleted === null) {
-    console.error(
-      `[restate] endpoint registration conflict at ${uri} — could not determine non-completed invocations on the old deployment, declining force`,
-    );
-    return { outcome: "declined-conflict", detail: "invocation count unknown" };
-  }
-
-  if (nonCompleted > 0) {
-    console.error(
-      `[restate] endpoint registration conflict at ${uri} — ${nonCompleted} non-completed invocation(s) on the old deployment, declining force`,
-    );
-    return { outcome: "declined-conflict", detail: `${nonCompleted} non-completed invocation(s)` };
+  if (nonCompleted !== 0) {
+    // A 200's two decline reasons (open calls, or a count it could not determine) both mean
+    // the services might be the same as before, so ask Restate before declining (AII-2471).
+    const probe = existingUri ? await probeServices(fetchImpl, adminBaseUrl, uri, body) : undefined;
+    if (probe?.unchanged) {
+      const openCalls = nonCompleted === null
+        ? "an unknown number of non-completed invocations"
+        : `${nonCompleted} non-completed invocation(s)`;
+      console.error(
+        `[restate] endpoint services at ${uri} are unchanged with ${openCalls} — registering without forcing; the open calls continue on the running code`,
+      );
+      return { outcome: "registered-no-force", detail: "services unchanged" };
+    }
+    const detail = nonCompleted === null ? "invocation count unknown" : `${nonCompleted} non-completed invocation(s)`;
+    const reason = countFailure ?? `${detail} on the old deployment`;
+    const probeNote = probe?.failure ? `; the services dry run ${probe.failure}` : "";
+    console.error(`[restate] endpoint registration conflict at ${uri} — ${reason}${probeNote}, declining force`);
+    return { outcome: "declined-conflict", detail };
   }
 
   let forced: Response;
@@ -315,16 +334,74 @@ export async function register(deps: RegisterDeps = {}): Promise<RestateRegister
   return { outcome: "registered-drained-force" };
 }
 
+/** `unchanged` when Restate re-read the same manifest; otherwise why the probe could not say so. */
+type ServiceProbe = { unchanged: true } | { unchanged: false; failure?: string };
+
+/**
+ * Asks Restate to re-read an existing URI and compares that manifest with the one the
+ * duplicate-URI 200 answered with (AII-2471). `force: true, dry_run: true` runs discovery and
+ * answers the services without registering or changing anything (verified against
+ * restate-server 1.7.10, 2026-12-16); its answer and the 200's differ only in `revision` and
+ * the order of lists and keys when the service set did not change.
+ *
+ * Fails closed: a missing manifest on either side, a rejected or thrown dry run, or an answer
+ * without a `services` list all answer `unchanged: false`, so the caller declines the force
+ * as before. The caller logs the outcome, so every path is logged once.
+ */
+async function probeServices(
+  fetchImpl: typeof fetch,
+  adminBaseUrl: string,
+  uri: string,
+  known: Record<string, unknown> | undefined,
+): Promise<ServiceProbe> {
+  // The 200 carried no manifest, so there is nothing to compare and no request to send.
+  if (known === undefined || !Array.isArray(known.services)) return { unchanged: false };
+  let response: Response;
+  try {
+    response = await postDeployment(fetchImpl, adminBaseUrl, uri, true, true);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { unchanged: false, failure: `threw (${message})` };
+  }
+  if (!response.ok) return { unchanged: false, failure: `answered HTTP ${response.status}` };
+  const candidate = await safeJson(response);
+  if (candidate === undefined || !Array.isArray(candidate.services)) return { unchanged: false, failure: "answered no services" };
+  return canonicalManifest(known) === canonicalManifest(candidate) ? { unchanged: true } : { unchanged: false };
+}
+
+/**
+ * One comparable text for a deployment manifest: `revision` removed at every depth (a dry
+ * run answers the next revision, not the registered one), object keys sorted, and every
+ * list sorted by its own canonical text — Restate answers the same set in another order.
+ */
+export function canonicalManifest(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalManifest).sort().join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([key]) => key !== "revision")
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, entry]) => `${JSON.stringify(key)}:${canonicalManifest(entry)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
 function postDeployment(
   fetchImpl: typeof fetch,
   adminBaseUrl: string,
   uri: string,
   force: boolean,
+  dryRun = false,
 ): Promise<Response> {
+  const body: Record<string, unknown> = { uri };
+  if (force) body.force = true;
+  if (dryRun) body.dry_run = true;
   return fetchImpl(`${adminBaseUrl}/deployments`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(force ? { uri, force: true } : { uri }),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(REGISTER_TIMEOUT_MS),
   });
 }
