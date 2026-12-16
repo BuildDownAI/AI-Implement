@@ -135,7 +135,9 @@ tab, whose **Save share** button calls the same tools, and restores it the same 
     `set_project_execution_mode` to restore the recorded mode. Check with
     `get_project_stage_settings`. The expected end state is the values recorded
     in step 1, except that `abTest: false` stays in the stored stage: no tool
-    removes the key, and the behavior is the same. This restore matches the
+    removes the key, and the behavior is the same. Also call `set_ab_test_share`
+    with the share recorded in step 1, and check it with `get_ab_test_share`, so
+    it is restored even when the section "Share of row 2" did not run. This restore matches the
     proved TEST baseline; nulling overrides does not restore arbitrary overrides.
 11. Close the test pull requests with `gh pr close`, and cancel the test issues
     with the pickup label removed.
