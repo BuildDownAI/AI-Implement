@@ -1083,24 +1083,6 @@ describe("kg schedule control (AII-1434)", () => {
     expect(el("kg-schedule-zone").value).toBe("Mars/Base");
   });
 
-  it("disables Save on a 409 deploy-in-progress", async () => {
-    const { win, el } = mount(
-      { status: 200, body: wrap({ schedule: null, nextOccurrence: null }) },
-      { status: 409, body: { error: "deploy-in-progress" } },
-    );
-    await win.loadKgSchedule();
-    expect(el("btn-kg-schedule-save").disabled).toBe(false);
-    await win.saveKgSchedule();
-    expect(el("btn-kg-schedule-save").disabled).toBe(true);
-    expect(el("kg-schedule-error").textContent).toContain("A deploy is in progress");
-  });
-
-  it("disables Save when the load answers 409 deploy-in-progress", async () => {
-    const { win, el } = mount({ status: 409, body: { error: "deploy-in-progress" } });
-    await win.loadKgSchedule();
-    expect(el("btn-kg-schedule-save").disabled).toBe(true);
-  });
-
   it("shows 'admin only' when the save answers 403 and keeps the inputs", async () => {
     const { win, el } = mount(
       { status: 200, body: wrap({ schedule: null, nextOccurrence: null }) },

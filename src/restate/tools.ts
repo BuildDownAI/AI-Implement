@@ -166,8 +166,9 @@ const TOOL_RETRY_POLICY: restate.RetryPolicy = { maxAttempts: 1, onMaxAttempts: 
  * (the ingress journals bodies), only the already-verified `Caller`. A caller must satisfy
  * `role` (equal, or admin) or hold the explicitly requested grant before `handler` runs. A handler
  * that throws is caught here and returned as an `isError` result rather than rethrown —
- * Restate retries a thrown non-terminal error indefinitely, which would turn a bug or a
- * transient failure into a hanging `tools/call` instead of the error result `/mcp` expects.
+ * Restate retries a thrown error by default, but a tool has one attempt, so Restate kills
+ * a tool call whose error leaves the handler and the caller gets no answer instead of the
+ * error result `/mcp` expects.
  * Restate's own suspension signal (thrown internally while an attempt awaits e.g.
  * `ctx.sleep()`/`ctx.call()`/`ctx.get()` across a not-yet-resolved journal entry, or a
  * dropped connection) is not a handler error — `restate.internal.isSuspendedError` detects
