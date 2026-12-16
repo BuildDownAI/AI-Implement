@@ -1958,3 +1958,53 @@ describe("a read cut off by a restart (AII-2447)", () => {
     }
   }, 90_000);
 });
+
+// AII-2455: the second outcome of a restart. A write cut off inside `ctx.run` meets a new endpoint that
+// still has the handler, so Restate runs the call once more instead of killing it. Either way no
+// invocation stays open. The run count of the step is not asserted: it depends on which of the two
+// processes is ready first.
+describe("a write cut off inside ctx.run by a restart, with the same handler in the new endpoint (AII-2455)", () => {
+  const held = gate("held write step");
+  const heldWrite = tool(
+    { description: "a write held open inside ctx.run", input: z.object({}), role: "admin", operation: "write" },
+    async (ctx): Promise<ToolResponse> => {
+      await ctx.run("held step", async () => {
+        await held.wait();
+        return "done";
+      }, { maxRetryAttempts: 1 });
+      return { content: [{ type: "text", text: "released" }] };
+    },
+  );
+  const sameTools = () => restate.service({ name: "restartWriteTools", handlers: { held_write: heldWrite } });
+
+  it("is completed with success after the restart and leaves no non-completed invocation", async () => {
+    const env = await startRetryEnabled([sameTools()]);
+    let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
+    try {
+      const uri = `http://127.0.0.1:${env.endpointPort()}`;
+      const sent = await fetch(`${env.baseUrl()}/restartWriteTools/held_write/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ caller: SYSTEM, args: {} }),
+      });
+      expect(sent.ok).toBe(true);
+      const { invocationId } = (await sent.json()) as { invocationId: string };
+      await held.reached();
+      replacement = await replaceEndpoint(env, [sameTools()]);
+      await env.startedRestateServer.restart();
+      // The gate does not re-arm, so the rerun on the new endpoint passes straight through.
+      held.release();
+      const rows = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocationId}'`),
+        (found) => found.length === 1 && found[0].status === "completed",
+        { label: "the cut-off write to be completed", timeoutMs: 30_000 },
+      );
+      expect(rows[0].completion_result).toBe("success");
+      expect(await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri)).toBe(0);
+    } finally {
+      held.release();
+      replacement?.close();
+      await env.stop();
+    }
+  }, 90_000);
+});

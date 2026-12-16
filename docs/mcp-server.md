@@ -235,7 +235,7 @@ only — the call never fails as a whole, and every other name still reports its
 own result. The tool is idempotent: a second call with the same settings reports
 `unchanged` where the first reported `applied`, so a consumer may retry it. Its
 side effect runs in one journaled `ctx.run` step under the one-attempt retry policy that every tool has
-(`maxAttempts: 1`, killed rather than re-delivered), so a replay of the
+(`maxAttempts: 1`), so a replay of the
 invocation does not apply the settings again.
 
 Recorded schema and exchanges (`applied`, `unchanged`, `no-credential`,
@@ -491,7 +491,7 @@ Placeholder. [AII-702](https://linear.app/eudoxus/issue/AII-702/accept-a-run-cap
 | Allowlist unreadable | 503 |
 | `kg_*` call with no provider, or a capability the provider lacks | tool result `isError: true` with the pre-migration text (`no memory provider is configured` / `Tool not supported by this memory provider: <tool>`); the tool is also absent from `tools/list` |
 | Any handler call — read or write — while Restate is unreachable | 503 `restate-unavailable`; `initialize` and `get_session_identity` still answer, since neither is a Restate handler — `get_session_identity`'s `refresh` field degrades to `null` rather than erroring |
-| Any handler call while a self-deploy hold is set | The call passes (AII-2448): Restate ends a tool call that a restart cuts off, so the drain is not pinned. The tool that starts work checks the hold itself: `trigger_kg_refresh` answers an embedded `{ status: 409, body: { error: "deploy-in-progress" } }`, and `trigger_workflow_sync` leaves its row `pending` for the poll. Not an outage: `GET /` reports `deploy.held` and `deploy.startedAt` |
+| Any handler call while a self-deploy hold is set | The call passes (AII-2448): a tool call that a restart cuts off does not stay open (Restate kills it, or runs it once more when the new version is already up and still has the handler), so the drain is not pinned. The tool that starts work checks the hold itself: `trigger_kg_refresh` answers an embedded `{ status: 409, body: { error: "deploy-in-progress" } }`, and `trigger_workflow_sync` leaves its row `pending` for the poll. Not an outage: `GET /` reports `deploy.held` and `deploy.startedAt` |
 | GET or DELETE on `/mcp` | 405 with `Allow: POST` |
 | Unknown JSON-RPC method / malformed tool name | JSON-RPC error `-32601` / `-32602` at HTTP 200 (a well-formed name Restate does not have instead returns the tool result `404 ...` with `isError: true`) |
 | Write call below the required role | tool result `isError: true`, `forbidden: <tool> requires the <role> role`; logged |

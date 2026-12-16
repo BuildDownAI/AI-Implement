@@ -12,14 +12,10 @@ function probes(overrides: Partial<RestateDrainProbes> = {}): RestateDrainProbes
 }
 
 describe("RestateDrainCoordinator", () => {
-  it("closes new external admission synchronously while leaving completion paths open", async () => {
+  it("moves to quiescing synchronously on begin", async () => {
     const drain = new RestateDrainCoordinator(probes());
-    expect(drain.permitsExternalCall()).toBe(true);
     expect(drain.begin().state).toBe("quiescing");
-    expect(drain.permitsExternalCall()).toBe(false);
-    expect(drain.permitsCompletion()).toBe(true);
     expect((await drain.status()).state).toBe("drained");
-    expect(drain.permitsExternalCall()).toBe(false);
   });
 
   it("blocks a queued/running/suspended old-deployment invocation", async () => {
@@ -39,7 +35,6 @@ describe("RestateDrainCoordinator", () => {
       const drain = new RestateDrainCoordinator(probes({ [key]: async () => 1 }));
       drain.begin();
       expect((await drain.status()).state).toBe("draining");
-      expect(drain.permitsExternalCall()).toBe(false);
     }
   });
 
@@ -62,7 +57,6 @@ describe("RestateDrainCoordinator", () => {
     expect((await drain.status()).state).toBe("drained");
     drain.complete();
     expect(drain.complete().state).toBe("drained");
-    expect(drain.permitsExternalCall()).toBe(false);
     expect(() => drain.abort()).toThrow("Cannot abort");
   });
 
@@ -76,7 +70,6 @@ describe("RestateDrainCoordinator", () => {
     expect(drain.abort().state).toBe("admission-open");
     resolveProbe(0);
     expect((await pending).state).toBe("admission-open");
-    expect(drain.permitsExternalCall()).toBe(true);
   });
 
   it("does not allow an older probe to overwrite a later unknown result", async () => {

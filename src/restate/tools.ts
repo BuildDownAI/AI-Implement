@@ -195,9 +195,10 @@ export function tool<I extends z.ZodType>(
         ...(opts.grant ? { "mcp.grant": opts.grant } : {}),
         ...(opts.grantOnly ? { "mcp.grantOnly": "true" } : {}),
       },
-      // Every tool, read or write, is killed after one attempt (AII-717, AII-2447, ADR 025
-      // amendments): a person waits on the answer and can repeat the call, and an open retrying
-      // read would block the next version's registration after a restart.
+      // Every tool, read or write, gets one attempt (AII-717, AII-2447, ADR 025 amendments): a person
+      // waits on the answer and can repeat the call. A call a restart cuts off does not stay open:
+      // Restate kills it, or runs it once more when the new version is already up and still has the
+      // handler. An open retrying read would block the next version's registration.
       retryPolicy: TOOL_RETRY_POLICY,
       inactivityTimeout: opts.inactivityTimeout,
       abortTimeout: opts.abortTimeout,
