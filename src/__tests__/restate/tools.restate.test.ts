@@ -1009,7 +1009,6 @@ describe("orchestratorTools (Restate)", () => {
 
       const result = await callTool("no_such_handler", {}, { ...SYSTEM, grants: [] }, {
         ingressBaseUrl: env.baseUrl(),
-        permitsExternalCall: () => true,
         restateReady: () => true,
       });
       expect(result.status).toBe("ok");
@@ -1758,6 +1757,40 @@ describe("orchestratorTools (Restate)", () => {
     expect(journalText(entries)).toContain("set-kg-base-settings");
   });
 
+  it("AII-2448: a real deploy hold lets reads, writes and a sync trigger through the ingress, and the sync row stays pending", async () => {
+    const env = environments.get("strict")!;
+    const teamKey = "HOLD-SYNC";
+    const hold = await import("../../deploy-hold.js");
+    const queue = await import("../../workflow-sync-queue.js");
+    upsertMapping(teamKey, makeMapping({ owner: "BuildDownAI", repo: "hold-sync" }));
+    hold.setDeployHold();
+    try {
+      const call = (name: string, args: Record<string, unknown>) =>
+        callTool(name, args, systemCaller(), { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
+      const read = await call("list_projects", {});
+      expect(read.status).toBe("ok");
+      const write = await call("set_project_run_limit", { teamKey, maxInProgressAiIssues: 5 });
+      expect(write.status).toBe("ok");
+      if (write.status !== "ok") throw new Error("unreachable");
+      expect(JSON.parse(write.content[0].text)).toEqual({ status: 200, body: { updated: true } });
+      const model = "aii-2448-hold-test";
+      const saved = await call("set_model_settings", { backend: "fly-machines", model, entry: { contextTokens: 1000000 } });
+      try {
+        expect(saved.status).toBe("ok");
+        if (saved.status !== "ok") throw new Error("unreachable");
+        expect(JSON.parse(saved.content[0].text)).toMatchObject({ [model]: { contextTokens: 1000000 } });
+      } finally {
+        await call("set_model_settings", { backend: "fly-machines", model, entry: null });
+      }
+      const sync = await call("trigger_workflow_sync", { teamKey });
+      if (sync.status !== "ok") throw new Error("unreachable");
+      const { body } = JSON.parse(sync.content[0].text) as { body: { syncJobId: number } };
+      expect(queue.getWorkflowSyncById(body.syncJobId)?.status).toBe("pending");
+    } finally {
+      hold.clearDeployHold();
+    }
+  });
+
   it("set_project_run_limit changes only the cap and refuses invalid or unauthorized calls", async () => {
     const env = environments.get("strict")!;
     const db = dedup.getDb();
@@ -1776,7 +1809,7 @@ describe("orchestratorTools (Restate)", () => {
     const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
     const invoke = (args: Record<string, unknown>, caller: Caller = systemCaller()) =>
       callTool("set_project_run_limit", args, caller, {
-        ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true,
+        ingressBaseUrl: env.baseUrl(), restateReady: () => true,
       });
     try {
       upsertMapping(teamKey, seeded);

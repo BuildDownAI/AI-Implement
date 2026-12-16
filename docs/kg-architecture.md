@@ -441,7 +441,7 @@ A held dry-run never reaches the gate. Any other report takes the unchanged succ
 **Deploy order (AII-1489).** Ship when no refresh is held: `get_kg_status` stage is not `awaiting-decision`. A
 run held on the old code is a suspended `KgRefresh.run` with no `KgRepo` hold, and it cannot replay into the new
 gate. A hold created by this code must be decided before a revert. After the deploy a hold costs the drain
-nothing, and `decide_kg_refresh` is still one of the two tools the deploy hold lets through. **Refresh graph
+nothing, and `decide_kg_refresh` still answers during a deploy hold, as every tool does. **Refresh graph
 now** stays refused.
 
 The page's Stop route sends the workflow's `cancel` and returns its answer. On 200 it writes nothing and destroys nothing (the workflow stops the machine and closes the row; the notice says "stop requested"). On 409 `no-refresh-in-flight` it stamps `failed` / `operator_cancelled` once, because no workflow will. Any other answer (`past-merge`, 503) is returned unchanged and the row is left alone. The route writes a refresh row only when no workflow will; the other writers are the workflow (`closeJobLog`, `cleanupCancelled`) and the reaper's max-age sweep (`src/reaper.ts`), which also writes `timed_out`.

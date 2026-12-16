@@ -89,7 +89,7 @@ describe("SelfDeploy durable phase machine", () => {
         await registered.reached();
         expect(isDeployHeld()).toBe(true);
         expect(releaseUnownedHold).not.toHaveBeenCalled();
-        expect(await callToolAsSystem("list_projects", {})).toEqual({ status: "deploy-held" });
+        expect(await callToolAsSystem("list_projects", {})).toEqual({ status: "unavailable" });
         registered.release();
         await pending;
         const active = current !== null && ["draining", "applying", "verifying"].includes(current);

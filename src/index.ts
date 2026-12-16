@@ -4292,7 +4292,7 @@ function kgToolAnswer(
   result: Awaited<ReturnType<typeof callToolAsSystem>>,
   isDeployHeld: () => boolean,
 ): { status: number; body: Record<string, unknown> } {
-  if (result.status === "unavailable" || result.status === "deploy-held") return kgUnavailableAnswer(isDeployHeld);
+  if (result.status === "unavailable") return kgUnavailableAnswer(isDeployHeld);
   const text = result.content[0]?.text ?? "";
   if (result.isError) return { status: 500, body: { error: text } };
   try {
@@ -4355,7 +4355,7 @@ export function makeKgRefreshAdminDeps(
       : callAsSystem("trigger_kg_refresh", { ...opts })), deployHeld),
     status: async () => {
       const r = await callAsSystem("get_kg_status", {});
-      if (r.status === "unavailable" || r.status === "deploy-held") {
+      if (r.status === "unavailable") {
         const answer = kgUnavailableAnswer(deployHeld);
         return answer.status === 409 ? { status: 409, body: { ...answer.body, deployHeld: true } } : answer;
       }
@@ -4375,7 +4375,7 @@ export function makeKgRefreshAdminDeps(
         // The gate run has ended once its snapshot is held, and the hold is a KgRepo record: the Stop goes through the
         // decision door, naming this row's trigger id so it never stops a different hold.
         const decided = await callAsSystem("decide_kg_refresh", { action: "cancel", triggerId: dispatchId });
-        if (decided.status === "unavailable" || decided.status === "deploy-held") return kgUnavailableAnswer(deployHeld);
+        if (decided.status === "unavailable") return kgUnavailableAnswer(deployHeld);
         if (!decided.isError) return { status: 200, body: { cancelled: true } };
         return { status: 409, body: { error: "no-refresh-in-flight" } };
       }

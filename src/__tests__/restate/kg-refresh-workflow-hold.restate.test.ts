@@ -261,7 +261,7 @@ describe("KgRefresh durable workflow — decision hold", () => {
     );
 
     const decideTool = async (env: RestateEnvironment, action: string, extra: Record<string, unknown> = {}) => {
-      const result = await callToolAsSystem("decide_kg_refresh", { action, ...extra }, { ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true });
+      const result = await callToolAsSystem("decide_kg_refresh", { action, ...extra }, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
       if (result.status !== "ok") throw new Error("decide_kg_refresh unavailable");
       return { isError: result.isError === true, text: result.content[0].text };
     };

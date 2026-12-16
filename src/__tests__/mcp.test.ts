@@ -243,9 +243,13 @@ vi.mock("../report-card.js", () => ({
   getReviewerScorecard: vi.fn(),
 }));
 
+// An in-memory stand-in for the settings-table hold: set/clear drive what the readers answer.
+const holdState = vi.hoisted(() => ({ startedAt: null as number | null }));
 vi.mock("../deploy-hold.js", () => ({
-  getDeployStartedAt: vi.fn(() => null),
-  isDeployHeld: vi.fn(() => false),
+  getDeployStartedAt: vi.fn(() => holdState.startedAt),
+  isDeployHeld: vi.fn(() => holdState.startedAt !== null),
+  setDeployHold: vi.fn(() => { holdState.startedAt ??= 1_700_000_000_000; }),
+  clearDeployHold: vi.fn(() => { holdState.startedAt = null; }),
 }));
 
 vi.mock("../orchestrator-settings.js", async (importOriginal) => ({
@@ -1022,27 +1026,42 @@ describe("handleMcpRequest", () => {
       expect(JSON.parse(result.body)).toEqual({ error: "restate-unavailable" });
     });
 
-    it("returns 409 deploy-in-progress with deployStartedAt and never contacts the ingress during a hold", async () => {
+    it.each([
+      ["get_tenant_health", {}],
+      ["set_model_settings", { backend: "anthropic", model: "claude-sonnet-5-5", entry: null }],
+    ])("passes %s to the ingress and returns its answer during a real hold", async (tool, toolArgs) => {
       const { callTool: realCallTool } = await vi.importActual<typeof import("../restate/tools-client.js")>("../restate/tools-client.js");
-      const deployHold = await import("../deploy-hold.js");
-      (deployHold.getDeployStartedAt as ReturnType<typeof vi.fn>).mockReturnValue(1_700_000_000_000);
-      const fake = fakeFetch({});
+      // The production hold: the real deploy-hold module over a real settings table.
+      const deployHold = await vi.importActual<typeof import("../deploy-hold.js")>("../deploy-hold.js");
+      const { default: Database } = await import("better-sqlite3");
+      const db = new Database(":memory:");
+      db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      (dedupMock.getDb as ReturnType<typeof vi.fn>).mockReturnValue(db);
+      deployHold.setDeployHold();
+      const fake = fakeFetch({ [`POST /orchestratorTools/${tool}`]: [{ json: { content: [{ type: "text", text: "done" }] } }] });
       (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockImplementationOnce(
         (name: string, args: Record<string, unknown>, caller: Caller) =>
-          realCallTool(name, args, caller, { fetchImpl: fake.fetch, permitsExternalCall: () => false }),
+          realCallTool(name, args, caller, { fetchImpl: fake.fetch, restateReady: () => true }),
       );
-      const result = await callMcp(
-        { authorization: "Bearer tok" },
-        true,
-        null,
-        BASE_URL,
-        "POST",
-        JSON.stringify({ jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
-      );
-      expect(result.statusCode).toBe(409);
-      expect(JSON.parse(result.body)).toEqual({ error: "deploy-in-progress", deployStartedAt: 1_700_000_000_000 });
-      expect(fake.calls).toHaveLength(0);
-      (deployHold.getDeployStartedAt as ReturnType<typeof vi.fn>).mockReturnValue(null);
+      try {
+        expect(deployHold.isDeployHeld()).toBe(true);
+        const result = await callMcp(
+          { authorization: "Bearer tok" },
+          true,
+          null,
+          BASE_URL,
+          "POST",
+          JSON.stringify({ jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: tool, arguments: toolArgs } }),
+        );
+        expect(result.statusCode).toBe(200);
+        expect(JSON.stringify(JSON.parse(result.body))).toContain("done");
+        expect(fake.calls).toHaveLength(1);
+        expect(fake.calls[0].url.pathname).toBe(`/orchestratorTools/${tool}`);
+      } finally {
+        deployHold.clearDeployHold();
+        expect(deployHold.isDeployHeld()).toBe(false);
+        db.close();
+      }
     });
 
     it.each<[string, Reply]>([
@@ -1055,7 +1074,7 @@ describe("handleMcpRequest", () => {
       const fake = fakeFetch({ "POST /orchestratorTools/get_tenant_health": [ingressReply] });
       (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockImplementationOnce(
         (name: string, args: Record<string, unknown>, caller: Caller) =>
-          realCallTool(name, args, caller, { fetchImpl: fake.fetch, permitsExternalCall: () => true, restateReady: () => true }),
+          realCallTool(name, args, caller, { fetchImpl: fake.fetch, restateReady: () => true }),
       );
       const result = await callMcp(
         { authorization: "Bearer tok" },
@@ -3236,7 +3255,6 @@ describe("/mcp runner-backend writes (AII-1271)", () => {
   });
 
   it.each([
-    ["deploy-held", { status: "deploy-held" }],
     ["unavailable", { status: "unavailable" }],
     ["isError", { status: "ok", content: [], isError: true }],
   ])("set_runner_backend skips the refresh on %s", async (_label, outcome) => {
