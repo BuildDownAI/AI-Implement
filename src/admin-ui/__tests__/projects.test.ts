@@ -731,21 +731,58 @@ describe("projects page agents tab", () => {
     ...overrides,
   });
 
-  function mountAgents(opts: { defaults?: Mapping; stored?: Mapping; accounts?: Mapping[]; put?: { status: number; body: Mapping }; refusedSave?: { status: number; body: unknown } } = {}) {
+  /** What the page's `window.api` reads back: an HTTP answer whose body is `body`. */
+  type ApiAnswer = { ok: boolean; status: number; body: unknown };
+
+  /** A successful tool answer carrying `value` as its JSON text. */
+  const toolAnswer = (value: unknown): ApiAnswer => ({
+    ok: true,
+    status: 200,
+    body: { content: [{ type: "text", text: JSON.stringify(value) }], isError: false },
+  });
+
+  /** A tool refusal: HTTP 200 with `isError` and plain text, as `POST /api/tools/<name>` answers one. */
+  const toolRefusal = (text: string): ApiAnswer => ({
+    ok: true,
+    status: 200,
+    body: { content: [{ type: "text", text }], isError: true },
+  });
+
+  function mountAgents(opts: {
+    defaults?: Mapping;
+    stored?: Mapping;
+    accounts?: Mapping[];
+    put?: { status: number; body: Mapping };
+    refusedSave?: { status: number; body: unknown };
+    /** The share read's answer, or a promise for it so a test can hold the answer back. */
+    shareRead?: ApiAnswer | Promise<ApiAnswer> | ((teamKey: string) => ApiAnswer | Promise<ApiAnswer>);
+    shareSave?: ApiAnswer;
+  } = {}) {
     const m = mountProjects(makeMapping({ executionMode: "fly-machines" }), { save: opts.refusedSave });
     const calls: { url: string; method: string; body: unknown }[] = [];
     const base = m.win.api;
     m.win.api = async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method ?? "GET";
       calls.push({ url, method, body: init?.body ? JSON.parse(init.body) : undefined });
-      if (url === "/api/mappings/AII/agent-config" && method === "GET") {
-        return { ok: true, status: 200, json: async () => ({ projectKey: "AII", enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES, ...opts.stored }) };
+      const configKey = /^\/api\/mappings\/([^/]+)\/agent-config$/.exec(url)?.[1];
+      if (configKey && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ projectKey: configKey, enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES, ...opts.stored }) };
       }
       if (url === "/api/agent-defaults") return { ok: true, status: 200, json: async () => opts.defaults ?? defaults };
       if (url === "/api/model-accounts") return { ok: true, status: 200, json: async () => ({ accounts: opts.accounts ?? [account()] }) };
       if (url === "/api/mappings/AII/agent-config" && method === "PUT") {
         const r = opts.put ?? { status: 200, body: { enabled: true, stages: {} } };
         return { ok: r.status < 400, status: r.status, json: async () => r.body };
+      }
+      if (url === "/api/tools/get_ab_test_share") {
+        const read = opts.shareRead ?? toolAnswer({ teamKey: "AII", every: 2 });
+        const teamKey = (init?.body ? JSON.parse(init.body).args?.teamKey : "") as string;
+        const r = await (typeof read === "function" ? read(teamKey) : read);
+        return { ok: r.ok, status: r.status, json: async () => r.body };
+      }
+      if (url === "/api/tools/set_ab_test_share") {
+        const r = opts.shareSave ?? toolAnswer({ teamKey: "AII", every: 2 });
+        return { ok: r.ok, status: r.status, json: async () => r.body };
       }
       return base(url, init);
     };
@@ -786,7 +823,7 @@ describe("projects page agents tab", () => {
     for (const stage of ["implementation", "planning", "review"]) {
       expect(checkbox(stage).closest("label")!.textContent).toContain("A/B test: divide issues between row 1 and row 2 of the account list");
       expect(checkbox(stage).disabled).toBe(false);
-      expect(checkbox(stage).parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project are split evenly between row 1 and row 2. Each later run of an issue keeps its row.");
+      expect(checkbox(stage).parentElement!.nextElementSibling!.textContent).toBe("When set, new issues of this project are divided between row 1 and row 2 by the A/B test share below. Each later run of an issue keeps its row.");
     }
     expect(checkbox("planning").checked).toBe(true);
     expect(checkbox("implementation").checked).toBe(false);
@@ -796,8 +833,9 @@ describe("projects page agents tab", () => {
 
   it.each(["legacy", "configured"])("saves and reloads independent A/B test checkboxes in %s mode", async (mode) => {
     const stored: Mapping = { mode, stages: { planning: { abTest: true } } };
-    const m = mountAgents({ stored });
+    const m = mountAgents({ stored, shareRead: toolAnswer({ teamKey: "AII", every: 3 }) });
     await open(m);
+    await m.win.abTestShareLoaded();
     const checkbox = (stage: string) => m.doc.querySelector<HTMLInputElement>(`[data-ag-ab-test][data-stage="${stage}"]`)!;
     expect(m.doc.getElementById("md-agents-save")!.textContent).toBe("Save agent settings");
     checkbox("review").checked = true;
@@ -808,6 +846,9 @@ describe("projects page agents tab", () => {
       expect(checkbox(stage).checked).toBe(true);
       expect(checkbox(stage).disabled).toBe(false);
     }
+    // A stage render leaves the share control, which lives outside the stage blocks, alone.
+    expect(shareControls(m.doc).select.value).toBe("3");
+    expect(shareControls(m.doc).save.disabled).toBe(false);
     await m.win.saveAgentConfig();
     expect(puts(m).at(-1)!.body).toEqual({ stages: { implementation: { abTest: true }, review: { abTest: true } } });
     stored.stages = { implementation: { abTest: true }, planning: { abTest: true }, review: { abTest: true } };
@@ -816,6 +857,142 @@ describe("projects page agents tab", () => {
       expect(checkbox(stage).checked).toBe(true);
       expect(checkbox(stage).disabled).toBe(false);
     }
+  });
+
+  function shareControls(doc: Document) {
+    return {
+      select: doc.getElementById("md-agents-share-every") as HTMLSelectElement,
+      save: doc.getElementById("md-agents-share-save") as HTMLButtonElement,
+      status: doc.getElementById("md-agents-share-status")!,
+    };
+  }
+
+  async function openWithShare(m: ReturnType<typeof mountAgents>) {
+    await open(m);
+    await m.win.abTestShareLoaded();
+  }
+
+  it("offers exactly 2 to 10 with the two endpoint labels", async () => {
+    const m = mountAgents();
+    await openWithShare(m);
+    const options = Array.from(shareControls(m.doc).select.options);
+    expect(options.map((o) => o.value)).toEqual(["2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+    expect(options[0].textContent).toBe("2 (50/50)");
+    expect(options[options.length - 1].textContent).toBe("10 (90/10)");
+  });
+
+  it("leaves the share disabled until the read answers, then fills the list and enables both", async () => {
+    let answer!: (a: ApiAnswer) => void;
+    const pending = new Promise<ApiAnswer>((resolve) => { answer = resolve; });
+    const m = mountAgents({ shareRead: pending });
+    await open(m);
+    const c = shareControls(m.doc);
+    expect([c.select.disabled, c.save.disabled]).toEqual([true, true]);
+
+    answer(toolAnswer({ teamKey: "AII", every: 3 }));
+    await m.win.abTestShareLoaded();
+    expect([c.select.value, c.select.disabled, c.save.disabled]).toEqual(["3", false, false]);
+  });
+
+  const unreadableShares: [string, ApiAnswer][] = [
+    ["an HTTP failure", { ok: false, status: 503, body: { error: "restate-unavailable" } }],
+    ["a tool refusal", toolRefusal("mapping-not-found")],
+    ["an answer with no whole number", toolAnswer({ teamKey: "AII" })],
+    ["a non-integer every", toolAnswer({ teamKey: "AII", every: 2.5 })],
+    ["an out-of-range every", toolAnswer({ teamKey: "AII", every: 11 })],
+  ];
+
+  it.each(unreadableShares)("keeps the share disabled on %s, with its own message, and the other settings usable", async (_name, shareRead) => {
+    const m = mountAgents({ shareRead });
+    await openWithShare(m);
+    const c = shareControls(m.doc);
+    expect([c.select.disabled, c.save.disabled]).toEqual([true, true]);
+    expect(c.status.textContent).toBe("The A/B test share could not be read. The other agent settings still load and save.");
+    expect(c.status.classList.contains("hidden")).toBe(false);
+    expect(m.doc.getElementById("md-agents-error")!.classList.contains("hidden")).toBe(true);
+    expect(m.doc.getElementById("md-agents-stages")!.children).toHaveLength(3);
+    expect((m.doc.getElementById("md-agents-save") as HTMLButtonElement).disabled).toBe(false);
+    const mode = field(m.doc, "mode", "review", "model");
+    mode.value = "override";
+    fire(m.doc, mode);
+    await m.win.saveAgentConfig();
+    expect(puts(m).at(-1)!.body).toEqual({ stages: { review: { model: "gpt-default" } } });
+  });
+
+  it("does not let a late answer for the previous project fill the next one", async () => {
+    let answer!: (a: ApiAnswer) => void;
+    const pending = new Promise<ApiAnswer>((resolve) => { answer = resolve; });
+    const m = mountAgents({ shareRead: pending });
+    await open(m);
+    // Opening another project is what changes the original key the load checks after its answer.
+    (m.doc.getElementById("md-team-key-orig") as HTMLInputElement).value = "OTHER";
+    answer(toolAnswer({ teamKey: "AII", every: 7 }));
+    await m.win.abTestShareLoaded();
+    const c = shareControls(m.doc);
+    expect([c.select.value, c.select.disabled, c.save.disabled, c.status.textContent]).toEqual(["", true, true, ""]);
+  });
+
+  it("empties the share list while the next project's read runs and after it fails", async () => {
+    let answerB!: (a: ApiAnswer) => void;
+    const pendingB = new Promise<ApiAnswer>((resolve) => { answerB = resolve; });
+    const m = mountAgents({
+      shareRead: (key) => (key === "AII" ? toolAnswer({ teamKey: "AII", every: 10 }) : pendingB),
+    });
+    await open(m);
+    await m.win.abTestShareLoaded();
+    const c = shareControls(m.doc);
+    expect(c.select.value).toBe("10");
+
+    m.win.openMappingDialog("BBB");
+    expect([c.select.value, c.select.disabled, c.save.disabled]).toEqual(["", true, true]);
+    answerB({ ok: false, status: 503, body: { error: "restate-unavailable" } });
+    await m.win.abTestShareLoaded();
+    expect([c.select.value, c.select.selectedIndex, c.select.disabled, c.save.disabled]).toEqual(["", -1, true, true]);
+    expect(c.status.textContent).toBe("The A/B test share could not be read. The other agent settings still load and save.");
+  });
+
+  it("saves the share with its own button, sending only the project and the number", async () => {
+    const m = mountAgents({ shareSave: toolAnswer({ teamKey: "AII", every: 4 }) });
+    await openWithShare(m);
+    const c = shareControls(m.doc);
+    c.select.value = "4";
+    await m.win.saveAbTestShare();
+    const posts = m.calls.filter((call) => call.url === "/api/tools/set_ab_test_share");
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body).toEqual({ args: { teamKey: "AII", every: 4 } });
+    expect(c.status.textContent).toBe("A/B test share saved. It applies to new issues only.");
+    expect(c.status.classList.contains("error")).toBe(false);
+    expect(m.doc.getElementById("md-agents-error")!.classList.contains("hidden")).toBe(true);
+  });
+
+  it("sends no share with Save agent settings", async () => {
+    const m = mountAgents();
+    await openWithShare(m);
+    const checkbox = m.doc.querySelector<HTMLInputElement>('[data-ag-ab-test][data-stage="review"]')!;
+    checkbox.checked = true;
+    fire(m.doc, checkbox);
+    await m.win.saveAgentConfig();
+    expect(m.calls.filter((call) => call.url === "/api/tools/set_ab_test_share")).toHaveLength(0);
+    const put = puts(m).at(-1)!;
+    expect(put.body).toEqual({ stages: { review: { abTest: true } } });
+    expect(JSON.stringify(put.body)).not.toContain("every");
+  });
+
+  const saveFailures: [string, ApiAnswer, string][] = [
+    ["a failed save", { ok: false, status: 500, body: { error: "Internal server error" } }, "Could not save the A/B test share"],
+  ];
+
+  it.each(saveFailures)("keeps the chosen number on %s, with its own message", async (_name, shareSave, message) => {
+    const m = mountAgents({ shareSave });
+    await openWithShare(m);
+    const c = shareControls(m.doc);
+    c.select.value = "6";
+    await m.win.saveAbTestShare();
+    expect(c.select.value).toBe("6");
+    expect([c.select.disabled, c.save.disabled]).toEqual([false, false]);
+    expect(c.status.textContent).toContain(message);
+    expect(c.status.classList.contains("error")).toBe(true);
+    expect(m.doc.getElementById("md-agents-error")!.classList.contains("hidden")).toBe(true);
   });
 
   const claudeAccount = (overrides: Mapping = {}) => account({

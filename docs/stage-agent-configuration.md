@@ -59,6 +59,16 @@ The project Agents tab exposes “A/B test: divide issues between row 1 and row 
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Each stage's checkbox is set on its own.
 The admin-only `set_project_stage` tool can also set `abTest`.
+
+Below the stage blocks the same tab shows the project's share as one list, **A/B test share: row 2
+gets one new issue in every**, with the numbers 2 (`2 (50/50)`) to 10 (`10 (90/10)`). The tab reads
+it with `get_ab_test_share` and **Save share** writes it with the admin-only `set_ab_test_share`
+tool, so it has a button of its own: **Save agent settings** checks the project's readiness and can
+refuse, while a share change needs no such check. The list and button stay disabled until the read
+answers with a whole number from 2 to 10, and a read that fails, a refused tool, or a late answer
+for a project the operator has since left leaves them disabled with a message of their own while
+the rest of the tab still loads and saves. A saved share applies to new issues only, with no
+deploy; an issue that already has a row keeps it.
 Managed dispatch asks ModelAbTest for the row of each stage the admission runs:
 
 | Admission kind | Stages it asks for |
@@ -76,19 +86,28 @@ outcome measure counts it, and it has no review usage.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
 ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
-every stage currently under test: each row is one bit of the issue's mix, taken at the
-stage's position among the stages under test in `AB_TEST_STAGE_NAMES` order. A single
-stage under test therefore reads the lowest bit and alternates every issue; two stages
-under test use two bits and the counter cycles all four mixes. The counter never resets,
+every stage currently under test. With the default share `every` 2, each row is one bit of
+the issue's mix, taken at the stage's position among the stages under test in
+`AB_TEST_STAGE_NAMES` order: a single stage under test reads the lowest bit and alternates
+every issue, and two stages under test use two bits and the counter cycles all four mixes.
+With `every` 3 to 10, a stage's row is `second` when
+`(mix + position) % every === every - 1`, where `position` is the stage's place among the
+stages under test: row 2 gets one new issue in every `every`, so 2 is 50/50 and 10 is
+90/10. The share is stored on the project's `ModelAbTest` object (absent means 2) and is
+saved with the admin-only `set_ab_test_share` tool, or `ModelAbTest.setEvery`; a saved
+number takes effect at the next new issue, with no deploy. With more than one stage under
+test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
+stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9.
+The counter never resets,
 so which row comes first depends on where it stands.
 The assigned rows are stored per issue and stage and reused on every later call, so
-toggling another stage does not move an issue that already has a row. A stage enabled
-after the issue started gets its row at its first run and keeps it from then on. A mix
-stored before rows were persisted is frozen at the fixed-bit rows the earlier code gave
-it (implementation bit 0, planning bit 1, review bit 2), so deployment changes no stored
-assignment. If the object does not answer, preparation holds with `preparation_failed`;
-it never guesses a row. An issue that started before the toggle was on gets its row at
-its next run.
+toggling another stage or saving a new share does not move an issue that already has a
+row. A stage enabled after the issue started gets its row at its first run and keeps it
+from then on. A mix stored before rows were persisted is frozen at the fixed-bit rows the
+earlier code gave it (implementation bit 0, planning bit 1, review bit 2), so deployment
+changes no stored assignment, and a legacy row answers every stage. If the object does
+not answer, preparation holds with `preparation_failed`; it never guesses a row. An issue
+that started before the toggle was on gets its row at its next run.
 Preparation receives `abTests`, one assigned row, stage and tracker issue id per stage, with
 duplicate stages rejected. Issue model overrides drop only the matching stage’s record. The stage is
 a value on both the request and the stored record, so the same code serves planning and

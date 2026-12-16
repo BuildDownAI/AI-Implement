@@ -310,12 +310,17 @@ summed from these sorted entries, preserving null when all entries are null.
 A project may run the A/B test on `implementation`, `planning` and `review` at the same time; each
 stage's toggle is independent. Row assignment and the `abTest` setting are described in
 [A/B test toggle](stage-agent-configuration.md#ab-test-toggle). One counter per project gives
-every new issue the next mix of rows for the stages under test. Each stage reads one bit of
-that mix at its position among the stages currently under test, so a single stage alternates
-every issue and two stages under test give four mixes. Each stage therefore splits its own
-issues evenly between row 1 and row 2, whether one stage or both are under test. An issue
-keeps its mix and its per-stage rows for every later run; toggling another stage does not
-move a row that was already assigned.
+every new issue the next mix of rows for the stages under test. With the default share `every`
+2, each stage reads one bit of that mix at its position among the stages currently under test,
+so a single stage alternates every issue and two stages under test give four mixes. With
+`every` 3 to 10, a stage gets row 2 when `(mix + position) % every === every - 1`: one new
+issue in every `every`, so 2 is 50/50 and 10 is 90/10, saved per project and applied at the
+next new issue with no deploy. Each stage therefore gets row 2 once in every `every` issues,
+an even split only at 2, whether one stage or more are under test; with more than one stage
+under test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
+stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9. An issue
+keeps its mix and its per-stage rows for every later run; toggling another
+stage or saving a new share does not move a row that was already assigned.
 
 `get_fleet_report` returns one `abTest` entry per stored project and stage under test
 (`planning`, `implementation` or `review`). A project testing multiple stages has entries
@@ -359,8 +364,9 @@ those rows use their base rates.
   values come from the planning runs. The Reports page labels that distinction.
 
 A group is selected only by its own stage's row, so the row an issue holds in the other stage
-never decides which group it falls in or what that group reports. Because the counter balances
-each stage on its own, both entries stay comparable when two stages run together.
+never decides which group it falls in or what that group reports. Because each stage gets the
+same share of row 2 (one in every `every`), both entries stay comparable when two stages run
+together; with more than one stage under test, use 2 or 10.
 
 A run whose stored account or model differs from its row, or that fell back to row 1 with
 `reason: "no-second-row"`, is counted in `movedIssues` and excluded from the comparison

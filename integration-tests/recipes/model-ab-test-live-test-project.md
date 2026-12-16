@@ -18,14 +18,19 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
   orchestrator default, or the project's fallback account and fallback model.
 - Orchestrator MCP, admin role: `get_project_stage_settings`, `list_projects`,
   `set_project_execution_mode`, `set_project_stage`, `get_issue_report_card`,
-  `get_fleet_report`.
+  `get_fleet_report`, `get_ab_test_share`, `set_ab_test_share`.
+- Share: the steps and asserts below need the share 2 (50/50, its default). Read it
+  with `get_ab_test_share` as part of step 1 and, if it is not 2, save 2 with
+  `set_ab_test_share` before step 5. The stored number is restored at the end of the
+  test; the "Share of row 2" section below proves the share itself.
 - Tracker connector to file, label and cancel issues; `gh` for the pull request
   request comment and closing test pull requests.
 
 ## Steps and asserts
 
 1. Record the TEST project settings: `get_project_stage_settings` for stages,
-   agent mode and revision; `list_projects` for execution mode.
+   agent mode and revision; `list_projects` for execution mode; `get_ab_test_share`
+   for the stored share, which the "Share of row 2" section restores.
 2. If the backend changes for the test, call `set_project_execution_mode`.
 3. Set the test in one `set_project_stage` call with the stage under test, the
    four row 1 values and `abTest: true`.
@@ -98,6 +103,31 @@ toggle and its own row from the issue's mix.
 - Restore each stage with `abTest: false` as in step 10, then cancel the issues
   and close the pull requests.
 
+## Share of row 2
+
+This section proves the project's A/B test share, independently of the steps above.
+It needs implementation under test (`abTest: true`) and the share recorded in step 1.
+
+1. Put implementation under test with the share 2 (`set_ab_test_share` with
+   `every: 2`). File and label two new issues as in steps 5–6. Each issue gets one
+   row, first and second, in label order (or second and first when the counter
+   starts odd); assert the two differ with `get_issue_report_card`.
+2. Save the share 3 with `set_ab_test_share`. File and label three new issues. With
+   three issues in a row and `every: 3`, exactly one of them has the row `second`;
+   assert the three rows with `get_issue_report_card`. No deploy is necessary: the
+   saved share takes effect at the next new issue.
+3. Start one more run of one issue from step 1 with a request comment on its pull
+   request using `gh`. Assert with `get_issue_report_card` that the new run has the
+   same row as the issue's first run, although the share changed since.
+4. Save the share that was stored before the test, the number recorded in step 1, with
+   `set_ab_test_share`. Read it back with `get_ab_test_share` and assert it is that
+   number. Cancel the issues and close their pull requests as in step 11.
+
+The orchestrator's MCP connector can show the tool list from before a deploy: after a
+deploy, `get_ab_test_share` and `set_ab_test_share` may be missing from the connector
+until it refreshes. In that case the operator saves the share on the project's Agents
+tab, whose **Save share** button calls the same tools, and restores it the same way.
+
 ## Restore and cleanup
 
 10. Call `set_project_stage` for the stage under test with `agent`, `provider`,
@@ -105,7 +135,9 @@ toggle and its own row from the issue's mix.
     `set_project_execution_mode` to restore the recorded mode. Check with
     `get_project_stage_settings`. The expected end state is the values recorded
     in step 1, except that `abTest: false` stays in the stored stage: no tool
-    removes the key, and the behavior is the same. This restore matches the
+    removes the key, and the behavior is the same. Also call `set_ab_test_share`
+    with the share recorded in step 1, and check it with `get_ab_test_share`, so
+    it is restored even when the section "Share of row 2" did not run. This restore matches the
     proved TEST baseline; nulling overrides does not restore arbitrary overrides.
 11. Close the test pull requests with `gh pr close`, and cancel the test issues
     with the pickup label removed.
