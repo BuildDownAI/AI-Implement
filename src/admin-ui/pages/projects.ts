@@ -1308,6 +1308,8 @@ export const projectsScript = `
     document.getElementById('md-agents-body').classList.toggle('hidden', isNew);
     agentState = null;
     // The share is loaded apart from the agent config so a failed read leaves the other settings usable.
+    // No selection until this project's share is read, so another project's number never shows.
+    document.getElementById('md-agents-share-every').value = '';
     document.getElementById('md-agents-share-every').disabled = true;
     document.getElementById('md-agents-share-save').disabled = true;
     agShareStatus('');

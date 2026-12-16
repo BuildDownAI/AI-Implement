@@ -755,7 +755,7 @@ describe("projects page agents tab", () => {
     put?: { status: number; body: Mapping };
     refusedSave?: { status: number; body: unknown };
     /** The share read's answer, or a promise for it so a test can hold the answer back. */
-    shareRead?: ApiAnswer | Promise<ApiAnswer>;
+    shareRead?: ApiAnswer | Promise<ApiAnswer> | ((teamKey: string) => ApiAnswer | Promise<ApiAnswer>);
     shareSave?: ApiAnswer;
   } = {}) {
     const m = mountProjects(makeMapping({ executionMode: "fly-machines" }), { save: opts.refusedSave });
@@ -764,8 +764,9 @@ describe("projects page agents tab", () => {
     m.win.api = async (url: string, init?: { method?: string; body?: string }) => {
       const method = init?.method ?? "GET";
       calls.push({ url, method, body: init?.body ? JSON.parse(init.body) : undefined });
-      if (url === "/api/mappings/AII/agent-config" && method === "GET") {
-        return { ok: true, status: 200, json: async () => ({ projectKey: "AII", enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES, ...opts.stored }) };
+      const configKey = /^\/api\/mappings\/([^/]+)\/agent-config$/.exec(url)?.[1];
+      if (configKey && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ projectKey: configKey, enabled: false, mode: "legacy", stages: {}, abTestStages: AB_TEST_STAGE_NAMES, ...opts.stored }) };
       }
       if (url === "/api/agent-defaults") return { ok: true, status: 200, json: async () => opts.defaults ?? defaults };
       if (url === "/api/model-accounts") return { ok: true, status: 200, json: async () => ({ accounts: opts.accounts ?? [account()] }) };
@@ -774,7 +775,9 @@ describe("projects page agents tab", () => {
         return { ok: r.status < 400, status: r.status, json: async () => r.body };
       }
       if (url === "/api/tools/get_ab_test_share") {
-        const r = await (opts.shareRead ?? toolAnswer({ teamKey: "AII", every: 2 }));
+        const read = opts.shareRead ?? toolAnswer({ teamKey: "AII", every: 2 });
+        const teamKey = (init?.body ? JSON.parse(init.body).args?.teamKey : "") as string;
+        const r = await (typeof read === "function" ? read(teamKey) : read);
         return { ok: r.ok, status: r.status, json: async () => r.body };
       }
       if (url === "/api/tools/set_ab_test_share") {
@@ -926,7 +929,26 @@ describe("projects page agents tab", () => {
     answer(toolAnswer({ teamKey: "AII", every: 7 }));
     await m.win.abTestShareLoaded();
     const c = shareControls(m.doc);
-    expect([c.select.value, c.select.disabled, c.save.disabled, c.status.textContent]).toEqual(["2", true, true, ""]);
+    expect([c.select.value, c.select.disabled, c.save.disabled, c.status.textContent]).toEqual(["", true, true, ""]);
+  });
+
+  it("empties the share list while the next project's read runs and after it fails", async () => {
+    let answerB!: (a: ApiAnswer) => void;
+    const pendingB = new Promise<ApiAnswer>((resolve) => { answerB = resolve; });
+    const m = mountAgents({
+      shareRead: (key) => (key === "AII" ? toolAnswer({ teamKey: "AII", every: 10 }) : pendingB),
+    });
+    await open(m);
+    await m.win.abTestShareLoaded();
+    const c = shareControls(m.doc);
+    expect(c.select.value).toBe("10");
+
+    m.win.openMappingDialog("BBB");
+    expect([c.select.value, c.select.disabled, c.save.disabled]).toEqual(["", true, true]);
+    answerB({ ok: false, status: 503, body: { error: "restate-unavailable" } });
+    await m.win.abTestShareLoaded();
+    expect([c.select.value, c.select.selectedIndex, c.select.disabled, c.save.disabled]).toEqual(["", -1, true, true]);
+    expect(c.status.textContent).toBe("The A/B test share could not be read. The other agent settings still load and save.");
   });
 
   it("saves the share with its own button, sending only the project and the number", async () => {
