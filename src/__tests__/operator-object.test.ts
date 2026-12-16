@@ -287,33 +287,51 @@ describe("refresh (real handler, via a fake ObjectContext) — stale-hash clearA
   });
 });
 
-describe("RestateRefreshAuthority — unavailable against an unroutable ingress", () => {
-  it("does not invoke the old endpoint after drain admission closes", async () => {
-    const sidecar = ingress({});
-    const authority = new RestateRefreshAuthority({
-      ingressBaseUrl: UNROUTABLE_INGRESS,
-      fetchImpl: sidecar.fetch,
-      accessTokenTtlMs: 3600_000,
-      permitsExternalCall: () => false,
-    });
-    expect(await authority.describe("c1")).toEqual({ status: "unavailable" });
-    expect(sidecar.calls).toHaveLength(0);
-  });
-
-  it("uses the deploy hold as the default admission barrier", async () => {
+describe("RestateRefreshAuthority — calls the ingress during a real deploy hold", () => {
+  it("calls the ingress during a real deploy hold", async () => {
     const { setDeployHold, clearDeployHold } = deployHold;
     const sidecar = ingress({ describe: { json: { expiresAt: null } } });
     const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, fetchImpl: sidecar.fetch, accessTokenTtlMs: 3600_000 });
     setDeployHold();
     try {
-      expect(await authority.describe("c1")).toEqual({ status: "unavailable" });
-      expect(sidecar.calls).toHaveLength(0);
+      expect(await authority.describe("c1")).toEqual({ status: "ok", expiresAt: null });
+      expect(sidecar.calls).toHaveLength(1);
     } finally {
       clearDeployHold();
     }
-    expect(await authority.describe("c1")).toEqual({ status: "ok", expiresAt: null });
-    expect(sidecar.calls).toHaveLength(1);
   });
+  it("issue() posts to the ingress and succeeds during a real deploy hold", async () => {
+    const { setDeployHold, clearDeployHold } = deployHold;
+    const sidecar = ingress({ issue: { json: null } });
+    const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, fetchImpl: sidecar.fetch, accessTokenTtlMs: 3600_000 });
+    setDeployHold();
+    try {
+      const outcome = await authority.issue({ clientId: "c1", email: "ada@eudoxus.ai", sub: "sub-1", provider: "google" });
+      expect(outcome).toMatchObject({ status: "ok" });
+      expect(sidecar.calls.map((c) => c.url.pathname)).toEqual(["/Operator/c1/issue"]);
+    } finally {
+      clearDeployHold();
+    }
+  });
+
+  it("rotate() reads the identity and posts to refresh during a real deploy hold", async () => {
+    vi.stubEnv("OPERATOR_REFRESH_TOKEN_KEY", "hold-test-refresh-key");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const { setDeployHold, clearDeployHold } = deployHold;
+    const sidecar = ingress({ identity: identityOk, refresh: refreshOk });
+    const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, fetchImpl: sidecar.fetch, accessTokenTtlMs: 3600_000 });
+    setDeployHold();
+    try {
+      const outcome = await authority.rotate({ refreshToken: "old-raw-token", clientId: "c1" });
+      expect(outcome).toMatchObject({ status: "ok" });
+      expect(sidecar.calls.map((c) => c.url.pathname)).toEqual(["/Operator/c1/identity", "/Operator/c1/refresh"]);
+    } finally {
+      clearDeployHold();
+    }
+  });
+});
+
+describe("RestateRefreshAuthority — unavailable against an unroutable ingress", () => {
   it("rotate() resolves to unavailable (cause restate) rather than throwing", async () => {
     const authority = new RestateRefreshAuthority({ ingressBaseUrl: UNROUTABLE_INGRESS, accessTokenTtlMs: 3600_000 });
     await expect(authority.rotate({ refreshToken: "sometoken", clientId: "client-1" })).resolves.toEqual({

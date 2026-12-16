@@ -211,12 +211,12 @@ function definitionBlockFor(identifier: string, source: string): string {
 }
 
 // ---- AII-717: a static proxy for "this write's side effect is journaled and can't be
-// re-delivered" — reading the actual retryPolicy/ctx.run wiring back out of a compiled Restate
+// re-delivered" — reading the actual ctx.run wiring back out of a compiled Restate
 // handler isn't practical from a unit test, so this checks the source text directly. It fails
-// if either `ctx.run(` or `retryPolicy` is removed from any one declared write handler's
+// if `ctx.run(` is removed from any one declared write handler's
 // definition (the acceptance-criterion regression this test exists to catch). Admin reads are
 // explicit `operation: "read"` handlers and intentionally excluded from this write rail.
-describe("every declared write handler wraps its side effect in ctx.run under a retryPolicy (AII-717)", () => {
+describe("every declared write handler wraps its side effect in ctx.run (AII-717)", () => {
   const handlerEntries = extractHandlerEntries(TOOLS_SOURCE);
   const writeEntries = handlerEntries.filter(({ identifier }) => {
     const block = definitionBlockFor(identifier, TOOLS_SOURCE);
@@ -242,30 +242,20 @@ describe("every declared write handler wraps its side effect in ctx.run under a 
   });
 
   it.each(writeEntries.map(({ toolName, identifier }) => [toolName, identifier] as const))(
-    "%s (%s) contains a journaled side effect (ctx.run( or an object client call) and retryPolicy in its definition",
+    "%s (%s) contains a journaled side effect (ctx.run( or an object client call) in its definition",
     (_toolName, identifier) => {
       const block = definitionBlockFor(identifier, TOOLS_SOURCE);
       expect(block).toMatch(/ctx\.run\(|ctx\.objectClient\(/);
-      expect(block).toMatch(/retryPolicy\s*:/);
     },
   );
 
-  it("the admin reads are explicitly marked read-only and declare no retryPolicy", () => {
+  it("the admin reads are explicitly marked read-only", () => {
     expect(adminReadEntries.map((e) => e.toolName).sort()).toEqual(["check_openrouter_costs", "get_fly_setup", "get_project_stage_settings", "get_review_fix_activity", "get_review_fix_attempt", "get_run_details"]);
     for (const { identifier } of adminReadEntries) {
       const block = definitionBlockFor(identifier, TOOLS_SOURCE);
       expect(block).toContain('operation: "read"');
       if (identifier === "checkOpenRouterCostsTool") expect(block).toContain("ctx.run(");
       else expect(block).not.toContain("ctx.run(");
-      expect(block).not.toMatch(/retryPolicy\s*:/);
-    }
-  });
-
-  it("no read handler declares a retryPolicy", () => {
-    const readEntries = handlerEntries.filter((e) => !writeEntries.some((w) => w.identifier === e.identifier));
-    for (const { identifier } of readEntries) {
-      const block = definitionBlockFor(identifier, TOOLS_SOURCE);
-      expect(block, `${identifier} is a read handler but declares retryPolicy`).not.toMatch(/retryPolicy\s*:/);
     }
   });
 });

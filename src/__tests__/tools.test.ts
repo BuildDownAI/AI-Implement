@@ -58,6 +58,7 @@ import {
 } from "../restate/tools.js";
 import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
 import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
+import { setDeployHold, clearDeployHold } from "../deploy-hold.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
 import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
@@ -601,17 +602,6 @@ describe("callTool", () => {
   beforeEach(() => setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "registered" } }));
   afterEach(() => resetRestateStatus());
 
-  it("returns deploy-held without an ingress request even when Restate is not ready", async () => {
-    resetRestateStatus();
-    const ingress = fakeFetch({});
-    const result = await callTool("get_widget", {}, HUMAN_USER, {
-      ingressBaseUrl: "http://ingress.example", fetchImpl: ingress.fetch,
-      permitsExternalCall: () => false,
-    });
-    expect(result).toEqual({ status: "deploy-held" });
-    expect(ingress.calls).toHaveLength(0);
-  });
-
   it.each([
     ["sidecar starting", { sidecar: { state: "starting" } }],
     ["sidecar timeout", { sidecar: { state: "timeout" } }],
@@ -625,7 +615,6 @@ describe("callTool", () => {
     const ingress = fakeFetch({});
     const result = await callTool("get_widget", {}, HUMAN_USER, {
       ingressBaseUrl: "http://ingress.example", fetchImpl: ingress.fetch,
-      permitsExternalCall: () => true,
     });
     expect(result).toEqual({ status: "unavailable" });
     expect(ingress.calls).toHaveLength(0);
@@ -634,7 +623,7 @@ describe("callTool", () => {
   it("answers unavailable for callToolAsSystem when registration is declined", async () => {
     setRestateStatus({ registration: { state: "declined-conflict" } });
     const ingress = fakeFetch({});
-    const result = await callToolAsSystem("get_widget", {}, { fetchImpl: ingress.fetch, permitsExternalCall: () => true });
+    const result = await callToolAsSystem("get_widget", {}, { fetchImpl: ingress.fetch });
     expect(result).toEqual({ status: "unavailable" });
     expect(ingress.calls).toHaveLength(0);
   });
@@ -649,37 +638,23 @@ describe("callTool", () => {
     expect(ingress.calls).toHaveLength(1);
   });
 
-  it("returns deploy-held without an ingress request when drain admission closes", async () => {
-    const fake = fakeFetch({});
-    const result = await callTool("get_widget", {}, HUMAN_USER, {
-      ingressBaseUrl: "http://ingress.example", fetchImpl: fake.fetch,
-      permitsExternalCall: () => false,
-    });
-    expect(result).toEqual({ status: "deploy-held" });
-    expect(fake.calls).toHaveLength(0);
-  });
-  describe("deploy hold allowlist (AII-1401)", () => {
+  describe("deploy hold (AII-2448)", () => {
     // The tool's ingress handler answering an empty ToolResponse.
     const ingressFor = (name: string) => fakeFetch({ [`POST /orchestratorTools/${name}`]: { json: { content: [] } } });
-    const held = { ingressBaseUrl: "http://ingress.example", permitsExternalCall: () => false };
+    beforeEach(() => { initSettingsTable(); setDeployHold(); });
+    afterEach(() => clearDeployHold());
 
-    it.each(["decide_kg_refresh", "get_kg_status", "get_deploy_posture", "start_deploy"])("%s reaches the ingress during a hold", async (name) => {
-      const ingress = ingressFor(name);
-      const result = await callTool(name, {}, HUMAN_USER, { ...held, fetchImpl: ingress.fetch });
-      expect(result.status).toBe("ok");
-      expect(ingress.calls).toHaveLength(1);
-    });
+    it.each(["decide_kg_refresh", "get_kg_status", "get_deploy_posture", "start_deploy", "trigger_kg_refresh", "get_widget", "set_model_settings"])(
+      "%s reaches the ingress during a real hold", async (name) => {
+        const ingress = ingressFor(name);
+        const result = await callTool(name, {}, HUMAN_USER, { ingressBaseUrl: "http://ingress.example", fetchImpl: ingress.fetch });
+        expect(result.status).toBe("ok");
+        expect(ingress.calls).toHaveLength(1);
+      });
 
-    it.each(["trigger_kg_refresh", "get_widget", "decide_kg_refresh_x", "x_get_kg_status", "get_tenant_health"])("%s is refused during a hold", async (name) => {
-      const ingress = ingressFor(name);
-      const result = await callTool(name, {}, HUMAN_USER, { ...held, fetchImpl: ingress.fetch });
-      expect(result).toEqual({ status: "deploy-held" });
-      expect(ingress.calls).toHaveLength(0);
-    });
-
-    it.each(["decide_kg_refresh", "get_kg_status"])("%s still answers unavailable when Restate is not ready", async (name) => {
-      const ingress = ingressFor(name);
-      const result = await callTool(name, {}, HUMAN_USER, { ...held, fetchImpl: ingress.fetch, restateReady: () => false });
+    it("still answers unavailable when Restate is not ready", async () => {
+      const ingress = ingressFor("get_widget");
+      const result = await callTool("get_widget", {}, HUMAN_USER, { ingressBaseUrl: "http://ingress.example", fetchImpl: ingress.fetch, restateReady: () => false });
       expect(result).toEqual({ status: "unavailable" });
       expect(ingress.calls).toHaveLength(0);
     });
@@ -770,13 +745,17 @@ describe("callToolAsSystem", () => {
   beforeEach(() => setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "registered" } }));
   afterEach(() => resetRestateStatus());
 
-  it("uses the same drain admission barrier", async () => {
-    const fake = fakeFetch({});
-    expect(await callToolAsSystem("get_tenant_health", {}, {
-      ingressBaseUrl: "http://ingress.example", fetchImpl: fake.fetch,
-      permitsExternalCall: () => false,
-    })).toEqual({ status: "deploy-held" });
-    expect(fake.calls).toHaveLength(0);
+  it("reaches the ingress during a real deploy hold", async () => {
+    initSettingsTable();
+    setDeployHold();
+    try {
+      const fake = fakeFetch({ [GET_TENANT_HEALTH]: [{ json: { content: [] } }] });
+      const result = await callToolAsSystem("get_tenant_health", {}, { ingressBaseUrl: "http://ingress.example", fetchImpl: fake.fetch });
+      expect(result.status).toBe("ok");
+      expect(fake.calls).toHaveLength(1);
+    } finally {
+      clearDeployHold();
+    }
   });
   it("posts with a systemCaller() caller and returns the same result shape as callTool", async () => {
     const fake = fakeFetch({ [GET_TENANT_HEALTH]: [{ json: { content: [{ type: "text", text: "health" }] } }] });
@@ -1800,9 +1779,8 @@ describe("get_issue_report_card and get_fleet_report thread their arguments (AII
 // scenario and the forbidden-role case over a real ingress.
 //
 // AII-717: every one of these writes also now runs its side effect through ctx.run with
-// { maxRetryAttempts: 1 } and declares retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }
-// on its tool() definition — see the "retryPolicy declarations (AII-717)" describe below for
-// the latter. fakeContext's `run` records each call so a scenario here can assert the step
+// { maxRetryAttempts: 1 }; tool() gives it the one-attempt retry policy — see the "the tool
+// retry policy (AII-2447)" describe below. fakeContext's `run` records each call so a scenario here can assert the step
 // name and options the closure was reached through, not just the closure's own return value.
 describe("migrated write handlers (AII-713)", () => {
   const admin: Caller = SYSTEM_ADMIN;
@@ -2433,39 +2411,20 @@ describe("migrated write handlers (AII-713)", () => {
   });
 });
 
-// ---- AII-717: every write's tool() options object declares the retry policy that keeps a
-// dead attempt from ever being re-delivered; no read handler does. Read off the handler
-// function's own closed-over options isn't possible from outside the module, so this checks
-// the same thing restate-boundary.test.ts's static check does — the declaration is present in
-// source — for the write definitions specifically, plus a negative check on a read.
-describe("retryPolicy declarations (AII-717)", () => {
+// ---- AII-717, AII-2447: the retry policy lives once, inside tool(), and every tool gets it.
+// Read off the handler function's own closed-over options isn't possible from outside the
+// module, so this checks the source; tools.restate.test.ts reads Restate's own record.
+describe("the tool retry policy (AII-2447)", () => {
   const TOOLS_SOURCE = readFileSync("src/restate/tools.ts", "utf8");
 
-  function optionsBlockFor(exportName: string): string {
-    const start = TOOLS_SOURCE.indexOf(`export const ${exportName} = tool(`);
-    if (start === -1) throw new Error(`could not locate export const ${exportName} = tool( in src/restate/tools.ts`);
-    const end = TOOLS_SOURCE.indexOf("\n  async (", start);
-    if (end === -1) throw new Error(`could not locate the handler body following ${exportName}'s options`);
-    return TOOLS_SOURCE.slice(start, end);
-  }
-
-  it.each([
-    "triggerKgRefreshTool",
-    "setRunnerModeTool",
-    "pauseProjectTool",
-    "setProjectRunLimitTool",
-    "addProjectTool",
-    "setProjectAgentModeTool",
-    "triggerWorkflowSyncTool",
-    "clearDispatchDedupTool",
-  ])("%s declares retryPolicy: { maxAttempts: 1, onMaxAttempts: \"kill\" }", (exportName) => {
-    const block = optionsBlockFor(exportName);
-    expect(block).toMatch(/retryPolicy:\s*\{\s*maxAttempts:\s*1,\s*onMaxAttempts:\s*"kill"\s*\}/);
+  it("tool() holds { maxAttempts: 1, onMaxAttempts: \"kill\" } once and passes it to the handler", () => {
+    expect(TOOLS_SOURCE.match(/maxAttempts:\s*1/g)).toHaveLength(1);
+    expect(TOOLS_SOURCE).toMatch(/const TOOL_RETRY_POLICY[^=]*=\s*\{\s*maxAttempts:\s*1,\s*onMaxAttempts:\s*"kill"\s*\}/);
+    expect(TOOLS_SOURCE).toMatch(/retryPolicy:\s*TOOL_RETRY_POLICY,/);
   });
 
-  it("a read handler (get_tenant_health) declares no retryPolicy", () => {
-    const block = optionsBlockFor("getTenantHealth");
-    expect(block).not.toContain("retryPolicy");
+  it("no tool declares its own retryPolicy and ToolOptions has no such option", () => {
+    expect(TOOLS_SOURCE.match(/retryPolicy/g)).toHaveLength(1);
   });
 });
 
@@ -3737,7 +3696,6 @@ describe("set_builddown_access", () => {
       expect(block).toContain('grant: "access"');
       expect(block).toContain('grantOnly: true');
       expect(block).toContain('operation: "write"');
-      expect(block).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
     } finally { audit.mockRestore(); }
   });
 });
@@ -3821,16 +3779,14 @@ describe("model settings tools", () => {
     expect(set).not.toHaveBeenCalled();
   });
 
-  it("declares read/write roles and retry behavior", () => {
+  it("declares read/write roles", () => {
     const source = readFileSync("src/restate/tools.ts", "utf8");
     const read = source.split("export const getModelSettingsTool = tool(")[1].split("\n  async (")[0];
     const write = source.split("export const setModelSettingsTool = tool(")[1].split("\n  async (")[0];
     expect(read).toContain('role: "user"');
     expect(read).toContain('operation: "read"');
-    expect(read).not.toContain("retryPolicy");
     expect(write).toContain("JSON text");
     expect(write).toContain('role: "admin"');
     expect(write).toContain('operation: "write"');
-    expect(write).toContain('retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }');
   });
 });
