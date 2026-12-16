@@ -1,7 +1,7 @@
-/** The admission barrier for replacing an incompatible Restate endpoint (AII-809).
- * Callers must check permitsExternalCall() immediately before starting an external
- * invocation. Result/cancel delivery and internal completion remain permitted while
- * the old deployment drains; AII-810 wires those call sites to this coordinator.
+/** The drain evidence for replacing an incompatible Restate endpoint (AII-809,
+ * https://linear.app/eudoxus/issue/AII-809/track-incompatible-endpoint-drain-state).
+ * `SelfDeploy.checkDrain` reads it. It does not gate tool calls or the sign-in; code
+ * that starts work checks `isDeployHeld()`.
  */
 export type RestateDrainState =
   | "admission-open"
@@ -70,15 +70,6 @@ export class RestateDrainCoordinator {
       this.completed = false;
     }
     return this.snapshot();
-  }
-
-  permitsExternalCall(): boolean {
-    return this.state === "admission-open";
-  }
-
-  /** Callback/result/cancel delivery and already-running internal completion can drain. */
-  permitsCompletion(): boolean {
-    return true;
   }
 
   snapshot(): RestateDrainStatus {

@@ -132,14 +132,6 @@ interface ToolOptions<I extends z.ZodType> {
   grantOnly?: boolean;
   /** Declares mutability for wrapper write-audit logging and the published `mcp.operation` metadata. */
   operation: "read" | "write";
-  /**
-   * Only a declared write handler sets this — `{ maxAttempts: 1, onMaxAttempts: "kill" }`
-   * (AII-717, ADR 025 amendment). An attempt that dies with the orchestrator process is killed
-   * rather than re-delivered, so a crash can never cause Restate to run the handler body a
-   * second time. Paired with `ctx.run` around the handler's own side effect (docs/restate.md
-   * § "Every side effect in a handler goes inside `ctx.run`, and a tool handler never retries").
-   */
-  retryPolicy?: restate.RetryPolicy;
   /** Invoker budgets for tools whose single journal step performs a long batch. */
   inactivityTimeout?: number;
   abortTimeout?: number;
@@ -165,6 +157,9 @@ export function auditActor(caller: { email: string | null; kind: string }, fallb
   return caller.email ?? (caller.kind === "service" ? "control-plane" : fallback);
 }
 
+/** The one retry policy every tool handler gets; ToolOptions has no way to change it. */
+const TOOL_RETRY_POLICY: restate.RetryPolicy = { maxAttempts: 1, onMaxAttempts: "kill" };
+
 /**
  * Wraps `restate.handlers.handler` with a zod input/output serde and the discovery
  * metadata (`mcp.type`, `mcp.role`, `mcp.operation`) tools-client.ts's discoverTools() reads back. The
@@ -172,8 +167,9 @@ export function auditActor(caller: { email: string | null; kind: string }, fallb
  * (the ingress journals bodies), only the already-verified `Caller`. A caller must satisfy
  * `role` (equal, or admin) or hold the explicitly requested grant before `handler` runs. A handler
  * that throws is caught here and returned as an `isError` result rather than rethrown —
- * Restate retries a thrown non-terminal error indefinitely, which would turn a bug or a
- * transient failure into a hanging `tools/call` instead of the error result `/mcp` expects.
+ * Restate retries a thrown error by default, but a tool has one attempt, so Restate kills
+ * a tool call whose error leaves the handler and the caller gets no answer instead of the
+ * error result `/mcp` expects.
  * Restate's own suspension signal (thrown internally while an attempt awaits e.g.
  * `ctx.sleep()`/`ctx.call()`/`ctx.get()` across a not-yet-resolved journal entry, or a
  * dropped connection) is not a handler error — `restate.internal.isSuspendedError` detects
@@ -200,7 +196,11 @@ export function tool<I extends z.ZodType>(
         ...(opts.grant ? { "mcp.grant": opts.grant } : {}),
         ...(opts.grantOnly ? { "mcp.grantOnly": "true" } : {}),
       },
-      retryPolicy: opts.retryPolicy,
+      // Every tool, read or write, gets one attempt (AII-717, AII-2447, ADR 025 amendments): a person
+      // waits on the answer and can repeat the call. A call a restart cuts off does not stay open:
+      // Restate kills it, or runs it once more when the new version is already up and still has the
+      // handler. An open retrying read would block the next version's registration.
+      retryPolicy: TOOL_RETRY_POLICY,
       inactivityTimeout: opts.inactivityTimeout,
       abortTimeout: opts.abortTimeout,
     },
@@ -931,7 +931,6 @@ export const setBuilddownAccessTool = tool(
     grant: "access",
     grantOnly: true,
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `subject=${input.args.subject} on=${input.args.on}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -958,7 +957,6 @@ export const deliverGithubWebhookTool = tool(
     grant: "webhooks",
     grantOnly: true,
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `event=${input.args.event} delivery=${input.args.deliveryId}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1032,7 +1030,6 @@ export const startDeployTool = tool(
     role: "admin",
     grant: "deploy",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `branch=${input.args.branch}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -1155,7 +1152,6 @@ export const decideKgRefreshTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -1584,7 +1580,6 @@ export const triggerKgRefreshTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const answer = (status: number, body: Record<string, unknown>): ToolResponse =>
@@ -1663,7 +1658,6 @@ export const setRunnerModeTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     if (typeof input.args.mode !== "string") {
@@ -1693,7 +1687,6 @@ export const setFlyMachineProfileTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -1731,7 +1724,6 @@ export const setRunProfileTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { pipeline, backend, patch } = input.args;
@@ -1763,7 +1755,6 @@ export const setModelSettingsTool = tool(
     input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -1862,7 +1853,6 @@ export const setRunnerBackendTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -1909,7 +1899,6 @@ export const setPipelineScheduleTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
@@ -1954,7 +1943,6 @@ export const importEnvironmentCredentialTool = tool(
     input: z.object({}),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx): Promise<ToolResponse> => {
     let reply;
@@ -1982,7 +1970,6 @@ export const pauseProjectTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     if (typeof input.args.teamKey !== "string" || !input.args.teamKey) {
@@ -2010,7 +1997,6 @@ export const setProjectRunLimitTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     if (typeof input.args.teamKey !== "string" || !input.args.teamKey) {
@@ -2115,7 +2101,6 @@ export const addModelAccountTool = tool(
     input: AddModelAccountArgsSchema,
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("add-model-account", () =>
@@ -2159,7 +2144,6 @@ export const setProjectStageTool = tool(
     input: SetProjectStageArgsSchema,
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey, stage, ...patch } = input.args;
@@ -2184,7 +2168,6 @@ export const setProjectAgentModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -2220,7 +2203,6 @@ export const applyCreationSettingsTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `names=${Object.keys(input.args.settings).join(",")}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -2243,7 +2225,6 @@ export const setProjectExecutionModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -2263,7 +2244,6 @@ export const addProjectTool = tool(
     input: addProjectArgsSchema,
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     // teamKey/owner/repo/defaultBranch are validated by upsertMappingAction itself (the same
@@ -2288,7 +2268,6 @@ export const triggerWorkflowSyncTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     if (typeof input.args.teamKey !== "string" || !input.args.teamKey) {
@@ -2312,7 +2291,6 @@ export const clearDispatchDedupTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     if (typeof input.args.issueId !== "string" || !input.args.issueId) {
@@ -2357,7 +2335,6 @@ export const releaseDispatchReservationTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => {
       const id = typeof input.args.dispatchId === "string" ? input.args.dispatchId : "";
       const owner = id ? (() => { const r = readDispatchAdmission(id); return r ? (r.lifecycleOwner.kind === "legacy" ? "legacy" : `restate:${r.lifecycleOwner.attemptId}`) : "none"; })() : "none";
@@ -2393,7 +2370,6 @@ export const unparkIssueTool = tool(
     }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input, response) => {
       const issueId = response && !response.isError ? JSON.parse(response.content[0].text).issueId : "none";
       return `identifier=${input.args.identifier} issue=${issueId} phase=${input.args.phase ?? "all"}`;
@@ -2447,7 +2423,6 @@ export const setKgBaseSettingsTool = tool(
     input: z.object({ codeRepo: z.string().nullable().optional(), graphLabel: z.string().nullable().optional() }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     // Validate both fields before entering the write step: a bad label must not save a repo.
@@ -2479,7 +2454,6 @@ export const setKgGraphSourceTool = tool(
     input: z.object({ source: z.enum(["sidecar", "stardog_run"]) }),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
     auditDetail: (input) => `source=${input.args.source}`,
   },
   async (ctx, input): Promise<ToolResponse> => {

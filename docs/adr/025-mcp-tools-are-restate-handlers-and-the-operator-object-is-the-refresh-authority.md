@@ -65,3 +65,19 @@ Open for a later decision, not this one: if a second MCP surface needs durable p
 **Decision.** The `trigger_kg_refresh` tool handler is the one implementation of the kg-refresh trigger, and REST routes call it as system. It runs the checks in a fixed order (deploy held, no KG source repo, callback env, mapping, free space, preflight), then calls the `KgRepo` object natively. `get_kg_status` composes its answer from `KgRepo`, the `KgRefresh` workflow, and the last-refresh record. The tools service stays setter-based (`setKgRefreshToolDeps`) until AII-888.
 
 **Consequences.** Until the REST slice lands (AII-901), `POST /api/kg/refresh` still calls the legacy seam; the two implementations coexist on the feature branch only.
+
+## Amendment (2026-12-15): every tool gets the one-attempt retry policy, reads included
+
+**Context.** The 26 write tools declared `retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" }` (AII-717); the read tools declared nothing and got Restate's default retries. When the orchestrator restarts, an open read is cut off, Restate retries it without end, and the new version cannot register while that call is open (`queryNonCompletedInvocations` never reaches 0). Tested on `restate-server` 1.7.10 with the repository's harness: a tool was open, the endpoint was replaced with changed code, and the server was restarted.
+
+| Tool that was cut off | State after the restart | Open invocations that block registration |
+|---|---|---|
+| With the policy; the new endpoint lacks the handler or its code changed | `completed`, failure (killed) | 0 |
+| With the policy; the new endpoint is already up with the same handler | `completed`, success; the step ran twice in 3 of 3 runs | 0 |
+| Without the policy | `backing-off`, retried again and again | 1 |
+
+**Decision.** `tool()` sets `{ maxAttempts: 1, onMaxAttempts: "kill" }` on every handler, in one place. `ToolOptions` has no `retryPolicy`, so no tool can be without it. A person waits for each tool answer and can repeat the call; `PlanningRun` and the runner already treat a failed `kg_hybrid_search` as "no lessons". `set_kg_graph_source` keeps its own six-minute step retry inside one attempt. The policy is read from the registered deployment, so it bounds a call only once the registered version has it; the ready-and-registered check in `callTool` stays.
+
+**Restart outcomes.** Restate does not keep the attempt count when its server restarts, so the policy does not always kill. A tool call that a restart cuts off does not stay open: Restate kills it, or runs it once more when the new version is already up and still has the handler. A write can therefore run twice when the restart cuts it off before its step is journaled; a crash has the same case. During a self-deploy the hold stays set until the new version is verified, so a repeated `clear_dispatch_dedup` or `unpark_issue` meets no new dispatch. The restart test for the second row (AII-2455) does not assert how often the step ran, because that depends on which of the two processes is ready first.
+
+**Consequences.** One case stays open: a tool calls another Restate object, the restart cuts off that second call, and the new version changed that object handler. Restate kills the tool but keeps the second call, which retries and blocks registration. This exists today: `get_deploy_posture` calls `SelfDeploy.status` during a deploy. An admin ends such a call in the Restate UI. An `/mcp` sign-in or token refresh that a restart cuts off is also retried, because the `Operator` handlers keep Restate's default policy. It can block registration when the new version changed that handler.

@@ -29,7 +29,6 @@ import { getEffectiveAllowlist, matchAccessEntryOrOrgClaim } from "../access-ent
 import { recordAuthEvent, resolveClientPath, type AuthEventCause } from "../mcp-auth-events.js";
 import type { DescribeOutcome, IssueInput, IssueOutcome, RefreshAuthority, RefreshInput, RefreshOutcome } from "../mcp-identity.js";
 import { RESTATE_INGRESS_BIND_ADDRESS } from "./server.js";
-import { isDeployHeld } from "../deploy-hold.js";
 import { operatorRefreshTokenKey } from "../github-app-auth.js";
 
 /** One tick past this and a presentation of the previous (just-rotated-away) hash is treated as replay. */
@@ -277,8 +276,6 @@ export interface RestateRefreshAuthorityOptions {
   /** Defaults to the real ingress (127.0.0.1:8081, AII-627). Overridable for tests. */
   ingressBaseUrl?: string;
   fetchImpl?: typeof fetch;
-  /** Shared deploy drain admission check; injectable for deterministic tests. */
-  permitsExternalCall?: () => boolean;
   /**
    * Secret the next-refresh-token key derives from. Defaults to `OPERATOR_REFRESH_TOKEN_KEY`, falling back to
    * `GITHUB_APP_PRIVATE_KEY` so existing operator sessions survive the dedicated key (AII-2184); overridable for tests.
@@ -299,7 +296,6 @@ export class RestateRefreshAuthority implements RefreshAuthority {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly accessTokenTtlMs: number;
-  private readonly permitsExternalCall: () => boolean;
   private readonly refreshKeySecret: string | undefined;
   private readonly now: () => number;
 
@@ -309,11 +305,9 @@ export class RestateRefreshAuthority implements RefreshAuthority {
     this.accessTokenTtlMs = options.accessTokenTtlMs;
     this.refreshKeySecret = options.refreshKeySecret;
     this.now = options.now ?? Date.now;
-    this.permitsExternalCall = options.permitsExternalCall ?? (() => !isDeployHeld());
   }
 
   private async invoke<T>(clientId: string, handler: string, body: unknown): Promise<T | "unavailable"> {
-    if (!this.permitsExternalCall()) return "unavailable";
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}/Operator/${encodeURIComponent(clientId)}/${handler}`, {

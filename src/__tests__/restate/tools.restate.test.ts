@@ -43,7 +43,8 @@ import { EPHEMERAL_FULL_ACCESS_EXTRA_ENV, EPHEMERAL_FULL_ACCESS_ASSERTION } from
 import { setKgMemoryProvider, type KgToolResult, type MemoryProvider } from "../../kg-provider.js";
 import { createSetupChecks } from "../../restate/setup-checks.js";
 import type { SetupCheckRun } from "../../setup-checks/index.js";
-import { VARIANTS, journalEntries, journalText, callObject, callService, gate, queryInvocations, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { VARIANTS, attachInvocation, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
 
 // Supply valid inputs so registry-wide grant checks reach authorization even for
 // strict schemas, which reject unrelated shared fixture fields at ingress.
@@ -1009,7 +1010,6 @@ describe("orchestratorTools (Restate)", () => {
 
       const result = await callTool("no_such_handler", {}, { ...SYSTEM, grants: [] }, {
         ingressBaseUrl: env.baseUrl(),
-        permitsExternalCall: () => true,
         restateReady: () => true,
       });
       expect(result.status).toBe("ok");
@@ -1404,17 +1404,15 @@ describe("orchestratorTools (Restate)", () => {
     },
   );
 
-  // AII-717: the retry policy that keeps a dead attempt from ever being re-delivered
-  // (tool()'s ToolOptions.retryPolicy, threaded to restate.handlers.handler) has to actually
-  // reach the deployed handler's config, not just exist in our source. The per-handler admin
-  // route (`GET /services/{service}/handlers/{handler}`, restate-server 1.7.10) is the
-  // deployment record for one handler; its handler list uses snake_case keys for every
-  // multi-word field observed elsewhere in this suite (`input_json_schema`,
-  // `output_json_schema` above), so `retry_policy`/`max_attempts`/`on_max_attempts` is the
-  // pinned path here, consistent with that convention. restate-server 1.7.10 reports
-  // on_max_attempts as "Kill" (capitalised enum), so the comparison below is case-insensitive.
+  // AII-717, AII-2447: the retry policy that keeps a dead attempt from ever being re-delivered
+  // (applied inside tool(), for every tool) has to actually reach each deployed handler's config,
+  // not just exist in our source. The per-handler admin route
+  // (`GET /services/{service}/handlers/{handler}`, restate-server 1.7.10) is the deployment record
+  // for one handler; it uses snake_case keys (`retry_policy`, `max_attempts`, `on_max_attempts`),
+  // consistent with `input_json_schema` above. restate-server 1.7.10 reports on_max_attempts as
+  // "Kill" (capitalised enum), so the comparison below is case-insensitive.
   it.each(VARIANTS.map(([label]) => label))(
-    "the admin API's per-handler record for pause_project carries retryPolicy: { maxAttempts: 1, onMaxAttempts: \"kill\" } (%s)",
+    "the admin API's per-handler record of every orchestratorTools handler carries max_attempts 1 and on_max_attempts kill (%s)",
     async (label) => {
       const env = environments.get(label);
       if (!env) throw new Error(`environment "${label}" did not start`);
@@ -1424,13 +1422,22 @@ describe("orchestratorTools (Restate)", () => {
         caller: SYSTEM,
         args: { teamKey: "no-such-team", paused: true },
       });
-      const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/pause_project`);
-      expect(response.ok).toBe(true);
-      const handler = (await response.json()) as Record<string, unknown>;
-      const retryPolicy = (handler.retry_policy ?? handler.retryPolicy) as Record<string, unknown> | undefined;
-      expect(retryPolicy, `no retry_policy/retryPolicy field on the handler record: ${JSON.stringify(handler)}`).toBeDefined();
-      expect(retryPolicy?.max_attempts ?? retryPolicy?.maxAttempts).toBe(1);
-      expect(String(retryPolicy?.on_max_attempts ?? retryPolicy?.onMaxAttempts).toLowerCase()).toBe("kill");
+      const service = (await (await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools`)).json()) as {
+        handlers: Array<{ name: string }>;
+      };
+      const names = service.handlers.map((h) => h.name);
+      // A read, a write and the set is not empty: the loop below must not pass vacuously.
+      expect(names).toEqual(expect.arrayContaining(["get_tenant_health", "pause_project"]));
+      expect(names.length).toBeGreaterThanOrEqual(26);
+      for (const name of names) {
+        const response = await fetch(`${env.adminAPIBaseUrl()}/services/orchestratorTools/handlers/${name}`);
+        expect(response.ok, `handler record for ${name}`).toBe(true);
+        const handler = (await response.json()) as Record<string, unknown>;
+        const retryPolicy = (handler.retry_policy ?? handler.retryPolicy) as Record<string, unknown> | undefined;
+        expect(retryPolicy, `${name}: no retry_policy field on the handler record: ${JSON.stringify(handler)}`).toBeDefined();
+        expect(retryPolicy?.max_attempts ?? retryPolicy?.maxAttempts, `${name} max_attempts`).toBe(1);
+        expect(String(retryPolicy?.on_max_attempts ?? retryPolicy?.onMaxAttempts).toLowerCase(), `${name} on_max_attempts`).toBe("kill");
+      }
     },
   );
 
@@ -1751,6 +1758,40 @@ describe("orchestratorTools (Restate)", () => {
     expect(journalText(entries)).toContain("set-kg-base-settings");
   });
 
+  it("AII-2448: a real deploy hold lets reads, writes and a sync trigger through the ingress, and the sync row stays pending", async () => {
+    const env = environments.get("strict")!;
+    const teamKey = "HOLD-SYNC";
+    const hold = await import("../../deploy-hold.js");
+    const queue = await import("../../workflow-sync-queue.js");
+    upsertMapping(teamKey, makeMapping({ owner: "BuildDownAI", repo: "hold-sync" }));
+    hold.setDeployHold();
+    try {
+      const call = (name: string, args: Record<string, unknown>) =>
+        callTool(name, args, systemCaller(), { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
+      const read = await call("list_projects", {});
+      expect(read.status).toBe("ok");
+      const write = await call("set_project_run_limit", { teamKey, maxInProgressAiIssues: 5 });
+      expect(write.status).toBe("ok");
+      if (write.status !== "ok") throw new Error("unreachable");
+      expect(JSON.parse(write.content[0].text)).toEqual({ status: 200, body: { updated: true } });
+      const model = "aii-2448-hold-test";
+      const saved = await call("set_model_settings", { backend: "fly-machines", model, entry: { contextTokens: 1000000 } });
+      try {
+        expect(saved.status).toBe("ok");
+        if (saved.status !== "ok") throw new Error("unreachable");
+        expect(JSON.parse(saved.content[0].text)).toMatchObject({ [model]: { contextTokens: 1000000 } });
+      } finally {
+        await call("set_model_settings", { backend: "fly-machines", model, entry: null });
+      }
+      const sync = await call("trigger_workflow_sync", { teamKey });
+      if (sync.status !== "ok") throw new Error("unreachable");
+      const { body } = JSON.parse(sync.content[0].text) as { body: { syncJobId: number } };
+      expect(queue.getWorkflowSyncById(body.syncJobId)?.status).toBe("pending");
+    } finally {
+      hold.clearDeployHold();
+    }
+  });
+
   it("set_project_run_limit changes only the cap and refuses invalid or unauthorized calls", async () => {
     const env = environments.get("strict")!;
     const db = dedup.getDb();
@@ -1769,7 +1810,7 @@ describe("orchestratorTools (Restate)", () => {
     const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
     const invoke = (args: Record<string, unknown>, caller: Caller = systemCaller()) =>
       callTool("set_project_run_limit", args, caller, {
-        ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true,
+        ingressBaseUrl: env.baseUrl(), restateReady: () => true,
       });
     try {
       upsertMapping(teamKey, seeded);
@@ -1868,4 +1909,101 @@ describe("orchestratorTools (Restate)", () => {
     },
     30_000,
   );
+});
+
+// AII-2447: a read that a restart cuts off is killed, not retried forever, so it cannot hold the
+// next version's registration. The server is the retry-enabled one (not `strict`, whose
+// server-wide single attempt would pass without the policy). The replacement endpoint lacks the
+// handler, so Restate's retry reaches RT0018: without the policy the invocation keeps backing off.
+describe("a read cut off by a restart (AII-2447)", () => {
+  const held = gate("held read");
+  const heldRead = tool(
+    { description: "a read held open by a gate", input: z.object({}), role: "user", operation: "read" },
+    async (): Promise<ToolResponse> => {
+      await held.wait();
+      return { content: [{ type: "text", text: "released" }] };
+    },
+  );
+  const heldTools = restate.service({ name: "restartReadTools", handlers: { held_read: heldRead } });
+  const changedTools = restate.service({
+    name: "restartReadTools",
+    handlers: { other_read: tool({ description: "changed", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [{ type: "text", text: "changed" }] })) },
+  });
+
+  it("is completed (killed) after the restart and leaves no non-completed invocation", async () => {
+    const env = await startRetryEnabled([heldTools]);
+    let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
+    try {
+      const uri = `http://127.0.0.1:${env.endpointPort()}`;
+      const sent = await fetch(`${env.baseUrl()}/restartReadTools/held_read/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ caller: SYSTEM, args: {} }),
+      });
+      expect(sent.ok).toBe(true);
+      const { invocationId } = (await sent.json()) as { invocationId: string };
+      await held.reached();
+      replacement = await replaceEndpoint(env, [changedTools]);
+      await env.startedRestateServer.restart();
+      await expect(attachInvocation(env.baseUrl(), invocationId)).rejects.toThrow(/attach .* failed/);
+      await eventually(
+        () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri),
+        (n) => n === 0,
+        { label: "no open invocation" },
+      );
+    } finally {
+      held.release();
+      replacement?.close();
+      await env.stop();
+    }
+  }, 90_000);
+});
+
+// AII-2455: the second outcome of a restart. A write cut off inside `ctx.run` meets a new endpoint that
+// still has the handler, so Restate runs the call once more instead of killing it. Either way no
+// invocation stays open. The run count of the step is not asserted: it depends on which of the two
+// processes is ready first.
+describe("a write cut off inside ctx.run by a restart, with the same handler in the new endpoint (AII-2455)", () => {
+  const held = gate("held write step");
+  const heldWrite = tool(
+    { description: "a write held open inside ctx.run", input: z.object({}), role: "admin", operation: "write" },
+    async (ctx): Promise<ToolResponse> => {
+      await ctx.run("held step", async () => {
+        await held.wait();
+        return "done";
+      }, { maxRetryAttempts: 1 });
+      return { content: [{ type: "text", text: "released" }] };
+    },
+  );
+  const sameTools = () => restate.service({ name: "restartWriteTools", handlers: { held_write: heldWrite } });
+
+  it("is completed with success after the restart and leaves no non-completed invocation", async () => {
+    const env = await startRetryEnabled([sameTools()]);
+    let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
+    try {
+      const uri = `http://127.0.0.1:${env.endpointPort()}`;
+      const sent = await fetch(`${env.baseUrl()}/restartWriteTools/held_write/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ caller: SYSTEM, args: {} }),
+      });
+      expect(sent.ok).toBe(true);
+      const { invocationId } = (await sent.json()) as { invocationId: string };
+      await held.reached();
+      replacement = await replaceEndpoint(env, [sameTools()]);
+      await env.startedRestateServer.restart();
+      // The gate does not re-arm, so the rerun on the new endpoint passes straight through.
+      held.release();
+      await attachInvocation(env.baseUrl(), invocationId);
+      await eventually(
+        () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri),
+        (n) => n === 0,
+        { label: "no open invocation" },
+      );
+    } finally {
+      held.release();
+      replacement?.close();
+      await env.stop();
+    }
+  }, 90_000);
 });

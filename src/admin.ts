@@ -2584,10 +2584,6 @@ async function handleToolCall(
   }
   try {
     const result = await deps.callTool(toolName, args, caller, idempotencyKey ? { idempotencyKey } : undefined);
-    if (result.status === "deploy-held") {
-      json(res, 409, { error: "deploy-in-progress", deployStartedAt: getDeployStartedAt() });
-      return;
-    }
     if (result.status === "unavailable") {
       json(res, 503, { error: "restate-unavailable" });
       return;
@@ -3318,7 +3314,7 @@ async function handlePostSettings(
       return;
     }
     if (result.status !== "ok") {
-      json(res, result.status === "deploy-held" ? 409 : 503, { error: result.status === "deploy-held" ? "deploy-in-progress" : "restate-unavailable" });
+      json(res, 503, { error: "restate-unavailable" });
       return;
     }
     const text = result.content?.[0]?.text ?? "";

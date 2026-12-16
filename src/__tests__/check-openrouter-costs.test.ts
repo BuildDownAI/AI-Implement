@@ -264,7 +264,7 @@ it("returns slow multi-invocation comparisons through the tool transport after 6
   } });
   try {
     const pending = callTool("check_openrouter_costs", { dispatchId: "dispatch" }, systemCaller(), {
-      fetchImpl: ingress.fetch, permitsExternalCall: () => true, restateReady: () => true,
+      fetchImpl: ingress.fetch, restateReady: () => true,
     });
     await vi.advanceTimersByTimeAsync(70_000);
     const response = await pending;

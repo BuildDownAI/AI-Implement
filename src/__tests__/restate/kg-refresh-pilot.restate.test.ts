@@ -64,6 +64,7 @@ import type { KgRailDeps } from "../../kg-refresh-rail.js";
 import { handleRunnerResult, type HandleRunnerResultOutput, type RunnerResultBody } from "../../runner-callback.js";
 import { createProductionKgRefreshServices, createKgRefreshIngressClient, type KgRefreshIngressClient } from "../../restate/kg-refresh-production.js";
 import { orchestratorTools, setKgRefreshToolDeps } from "../../restate/tools.js";
+import { setDeployHold, clearDeployHold, isDeployHeld } from "../../deploy-hold.js";
 import { callToolAsSystem } from "../../restate/tools-client.js";
 import { makeKgRefreshAdminDeps, sweepLegacyKgRefreshRows } from "../../index.js";
 import type { RestateService } from "../../restate/endpoint.js";
@@ -281,7 +282,7 @@ describe("Restate kg-refresh pilot: production-composition proof", () => {
   }
 
   const asSystem = (env: RestateEnvironment) => (name: string, args: Record<string, unknown>) =>
-    callToolAsSystem(name, args, { ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true });
+    callToolAsSystem(name, args, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
 
   async function toolAnswer(env: RestateEnvironment, name: string, args: Record<string, unknown> = {}): Promise<{ status: number; body: Record<string, unknown> }> {
     const result = await asSystem(env)(name, args);
@@ -406,6 +407,21 @@ describe("Restate kg-refresh pilot: production-composition proof", () => {
     expect(kgRows()).toHaveLength(1);
     await abandon(env);
   }, 40_000);
+
+  it.each(VARIANTS.map(([label]) => label))("AII-2448: trigger_kg_refresh reaches the tool during a real hold and answers 409 without a KgRepo call (%s)", async (label) => {
+    const env = envFor(label);
+    const triggers = async () => (await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'KgRepo' AND target_handler_name = 'trigger'")).length;
+    const before = await triggers();
+    setKgRefreshToolDeps(compose({ isDeployHeld }).toolDeps);
+    setDeployHold();
+    try {
+      expect(await toolAnswer(env, "trigger_kg_refresh")).toMatchObject({ status: 409, body: { error: "deploy-in-progress" } });
+      expect(await triggers()).toBe(before);
+    } finally {
+      clearDeployHold();
+      setKgRefreshToolDeps(compose().toolDeps);
+    }
+  });
 
   // P3 -------------------------------------------------------------------------------
   // The restart scenarios need the engine's normal retry policy and a journal that survives
@@ -601,7 +617,7 @@ describe("Restate kg-refresh pilot: production-composition proof", () => {
       KG_SOURCE_REPO,
       createKgRefreshIngressClient(UNROUTABLE_INGRESS),
       ((name: string, args: Record<string, unknown>) =>
-        callToolAsSystem(name, args, { ingressBaseUrl: UNROUTABLE_INGRESS, permitsExternalCall: () => true, restateReady: () => true })) as typeof callToolAsSystem,
+        callToolAsSystem(name, args, { ingressBaseUrl: UNROUTABLE_INGRESS, restateReady: () => true })) as typeof callToolAsSystem,
     );
     expect(await admin.trigger({})).toEqual({ status: 503, body: { error: "restate-unavailable" } });
     expect(kgRows()).toHaveLength(0);
@@ -682,7 +698,7 @@ describe("Restate kg-refresh pilot: Fly sessions settings use the refreshed Runn
   it("P10: RunnerBackend seeded and refreshed after composition resolves fly-machines and supplies the Fly app", async () => {
     const env = environments.get("strict");
     if (!env) throw new Error("missing Restate variant");
-    const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true });
+    const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
     if (answer.status !== "ok") throw new Error("trigger_kg_refresh unavailable");
     const triggerId = (JSON.parse(answer.content[0].text) as { body: { triggerId: string } }).body.triggerId;
     await eventually(() => createdApps.length >= 1, (ok) => ok, { label: "fly dispatch", timeoutMs: 20_000 });
@@ -770,7 +786,7 @@ describe("Restate kg-refresh pilot: launch tokens reach the machine senders and 
       backend = sender;
       const env = environments.get(label);
       if (!env) throw new Error(`missing Restate variant ${label}`);
-      const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true });
+      const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
       if (answer.status !== "ok") throw new Error("trigger_kg_refresh unavailable");
       const triggerId = (JSON.parse(answer.content[0].text) as { body: { triggerId: string } }).body.triggerId;
       await eventually(() => launchEnvs.length >= 1, (ok) => ok, { label: `${sender} launch`, timeoutMs: 20_000 });
@@ -877,7 +893,7 @@ describe("Restate kg-refresh pilot: the runner image check (AII-1323)", () => {
   it.each(VARIANTS.map(([label]) => label))("an image.yml naming a disallowed image journals dispatch-1 as rejected and creates no machine or workflow run (%s)", async (label) => {
     const env = environments.get(label);
     if (!env) throw new Error(`missing Restate variant ${label}`);
-    const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), permitsExternalCall: () => true, restateReady: () => true });
+    const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
     if (answer.status !== "ok") throw new Error("trigger_kg_refresh unavailable");
     const triggerId = (JSON.parse(answer.content[0].text) as { body: { triggerId: string } }).body.triggerId;
     const invocations = await queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'KgRefresh' AND target_service_key = '${triggerId}' AND target_handler_name = 'run'`);

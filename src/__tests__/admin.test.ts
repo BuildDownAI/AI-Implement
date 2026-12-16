@@ -4582,19 +4582,19 @@ describe("POST /api/tools/<name>", () => {
     });
   }
 
-  it("answers 409 deploy-in-progress with deployStartedAt and never contacts the ingress during a hold", async () => {
+  it.each(["get_tenant_health", "set_model_settings"])("passes %s to the ingress during a real hold", async (tool) => {
     const { setDeployHold, clearDeployHold } = modules.deployHold;
     const { callTool } = modules.toolsClient;
-    const fake = fakeFetch({});
+    const fake = fakeFetch({ [`POST /orchestratorTools/${tool}`]: () => new Response(JSON.stringify({ content: [{ type: "text", text: "done" }] }), { status: 200, headers: { "content-type": "application/json" } }) });
     setDeployHold();
     try {
       const token = await login("secret");
       const res = await toolRequest(token, { args: {} }, {
-        callTool: (name, args, caller) => callTool(name, args, caller, { fetchImpl: fake.fetch }),
-      });
-      expect(res.statusCode).toBe(409);
-      expect(JSON.parse(res.body)).toEqual({ error: "deploy-in-progress", deployStartedAt: expect.any(Number) });
-      expect(fake.calls).toEqual([]);
+        callTool: (name, args, caller) => callTool(name, args, caller, { fetchImpl: fake.fetch, restateReady: () => true }),
+      }, tool);
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body)).toEqual({ content: [{ type: "text", text: "done" }] });
+      expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual([`POST /orchestratorTools/${tool}`]);
     } finally {
       clearDeployHold();
     }
@@ -4608,7 +4608,7 @@ describe("POST /api/tools/<name>", () => {
     const fake = fakeFetch({ "POST /orchestratorTools/get_tenant_health": reply });
     const token = await login("secret");
     const res = await toolRequest(token, { args: {} }, {
-      callTool: (name, args, caller) => callTool(name, args, caller, { fetchImpl: fake.fetch, permitsExternalCall: () => true, restateReady: () => true }),
+      callTool: (name, args, caller) => callTool(name, args, caller, { fetchImpl: fake.fetch, restateReady: () => true }),
     });
     expect(fake.calls.map((call) => `${call.method} ${call.path}`)).toEqual(["POST /orchestratorTools/get_tenant_health"]);
     expect(res.statusCode).toBe(503);
