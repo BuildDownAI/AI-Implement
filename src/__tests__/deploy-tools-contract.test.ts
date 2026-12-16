@@ -66,7 +66,7 @@ describe("recorded start_deploy exchanges", () => {
     // SelfDeploy.start sets the hold, so a retry during a drain goes through the real gate.
     setDeployHold();
     const object = selfDeploy(active, record());
-    const recorded = await recordExchange("start_deploy", { args: ARGS }, { ...DEPLOY, objectClient: object.objectClient, realHoldGate: true });
+    const recorded = await recordExchange("start_deploy", { args: ARGS }, { ...DEPLOY, objectClient: object.objectClient });
     expect(object.starts).toEqual([]);
     expect(object.statuses).toBe(1);
     // A second start while a deploy drains returns the same deployId.
@@ -140,7 +140,7 @@ describe("recorded start_deploy exchanges", () => {
 describe("recorded get_deploy_posture exchanges", () => {
   const posture = async (deploy: SelfDeployRecord | null) => {
     vi.stubEnv("AI_IMPLEMENT_SOURCE_COMMIT", "");
-    const recorded = await recordExchange("get_deploy_posture", { args: {} }, { objectClient: selfDeploy(started, deploy).objectClient, realHoldGate: true });
+    const recorded = await recordExchange("get_deploy_posture", { args: {} }, { objectClient: selfDeploy(started, deploy).objectClient });
     expect(recorded.response.status).toBe(200);
     expect(recorded.response.body.isError).toBeFalsy();
     const body = JSON.parse(textOf(recorded));

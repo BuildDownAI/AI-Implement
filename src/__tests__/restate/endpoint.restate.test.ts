@@ -246,7 +246,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
         const answer = await callTool("get_tenant_health", {}, systemCaller(), {
           ingressBaseUrl,
           fetchImpl: spy as unknown as typeof fetch,
-          permitsExternalCall: () => true,
+         
         });
         expect(answer).toEqual({ status: "unavailable" });
         expect(spy).not.toHaveBeenCalled();
