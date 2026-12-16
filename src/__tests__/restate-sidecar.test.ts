@@ -1323,6 +1323,23 @@ describe("waitForRestateServing", () => {
     expect(time).toBe(200);
   });
 
+  // AII-2471: the gate marks `registered` before it awaits the start work, so after a decline
+  // longer than the limit the next check found the limit from process start already passed and
+  // exited 1 one more time. The limit restarts on every declined check, which carries it past
+  // that moment; the start work then finishes inside the restarted limit.
+  it("restarts the limit after a decline, so registration settles and boot serves", async () => {
+    let time = 0;
+    let finish!: (value: "serving") => void;
+    const settled = new Promise<"serving">(resolve => { finish = resolve; });
+    const result = await waitForRestateServing({
+      status: () => ({ sidecar: { state: "ready" }, registration: { state: time < 500 ? "declined-conflict" : "registered" } }),
+      gate: { whenSettled: () => settled }, now: () => time, deadlineMs: 100,
+      sleep: async () => { time += 50; if (time === 550) finish("serving"); },
+    });
+    expect(result).toBe("serving");
+    expect(time).toBe(550);
+  });
+
   it("accepts readiness after the sidecar's initial timeout", async () => {
     let time = 0;
     let finish!: (value: "serving") => void;

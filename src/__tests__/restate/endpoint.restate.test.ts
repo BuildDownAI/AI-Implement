@@ -421,6 +421,118 @@ describe("RunnerBackend reads during declined registration (AII-2150, AII-2152)"
   }, 60_000);
 });
 
+// AII-2471: after a restart the process has a new endpoint at the same URI while a call from
+// the old process is still open. When the services did not change, register() must answer
+// `registered-no-force` and let the new process serve at once; when they changed, it must still
+// decline. Both scenarios hold a call on a durable promise that nothing releases on a timer and
+// kill it in `finally`, so the hold is real rather than an elapsed-time race.
+describe("register() with an open call (AII-2471)", () => {
+  const holdProbe = restate.workflow({
+    name: "restartHoldProbe",
+    handlers: { run: async (ctx: restate.WorkflowContext) => ctx.promise<string>("release") },
+  });
+  const echoProbe = restate.service({
+    name: "restartEchoProbe",
+    handlers: { ping: async (_ctx: restate.Context) => "pong" },
+  });
+  const extraProbe = restate.service({
+    name: "restartExtraProbe",
+    handlers: { ping: async (_ctx: restate.Context) => "pong" },
+  });
+
+  let env: BinaryEnvironment;
+  let ingressBaseUrl: string;
+  let adminBaseUrl: string;
+  let endpoint: http2.Http2Server;
+  let handler = createEndpointHandler({ services: [holdProbe, echoProbe] });
+
+  beforeAll(async () => {
+    env = await startBinaryEnvironment({ services: [holdProbe, echoProbe] });
+    ingressBaseUrl = env.baseUrl();
+    adminBaseUrl = env.adminAPIBaseUrl();
+
+    endpoint = http2.createServer((request, response) => handler(request, response));
+    await new Promise<void>((resolve, reject) => {
+      endpoint.once("error", reject);
+      endpoint.listen(0, "127.0.0.1", resolve);
+    });
+    const address = endpoint.address();
+    if (address === null || typeof address === "string") throw new Error("expected a TCP port");
+    vi.stubEnv("RESTATE_ENDPOINT_PORT", String(address.port));
+  }, 60_000);
+
+  afterAll(async () => {
+    if (env) await env.stop();
+    if (endpoint) {
+      await new Promise<void>((resolve) => endpoint.close(() => resolve()));
+    }
+    vi.unstubAllEnvs();
+  });
+
+  /** Opens the durable hold and resolves once it is parked, never on a timer. */
+  async function holdOpen(): Promise<{ id: string; inFlight: Promise<string> }> {
+    const key = randomUUID();
+    const where = `target_service_name = '${holdProbe.name}' AND target_service_key = '${key}' AND target_handler_name = 'run'`;
+    const inFlight = callWorkflow<string>(ingressBaseUrl, holdProbe.name, key, "run", {});
+    void inFlight.catch(() => undefined);
+    const held = await eventually(
+      () => queryInvocations(adminBaseUrl, where),
+      (rows) => rows.length === 1 && (rows[0].status === "running" || rows[0].status === "suspended"),
+      { label: "the hold invocation to reach its durable-promise wait" },
+    );
+    return { id: String(held[0].id), inFlight };
+  }
+
+  async function closeHold(id: string, inFlight: Promise<string>): Promise<void> {
+    await killInvocation(adminBaseUrl, id);
+    await eventually(
+      () => queryInvocations(adminBaseUrl, `id = '${id}'`),
+      (rows) => rows.length === 1 && rows[0].status === "completed",
+      { label: "the killed hold invocation to reach a terminal state" },
+    );
+    await inFlight.catch(() => undefined);
+  }
+
+  it("answers registered-no-force while an open call exists and the services are the same set in another order", async () => {
+    handler = createEndpointHandler({ services: [holdProbe, echoProbe] });
+    expect(await register({ adminBaseUrl })).toEqual({ outcome: "registered-no-force" });
+
+    // The same services in another order. A duplicate-URI registration answers 200 without
+    // reading the endpoint, so only the forced dry run can tell this from a changed set.
+    handler = createEndpointHandler({ services: [echoProbe, holdProbe] });
+    const { id, inFlight } = await holdOpen();
+    try {
+      expect(await register({ adminBaseUrl })).toEqual({ outcome: "registered-no-force", detail: "services unchanged" });
+
+      // The new process serves at once: a fresh call is answered while the hold stays open.
+      await expect(callService(ingressBaseUrl, echoProbe.name, "ping", {})).resolves.toBe("pong");
+      const held = await queryInvocations(adminBaseUrl, `id = '${id}'`);
+      expect(held).toHaveLength(1);
+      expect(held[0].status).not.toBe("completed");
+    } finally {
+      await closeHold(id, inFlight);
+    }
+  }, 60_000);
+
+  it("answers declined-conflict while an open call exists and the endpoint has one more service", async () => {
+    handler = createEndpointHandler({ services: [echoProbe, holdProbe] });
+    expect(["registered-no-force", "registered-drained-force"]).toContain((await register({ adminBaseUrl })).outcome);
+
+    handler = createEndpointHandler({ services: [echoProbe, holdProbe, extraProbe] });
+    const { id, inFlight } = await holdOpen();
+    try {
+      expect((await register({ adminBaseUrl })).outcome).toBe("declined-conflict");
+      // The old deployment still serves the open call and answers new ones.
+      await expect(callService(ingressBaseUrl, echoProbe.name, "ping", {})).resolves.toBe("pong");
+      const held = await queryInvocations(adminBaseUrl, `id = '${id}'`);
+      expect(held).toHaveLength(1);
+      expect(held[0].status).not.toBe("completed");
+    } finally {
+      await closeHold(id, inFlight);
+    }
+  }, 60_000);
+});
+
 // Request identity (AII-976): spawns a real server given the private key, with the endpoint
 // given the public one.
 describe("request identity (AII-976)", () => {

@@ -5450,7 +5450,16 @@ export function createRestateRegistrationGate(
 export const RESTATE_BOOT_DEADLINE_MS = 5 * 60_000;
 export type RestateGateResult = "serving" | "unreachable" | "hook-failed";
 
-/** Wait for the registration hook as well as readiness; conflicts may drain beyond the deadline. */
+/**
+ * Wait for the registration hook as well as readiness; conflicts may drain beyond the deadline.
+ *
+ * While registration is `declined-conflict` the limit restarts from now on every check, so the
+ * wait itself never expires during a drain. The restart also carries the deadline past the
+ * moment registration succeeds: the gate marks `registered` before awaiting its start work
+ * (sweep, scrub, seed, refresh), so without the restart the first check after a decline longer
+ * than the limit would find the deadline from process start already passed and exit 1
+ * (AII-2471). The start work then gets the whole limit again from the last declined check.
+ */
 export async function waitForRestateServing(deps: {
   status: () => RestateStatus;
   gate: { whenSettled(): Promise<RestateGateResult> };
@@ -5461,7 +5470,8 @@ export async function waitForRestateServing(deps: {
 }): Promise<RestateGateResult | "deadline" | "missing-binary" | "exited" | "shutdown"> {
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
-  const deadline = now() + (deps.deadlineMs ?? RESTATE_BOOT_DEADLINE_MS);
+  const limitMs = deps.deadlineMs ?? RESTATE_BOOT_DEADLINE_MS;
+  let deadline = now() + limitMs;
   let settled: RestateGateResult | undefined;
   void deps.gate.whenSettled().then(result => { settled = result; });
   for (;;) {
@@ -5470,7 +5480,11 @@ export async function waitForRestateServing(deps: {
     if (status.sidecar.state === "missing-binary" || status.sidecar.state === "exited") return status.sidecar.state;
     if (settled === "hook-failed" || settled === "unreachable") return settled;
     if (status.sidecar.state === "ready" && settled === "serving") return "serving";
-    if (status.registration.state !== "declined-conflict" && now() >= deadline) return "deadline";
+    if (status.registration.state === "declined-conflict") {
+      deadline = now() + limitMs;
+    } else if (now() >= deadline) {
+      return "deadline";
+    }
     await sleep(50);
   }
 }
