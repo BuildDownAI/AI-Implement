@@ -59,6 +59,16 @@ The project Agents tab exposes “A/B test: divide issues between row 1 and row 
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Each stage's checkbox is set on its own.
 The admin-only `set_project_stage` tool can also set `abTest`.
+
+Below the stage blocks the same tab shows the project's share as one list, **A/B test share: row 2
+gets one new issue in every**, with the numbers 2 (`2 (50/50)`) to 10 (`10 (90/10)`). The tab reads
+it with `get_ab_test_share` and **Save share** writes it with the admin-only `set_ab_test_share`
+tool, so it has a button of its own: **Save agent settings** checks the project's readiness and can
+refuse, while a share change needs no such check. The list and button stay disabled until the read
+answers with a whole number from 2 to 10, and a read that fails, a refused tool, or a late answer
+for a project the operator has since left leaves them disabled with a message of their own while
+the rest of the tab still loads and saves. A saved share applies to new issues only, with no
+deploy; an issue that already has a row keeps it.
 Managed dispatch asks ModelAbTest for the row of each stage the admission runs:
 
 | Admission kind | Stages it asks for |
