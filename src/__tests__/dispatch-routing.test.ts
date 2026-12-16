@@ -107,6 +107,12 @@ vi.mock("../disk-space.js", async (importOriginal) => ({
   readDiskSpace: () => ({ state: "pass", freeBytes: 3_000_000_000, totalBytes: 3_000_000_000 }),
 }));
 
+// A poll's disk check sends one request to Restate each cycle; these polls count every request.
+vi.mock("../restate/disk-space.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../restate/disk-space.js")>(),
+  checkDiskSpace: async () => {},
+}));
+
 /** A Jira project's mapping, its tracker config as validation stores it, for the describes whose provider is Jira. */
 function jiraMapping(project: string, overrides: Partial<RepoMapping> = {}): RepoMapping {
   return makeMapping({

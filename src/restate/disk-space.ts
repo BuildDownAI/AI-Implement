@@ -1,7 +1,9 @@
 /**
  * `DiskSpace` — a Virtual Object, one key (`volume`), that warns an operator while the data volume
- * is low (AII-2438). The poll loop is the tick (`checkDiskSpace`): each cycle reads the volume and,
- * while it is `warn` or `fail`, sends one `check`. The exclusive handler reads the volume in a
+ * is low (AII-2438). The poll loop is the tick (`checkDiskSpace`): each cycle, whenever Restate can
+ * serve, sends one `check` for every disk state, also during a deploy hold. A full disk can leave
+ * Restate stuck after space returns, so 10 checks in a row with no answer, on a disk that is `pass`
+ * or `warn`, call `onStuck` (the orchestrator restarts). The exclusive handler reads the volume in a
  * journaled step, compares against `reported`, and sends at most one message per state change or per
  * day. The state lives in Restate, so a restart or deploy never repeats a message.
  */
@@ -10,7 +12,7 @@ import type { ObjectContext } from "@restatedev/restate-sdk";
 import { readDiskSpace, type DiskSpaceReading } from "../disk-space.js";
 import { notifyText } from "../notify.js";
 import { RESTATE_INGRESS_BASE_URL } from "./server.js";
-import { restateCanStartWork } from "./status.js";
+import { restateCanServe } from "./status.js";
 
 export const DISK_SPACE_KEY = "volume";
 
@@ -103,26 +105,52 @@ export const diskSpace = createDiskSpace({ read: readDiskSpace });
 
 export interface CheckDiskSpaceDeps {
   restateReady?: () => boolean;
-  deployHeld?: () => boolean;
   read?: () => DiskSpaceReading;
   fetchImpl?: typeof fetch;
+  /** Called when Restate gave no answer to `STUCK_THRESHOLD` checks in a row and the disk has space. */
+  onStuck?: () => void;
+}
+
+/** Checks in a row with no answer (a timeout or connection error) before the orchestrator restarts. */
+const STUCK_THRESHOLD = 10;
+
+/** In memory only: Restate is the part that does not answer, so it cannot hold the count. */
+let unansweredChecks = 0;
+
+/** Test seam: clears the count of checks with no answer. */
+export function resetDiskSpaceCheckState(): void {
+  unansweredChecks = 0;
 }
 
 /**
- * While the data volume is `warn` or `fail`, sends one `DiskSpace.check` (one-way: the poll does not
- * wait for the message). Makes no call during a deploy hold, while Restate is not ready, or when the
- * volume is healthy or unreadable. Never throws; a failed call logs one warning.
+ * While Restate can serve, sends one `DiskSpace.check` for every disk state, also during a deploy hold
+ * (one-way: the poll does not wait for the message). Makes no call while Restate is not ready. Counts
+ * checks with no answer (the request itself fails); any HTTP answer, or a cycle that sends nothing,
+ * resets the count. At 10 or more with a `pass` or `warn` disk it logs an error and calls `onStuck`;
+ * on `fail` or `cannot-verify` it does not, because a boot on a full disk fails. Never throws.
  */
 export async function checkDiskSpace(deps: CheckDiskSpaceDeps = {}): Promise<void> {
   try {
-    if (!restateCanStartWork({ deployHeld: deps.deployHeld, canServe: deps.restateReady })) return;
+    if (!(deps.restateReady ?? restateCanServe)()) {
+      unansweredChecks = 0;
+      return;
+    }
     const reading = (deps.read ?? readDiskSpace)();
-    if (reading.state !== "warn" && reading.state !== "fail") return;
-    const response = await (deps.fetchImpl ?? fetch)(
-      `${RESTATE_INGRESS_BASE_URL}/DiskSpace/${DISK_SPACE_KEY}/check/send`,
-      { method: "POST", signal: AbortSignal.timeout(SEND_TIMEOUT_MS) },
-    );
-    if (!response.ok) console.warn(`[disk-space] check answered HTTP ${response.status}`);
+    try {
+      const response = await (deps.fetchImpl ?? fetch)(
+        `${RESTATE_INGRESS_BASE_URL}/DiskSpace/${DISK_SPACE_KEY}/check/send`,
+        { method: "POST", signal: AbortSignal.timeout(SEND_TIMEOUT_MS) },
+      );
+      unansweredChecks = 0;
+      if (!response.ok) console.warn(`[disk-space] check answered HTTP ${response.status}`);
+    } catch (err) {
+      unansweredChecks += 1;
+      console.warn(`[disk-space] check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (unansweredChecks >= STUCK_THRESHOLD && (reading.state === "pass" || reading.state === "warn")) {
+      console.error(`[disk-space] Restate gave no answer to ${unansweredChecks} checks in a row and the disk has space; restarting the orchestrator`);
+      deps.onStuck?.();
+    }
   } catch (err) {
     console.warn(`[disk-space] check failed: ${err instanceof Error ? err.message : String(err)}`);
   }

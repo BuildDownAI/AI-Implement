@@ -613,7 +613,7 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     await checkKgSidecarHealth();
   }
   // Outside the KG guard: every orchestrator has a data volume. Outside the cycle deadline too.
-  await checkDiskSpace();
+  await checkDiskSpace({ onStuck: () => restateExit.onUnexpectedExit({ code: null, signal: null }) });
   // Outside the cycle deadline too: neither throws, and each bounds its own reads.
   void hydrateSetupChecks();
   await setupCheckChangeDetector.onPollCycle();
@@ -5545,6 +5545,9 @@ export function createRestateExitHandler() {
   };
 }
 
+/** The one handler: `main` arms it once boot serves, and the poll's disk check calls it when Restate stays stuck. */
+export const restateExit = createRestateExitHandler();
+
 /** The production boot sequence, with effects injected for ordering and shutdown tests. */
 export async function runMainBoot(deps: {
   registerSignal: (signal: "SIGTERM" | "SIGINT", handler: () => void) => void;
@@ -5633,7 +5636,6 @@ async function main(): Promise<void> {
   await sidecar.start();
 
   // Restate is required: HTTP routes open below, but dispatch waits for registration and its hook.
-  const restateExit = createRestateExitHandler();
   const restateSidecar = new RestateSidecar({ onUnexpectedExit: restateExit.onUnexpectedExit });
   await restateSidecar.start();
 

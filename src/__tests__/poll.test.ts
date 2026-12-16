@@ -49,7 +49,7 @@ beforeEach(async () => {
 
 const SENT = { json: { invocationId: "inv_1", status: "Accepted" } };
 // Every cycle refreshes the runner backend cache from Restate first.
-const EVERY_CYCLE: Routes = { "POST /ClaudeReviewRepair/orchestrator/tick/send": SENT, "POST /RunnerBackend/fly-machines/get": { json: null } };
+const EVERY_CYCLE: Routes = { "POST /ClaudeReviewRepair/orchestrator/tick/send": SENT, "POST /RunnerBackend/fly-machines/get": { json: null }, "POST /DiskSpace/volume/check/send": SENT };
 const cycle = () => index.poll(makeAppConfig(), makeRegistry({ provider: makeProvider() }));
 const setupCheckPaths = (calls: Array<{ path: string }>) => calls.map((call) => call.path).filter((path) => path.startsWith("/SetupChecks/"));
 
@@ -94,13 +94,44 @@ describe("a poll cycle's disk check", () => {
     expect(diskCalls[0].method).toBe("POST");
   });
 
-  it("sends no check while the disk is healthy", async () => {
+  it("sends one check while the disk is healthy", async () => {
     const fake = fakeFetch({
       ...EVERY_CYCLE,
       "POST /SetupChecks/orchestrator/get": { json: null },
     }).install();
     await cycle();
-    expect(fake.calls.filter((call) => call.path === "/DiskSpace/volume/check/send")).toHaveLength(0);
+    expect(fake.calls.filter((call) => call.path === "/DiskSpace/volume/check/send")).toHaveLength(1);
+  });
+
+  describe("when Restate gives no answer to the check", () => {
+    const stuckRestate = () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      fakeFetch({
+        ...EVERY_CYCLE,
+        "POST /SetupChecks/orchestrator/get": { json: null },
+        "POST /DiskSpace/volume/check/send": () => { throw new TypeError("fetch failed"); },
+      }).install();
+    };
+
+    it("does not shut down through an exit handler that is not armed", async () => {
+      stuckRestate();
+      for (let i = 0; i < 12; i++) await cycle();
+      const shutdown = vi.fn(async () => {});
+      // The unarmed handler dropped every exit, and arming does not replay them.
+      index.restateExit.arm(shutdown);
+      expect(shutdown).not.toHaveBeenCalled();
+    });
+
+    it("shuts down with exit code 1 on the tenth cycle through an armed handler, and not before", async () => {
+      stuckRestate();
+      const shutdown = vi.fn(async () => {});
+      index.restateExit.arm(shutdown);
+      for (let i = 0; i < 9; i++) await cycle();
+      expect(shutdown).not.toHaveBeenCalled();
+      await cycle();
+      expect(shutdown).toHaveBeenCalledTimes(1);
+      expect(shutdown).toHaveBeenCalledWith("restate-exited", 1, true);
+    });
   });
 });
 
