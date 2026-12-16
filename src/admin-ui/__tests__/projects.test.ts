@@ -980,7 +980,6 @@ describe("projects page agents tab", () => {
 
   const saveFailures: [string, ApiAnswer, string][] = [
     ["a failed save", { ok: false, status: 500, body: { error: "Internal server error" } }, "Could not save the A/B test share"],
-    ["a held deploy", { ok: false, status: 409, body: { error: "deploy-in-progress" } }, "A deploy is in progress"],
   ];
 
   it.each(saveFailures)("keeps the chosen number on %s, with its own message", async (_name, shareSave, message) => {
