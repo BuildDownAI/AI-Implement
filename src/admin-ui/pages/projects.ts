@@ -1132,7 +1132,6 @@ export const projectsScript = `
   }
 
   var AB_SHARE_READ_FAILED = 'The A/B test share could not be read. The other agent settings still load and save.';
-  var AB_SHARE_DEPLOY_HELD = 'A deploy is in progress, so the share was not saved. Try again after it completes.';
   var abShareLoadPromise = Promise.resolve();
 
   function agShareStatus(text, isError) {
@@ -1194,10 +1193,6 @@ export const projectsScript = `
     btn.disabled = false;
     // The list keeps the chosen number whether or not the save succeeded.
     sel.value = String(every);
-    if (out.status === 409 && out.body && out.body.error === 'deploy-in-progress') {
-      agShareStatus(AB_SHARE_DEPLOY_HELD, true);
-      return;
-    }
     if (!out.ok) {
       var why = out.body && out.body.error ? String(out.body.error) : 'HTTP ' + out.status;
       agShareStatus('Could not save the A/B test share (' + why + '). The list keeps the number you chose.', true);

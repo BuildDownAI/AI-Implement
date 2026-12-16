@@ -1822,7 +1822,6 @@ export const setAbTestShareTool = tool(
     input: z.object({ teamKey: z.string(), every: z.number().int().min(2).max(10) }).strict(),
     role: "admin",
     operation: "write",
-    retryPolicy: { maxAttempts: 1, onMaxAttempts: "kill" },
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey, every } = input.args;
