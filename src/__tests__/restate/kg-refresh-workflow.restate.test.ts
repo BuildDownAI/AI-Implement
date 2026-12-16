@@ -75,6 +75,22 @@ describe("KgRefresh durable workflow", () => {
     return env;
   }
 
+  /** Runs a workflow whose `signal` is there before its deadline clock starts: the dispatch record, which comes
+   *  before the clock, is held until the signal is in. So the speed of this test cannot decide the outcome. */
+  async function runWithEarlySignal(env: RestateEnvironment, triggerId: string, signal: "progress" | "cancel"): Promise<RefreshOutcome> {
+    const held = gate(`${signal} before the deadline clock`);
+    state.detailsHold = held.wait();
+    const done = runWorkflow(env.baseUrl(), triggerId);
+    try {
+      await workflowDispatched(triggerId);
+      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, signal, {});
+    } finally {
+      held.release();
+      state.detailsHold = null;
+    }
+    return done;
+  }
+
   it.each(VARIANTS.map(([label]) => label))(
     "KgRefresh.run is ingress-private: a direct ingress call answers 400 (%s)",
     async (label) => {
@@ -853,7 +869,7 @@ describe("KgRefresh durable workflow", () => {
     },
   );
 
-  // ---- W3/W4: Fly backend. No status read exists to gate, and no signal races the deadline, so these wait on the outcome itself ----
+  // ---- W3: Fly backend. No status read exists to gate, and no signal races the deadline, so these wait on the outcome itself ----
   it.each(VARIANTS.map(([label]) => label))(
     "W3: no progress within the bootstrap deadline fails with a timed_out row and one outcome call (%s)",
     async (label) => {
@@ -870,24 +886,6 @@ describe("KgRefresh durable workflow", () => {
       expect(outcomesFor(triggerId).length).toBe(1);
       expect(outcomesFor(triggerId).at(-1)!).toMatchObject({ kind: "failure", meta: { failureCode: "bootstrap_timeout", timedOut: true } });
       await eventually(() => kgRepoStatus(env.baseUrl()), (marker) => marker === null, { label: "KgRepo marker cleared" });
-    },
-    15_000,
-  );
-
-  it.each(VARIANTS.map(([label]) => label))(
-    "W4: progress then no report within the total deadline fails timed out (%s)",
-    async (label) => {
-      const env = deadlineEnvFor(label);
-      const triggerId = newTriggerId();
-      makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
-
-      const done = runWorkflow(env.baseUrl(), triggerId);
-      await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, (ok) => ok, { label: "durable effect" });
-      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "progress", {});
-
-      const outcome = await done;
-      expect(outcome.ok).toBe(false);
-      expect(await closeRowFor(triggerId)).toMatchObject({ status: "timed_out", conclusion: "timed_out" });
     },
     15_000,
   );
@@ -936,10 +934,7 @@ describe("KgRefresh durable workflow", () => {
       const triggerId = newTriggerId();
       makeScenario(triggerId, { dispatchOutcome: "accepted", executionMode: backend });
       stopCalls.length = 0;
-      const done = runWorkflow(env.baseUrl(), triggerId);
-      await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, (ok) => ok, { label: "durable effect" });
-      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "progress", {});
-      const outcome = await done;
+      const outcome = await runWithEarlySignal(env, triggerId, "progress");
       expect(outcome.ok).toBe(false);
       expect(await closeRowFor(triggerId)).toMatchObject({ status: "timed_out", conclusion: "timed_out" });
       expect(stopCalls).toEqual([{ executionMode: backend, jobId: `job-${triggerId}` }]);
@@ -1261,24 +1256,18 @@ describe("KgRefresh durable workflow", () => {
       const env = deadlineEnvFor(label);
       const triggerId = newTriggerId();
       const scenario = makeScenario(triggerId, { runId: state.runIdCounter++, executionMode: "github-actions" });
-      const done = runWorkflow(env.baseUrl(), triggerId);
-      await eventually(() => scenario.runStatusCalls >= 1, (ok) => ok, { label: "first watch read" });
-      scenario.statusAlwaysThrows = true;
-      const callsAtCancel = scenario.runStatusCalls;
-      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "cancel", { reason: "operator requested" });
-      await done;
+      // The first read works, so the run started and the bootstrap deadline no longer applies; each later read fails.
+      Object.defineProperty(scenario, "statusAlwaysThrows", { get: () => scenario.runStatusCalls > 1 });
+      await runWithEarlySignal(env, triggerId, "cancel");
       expect((await closeRowFor(triggerId)).conclusion).toBe("operator_cancelled");
-      expect(scenario.runStatusCalls - callsAtCancel).toBeGreaterThanOrEqual(2);
+      expect(scenario.runStatusCalls).toBeGreaterThan(1);
     }, 30_000);
 
     it.each(VARIANTS.map(([label]) => label))("a title lookup that fails in the cancel phase ends at the no-run deadline as operator_cancelled (%s)", async (label) => {
       const env = deadlineEnvFor(label);
       const triggerId = newTriggerId();
       const scenario = makeScenario(triggerId, { dispatchOutcome: "unknown", executionMode: "github-actions", findAlwaysThrows: true });
-      const done = runWorkflow(env.baseUrl(), triggerId);
-      await eventually(() => scenario.dispatchCalls === 1, (ok) => ok, { label: "durable effect" });
-      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "cancel", { reason: "operator requested" });
-      await done;
+      await runWithEarlySignal(env, triggerId, "cancel");
       expect((await closeRowFor(triggerId)).conclusion).toBe("operator_cancelled");
       expect(scenario.cancelCalls).toBe(0);
     }, 30_000);
@@ -1960,7 +1949,7 @@ describe("KgRefresh durable workflow", () => {
   it.each(VARIANTS.map(([label]) => label))(
     "AII-1010: progress resolved while the bootstrap deadline passes continues the wait instead of bootstrap_timeout (%s)",
     async (label) => {
-      const env = deadlineEnvFor(label);
+      const env = bootstrapEnvFor(label);
       const triggerId = newTriggerId();
       const held = gate("progress resolved first title lookup");
       const scenario = makeScenario(triggerId, {
@@ -2013,16 +2002,13 @@ describe("KgRefresh durable workflow", () => {
     async (label) => {
       const env = bootstrapEnvFor(label);
       const triggerId = newTriggerId();
-      const held = gate("cancel first title lookup");
+      const firstTick = gate("cancel first title lookup");
       const heldCancelWait = gate("cancel phase title lookup");
+      firstTick.release();
       const scenario = makeScenario(triggerId, {
-        dispatchOutcome: "accepted", executionMode: "github-actions", tickGate: held, cancelPhaseGate: heldCancelWait,
+        dispatchOutcome: "accepted", executionMode: "github-actions", tickGate: firstTick, cancelPhaseGate: heldCancelWait,
       });
-      const done = runWorkflow(env.baseUrl(), triggerId);
-      // The cancel is there before the first tick's race, so the wait ends as a cancel, not a bootstrap timeout.
-      await held.reached();
-      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "cancel", { reason: "operator requested" });
-      held.release();
+      const done = runWithEarlySignal(env, triggerId, "cancel");
       // The cancel phase's own lookup is parked until the bootstrap window has passed, so only that window can end it.
       await heldCancelWait.reached();
       const started = scenario.cancelPhaseGateReachedAt!;
