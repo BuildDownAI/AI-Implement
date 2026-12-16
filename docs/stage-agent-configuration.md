@@ -96,8 +96,8 @@ stages under test: row 2 gets one new issue in every `every`, so 2 is 50/50 and 
 90/10. The share is stored on the project's `ModelAbTest` object (absent means 2) and is
 saved with the admin-only `set_ab_test_share` tool, or `ModelAbTest.setEvery`; a saved
 number takes effect at the next new issue, with no deploy. With more than one stage under
-test, use 2 or 10: intermediate values offset each stage's window, so a stage's `second`
-falls on a different issue from another stage's.
+test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
+stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9.
 The counter never resets,
 so which row comes first depends on where it stands.
 The assigned rows are stored per issue and stage and reused on every later call, so
