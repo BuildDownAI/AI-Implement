@@ -15,12 +15,12 @@ import * as net from "node:net";
 import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import type { RestateEnvironment } from "./harness.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { queryNonCompletedInvocations, registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
 import { operatorObject } from "../../restate/operator-object.js";
 import { fakeFetch } from "../helpers/fake-fetch.js";
 import { startBinaryEnvironment } from "./binary-environment.js";
-import { VARIANTS, callObject, eventually, queryInvocations, startVariants, stopAll } from "./harness.js";
+import { VARIANTS, callObject, eventually, holdLoopbackPort, queryInvocations, startVariants, stopAll, type HeldLoopbackPort } from "./harness.js";
 
 // An exclusive handler held on an awakeable leaves a second handler on the same key
 // queued before dispatch. In a direct pinned Restate 1.7.10 probe, the first had
@@ -226,23 +226,17 @@ async function adminDeployments(adminBaseUrl: string): Promise<AdminDeployment[]
   return ((await response.json()) as { deployments: AdminDeployment[] }).deployments;
 }
 
-async function unusedLoopbackPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as net.AddressInfo;
-      server.close((error) => (error ? reject(error) : resolve(port)));
-    });
-  });
-}
-
 describe("runner deployment registration and removal against a real 1.7.10 admin API", () => {
   let env: RestateEnvironment;
   let runnerEndpoint: http2.Http2Server;
   let runnerEndpointSessions: Set<http2.ServerHttp2Session>;
   let runnerEndpointPort: number;
   let deploymentId: string;
+  const heldPorts: HeldLoopbackPort[] = [];
+
+  afterEach(async () => {
+    for (const held of heldPorts.splice(0)) await held.stop();
+  });
 
   beforeAll(async () => {
     env = await startBinaryEnvironment({ services: [drainProbe] });
@@ -296,7 +290,8 @@ describe("runner deployment registration and removal against a real 1.7.10 admin
 
   it("classifies a port with no listener as unreachable after one attempt and registers nothing", async () => {
     const before = (await adminDeployments(env.adminAPIBaseUrl())).map((entry) => entry.id).sort();
-    const port = await unusedLoopbackPort();
+    const held = await holdLoopbackPort();
+    heldPorts.push(held);
     let posts = 0;
     const fetchImpl: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
@@ -304,7 +299,7 @@ describe("runner deployment registration and removal against a real 1.7.10 admin
       return fetch(input, init);
     };
 
-    const result = await registerRunnerDeployment(`http://127.0.0.1:${port}`, runnerDeploymentProbe.name, {
+    const result = await registerRunnerDeployment(`http://127.0.0.1:${held.port}`, runnerDeploymentProbe.name, {
       adminBaseUrl: env.adminAPIBaseUrl(),
       fetchImpl,
     });

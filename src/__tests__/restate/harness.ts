@@ -5,6 +5,7 @@
 import type { ServiceDefinition, VirtualObjectDefinition, WorkflowDefinition } from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import * as http2 from "node:http2";
+import * as net from "node:net";
 import type { AddressInfo } from "node:net";
 import { startBinaryEnvironment } from "./binary-environment.js";
 import type { BinaryEnvironment, BinaryEnvironmentOptions } from "./binary-environment.js";
@@ -56,6 +57,61 @@ export async function replaceEndpoint(env: RestateEnvironment, services: Restate
     replacement.listen(address.port, address.address, resolve);
   });
   return replacement;
+}
+
+/** One loopback port that a test holds for its whole length (AII-2469). The `net` listener
+ *  binds port 0 once and stays bound until `stop`, so a port that the test released cannot be
+ *  taken by another test in between. In the start state it drops every connection, which
+ *  Restate answers as META0003 — the same answer, `unreachable`, as a port with no listener.
+ *  `open` hands new connections to an HTTP/2 endpoint for `services`, replacing any previous
+ *  endpoint and destroying its sockets: Restate keeps HTTP/2 sessions open, so an old session
+ *  must not let it reach the services it replaced. */
+export interface HeldLoopbackPort {
+  /** The bound port on `127.0.0.1`; it stays bound until `stop`. */
+  readonly port: number;
+  /** Serve `services` on this port, dropping every connection to the previous state. */
+  open(services: RestateServices): void;
+  /** Destroy every live connection, then release the port. */
+  stop(): Promise<void>;
+}
+
+export async function holdLoopbackPort(): Promise<HeldLoopbackPort> {
+  const listener = net.createServer();
+  const sockets = new Set<net.Socket>();
+  let endpoint: http2.Http2Server | undefined;
+
+  listener.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    if (endpoint) endpoint.emit("connection", socket);
+    else socket.destroy();
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(0, "127.0.0.1", resolve);
+  });
+
+  // `net.Server.close()` waits for open sockets, and a held port keeps Restate's sessions open.
+  const dropSockets = (): void => {
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+  };
+
+  return {
+    port: (listener.address() as AddressInfo).port,
+    open(services) {
+      dropSockets();
+      endpoint = http2.createServer(createEndpointHandler({ services }));
+    },
+    async stop() {
+      dropSockets();
+      endpoint = undefined;
+      await new Promise<void>((resolve, reject) => {
+        listener.close((error) => (error ? reject(error) : resolve()));
+      });
+    },
+  };
 }
 
 export async function stopAll(environments: Map<string, RestateEnvironment> | undefined): Promise<void> {

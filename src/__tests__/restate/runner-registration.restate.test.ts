@@ -19,7 +19,19 @@ import {
   registerRunnerDeploymentWithRetry,
   type RunnerDeploymentRegistrationResult,
 } from "../../restate/runner-registration.js";
-import { VARIANTS, callWorkflow, eventually, gate, journalEntries, queryInvocations, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+import {
+  VARIANTS,
+  callWorkflow,
+  eventually,
+  gate,
+  holdLoopbackPort,
+  journalEntries,
+  queryInvocations,
+  startVariants,
+  stopAll,
+  type HeldLoopbackPort,
+  type RestateEnvironment,
+} from "./harness.js";
 
 interface FixtureInput {
   /** Milliseconds after the workflow starts. Negative starts already past the deadline. */
@@ -63,8 +75,12 @@ interface RunnerEndpoint {
   sessions: Set<http2.ServerHttp2Session>;
 }
 
-async function startRunnerEndpoint(port = 0, name = "RunnerRegistrationProbe"): Promise<RunnerEndpoint> {
-  const server = http2.createServer(createEndpointHandler({ services: [restate.service({ name, handlers: { ping: async (_ctx: restate.Context) => "pong" } })] }));
+function runnerService(name: string) {
+  return restate.service({ name, handlers: { ping: async (_ctx: restate.Context) => "pong" } });
+}
+
+async function startRunnerEndpoint(name = "RunnerRegistrationProbe"): Promise<RunnerEndpoint> {
+  const server = http2.createServer(createEndpointHandler({ services: [runnerService(name)] }));
   const sessions = new Set<http2.ServerHttp2Session>();
   server.on("session", (session) => {
     sessions.add(session);
@@ -72,7 +88,7 @@ async function startRunnerEndpoint(port = 0, name = "RunnerRegistrationProbe"): 
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", resolve);
+    server.listen(0, "127.0.0.1", resolve);
   });
   return { server, port: (server.address() as net.AddressInfo).port, sessions };
 }
@@ -81,17 +97,6 @@ async function stopRunnerEndpoint(endpoint: RunnerEndpoint): Promise<void> {
   await new Promise<void>((resolve) => {
     endpoint.server.close(() => resolve());
     for (const session of endpoint.sessions) session.destroy();
-  });
-}
-
-async function unusedLoopbackPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as net.AddressInfo;
-      server.close((error) => (error ? reject(error) : resolve(port)));
-    });
   });
 }
 
@@ -154,6 +159,7 @@ const numberedNames = (prefix: string, count: number) => Array.from({ length: co
 describe("registerRunnerDeploymentWithRetry (Restate)", () => {
   let environments: Map<string, RestateEnvironment>;
   const endpoints: RunnerEndpoint[] = [];
+  const heldPorts: HeldLoopbackPort[] = [];
   const deployments: Array<{ env: RestateEnvironment; deploymentId: string }> = [];
 
   beforeAll(async () => {
@@ -165,6 +171,7 @@ describe("registerRunnerDeploymentWithRetry (Restate)", () => {
       await removeDeployment(deploymentId, { adminBaseUrl: env.adminAPIBaseUrl() }).catch(() => undefined);
     }
     for (const endpoint of endpoints.splice(0)) await stopRunnerEndpoint(endpoint);
+    for (const held of heldPorts.splice(0)) await held.stop();
   });
 
   afterAll(async () => {
@@ -186,15 +193,15 @@ describe("registerRunnerDeploymentWithRetry (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("replaces an old deployment at the same URI (%s)", async (label) => {
     const env = envFor(label);
-    const oldEndpoint = await startRunnerEndpoint(0, "RunnerRegistrationOld");
-    endpoints.push(oldEndpoint);
-    const uri = `http://127.0.0.1:${oldEndpoint.port}`;
+    const held = await holdLoopbackPort();
+    heldPorts.push(held);
+    held.open([runnerService("RunnerRegistrationOld")]);
+    const uri = `http://127.0.0.1:${held.port}`;
     const old = await registerRunnerDeployment(uri, "RunnerRegistrationOld", { adminBaseUrl: env.adminAPIBaseUrl() });
     if (!old.ok) throw new Error("initial registration failed");
     deployments.push({ env, deploymentId: old.deploymentId });
-    await stopRunnerEndpoint(oldEndpoint);
-    endpoints.splice(endpoints.indexOf(oldEndpoint), 1);
-    endpoints.push(await startRunnerEndpoint(oldEndpoint.port, "RunnerRegistrationProbe"));
+    // Same listener, same port: the replacement drops every connection Restate held to the old services.
+    held.open([runnerService("RunnerRegistrationProbe")]);
     const script = makeScript({ uri, register: (uri, name) => registerRunnerDeployment(uri, name, { adminBaseUrl: env.adminAPIBaseUrl() }) });
     const { key, done } = callFixture(label, script, { bootstrapInMs: 5_000, sleepMs: 20 });
     const result = await done;
@@ -236,10 +243,11 @@ describe("registerRunnerDeploymentWithRetry (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("retries after a durable sleep when the endpoint opens late (%s)", async (label) => {
     const env = envFor(label);
-    const port = await unusedLoopbackPort();
+    const held = await holdLoopbackPort();
+    heldPorts.push(held);
     const stateGate = gate("first state read before the runner endpoint opens");
     const script = makeScript({
-      uri: `http://127.0.0.1:${port}`,
+      uri: `http://127.0.0.1:${held.port}`,
       readState: async () => {
         await stateGate.wait();
         return "started" as BackendRunState;
@@ -249,8 +257,7 @@ describe("registerRunnerDeploymentWithRetry (Restate)", () => {
 
     const { key, done } = callFixture(label, script, { bootstrapInMs: 5_000, sleepMs: 20 });
     await stateGate.reached();
-    const endpoint = await startRunnerEndpoint(port);
-    endpoints.push(endpoint);
+    held.open([runnerService("RunnerRegistrationProbe")]);
     stateGate.release();
 
     const result = await done;
