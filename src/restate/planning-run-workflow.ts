@@ -481,7 +481,6 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
       /** The served run ended: the call's result is the plan. Without one, the row closes as an ended run. */
       async function servedEndedPath(): Promise<PlanningRunResult> {
         runEnded = true;
-        rowCloseTried = true;
         let body: unknown;
         if (runnerCall) {
           try {
@@ -517,6 +516,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         // PlanningRun has no recovery object: the row always closes, which parks the issue when no plan arrived.
         // A row the intake already closed stays as it is.
         pendingReason = "finalized";
+        rowCloseTried = true;
         await ctx.run("finish-job", () => deps.finishJob(dispatchId, { kind: "run_ended" }), { maxRetryAttempts: 3 });
         return wrapUpAndRelease("finalized");
       }

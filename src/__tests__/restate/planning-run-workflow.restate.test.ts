@@ -1159,6 +1159,23 @@ describe("PlanningRun durable workflow", () => {
     expect(w.sc.finishCalls).toEqual([{ kind: "cancelled" }]);
   }, 60_000);
 
+  it.each(labels)("a cancel while the intake retries closes the row one time and releases one time (%s)", async (label) => {
+    const w = await beginServed(label, { resultIntakeThrows: true });
+    await waitForStep(w.read, "wait");
+    w.runner.finish();
+    const env = serveRuns.get(label)!;
+    await eventually(() => w.sc.contractLog, (log) => log.includes("accept-result"), { label: "the first intake attempt" });
+    const rows = await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'PlanningRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`),
+      (found) => found.length === 1, { label: "the run invocation" });
+    await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    await eventually(() => releasesOf(w.dispatchId), (reasons) => reasons.length === 1, { label: "the release after the cancel" });
+    expect(w.sc.finishCalls).toHaveLength(1);
+    expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
+    expect(w.sc.contractLog).toContain("remove-deployment");
+    expect(releasesOf(w.dispatchId)).toHaveLength(1);
+  }, 60_000);
+
   it.each(labels)("a GitHub Actions run makes no registration, no call and no result intake (%s)", async (label) => {
     const w = begin(slow, label, { status: "ended" });
     expect(await w.done).toEqual({ reason: "finalized" });
