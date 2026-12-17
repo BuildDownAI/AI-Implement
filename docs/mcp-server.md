@@ -94,7 +94,7 @@ Reads, orchestrator-native:
 | `get_project_binding` | user | The binding a skill needs for its own project — team key, repo, default branch, `tracker: { kind, team }`, the effective pickup label (the live ADR 022 settings row, not a hardcoded default; `null` for a mapping whose tracker isn't Linear, since the setting is a Linear-only row and a Jira or filesystem tracker's pickup signal is its own `AI-Implement-Status` field), and `kg: { present, orchestratorUrl, sourceRepo, baseRepo, searchTool }`. `kg.*` reflects orchestrator-wide config (`KG_SOURCE_REPO`, the `kgBaseRepo` setting, `RUNNER_CALLBACK_BASE_URL`), not the mapping — the KG is one graph, not per-project. Pass `repo` or `team` to select one project, returned as a single object; omit both to list every configured mapping, as an array — there is no per-caller filtering. An unmatched `repo` or `team` answers `isError: true` rather than falling back to every mapping. Never includes `extraEnv` or a token. |
 | `list_in_flight_jobs` | user | Dispatching or running jobs with elapsed time and machine ID |
 | `get_session_machine` | user | One session machine from the Fly Machines API by issue identifier or machine ID: state, memory size (`guest.memoryMb`), exit event (`oomKilled`, `probableOom`, signal, code), optional `logLines`. A destroyed machine answers `state: "destroyed"`, not an error |
-| `get_run_details` | admin | One run’s stored steps and Restate call and journal metadata, by jobId or dispatchId; stepId reads redacted inputs and outputs. kg-refresh has no stored steps; use `get_kg_status`. |
+| `get_run_details` | admin | One run’s stored steps and Restate call and journal metadata, by jobId or dispatchId; stepId reads redacted inputs and outputs. Without `stepId` the reply also has `modelCalls`: one entry for each `model_invocation_attribution` row of the job’s dispatch id (`kind`, `stage`, `model`, `status`, `durationMs`, `costUsd` and `providerUse`, the OpenRouter provider rows with status and error text, `null` when the call has none; `[]` for a job with no dispatch id), in stored row order, which is not always the order of the calls. With `stepId` the reply is unchanged. kg-refresh has no stored steps; use `get_kg_status`. |
 | `get_fly_setup` | admin | Live Fly sessions setup and secret names by group (secrets grant accepted) |
 | `list_session_machines` | user | Newest session machines (default 10) with state, `memoryMb`, `oomKilled`, and the matching issue |
 | `list_dispatch_reservations` | user | Every held (unreleased) dispatch reservation: dispatch id, team, issue identifier, phase, backend, lifecycle owner, age, and its job row's status and conclusion (null without a job row). The rows a deploy drain waits on. Also `GET /api/dispatch-reservations` (admin session). |
@@ -283,6 +283,17 @@ excludes `test-org/%` repos. The response has:
 
 * `byRepo`: per-repo `repo`, `jobs`, `issues`, `completed`, `failed`, `merged`,
   `avgPasses`, and `costUsd` (USD).
+* `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
+  same calls as `byModel` (the model text is cut the same way). It is read from the
+  `providerUse` rows stored in each call's `usage_json`. An entry has `model`, `provider`
+  (`null` when OpenRouter did not name it), `calls`, `failedCalls` (the sum of row `calls`
+  where the status is not 200; a row with a `null` status counts as failed),
+  `recoveredCalls` (the same sum over rows with `recovered: true`), `tokensIn`,
+  `tokensOut`, `costUsd` and `generationMs`. A sum is `null` when no row gave a value,
+  never 0. Entries are sorted by `model`, then `calls` high to low, then `provider` with
+  `null` last; an empty window gives `[]`. A call with no `providerUse`, or a malformed
+  one, adds nothing. The failure rate of a provider is `failedCalls / calls` and its speed
+  is `tokensOut / generationMs`. The Reports page and `list_job_accounting` do not show it.
 * `byModel`: one entry per stored `stage`, `agent`, `provider`, `model` combination
   joined to jobs in the same window. Includes `calls`, `failedCalls`, `timedOutCalls`,
   `tokensIn`, `tokensOut`, `costUsd` (reported costs only), `estimatedCostUsd`
@@ -434,6 +445,9 @@ copies the regenerated `get_fleet_report` recordings that carry the new `bySize`
 key, including `docs/contracts/get_fleet_report/default-days.json` and
 `seven-days.json`; each `bySize` part in those recordings also carries
 `tierUnknownCalls`.
+Control-Plane issue
+[CON-280](https://linear.app/eudoxus/issue/CON-280/copy-the-get-fleet-report-contract-files-with-the-byprovider-key)
+copies the same recordings once more, with the `byProvider` key.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.
