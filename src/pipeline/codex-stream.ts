@@ -45,6 +45,23 @@ export function redactSecrets(text: string): string {
   return text.replace(SECRET_RE, "[redacted]");
 }
 
+/**
+ * Removes the meter's `openrouter_metadata` field from an error text that is a JSON object, so a
+ * provider status recorded in it is never read as this call's own failure. Every other text,
+ * including a JSON object without that key, is returned unchanged.
+ */
+export function stripRouterMetadata(text: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!record(parsed) || !Object.prototype.hasOwnProperty.call(parsed, "openrouter_metadata")) return text;
+  const { openrouter_metadata: _metadata, ...rest } = parsed;
+  return JSON.stringify(rest);
+}
+
 export function parseCodexLine(line: string): CodexEvent | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
@@ -240,7 +257,7 @@ export class CodexStreamParser {
   private noteError(message: unknown): void {
     if (typeof message === "string" && /401 Unauthorized/i.test(message)) this.tokenExpired = true;
     if (this.errorText !== null || typeof message !== "string" || !message.trim()) return;
-    this.errorText = truncate(redactSecrets(message.trim()), ERROR_MESSAGE_MAX);
+    this.errorText = truncate(redactSecrets(stripRouterMetadata(message.trim())), ERROR_MESSAGE_MAX);
   }
 
   private applyUsage(event: CodexEvent): void {

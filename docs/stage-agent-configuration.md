@@ -461,8 +461,9 @@ status is `reported`. A request OpenRouter answered with status 400 or more
 leaves the meter's `calls()` list, so a refused call no longer hides the cost of
 the good calls: their sum is reported and only their generation ids are sent. A
 failure inside a reply that began with `200` (an error event or an error object)
-still belongs to a call in `calls()` with no cost, so it still makes the
-invocation's cost `null` / `unavailable`. Zero calls, or any remaining call
+still belongs to a call in `calls()`; it makes the invocation's cost `null` /
+`unavailable` only when OpenRouter reported no cost for that call. A reported
+cost stays, because OpenRouter charged it. Zero calls, or any remaining call
 without a cost, gives `null` / `unavailable`, never `0`. The metered cost
 replaces any cost the harness's own events carried for an OpenRouter invocation,
 so a Claude Code run stores the OpenRouter cost rather than Claude Code's own

@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSy
 import type { Readable, Writable } from "node:stream";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { LLMResult, RunTelemetry } from "./types.js";
-import { redactSecrets } from "./codex-stream.js";
+import { redactSecrets, stripRouterMetadata } from "./codex-stream.js";
 
 /**
  * Restricted native Codex planning transport (AII-1001).
@@ -782,7 +782,7 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
 
 function failure(code: FailCode, sawUnsafe: boolean, stopReason: "stdin" | null, input: CodexTransportRunInput, detail?: string): CodexTransportResult {
   const safeDetail = detail
-    ? `: ${redactSecrets(input.redact(detail)).replace(/\s+/g, " ").slice(0, PLANNING_LIMITS.errorChars)}`
+    ? `: ${redactSecrets(input.redact(stripRouterMetadata(detail))).replace(/\s+/g, " ").slice(0, PLANNING_LIMITS.errorChars)}`
     : "";
   const result: LLMResult = {
     stdout: "",

@@ -4,7 +4,7 @@ import type { ClientRequest, IncomingHttpHeaders, IncomingMessage, OutgoingHttpH
 import type { AddressInfo, Socket } from "node:net";
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
-import type { ProviderUseRow } from "./types.js";
+import { INVOCATION_PROVIDER_USE_MAX, type ProviderUseRow } from "./types.js";
 import { redactAndCap } from "./failure-classification.js";
 import { redactionSecrets } from "./redaction.js";
 
@@ -76,7 +76,8 @@ const MAX_JSON_COPY_BYTES = 16 * 1024 * 1024;
 const REFUSAL_BODY =
   `{"error":{"type":"invalid_request_error","message":"model settings could not be applied to this request"}}`;
 
-const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
+/** A generation id is at most 128 characters, so the suffix is at most 124. */
+const GENERATION_ID = /^gen-[0-9A-Za-z-]{1,124}$/;
 const SESSION_ID_MAX_LENGTH = 256;
 const DECIMAL_TEXT = /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 /** Guard only exponent-driven zero insertion; literal precision is already bounded by the reply copy. */
@@ -398,17 +399,33 @@ function readUsagePatch(usage: JsonRecord | null): UsagePatch | null {
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
+/** A numeric code is usable only as a safe integer of 0 or more; a digit string must also be safe. */
+function readErrorCode(value: unknown): number | null {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 /** The message and numeric code of a reply's error object, if it has one. */
 function readRouterError(root: JsonRecord, response: JsonRecord | null): RouterError | null {
   // A top-level string error is a failed try with no code.
   if (typeof root.error === "string") return { message: root.error, code: null };
   const error = asRecord(root.error) ?? (response ? asRecord(response.error) : null);
-  if (!error) return null;
+  if (!error) {
+    // A flat `{"type":"error","code":...,"message":...}` event carries its fields at the root.
+    if (root.type === "error") {
+      return {
+        message: typeof root.message === "string" ? root.message : null,
+        code: readErrorCode(root.code),
+      };
+    }
+    return null;
+  }
   const message = typeof error.message === "string" ? error.message : null;
-  const code = typeof error.code === "number" && Number.isInteger(error.code)
-    ? error.code
-    : typeof error.code === "string" && /^\d+$/.test(error.code) ? Number(error.code) : null;
-  return { message, code };
+  return { message, code: readErrorCode(error.code) };
 }
 
 function isTerminalEventType(type: string | null): boolean {
@@ -486,7 +503,7 @@ function applyObservation(state: CallState, metadata: EventMetadata, terminalOnM
     if (metadata.error.message !== null) state.errorMessage = metadata.error.message;
     if (metadata.error.code !== null) state.errorCode = metadata.error.code;
   }
-  if (metadata.type === "error") state.errorSeen = true;
+  if (metadata.type === "error" || metadata.type === "response.failed") state.errorSeen = true;
   if (isTerminalEventType(metadata.type) || metadata.error !== null
     || (terminalOnMetadata && metadata.routerMetadata !== null)) {
     state.terminalSeen = true;
@@ -906,22 +923,39 @@ function addCount(current: number | null, value: number | null): number | null {
   return (current ?? 0) + value;
 }
 
-/** Groups one try into its row; after the row cap, a new error text is stored as null. */
+function providerUseKey(
+  provider: string | null,
+  status: number | null,
+  error: string | null,
+  recovered: boolean,
+): string {
+  return `${provider ?? ""}\u0000${status ?? ""}\u0000${error ?? ""}\u0000${recovered}`;
+}
+
+/**
+ * Groups one try into its row; after the row cap, a new error text is stored as null. A try that
+ * would add a row past the invocation cap is skipped, so the stored list always validates.
+ */
 function accumulateProviderUse(
   rows: ProviderUseAccumulator[],
   index: Map<string, ProviderUseAccumulator>,
   observation: TryObservation,
 ): void {
-  const error = observation.error !== null && rows.length >= PROVIDER_USE_ROWS_MAX ? null : observation.error;
-  const key = `${observation.provider ?? ""}\u0000${observation.status ?? ""}\u0000${error ?? ""}\u0000${observation.recovered}`;
-  let row = index.get(key);
+  // A repeat of a known error text joins its own row, even after the row cap.
+  let row = index.get(providerUseKey(observation.provider, observation.status, observation.error, observation.recovered));
   if (!row) {
-    row = {
-      provider: observation.provider, status: observation.status, error, recovered: observation.recovered,
-      calls: 0, generationId: null, tokensIn: null, tokensOut: null, cost: null, costMissing: false, generationMs: null,
-    };
-    index.set(key, row);
-    rows.push(row);
+    const error = observation.error !== null && rows.length >= PROVIDER_USE_ROWS_MAX ? null : observation.error;
+    const key = providerUseKey(observation.provider, observation.status, error, observation.recovered);
+    row = index.get(key);
+    if (!row) {
+      if (rows.length >= INVOCATION_PROVIDER_USE_MAX) return;
+      row = {
+        provider: observation.provider, status: observation.status, error, recovered: observation.recovered,
+        calls: 0, generationId: null, tokensIn: null, tokensOut: null, cost: null, costMissing: false, generationMs: null,
+      };
+      index.set(key, row);
+      rows.push(row);
+    }
   }
   row.calls += 1;
   // Only a failed try carries a generation id, and the last one wins.
@@ -1140,7 +1174,8 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           if (!closed && !res.destroyed) logFailure();
           if (res.headersSent) res.destroy();
           else {
-            if (hasSavedBody) lastUpstreamProblem = "upstream.502";
+            // A client that closed first destroyed this request; that is not a connection failure.
+            if (hasSavedBody && !call.clientClosed) lastUpstreamProblem = "upstream.502";
             res.writeHead(502, { "content-type": "text/plain" });
             res.end("Bad gateway");
           }
