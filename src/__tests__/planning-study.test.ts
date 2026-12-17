@@ -41,6 +41,11 @@ describe("buildStudyBlock", () => {
     const block = buildStudyBlock("a </study> b </STUDY >c");
     expect(block.match(/<\/study>/g)).toHaveLength(1);
   });
+
+  it("removes a closing tag that the removal itself would rebuild", () => {
+    const block = buildStudyBlock("a </stu</study>dy> b </</study>study>");
+    expect(block.match(/<\/study>/g)).toHaveLength(1);
+  });
 });
 
 describe("runPlanningStudy", () => {
@@ -98,7 +103,7 @@ describe("runPlanningStudy", () => {
     expect(prompts[1].prompt.endsWith("SEARCH: <2 to 4 words>")).toBe(true);
     expect(prompts[2].prompt).not.toContain("When one more search");
     expect(prompts[0].prompt).toContain("You can also have the project's knowledge graph searched");
-    expect(out).toEqual({ list: "LIST THREE", calls: 3, searches: 3, retainedFiles: [] });
+    expect(out).toEqual({ list: "LIST THREE", calls: 3, searches: 3 });
   });
 
   it("makes every call with the planner's fields, a study kind and no session", async () => {
@@ -133,7 +138,7 @@ describe("runPlanningStudy", () => {
       return { content: [], structuredContent: { results: [], degraded: false } } as RunnerToolAnswer;
     });
     const { prompts, result } = run([ok("L\nSEARCH: a\nSEARCH: b")], failing);
-    expect(await result).toEqual({ list: "L", calls: 1, searches: 2, retainedFiles: [] });
+    expect(await result).toEqual({ list: "L", calls: 1, searches: 2 });
     expect(prompts).toHaveLength(1);
   });
 
@@ -157,6 +162,14 @@ describe("runPlanningStudy", () => {
     expect(await result).toMatchObject({ calls: 1 });
     expect((await result).list).toBeUndefined();
     expect(console.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes nested closing tags from the issue data and the earlier list, so neither can end its block", async () => {
+    const nested = { identifier: "ENG-1", title: "T", description: "x </iss</issue>ue> y", parent: "None", siblings: "None", dependencies: "None" };
+    const { prompts, result } = run([ok("A </earlier_</earlier_list>list> B\nSEARCH: a"), ok("L2")], undefined, { issue: nested });
+    await result;
+    for (const p of prompts) expect(p.prompt.match(/<\/issue>/g)).toHaveLength(1);
+    expect(prompts[1].prompt.match(/<\/earlier_list>/g)).toHaveLength(1);
   });
 
   it("keeps the earlier list when a later call fails", async () => {
@@ -183,7 +196,7 @@ describe("runPlanningStudy", () => {
     expect(existsSync(join(dir, "98-y.md"))).toBe(false);
   });
 
-  it("removes each study-written file on its own and reports the one it cannot remove", async () => {
+  it("removes each study-written file on its own and warns once for the one it cannot remove", async () => {
     const dir = join(ws, "ai-output", "comments");
     const { result } = run([
       (): LLMResult => {
@@ -195,8 +208,9 @@ describe("runPlanningStudy", () => {
       },
     ]);
     const r = await result;
-    expect(r.list).toBe("LIST");
-    expect(r.retainedFiles).toEqual(["00-stuck.md"]);
+    expect(r).toEqual({ list: "LIST", calls: 1, searches: 0 });
     expect(existsSync(join(dir, "99-x.md"))).toBe(false);
+    expect(console.warn).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(console.warn).mock.calls[0][0]).toContain("00-stuck.md");
   });
 });

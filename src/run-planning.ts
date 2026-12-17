@@ -228,7 +228,7 @@ interface ConfiguredPlanningInput {
 }
 
 type ConfiguredPlanningOutcome =
-  | { ok: true; planningContext: string; excludedFiles: string[]; attribution?: InvocationAttributionV1 }
+  | { ok: true; planningContext: string; attribution?: InvocationAttributionV1 }
   | { ok: false; reason: string; attribution?: InvocationAttributionV1 };
 
 /**
@@ -261,7 +261,6 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
     }) as unknown as typeof spawn;
 
     let result: LLMResult;
-    let excluded: string[] = [];
     try {
       const executor = configured.createExecutor({
         workspaceDir,
@@ -284,7 +283,6 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
           referenceSection: input.study.referenceSection,
           workspaceDir,
         });
-        excluded = study.retainedFiles;
         if (study.list) prompt = `${input.prompt}\n\n${buildStudyBlock(study.list)}`;
       }
       result = await executor.invoke({ prompt, ...callFields, callKind: "plan" });
@@ -298,7 +296,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
       const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
       return { ok: false, reason: configuredFailureText(category, result), ...attr };
     }
-    const planningContext = collectLocalPlanningContext(workspaceDir, excluded);
+    const planningContext = collectLocalPlanningContext(workspaceDir);
     if (!planningContext.trim()) {
       return {
         ok: false,
@@ -307,7 +305,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
       };
     }
     completed = true;
-    return { ok: true, planningContext, excludedFiles: excluded, ...attr };
+    return { ok: true, planningContext, ...attr };
   } finally {
     policy?.cleanup();
     // The executor has returned or thrown, so no child is running here; a possibly-live child holds inside finish().
@@ -315,12 +313,12 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
   }
 }
 
-function collectLocalPlanningContext(workspaceDir: string, excluded: readonly string[] = []): string {
+function collectLocalPlanningContext(workspaceDir: string): string {
   const dir = join(workspaceDir, "ai-output", "comments");
   if (!existsSync(dir)) return "";
   try {
     const files = readdirSync(dir)
-      .filter((n) => n.endsWith(".md") && !excluded.includes(n))
+      .filter((n) => n.endsWith(".md"))
       .sort();
     return files.map((n) => readFileSync(join(dir, n), "utf-8")).join("\n\n");
   } catch {
@@ -619,7 +617,6 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       workspaceDir,
       outcome: "success",
       ...(outcome.attribution ? { attribution: outcome.attribution } : {}),
-      ...(outcome.excludedFiles.length > 0 ? { excludeCommentFiles: outcome.excludedFiles } : {}),
       referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,

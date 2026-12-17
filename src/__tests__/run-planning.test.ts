@@ -1,4 +1,3 @@
-import { collectRunnerComments } from "../runner-result.js";
 import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -1056,39 +1055,6 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(codex.calls[1].prompt).not.toContain("<study>");
       expect(warn).toHaveBeenCalledTimes(1);
       expect(posted[0].outcome).toBe("success");
-    });
-
-    it("keeps a study file that cannot be removed out of the posted plan", async () => {
-      configure("codex");
-      const dir = join(ws, "ai-output", "comments");
-      const codex = scriptedCodex([codexOk("LIST")]);
-      const create = codex.createCodex;
-      const wrapped = () => {
-        const inner = create();
-        return {
-          invoke: async (p: InvokeParams) => {
-            if (p.callKind === "plan-study") {
-              mkdirSync(join(dir, "00-stuck.md"), { recursive: true });
-              writeFileSync(join(dir, "00-stuck.md", "inner"), "STRAY");
-            }
-            return inner.invoke(p);
-          },
-        };
-      };
-      const r = await runPlanning({ workspaceDir: ws, executor: legacy, callTool, fetchImpl: orchestrator.fetch, configured: { createCodex: wrapped, modelAuthClient: fakeClient() } });
-      expect(r.exitCode).toBe(0);
-      expect(posted[0].outcome).toBe("success");
-      expect(JSON.stringify(posted)).not.toContain("STRAY");
-      expect(posted[0].comments).toEqual([{ body: "# Plan\n" }]);
-    });
-
-    it("keeps a retained readable study file out of the posted comments", () => {
-      const dir = join(ws, "ai-output", "comments");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "00-study.md"), "STRAY");
-      writeFileSync(join(dir, "01-plan.md"), "# Plan\n");
-      expect(collectRunnerComments(ws, ["00-study.md"])).toEqual([{ body: "# Plan\n" }]);
-      expect(collectRunnerComments(ws)).toHaveLength(2);
     });
 
     it("keeps the earlier list when a later study call fails", async () => {

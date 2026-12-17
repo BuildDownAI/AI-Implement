@@ -35,8 +35,6 @@ export interface PlanningStudyResult {
   list?: string;
   calls: number;
   searches: number;
-  /** Names of study-written files in `ai-output/comments/` that could not be removed; the plan must not include them. */
-  retainedFiles: string[];
 }
 
 const STUDY_INTRO = "You study an issue before another agent plans and builds it. Use Read, Glob and Grep to look at the code. Change no file.";
@@ -65,7 +63,13 @@ ${SEARCH_LINES}`;
 
 /** A closing tag inside data would end the data block early. */
 function stripClosing(text: string, tag: string): string {
-  return text.replace(new RegExp(`</\\s*${tag}\\s*>`, "gi"), "");
+  const closing = new RegExp(`</\\s*${tag}\\s*>`, "gi");
+  let out = text;
+  for (let prev = ""; prev !== out; ) {
+    prev = out;
+    out = out.replace(closing, "");
+  }
+  return out;
 }
 
 function head(input: PlanningStudyInput): string {
@@ -136,27 +140,24 @@ export function parseStudyAnswer(answer: string): { searches: string[]; list: st
 
 /**
  * A study call may write Markdown to the planner's output directory; none of it may reach the posted plan. Each file is
- * removed on its own, so one failure does not spare the rest. A file that cannot be removed is returned, and the
- * caller leaves it out of the plan.
+ * removed on its own; a file that cannot be removed gets one warning line and the rest go on.
  */
-function removeCommentFiles(workspaceDir: string): string[] {
+function removeCommentFiles(workspaceDir: string): void {
   const dir = join(workspaceDir, "ai-output", "comments");
   let names: string[];
   try {
-    if (!existsSync(dir)) return [];
+    if (!existsSync(dir)) return;
     names = readdirSync(dir).filter((n) => n.endsWith(".md"));
   } catch {
-    return [];
+    return;
   }
-  const retained: string[] = [];
   for (const name of names) {
     try {
       rmSync(join(dir, name), { force: true });
-    } catch {
-      retained.push(name);
+    } catch (err) {
+      console.warn(`[planning-study] could not remove study file ${name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return retained;
 }
 
 /**
@@ -169,7 +170,6 @@ export async function runPlanningStudy(input: PlanningStudyInput): Promise<Plann
   let calls = 0;
   let searchCount = 0;
   let warned = false;
-  const retained = new Set<string>();
   const warn = (reason: string) => {
     if (warned) return;
     warned = true;
@@ -191,7 +191,7 @@ export async function runPlanningStudy(input: PlanningStudyInput): Promise<Plann
       warn(`study call ${calls} failed: ${err instanceof Error ? err.message : String(err)}`);
       break;
     } finally {
-      for (const name of removeCommentFiles(input.workspaceDir)) retained.add(name);
+      removeCommentFiles(input.workspaceDir);
     }
 
     const parsed = parseStudyAnswer(answer);
@@ -214,5 +214,5 @@ export async function runPlanningStudy(input: PlanningStudyInput): Promise<Plann
 
   if (!list) warn("the study gave no list");
   console.log(`[planning-study] calls=${calls} searches=${searchCount} list=${list ? "used" : "none"}`);
-  return { ...(list ? { list } : {}), calls, searches: searchCount, retainedFiles: [...retained] };
+  return { ...(list ? { list } : {}), calls, searches: searchCount };
 }

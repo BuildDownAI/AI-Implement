@@ -85,11 +85,11 @@ function classifyFailureReason(status: number | null, err: unknown): string {
   return err instanceof Error && err.name === "AbortError" ? "timeout" : "transport_error";
 }
 
-export function collectRunnerComments(workspaceDir: string, excluded: readonly string[] = []): Array<{ body: string }> {
+export function collectRunnerComments(workspaceDir: string): Array<{ body: string }> {
   const dir = join(workspaceDir, "ai-output", "comments");
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
-    .filter((n) => n.endsWith(".md") && !excluded.includes(n))
+    .filter((n) => n.endsWith(".md"))
     .sort()
     .map((n) => ({ body: readFileSync(join(dir, n), "utf-8") }));
 }
@@ -169,8 +169,6 @@ export async function postRunnerResult(params: {
   noWork?: boolean;
   /** Reference repository clone outcomes, present only when the run declared entries. */
   referenceRepoResults?: ReferenceRepoResult[];
-  /** File names in `ai-output/comments/` that are not posted (study files that could not be removed). */
-  excludeCommentFiles?: string[];
   /** Per-finding disposition from the fixing agent (fixed/follow-up/invalid), present only when non-empty. */
   reviewOnly?: boolean;
   rollupReview?: RollupReviewResult;
@@ -321,7 +319,7 @@ export async function postRunnerResult(params: {
 export function buildRunnerResultBody(params: Parameters<typeof postRunnerResult>[0]): import("./runner-callback.js").RunnerResultBody {
   let comments: Array<{ body: string }> = [];
   try {
-    comments = collectRunnerComments(params.workspaceDir, params.excludeCommentFiles);
+    comments = collectRunnerComments(params.workspaceDir);
   } catch (err) {
     console.warn("[runner-callback] comment collection failed:", err);
   }
