@@ -2014,7 +2014,7 @@ export const setProjectRunLimitTool = tool(
 );
 
 export const ADD_PROJECT_DESCRIPTION =
-  "Create or update a project mapping (admin role). Same as POST /api/mappings, the mapping upsert behind the admin UI's New project stepper.";
+  "Create a project mapping (admin role). Refuses a project that already exists with `project-exists: <teamKey>. Use update_project_settings to change it.`; update_project_settings changes an existing project's settings. Same as POST /api/mappings, the mapping upsert behind the admin UI's New project stepper.";
 
 /**
  * Exported so the unit tier can `safeParse` the documented "pass null to reset" contract
@@ -2062,13 +2062,13 @@ export const addProjectArgsSchema = z.object({
       "Optional per-reviewer turn cap. Omit to inherit the reviewer default or the review model's turn limit.",
     ),
   })).nullable().optional().describe(
-    "Which reviewers run on this project's PRs. Omit to keep the stored value; pass null to reset to the default (gap-analysis and code-review, both gating).",
+    "Which reviewers run on this project's PRs. A new project starts with the default (gap-analysis and code-review, both gating); pass null for the same default.",
   ),
   trustedReviewAuthors: z.array(z.string()).nullable().optional().describe(
-    "Extra GitHub logins trusted as review authors for this project, additive to the built-in trusted authors (ai-implement, ai-implement[bot], and the Claude logins — github-actions[bot] is trusted separately). Omit to keep the stored value; pass null to reset to built-ins only.",
+    "Extra GitHub logins trusted as review authors for this project, additive to the built-in trusted authors (ai-implement, ai-implement[bot], and the Claude logins — github-actions[bot] is trusted separately). A new project starts with built-ins only; pass null for the same default.",
   ),
   reviewProcess: z.enum(["ai-implement", "claude-code-review", "claude-code-review-repository-fix", "codex-code-review"]).nullable().optional().describe(
-    "The project's review process. Restate coordinates AI-Implement fixes for every project. Omit to keep the stored value; pass null or \"ai-implement\" for the default. All review processes apply to every project.",
+    "The project's review process. Restate coordinates AI-Implement fixes for every project. A new project starts with the default; pass null or \"ai-implement\" for the same default. All review processes apply to every project.",
   ),
 });
 
@@ -2091,6 +2091,17 @@ export const UpdateProjectSettingsArgsSchema = z.object({
     .extend({
       awsRegion: z.string().nullable().optional().describe("Required when provider is 'bedrock'; pass null to clear it"),
       referenceRepos: z.array(z.unknown()).nullable().optional().describe("Repositories cloned as reference source; pass null to clear them"),
+      // The add schema describes a project that does not exist yet; these three settings keep
+      // their stored-value wording only on the update surface.
+      reviewers: addProjectArgsSchema.shape.reviewers.describe(
+        "Which reviewers run on this project's PRs. Omit to keep the stored value; pass null to reset to the default (gap-analysis and code-review, both gating).",
+      ),
+      trustedReviewAuthors: addProjectArgsSchema.shape.trustedReviewAuthors.describe(
+        "Extra GitHub logins trusted as review authors for this project, additive to the built-in trusted authors (ai-implement, ai-implement[bot], and the Claude logins — github-actions[bot] is trusted separately). Omit to keep the stored value; pass null to reset to built-ins only.",
+      ),
+      reviewProcess: addProjectArgsSchema.shape.reviewProcess.describe(
+        "The project's review process. Restate coordinates AI-Implement fixes for every project. Omit to keep the stored value; pass null or \"ai-implement\" for the default. All review processes apply to every project.",
+      ),
     })
     .strict()
     .describe("Only the settings this call names change; every other stored value is kept"),
@@ -2278,7 +2289,16 @@ export const addProjectTool = tool(
     const args = input.args as UpsertMappingBody;
     const config = mcpAdminConfig();
     const registry = providerRegistryForTools();
-    const result = await ctx.run("upsert-mapping", () => upsertMappingAction(args, config, registry), { maxRetryAttempts: 1 });
+    // A project this tool already created is refused rather than overwritten: a sparse call
+    // would otherwise reset every setting it leaves out. The check reads the stored row the
+    // way getOwnMapping does, and journals null so a replay restores the same decision. An
+    // absent or empty teamKey stays on upsertMappingAction's own 400 path.
+    const teamKey = args.teamKey;
+    const result = await ctx.run("upsert-mapping", async () => {
+      if (typeof teamKey === "string" && teamKey && Object.hasOwn(getMappings(), teamKey)) return null;
+      return upsertMappingAction(args, config, registry);
+    }, { maxRetryAttempts: 1 });
+    if (result === null) return toolError(`project-exists: ${teamKey}. Use update_project_settings to change it.`);
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
   },
 );

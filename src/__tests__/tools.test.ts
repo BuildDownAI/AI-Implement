@@ -35,6 +35,7 @@ import {
   pauseProjectTool,
   setProjectRunLimitTool,
   addProjectTool,
+  ADD_PROJECT_DESCRIPTION,
   updateProjectSettingsTool,
   UpdateProjectSettingsArgsSchema,
   setProjectAgentModeTool,
@@ -2277,6 +2278,7 @@ describe("migrated write handlers (AII-713)", () => {
 
   describe("add_project", () => {
     it("has no separate pre-validation — a partial args object reaches upsertMappingAction through ctx.run, whose own 400 comes back verbatim", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 400, body: { error: "teamKey, owner, and repo are required" } });
       const runCalls: RunCall[] = [];
       const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
@@ -2290,6 +2292,7 @@ describe("migrated write handlers (AII-713)", () => {
     });
 
     it("on a full args set, calls upsertMappingAction and returns its success body verbatim", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "AII", syncJobId: 5 } });
       const args = { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main" };
       const runCalls: RunCall[] = [];
@@ -2301,6 +2304,45 @@ describe("migrated write handlers (AII-713)", () => {
         options: { maxRetryAttempts: 1 },
         result: { status: 202, body: { teamKey: "AII", syncJobId: 5 } },
       }]);
+    });
+
+    it("refuses an existing project before the action, journals null, and changes nothing", async () => {
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockClear();
+      vi.mocked(getMappings).mockReturnValue({
+        AII: makeMapping({ extraEnv: { KEEP_ME: "yes" }, maxTurns: 12, maxIterations: 5 }),
+      });
+      const runCalls: RunCall[] = [];
+      const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
+      expect(result).toEqual({
+        isError: true,
+        content: [{ type: "text", text: "project-exists: AII. Use update_project_settings to change it." }],
+      });
+      expect(upsertMappingAction).not.toHaveBeenCalled();
+      expect(runCalls).toEqual([{ name: "upsert-mapping", options: { maxRetryAttempts: 1 }, result: null }]);
+    });
+
+    it("treats only stored keys as projects, so an inherited name such as constructor reaches the action", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "constructor", syncJobId: 6 } });
+      const result = await addProjectTool(fakeContext("add_project"), {
+        caller: admin, args: { teamKey: "constructor", owner: "org", repo: "repo", defaultBranch: "main" },
+      });
+      expect(result.isError).toBeUndefined();
+      expect(upsertMappingAction).toHaveBeenCalledWith(
+        { teamKey: "constructor", owner: "org", repo: "repo", defaultBranch: "main" },
+        expect.any(Object),
+        expect.any(Object),
+      );
+    });
+
+    it("describes add as create-only, while update keeps the stored-value guidance", () => {
+      expect(ADD_PROJECT_DESCRIPTION).toContain("Create a project mapping");
+      expect(ADD_PROJECT_DESCRIPTION).toContain("project-exists");
+      expect(ADD_PROJECT_DESCRIPTION).toContain("update_project_settings");
+      for (const key of ["reviewers", "trustedReviewAuthors", "reviewProcess"] as const) {
+        expect(addProjectArgsSchema.shape[key].description).not.toContain("Omit to keep the stored value");
+        expect(UpdateProjectSettingsArgsSchema.shape.settings.shape[key].description).toContain("Omit to keep the stored value");
+      }
     });
 
     // AII-720: the tool description promises "pass null to reset to the default" for
@@ -2573,6 +2615,7 @@ describe("add_project uses the registry the boot shares (AII-713 review)", () =>
     const registry = makeRegistry();
     setProviderRegistry(registry);
     try {
+      vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "AII" } });
       await addProjectTool(fakeContext("add_project"), { caller: SYSTEM_ADMIN, args: { teamKey: "AII", owner: "o", repo: "r", defaultBranch: "main" } });
       expect(upsertMappingAction).toHaveBeenLastCalledWith(expect.objectContaining({ teamKey: "AII" }), expect.anything(), registry);
