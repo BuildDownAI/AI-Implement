@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { safeDestroyMachine, destroyForReaperDecision, reconcileRestateLocalContainers, canReapFinishedRestateJob, decideReaperAction, ORPHAN_MIN_AGE_SECONDS } from "../reaper.js";
+import { safeDestroyMachine, destroyForReaperDecision, reconcileRestateLocalContainers, canReapFinishedRestateJob, decideReaperAction, getLastSweepAt, markSweepEnded, ORPHAN_MIN_AGE_SECONDS } from "../reaper.js";
 import type { ReaperConfig, ReaperFacts, ReaperMachine } from "../reaper.js";
 import type { DispatchAdmissionRecord } from "../dispatch-admission.js";
 import { makeJob } from "./helpers/builders.js";
@@ -176,6 +176,15 @@ describe("safeDestroyMachine", () => {
     const config = makeConfig(false);
 
     await expect(safeDestroyMachine(config, "machine-abc", "orphan")).resolves.toBe(false);
+  });
+});
+
+// ---------- markSweepEnded ----------
+
+describe("markSweepEnded", () => {
+  it("records the time it is given, not the clock's", () => {
+    markSweepEnded(1_700_000_000_000);
+    expect(getLastSweepAt()).toBe(1_700_000_000_000);
   });
 });
 

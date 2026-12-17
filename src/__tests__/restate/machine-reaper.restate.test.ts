@@ -838,7 +838,7 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     record: vi.fn(),
     destroy: vi.fn<() => Promise<boolean>>(),
     alertBurst: vi.fn<() => Promise<void>>(),
-    sweepEnded: vi.fn(),
+    sweepEnded: vi.fn<(at: number) => void>(),
   };
   const handler = () => createMachineReaper({
     list: () => fake.list(),
@@ -846,7 +846,7 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     record: () => fake.record(),
     destroy: () => fake.destroy(),
     alertBurst: () => fake.alertBurst(),
-    sweepEnded: () => fake.sweepEnded(),
+    sweepEnded: (at) => fake.sweepEnded(at),
   });
   let strictEnvs: Map<string, RestateEnvironment>;
   let retryEnv: RestateEnvironment;
@@ -891,6 +891,18 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     await sweepAt(retryEnv.baseUrl());
     expect(fake.destroy).toHaveBeenCalledTimes(2);
     expect(fake.record).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks the sweep's end with the same journaled time on every replay", async () => {
+    fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
+    fake.readFacts.mockImplementation(noJob);
+    fake.destroy.mockResolvedValue(true);
+    fake.alertBurst.mockResolvedValue(undefined);
+    await sweepAt(strictUrl());
+    const times = fake.sweepEnded.mock.calls.map(([at]) => at);
+    // The strict variant replays after every step, so the end is marked again after the burst step.
+    expect(times.length).toBeGreaterThan(1);
+    expect(new Set(times).size).toBe(1);
   });
 
   it("ends the sweep quietly when the list fails every attempt, marking nothing", async () => {

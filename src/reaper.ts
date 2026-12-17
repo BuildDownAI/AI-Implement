@@ -323,7 +323,7 @@ export async function alertReaperBurst(config: ReaperConfig, destroyCount: numbe
   await notifyReaperBurst(config.notifyType ?? "slack", config.notifyWebhookUrl, { count: destroyCount, threshold });
 }
 
-/** Marks the end of a sweep for `/admin#reaper`. */
-export function markSweepEnded(): void {
-  lastSweepAt = Date.now();
+/** Marks the end of a sweep, at `at`, for `/admin#reaper`. */
+export function markSweepEnded(at: number): void {
+  lastSweepAt = at;
 }

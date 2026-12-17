@@ -47,8 +47,8 @@ export interface MachineReaperDeps {
   destroy(app: string, machineId: string, decision: ReaperDestroy): Promise<boolean>;
   /** Sends the burst alert when the count calls for one. */
   alertBurst(destroyCount: number): Promise<void>;
-  /** Sets this process's in-memory `lastSweepAt`, so it runs again on a replay rather than as a step. */
-  sweepEnded(): void;
+  /** Sets this process's in-memory `lastSweepAt` to `at`, the sweep's journaled end, so a replay sets the same time again. */
+  sweepEnded(at: number): void;
 }
 
 /** A suspension and an invocation cancel are never swallowed by a best-effort catch: the owned-run kit's rule (`owned-run-lifecycle.ts`). */
@@ -90,8 +90,9 @@ export function createMachineReaper(deps: MachineReaperDeps) {
           await ctx.run(`destroy-${machine.id}`, () => deps.destroy(app, machine.id, decision), { maxRetryAttempts: STEP_ATTEMPTS });
           destroyCount++;
         }
-        deps.sweepEnded();
-        ctx.set<number>(ENDED_AT, await ctx.date.now());
+        const finishedAt = await ctx.date.now();
+        deps.sweepEnded(finishedAt);
+        ctx.set<number>(ENDED_AT, finishedAt);
         if (destroyCount === 0) return;
 
         try {
