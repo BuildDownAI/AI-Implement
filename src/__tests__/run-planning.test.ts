@@ -135,6 +135,89 @@ describe("runPlanning", () => {
     expect(JSON.parse(orchestrator.calls[0].body)).toMatchObject({ phase: "planning", outcome: "failure" });
   });
 
+  describe("serve-mode result sink (AII-2476)", () => {
+    const okExecutor = () => {
+      mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
+      writeFileSync(join(ws, "ai-output", "comments", "01-plan.md"), "## plan\nok");
+      return { status: 0, stdout: "", stderr: "" };
+    };
+
+    it.each([
+      { name: "success", executor: okExecutor, outcome: "success" },
+      { name: "failure", executor: () => ({ status: 1, stdout: "", stderr: "boom" }), outcome: "failure" },
+    ])("a $name run gives one result to the sink and posts no callback", async ({ executor, outcome }) => {
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const sink = vi.fn();
+      await runPlanning({ workspaceDir: ws, executor, fetchImpl: orchestrator.fetch, resultSink: sink });
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(sink.mock.calls[0][0]).toMatchObject({ phase: "planning", outcome });
+      expect(orchestrator.calls).toEqual([]);
+    });
+
+    it("a malformed configured envelope gives one failure to the sink and posts no callback", async () => {
+      vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", Buffer.from(JSON.stringify({ runnerCallbackUrl: "http://orch", agentConfig: { bad: true } })).toString("base64"));
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const sink = vi.fn();
+      const result = await runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch, resultSink: sink });
+      expect(result.exitCode).toBe(1);
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(sink.mock.calls[0][0]).toMatchObject({ phase: "planning", outcome: "failure" });
+      expect(orchestrator.calls).toEqual([]);
+    });
+
+    it("with no sink the same runs post the callback", async () => {
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      await runPlanning({ workspaceDir: ws, executor: okExecutor, fetchImpl: orchestrator.fetch });
+      expect(orchestrator.calls).toHaveLength(1);
+    });
+  });
+
+  describe("default executor (AII-2476)", () => {
+    function fakeClaude(script: string): string {
+      const bin = testDir("fake-bin");
+      writeFileSync(join(bin, "claude"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      return bin;
+    }
+
+    it("does not block the event loop while claude runs, and returns its output", async () => {
+      const marker = join(testDir("marker"), "started");
+      const bin = fakeClaude(`touch ${marker}\nsleep 1\nmkdir -p ai-output/comments\necho '## plan' > ai-output/comments/01-plan.md`);
+      vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const order: string[] = [];
+      let startedAtTick = false;
+      // The timer must fire after the child started and before it ends: only a non-blocking executor lets it run then.
+      const tick = new Promise<void>((resolve) => {
+        const poll = setInterval(() => {
+          if (!existsSync(marker)) return;
+          clearInterval(poll);
+          setTimeout(() => { startedAtTick = existsSync(marker); order.push("timer"); resolve(); }, 50);
+        }, 10);
+      });
+      const run = runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch }).then((r) => { order.push("done"); return r; });
+      await tick;
+      expect((await run).exitCode).toBe(0);
+      expect(startedAtTick).toBe(true);
+      expect(order).toEqual(["timer", "done"]);
+    });
+
+    it("a missing claude command resolves status null with the error text and does not throw", async () => {
+      vi.stubEnv("PATH", testDir("empty-bin"));
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const result = await runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch });
+      expect(result.exitCode).toBe(1);
+      expect(JSON.parse(orchestrator.calls[0].body)).toMatchObject({ outcome: "failure", failureReason: expect.stringContaining("ENOENT") });
+    });
+  });
+
   it("starts with no invocations or pushed SHAs left by an earlier run in the process (AII-1566)", async () => {
     recordInvocation({ attribution: { invocationId: "stale" } as never, cacheReadTokens: null, cacheCreationTokens: null, attempts: 1 });
     recordPushedCommits(["a".repeat(40)]);

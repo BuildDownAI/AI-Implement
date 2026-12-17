@@ -336,6 +336,46 @@ describe("handleRunnerResult — planning", () => {
     expect(fake.getPhase("i")).toBe("plan_complete");
   });
 
+  describe("acceptRunnerCallResult (AII-2476)", () => {
+    function ownedPlanning() {
+      const dispatchId = "owned-planning";
+      dispatchAdmission.acquire({ dispatchId, mappingKey: "ENG", scope: { kind: "issue", issueScope: "ENG", issueId: "i" }, kind: "planning", backend: "local-docker", lifecycleOwner: { kind: "restate", attemptId: dispatchId }, cap: 2 });
+      log.appendLog({
+        issueId: "i", issueIdentifier: "ENG-1", issueTitle: "Plan it", teamKey: "ENG", repo: "o/r",
+        dispatchId, executionMode: "local-docker", phase: "planning",
+      });
+      return { dispatchId, identity: { dispatchId, issueId: "i", teamKey: "ENG" } };
+    }
+
+    it("posts the plan, closes the job row, and a second identical call changes nothing", async () => {
+      const { dispatchId, identity } = ownedPlanning();
+      const fake = new FakeProvider({ recordCalls: true, initialIssues: [makeIssue({ id: "i" })] });
+      const body = { phase: "planning" as const, outcome: "success" as const, comments: [{ body: "first" }, { body: "second" }] };
+      const call = () => runnerCallback.acceptRunnerCallResult({ body, resolveProvider: makeResolve(fake) }, { ...identity, phase: "planning" });
+      expect((await call()).status).toBe(200);
+      expect(fake.commentsFor("i")).toEqual(["first", "second"]);
+      expect(fake.getPhase("i")).toBe("plan_complete");
+      const closed = log.getJobByDispatchId(dispatchId)!;
+      expect(closed.status).not.toBe("running");
+      const effects = fake.recordedCalls().length;
+      const second = await call();
+      expect(second.status).toBeLessThan(300);
+      expect(fake.commentsFor("i")).toEqual(["first", "second"]);
+      expect(fake.recordedCalls()).toHaveLength(effects);
+      expect(log.getJobByDispatchId(dispatchId)).toEqual(closed);
+    });
+
+    it("a planning body with an implementation identity is still refused", async () => {
+      const { identity } = ownedPlanning();
+      const res = await runnerCallback.acceptRunnerCallResult(
+        { body: { phase: "planning", outcome: "success", comments: [{ body: "x" }] }, resolveProvider: makeResolve(new FakeProvider()) },
+        { ...identity, phase: "implementation" },
+      );
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("invalid_owned_result");
+    });
+  });
+
   it.each(["jira", "linear"])("a %s markPlanComplete throw answers 200, fails the row, parks and forwards the failure text", async (providerId) => {
     const { token, dispatchId } = runnerTokens.mintRunToken({
       issueId: "i", mappingTeamKey: "ENG", phase: "planning", ttlSeconds: runnerTokens.PLANNING_TTL_SECONDS, secret: SECRET,
