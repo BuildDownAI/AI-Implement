@@ -73,6 +73,7 @@ import { registerOwnedRunContract, type OwnedRunAdapter, type OwnedRunFaults } f
 import {
   registerServedRunnerContract,
   type ServedRunnerAdapter,
+  type ServedRunnerCredentialHandoff,
   type ServedRunnerHandle,
 } from "./served-runner-contract.js";
 import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
@@ -80,6 +81,9 @@ import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 const SLOW = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 240_000, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100 };
 const WINDOW = { ...SLOW, confirmWindowMs: 400 };
 const DEADLINE = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 600, totalMs: 1_200, stopMarginMs: 500, escapeWaitMs: 4_000, escapeTickMs: 100 };
+// Scenario 1's long variant must outlive the bootstrap deadline within a test, so its bootstrap is
+// short while the total deadline stays far beyond it; the adapter derives its threshold from this.
+const SERVE_NORMAL = { ...SLOW, bootstrapMs: 2_000, totalMs: 240_000 };
 
 interface Scenario {
   serve?: boolean;
@@ -147,6 +151,8 @@ interface Scenario {
   prMerged: boolean;
   /** Finish, cleanup, outcome and release in the order they ran. */
   events: string[];
+  /** Scenario 10's non-journaled launch → runner credential handoff. */
+  credentials?: ServedRunnerCredentialHandoff;
 }
 
 const SECRET_TOKEN = "ghs_secretlaunchtoken0123456789";
@@ -203,8 +209,12 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
       sc.launchCalls++;
       sc.calls.push("launch");
       sc.contractLog.push("launch");
-      // The launch holds a token; it returns ids only (ADR 044).
-      void SECRET_TOKEN;
+      // The launch holds the sentinel out of band and hands it to the runner; it returns ids only
+      // (ADR 044), so the value reaches neither the step result nor the journal.
+      if (sc.credentials) {
+        expect(sc.credentials.token).toBe(SECRET_TOKEN);
+        sc.credentials.handOff();
+      }
       if (sc.launchGate) await sc.launchGate.wait();
       sc.launched = true;
       return sc.launchImpl ? sc.launchImpl(input) : sc.launchResult;
@@ -379,6 +389,7 @@ describe("ImplementationRun durable workflow", () => {
   let window: Map<string, RestateEnvironment>;
   let deadline: Map<string, RestateEnvironment>;
   let serveRuns: Map<string, RestateEnvironment>;
+  let serveNormal: Map<string, RestateEnvironment>;
   let serveDeadline: Map<string, RestateEnvironment>;
   let counter = 0;
 
@@ -388,17 +399,18 @@ describe("ImplementationRun durable workflow", () => {
     initDispatchBreakerTable();
     initSettingsTable();
     initMappingsTable();
-    [slow, window, deadline, serveRuns, serveDeadline] = await Promise.all([
+    [slow, window, deadline, serveRuns, serveNormal, serveDeadline] = await Promise.all([
       startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(DEADLINE))]),
       startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
+      startVariants([createImplementationRunWorkflow(makeDeps(SERVE_NORMAL))]),
       startVariants([createImplementationRunWorkflow(makeDeps({ ...DEADLINE, bootstrapMs: 5_000, totalMs: 5_000, stopMarginMs: 60_000 }))]),
     ]);
   }, 180_000);
 
   afterAll(async () => {
-    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(serveRuns), stopAll(serveDeadline)]);
+    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(serveRuns), stopAll(serveNormal), stopAll(serveDeadline)]);
   });
 
   const labels = VARIANTS.map(([label]) => label);
@@ -1813,6 +1825,7 @@ describe("ImplementationRun durable workflow", () => {
         prMerged: false, events: [],
         endOnStop: true,
         startedGate,
+        credentials: ctx.credentials,
       };
       if (scenario === "intake-failure") sc.resultIntakeThrows = true;
       // Registration faults per scenario: no URI means the registration retries until it is
@@ -1847,8 +1860,9 @@ describe("ImplementationRun durable workflow", () => {
         startedStepReachedAt: () => sc.startedGateReachedAt ?? 0,
         awaitStartedStep: async () => { await startedGate!.reached(); },
         releaseStartedStep: () => { startedGate!.release(); },
-        tickMs: SLOW.tickMs,
-        longWaitThresholdMs: DEADLINE.bootstrapMs,
+        // Scenario 1 runs against SERVE_NORMAL, so its wake-time proof uses that bootstrap window.
+        tickMs: SERVE_NORMAL.tickMs,
+        longWaitThresholdMs: SERVE_NORMAL.bootstrapMs,
         seedModelCall: async () => {
           const record = seedUsage(key, 12, 1, [1]).records[0];
           await callWorkflow(env.baseUrl(), "ImplementationRun", key, "recordInvocation", record);
@@ -1861,7 +1875,10 @@ describe("ImplementationRun durable workflow", () => {
   };
 
   registerServedRunnerContract(servedAdapter, (label, scenario) => {
-    const envs = scenario === "deadline" ? serveDeadline : scenario === "bootstrap-timeout" ? deadline : serveRuns;
+    const envs = scenario === "deadline" ? serveDeadline
+      : scenario === "bootstrap-timeout" ? deadline
+      : scenario === "normal" ? serveNormal
+      : serveRuns;
     const env = envs.get(label);
     if (!env) throw new Error(`missing Restate variant ${label}`);
     return env;

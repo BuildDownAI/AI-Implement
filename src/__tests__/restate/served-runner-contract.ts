@@ -46,6 +46,29 @@ export interface ServedRunnerContext {
   env: RestateEnvironment;
   /** The URI of the in-process runner endpoint; registration readers return it in modes that register. */
   runnerUri: string;
+  /**
+   * Scenario 10 only: the sentinel crossing the non-journaled launch → runner boundary. The adapter's
+   * launch side calls `handOff()`; the suite's runner endpoint calls `consume()`. The scenario asserts
+   * `handedOff()` before it checks either journal for the sentinel.
+   */
+  credentials?: ServedRunnerCredentialHandoff;
+}
+
+/**
+ * The launch → runner credential handoff scenario 10 exercises. The credential is deliberately
+ * outside every journal step: the launch hands it over in process, and the runner (the HTTP/2
+ * endpoint the suite starts) consumes it when its handler body runs. Both sides record the act,
+ * so an adapter that never supplies the sentinel cannot pass the scenario by silence.
+ */
+export interface ServedRunnerCredentialHandoff {
+  /** The sentinel value; one of `adapter.tokenSentinels`. */
+  readonly token: string;
+  /** Marks that the launch side received the credential. */
+  handOff(): void;
+  /** Marks that the runner side consumed the handed-off credential. */
+  consume(): void;
+  /** Whether the launch handed the credential off and the runner consumed it. */
+  handedOff(): boolean;
 }
 
 export interface ServedRunnerHandle {
@@ -97,7 +120,10 @@ export interface ServedRunnerAdapter {
    * `remove-deployment`.
    */
   calls(key: string): string[];
-  /** Token values that must never appear in the workflow's or the runner's journal. */
+  /**
+   * Token values that must never appear in the workflow's or the runner's journal. The first is the
+   * sentinel scenario 10 hands across the non-journaled launch → runner boundary.
+   */
   tokenSentinels: string[];
 }
 
@@ -128,7 +154,7 @@ interface RunnerEndpoint {
  * operation whose callback replays after a server restart, and uses a start-once latch like
  * `RunnerFlight.start()`, so it measures the runner work rather than the invocations that drove it.
  */
-function createRunnerEndpoint(key: string, result: unknown): RunnerEndpoint {
+function createRunnerEndpoint(key: string, result: unknown, credentials?: ServedRunnerCredentialHandoff): RunnerEndpoint {
   const invocationIds = new Set<string>();
   let workStarts = 0;
   let aborted = false;
@@ -154,6 +180,8 @@ function createRunnerEndpoint(key: string, result: unknown): RunnerEndpoint {
     },
     handlers: {
       run: async (ctx: restate.Context) => {
+        // The runner consumes its credential out of band, never through a journaled step.
+        credentials?.consume();
         invocationIds.add(ctx.request().id);
         const cancellation = (): restate.RestatePromise<never> =>
           (ctx as unknown as restate.internal.ContextInternal).cancellation().map((): never => {
@@ -245,6 +273,18 @@ async function cancelRun(env: RestateEnvironment, service: string, key: string):
   await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
 }
 
+/** A scenario-10 handoff whose two sides are recorded independently. */
+function createCredentialHandoff(token: string): ServedRunnerCredentialHandoff {
+  let handedOff = false;
+  let consumed = false;
+  return {
+    token,
+    handOff: () => { handedOff = true; },
+    consume: () => { consumed = true; },
+    handedOff: () => handedOff && consumed,
+  };
+}
+
 const count = (calls: string[], token: string): number => calls.filter((call) => call === token).length;
 const hasCleanup = (calls: string[], runId: string): boolean => calls.includes(`cleanup:${runId}`);
 const releaseReasons = (calls: string[]): string[] => calls.filter((call) => call.startsWith("release:"));
@@ -281,7 +321,15 @@ export function registerServedRunnerContract(
     const env = envFor(label, scenarioName);
     const base = { backend, scenario: scenarioName, key, env } as const;
     const result = adapter.resultBody({ ...base, runnerUri: "" });
-    const runner = createRunnerEndpoint(key, result);
+    // Scenario 10 hands a sentinel across the launch → runner boundary. The value is the adapter's
+    // own sentinel, so the journal checks and the handoff check cover the same string.
+    let credentials: ServedRunnerCredentialHandoff | undefined;
+    if (n === 10) {
+      const token = adapter.tokenSentinels[0];
+      if (!token) throw new Error("scenario 10 requires a token sentinel");
+      credentials = createCredentialHandoff(token);
+    }
+    const runner = createRunnerEndpoint(key, result, credentials);
     const sessions = new Set<http2.ServerHttp2Session>();
     const server = http2.createServer(createEndpointHandler({ services: [runner.service] }));
     server.on("session", (session) => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
@@ -290,7 +338,7 @@ export function registerServedRunnerContract(
       server.listen(0, "127.0.0.1", resolve);
     });
     const address = server.address() as AddressInfo;
-    const ctx: ServedRunnerContext = { ...base, runnerUri: `http://127.0.0.1:${address.port}` };
+    const ctx: ServedRunnerContext = { ...base, runnerUri: `http://127.0.0.1:${address.port}`, credentials };
     const handle = adapter.start(ctx);
     // A scenario that expects the run to fail reads `done` itself; keep the early rejection from being unhandled.
     handle.done.catch(() => undefined);
@@ -460,9 +508,11 @@ export function registerServedRunnerContract(
         await eventually(() => runner.isStarted(), Boolean, { label: "the runner to start" });
         runner.finish();
         await handle.done;
+        // Positive evidence first: an empty journal would make the absence check useless, and a
+        // credential that never reached the launch and the runner would make the token check vacuous.
+        expect(ctx.credentials?.handedOff()).toBe(true);
         const workflow = await invocationJournalText(ctx.env, adapter.service, ctx.key);
         const runnerJournal = await runnerJournalText(ctx.env, ctx.key);
-        // Positive evidence first: an empty journal would make the absence check useless.
         expect(workflow).toContain(ctx.key);
         expect(runnerJournal).toContain(ctx.key);
         for (const token of adapter.tokenSentinels) {
