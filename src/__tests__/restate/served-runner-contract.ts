@@ -109,6 +109,12 @@ export interface ServedRunnerAdapter {
   scenarios?: number[];
   /** What an intake failure that exhausts its attempts does: keep the reservation for recovery, or close and release. */
   intakePolicy: "retain" | "release";
+  /**
+   * How often an intake that fails on every attempt is tried before the run kind gives up: a count
+   * (three by default, the attempt cap of the `retain` kinds) or `"until-duration"` for a kind whose
+   * retry is bounded by time (PlanningRun, 15 minutes in production), which is tried at least twice.
+   */
+  intakeAttempts?: number | "until-duration";
   /** A runner result body the run kind's intake accepts. */
   resultBody(ctx: ServedRunnerContext): unknown;
   /** Starts the workflow for one scenario, with the registration readers and faults this scenario needs. */
@@ -491,7 +497,8 @@ export function registerServedRunnerContract(
         await handle.done;
         const calls = adapter.calls(key);
         // The release policy still retries intake to exhaustion before it closes the run.
-        expect(count(calls, "accept-result")).toBe(3);
+        if (adapter.intakeAttempts === "until-duration") expect(count(calls, "accept-result")).toBeGreaterThanOrEqual(2);
+        else expect(count(calls, "accept-result")).toBe(adapter.intakeAttempts ?? 3);
         expect(releaseReasons(calls)).toHaveLength(1);
         expect(hasCleanup(calls, handle.runId)).toBe(true);
         // The run closes through the adapter's finish effect before the reservation is released.

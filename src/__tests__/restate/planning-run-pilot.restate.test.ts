@@ -5,12 +5,15 @@
 // functions, and `remediateFailedJob` (wrapped only to count calls). Simulated: GitHub (the run list, run
 // status, cancel, and the installation token) and the launch functions `preparePlanningLaunch` and
 // `launchPlanningRun`, which take the place of the dispatch call and write the `dispatch_log` row as the real
-// one does. The runner callback is the test closing the row and calling the termination hook.
+// one does. On GitHub Actions the runner callback is the test closing the row and calling the termination hook.
 //
 // The Fly Machines and local Docker backends (AII-1054) run through the same composer. Simulated there: the
-// Fly API (`getMachine`, `destroyMachine`), Docker (`inspectLocalContainer`, `stopLocalContainer`), and
-// `launchPlanningSession`, which creates the simulated machine or container and writes the `dispatch_log` row
-// (with a machine nonce) as the real one does.
+// Fly API (`getMachine`, `destroyMachine`, the runner address), Docker (`inspectLocalContainer`,
+// `stopLocalContainer`, the published port), and `launchPlanningSession`, which creates the simulated machine
+// or container and writes the `dispatch_log` row (with a machine nonce) as the real one does. Those backends
+// are served (AII-2479): the simulated launch also starts a real HTTP/2 endpoint with the real
+// `createRunnerService` and the real `runPlanning`, with a fake model call, and the workflow registers it,
+// calls it and takes the plan from the call's result through the real intake. No callback is simulated there.
 //
 // One seam is mocked because the composer hard-codes it: `createPlanningRunWorkflow`, wrapped only to shorten
 // the tick, confirm and deadline intervals. Each scenario holds the workflow with `gate` and `waitForStep`.
@@ -20,10 +23,18 @@ import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 import type { RestateEnvironment } from "./harness.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const SLOW = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 240_000, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100 };
-const DEADLINE = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 1_500, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100 };
+// The intake of a served runner's result retries for 15 minutes in production; a short seam lets an intake that never works end the run.
+const SLOW = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 240_000, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100, intakeMaxRetryDurationMs: 1_500 };
+const DEADLINE = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 1_500, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100, intakeMaxRetryDurationMs: 1_500 };
 
 const sim = vi.hoisted(() => ({
+  /** The Restate admin URL a runner deployment registers with, by dispatch id; `defaultAdmin` for a run no test named. */
+  adminByDispatch: new Map<string, string>(),
+  defaultAdmin: "",
+  deploymentAdmin: new Map<string, string>(),
+  removedDeployments: [] as string[],
+  /** Registration answers `rejected` for this run, as the admin API would refuse the deployment. */
+  rejectRegistration: false,
   remediateCalls: 0,
   /** Completion notices the simulated webhook received. */
   notices: [] as unknown[],
@@ -35,14 +46,37 @@ const sim = vi.hoisted(() => ({
   ingressUrl: "",
 }));
 
+// The registration and the removal reach the admin API of the environment that runs the workflow, not the fixed sidecar port.
+vi.mock("../../restate/endpoint.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../restate/endpoint.js")>();
+  return {
+    ...actual,
+    registerRunnerDeployment: async (uri: string, name: string, deps: Parameters<typeof actual.registerRunnerDeployment>[2] = {}) => {
+      if (sim.rejectRegistration) return { ok: false as const, reason: "rejected" as const, status: 400 };
+      const admin = sim.adminByDispatch.get(name.replace(/^Runner_/, "")) ?? sim.defaultAdmin;
+      const result = await actual.registerRunnerDeployment(uri, name, { ...deps, adminBaseUrl: admin });
+      if (result.ok) sim.deploymentAdmin.set(result.deploymentId, admin);
+      return result;
+    },
+    removeDeployment: async (id: string, deps: Parameters<typeof actual.removeDeployment>[1] = {}) => {
+      sim.removedDeployments.push(id);
+      return actual.removeDeployment(id, { ...deps, adminBaseUrl: sim.deploymentAdmin.get(id) });
+    },
+  };
+});
 vi.mock("../../fly-machines.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../fly-machines.js")>()),
+  getMachineRunnerAddress: async (_token: string, _app: string, id: string) => (simRunners.hideUri ? null : simRunners.uris.get(id) ?? null),
   getMachine: async (_token: string, _app: string, id: string) => backends.flyGet(id),
   listMachines: async () => [...backends.names].map(([name, id]) => ({ id, name })),
   destroyMachine: async (_token: string, _app: string, id: string) => backends.flyDestroy(id),
 }));
 vi.mock("../../local-docker.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../local-docker.js")>()),
+  readPublishedPort: async (id: string) => {
+    const uri = simRunners.hideUri ? undefined : simRunners.uris.get(id);
+    return uri ? Number(new URL(uri).port) : null;
+  },
   inspectLocalContainer: async (id: string) => backends.dockerInspect(id),
   findLocalContainerIdByName: async (name: string) => backends.names.get(name) ?? null,
   stopLocalContainer: async (id: string) => backends.dockerStop(id),
@@ -137,6 +171,13 @@ import { SqliteReviewFixAttemptStore } from "../../review-fix-attempt-store.js";
 import { listActiveRestateReviewFixPrs, queueReviewFixCancellationForClosedPr } from "../../review-fix-close.js";
 import { mintPreparedReviewFixToken, mintRunToken } from "../../runner-tokens.js";
 import { handleRunnerResult } from "../../runner-callback.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as http2 from "node:http2";
+import { createEndpointHandler } from "@restatedev/restate-sdk/node";
+import { createRunnerService } from "../../runner-service.js";
+import { runPlanning } from "../../run-planning.js";
 import { VARIANTS, journalEntries, journalEntryNames, journalText, journaledRunResult, callWorkflow, cancelInvocation, eventually, queryInvocations, gate, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate } from "./harness.js";
 
 const OWNER = "TestOrg";
@@ -226,6 +267,79 @@ const backends = {
   },
 };
 const NONCE = "nonce-must-not-leak";
+
+/** What the simulated planning model does once a test releases the runner's gate. */
+type RunnerBehavior = "plan" | "model-failure" | "crash" | "invalid-result";
+
+/**
+ * The simulated runner of a served launch (AII-2479): a real HTTP/2 Restate endpoint with the real
+ * `createRunnerService` and the real `runPlanning`. Only the model call (`executor`) is fake. The run
+ * holds at its gate until the test calls `finish`.
+ */
+const simRunners = {
+  uris: new Map<string, string>(),
+  gates: new Map<string, Gate>(),
+  /** Dispatch ids whose runner saw its call cancelled and left. */
+  cancelled: new Set<string>(),
+  closers: [] as Array<() => Promise<void>>,
+  /** The runner address is not available (a machine that has not got its address; a container with no published port). */
+  hideUri: false,
+  behavior: "plan" as RunnerBehavior,
+  /** The model calls the fake executor served. */
+  modelCalls: [] as string[],
+  async start(dispatchId: string, backendId: string): Promise<void> {
+    const resultGate = gate(`runner ${dispatchId}`);
+    this.gates.set(dispatchId, resultGate);
+    const workspaceDir = mkdtempSync(join(tmpdir(), "planning-pilot-"));
+    const behavior = this.behavior;
+    const service = createRunnerService({
+      runId: dispatchId,
+      env: { RUNNER_PHASE: "planning" } as NodeJS.ProcessEnv,
+      runPlanning: async (options) => {
+        await resultGate.wait();
+        if (behavior === "crash") throw new Error("the planning process crashed");
+        if (behavior === "invalid-result") {
+          await options.resultSink?.({ phase: "planning", outcome: "success", comments: "not a list" } as never);
+          return { exitCode: 0 };
+        }
+        return runPlanning({
+          ...options,
+          workspaceDir,
+          executor: async (prompt, _args, cwd) => {
+            simRunners.modelCalls.push(prompt);
+            if (behavior === "model-failure") return { status: 1, stdout: "", stderr: "the model refused" };
+            mkdirSync(join(cwd, "ai-output", "comments"), { recursive: true });
+            writeFileSync(join(cwd, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
+            return { status: 0, stdout: "", stderr: "" };
+          },
+        });
+      },
+    });
+    const sessions = new Set<http2.ServerHttp2Session>();
+    const server = http2.createServer(createEndpointHandler({ services: [service] }));
+    server.on("session", (session) => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing runner address");
+    this.uris.set(backendId, `http://127.0.0.1:${address.port}`);
+    this.closers.push(async () => {
+      resultGate.release();
+      await new Promise<void>((resolve) => { server.close(() => resolve()); for (const session of sessions) session.destroy(); });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    });
+  },
+  /** The runner's model returns: the call answers with its result. */
+  finish(dispatchId: string): void {
+    const g = this.gates.get(dispatchId);
+    if (!g) throw new Error(`no simulated runner for ${dispatchId}`);
+    g.release();
+  },
+  async reset(): Promise<void> {
+    for (const close of this.closers.splice(0)) await close();
+    this.uris.clear(); this.gates.clear(); this.cancelled.clear(); this.modelCalls = [];
+    this.hideUri = false; this.behavior = "plan";
+  },
+};
 
 /** Per-scenario launch behaviour. */
 const launches: string[] = [];
@@ -350,6 +464,8 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
         else backends.containers.set(id, true);
         // Named from the dispatch id, as the real owned launch names it.
         backends.names.set(planningSessionName(args.reservation.dispatchId), id);
+        // The runner is served: it exists once the machine does, even when the launch call then crashes.
+        await simRunners.start(args.reservation.dispatchId, id);
         if (backends.crashBeforeRow) {
           backends.crashBeforeRow = false;
           throw new Error("injected crash: the machine exists, the row never recorded its id");
@@ -377,14 +493,25 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     environments = await startVariants([...compose().services, createFakeOrchestratorTools().service]);
     sim.timing = DEADLINE;
     deadlineEnvironments = await startVariants([...compose().services, createFakeOrchestratorTools().service]);
+    sim.defaultAdmin = environments.get("strict")!.adminAPIBaseUrl();
+    // The runner reads its issue from the environment when no envelope is given.
+    vi.stubEnv("ISSUE_ID", "issue-sim");
+    vi.stubEnv("ISSUE_IDENTIFIER", "PLT-SIM");
+    vi.stubEnv("ISSUE_TITLE", "Simulated planning issue");
+    vi.stubEnv("ISSUE_DESCRIPTION", "Plan it");
   }, 60_000);
 
   afterAll(async () => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await simRunners.reset();
     await Promise.all([stopAll(environments), stopAll(deadlineEnvironments)]);
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await simRunners.reset();
+    sim.removedDeployments = [];
+    sim.rejectRegistration = false;
     gh.reset();
     backends.reset();
     launches.length = 0;
@@ -422,6 +549,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     issues.set(identifier, issue);
     trackerStatus.set(issue.id, "Ready");
     const url = baseUrl(label, envs);
+    sim.adminByDispatch.set(dispatchId, envs.get(label)!.adminAPIBaseUrl());
     const client = createPlanningRunIngressClient(url);
     const input: PlanningRunInput = {
       dispatchId, teamKey: TEAM, issueId: issue.id, issueIdentifier: identifier, planningContext: {}, backend,
@@ -766,9 +894,10 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
   }, 60_000);
 
   it.each([false, true])("Fly never-started planning parks and releases even when the diagnostic read fails (%s)", async failedRead => {
+    // The machine never gets an address, so the runner never registers; the machine is then gone.
+    simRunners.hideUri = true;
     const w = await dispatch(labels[0], "PLT-NEVER", "fly-machines");
-    await waitForStep(w.read, "wait");
-    const { jobId } = await w.read();
+    const { jobId } = await eventually(() => w.read(), (st) => st.jobId !== null, { label: "bound" });
     backends.neverStarted = true;
     backends.machines.set(jobId!, "destroyed");
     // A missing machine is an ended status; the diagnostic read must also tolerate its 404.
@@ -787,9 +916,8 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     const running = (id: string) => (backend === "fly-machines" ? backends.machines.get(id) === "started" : backends.containers.get(id) === true);
     const stops = () => (backend === "fly-machines" ? backends.destroyCalls : backends.stopCalls);
     const gone = (id: string) => (backend === "fly-machines" ? backends.machines.get(id) === "destroyed" : !backends.containers.has(id));
-    const end = (id: string) => (backend === "fly-machines" ? backends.machines.set(id, "destroyed") : backends.containers.set(id, false));
 
-    it.each(labels)("a report, then the machine stopping, releases the reservation as finalized (%s)", async (label) => {
+    it.each(labels)("the runner's result posts the plan, and the cleanup then releases the reservation as finalized (%s)", async (label) => {
       const w = await dispatch(label, "PLT-10", backend);
       await waitForStep(w.read, "wait");
       const { jobId } = await w.read();
@@ -797,32 +925,32 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       expect(JSON.stringify(await w.read())).not.toContain(NONCE);
       expect(getJobByDispatchId(w.dispatchId)).toMatchObject({ executionMode: backend, machineId: jobId, status: "dispatched" });
 
-      // A report while the machine still runs does not release the reservation.
-      updateJobStatus(getJobByDispatchId(w.dispatchId)!.id, "completed", "planning_callback");
-      await w.hook(w.dispatchId);
-      await waitForStep(w.read, "confirm");
+      // The reservation stays held while the runner works, and the machine is not touched.
       expect(running(jobId!)).toBe(true);
       expect(readAdmission(w.dispatchId)).toMatchObject({ releasedAt: null });
+      expect(comments).toEqual([]);
 
-      end(jobId!);
+      simRunners.finish(w.dispatchId);
       await untilReleased(w.dispatchId);
       expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason: "finalized" });
+      expect(getJobByDispatchId(w.dispatchId)).toMatchObject({ status: "completed", conclusion: "planning_callback" });
+      expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+      expect(planCompleteCalls).toHaveLength(1);
       expect(launches).toEqual(["PLT-10"]);
       expect(sim.remediateCalls).toBe(0);
+      // No status read and no callback: the call is the only channel.
+      expect(gh.statusReads).toEqual([]);
     }, 60_000);
 
-    it.each(labels)("after a normal end the simulated backend holds no machine or container for the dispatch (%s)", async (label) => {
+    it.each(labels)("after a normal end the simulated backend holds no machine, container or deployment for the dispatch (%s)", async (label) => {
       const w = await dispatch(label, "PLT-14", backend);
       await waitForStep(w.read, "wait");
       const { jobId } = await w.read();
-      updateJobStatus(getJobByDispatchId(w.dispatchId)!.id, "completed", "planning_callback");
-      await w.hook(w.dispatchId);
-      // The run exits on its own: the machine stops, the container exits; only the cleanup removes either.
-      if (backend === "fly-machines") backends.machines.set(jobId!, "destroyed");
-      else backends.containers.set(jobId!, false);
+      simRunners.finish(w.dispatchId);
       await untilReleased(w.dispatchId);
       expect(gone(jobId!)).toBe(true);
       expect(backend === "fly-machines" ? backends.destroyCalls : backends.removeCalls).toEqual([jobId]);
+      expect(sim.removedDeployments).toHaveLength(1);
       expect(getJobByDispatchId(w.dispatchId)).toMatchObject({ notifiedAt: expect.any(Number) });
     }, 60_000);
 
@@ -833,6 +961,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       // Fly: the deadline stop and the cleanup both destroy the machine by id; Docker: the stop, then the removal.
       expect(stops()).toEqual(backend === "fly-machines" ? [id, id] : [id]);
       expect(gone(id)).toBe(true);
+      expect(sim.removedDeployments).toHaveLength(1);
       expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason: "deadline_exceeded" });
       expect(getJobByDispatchId(w.dispatchId)).toMatchObject({ status: "timed_out" });
     }, 60_000);
@@ -846,7 +975,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       expect(launches).toEqual(["PLT-13"]);
       expect(jobId).toBe(backends.names.get(planningSessionName(w.dispatchId)));
 
-      end(jobId!);
+      simRunners.finish(w.dispatchId);
       await untilReleased(w.dispatchId);
       expect(backends.created).toBe(1);
     }, 60_000);
@@ -860,27 +989,108 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       expect(launches).toEqual(["PLT-12"]);
       expect(jobId).toBe(getJobByDispatchId(w.dispatchId)!.machineId);
 
-      end(jobId!);
+      simRunners.finish(w.dispatchId);
       await untilReleased(w.dispatchId);
       expect(backends.created).toBe(1);
     }, 60_000);
+
+    // The policy of a served run with no plan (AII-2479): the row closes, the issue is parked, the reservation is released
+    // one time, and no later poll plans the issue again by itself. `operator_cancelled` would make the next poll plan it again.
+    describe.each([
+      { name: "a rejected registration", setup: () => { sim.rejectRegistration = true; }, releaseReason: "launch_rejected" },
+      { name: "a runner that exits before it registers", setup: () => { simRunners.hideUri = true; }, releaseReason: "finalized", exit: true },
+      { name: "a call that fails with no plan", setup: () => { simRunners.behavior = "crash"; }, releaseReason: "finalized", finish: true },
+      { name: "a model that fails", setup: () => { simRunners.behavior = "model-failure"; }, releaseReason: "finalized", finish: true, runnerReported: true },
+      { name: "an intake that fails on each attempt", setup: () => { simRunners.behavior = "invalid-result"; }, releaseReason: "finalized", finish: true },
+    ] as const)("$name", ({ setup, releaseReason, ...flags }) => {
+      const exit = "exit" in flags;
+      const finish = "finish" in flags;
+      const runnerReported = "runnerReported" in flags;
+      it.each(labels)("closes the row, parks the issue and releases one time, with no replan (%s)", async (label) => {
+        setup();
+        const w = await dispatch(label, "PLT-70", backend);
+        const { jobId } = await eventually(() => w.read(), (st) => st.jobId !== null, { label: "bound" });
+        if (exit) {
+          if (backend === "fly-machines") backends.machines.set(jobId!, "destroyed");
+          else backends.containers.set(jobId!, false);
+        }
+        if (finish) simRunners.finish(w.dispatchId);
+        await untilReleased(w.dispatchId);
+        expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason });
+        const row = getJobByDispatchId(w.dispatchId)!;
+        expect(row.status).toBe("failed");
+        expect(row.conclusion).not.toBe("operator_cancelled");
+        // A runner-reported failure keeps the intake's own conclusion; the finish step changes nothing.
+        if (runnerReported) expect(row.conclusion).not.toBe("ended_without_callback");
+        else expect(row.conclusion).toBe("ended_without_callback");
+        // A failure the runner reports is closed by the intake as it always was, with its own breaker count and no park.
+        expect(isParked(w.issue.id, "planning")).toBe(!runnerReported);
+        expect(planCompleteCalls).toEqual([]);
+        expect(planningFailedCalls).toHaveLength(1);
+        expect(sim.notices).toHaveLength(1);
+        expect(clearedIssues).toEqual([]);
+        // A run that never registered has no deployment to remove.
+        expect(sim.removedDeployments.length).toBe(releaseReason === "launch_rejected" || exit ? 0 : 1);
+        // Later polls do not select the issue for planning again.
+        expectNoDispatchRounds(w.issue.id);
+        expect(launches).toEqual(["PLT-70"]);
+      }, 60_000);
+    });
   });
 
-  it.each(labels)("a docker error that is not No such container leaves the run unknown, not ended (%s)", async (label) => {
-    const w = await dispatch(label, "PLT-13", "local-docker");
-    const { jobId } = await eventually(() => w.read(), (s) => s.jobId !== null, { label: "bound" });
+  it.each(labels)("a local container that cannot be inspected is not an exit: registration keeps trying until the runner answers (%s)", async (label) => {
+    simRunners.hideUri = true;
     backends.inspectError = "Cannot connect to the Docker daemon";
-    updateJobStatus(getJobByDispatchId(w.dispatchId)!.id, "completed", "planning_callback");
-    await w.hook(w.dispatchId);
-    await waitForStep(w.read, "confirm");
-    // Status reads keep failing, so the reservation stays held; the container is still running.
+    const w = await dispatch(label, "PLT-13D", "local-docker");
+    const { jobId } = await eventually(() => w.read(), (s) => s.jobId !== null, { label: "bound" });
+    // Registration attempts keep failing and the state read keeps failing: the run is neither ended nor registered.
+    await eventually(() => w.read(), (s) => s.step === "dispatch", { label: "still registering" });
     expect(readAdmission(w.dispatchId)).toMatchObject({ releasedAt: null });
     backends.inspectError = undefined;
-    backends.containers.set(jobId!, false);
+    simRunners.hideUri = false;
+    await waitForStep(w.read, "wait");
+    simRunners.finish(w.dispatchId);
     await untilReleased(w.dispatchId);
     expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason: "finalized" });
+    expect(getJobByDispatchId(w.dispatchId)).toMatchObject({ status: "completed", conclusion: "planning_callback", machineId: jobId });
   }, 60_000);
 
+  // The whole path on a container backend (AII-2479): the production composer, the real runner service with the real
+  // `runPlanning` and a fake model call, and the real intake. The plan is on the issue, the row is closed, and the machine
+  // or container and the deployment are gone.
+  it.each(["fly-machines", "local-docker"] as const)("the whole path on %s: the plan is posted once, the row is closed, and the machine and the deployment are gone", async (backend) => {
+    const label = labels[0];
+    const w = await dispatch(label, "PLT-WHOLE", backend);
+    await waitForStep(w.read, "wait");
+    const { jobId } = await w.read();
+    expect(simRunners.modelCalls).toEqual([]);
+    simRunners.finish(w.dispatchId);
+    await untilReleased(w.dispatchId);
+    // The model call ran once, in the runner, for this issue.
+    expect(simRunners.modelCalls).toHaveLength(1);
+    // The plan is on the issue, once, and the issue moved on: no failure, no park.
+    expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+    expect(planCompleteCalls).toEqual([{ issueId: w.issue.id, opts: { awaitApproval: false } }]);
+    expect(planningFailedCalls).toEqual([]);
+    expect(isParked(w.issue.id, "planning")).toBe(false);
+    // The row is closed by the intake, and the reservation is released one time.
+    expect(getJobByDispatchId(w.dispatchId)).toMatchObject({ status: "completed", conclusion: "planning_callback", machineId: jobId });
+    expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason: "finalized" });
+    // The machine or container and the deployment are gone; nothing was stopped by the deadline path.
+    if (backend === "fly-machines") {
+      expect(backends.machines.get(jobId!)).toBe("destroyed");
+      expect(backends.destroyCalls).toEqual([jobId]);
+    } else {
+      expect(backends.containers.has(jobId!)).toBe(false);
+      expect(backends.removeCalls).toEqual([jobId]);
+      expect(backends.stopCalls).toEqual([]);
+    }
+    expect(sim.removedDeployments).toHaveLength(1);
+    const deployments = await fetch(`${environments.get(label)!.adminAPIBaseUrl()}/deployments`).then((r) => r.json()) as { deployments: Array<{ services: Array<{ name: string }> }> };
+    expect(JSON.stringify(deployments)).not.toContain(`Runner_${w.dispatchId}`);
+    // The workflow reads no status and takes no callback.
+    expect(gh.statusReads).toEqual([]);
+  }, 60_000);
 
   describe("the switched dispatchPlanning (AII-1021)", () => {
     const pilotMapping = {
@@ -949,6 +1159,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     it.each(["fly-machines", "local-docker"] as const)("a pilot planning row on %s has the workflow as owner", async (backend) => {
       const label = labels[0];
       sim.ingressUrl = baseUrl(label);
+      sim.defaultAdmin = environments.get(label)!.adminAPIBaseUrl();
       const issue = { id: `id-owner-${backend}`, identifier: `PLT-3${backend.length}`, title: "t", scopeKey: TEAM, nativeStatus: "Todo" };
       issues.set(issue.identifier, issue);
       await dispatchPlanning({} as never, provider, issue as never, pilotMapping, planningCtx(backend));
@@ -957,8 +1168,9 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
 
       // Let the workflow finish so no reservation outlives the scenario.
       const read = () => callWorkflow<PlanningRunStatusResult>(sim.ingressUrl, "PlanningRun", res.dispatchId, "status");
-      const { jobId } = await eventually(() => read(), (st) => st.jobId !== null, { label: "bound" });
-      if (backend === "fly-machines") backends.machines.set(jobId!, "destroyed"); else backends.containers.set(jobId!, false);
+      await eventually(() => read(), (st) => st.jobId !== null, { label: "bound" });
+      await waitForStep(read, "wait");
+      simRunners.finish(res.dispatchId);
       await untilReleased(res.dispatchId);
     }, 60_000);
 
@@ -1283,6 +1495,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
               const id = `${args.execPath === "fly-machines" ? "m" : "c"}-${++backends.created}`;
               if (args.execPath === "fly-machines") backends.machines.set(id, "started"); else backends.containers.set(id, true);
               backends.names.set(planningSessionName(args.reservation.dispatchId), id);
+              await simRunners.start(args.reservation.dispatchId, id);
               return { machineId: id, sessionImage: "img", ghToken: "sim-gh-token", executionMode: args.execPath, statusComment: null };
             },
           }, args.reservation as never);
@@ -1306,11 +1519,14 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     /** Ends the run the way the backend's own end does, then waits for the release. */
     async function finish(w: Awaited<ReturnType<typeof dispatch>>, backend: PlanningRunInput["backend"]) {
       const { jobId } = await eventually(() => w.read(), (st) => st.jobId !== null, { label: "bound" });
-      updateJobStatus(getJobByDispatchId(w.dispatchId)!.id, "completed", "planning_callback");
-      await w.hook(w.dispatchId);
-      if (backend === "github-actions") gh.runs.find((r) => String(r.id) === jobId)!.status = "completed";
-      else if (backend === "fly-machines") backends.machines.set(jobId!, "destroyed");
-      else backends.containers.set(jobId!, false);
+      if (backend === "github-actions") {
+        updateJobStatus(getJobByDispatchId(w.dispatchId)!.id, "completed", "planning_callback");
+        await w.hook(w.dispatchId);
+        gh.runs.find((r) => String(r.id) === jobId)!.status = "completed";
+      } else {
+        // A served runner answers its call; the intake closes the row.
+        simRunners.finish(w.dispatchId);
+      }
       await untilReleased(w.dispatchId);
     }
 

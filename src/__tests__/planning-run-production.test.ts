@@ -28,8 +28,12 @@ vi.mock("../log.js", () => ({
   recordGhaRunCompleted: vi.fn(),
 }));
 vi.mock("../dispatch-breaker.js", () => ({ parkIssue: vi.fn() }));
-vi.mock("../fly-machines.js", () => ({ machineNeverStarted: vi.fn().mockReturnValue(false), getMachine: vi.fn(), destroyMachine: vi.fn(), listMachines: vi.fn() }));
-vi.mock("../local-docker.js", () => ({ inspectLocalContainer: vi.fn(), stopLocalContainer: vi.fn(), findLocalContainerIdByName: vi.fn(), removeLocalContainer: vi.fn() }));
+vi.mock("../fly-machines.js", () => ({ machineNeverStarted: vi.fn().mockReturnValue(false), getMachine: vi.fn(), destroyMachine: vi.fn(), listMachines: vi.fn(), getMachineRunnerAddress: vi.fn() }));
+vi.mock("../local-docker.js", () => ({ inspectLocalContainer: vi.fn(), stopLocalContainer: vi.fn(), findLocalContainerIdByName: vi.fn(), removeLocalContainer: vi.fn(), readPublishedPort: vi.fn() }));
+vi.mock("../runner-callback.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../runner-callback.js")>()),
+  acceptRunnerCallResult: vi.fn(),
+}));
 vi.mock("../stuck-watchdog.js", () => ({ remediateFailedJob: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("../dispatch-admission.js", () => ({
   read: vi.fn(),
@@ -45,8 +49,9 @@ import { getJobByDispatchId, markJobFailureCommented, updateJobRunId, updateJobS
 import { parkIssue } from "../dispatch-breaker.js";
 import { read as readAdmission, releaseByDispatchId } from "../dispatch-admission.js";
 import { remediateFailedJob } from "../stuck-watchdog.js";
-import { destroyMachine, getMachine, listMachines, machineNeverStarted } from "../fly-machines.js";
-import { findLocalContainerIdByName, inspectLocalContainer, removeLocalContainer, stopLocalContainer } from "../local-docker.js";
+import { destroyMachine, getMachine, getMachineRunnerAddress, listMachines, machineNeverStarted } from "../fly-machines.js";
+import { findLocalContainerIdByName, inspectLocalContainer, readPublishedPort, removeLocalContainer, stopLocalContainer } from "../local-docker.js";
+import { acceptRunnerCallResult } from "../runner-callback.js";
 import { planningSessionName } from "../planning-launch.js";
 import {
   PLANNING_RUN_TITLE_PREFIX,
@@ -311,6 +316,54 @@ describe("production deps", () => {
     expect(args.reservation).toMatchObject({ dispatchId: "d-1", admission: { ok: true, admissionGeneration: 3 } });
     expect(input.launchPlanningRun).not.toHaveBeenCalled();
     expect(input.preparePlanningLaunch).not.toHaveBeenCalled();
+  });
+
+  // AII-2479: only a container launch is served, and it gets the Restate identity key to verify the orchestrator's call.
+  it.each(["fly-machines", "local-docker"] as const)("launch on %s asks for serve mode with the identity key", async (backend) => {
+    const { input, d } = compose({ restateIdentityKey: "publickeyv1_test" });
+    await d.launch({ ...INPUT, backend });
+    expect(vi.mocked(input.launchPlanningSession).mock.calls[0][0].serve).toEqual({ identityKey: "publickeyv1_test" });
+  });
+
+  it("launch on GitHub Actions asks for no serve mode", async () => {
+    const { input, d } = compose({ restateIdentityKey: "publickeyv1_test" });
+    await d.launch(INPUT);
+    expect(input.launchPlanningSession).not.toHaveBeenCalled();
+    expect(JSON.stringify(vi.mocked(input.launchPlanningRun).mock.calls[0][0])).not.toContain("publickeyv1_test");
+    expect(vi.mocked(input.launchPlanningRun).mock.calls[0][0]).not.toHaveProperty("serve");
+  });
+
+  describe("the serve readers and the result intake", () => {
+    it("fly: reads the runner address and the machine state of the exact machine", async () => {
+      vi.mocked(getMachineRunnerAddress).mockResolvedValue("http://m-1.vm.fly-app.internal:9080");
+      vi.mocked(getMachine).mockResolvedValue({ id: "m-1", state: "started", events: [] } as never);
+      const { d } = compose();
+      const readers = d.runnerRegistration!({ ...INPUT, backend: "fly-machines" }, "m-1");
+      expect(await readers.readUri()).toBe("http://m-1.vm.fly-app.internal:9080");
+      expect(getMachineRunnerAddress).toHaveBeenCalledWith("fly-token", "fly-app", "m-1");
+      expect(await readers.readContainerState()).toBe("started");
+    });
+
+    it("docker: reads the published port of the exact container", async () => {
+      vi.mocked(readPublishedPort).mockResolvedValue(49152);
+      vi.mocked(inspectLocalContainer).mockResolvedValue({ status: "running", running: true, exitCode: null } as never);
+      const { d } = compose();
+      const readers = d.runnerRegistration!({ ...INPUT, backend: "local-docker" }, "c-1");
+      expect(await readers.readUri()).toBe("http://127.0.0.1:49152");
+      expect(readPublishedPort).toHaveBeenCalledWith("c-1", 9080);
+      expect(await readers.readContainerState()).toBe("started");
+    });
+
+    it("sends the result to the callback's lifecycle intake as a planning result of the dispatch, and fails when it is refused", async () => {
+      const { d } = compose();
+      const body = { phase: "planning", outcome: "success", comments: [{ body: "plan" }] } as never;
+      vi.mocked(acceptRunnerCallResult).mockResolvedValueOnce({ status: 200, body: { ok: true } } as never);
+      await d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body);
+      expect(vi.mocked(acceptRunnerCallResult).mock.calls[0][1]).toEqual({ dispatchId: "d-1", issueId: "i-1", teamKey: "ENG", phase: "planning" });
+      expect(vi.mocked(acceptRunnerCallResult).mock.calls[0][0].body).toBe(body);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValueOnce({ status: 503, body: { error: "unavailable" } } as never);
+      await expect(d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body)).rejects.toThrow(/intake failed: 503/);
+    });
   });
 
   it.each(["fly-machines", "local-docker"] as const)("omits lessons when absent on %s", async (backend) => {

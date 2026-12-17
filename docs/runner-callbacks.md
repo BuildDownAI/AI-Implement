@@ -161,6 +161,8 @@ A Restate review-fix attempt does not post steps to `/runner/progress` (an attem
 
 ## The Restate planning callback
 
+**GitHub Actions only (AII-2479).** A planning run on Fly Machines or local Docker is served: its runner posts no result callback. The `PlanningRun` workflow calls `Runner_<dispatchId>.run` through Restate and takes the plan from the result of that call, through `acceptRunnerCallResult` (the same lifecycle intake as the callback, without a forwarded `report`); it then calls its own `report` with the run's usage. The rest of this section describes the callback that GitHub Actions planning keeps. See [restate.md](restate.md#the-planning-run).
+
 The planning result callback still marks the planning job complete and still skips the admission release, for both lifecycles. For a Restate-owned reservation, the planning termination hook (`createPlanningAdmissionTerminationHook`) also sends `report` to the `PlanningRun` workflow whose key is the dispatch id (the handler takes no idempotency key; a second `report` is a no-op); a dispatch without a Restate owner is logged and left held for backend reconciliation. The planning failure callback calls the same hook, so it also sends `report`; for a Restate-owned dispatch it first writes the row as `failed` with the failure code as its conclusion, and the workflow keeps that conclusion. The `report` only wakes the workflow. The workflow still confirms the run ended with `readStatus` and releases the reservation itself. A lost signal costs at most one tick: 5 seconds in the confirm phase, 30 seconds in the wait (`PLANNING_RUN_CONFIRM_TICK_MS`, `PLANNING_RUN_TICK_MS`). See [restate.md](restate.md#the-planning-run).
 
 ## Managed dispatch decisions
