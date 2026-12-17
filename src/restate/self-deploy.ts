@@ -185,11 +185,18 @@ export function createSelfDeploy(deps: SelfDeployDeps) {
       let last: string | null = null;
       for (const registry of order) {
         const name = `build ${kind} from ${registry}`;
+        // The result is logged inside the step, not with ctx.console: the SDK log level is `warn`
+        // on a deployed orchestrator, so a ctx.console.info line would never appear. A step does
+        // not run again at a replay, so this writes each line once.
         const failure = await ctx.run(name, async (): Promise<string | null> => {
           const config = deps.config();
           const token = kind === "runner" ? config.flySessionsToken : config.flyDeployToken;
           const app = kind === "runner" ? config.flySessionsApp : ctx.key;
-          if (!token || !app) return `${name}: not configured`;
+          if (!token || !app) {
+            const notConfigured = `${name}: not configured`;
+            console.warn(`[self-deploy] ${record.deployId} ${notConfigured}`);
+            return notConfigured;
+          }
           try {
             const args = imageBuildArgs({
               app, dockerfile: kind === "runner" ? "Dockerfile.session" : "Dockerfile", tag: kind === "runner" ? `runner-${label}` : label,
@@ -197,13 +204,16 @@ export function createSelfDeploy(deps: SelfDeployDeps) {
               baseRegistry: registry, ...(kind === "orchestrator" ? { runnerImage } : {}),
             });
             await flyctl(record, args, token, BUILD_TIMEOUT_MS);
+            console.log(`[self-deploy] ${record.deployId} ${name} succeeded`);
             return null;
           } catch (error) {
-            // A thrown error would make Restate repeat a long build.
-            return `${name}: ${sanitizeFlyError(error, [token, config.flyDeployToken ?? "", config.flySessionsToken ?? ""]).message}`;
+            // A thrown error would make Restate repeat a long build. The log line carries the
+            // sanitized text only, never the raw error.
+            const failed = `${name}: ${sanitizeFlyError(error, [token, config.flyDeployToken ?? "", config.flySessionsToken ?? ""]).message}`;
+            console.warn(`[self-deploy] ${record.deployId} ${failed}`);
+            return failed;
           }
         });
-        ctx.console.info(`[self-deploy] ${record.deployId} ${name} ${failure === null ? "succeeded" : `failed ${failure}`}`);
         if (failure === null) {
           order = [registry, ...order.filter(r => r !== registry)];
           return null;

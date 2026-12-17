@@ -793,9 +793,30 @@ describe("SelfDeploy durable phase machine", () => {
     it.each(VARIANTS)("tries mirror.gcr.io after a failed docker.io build and the orchestrator starts at the source that worked (%s)", async label => {
       const env = envs.get(label)!; await prepare(env);
       f.deps.flyctl = vi.fn(async (_r, args) => { if (args.includes("Dockerfile.session") && args.includes("BASE_REGISTRY=docker.io")) throw new Error("flyctl exited 1"); });
-      await start(env); await terminal(env, f, "succeeded");
+      const logs = vi.spyOn(console, "log");
+      const warnings = vi.spyOn(console, "warn");
+      let deployId = "";
+      let warningCalls: unknown[][] = [];
+      let logCalls: unknown[][] = [];
+      try {
+        deployId = (await start(env) as { deployId: string }).deployId;
+        await terminal(env, f, "succeeded");
+      } finally {
+        // mockRestore clears the call history, so copy it before restoring.
+        warningCalls = [...warnings.mock.calls];
+        logCalls = [...logs.mock.calls];
+        logs.mockRestore(); warnings.mockRestore();
+      }
       expect(builds().map(b => [b.dockerfile, b.registry, b.runnerImage])).toEqual([
         ["Dockerfile.session", "docker.io", undefined], ["Dockerfile.session", "mirror.gcr.io", undefined], ["Dockerfile", "mirror.gcr.io", `RUNNER_IMAGE=${RUNNER}`],
+      ]);
+      // A failed try is one warning that names it; each successful try is one line. Both are
+      // written inside the step, so a replay does not write them again.
+      const buildLines = (calls: unknown[][]) => calls.flat().map(String).filter(line => line.includes("[self-deploy]") && line.includes("build "));
+      expect(buildLines(warningCalls)).toEqual([`[self-deploy] ${deployId} build runner from docker.io: flyctl exited 1`]);
+      expect(buildLines(logCalls)).toEqual([
+        `[self-deploy] ${deployId} build runner from mirror.gcr.io succeeded`,
+        `[self-deploy] ${deployId} build orchestrator from mirror.gcr.io succeeded`,
       ]);
     });
     it.each(VARIANTS)("continues with an empty RUNNER_IMAGE when the runner build fails (%s)", async label => {
