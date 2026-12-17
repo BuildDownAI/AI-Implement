@@ -2288,6 +2288,36 @@ describe("handleMcpRequest", () => {
       expect(addProjectMock).toHaveBeenCalledWith(args);
     });
 
+    it("add_project: as admin, refuses an existing project with the typed error and logs result=error", async () => {
+      mockRole("admin");
+      vi.mocked(configMock.getMappings).mockReturnValue({ AII: makeMapping() });
+      const addProjectMock = vi.fn(() => ({ status: 202, body: { teamKey: "AII", syncJobId: 5 } }));
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+      const result = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 66, method: "tools/call", params: { name: "add_project", arguments: { teamKey: "AII" } } }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { addProject: addProjectMock },
+      );
+
+      expect(result.statusCode).toBe(200);
+      const parsed = JSON.parse(result.body);
+      expect(parsed.result.isError).toBe(true);
+      expect(parsed.result.content[0].text).toBe("project-exists: AII. Use update_project_settings to change it.");
+      expect(addProjectMock).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/\[mcp\] write tool=add_project actor=user@example\.com role=admin result=error/),
+      );
+    });
+
     it("add_project: as user, returns isError forbidden and never calls addProject", async () => {
       mockRole("user");
       const addProjectMock = vi.fn(() => ({ status: 202, body: { teamKey: "AII", syncJobId: 5 } }));

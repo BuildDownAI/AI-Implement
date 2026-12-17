@@ -45,6 +45,7 @@ import { createSetupChecks } from "../../restate/setup-checks.js";
 import type { SetupCheckRun } from "../../setup-checks/index.js";
 import { VARIANTS, attachInvocation, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
 import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
+import { getWorkflowSyncByTeam } from "../../workflow-sync-queue.js";
 
 // Supply valid inputs so registry-wide grant checks reach authorization even for
 // strict schemas, which reject unrelated shared fixture fields at ingress.
@@ -1534,6 +1535,37 @@ describe("orchestratorTools (Restate)", () => {
       expect(result.status).toBe(202);
       expect(result.body).toMatchObject({ reviewProcess: "codex-code-review", reviewFixLifecycle: null });
       expect(result.body.syncJobId).toBeDefined();
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "add_project refuses an existing project, leaves its row untouched and starts no workflow sync (%s)",
+    async (label) => {
+      const env = environments.get(label)!;
+      const db = dedup.getDb();
+      const teamKey = `EXISTS-${label}`;
+      const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
+      try {
+        upsertMapping(teamKey, makeMapping({
+          owner: "BuildDownAI", repo: "exists-fixture", workflowFile: "claude.yml", defaultBranch: "main",
+          extraEnv: { KEEP_ME: "yes" }, maxTurns: 12, maxIterations: 5,
+        }));
+        const before = row();
+
+        const result = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "add_project", {
+          caller: SYSTEM, args: { teamKey },
+        });
+
+        expect(result).toEqual({
+          isError: true,
+          content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
+        });
+        expect(row()).toEqual(before);
+        expect(getWorkflowSyncByTeam(teamKey)).toBeNull();
+      } finally {
+        db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+        db.prepare("DELETE FROM workflow_sync_queue WHERE team_key = ?").run(teamKey);
+      }
     },
   );
 
