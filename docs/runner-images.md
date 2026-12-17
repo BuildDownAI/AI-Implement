@@ -12,7 +12,7 @@ Both `Dockerfile` and `Dockerfile.session` read their Node base image through a 
 
 `Dockerfile.session` downloads the `main` tar archive of `KG_BASE_REPO` (default `BuildDownAI/bd-knowledge-graph-base`) with remote `ADD`, which revalidates content on every image build. It extracts code to `/opt/kg-base` without `.git`, removes the shipped snapshot, installs `/opt/kg-base/.venv`, and records the tar pax `comment` commit in `.base-commit`. Base code updates reach refreshes at the next runner image build; the Actions build can also be started manually.
 
-A base-mode refresh on Fly always uses the orchestrator's configured session image and ignores the code repo's `.ai-implement/image.yml`, which may name an implement image without base KG code. Local Docker uses `localRunnerImage`. The `kg-base` entrypoint gives the workspace to `coder`, logs its commit, and fails with `the runner image has no base KG code (/opt/kg-base)` if the code is absent. It clones no base repo at runtime.
+A base-mode refresh on Fly uses the result of `flyRunnerImage` — the stamped image when there is one, and otherwise the orchestrator's configured session image — and ignores the code repo's `.ai-implement/image.yml`, which may name an implement image without base KG code. Local Docker uses `localRunnerImage`. The `kg-base` entrypoint gives the workspace to `coder`, logs its commit, and fails with `the runner image has no base KG code (/opt/kg-base)` if the code is absent. It clones no base repo at runtime.
 
 ## The resolution ladder
 
@@ -95,7 +95,7 @@ The jobs lookup runs only from the second attempt (on the first failure its resu
 | `:latest` | `main` | Production orchestrators and synced target-repo workflows |
 | `:next` | `testing` | Staging and testing orchestrators |
 
-Pair the runner channel with the orchestrator's channel — a testing orchestrator gets `:next` automatically from its source-branch stamp (`AI_IMPLEMENT_SOURCE_BRANCH=testing`, stamped by the image build), and needs the image variable only to pin something else. The env variable wins in every case, so setting it is also the rollback. An image built without the stamp (a hand-run `fly deploy`) falls back to `:latest`. The boot log names the derived image, and `get_deploy_posture` reports it.
+Pair the runner channel with the orchestrator's channel — a testing orchestrator gets `:next` automatically from its source-branch stamp (`AI_IMPLEMENT_SOURCE_BRANCH=testing`, stamped by the image build), and needs the image variable only to pin something else. On GitHub Actions the env variable wins in every case, so setting it is also the rollback. On Fly that is not true when the orchestrator image carries a runner stamp and the variable names `:latest` or `:next`: `flyRunnerImage` substitutes the stamp for those two channel images, so the variable cannot roll a stamped Fly launch back to the GitHub channel — see [The Fly runner image stamp](#the-fly-runner-image-stamp). An image built without the stamp (a hand-run `fly deploy`) falls back to `:latest`. The boot log names the derived image, and `get_deploy_posture` reports it.
 
 kg-refresh dispatches (both GitHub Actions and Fly Machines) resolve the runner image through the same `resolveRunnerImageForDispatch` path as every other run kind — per-repo `image.yml` override, then the orchestrator default, then the built-in channel tag.
 

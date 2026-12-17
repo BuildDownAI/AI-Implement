@@ -787,7 +787,10 @@ export const deploymentsScript = `
     // Send null to clear the override when the field is blank.
     const flyEl = document.getElementById('deployments-fly-toml');
     if (!flyEl.disabled) patch.applyFlyToml = flyEl.checked;
-    patch.buildOnFly = document.getElementById('deployments-build-on-fly').checked;
+    // Only when the box differs from the saved value: a failed status read renders it off,
+    // so sending it unconditionally would store "off" for an option nobody touched.
+    const buildOnFlyEl = document.getElementById('deployments-build-on-fly');
+    if (savedPolicy && buildOnFlyEl.checked !== savedPolicy.buildOnFly) patch.buildOnFly = buildOnFlyEl.checked;
     patch.watchedRepo = watchedRepoEl.value.trim() || null;
     patch.watchedRef = watchedRefEl.value || null;
     try {

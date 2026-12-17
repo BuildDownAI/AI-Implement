@@ -647,7 +647,7 @@ describe("self-deploy panel", () => {
     ...extra,
   });
 
-  function mount(status: { deploy: Deploy; flyAllowed?: boolean; flyToml?: boolean; buildOnFly?: boolean; outcome?: unknown }, cancelBody: unknown = { cancelled: true }) {
+  function mount(status: { deploy: Deploy; flyAllowed?: boolean; flyToml?: boolean; buildOnFly?: boolean; outcome?: unknown; selfDeployNull?: boolean }, cancelBody: unknown = { cancelled: true }) {
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     const api = async (url: string, init?: { method?: string; body?: string }) => {
       calls.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : undefined });
@@ -665,7 +665,9 @@ describe("self-deploy panel", () => {
             autoDeploy: false,
             notifyConfigured: false,
             lastDeployOutcome: status.outcome ?? null,
-            selfDeploy: { deploy: status.deploy, options: { applyFlyToml: status.flyToml ?? false, buildOnFly: status.buildOnFly ?? false } },
+            selfDeploy: status.selfDeployNull
+              ? null
+              : { deploy: status.deploy, options: { applyFlyToml: status.flyToml ?? false, buildOnFly: status.buildOnFly ?? false } },
             applyFlyTomlAllowed: status.flyAllowed ?? true,
           }),
         };
@@ -807,6 +809,21 @@ describe("self-deploy panel", () => {
     const post = calls.find((c) => c.url === "/api/deploy-policy");
     expect((post?.body as Record<string, unknown>).buildOnFly).toBe(true);
     expect(post?.body).not.toHaveProperty("applyFlyToml");
+  });
+
+  it("does not send buildOnFly when a failed status read showed it unchecked", async () => {
+    // selfDeploy null is what a Restate fault renders: the box reads off although the stored
+    // option is unknown. Saving another setting must not then store that display as "off".
+    const { win, el, calls } = mount({ deploy: null, selfDeployNull: true });
+    await win.loadDeployments();
+    expect(el("deployments-build-on-fly").checked).toBe(false);
+    el("deployments-auto").checked = true;
+    win.refreshPolicyDirty();
+    expect(el("deployments-policy-save").disabled).toBe(false);
+    await win.saveDeployPolicy();
+    const post = calls.find((c) => c.url === "/api/deploy-policy");
+    expect((post?.body as Record<string, unknown>).autoDeploy).toBe(true);
+    expect(post?.body).not.toHaveProperty("buildOnFly");
   });
 
   it("a dirty build-on-fly checkbox survives a poll", async () => {

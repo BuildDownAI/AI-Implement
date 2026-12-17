@@ -645,14 +645,17 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
       const configured = canSelfDeploy(resolvedConfig);
       const lastActedCommit = getLastActedCommit();
 
-      // One status read, made only when this cycle could act. It answers two things the published
-      // path cannot: with `buildOnFly` on, SelfDeploy builds the image itself, so no published image
-      // is waited for; and a deploy already running must block the cycle before it records a commit.
-      // A build holds no hold yet, so without this the poll would start a newer commit, get
-      // `alreadyActive`, and record a commit that deploy will never apply.
+      // One status read, made whenever this cycle has a new head. It answers two things the
+      // published path cannot: with `buildOnFly` on, SelfDeploy builds the image itself, so no
+      // published image is waited for; and a deploy already running must block the cycle before
+      // it records a commit. A build holds no hold yet, so without this the poll would start a
+      // newer commit, get `alreadyActive`, and record a commit that deploy will never apply.
+      // Reading it for a head already acted on is deliberate: `buildOnFly` then makes the
+      // publication check below unnecessary, and decideAvailabilityAction still refuses a second
+      // start for that head.
       let imageReady: boolean | null = null;
       let deployActive = false;
-      if (configured && availability?.available === true && head && head !== lastActedCommit) {
+      if (configured && availability?.available === true && head) {
         try {
           const status = await selfDeployClient.status();
           if (isActiveSelfDeploy(status.deploy)) deployActive = true;
