@@ -209,7 +209,7 @@ The Restate sidecar's data directory follows the configured path, not the fallba
 
 The `Dockerfile` final stage turns four build arguments into environment variables: `SOURCE_COMMIT`, `SOURCE_REPO` and `SOURCE_BRANCH` become `AI_IMPLEMENT_SOURCE_COMMIT`, `AI_IMPLEMENT_SOURCE_REPO` and `AI_IMPLEMENT_SOURCE_BRANCH`, each defaulting to `unknown`; `RUNNER_IMAGE` becomes `AI_IMPLEMENT_FLY_RUNNER_IMAGE` and defaults to empty. An operator does not set them; `.env.example` explains why.
 
-`readStampedTarget` (`src/deploy-availability.ts`) reads them once, in `loadConfig()`, treating `unknown` as absent:
+`readStampedTarget` (`src/deploy-availability.ts`) reads the three source stamps once, in `loadConfig()`, treating `unknown` as absent. It does not read `AI_IMPLEMENT_FLY_RUNNER_IMAGE`; `flyRunnerImage` (`src/repo-image.ts`) does.
 
 | Stamps present | Result |
 |---|---|

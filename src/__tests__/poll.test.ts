@@ -326,21 +326,27 @@ describe("a poll cycle's automatic deploy on the published path", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  it("reads the SelfDeploy status once per actionable cycle, and not for a head it already acted on or when no new head exists", async () => {
+  it("reads the SelfDeploy status once per actionable cycle, and still for an acted-on head without a second start or a GitHub read", async () => {
+    policy.setDeployPolicy({ autoDeploy: true });
     const registry = makeRegistry({ provider: makeProvider() });
     const acted = fakeFetch({
       ...deployableRoutes(),
-      "POST /SelfDeploy/orchestrator/status": { json: NO_DEPLOY },
-      [`GET /repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`]: { json: [] },
+      "POST /SelfDeploy/orchestrator/status": { json: { deploy: null, options: { applyFlyToml: false, buildOnFly: true } } },
+      "POST /SelfDeploy/orchestrator/start": { json: { deployId: "deploy-1", commit: HEAD, image: IMAGE, alreadyActive: false } },
     }).install();
-    // A new head this orchestrator has not acted on: one read.
+    // A new head this orchestrator has not acted on: one read, and it starts.
     await index.poll(deployable(), registry);
     expect(statusReads(acted)).toHaveLength(1);
-    // A head already acted on: none, even though the cycle still runs its image check.
+    expect(starts(acted)).toHaveLength(1);
+
+    // A head already acted on still reads the status. With buildOnFly on that read makes the
+    // publication check unnecessary, and decideAvailabilityAction refuses a second start, so
+    // the cycle neither asks GitHub nor starts another deploy.
     policy.setLastActedCommit(HEAD);
     await index.poll(deployable(), registry);
-    expect(statusReads(acted)).toHaveLength(1);
-    expect(starts(acted)).toHaveLength(0);
+    expect(statusReads(acted)).toHaveLength(2);
+    expect(starts(acted)).toHaveLength(1);
+    expect(acted.calls.filter((call) => call.path.endsWith("/statuses"))).toEqual([]);
 
     // No new head: availability is false, so the status is not read either.
     const same = fakeFetch({
