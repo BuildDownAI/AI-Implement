@@ -3039,7 +3039,7 @@ describe.skipIf(isWindows)("ClaudeCliExecutor invocation deadline", () => {
       const proc = Object.assign(new EventEmitter(), { stdin, stdout: makeDestroyableEmitter(), stderr: makeDestroyableEmitter(), kill: () => true, unref: () => {} });
       return proc as unknown as ChildProcessWithoutNullStreams;
     }) as unknown as typeof spawn;
-    const exec = new ClaudeCliExecutor("/tmp", "summary", true, spawnImpl, undefined, undefined, undefined, { termWaitMs: 20, killWaitMs: 20 });
+    const exec = new ClaudeCliExecutor("/tmp", "summary", true, spawnImpl, undefined, undefined, () => 0, { termWaitMs: 20, killWaitMs: 20 });
     const err = await exec.invoke({ prompt: "p", model: "m", invocationTimeoutMs: 20 }).catch((e) => e);
     expect(isPossiblyLiveChild(err)).toBe(true);
     expect(err.failure).toMatchObject({ code: "INVOCATION_TIMEOUT" });

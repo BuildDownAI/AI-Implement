@@ -1378,7 +1378,7 @@ describe("held profiles across stages", () => {
   it("keeps the Claude auth callback pending for a possibly-live child and refuses every later Claude call", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const spawnMock = liveChildSpawn();
-    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn, undefined, undefined, undefined, { termWaitMs: 10, killWaitMs: 10 });
+    const claude = new ClaudeCliExecutor("/tmp", "summary", true, spawnMock as unknown as typeof spawn, undefined, undefined, () => 0, { termWaitMs: 10, killWaitMs: 10 });
     const auth = pendingAuth();
     const ex = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth, createClaude: () => claude, createCodex: () => fakeExec() });
     const err = await ex.invoke({ ...base, agentStage: "implementation", invocationTimeoutMs: 1 }).catch((e) => e);
