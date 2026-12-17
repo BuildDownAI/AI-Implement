@@ -388,6 +388,9 @@ The first saved setting is for `moonshotai/kimi-k3.1-pro`, which keeps its reque
 }
 ```
 
+An open model needs a provider list on each backend before a project uses it. See
+[open-model-providers.md](open-model-providers.md) for the rule and the companies that are not allowed.
+
 #### Saving the map safely
 
 Each backend has a separate map shared by every project that launches on that

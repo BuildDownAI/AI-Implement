@@ -678,7 +678,10 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
         setLastActedCommit(head);
 
         if (action === "deploy") {
-          console.log(`[deploy] Auto-deploying ${head.slice(0, 7)} — dispatch pauses now`);
+          // `imageReady === true` means this cycle found `buildOnFly` on with no KG source, so the
+          // deploy builds its images first and the pause starts after that, not now.
+          const building = imageReady === true;
+          console.log(`[deploy] Auto-deploying ${head.slice(0, 7)} — ${building ? "building its images on Fly first" : "dispatch pauses now"}`);
           const branch = resolvedPollTarget.branch;
           if (branch !== "testing" && branch !== "main") {
             console.warn(`[deploy] Auto-deploy skipped: watched ref '${branch}' has no published image channel`);

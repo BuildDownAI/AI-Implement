@@ -43,8 +43,8 @@ beforeEach(async () => {
     },
   })).modules);
   status.setRestateStatus({ sidecar: { state: "ready" }, registration: { state: "registered" } });
-  vi.spyOn(console, "log").mockImplementation(() => {});
-  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "log").mockImplementation(() => {}).mockClear();
+  vi.spyOn(console, "warn").mockImplementation(() => {}).mockClear();
 });
 
 const SENT = { json: { invocationId: "inv_1", status: "Accepted" } };
@@ -199,6 +199,9 @@ describe("a poll cycle's automatic deploy on the published path", () => {
     expect(starts(fake)).toHaveLength(1);
     expect(JSON.parse(starts(fake)[0].body)).toEqual({ branch: "testing", requestedBy: "auto-deploy" });
     expect(policy.getLastActedCommit()).toBe(HEAD);
+    // The published path pauses dispatch now; only a build defers the pause.
+    expect(vi.mocked(console.log).mock.calls.flat().filter(line => String(line).includes("[deploy] Auto-deploying")))
+      .toEqual([`[deploy] Auto-deploying ${HEAD.slice(0, 7)} — dispatch pauses now`]);
 
     await index.poll(deployable(), registry);
     expect(starts(fake)).toHaveLength(1);
@@ -217,6 +220,9 @@ describe("a poll cycle's automatic deploy on the published path", () => {
     expect(starts(fake)).toHaveLength(1);
     expect(statusReads(fake)).toHaveLength(1);
     expect(policy.getLastActedCommit()).toBe(HEAD);
+    // The build runs before the hold, so the line says the pause comes after it, not now.
+    expect(vi.mocked(console.log).mock.calls.flat().filter(line => String(line).includes("[deploy] Auto-deploying")))
+      .toEqual([`[deploy] Auto-deploying ${HEAD.slice(0, 7)} — building its images on Fly first`]);
     // No publication status read and no registry probe: the deploy builds the image itself.
     expect(fake.calls.filter((call) => call.path.endsWith("/statuses"))).toEqual([]);
     expect(fake.calls.filter((call) => call.path === "/token" || call.path.startsWith("/v2/"))).toEqual([]);
