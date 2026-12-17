@@ -1,5 +1,6 @@
 import { redactSecrets } from "./codex-stream.js";
 import { tailBytes } from "./failure-classification.js";
+import { computeBackoffMs, DEFAULT_RETRY_POLICY, sleepAsync, type RetryPolicy } from "./retry-backoff.js";
 import type { LLMResult } from "./types.js";
 
 export const UNAPPROVED_TITLE_PREFIX = "[NEEDS REVIEW — unapproved] ";
@@ -20,6 +21,9 @@ export interface OpenOrFindPullRequestInputs {
    *  PROVIDER_OUTAGE_TITLE_PREFIX instead of UNAPPROVED_TITLE_PREFIX for the 422 non-draft
    *  fallback title (BAC-27201). */
   providerUnavailable?: boolean;
+  /** Policy for retrying a 5xx or network failure on the create call. Defaults to
+   *  DEFAULT_RETRY_POLICY; the push step passes the policy it already read (AII-2499). */
+  retryPolicy?: RetryPolicy;
 }
 
 /**
@@ -31,6 +35,8 @@ export async function openOrFindPullRequest(
   inputs: OpenOrFindPullRequestInputs,
 ): Promise<{ url: string; number: number; draft: boolean }> {
   const { repoOwner, repoRepo, githubToken, prTitle, branchName, baseBranch, prBody, draft, providerUnavailable } = inputs;
+  const retryPolicy = inputs.retryPolicy ?? DEFAULT_RETRY_POLICY;
+  const maxAttempts = 1 + retryPolicy.pushRetries;
 
   const create = async (title: string, asDraft: boolean): Promise<Response> =>
     fetch(`https://api.github.com/repos/${repoOwner}/${repoRepo}/pulls`, {
@@ -38,6 +44,38 @@ export async function openOrFindPullRequest(
       headers: { Authorization: `Bearer ${githubToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ title, head: branchName, base: baseBranch, body: prBody, ...(asDraft ? { draft: true } : {}) }),
     });
+
+  // A 5xx or a network error on create is worth retrying: the run has already done
+  // its work and pushed its branch, so losing it to one transient answer means doing
+  // everything again (AII-2499). Any other answer — including 422, which the caller
+  // resolves by finding the open PR — leaves the loop unchanged.
+  const createWithRetry = async (title: string, asDraft: boolean): Promise<Response> => {
+    for (let attempt = 1; ; attempt++) {
+      let res: Response;
+      try {
+        res = await create(title, asDraft);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (attempt >= maxAttempts) {
+          if (err instanceof Error) {
+            err.message = `${message} (after ${attempt} tries)`;
+            throw err;
+          }
+          throw new Error(`${message} (after ${attempt} tries)`);
+        }
+        console.warn(`[pr-create] attempt ${attempt}/${maxAttempts} failed with network error: ${message}; retrying`);
+        await sleepAsync(computeBackoffMs(attempt, retryPolicy));
+        continue;
+      }
+      if (res.status < 500) return res;
+      if (attempt >= maxAttempts) {
+        const body = await res.text().catch(() => "");
+        throw new Error(`PR creation failed with HTTP ${res.status} after ${attempt} tries: ${body}`);
+      }
+      console.warn(`[pr-create] attempt ${attempt}/${maxAttempts} failed with HTTP ${res.status}; retrying`);
+      await sleepAsync(computeBackoffMs(attempt, retryPolicy));
+    }
+  };
 
   const parseCreated = async (res: Response, asDraft: boolean): Promise<{ url: string; number: number; draft: boolean }> => {
     const pr = (await res.json()) as { html_url?: unknown; number?: unknown };
@@ -47,7 +85,7 @@ export async function openOrFindPullRequest(
     return { url: pr.html_url, number: pr.number, draft: asDraft };
   };
 
-  const prRes = await create(prTitle, draft);
+  const prRes = await createWithRetry(prTitle, draft);
   if (prRes.ok) return parseCreated(prRes, draft);
 
   if (prRes.status === 422) {

@@ -499,13 +499,141 @@ describe("pushStep", () => {
     expect(caught?.failure?.message).not.toContain("gh-token");
   });
 
-  it("throws on non-200 non-422 PR creation", async () => {
+  it("retries PR creation after a 500 and returns the created PR", async () => {
     mockGitSuccess();
-    fakeFetch({ [CREATE_PR]: { status: 500, text: "Internal Server Error" } }).install();
+    const fake = fakeFetch({ [CREATE_PR]: [{ status: 500, text: "Internal Server Error" }, created(7)] }).install();
+
+    const outputs = await pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
+
+    expect(outputs.prUrl).toBe("https://github.com/acme/app/pull/7");
+    expect(outputs.prNumber).toBe(7);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(2);
+  });
+
+  it("retries a 500 and returns the open PR when the retry answers 422", async () => {
+    mockGitSuccess("sha999");
+    const fake = fakeFetch({
+      [CREATE_PR]: [{ status: 500, text: "Internal Server Error" }, unprocessable],
+      [LIST_PRS]: { json: [{ html_url: "https://github.com/acme/app/pull/3", number: 3 }] },
+    }).install();
+
+    const outputs = await pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
+
+    expect(outputs.prUrl).toBe("https://github.com/acme/app/pull/3");
+    expect(outputs.prNumber).toBe(3);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(2);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === LIST_PRS)).toHaveLength(1);
+  });
+
+  it("retries PR creation after a network error and returns the created PR", async () => {
+    mockGitSuccess();
+    const fake = fakeFetch({
+      [CREATE_PR]: [
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        created(7),
+      ],
+    }).install();
+
+    const outputs = await pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
+
+    expect(outputs.prUrl).toBe("https://github.com/acme/app/pull/7");
+    expect(outputs.prNumber).toBe(7);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(2);
+  });
+
+  it("throws after the default policy's tries when every create answers 500", async () => {
+    mockGitSuccess();
+    const fake = fakeFetch({ [CREATE_PR]: { status: 500, text: "Internal Server Error" } }).install();
 
     await expect(
       pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter()),
-    ).rejects.toThrow(/PR creation failed with HTTP 500/);
+    ).rejects.toThrow(/PR creation failed with HTTP 500 after 3 tries/);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(
+      1 + DEFAULT_RETRY_POLICY.pushRetries,
+    );
+  });
+
+  it("does not retry a 403", async () => {
+    mockGitSuccess();
+    const fake = fakeFetch({ [CREATE_PR]: { status: 403, text: "Forbidden" } }).install();
+
+    await expect(
+      pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter()),
+    ).rejects.toThrow(/PR creation failed with HTTP 403/);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(1);
+    expect(sleepAsync).not.toHaveBeenCalled();
+  });
+
+  it("uses the retry policy passed by the push step", async () => {
+    mockGitSuccess();
+    const policy = { ...DEFAULT_RETRY_POLICY, pushRetries: 2, backoffInitialMs: 1_234 };
+    const fake = fakeFetch({ [CREATE_PR]: [{ status: 500, text: "Internal Server Error" }, created(7)] }).install();
+
+    await pushStep.run(makeContext({ retryPolicy: policy }), BASE_INPUTS, new NoopStepReporter());
+
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(2);
+    expect(computeBackoffMs).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ pushRetries: 2, backoffInitialMs: 1_234 }),
+    );
+  });
+
+  it("makes one create call when the policy allows no push retries", async () => {
+    mockGitSuccess();
+    const fake = fakeFetch({ [CREATE_PR]: { status: 500, text: "Internal Server Error" } }).install();
+
+    await expect(
+      pushStep.run(
+        makeContext({ retryPolicy: { ...DEFAULT_RETRY_POLICY, pushRetries: 0 } }),
+        BASE_INPUTS,
+        new NoopStepReporter(),
+      ),
+    ).rejects.toThrow(/PR creation failed with HTTP 500 after 1 tries/);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(1);
+    expect(sleepAsync).not.toHaveBeenCalled();
+  });
+
+  it("logs one line per retry with the HTTP status and no token", async () => {
+    mockGitSuccess();
+    fakeFetch({ [CREATE_PR]: [{ status: 500, text: "Internal Server Error" }, created(7)] }).install();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let lines: string[] = [];
+    try {
+      await pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
+      lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[pr-create]"));
+    } finally {
+      warn.mockRestore();
+    }
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("HTTP 500");
+    expect(lines.join("\n")).not.toContain("gh-token");
+  });
+
+  it("logs the network error per retry with no token", async () => {
+    mockGitSuccess();
+    fakeFetch({
+      [CREATE_PR]: [
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        created(7),
+      ],
+    }).install();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let lines: string[] = [];
+    try {
+      await pushStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
+      lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[pr-create]"));
+    } finally {
+      warn.mockRestore();
+    }
+
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("fetch failed");
+    expect(lines.join("\n")).not.toContain("gh-token");
   });
 
   it("throws when listing open PRs fails after 422", async () => {
