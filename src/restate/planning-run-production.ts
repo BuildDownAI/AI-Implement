@@ -1,14 +1,16 @@
-/** Production composition for the `PlanningRun` service (AII-1020): the real GitHub Actions deps
+/** Production composition for the `PlanningRun` service (AII-1020): the real deps
  * for `createPlanningRunWorkflow`. Sibling of `kg-refresh-production.ts`; `src/index.ts` composes
- * and registers the service and owns what this file takes as input. Nothing submits the workflow
- * yet — the switch is a later change. One deps set serves all three backends: each backend-selected dep
- * switches on `input.backend`. */
+ * and registers the service and owns what this file takes as input. One deps set serves all three
+ * backends: each backend-selected dep switches on `input.backend`. A container launch (Fly Machines,
+ * local Docker) starts its runner in serve mode and the workflow calls it through Restate (AII-2479);
+ * GitHub Actions keeps the callback and the status reads. */
 import type { RepoMapping } from "../config.js";
 import { getMappings } from "../config.js";
 import { acquireDispatch } from "../dispatch-gate.js";
 import { read as readAdmission, releaseByDispatchId } from "../dispatch-admission.js";
 import type { AppConfig, HeldReservation } from "../index.js";
-import { classifyFlyMachine, classifyLocalContainer, destroyMachineRecorded, stopBackendRun } from "../backend-run.js";
+import { classifyFlyMachine, classifyLocalContainer, destroyMachineRecorded, servedRunnerReaders, stopBackendRun } from "../backend-run.js";
+import { acceptRunnerCallResult } from "../runner-callback.js";
 import { getRunnerMode } from "../runner-mode.js";
 import type { TicketIssue, TicketingProvider } from "../providers/types.js";
 import { APP_TOKEN_STEP, cancelWorkflowRun, getFailedRunStepJob, getWorkflowRunStatus, listWorkflowDispatchRuns } from "../github.js";
@@ -48,6 +50,10 @@ const FINISH_JOB_CONCLUSIONS: ReadonlySet<string> = new Set(["deadline_exceeded"
 export interface PlanningRunProductionInput {
   /** The full config: `preparePlanningLaunch` reads from it. */
   config: AppConfig;
+  /** The Restate request-identity public key (`restateSidecar.identityKey`), the same value
+   *  `startRestateEndpoint` receives. Launches Fly and local Docker planning runners in serve mode.
+   *  It is the public half, not a secret. */
+  restateIdentityKey?: string;
   /** Maps a team key to its mapping. Defaults to `getMappings()[teamKey]`. */
   getMapping?: (teamKey: string) => RepoMapping | undefined;
   /** The provider lookup (`ProviderRegistry.forMapping`). */
@@ -148,6 +154,7 @@ export function createProductionPlanningRunServices(input: PlanningRunProduction
       resolvedPlanningBranch: run.planningContext[PLANNING_CONTEXT_BRANCH_KEY] || ctx.mapping.defaultBranch,
       planningFieldValue: run.planningContext[PLANNING_CONTEXT_FIELD_VALUE_KEY] || null,
       pastLessons: run.planningContext[PLANNING_CONTEXT_PAST_LESSONS_KEY],
+      serve: { identityKey: input.restateIdentityKey ?? "" },
       reservation: ctx.reservation,
       deps: input.sessionDeps,
     });
@@ -327,8 +334,36 @@ export function createProductionPlanningRunServices(input: PlanningRunProduction
     return held;
   }
 
+  /** The plan the runner call returned goes through the callback's lifecycle intake, without a report forwarded back. */
+  async function acceptRunnerResult(run: PlanningRunInput, body: import("../runner-callback.js").RunnerResultBody): Promise<void> {
+    const result = await acceptRunnerCallResult(
+      {
+        body,
+        resolveProvider: async (teamKey) => {
+          const mapping = getMapping(teamKey);
+          return mapping ? input.resolveProvider(mapping) : null;
+        },
+        watchdogConfig: {
+          githubAppId: config.githubAppId,
+          githubAppPrivateKey: config.githubAppPrivateKey,
+          notifyType: config.notifyType,
+          notifyWebhookUrl: config.notifyWebhookUrl,
+        },
+      },
+      { dispatchId: run.dispatchId, issueId: run.issueId, teamKey: run.teamKey, phase: "planning" },
+    );
+    if (result.status >= 300) throw new Error(`runner result intake failed: ${result.status}`);
+  }
+
   const deps: PlanningRunDependencies = {
     reserve,
+    // The Fly config is read inside each read because it can throw, and a throw is `unreachable`.
+    runnerRegistration: (run, jobId) => servedRunnerReaders(
+      run.backend === "fly-machines" ? "fly-machines" : "local-docker",
+      jobId,
+      () => config,
+    ),
+    acceptRunnerResult,
     findExistingRun: createPlanningFindExistingRun({ getMapping, getToken, getFlySessions: () => ({ token: config.flySessionsToken, app: config.flySessionsApp }) }),
     launch,
     readStatus,

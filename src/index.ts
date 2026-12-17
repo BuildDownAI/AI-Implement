@@ -5671,6 +5671,7 @@ async function main(): Promise<void> {
   // The PlanningRun workflow (AII-1020, AII-1054): registered; `dispatchPlanning` submits it for every project on every backend.
   const planningRunServices = createProductionPlanningRunServices({
     config,
+    restateIdentityKey: restateSidecar.identityKey,
     resolveProvider: (mapping) => registry.forMapping(mapping),
     resolveRunnerImage: resolveDispatchRunnerImage,
     fireBreakerTrip,
