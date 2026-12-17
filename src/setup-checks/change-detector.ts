@@ -17,7 +17,8 @@ export const MIN_SETUP_CHECK_RUN_INTERVAL_MS = 5 * 60_000;
 /**
  * The setup that saves change, as the checks read it from this orchestrator's own state, split by which checks read each part,
  * so a change names the run it needs. Which part a source lands in comes from the checks' declarations, never from a hand-placed list.
- * Nothing the orchestrator writes for itself is in it, so two cycles with nothing saved between them match.
+ * Nothing the orchestrator writes for itself is in it, except the result of the last self-deploy, which changes once for each deploy,
+ * so two cycles with nothing saved and no deploy ended between them match.
  */
 export interface SavedSetup {
   /** Each project's own saved sources: what that project's checks read of them, and what the orchestrator-wide checks read of them. */

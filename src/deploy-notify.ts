@@ -1,4 +1,5 @@
 import { getDb } from "./dedup.js";
+import { DEPLOY_OUTCOME_KEY, type DeployOutcome } from "./deploy-policy.js";
 import { notifyKgRecovery, notifyDeploy, type DeployNotification } from "./notify.js";
 import { CANARY_DEADLINE_MS, CANARY_RETRY_MS } from "./kg-refresh.js";
 import type { SidecarHealth } from "./kg-provider.js";
@@ -31,17 +32,10 @@ export interface DeployRecordLike {
   reason: string | null;
 }
 
-export interface DeployOutcome {
-  kind: "deployed-ok" | "deployed-not-serving" | "build-failed" | "deploy-failed" | "deploy-cancelled";
-  /** null when the image was not stamped with AI_IMPLEMENT_SOURCE_COMMIT at build time */
-  commit: string | null;
-  timestamp: number;
-  detail?: string;
-}
+export type { DeployOutcome };
 
 const LAST_IMAGE_REF_KEY = "deploy_last_image_ref";
 const LAST_SHUTDOWN_AT_KEY = "deploy_last_shutdown_at";
-const DEPLOY_OUTCOME_KEY = "deploy_last_outcome";
 
 function readSetting(key: string): string | null {
   try {
