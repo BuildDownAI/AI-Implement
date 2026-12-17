@@ -237,8 +237,8 @@ export function renderPastLessons(
 
 /**
  * Render one guarded block from search answers: for each search, the first
- * eight rows of any type, after dropping the run's own rows and rows already
- * shown by an earlier search. Not called until the pre-plan study is wired in.
+ * eight kept rows of any type, after dropping the run's own rows and rows
+ * already shown. A row that does not fit the size limit is left out alone. Not called until the pre-plan study is wired in.
  */
 export function renderSearchResults(
   searches: { query: string; answer: unknown }[],
@@ -263,19 +263,26 @@ export function renderSearchResults(
         const parsed = readKgSearchAnswer(toolAnswer.structuredContent);
         if (!parsed) continue;
 
-        const rows = parsed.results
-          .filter(result => !isOwnRow(result, ownPrefixes))
-          .filter(result => !seenIris.has(result.iri))
-          .slice(0, MAX_SEARCH_ROWS);
-        if (rows.length === 0) continue;
+        const header = `Results for: ${flatten(sanitize(search.query))}`;
+        let current = "";
+        let kept = 0;
+        for (const result of parsed.results) {
+          if (kept >= MAX_SEARCH_ROWS) break;
+          if (isOwnRow(result, ownPrefixes) || seenIris.has(result.iri)) continue;
+          // The first occurrence wins, even when its row is too long to keep.
+          seenIris.add(result.iri);
+          const row = renderEntry(result);
+          const entry = current ? `${current}\n\n${row}` : `${header}\n${row}`;
+          const candidate = joined ? `${joined}\n\n${entry}` : entry;
+          // A row that does not fit is left out; later rows and searches are still tried.
+          if (candidate.length > MAX_SEARCH_ENTRIES_CHARS) continue;
+          current = entry;
+          kept++;
+        }
+        if (!current) continue;
 
-        const entry = `Results for: ${flatten(sanitize(search.query))}\n${rows.map(renderEntry).join("\n\n")}`;
-        const candidate = joined ? `${joined}\n\n${entry}` : entry;
-        if (candidate.length > MAX_SEARCH_ENTRIES_CHARS) continue;
-
-        for (const result of rows) seenIris.add(result.iri);
-        entries.push(entry);
-        joined = candidate;
+        entries.push(current);
+        joined = joined ? `${joined}\n\n${current}` : current;
       } catch {
         // One bad search is skipped; the other searches still render.
       }

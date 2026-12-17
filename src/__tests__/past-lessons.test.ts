@@ -552,6 +552,75 @@ describe("renderSearchResults", () => {
     expect(joined.length).toBeLessThanOrEqual(20_000);
   });
 
+  const bodyOf = (result: string) => result.slice(
+    result.indexOf("\n\n<past_lessons>\n") + "\n\n<past_lessons>\n".length,
+    result.lastIndexOf("\n</past_lessons>"));
+
+  it("keeps the short rows of a search when one row of it is too long", () => {
+    const first = row({ iri: "kg:f", title: "First", snippet: "a".repeat(11_000) });
+    const huge = row({ iri: "kg:huge", title: "Huge", snippet: "b".repeat(10_000) });
+    const short = row({ iri: "kg:short", title: "Short", snippet: "Fits." });
+    const short2 = row({ iri: "kg:short2", title: "Short two", snippet: "Fits too." });
+    const result = renderSearchResults([
+      search("one", [first]),
+      search("two", [huge, short, short2]),
+    ], ISSUE)!;
+    expect(result).toBe(searchBlock([
+      `Results for: one\n${entry(first)}`,
+      `Results for: two\n${[short, short2].map(entry).join("\n\n")}`,
+    ]));
+    expect(bodyOf(result).length).toBeLessThanOrEqual(20_000);
+  });
+
+  it("counts only kept rows toward the limit of 8", () => {
+    const huge = row({ iri: "kg:huge", title: "Huge", snippet: "x".repeat(21_000) });
+    const own = row({ iri: "kg:own", type: "Issue", title: "AII-2241: Own" });
+    const dup = row({ iri: "kg:1", title: "Row 1" });
+    const rows = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => row({ iri: `kg:${n}`, title: `Row ${n}` }));
+    expect(renderSearchResults([search("many", [huge, own, rows[0], dup, ...rows.slice(1)])], ISSUE))
+      .toBe(searchBlock([`Results for: many\n${rows.slice(0, 8).map(entry).join("\n\n")}`]));
+  });
+
+  it("shows a row repeated in one search or a later search once, with its first title", () => {
+    const first = row({ iri: "kg:r", title: "First title" });
+    const again = row({ iri: "kg:r", title: "Second title" });
+    const later = row({ iri: "kg:r", title: "Third title" });
+    const other = row({ iri: "kg:o", title: "Other" });
+    expect(renderSearchResults([
+      search("one", [first, again]),
+      search("two", [later, other]),
+    ], ISSUE)).toBe(searchBlock([
+      `Results for: one\n${entry(first)}`,
+      `Results for: two\n${entry(other)}`,
+    ]));
+  });
+
+  it("shows no query line for a search with no kept row", () => {
+    const kept = row({ iri: "kg:k", title: "Kept" });
+    const huge = row({ iri: "kg:huge", title: "Huge", snippet: "x".repeat(21_000) });
+    const result = renderSearchResults([
+      search("one", [kept]),
+      search("dups", [kept, row({ iri: "kg:i:1", title: "AII-2241: Own" })]),
+      search("oversized", [huge]),
+    ], ISSUE)!;
+    expect(result).toBe(searchBlock([`Results for: one\n${entry(kept)}`]));
+    expect(result).not.toContain("Results for: dups");
+    expect(result).not.toContain("Results for: oversized");
+  });
+
+  it("counts the query line and the separator in the limit, and accepts exactly 20,000", () => {
+    const first = row({ iri: "kg:f", title: "First", snippet: "a".repeat(5_000) });
+    const firstLength = `Results for: one\n${entry(first)}`.length;
+    const make = (snippetLength: number) => row({ iri: "kg:s", title: "S", snippet: "c".repeat(snippetLength) });
+    const overhead = `\n\nResults for: two\n${entry(make(0))}`.length;
+    const exact = 20_000 - firstLength - overhead;
+    const fits = renderSearchResults([search("one", [first]), search("two", [make(exact)])], ISSUE)!;
+    expect(bodyOf(fits).length).toBe(20_000);
+    expect(fits).toContain("Results for: two");
+    const over = renderSearchResults([search("one", [first]), search("two", [make(exact + 1)])], ISSUE)!;
+    expect(over).not.toContain("Results for: two");
+  });
+
   it.each([
     [[]],
     [[search("empty", [])]],
