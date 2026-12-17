@@ -381,7 +381,7 @@ export interface LaunchPlanningSessionArgs {
   runnerMode: string;
   resolvedPlanningBranch: string;
   planningFieldValue: string | null;
-  /** The opt-in Restate serve payload (AII-2476). No caller sets it yet; GitHub Actions planning never does. */
+  /** The opt-in Restate serve payload (AII-2476). Planning on Fly Machines and local Docker sets it (AII-2479); planning on GitHub Actions does not. */
   serve?: LocalRunnerServeInput;
   /** A reservation the caller already holds. Absent: `dispatchSession` acquires a Legacy
    * one and releases it on a proven non-launch, and a launch error is rethrown. Present:

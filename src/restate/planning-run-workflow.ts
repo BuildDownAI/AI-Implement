@@ -11,7 +11,8 @@
  * Two paths share the `dispatch` step. GitHub Actions keeps the status reads and the `report`
  * callback. Fly Machines and local Docker (`serve: true` in the journaled `dispatch` result,
  * AII-2479) register the runner's deployment, call `Runner_<dispatchId>.run` through Restate and take
- * the plan from the call's result; every end there closes the row, parks the issue and releases.
+ * the plan from the call's result; every end there closes the row and releases, and an end with
+ * no plan also parks the issue.
  * A `dispatch` result without `serve` replays on the first path, so a run in flight at a deploy
  * keeps its command sequence.
  */
@@ -535,7 +536,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           ...deps.runnerRegistration(input, jobId),
           expectedServiceName: `Runner_${dispatchId}`,
           bootstrapDeadlineAt: Math.min(bootstrapDeadlineAt, totalDeadlineAt),
-          sleepMs: tickMs,
+          sleepMs: confirmTickMs,
           // Own the deployment before the journaled record step: a cancel inside it must still leave
           // the escape path the deployment to remove.
           onAccepted: (acceptedDeploymentId) => { deploymentId = acceptedDeploymentId; },
