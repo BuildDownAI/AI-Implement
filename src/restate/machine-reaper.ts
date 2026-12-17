@@ -1,9 +1,10 @@
 /**
  * `MachineReaper` — a Virtual Object, one key (`fly`), that destroys the session machines no run still owns (AII-2029).
- * The poll loop is the tick (`sweepMachines`): each cycle sends one `sweep`, and a sweep sent before the last one
- * ended returns at once. The exclusive handler lists the sessions app's machines, reads each one's facts and carries out
- * what `decideReaperAction` decides, every read and side effect a journaled step, so a retry decides from the facts the
- * first attempt read and skips each record and destroy already journaled.
+ * The poll loop is the tick (`sweepMachines`): each cycle sends one `sweep`,
+ * and a sweep sent before the last one ended returns at once.
+ * The exclusive handler lists the sessions app's machines, reads each one's facts,
+ * and carries out what `decideReaperAction` decides, every read and side effect a journaled step,
+ * so a retry decides from the facts the first attempt read and skips each record and destroy already journaled.
  */
 import * as restate from "@restatedev/restate-sdk";
 import type { ObjectContext } from "@restatedev/restate-sdk";
@@ -118,8 +119,9 @@ export function createMachineReaper(deps: MachineReaperDeps) {
 export type MachineReaperDefinition = ReturnType<typeof createMachineReaper>;
 
 /**
- * The object `main()` binds. Each function reads the config when it runs: the sessions app comes from the
- * runner-backend cache, which fills only after the object is bound and changes when an operator saves another app.
+ * The object `main()` binds. Each function reads the config when it runs:
+ * the sessions app comes from the runner-backend cache,
+ * which fills only after the object is bound and changes when an operator saves another app.
  * A destroy goes to the app its sweep listed, so one app's machine ids never reach another.
  */
 export function machineReaperFor(currentConfig: () => ReaperConfig): MachineReaperDefinition {
@@ -146,9 +148,9 @@ export interface SweepMachinesDeps {
 const SEND_TIMEOUT_MS = 10_000;
 
 /**
- * Sends one `MachineReaper.sweep` carrying when it was sent (one-way: the poll does not wait for the sweep). Makes no
- * call without a Fly sessions app, or while Restate cannot start work (`restateCanStartWork`: not serving, or a deploy
- * hold). Never throws; a failed call logs one warning.
+ * Sends one `MachineReaper.sweep` carrying when it was sent (one-way: the poll does not wait for the sweep).
+ * Makes no call without a Fly sessions app, or while Restate cannot start work (`restateCanStartWork`: not serving, or a deploy hold).
+ * Never throws; a failed call logs one warning.
  */
 export async function sweepMachines(config: ReaperConfig, deps: SweepMachinesDeps = {}): Promise<void> {
   try {

@@ -30,8 +30,8 @@ vi.mock("../notify.js", () => ({
   notifyReaperBurst: vi.fn(() => Promise.resolve()),
 }));
 
-// Default: no admission row for any dispatch id, so no job is Restate-owned and no tag holds
-// its machine. Tests that need a reservation set one per case.
+// Default: no admission row for any dispatch id, so no job is Restate-owned and no tag holds its machine.
+// Tests that need a reservation set one per case.
 vi.mock("../dispatch-admission.js", () => ({
   read: vi.fn(() => null),
 }));
@@ -332,8 +332,8 @@ describe("finished Restate resource cleanup", () => {
 });
 
 // Execute the production boot function with its dependencies supplied explicitly,
-// without starting the orchestrator's HTTP server or poll loop. It is handed the
-// mocked listMachines, so a Fly pass back in boot would reach the mock.
+// without starting the orchestrator's HTTP server or poll loop.
+// It is handed the mocked listMachines, so a Fly pass back in boot would reach the mock.
 async function runBoot(config: ReaperConfig, local = false) {
   const { readFileSync } = await import("node:fs");
   const ts = await import("typescript");

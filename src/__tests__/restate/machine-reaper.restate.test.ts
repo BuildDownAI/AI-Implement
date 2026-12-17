@@ -1,7 +1,7 @@
-// Real Restate coverage for the MachineReaper object (AII-2029): the production object, `machineReaperFor`, swept through
-// the ingress with Fly, the job log, the reaper record, the webhook and the admission table mocked as `reaper.test.ts`
-// mocks them. The harness replays the journal after every step, so each test also shows the sweep deciding the same
-// way from the facts it journaled.
+// Real Restate coverage for the MachineReaper object (AII-2029): the production object, `machineReaperFor`, swept through the ingress,
+// with Fly, the job log, the reaper record, the webhook and the admission table mocked as `reaper.test.ts` mocks them.
+// The harness replays the journal after every step,
+// so each test also shows the sweep deciding the same way from the facts it journaled.
 //
 // Run with `npm run test:restate`; excluded from `npm test`.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,8 +39,8 @@ vi.mock("../../notify.js", () => ({
   notifyReaperBurst: vi.fn(() => Promise.resolve()),
 }));
 
-// Default: no admission row for any dispatch id, so no job is Restate-owned and no tag holds
-// its machine. Tests that need a reservation set one per case.
+// Default: no admission row for any dispatch id, so no job is Restate-owned and no tag holds its machine.
+// Tests that need a reservation set one per case.
 vi.mock("../../dispatch-admission.js", () => ({
   read: vi.fn(() => null),
 }));
@@ -129,8 +129,9 @@ function makeMachine(id: string, overrides: Record<string, unknown> = {}) {
 }
 
 /**
- * The config the bound object reads, with no sessions app at binding, as in `main()`, which binds the object before the
- * runner-backend cache first fills. Each test sets it with `useConfig` before it sweeps.
+ * The config the bound object reads, with no sessions app at binding,
+ * as in `main()`, which binds the object before the runner-backend cache first fills.
+ * Each test sets it with `useConfig` before it sweeps.
  */
 let config = makeConfig(false, { flySessionsApp: null });
 
@@ -1018,8 +1019,8 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     expect(fake.list).toHaveBeenCalledTimes(1);
   });
 
-  // On the server's own timeouts: the strict variant replays after every step, so these counts would include re-runs
-  // (plain code such as `sweepEnded` runs on each replay, and a step runs again when its attempt ends before it is journaled).
+  // On the server's own timeouts: the strict variant replays after every step, so these counts would include re-runs.
+  // Plain code such as `sweepEnded` runs on each replay, and a step runs again when its attempt ends before it is journaled.
   it("returns at once for a sweep sent before the last one ended, and runs the next one sent after", async () => {
     const listing = gate("the first sweep's list");
     fake.list.mockImplementationOnce(async () => {

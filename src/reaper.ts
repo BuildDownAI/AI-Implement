@@ -121,8 +121,8 @@ export function getLastSweepAt(): number | null {
 }
 
 /**
- * Destroys a single Fly machine, after logging its `[reaper]` line. In dry-run
- * mode it stops after the line, so no machines are actually affected.
+ * Destroys a single Fly machine, after logging its `[reaper]` line.
+ * In dry-run mode it stops after the line, so no machines are actually affected.
  *
  * Returns whether the machine's death is confirmed — the API call succeeded, or it
  * 404'd (already gone) — versus a swallowed non-404 error, which leaves the machine's
@@ -167,8 +167,8 @@ export function isDurableRunnerMachine(machine: { config?: { metadata?: Record<s
 }
 
 /**
- * Reads a durable-runner machine's `durable_until` stamp (epoch seconds) against `now`. Absent keeps the machine; a
- * present value that is not a finite number is a corrupt stamp, treated as past so it cannot keep a machine for ever,
+ * Reads a durable-runner machine's `durable_until` stamp (epoch seconds) against `now`. Absent keeps the machine.
+ * A present value that is not a finite number is a corrupt stamp, treated as past so it cannot keep a machine for ever,
  * and returned for the destroy step to warn about.
  */
 function durableExpiry(raw: string | undefined, now: number): { expired: boolean; corruptStamp?: string } {
@@ -236,8 +236,8 @@ export function decideReaperAction(machine: ReaperMachine, facts: ReaperFacts): 
   const keep: ReaperDecision = { action: "keep" };
   if (machine.state === "destroyed") return keep;
 
-  // With our app name known, only machines stamped with it are ours: an untagged machine and another orchestrator's
-  // (a local dev orchestrator sharing the sessions app) are both skipped.
+  // With our app name known, only machines stamped with it are ours:
+  // an untagged machine and another orchestrator's (a local dev orchestrator sharing the sessions app) are both skipped.
   const metadata = machine.config.metadata;
   if (facts.ownerApp && metadata?.orchestrator_app !== facts.ownerApp) return keep;
 
@@ -255,15 +255,16 @@ export function decideReaperAction(machine: ReaperMachine, facts: ReaperFacts): 
   const { job } = facts;
   if (!job) return launchStillHolds(machine, facts.dispatchAdmission, ageSeconds) ? keep : destroy("orphan", null);
 
-  // A job's machine is its workflow's to stop (AII-791): the reaper removes only one that a finished run left behind
-  // after releasing its admission.
+  // A job's machine is its workflow's to stop (AII-791):
+  // the reaper removes only one that a finished run left behind after releasing its admission.
   return job.executionMode === "fly-machines" && isReapableRestateJob(job, facts.jobAdmission) ? destroy("stale-terminal-job", job) : keep;
 }
 
 /**
  * Whether a launch may still own a machine no job row names: a launch creates its machine before it writes the row.
- * A machine tagged with its dispatch id is held while that dispatch's admission is unreleased, since a launch reserves
- * it before the create; an untagged one, launched before every launch was tagged, only for ORPHAN_MIN_AGE_SECONDS.
+ * A machine tagged with its dispatch id is held while that dispatch's admission is unreleased,
+ * since a launch reserves it before the create.
+ * An untagged one, launched before every launch was tagged, is held only for ORPHAN_MIN_AGE_SECONDS.
  */
 function launchStillHolds(machine: ReaperMachine, admission: DispatchAdmissionRecord | null, ageSeconds: number): boolean {
   if (machine.config.metadata?.[DURABLE_RUNNER_DISPATCH_ID_KEY] === undefined) return ageSeconds <= ORPHAN_MIN_AGE_SECONDS;
@@ -284,8 +285,8 @@ export async function listReaperMachines(config: ReaperConfig): Promise<ReaperLi
 }
 
 /**
- * Reads what the rules need about one machine, just before its decision: nothing guards a job row's status against a
- * write, so a run can finish between one machine's read and the next.
+ * Reads what the rules need about one machine, just before its decision:
+ * nothing guards a job row's status against a write, so a run can finish between one machine's read and the next.
  */
 export function readReaperFacts(config: ReaperConfig, machine: ReaperMachine): ReaperFacts {
   const job = getJobByMachineId(machine.id);

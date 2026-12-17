@@ -595,8 +595,9 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
   }
   // Outside the KG guard: every orchestrator has a data volume. Outside the cycle deadline too.
   await checkDiskSpace({ onStuck: () => restateExit.onUnexpectedExit({ code: null, signal: null }) });
-  // Sweep for orphaned and leftover Fly machines. Outside the cycle deadline too, so a tracker or monitor read that
-  // stalls never holds it back; it never throws and bounds its own send.
+  // Sweep for orphaned and leftover Fly machines.
+  // Outside the cycle deadline too, so a tracker or monitor read that stalls never holds it back.
+  // It never throws and bounds its own send.
   await sweepMachines(reaperConfig(config));
   // Outside the cycle deadline too: neither throws, and each bounds its own reads.
   void hydrateSetupChecks();
@@ -1069,10 +1070,10 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     await reconcileRestateLocalContainers(reaperConfig(config), inFlightMachineIds);
   }
 
-  // Reconciliation for admission reservations whose launch response or process was lost
-  // (AII-783 review): a committed reservation with no confirmed release eventually frees
-  // its slot here. Each candidate is checked against its actual backend state before
-  // release — age alone is not proof of termination (PR #681 review).
+  // Reconciliation for admission reservations whose launch response or process was lost (AII-783 review):
+  // a committed reservation with no confirmed release eventually frees its slot here.
+  // Each candidate is checked against its actual backend state before release,
+  // since age alone is not proof of termination (PR #681 review).
   for (const released of await sweepStaleAdmissions((candidate) => confirmAdmissionTerminated(config, candidate))) {
     console.log(
       `[admission] released stale reservation dispatch=${released.dispatchId} mapping=${released.mappingKey} age_ms=${released.ageMs}`,
@@ -3402,8 +3403,8 @@ function reaperConfig(config: AppConfig) {
 }
 
 /**
- * At boot, removes the local containers that finished Restate runs left behind. Fly machines wait for the first poll's
- * `sweepMachines`, which boot runs right after.
+ * At boot, removes the local containers that finished Restate runs left behind.
+ * Fly machines wait for the first poll's `sweepMachines`, which boot runs right after.
  */
 async function startupReconciliation(config: AppConfig): Promise<void> {
   if (getRunnerMode().mode === "local") {
