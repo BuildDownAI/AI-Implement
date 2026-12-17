@@ -3671,6 +3671,26 @@ describe("unpark_issue (AII-2018)", () => {
     expect(rows()).toEqual(before);
   });
 
+  it("unparks an issue parked before its first dispatch through the breaker row's identifier", async () => {
+    db.prepare("DELETE FROM dispatch_log").run();
+    breaker.parkIssue("parked-id", "implementation", "tracker_setup_refused", { project: "owner/repo", identifier: "MED-125" });
+    expect(breaker.isParked("parked-id", "implementation")).toBe(true);
+    const result = await call({ identifier: "med-125" });
+    expect(result.isError).toBeUndefined();
+    expect(parse(result)).toEqual({ identifier: "med-125", issueId: "parked-id", unparked: true });
+    expect(breaker.isParked("parked-id", "implementation")).toBe(false);
+  });
+
+  it("returns the exact unknown-identifier error when neither a dispatch nor a parked breaker row matches", async () => {
+    db.prepare("DELETE FROM dispatch_log").run();
+    breaker.parkIssue("parked-id", "implementation", "tracker_setup_refused", { project: "owner/repo", identifier: "MED-125" });
+    const before = rows();
+    const result = await call({ identifier: "MED-999" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("no dispatch record for MED-999");
+    expect(rows()).toEqual(before);
+  });
+
   it("leaves nonparked rows and missing breaker rows unchanged", async () => {
     expect(parse(await call({ identifier: "CON-146" })).unparked).toBe(false);
     expect(rows()).toEqual([]);
