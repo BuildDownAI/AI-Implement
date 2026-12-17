@@ -745,7 +745,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   const S_API = "sk-synthetic-planning-key-000000";
   let ws: string;
   let authRoot: string;
-  const posted: Array<{ outcome: string; failureReason?: string }> = [];
+  const posted: Array<{ outcome: string; failureReason?: string; comments?: Array<{ body: string }> }> = [];
   const urls: string[] = [];
   /** The orchestrator's result route, at the envelope's callback URL and at the legacy RUNNER_CALLBACK_URL. */
   let orchestrator: FakeFetch;
@@ -758,14 +758,14 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   const okResult: LLMResult = { stdout: "done", exitCode: 0, tokensUsed: 1 };
 
   /** Managed dispatch environment: trusted envelope (snapshot + protected grant) and the launcher's bootstrap context. */
-  function configure(agent: "claude" | "codex", opts: { grant?: boolean; snapshot?: boolean; referenceRepos?: ReferenceRepo[] } = {}) {
+  function configure(agent: "claude" | "codex", opts: { grant?: boolean; snapshot?: boolean; referenceRepos?: ReferenceRepo[]; pastLessons?: string } = {}) {
     const snapshot = snapshotFor(agent);
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeTrustedRunConfig({
       v: 1,
       issue: { id: "i1", identifier: "ENG-9", title: "T", description: "D" },
       runnerPhase: "planning",
       runnerCallbackUrl: "http://cb.test/cb",
-      planningContext: { parent: "PARENT-CTX", siblings: "SIB-CTX", dependencies: "DEP-CTX" },
+      planningContext: { parent: "PARENT-CTX", siblings: "SIB-CTX", dependencies: "DEP-CTX", ...(opts.pastLessons ? { pastLessons: opts.pastLessons } : {}) },
       ...(opts.referenceRepos ? { referenceRepos: opts.referenceRepos } : {}),
       ...(opts.snapshot === false ? {} : { agentConfig: snapshot }),
       ...(opts.grant === false ? {} : { credentials: { version: 1, modelAuthGrant: makeGrant(snapshot) } }),
@@ -809,12 +809,16 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     vi.useRealTimers();
   });
 
-  type FakeSpawnOpts = { exitCode?: number; plan?: boolean; throwOnSpawn?: boolean };
+  /** `script[n]` overrides the n-th spawn: its result text, exit code, and whether it writes the plan or a stray file. */
+  type FakeSpawnStep = { result?: string; exitCode?: number; plan?: boolean; stray?: boolean };
+  type FakeSpawnOpts = { exitCode?: number; plan?: boolean; throwOnSpawn?: boolean; script?: FakeSpawnStep[]; onSpawn?: () => void };
   const fakeSpawn = (opts: FakeSpawnOpts = {}) => {
     const argv: string[][] = [];
     const prompts: string[] = [];
     const impl = ((_cmd: string, args: readonly string[]) => {
       argv.push([...args]);
+      opts.onSpawn?.();
+      const step = opts.script?.[argv.length - 1];
       if (opts.throwOnSpawn) throw Object.assign(new Error("spawn boom"), { code: "ENOENT" });
       const proc = new EventEmitter() as EventEmitter & Record<string, unknown>;
       const stream = () => Object.assign(new EventEmitter(), { destroy: () => {}, end: () => {} });
@@ -825,10 +829,14 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       proc.pid = 0;
       proc.kill = () => true;
       setImmediate(() => {
-        if (opts.plan) writePlan();
-        const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok", num_turns: 1 }) + "\n";
+        if (step?.plan ?? opts.plan) writePlan();
+        if (step?.stray) {
+          mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
+          writeFileSync(join(ws, "ai-output", "comments", "99-x.md"), "STRAY");
+        }
+        const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: step?.result ?? "ok", num_turns: 1 }) + "\n";
         (proc.stdout as EventEmitter).emit("data", Buffer.from(line));
-        proc.emit("close", opts.exitCode ?? 0, null);
+        proc.emit("close", step?.exitCode ?? opts.exitCode ?? 0, null);
       });
       return proc;
     }) as unknown as typeof spawn;
@@ -945,6 +953,171 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch });
     expect(r.exitCode).toBe(1);
     expect(posted[0]).toMatchObject({ outcome: "failure", referenceRepoResults: [missed] });
+  });
+
+  // ---- AII-2491: the pre-plan study ----
+
+  describe("pre-plan study", () => {
+    const LESSONS = "<past_lessons>ENVELOPE-LESSON</past_lessons>";
+    const hit = { iri: "kg:1", type: "Learning", title: "Lesson one", snippet: "Snippet" };
+    const callTool = vi.fn(async () => ({ content: [], structuredContent: { results: [hit], degraded: false } }));
+    const tail = (prompt: string) => prompt.slice(prompt.indexOf(PLANNING_KG_QUERIES_RULE) + PLANNING_KG_QUERIES_RULE.length);
+    /** A codex run whose n-th invoke answers with `replies[n]`; the last invoke (the plan) writes the plan. */
+    const scriptedCodex = (replies: Array<LLMResult | Error>) => {
+      const calls: InvokeParams[] = [];
+      const createCodex = () => ({
+        invoke: async (p: InvokeParams) => {
+          calls.push(p);
+          const reply = replies[calls.length - 1] ?? okResult;
+          if (p.callKind === "plan") writePlan();
+          if (reply instanceof Error) throw reply;
+          return reply;
+        },
+      });
+      return { calls, createCodex };
+    };
+    const codexOk = (stdout: string): LLMResult => ({ stdout, exitCode: 0, tokensUsed: 1 });
+    const claudeRun = (script: FakeSpawnStep[], extra: Partial<Parameters<typeof runPlanning>[0]> = {}) => {
+      const spawned = fakeSpawn({ script });
+      return {
+        ...spawned,
+        run: () => runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: spawned.impl, fetchImpl: orchestrator.fetch, callTool, configured: { modelAuthClient: fakeClient() }, ...extra }),
+      };
+    };
+    let warn: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+      callTool.mockClear();
+      warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "log").mockImplementation(() => {});
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it("ends the Claude planner prompt with the study list once, and no past lessons block and no SEARCH: line", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run, prompts, argv } = claudeRun([{ result: "STUDY-LIST-A\nSEARCH: alpha beta" }, { result: "STUDY-LIST-B" }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(argv).toHaveLength(3);
+      expect(callTool).toHaveBeenCalledWith("kg_hybrid_search", { query: "alpha beta", limit: 30 });
+      expect(prompts[1]).toContain("STUDY-LIST-A");
+      const planner = prompts[2];
+      expect(planner.match(/<study>/g)).toHaveLength(1);
+      expect(planner).toContain("STUDY-LIST-B");
+      expect(planner).not.toContain("STUDY-LIST-A");
+      expect(planner).not.toContain("SEARCH:");
+      expect(planner).not.toContain("<past_lessons>");
+      expect(planner.trimEnd().endsWith("In your plan, name each past result that you used.")).toBe(true);
+      expect(posted[0].outcome).toBe("success");
+    });
+
+    it("gives the Codex planner the same text as the Claude one, with the study fields on every call", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const claude = claudeRun([{ result: "STUDY-LIST" }, { plan: true }]);
+      await claude.run();
+      vi.unstubAllEnvs();
+      setEnv();
+      vi.stubEnv("RUN_TOKEN", "tok");
+      configure("codex", { pastLessons: LESSONS });
+      const codex = scriptedCodex([codexOk("STUDY-LIST")]);
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, callTool, fetchImpl: orchestrator.fetch, configured: { createCodex: codex.createCodex, modelAuthClient: fakeClient() } });
+      expect(r.exitCode).toBe(0);
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan"]);
+      expect(codex.calls[0]).toMatchObject({ agentStage: "planning", stage: "plan", model: "gpt-plan", invocationTimeoutMs: 4321 });
+      expect(Object.keys(codex.calls[0]).filter((k) => /session|resume/i.test(k))).toEqual([]);
+      expect(codex.calls[1].prompt).toContain("<study>\nSTUDY-LIST\n</study>");
+      expect(codex.calls[1].prompt).not.toContain("<past_lessons>");
+      expect(tail(codex.calls[1].prompt)).toBe(tail(claude.prompts[1]));
+    });
+
+    it.each([
+      ["exits non-zero", { script: [{ exitCode: 1 }, { plan: true }] }],
+      ["gives an empty list", { script: [{ result: "SEARCH: a" }, { result: "" }, { plan: true }] }],
+    ])("keeps today's prompt with the past lessons block and one warning when the first study call %s", async (_label, { script }) => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run, prompts } = claudeRun(script as FakeSpawnStep[]);
+      expect((await run()).exitCode).toBe(0);
+      const planner = prompts[prompts.length - 1];
+      expect(planner.endsWith(`\n\n${LESSONS}`)).toBe(true);
+      expect(planner).not.toContain("<study>");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(posted[0].outcome).toBe("success");
+    });
+
+    it.each([
+      ["throws", new Error("study boom")],
+      ["times out", { stdout: "", exitCode: 143, tokensUsed: 0, signal: "SIGTERM", failure: { code: "INVOCATION_TIMEOUT" } } as unknown as LLMResult],
+    ])("keeps today's prompt with the past lessons block, one warning and a posted success when the first study invocation %s", async (_label, reply) => {
+      configure("codex", { pastLessons: LESSONS });
+      const codex = scriptedCodex([reply]);
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, callTool, fetchImpl: orchestrator.fetch, configured: { createCodex: codex.createCodex, modelAuthClient: fakeClient() } });
+      expect(r.exitCode).toBe(0);
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan"]);
+      expect(codex.calls[1].prompt.endsWith(`\n\n${LESSONS}`)).toBe(true);
+      expect(codex.calls[1].prompt).not.toContain("<study>");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(posted[0].outcome).toBe("success");
+    });
+
+    it("keeps the earlier list when a later study call fails", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run, prompts } = claudeRun([{ result: "EARLY-LIST\nSEARCH: a" }, { exitCode: 1 }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(prompts[2]).toContain("<study>\nEARLY-LIST\n</study>");
+      expect(prompts[2]).not.toContain("<past_lessons>");
+    });
+
+    it("leaves a file that a study call wrote out of the posted plan", async () => {
+      configure("claude");
+      const { run } = claudeRun([{ result: "LIST", stray: true }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(JSON.stringify(posted)).not.toContain("STRAY");
+      expect(existsSync(join(ws, "ai-output", "comments", "99-x.md"))).toBe(false);
+    });
+
+    it("runs no study without callTool, and the prompt is today's, with the lessons block", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const spawned = fakeSpawn({ plan: true });
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: spawned.impl, fetchImpl: orchestrator.fetch, configured: { modelAuthClient: fakeClient() } });
+      expect(r.exitCode).toBe(0);
+      expect(spawned.prompts).toHaveLength(1);
+      expect(spawned.prompts[0].endsWith(`\n\n${LESSONS}`)).toBe(true);
+      expect(spawned.prompts[0]).not.toContain("<study>");
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    it("runPlanningLocally invokes once with the plan kind", async () => {
+      const codex = scriptedCodex([okResult]);
+      const r = await runPlanningLocally({
+        workspaceDir: ws, issueIdentifier: "L-1", issueTitle: "T", issueDescription: "D",
+        agentConfig: snapshotFor("codex"), executor: legacy,
+        configured: { localCredentialPort: { load: vi.fn(async ({ profileId, authMode }: { profileId: string; authMode: string }) => ({ kind: "api-key" as const, apiKey: S_API, profileId, authMode })) } as never, modelAuthClient: fakeClient(), createCodex: codex.createCodex },
+      });
+      expect(r.diagnostics).toBe("");
+      expect(r.exitCode).toBe(0);
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan"]);
+    });
+
+    it("with the real hosted client: one checkout, the study and planning agent calls, then one finish, the guard on every spawn", async () => {
+      configure("claude");
+      const order: string[] = [];
+      fakeFetch({
+        [`POST /model-auth${MODEL_AUTH_ROUTES.checkout}`]: () => {
+          order.push("checkout");
+          return { json: { version: 1, ok: true, profileId: "p-plan", authMode: "anthropic-api-key", secret: { kind: "api-key", apiKey: S_API } } };
+        },
+        [`POST /model-auth${MODEL_AUTH_ROUTES.finish}`]: () => {
+          order.push("finish");
+          return { json: { version: 1, ok: true, acknowledged: true } };
+        },
+      }).install();
+      const { impl, argv } = fakeSpawn({ script: [{ result: "LIST\nSEARCH: a" }, { result: "LIST 2" }, { plan: true }], onSpawn: () => void order.push("agent") });
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch, callTool });
+      expect(r.exitCode).toBe(0);
+      expect(order).toEqual(["checkout", "agent", "agent", "agent", "finish"]);
+      for (const args of argv) {
+        expect(args[args.indexOf("--tools") + 1]).toBe("Read,Glob,Grep,Write");
+        expect(args.indexOf("--settings")).toBeLessThan(args.lastIndexOf("-p"));
+      }
+    });
   });
 
   // ---- AII-1427: the trusted launch context arrives from the real GHA bootstrap, never from the test ----

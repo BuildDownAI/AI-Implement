@@ -14,6 +14,7 @@ import { cloneReferenceRepos } from "./pipeline/steps/reference-repos.js";
 import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResult } from "./reference-repos.js";
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
+import { buildStudyBlock, runPlanningStudy, type PlanningStudyIssue } from "./planning-study.js";
 
 export type PlanningExecutorResult = { status: number | null; stdout: string; stderr: string };
 export type PlanningExecutor = (
@@ -144,7 +145,7 @@ export interface RunPlanningOptions {
   configured?: ConfiguredRunOptions;
   /** Serve-mode terminal delivery (AII-2476); absent callers keep the HTTP callback. */
   resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
-  /** Serve-mode tool request. Nothing reads it yet. */
+  /** Serve-mode tool request. A configured run uses it for the pre-plan study (AII-2491); without it no study runs. */
   callTool?: RunnerCallTool;
 }
 
@@ -215,6 +216,10 @@ const INVALID_SNAPSHOT_REASON = "Configured planning failed (invalid_snapshot)";
 interface ConfiguredPlanningInput {
   workspaceDir: string;
   prompt: string;
+  /** The past lessons block of the envelope: appended to the prompt unless a study list takes its place. */
+  pastLessons?: string;
+  /** Present only when the runner service gave `runPlanning` a `callTool`; absent means no study. */
+  study?: { callTool: RunnerCallTool; issue: PlanningStudyIssue; referenceSection?: string };
   configured: ConfiguredRun;
   skills?: PlanningSkillInput;
   spawnImpl?: typeof spawn;
@@ -227,12 +232,13 @@ type ConfiguredPlanningOutcome =
   | { ok: false; reason: string; attribution?: InvocationAttributionV1 };
 
 /**
- * Configured (opted-in) planning: one invocation through the shared selected stage executor with the frozen planning
- * selection. Model and timeout come from the snapshot; legacy model sources are not consulted. Never falls back to
+ * Configured (opted-in) planning: with a `study`, up to three study calls first, then one planning invocation, all
+ * through the one shared selected stage executor with the frozen planning selection. Model and timeout come from the snapshot; legacy model sources are not consulted. Never falls back to
  * the legacy executor, and never retries on another account. Success requires a readable Markdown plan.
  */
 async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise<ConfiguredPlanningOutcome> {
-  const { workspaceDir, prompt, configured, skills } = input;
+  const { workspaceDir, configured, skills } = input;
+  let prompt = input.pastLessons ? `${input.prompt}\n\n${input.pastLessons}` : input.prompt;
   const selection = configured.snapshot.stages.planning;
   let completed = false;
 
@@ -261,15 +267,25 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         legacy: new ClaudeCliExecutor(workspaceDir, "summary", false, guardedSpawn),
         logLevel: "summary",
       });
-      result = await executor.invoke({
-        prompt,
+      const callFields = {
         model: selection.model,
         invocationTimeoutMs: selection.invocationTimeoutMs,
-        agentStage: "planning",
+        agentStage: "planning" as const,
         stage: "plan",
-        callKind: "plan",
         ...(selection.agent === "claude" ? { maxTurns: configured.turnLimit("planning") ?? 50 } : {}),
-      });
+      };
+      if (input.study) {
+        const study = await runPlanningStudy({
+          executor,
+          invokeBase: { ...callFields, callKind: "plan-study" },
+          callTool: input.study.callTool,
+          issue: input.study.issue,
+          referenceSection: input.study.referenceSection,
+          workspaceDir,
+        });
+        if (study.list) prompt = `${input.prompt}\n\n${buildStudyBlock(study.list)}`;
+      }
+      result = await executor.invoke({ prompt, ...callFields, callKind: "plan" });
     } catch (err) {
       const attribution = (err as { attribution?: InvocationAttributionV1 } | null)?.attribution;
       return { ok: false, reason: describeConfiguredFailure(err), ...(attribution ? { attribution } : {}) };
@@ -565,11 +581,36 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   prompt = withPlanningReadingRule(prompt);
   const skills = installPlanningSkills(skillsRepo, agentConfig);
   ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));
-  if (typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()) {
-    prompt += `\n\n${envelopePlanningContext.pastLessons}`;
-  }
+  const pastLessons = typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()
+    ? envelopePlanningContext.pastLessons
+    : undefined;
   if (configured) {
-    const outcome = await invokeConfiguredPlanning({ workspaceDir, prompt, configured, skills, spawnImpl: opts.spawnImpl, ownsLifecycle: true });
+    const referenceSection = referenceRepoResults.length > 0 ? buildReferenceReposSection(referenceRepoResults, "planning") : undefined;
+    const outcome = await invokeConfiguredPlanning({
+      workspaceDir,
+      prompt,
+      pastLessons,
+      ...(opts.callTool
+        ? {
+            study: {
+              callTool: opts.callTool,
+              issue: {
+                identifier: subs.ISSUE_IDENTIFIER,
+                title: subs.ISSUE_TITLE,
+                description: subs.ISSUE_DESCRIPTION,
+                parent: subs.PARENT,
+                siblings: subs.SIBLINGS,
+                dependencies: subs.DEPENDENCIES,
+              },
+              referenceSection,
+            },
+          }
+        : {}),
+      configured,
+      skills,
+      spawnImpl: opts.spawnImpl,
+      ownsLifecycle: true,
+    });
     if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution);
     await report({
       phase: "planning",
@@ -608,7 +649,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   const executor = opts.executor ?? defaultExecutor;
   let result: PlanningExecutorResult;
   try {
-    result = await executor(prompt, args, workspaceDir);
+    result = await executor(pastLessons ? `${prompt}\n\n${pastLessons}` : prompt, args, workspaceDir);
   } finally {
     policy.cleanup();
   }

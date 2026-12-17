@@ -178,6 +178,10 @@ import * as http2 from "node:http2";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import { createRunnerService } from "../../runner-service.js";
 import { runPlanning } from "../../run-planning.js";
+import { EXPECTED, fakeClient, makeGrant, makeSnapshot } from "../helpers/fixtures/configured-run.js";
+import { encodeTrustedRunConfig } from "../../run-config.js";
+import { recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
+import type { InvokeParams, LLMResult } from "../../pipeline/types.js";
 import { VARIANTS, journalEntries, journalEntryNames, journalText, journaledRunResult, callWorkflow, cancelInvocation, eventually, queryInvocations, gate, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate } from "./harness.js";
 
 const OWNER = "TestOrg";
@@ -276,6 +280,9 @@ type RunnerBehavior = "plan" | "model-failure" | "crash" | "invalid-result";
  * `createRunnerService` and the real `runPlanning`. Only the model call (`executor`) is fake. The run
  * holds at its gate until the test calls `finish`.
  */
+/** The `orchestratorTools` service of the strict-variant environment: every search of a served runner's study lands here. */
+const orchestratorToolsFake = createFakeOrchestratorTools();
+
 const simRunners = {
   uris: new Map<string, string>(),
   gates: new Map<string, Gate>(),
@@ -287,6 +294,8 @@ const simRunners = {
   behavior: "plan" as RunnerBehavior,
   /** The model calls the fake executor served. */
   modelCalls: [] as string[],
+  /** A configured run (a Codex planning snapshot, fake model calls) that studies the issue before it plans (AII-2491). */
+  study: undefined as undefined | { answers: string[]; calls: InvokeParams[] },
   async start(dispatchId: string, backendId: string): Promise<void> {
     const resultGate = gate(`runner ${dispatchId}`);
     this.gates.set(dispatchId, resultGate);
@@ -301,6 +310,53 @@ const simRunners = {
         if (behavior === "invalid-result") {
           await options.resultSink?.({ phase: "planning", outcome: "success", comments: "not a list" } as never);
           return { exitCode: 0 };
+        }
+        const study = simRunners.study;
+        if (study) {
+          const snapshot = makeSnapshot();
+          snapshot.stages.planning = { agent: "codex", provider: "openai", model: "gpt-plan", accountProfileId: "p-plan", invocationTimeoutMs: 1000 };
+          snapshot.profiles.planning = { id: "p-plan", identity: "a", revision: 1, agent: "codex", provider: "openai", authMode: "openai-api-key" };
+          const env: Record<string, string> = {
+            AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
+              v: 1,
+              issue: { id: "i-study", identifier: "PLT-STUDY", title: "Study me", description: "D" },
+              runnerPhase: "planning",
+              runnerCallbackUrl: "http://cb.test/cb",
+              agentConfig: snapshot,
+              credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 3_600_000 }) },
+            }),
+            AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID: EXPECTED.dispatchId,
+            AI_IMPLEMENT_MODEL_AUTH_PROJECT_KEY: EXPECTED.projectKey,
+            AI_IMPLEMENT_MODEL_AUTH_BACKEND: EXPECTED.backend,
+            AI_IMPLEMENT_MODEL_AUTH_URL: "https://orchestrator.invalid/model-auth",
+            AI_IMPLEMENT_MODEL_AUTH_ROOT: workspaceDir,
+          };
+          const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+          Object.assign(process.env, env);
+          try {
+            return await runPlanning({
+              ...options,
+              workspaceDir,
+              configured: {
+                modelAuthClient: fakeClient(),
+                createCodex: () => ({
+                  invoke: async (p: InvokeParams): Promise<LLMResult> => {
+                    study.calls.push(p);
+                    if (p.callKind === "plan") {
+                      mkdirSync(join(workspaceDir, "ai-output", "comments"), { recursive: true });
+                      writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
+                      return { stdout: "", exitCode: 0, tokensUsed: 1 };
+                    }
+                    return { stdout: study.answers[study.calls.length - 1] ?? "", exitCode: 0, tokensUsed: 1 };
+                  },
+                }),
+              },
+            });
+          } finally {
+            for (const [k, v] of Object.entries(before)) {
+              if (v === undefined) delete process.env[k]; else process.env[k] = v;
+            }
+          }
         }
         return runPlanning({
           ...options,
@@ -336,7 +392,7 @@ const simRunners = {
   },
   async reset(): Promise<void> {
     for (const close of this.closers.splice(0)) await close();
-    this.uris.clear(); this.gates.clear(); this.cancelled.clear(); this.modelCalls = [];
+    this.uris.clear(); this.gates.clear(); this.cancelled.clear(); this.modelCalls = []; this.study = undefined;
     this.hideUri = false; this.behavior = "plan";
   },
 };
@@ -490,7 +546,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       afterReserve: async () => { if (reserveGate) await reserveGate.wait(); },
     });
     sim.timing = SLOW;
-    environments = await startVariants([...compose().services, createFakeOrchestratorTools().service]);
+    environments = await startVariants([...compose().services, orchestratorToolsFake.service]);
     sim.timing = DEADLINE;
     deadlineEnvironments = await startVariants([...compose().services, createFakeOrchestratorTools().service]);
     sim.defaultAdmin = environments.get("strict")!.adminAPIBaseUrl();
@@ -1090,6 +1146,30 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     expect(JSON.stringify(deployments)).not.toContain(`Runner_${w.dispatchId}`);
     // The workflow reads no status and takes no callback.
     expect(gh.statusReads).toEqual([]);
+  }, 60_000);
+
+  // AII-2491: a served configured runner studies the issue before it plans. Each search the study asks for travels the
+  // run's tool call through Restate to `orchestratorTools`, and the plan that follows the study is posted.
+  it("a served runner's study searches through orchestratorTools and the plan that follows is posted", async () => {
+    orchestratorToolsFake.reset();
+    orchestratorToolsFake.setAnswer({
+      content: [{ type: "text", text: "rows" }],
+      structuredContent: { results: [{ ...recordedKgSearchRow, iri: "kg:study-1", title: "A past lesson" }] },
+    });
+    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [] };
+    const w = await dispatch(labels[0], "PLT-STUDY", "fly-machines");
+    await waitForStep(w.read, "wait");
+    simRunners.finish(w.dispatchId);
+    await untilReleased(w.dispatchId);
+    const queries = orchestratorToolsFake.calls.map((c) => c.args.query);
+    expect(queries).toContain("study mechanism");
+    expect(orchestratorToolsFake.calls.find((c) => c.args.query === "study mechanism")!.args).toMatchObject({ limit: 30 });
+    const { calls } = simRunners.study!;
+    expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan"]);
+    expect(calls[1].prompt).toContain("A past lesson");
+    expect(calls[2].prompt).toContain("<study>\nLIST TWO\n</study>");
+    expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+    expect(planningFailedCalls).toEqual([]);
   }, 60_000);
 
   describe("the switched dispatchPlanning (AII-1021)", () => {
