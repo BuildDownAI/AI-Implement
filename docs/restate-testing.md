@@ -313,6 +313,48 @@ check that `workflows/claude-plan.yml`'s `run-name` contains `PLANNING_RUN_TITLE
 
 **Adding the suite to a run kind's scenario file:** start the environments with `startVariants` in `beforeAll`, write the adapter over the run kind's workflow and its recording fakes, and call `registerOwnedRunContract(adapter, (label) => environments.get(label)!)` at the top level of the file. `owned-run-lifecycle.restate.test.ts` is the worked example, with a small fixture workflow. Each effect the adapter passes must be safe to run twice.
 
+## The served-runner contract suite (AII-2480)
+
+`src/__tests__/restate/served-runner-contract.ts` (not a `.test.ts` file, so vitest does not collect it) exports `registerServedRunnerContract(adapter, envFor, options)`. It is the contract for a run kind whose runner is itself a Restate service: the workflow registers the runner's deployment, calls `Runner_<dispatchId>.run`, waits, takes the result, stops it and removes it. `ImplementationRun` is the worked example; it passes all ten scenarios on Fly and on local Docker.
+
+**The runner is real.** For every scenario the contract starts an HTTP/2 endpoint in the test process with a service named `Runner_<key>`. The service has `RUNNER_SERVICE_RETRY_POLICY`, `explicitCancellation`, and one `run` handler that starts once per invocation id, waits on a journaled `gated-run` step the test releases, and returns the body `adapter.resultBody(ctx)` gives it. Closing that endpoint is how the "stops answering" scenario produces real engine retries.
+
+**Every scenario runs for Fly and for local Docker, on each `VARIANTS` entry.** The scenarios are:
+
+| # | Scenario | What it proves |
+| -- | -- | -- |
+| 1 | A normal end | one registration, one `run` call, zero status reads, one result intake, and the machine removed before the deployment; the long variant keeps the runner gated while the workflow's journaled sleep wake times span past its bootstrap threshold |
+| 2 | A Restate server restart during the call | the runner starts once and the result is intaked once across the restart |
+| 3 | The runner stops answering | the call ends after `RUNNER_SERVICE_RETRY_POLICY.maxAttempts`, and the stored model calls remain |
+| 4 | The runner exits before it registers | the launched run is finalized and nothing is stopped |
+| 5 | The registration is rejected | the caller releases as `launch_rejected` |
+| 6 | The runner never registers before the bootstrap deadline | `deadline_exceeded` |
+| 7 | A cancel during the call | the runner observes cancellation; the run cleans up and releases as `cancelled` |
+| 8 | The total deadline during the call | the runner is stopped and cancelled, then `deadline_exceeded` |
+| 9 | The intake fails on every attempt | both policies see three failed intake attempts; the adapter's `intakePolicy` then decides: `retain` keeps the reservation, saved result, machine and deployment (no finish/cleanup/release), while `release` closes the run through the finish effect before it releases |
+| 10 | No token in either journal | both journals contain the key (positive evidence) and none of `adapter.tokenSentinels` |
+
+**What an adapter supplies** (`ServedRunnerAdapter`):
+
+| Member | Meaning |
+| -- | -- |
+| `name` | the describe title |
+| `service` | the Restate workflow service the adapter starts |
+| `scenarios` | the scenario numbers that apply; all ten when absent |
+| `intakePolicy` | `retain` or `release`, checked by scenario 9 |
+| `resultBody(ctx)` | a result body the run kind's intake accepts |
+| `start(ctx)` | starts the workflow and returns a `ServedRunnerHandle` |
+| `calls(key)` | the recorded effects: `reserve`, `launch`, `register`, `record-deployment`, `mark-started`, `status`, `stop`, `cleanup:<runId>`, `record-result`, `accept-result`, `finish`, `outcome`, `release:<reason>`, `remove-deployment` |
+| `tokenSentinels` | values that must never appear in a journal |
+
+The handle carries the run id, the workflow's `done` and `attach`, its `status` read (`step` is the raw step name), the started-step gate and total deadline for scenario 8, the tick and threshold for scenario 1's wake-time proof, and the stored-model-call/stored-result probes scenarios 3 and 9 use. `start` receives the scenario name, the backend, the key, the environment, and the real runner URI, so its registration readers can return `null` (bootstrap timeout), report `ended` (exited), or answer `rejected` deliberately.
+
+**The production helper the suite pins.** `startServedRunner(ctx, options)` in `src/restate/owned-run-lifecycle.ts` owns the journaled sequence: registration with retry, `record-runner-deployment`, then the `Call`. It returns `{ deploymentId, call }` or the registration failure and leaves the meaning of each failure to the caller. Its `onAccepted` option receives the accepted deployment id before the record step starts, so the caller owns a deployment whose recording is interrupted or fails; its `recordDeployment` option runs inside the journaled step. The caller stores both values and only then journals its own `runner-started` step, so an interruption during that step still leaves the escape path the open call and the deployment it must remove. The backend readers are `servedRunnerReaders` in `src/backend-run.ts`. A served run kind calls the helper and registers this suite; it keeps neither a private copy of the block nor a private copy of these scenarios.
+
+**Options.** `registerServedRunnerContract` takes the same `pending` map as the owned-run contract: a scenario the run kind has not reached registers as skipped, naming the issue that adds it, so a new kind adopts the suite incrementally without claiming a pass. No `pending` entry is acceptable for a kind that has switched: `ImplementationRun` has none.
+
+**Timing.** Scenario 1's long variant compares the journaled `Sleep` wake-up times, not the test's wall clock. Scenario 8 is the sanctioned "hold the workflow at a gate, wait past the deadline, then release it" case from § Timing rules rule 4; the outcome, not the wait, is the proof. Every other scenario waits with `eventually` on an observable effect.
+
 ## Journal snapshots for pause points (AII-1558)
 
 A workflow that pauses for a long time (an `ImplementationRun` waits for its run for up to the job timeout) resumes on new code after a deploy and replays its journal. If a change adds, removes or reorders a journaled action (`ctx.run`, `ctx.set`, `ctx.sleep`, `ctx.date.now`, a promise) before a pause point, the replay does not match and the invocation retries for ever. A journal snapshot test fails CI on such a change. The control plane has the same check (CON-61).
@@ -326,7 +368,9 @@ A workflow that pauses for a long time (an `ImplementationRun` waits for its run
 
 **Regenerate** only on purpose: `UPDATE_JOURNAL_SNAPSHOTS=1 npm run test:restate -- implementation-run-journal`. The variable is in the ambient-env allowlist (`src/__tests__/setup/ambient-env.ts`). Commit the new files with the change that needed them, and say in the PR how paused invocations were drained.
 
-**Add one for another workflow** when it pauses across deploys for longer than a deploy takes (for example `PlanningRun`, which is built the same way): copy the example, name the snapshots `<prefix>.<point>.json` where the prefix is the workflow name, and capture each point where the workflow suspends. A workflow with one snapshot set for each backend adds a backend suffix to the prefix (for example, `implementation-run-fly`).
+**Add one for another workflow** when it pauses across deploys for longer than a deploy takes: copy the example, name the snapshots `<prefix>.<point>.json` where the prefix is the workflow name, and capture each point where the workflow suspends. A workflow with one snapshot set for each backend adds a backend suffix to the prefix (for example, `implementation-run-fly`).
+
+`PlanningRun` is the second worked example (`planning-run-journal.restate.test.ts`, AII-2480). Its `run` pauses at the same `wait` and `confirm` points, and its fixture exercises the present lesson-search path through `createFakeOrchestratorTools`, so the snapshot includes that `Call`. Its journal is identical for GitHub Actions and Fly Machines (only the `readStatus` dep changes), so one pair, `planning-run.wait.json` and `planning-run.confirm.json`, serves both backends; the test checks both and a backend-specific difference fails. Regenerate it with `UPDATE_JOURNAL_SNAPSHOTS=1 npm run test:restate -- planning-run-journal`.
 
 ## Testing a journal projection (two tiers)
 

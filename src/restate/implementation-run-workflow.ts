@@ -23,9 +23,9 @@ import type { DispatchAdmissionReleaseReason } from "../dispatch-admission.js";
 import { getJobByDispatchId } from "../log.js";
 import { upsertStepRecord } from "../step-log.js";
 import type { Step, InvocationRecordV1 } from "../pipeline/types.js";
-import { acceptOwnedRunReport, type OwnedRunReportResult, readBoundedOwnedRun, readOwnedRunStatus } from "./owned-run-lifecycle.js";
+import { acceptOwnedRunReport, startServedRunner, type OwnedRunReportResult, readBoundedOwnedRun, readOwnedRunStatus } from "./owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
-import { registerRunnerDeploymentWithRetry, type RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
+import type { RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
 import { removeDeployment } from "./endpoint.js";
 import { restateRetentionMs } from "./retention.js";
 
@@ -484,25 +484,27 @@ export function createImplementationRunWorkflow(deps: ImplementationRunDependenc
           if (jobId === null) await ctx.sleep(Math.min(tickMs, remaining));
         }
         if (!deps.runnerRegistration) throw new restate.TerminalError("runner registration requires readers");
-        const registered = await registerRunnerDeploymentWithRetry(ctx, {
+        const started = await startServedRunner(ctx, {
           ...deps.runnerRegistration(input, jobId),
           expectedServiceName: `Runner_${dispatchId}`,
           bootstrapDeadlineAt: Math.min(bootstrapDeadlineAt, totalDeadlineAt),
           sleepMs: tickMs,
+          recordDeployment: (registeredDeploymentId) => deps.recordRunnerDeployment?.(input, registeredDeploymentId),
+          // Own the deployment before the journaled record step: a cancel or failure inside it
+          // must still leave escape the deployment to remove.
+          onAccepted: (acceptedDeploymentId) => { deploymentId = acceptedDeploymentId; },
         });
-        if (!registered.ok) {
-          if (registered.reason === "exited") return await endedPath();
-          if (registered.reason === "bootstrap timeout") return await deadlinePath();
+        if (!started.ok) {
+          if (started.reason === "exited") return await endedPath();
+          if (started.reason === "bootstrap timeout") return await deadlinePath();
           pendingReason = "launch_rejected";
           await escape();
           return runEnded && rowFinalized ? await wrapUpAndRelease("launch_rejected") : retain();
         }
-        deploymentId = registered.deploymentId;
-        await ctx.run("record-runner-deployment", async () => { await deps.recordRunnerDeployment?.(input, registered.deploymentId); });
-        runnerCall = ctx.genericCall({
-          service: `Runner_${dispatchId}`, method: "run", parameter: { workflowKey: ctx.key },
-          inputSerde: restate.serde.json, outputSerde: restate.serde.json,
-        });
+        // Store both before the journaled `runner-started` step: if it throws or a cancel arrives
+        // while it is in flight, escape must still see the open call and the deployment to remove.
+        deploymentId = started.deploymentId;
+        runnerCall = started.call;
         await ctx.run("runner-started", async () => { await deps.markStarted?.(input); });
         startedSeen = true;
       }
