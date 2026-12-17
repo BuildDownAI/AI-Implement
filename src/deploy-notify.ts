@@ -114,7 +114,9 @@ export function getDeployOutcome(): DeployOutcome | null {
 
 export function recordDeployOutcome(outcome: DeployOutcome): void {
   try {
-    writeSetting(DEPLOY_OUTCOME_KEY, JSON.stringify(outcome));
+    // The version that was running when this outcome was recorded, so the check can tell a
+    // later manual deploy (another version) from the deploy that just failed.
+    writeSetting(DEPLOY_OUTCOME_KEY, JSON.stringify({ ...outcome, runningCommit: process.env.AI_IMPLEMENT_SOURCE_COMMIT || null }));
   } catch (err) {
     console.error("[deploy-notify] failed to record deploy outcome:", err);
   }

@@ -510,13 +510,19 @@ describe("recordDeployOutcome / getDeployOutcome", () => {
   it("round-trips a deployed-ok outcome", () => {
     const outcome = { kind: "deployed-ok" as const, commit: "abc123", timestamp: 12345 };
     deployNotify.recordDeployOutcome(outcome);
-    expect(deployNotify.getDeployOutcome()).toEqual(outcome);
+    expect(deployNotify.getDeployOutcome()).toEqual({ ...outcome, runningCommit: null });
   });
 
   it("round-trips a build-failed outcome with a detail", () => {
     const outcome = { kind: "build-failed" as const, commit: "def456", timestamp: 99999, detail: "flyctl exited 1" };
     deployNotify.recordDeployOutcome(outcome);
-    expect(deployNotify.getDeployOutcome()).toEqual(outcome);
+    expect(deployNotify.getDeployOutcome()).toEqual({ ...outcome, runningCommit: null });
+  });
+
+  it("stores the running source commit with the outcome", () => {
+    vi.stubEnv("AI_IMPLEMENT_SOURCE_COMMIT", "abc1234");
+    deployNotify.recordDeployOutcome({ kind: "deploy-failed" as const, commit: "def5678", timestamp: 1 });
+    expect(deployNotify.getDeployOutcome()).toMatchObject({ runningCommit: "abc1234" });
   });
 
   it("overwrites a previous outcome with the latest one", () => {

@@ -58,7 +58,7 @@ export interface SelfDeployDeps {
   /** Read this process's AI_IMPLEMENT_SOURCE_COMMIT inside the verify effect. */
   sourceCommit(): string | undefined;
   onOutcome(record: SelfDeployRecord, detail?: string): Promise<void>;
-  limits?: { drainTimeoutMs?: number; drainPollMs?: number; verifyInitialMs?: number; verifyPollMs?: number; flyctlTimeoutMs?: number };
+  limits?: { drainTimeoutMs?: number; drainPollMs?: number; verifyInitialMs?: number; verifyPollMs?: number; flyctlTimeoutMs?: number; imageWaitMs?: number; imageWaitTimeoutMs?: number };
 }
 export interface SelfDeployOptions { applyFlyToml: boolean; buildOnFly: boolean }
 export interface SelfDeployStatus { deploy: SelfDeployRecord | null; options: SelfDeployOptions }
@@ -93,7 +93,7 @@ const readOptions = async (ctx: restate.ObjectSharedContext): Promise<SelfDeploy
 const withoutBuilding = ({ building: _building, ...rest }: SelfDeployRecord): SelfDeployRecord => rest;
 
 export function createSelfDeploy(deps: SelfDeployDeps) {
-  const limits = { drainTimeoutMs: 75 * 60_000, drainPollMs: 30_000, verifyInitialMs: 180_000, verifyPollMs: 60_000, flyctlTimeoutMs: 10 * 60_000, ...deps.limits };
+  const limits = { drainTimeoutMs: 75 * 60_000, drainPollMs: 30_000, verifyInitialMs: 180_000, verifyPollMs: 60_000, flyctlTimeoutMs: 10 * 60_000, imageWaitMs: 5_000, imageWaitTimeoutMs: 2 * 60_000, ...deps.limits };
   // Bound each CLI call independently; the injected executor must also stop its subprocess.
   async function flyctl(record: SelfDeployRecord, args: string[], token: string, timeoutMs?: number) {
     const controller = new AbortController();
@@ -264,7 +264,10 @@ export function createSelfDeploy(deps: SelfDeployDeps) {
         const config = deps.config();
         const token = config.flyDeployToken!;
         const secrets = [token];
-        for (let attempt = 0; ; attempt++) {
+        // Fly can briefly answer a new tag with 400 "failed to get manifest ... not found".
+        // These bounded waits are counted apart from the three ordinary attempts (AII-1660).
+        let imageWaitDeadline: number | null = null;
+        for (let attempt = 0; ; ) {
           let operation = "listMachines";
           try {
             // An accepted update may have killed this process. Always reread machine config.
@@ -306,11 +309,24 @@ export function createSelfDeploy(deps: SelfDeployDeps) {
             const { status, message } = sanitizeFlyError(error, secrets);
             const detail = `${operation} HTTP ${status ?? "unknown"} ${message}`;
             ctx.console.warn(`[self-deploy] ${record.deployId} apply error ${detail}`);
+            // The Machines API can reject a just-pushed tag with this 400 before its manifest is visible.
+            // Every other 4xx, including a 400 that says unauthorized, stays final below.
+            const imageNotVisible = operation === "updateMachine" && status === 400
+              && (error instanceof Error ? error.message : "").includes("failed to get manifest")
+              && (error instanceof Error ? error.message : "").includes("not found");
+            if (imageNotVisible) {
+              imageWaitDeadline ??= Date.now() + limits.imageWaitTimeoutMs;
+              if (Date.now() < imageWaitDeadline) {
+                await new Promise(resolve => setTimeout(resolve, limits.imageWaitMs));
+                continue;
+              }
+            }
             const machinesApi = ["listMachines", "getMachine", "updateMachine"].includes(operation);
             const fixed = status !== undefined && status >= 400 && status < 500
               && !(machinesApi && (status === 409 || status === 429));
             if (builtDeployFailed || fixed || attempt === 2) return { detail };
             await new Promise(resolve => setTimeout(resolve, Math.min(100 * 2 ** attempt, 1_000)));
+            attempt++;
           }
         }
       }, { maxRetryAttempts: 3, initialRetryInterval: 100, maxRetryInterval: 1_000 });

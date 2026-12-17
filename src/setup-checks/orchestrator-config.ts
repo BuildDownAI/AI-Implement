@@ -275,8 +275,16 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
         return [{ state: "pass", detail: "The last self-deploy ended well or was cancelled" }];
       }
       const commit = typeof outcome.commit === "string" && outcome.commit !== "" ? outcome.commit : null;
-      if (commit !== null && commit === env.AI_IMPLEMENT_SOURCE_COMMIT) {
+      const runningCommit = env.AI_IMPLEMENT_SOURCE_COMMIT || null;
+      if (commit !== null && commit === runningCommit) {
         return [{ state: "pass", detail: "The orchestrator runs the commit of the last self-deploy" }];
+      }
+      // Warn only while this process still runs the version it ran when that deploy ended.
+      // A row saved before this field existed passes: the absence, not a match, is what makes it silent.
+      const recordedRunningCommit = outcome.runningCommit === undefined ? undefined
+        : typeof outcome.runningCommit === "string" && outcome.runningCommit !== "" ? outcome.runningCommit : null;
+      if (recordedRunningCommit === undefined || recordedRunningCommit !== runningCommit) {
+        return [{ state: "pass", detail: "The orchestrator has moved to another version since the last self-deploy" }];
       }
       const reason = typeof outcome.detail === "string" && outcome.detail !== "" ? outcome.detail : outcome.kind;
       return [{

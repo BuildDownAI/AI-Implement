@@ -15,6 +15,8 @@ export interface DeployOutcome {
   commit: string | null;
   timestamp: number;
   detail?: string;
+  /** The orchestrator's AI_IMPLEMENT_SOURCE_COMMIT when the outcome was recorded; absent on rows written before this field existed. */
+  runningCommit?: string | null;
 }
 
 export type AvailabilityAction = "deploy" | "notify" | "none";

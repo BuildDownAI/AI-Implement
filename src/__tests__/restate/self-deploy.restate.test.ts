@@ -37,6 +37,10 @@ describe("SelfDeploy durable phase machine", () => {
     return record;
   };
   const phase = (env: RestateEnvironment, value: string) => eventually(() => read(env), r => r?.phase === value, { label: value });
+  // A Fly Machines 400 for a just-pushed tag whose manifest is not visible to Fly yet.
+  const imageNotVisible = () => Object.assign(new Error(
+    "Failed to update machine m1 (400): failed to get manifest registry.fly.io/test-app:testing-abcdef0: request failed: not found [http 404]",
+  ), { status: 400 });
   it.each(VARIANTS)("serializes hold recovery with start in both lock orders (%s)", async label => {
     const env = envs.get(label)!;
     for (const first of ["start", "releaseUnownedHold"] as const) {
@@ -662,6 +666,51 @@ describe("SelfDeploy durable phase machine", () => {
     vi.mocked(f.deps.fly.updateMachine).mockRejectedValue(Object.assign(new Error("denied"), { status: 403 }));
     await start(env); await terminal(env, f, "failed", "apply-failed");
     expect((await read(env))?.reason).toBe("apply-failed"); expect(f.state.held).toBe(false);
+  });
+  describe("apply waits for a newly pushed image that Fly cannot see yet", () => {
+    // Limits are read when the object is created, so this describe starts its own environments.
+    const fixture = deployFixture();
+    fixture.state.work = false;
+    fixture.deps.limits!.imageWaitMs = 1;
+    fixture.deps.limits!.imageWaitTimeoutMs = 50;
+    let local: Map<string, RestateEnvironment>;
+    beforeAll(async () => { local = await startVariants([createSelfDeploy(fixture.deps)]); }, 60_000);
+    afterAll(async () => stopAll(local));
+    const startLocal = (env: RestateEnvironment) => {
+      fixture.machine.config.image = "old";
+      return callObject<SelfDeployStartResult>(env.baseUrl(), "SelfDeploy", "test-app", "start", { branch: "testing", requestedBy: "owner" });
+    };
+    const update = async (_token: string, _app: string, _id: string, config: typeof fixture.machine.config) => { fixture.machine.config = structuredClone(config); };
+    it.each(VARIANTS)("waits for an image Fly cannot see yet, then updates the machine without a build (%s)", async label => {
+      const env = local.get(label)!;
+      vi.mocked(fixture.deps.fly.updateMachine).mockReset()
+        .mockRejectedValueOnce(imageNotVisible())
+        .mockRejectedValueOnce(imageNotVisible())
+        .mockImplementationOnce(update);
+      await startLocal(env); await terminal(env, fixture, "succeeded");
+      expect(fixture.deps.fly.updateMachine).toHaveBeenCalledTimes(3);
+      expect(fixture.deps.flyctl).not.toHaveBeenCalled();
+    });
+    it.each(VARIANTS)("fails apply-failed after the image wait limit, naming the error and releasing the hold (%s)", async label => {
+      const env = local.get(label)!;
+      vi.mocked(fixture.deps.fly.updateMachine).mockReset().mockRejectedValue(imageNotVisible());
+      await startLocal(env); await terminal(env, fixture, "failed", "apply-failed");
+      const detail = vi.mocked(fixture.deps.onOutcome).mock.calls.at(-1)![1]!;
+      expect(detail).toContain("failed to get manifest");
+      expect(detail).toContain("not found");
+      // Waits are counted apart from the three ordinary attempts.
+      expect(vi.mocked(fixture.deps.fly.updateMachine).mock.calls.length).toBeGreaterThan(3);
+      expect(fixture.state.held).toBe(false);
+      expect(fixture.deps.flyctl).not.toHaveBeenCalled();
+    });
+    it.each(VARIANTS)("a 400 with another text is final after one call (%s)", async label => {
+      const env = local.get(label)!;
+      vi.mocked(fixture.deps.fly.updateMachine).mockReset().mockRejectedValue(Object.assign(
+        new Error("Failed to update machine m1 (400): unauthorized"), { status: 400 }));
+      await startLocal(env); await terminal(env, fixture, "failed", "apply-failed");
+      expect(fixture.deps.fly.updateMachine).toHaveBeenCalledOnce();
+      expect(fixture.state.held).toBe(false);
+    });
   });
   it.each(VARIANTS)("uses detached fly.toml mode only for independently owned machines (%s)", async label => {
     f = deployFixture(); const env = envs.get(label)!; f.state.work = false;

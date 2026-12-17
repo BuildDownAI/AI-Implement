@@ -833,8 +833,8 @@ describe("deploy.last-result", () => {
     expect(await run("deploy.last-result", { readSetting: outcome({ kind }), env: { AI_IMPLEMENT_SOURCE_COMMIT: "abcdef1234567" } })).toMatchObject([{ state: "pass" }]);
   });
 
-  it.each(["deployed-not-serving", "build-failed", "deploy-failed"])("warns after %s of another commit, with the detail and the fix", async (kind) => {
-    const outcomes = await run("deploy.last-result", { readSetting: outcome({ kind }), env: { AI_IMPLEMENT_SOURCE_COMMIT: "0000000" } });
+  it.each(["deployed-not-serving", "build-failed", "deploy-failed"])("warns after %s of another commit while the running commit is unchanged, with the detail and the fix", async (kind) => {
+    const outcomes = await run("deploy.last-result", { readSetting: outcome({ kind, runningCommit: "0000000" }), env: { AI_IMPLEMENT_SOURCE_COMMIT: "0000000" } });
     expect(outcomes).toEqual([{
       state: "warn",
       detail: "The deploy of abcdef1 failed: build refused. The orchestrator keeps its version.",
@@ -842,8 +842,16 @@ describe("deploy.last-result", () => {
     }]);
   });
 
+  it.each(["deployed-not-serving", "build-failed", "deploy-failed"])("passes after %s when another version runs", async (kind) => {
+    expect(await run("deploy.last-result", { readSetting: outcome({ kind, runningCommit: "0000000" }), env: { AI_IMPLEMENT_SOURCE_COMMIT: "1111111" } })).toMatchObject([{ state: "pass" }]);
+  });
+
+  it.each(["deployed-not-serving", "build-failed", "deploy-failed"])("passes after %s for a row without the running commit field", async (kind) => {
+    expect(await run("deploy.last-result", { readSetting: outcome({ kind }), env: { AI_IMPLEMENT_SOURCE_COMMIT: "1111111" } })).toMatchObject([{ state: "pass" }]);
+  });
+
   it("returns a warning, not an error, for a null commit or a missing detail", async () => {
-    expect(await run("deploy.last-result", { readSetting: outcome({ commit: null }) })).toMatchObject([{ state: "warn" }]);
-    expect(await run("deploy.last-result", { readSetting: outcome({ detail: undefined }) })).toMatchObject([{ state: "warn", detail: expect.stringContaining("abcdef1") }]);
+    expect(await run("deploy.last-result", { readSetting: outcome({ commit: null, runningCommit: null }), env: {} })).toMatchObject([{ state: "warn" }]);
+    expect(await run("deploy.last-result", { readSetting: outcome({ detail: undefined, runningCommit: "0000000" }), env: { AI_IMPLEMENT_SOURCE_COMMIT: "0000000" } })).toMatchObject([{ state: "warn", detail: expect.stringContaining("abcdef1") }]);
   });
 });
