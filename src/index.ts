@@ -595,6 +595,9 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
   }
   // Outside the KG guard: every orchestrator has a data volume. Outside the cycle deadline too.
   await checkDiskSpace({ onStuck: () => restateExit.onUnexpectedExit({ code: null, signal: null }) });
+  // Sweep for orphaned and leftover Fly machines. Outside the cycle deadline too, so a tracker or monitor read that
+  // stalls never holds it back; it never throws and bounds its own send.
+  await sweepMachines(reaperConfig(config));
   // Outside the cycle deadline too: neither throws, and each bounds its own reads.
   void hydrateSetupChecks();
   await setupCheckChangeDetector.onPollCycle();
@@ -1065,9 +1068,6 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
       .filter((id): id is string => Boolean(id));
     await reconcileRestateLocalContainers(reaperConfig(config), inFlightMachineIds);
   }
-
-  // Sweep for orphaned and leftover Fly machines
-  await sweepMachines(reaperConfig(config));
 
   // Reconciliation for admission reservations whose launch response or process was lost
   // (AII-783 review): a committed reservation with no confirmed release eventually frees

@@ -267,8 +267,7 @@ async function runPeriodicLocal(config: ReaperConfig) {
   const start = source.indexOf('  if (getRunnerMode().mode === "local") {', source.indexOf("// Local mode: reap exited containers"));
   const end = source.indexOf("// Reconciliation for admission reservations", start);
   const dependencies = { config, getRunnerMode: () => ({ mode: "local" }),
-    getInFlightJobs: () => [], reconcileRestateLocalContainers, reaperConfig: () => config,
-    sweepMachines: async () => {} };
+    getInFlightJobs: () => [], reconcileRestateLocalContainers, reaperConfig: () => config };
   const compiled = ts.transpileModule(`async function reconcile() { ${source.slice(start, end)} }`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
@@ -303,7 +302,11 @@ describe("finished Restate cleanup integration regressions", () => {
     if (entry === "periodic") {
       // Pin the monitor call site as well as exercising its shared reconciliation below.
       expect(source).toContain("await reconcileRestateLocalContainers(reaperConfig(config), inFlightMachineIds)");
-      expect(source).toContain("await sweepMachines(reaperConfig(config))");
+      // The sweep is sent before the cycle deadline, so a stalled tracker or monitor read never holds it back.
+      const pollStart = source.indexOf("export async function poll(");
+      const send = source.indexOf("await sweepMachines(reaperConfig(config))", pollStart);
+      expect(send).toBeGreaterThan(pollStart);
+      expect(send).toBeLessThan(source.indexOf("await runWithDeadline(", pollStart));
       expect(source).toContain('import { machineReaperFor, sweepMachines } from "./restate/machine-reaper.js";');
       expect(source).toContain("machineReaperFor(() => reaperConfig(config))]");
     } else {
