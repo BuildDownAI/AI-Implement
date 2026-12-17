@@ -100,7 +100,7 @@ import { getDeployStartedAt, isDeployHeld } from "./deploy-hold.js";
 import { getInFlightWork } from "./in-flight-work.js";
 import { notifyText } from "./notify.js";
 import { getLastSweepAt, REAPER_RULES } from "./reaper.js";
-import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, getIssueEnrichment } from "./log.js";
+import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, listParkedIssues } from "./log.js";
 import { getStepsByJobId } from "./step-log.js";
 import { destroyMachineRecorded } from "./backend-run.js";
 import { classifyFlySecretNames, listMachines, listAppSecrets, setAppSecrets, unsetAppSecret, fetchMachineLogs } from "./fly-machines.js";
@@ -1328,23 +1328,21 @@ export function handleAdminRequest(
     }
 
     if (url === "/api/parked" && method === "GET") {
-      const parkedRows = listParked();
+      // The legacy admin shape, read from the same list as list_parked_issues. It deliberately
+      // omits teamKey and lastFailureAt: this page's answer must not change.
       json(
         res,
         200,
-        parkedRows.map((r) => {
-          const enrichment = getIssueEnrichment(r.issueId, r.phase);
-          return {
-            issueId: r.issueId,
-            phase: r.phase,
-            failures: r.failures,
-            lastConclusion: r.lastConclusion,
-            parkedAt: r.parkedAt,
-            issueIdentifier: r.identifier ?? enrichment.issueIdentifier,
-            issueTitle: enrichment.issueTitle,
-            repo: enrichment.repo,
-          };
-        }),
+        listParkedIssues().map((r) => ({
+          issueId: r.issueId,
+          phase: r.phase,
+          failures: r.failures,
+          lastConclusion: r.lastConclusion,
+          parkedAt: r.parkedAt,
+          issueIdentifier: r.identifier,
+          issueTitle: r.title,
+          repo: r.repo,
+        })),
       );
       return true;
     }
