@@ -4,6 +4,10 @@ Which container image a run executes in, how a target repo overrides it, the pub
 
 Reference for `src/repo-image.ts`, the `runner_image` handling in the synced workflows, and `.github/workflows/build-runner.yml`. `CLAUDE.md` carries the summary and points here.
 
+## Base image source
+
+Both `Dockerfile` and `Dockerfile.session` read their Node base image through a `BASE_REGISTRY` build argument, declared before the first `FROM` and defaulting to `docker.io`, so a build with no argument produces the same image as before. A build that must not reach Docker Hub passes `--build-arg BASE_REGISTRY=mirror.gcr.io`; Google's copy at `mirror.gcr.io/library/node` served the same digests on 2026-12-16. `Dockerfile` pins its base image by digest, so the registry cannot change what is built; `Dockerfile.session` uses a tag, as it did before. `Dockerfile.session` also carries no Dockerfile frontend directive, because Docker fetches that from Docker Hub before any build argument can apply.
+
 ## Baked base KG code
 
 `Dockerfile.session` downloads the `main` tar archive of `KG_BASE_REPO` (default `BuildDownAI/bd-knowledge-graph-base`) with remote `ADD`, which revalidates content on every image build. It extracts code to `/opt/kg-base` without `.git`, removes the shipped snapshot, installs `/opt/kg-base/.venv`, and records the tar pax `comment` commit in `.base-commit`. Base code updates reach refreshes at the next runner image build; the Actions build can also be started manually.

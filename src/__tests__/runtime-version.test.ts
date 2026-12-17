@@ -14,7 +14,9 @@ describe("orchestrator runtime version", () => {
     expect(toolVersionsNode).toBe(nodeVersion);
 
     const dockerfile = readFileSync("Dockerfile", "utf8");
-    const nodeImages = [...dockerfile.matchAll(/^FROM\s+(node:\S+)/gm)].map((match) => match[1]);
+    const nodeImages = [
+      ...dockerfile.matchAll(/^FROM\s+\$\{BASE_REGISTRY\}\/library\/(node:\S+)/gm),
+    ].map((match) => match[1]);
 
     expect(nodeImages).toHaveLength(2);
     expect(new Set(nodeImages).size).toBe(1);

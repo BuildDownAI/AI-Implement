@@ -1,6 +1,8 @@
-# syntax=docker/dockerfile:1
+# Do not re-add a Dockerfile frontend directive here: Docker reads it from Docker Hub
+# before any build argument applies, so a build pointed at a mirror would still reach Docker Hub.
 # ---------- Build stage ----------
-FROM node:24-bookworm-slim AS builder
+ARG BASE_REGISTRY=docker.io
+FROM ${BASE_REGISTRY}/library/node:24-bookworm-slim AS builder
 
 WORKDIR /app
 
@@ -18,7 +20,7 @@ COPY src/ ./src/
 RUN npm run build
 
 # ---------- Runtime stage ----------
-FROM node:24-bookworm-slim
+FROM ${BASE_REGISTRY}/library/node:24-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
