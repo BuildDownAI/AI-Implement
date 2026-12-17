@@ -178,6 +178,24 @@ describe("the change detector", () => {
     return { detector, sent, lines, advance: (ms: number) => { clock += ms; } };
   }
 
+  it("sends one orchestrator-wide run for a new deploy outcome, and none while it is unchanged", async () => {
+    let outcome = JSON.stringify({ kind: "deployed-ok", commit: "abc1234", timestamp: 1 });
+    const saved = () => detection.readSavedSetup(makeSetupCheckContext({ readSetting: (key) => (key === "deploy_last_outcome" ? outcome : null) }));
+    const sent: unknown[] = [];
+    let clock = 1_000_000;
+    const detector = detection.createSetupCheckChangeDetector({ readSavedSetup: saved, send: async (run) => { sent.push(run); return true; }, log: () => {}, now: () => clock });
+    await detector.onPollCycle();
+    clock += detection.MIN_SETUP_CHECK_RUN_INTERVAL_MS;
+    await detector.onPollCycle();
+    expect(sent).toEqual([]);
+    outcome = JSON.stringify({ kind: "deploy-failed", commit: "def5678", timestamp: 2, detail: "x" });
+    await detector.onPollCycle();
+    expect(sent).toEqual([{ kind: "orchestrator-wide" }]);
+    clock += detection.MIN_SETUP_CHECK_RUN_INTERVAL_MS;
+    await detector.onPollCycle();
+    expect(sent).toEqual([{ kind: "orchestrator-wide" }]);
+  });
+
   it("sends nothing on its first call, so a restart is not a change", async () => {
     const { detector, sent } = detect([at({ ENG: "m1" })]);
     await detector.onPollCycle();

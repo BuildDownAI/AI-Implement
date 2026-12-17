@@ -41,6 +41,7 @@ export const SETUP_CHECK_IDS = [
   "env.breaker-threshold",
   "model.credentials-adopted",
   "settings.seeded",
+  "deploy.last-result",
   "settings.env-override",
   "settings.allowlist-env",
   "volume.database",

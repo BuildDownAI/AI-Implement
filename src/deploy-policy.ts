@@ -6,6 +6,17 @@ const LAST_ACTED_COMMIT_KEY = "deploy_last_acted_commit";
 const WATCHED_REPO_KEY = "deploy_watched_repo";
 const WATCHED_REF_KEY = "deploy_watched_ref";
 
+/** The settings row that holds the result of the last self-deploy. The setup check `deploy.last-result` reads it, so the key lives here and not in deploy-notify. */
+export const DEPLOY_OUTCOME_KEY = "deploy_last_outcome";
+
+export interface DeployOutcome {
+  kind: "deployed-ok" | "deployed-not-serving" | "build-failed" | "deploy-failed" | "deploy-cancelled";
+  /** null when the image was not stamped with AI_IMPLEMENT_SOURCE_COMMIT at build time */
+  commit: string | null;
+  timestamp: number;
+  detail?: string;
+}
+
 export type AvailabilityAction = "deploy" | "notify" | "none";
 
 export interface DeployPolicy {

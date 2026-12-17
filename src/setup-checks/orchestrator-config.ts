@@ -14,6 +14,7 @@ import { parseBreakerThreshold } from "../dispatch-breaker.js";
 import { checkForcedPathEligibility, FLY_PROCESS_LEVEL_SECRETS_SETTING_KEY, isRunnerMode, resolveFlyProcessLevelSecrets, resolveExecutionBackend, resolveRunnerCallbackBaseUrl, resolveRunnerMode, RUNNER_MODE_SETTING_KEY, VALID_RUNNER_MODES } from "../runner-mode.js";
 import { missingRunnerCallbackConfig } from "../runner-callback.js";
 import { ORCHESTRATOR_HEALTH_TIMEOUT_MS } from "../health-body.js";
+import { DEPLOY_OUTCOME_KEY, type DeployOutcome } from "../deploy-policy.js";
 import { defineCheck, waitOnCheck, type SetupCheck, type SetupCheckContext } from "./contract.js";
 
 /** A URL's host name, or null when it does not parse, so the fetch reports the malformed address. */
@@ -248,6 +249,40 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
         state: "warn",
         detail: findings.join(" "),
         fix: "Change each setting on its admin page, then remove the variable from the environment.",
+      }];
+    },
+  }),
+  defineCheck({
+    id: "deploy.last-result",
+    title: "Last self-deploy result",
+    group: "orchestrator",
+    tier: "feature",
+    onAdminPath: false,
+    perProject: false,
+    verifiable: true,
+    contextReaders: ["env", "readSetting"],
+    settingsRows: [DEPLOY_OUTCOME_KEY],
+    run: ({ env, readSetting }) => {
+      const raw = readSetting(DEPLOY_OUTCOME_KEY);
+      let outcome: DeployOutcome | null = null;
+      if (raw !== null) {
+        try { outcome = JSON.parse(raw) as DeployOutcome | null; } catch { outcome = null; }
+      }
+      if (typeof outcome !== "object" || outcome === null || typeof outcome.kind !== "string") {
+        return [{ state: "not-applicable", detail: "No self-deploy has ended yet" }];
+      }
+      if (outcome.kind === "deployed-ok" || outcome.kind === "deploy-cancelled") {
+        return [{ state: "pass", detail: "The last self-deploy ended well or was cancelled" }];
+      }
+      const commit = typeof outcome.commit === "string" && outcome.commit !== "" ? outcome.commit : null;
+      if (commit !== null && commit === env.AI_IMPLEMENT_SOURCE_COMMIT) {
+        return [{ state: "pass", detail: "The orchestrator runs the commit of the last self-deploy" }];
+      }
+      const reason = typeof outcome.detail === "string" && outcome.detail !== "" ? outcome.detail : outcome.kind;
+      return [{
+        state: "warn",
+        detail: `The deploy of ${commit === null ? "an unstamped image" : commit.slice(0, 7)} failed: ${reason}. The orchestrator keeps its version.`,
+        fix: "Press Deploy now on the Deployments page, or merge the next change.",
       }];
     },
   }),
