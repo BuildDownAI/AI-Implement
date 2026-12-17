@@ -46,147 +46,29 @@ export function redactSecrets(text: string): string {
 }
 
 const ROUTER_METADATA_KEY = "openrouter_metadata";
-/**
- * Failed parse attempts rescan nested spans; cap their total size so a malformed text with many
- * balanced but invalid wrappers cannot make the scan quadratic. Successful parses are disjoint and
- * are not charged.
- */
-const FAILED_PARSE_BUDGET_FACTOR = 2;
-const FAILED_PARSE_BUDGET_BASE = 100_000;
-
-function isJsonWhitespace(char: string): boolean {
-  return char === " " || char === "\t" || char === "\n" || char === "\r";
-}
 
 /**
- * Whether the JSON string token spanning `[start, end)` spells the key, including escaped spellings
- * such as `openrouter_metadata`. Decoding runs only for a short token that carries a `\u`
- * escape, so a text full of string tokens costs a bounded amount per token.
- */
-function isRouterMetadataKeyToken(text: string, start: number, end: number): boolean {
-  const rawLength = end - start;
-  if (rawLength === ROUTER_METADATA_KEY.length && text.startsWith(ROUTER_METADATA_KEY, start)) {
-    return true;
-  }
-  if (rawLength <= ROUTER_METADATA_KEY.length || rawLength > ROUTER_METADATA_KEY.length * 6) {
-    return false;
-  }
-  const raw = text.slice(start, end);
-  if (!raw.includes("\\u")) return false;
-  try {
-    return JSON.parse(`"${raw}"`) === ROUTER_METADATA_KEY;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Removes the meter's `openrouter_metadata` field from every JSON object inside an error text, so a
- * provider status recorded in it is never read as this call's own failure. The text may be one bare
- * JSON object or a longer text with an object embedded in it (Codex and Claude Code prefix their
- * reply body with a status line); the bytes before and after each object are kept as they are.
- * A text with no such object, including a JSON object without the key or a broken one, is returned
- * unchanged. A JSON array is not a provider error body (that is an object), so an input that is one
- * whole array is returned unchanged even when an element carries the key.
- *
- * One pass records each `{`'s matching `}` on a stack, so an unmatched brace costs constant time
- * rather than rescanning the suffix, and records the innermost object enclosing each key token.
- * Parsing that object recovers an embedded body directly, so balanced invalid wrappers around it
- * are never parsed and cannot exhaust the failed-parse budget before the body is reached.
+ * Removes the meter's `openrouter_metadata` field from an error text, so a provider status recorded
+ * in it is never read as this call's own failure. Codex and Claude Code write the reply body either
+ * bare or after a status prefix and before a `, url: ...` suffix, so the body is the text from the
+ * first `{` to the last `}`. When that slice parses to one object with the key, the key is removed
+ * and the text before and after the slice is kept. Every other text, including one with no brace, a
+ * body without the key, or a slice that is not valid JSON, is returned unchanged.
  */
 export function stripRouterMetadata(text: string): string {
-  const trimmed = text.trim();
-  if (trimmed.startsWith("[")) {
-    try {
-      if (Array.isArray(JSON.parse(trimmed))) return text;
-    } catch {
-      // Not one complete array: keep scanning for objects embedded in the text.
-    }
+  const start = text.indexOf("{");
+  if (start === -1) return text;
+  const end = text.lastIndexOf("}");
+  if (end < start) return text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return text;
   }
-  // Without the key's text — literal or an escape spelling — no parsed object can carry it.
-  if (!text.includes(ROUTER_METADATA_KEY) && !text.includes("\\u")) return text;
-
-  const length = text.length;
-  // The index just past the `}` matching the `{` at that index, or -1. A stack keeps the whole
-  // pass linear even when the text holds many unmatched opening braces.
-  const match = new Int32Array(length).fill(-1);
-  const open: number[] = [];
-  // The start of the innermost object enclosing each key token, in encounter order.
-  const keyObjects: number[] = [];
-  let inString = false;
-  let escaped = false;
-  let stringStart = -1;
-  for (let index = 0; index < length; index++) {
-    const char = text[index];
-    if (open.length === 0 && !inString) {
-      // Outside every object, a quote in surrounding prose is not a JSON string delimiter.
-      if (char === "{") open.push(index);
-      continue;
-    }
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') {
-        inString = false;
-        if (isRouterMetadataKeyToken(text, stringStart + 1, index)) {
-          let after = index + 1;
-          while (after < length && isJsonWhitespace(text[after])) after++;
-          // A string token followed by `:` is a key, not a value.
-          if (after < length && text[after] === ":") keyObjects.push(open[open.length - 1]);
-        }
-      }
-      continue;
-    }
-    if (char === '"') {
-      inString = true;
-      escaped = false;
-      stringStart = index;
-    } else if (char === "{") {
-      open.push(index);
-    } else if (char === "}") {
-      const start = open.pop();
-      if (start !== undefined) match[start] = index + 1;
-    }
-  }
-
-  keyObjects.sort((a, b) => a - b);
-  let out = "";
-  let cursor = 0;
-  let index = 0;
-  let previousStart = -1;
-  let failedParseChars = 0;
-  const failedParseBudget = FAILED_PARSE_BUDGET_FACTOR * length + FAILED_PARSE_BUDGET_BASE;
-  for (const start of keyObjects) {
-    // A stripped object consumed this token; skip repeated tokens in the same object too.
-    if (start === previousStart || start < index) continue;
-    previousStart = start;
-    const end = match[start];
-    // The enclosing object never closes (an unmatched brace before the body): nothing to parse.
-    if (end === -1) continue;
-    let parsed: unknown;
-    let parsedOk = true;
-    try {
-      parsed = JSON.parse(text.slice(start, end));
-    } catch {
-      parsedOk = false;
-    }
-    if (!parsedOk) {
-      failedParseChars += end - start;
-      if (failedParseChars > failedParseBudget) break;
-      // A balanced but invalid wrapper can still hold a valid body, so keep looking inside it.
-      continue;
-    }
-    if (record(parsed) && Object.prototype.hasOwnProperty.call(parsed, ROUTER_METADATA_KEY)) {
-      const { openrouter_metadata: _metadata, ...rest } = parsed;
-      out += text.slice(cursor, start) + JSON.stringify(rest);
-      cursor = end;
-      index = end;
-    } else {
-      // A valid object without the key hides any key token inside it.
-      index = end;
-    }
-  }
-  return cursor === 0 ? text : out + text.slice(cursor);
+  if (!record(parsed) || !Object.prototype.hasOwnProperty.call(parsed, ROUTER_METADATA_KEY)) return text;
+  const { openrouter_metadata: _metadata, ...rest } = parsed;
+  return text.slice(0, start) + JSON.stringify(rest) + text.slice(end + 1);
 }
 
 export function parseCodexLine(line: string): CodexEvent | null {
