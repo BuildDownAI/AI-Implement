@@ -1873,6 +1873,31 @@ describe("startOpenRouterMeter", () => {
       expect(meter.providerUse()).toEqual([]);
     });
 
+    it("counts nothing when the client stops before any answer on a buffered request", async () => {
+      let upstreamClosed!: () => void;
+      const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+      const upstream = await fakeUpstream(async (_req, res) => {
+        // Never answer; the meter destroys this connection when the client aborts.
+        res.on("close", upstreamClosed);
+        await new Promise(() => {});
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { addBody: ADD_BODY, routerMetadata: true });
+
+      const controller = new AbortController();
+      const pending = fetch(`${meter.baseUrl}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ model: ADDED_MODEL }),
+        signal: controller.signal,
+      }).catch(() => undefined);
+      await vi.waitFor(() => expect(upstream.hits).toHaveLength(1));
+      controller.abort();
+      await pending;
+      await closed;
+
+      expect(meter.providerUse()).toEqual([]);
+    });
+
     it("counts nothing while the request is still open", async () => {
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
