@@ -1030,8 +1030,30 @@ describe("static attribution validation", () => {
         });
         await ex.invoke({ ...base, agentStage: "implementation" });
         // Exactly the selected model and its body, plus the existing session id.
-        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), addBody: { [KIMI]: BODY } });
+        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), dropToolResultErrors: true, addBody: { [KIMI]: BODY } });
         expect(executor.invoke).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        { label: "no saved settings", modelSettings: undefined },
+        { label: "empty saved settings", modelSettings: {} },
+      ])("opts OpenRouter into dropping tool result errors with $label", async ({ modelSettings }) => {
+        for (const agent of ["claude", "codex"] as const) {
+          const startMeter = vi.fn(async (_options?: StartOpenRouterMeterOptions) => fakeMeter());
+          const executor = fakeExec();
+          const snap = withModel(
+            agent === "claude" ? withImpl("claude", "openrouter", "openrouter-api-key") : meteredSnapshot,
+            KIMI,
+          );
+          const ex = createStageExecutor({
+            workspaceDir: "/tmp", legacy: fakeExec(), snapshot: snap, auth: fakeAuth(),
+            ...(agent === "claude" ? { createClaude: () => executor as never } : { createCodex: () => executor }),
+            startMeter,
+            ...(modelSettings ? { modelSettings } : {}),
+          });
+          await ex.invoke({ ...base, agentStage: "implementation" });
+          expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), dropToolResultErrors: true });
+        }
       });
 
       it.each([
@@ -1962,7 +1984,7 @@ describe("stage-owned OpenRouter meter", () => {
     await ex.invoke({ ...base, agentStage: "implementation" });
 
     expect(startMeter).toHaveBeenCalledTimes(2);
-    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId });
+    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId, dropToolResultErrors: true });
   });
 
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {

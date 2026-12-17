@@ -1397,4 +1397,198 @@ describe("startOpenRouterMeter", () => {
     // The request never began forwarding, so it leaves no call entry.
     expect(meter.calls()).toEqual([]);
   });
+
+  describe("dropToolResultErrors", () => {
+    const PATH = "/api/v1/messages?beta=true";
+    const MODEL = "moonshotai/kimi-k3";
+    const withBlocks = (blocks: unknown[], extra: Record<string, unknown> = {}): string =>
+      JSON.stringify({ model: MODEL, messages: [{ role: "user", content: blocks }], ...extra });
+
+    it("removes is_error only from direct tool_result blocks and sends the length of the new bytes", async () => {
+      const blocks = [
+        { type: "tool_result", tool_use_id: "a", is_error: true, content: "Exit code 1" },
+        { type: "tool_result", tool_use_id: "b", is_error: false, content: "ok" },
+        { type: "tool_result", tool_use_id: "c", content: "no key" },
+        { type: "tool_use", id: "d", name: "X", input: { is_error: true } },
+        { type: "text", text: 'the word "is_error" stays', is_error: true },
+        { type: "tool_result", tool_use_id: "e", content: [{ type: "tool_result", is_error: true }] },
+      ];
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+
+      const reply = await rawCall(meter, withBlocks(blocks, { tools: [{ is_error: 1 }] }), {}, PATH);
+
+      expect(reply.status).toBe(200);
+      const hit = upstream.hits[0];
+      const sent = JSON.parse(hit.body.toString("utf8"));
+      expect(sent.messages[0].content).toEqual([
+        { type: "tool_result", tool_use_id: "a", content: "Exit code 1" },
+        { type: "tool_result", tool_use_id: "b", content: "ok" },
+        { type: "tool_result", tool_use_id: "c", content: "no key" },
+        { type: "tool_use", id: "d", name: "X", input: { is_error: true } },
+        { type: "text", text: 'the word "is_error" stays', is_error: true },
+        { type: "tool_result", tool_use_id: "e", content: [{ type: "tool_result", is_error: true }] },
+      ]);
+      expect(sent.tools).toEqual([{ is_error: 1 }]);
+      expect(hit.headers["content-length"]).toBe(String(hit.body.length));
+    });
+
+    it("forwards the original bytes when nothing is removed or the option is off", async () => {
+      const clean = `{ "model":"${MODEL}", "messages":[{"role":"user","content":[{"type":"tool_result","content":"x"}]}] }`;
+      const dirty = withBlocks([{ type: "tool_result", is_error: true, content: "x" }]);
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      const on = await start(upstream.url, { dropToolResultErrors: true });
+      const off = await start(upstream.url);
+
+      await rawCall(on, clean, {}, PATH);
+      await rawCall(off, dirty, {}, PATH);
+      await rawCall(on, dirty, {}, "/api/v1/chat/completions");
+
+      expect(upstream.hits[0].body.equals(Buffer.from(clean))).toBe(true);
+      expect(upstream.hits[1].body.equals(Buffer.from(dirty))).toBe(true);
+      expect(upstream.hits[2].body.equals(Buffer.from(dirty))).toBe(true);
+    });
+
+    it("removes the key and adds the saved settings in one request", async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+
+      await rawCall(meter, withBlocks([{ type: "tool_result", is_error: true, content: "x" }]), {}, PATH);
+
+      const hit = upstream.hits[0];
+      const sent = JSON.parse(hit.body.toString("utf8"));
+      expect(sent.messages[0].content).toEqual([{ type: "tool_result", content: "x" }]);
+      expect(sent.provider).toEqual({ only: ["deepinfra/turbo", "fireworks"] });
+      expect(sent.temperature).toBe(0);
+      expect(hit.headers["content-length"]).toBe(String(hit.body.length));
+    });
+
+    it.each([
+      { label: "an absent map", addBody: undefined },
+      { label: "an empty map", addBody: {} },
+    ])("never refuses a body with $label", async ({ addBody }) => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { dropToolResultErrors: true, ...(addBody ? { addBody } : {}) });
+      const json = withBlocks([{ type: "tool_result", is_error: true }]);
+      const gz = gzipSync(Buffer.from(json));
+
+      const encoded = await rawCall(meter, gz as unknown as string, { "content-encoding": "gzip" }, PATH);
+      const notJson = await rawCall(meter, "not json", {}, PATH);
+      const array = await rawCall(meter, "[1]", {}, PATH);
+
+      expect([encoded.status, notJson.status, array.status]).toEqual([200, 200, 200]);
+      expect(upstream.hits[0].body.equals(gz)).toBe(true);
+      expect(upstream.hits[1].body.toString("utf8")).toBe("not json");
+      expect(upstream.hits[2].body.toString("utf8")).toBe("[1]");
+      expect(meter.refused()).toBe(false);
+    });
+
+    it.each([
+      { label: "an absent map", addBody: undefined },
+      { label: "an empty map", addBody: {} },
+    ])("forwards a body over the cap with $label as the buffered prefix and the later tail", async ({ addBody }) => {
+      const prefix = `{"model":"${MODEL}","pad":"`;
+      const tail = Buffer.from(`${"t".repeat(4096)}-distinct-tail"}`);
+      const head = Buffer.from(`${prefix}${"x".repeat(COPY_CAP + 5 - prefix.length)}`);
+      const body = Buffer.concat([head, tail]);
+      const received: Buffer[] = [];
+      let seen!: () => void;
+      const sawData = new Promise<void>((resolve) => (seen = resolve));
+      let hits = 0;
+      const server = http.createServer((req, res) => {
+        hits++;
+        req.on("data", (chunk: Buffer) => {
+          received.push(chunk);
+          seen();
+        });
+        req.on("end", () => replyJson(res, "{}"));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      servers.push(server);
+      const meter = await start(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, {
+        dropToolResultErrors: true,
+        ...(addBody ? { addBody } : {}),
+      });
+      const target = new URL(meter.baseUrl);
+      const status = await new Promise<number>((resolve, reject) => {
+        const request = http.request(
+          { hostname: target.hostname, port: target.port, path: PATH, method: "POST" },
+          (response) => {
+            response.resume();
+            response.on("end", () => resolve(response.statusCode ?? 0));
+          },
+        );
+        request.on("error", reject);
+        request.write(head);
+        // The tail is sent only after the upstream has begun receiving the prefix.
+        void sawData.then(() => request.end(tail));
+      });
+
+      expect(status).toBe(200);
+      expect(hits).toBe(1);
+      const got = Buffer.concat(received);
+      expect(got.length).toBe(body.length);
+      expect(got.equals(body)).toBe(true);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it("keeps refusing an encoded or non-object body when settings apply", async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+
+      const notJson = await rawCall(meter, "not json", {}, PATH);
+      const encoded = await rawCall(meter, "{}", { "content-encoding": "gzip" }, PATH);
+
+      expect([notJson.status, encoded.status]).toEqual([400, 400]);
+      expect(upstream.hits).toHaveLength(0);
+      expect(meter.refused()).toBe(true);
+    });
+
+    it("forwards the original bytes, not a 502, when the removal throws", async () => {
+      const depth = 200_000;
+      const nested = "[".repeat(depth) + "]".repeat(depth);
+      const sent = `{"model":"${MODEL}","messages":[{"content":[{"type":"tool_result","is_error":true}]}],"deep":${nested}}`;
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+
+      const reply = await rawCall(meter, sent, {}, PATH);
+
+      expect(reply.status).toBe(200);
+      expect(upstream.hits[0].body.equals(Buffer.from(sent))).toBe(true);
+    });
+
+    it("streams a non-messages path to the upstream before the client finishes", async () => {
+      let seen!: () => void;
+      const sawData = new Promise<void>((resolve) => (seen = resolve));
+      const server = http.createServer((req, res) => {
+        req.once("data", () => seen());
+        req.resume();
+        req.on("end", () => replyJson(res, "{}"));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      servers.push(server);
+      const meter = await start(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, { dropToolResultErrors: true });
+      const target = new URL(meter.baseUrl);
+      const done = new Promise<void>((resolve, reject) => {
+        const request = http.request(
+          { hostname: target.hostname, port: target.port, path: "/api/v1/chat/completions", method: "POST" },
+          (response) => {
+            response.resume();
+            response.on("end", () => resolve());
+          },
+        );
+        request.on("error", reject);
+        request.write(`{"model":"x",`);
+        void sawData.then(() => request.end(`"a":1}`));
+      });
+
+      await done;
+    });
+  });
 });

@@ -6,9 +6,11 @@ import type { Transform } from "node:stream";
 import zlib from "node:zlib";
 
 /**
- * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body byte
- * for byte to the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the
- * caller sent none. When a model map is configured, a POST to a messages, chat-completions or
+ * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body to
+ * the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the caller sent
+ * none. A body goes out byte for byte unless one of the two options below changes it: `dropToolResultErrors`
+ * removes the `is_error` key of each tool result in a `/messages` body, and a model map splices in
+ * missing keys. When a model map is configured, a POST to a messages, chat-completions or
  * responses endpoint whose JSON object body names a listed model gets each missing top-level key of
  * that entry spliced in before the body's final brace, every other byte unchanged. It reads cost and
  * the generation id from a transient copy of the reply, using rules that do not depend on the API
@@ -37,6 +39,14 @@ export interface StartOpenRouterMeterOptions {
    * have. A key the request already has, with any value, is left as it is.
    */
   addBody?: Record<string, Record<string, unknown>>;
+  /**
+   * For a POST whose pathname ends in `/messages`, deletes the own key `is_error`, with any value,
+   * from each `tool_result` block that is directly in the `content` array of a message. Some
+   * providers behind OpenRouter refuse the field; the result text still says the call failed. The
+   * body is re-serialized only when a key was deleted. Without an `addBody` entry this never
+   * refuses a request: an encoded, oversized or non-object body is forwarded as it arrived.
+   */
+  dropToolResultErrors?: boolean;
 }
 
 export interface OpenRouterMeter {
@@ -215,6 +225,26 @@ export function spliceAddedKeys(
     Buffer.from(separator + additions.join(","), "utf8"),
     body.subarray(close),
   ]);
+}
+
+/**
+ * Deletes the own key `is_error` from each `tool_result` object that is directly in the `content`
+ * array of an entry of `messages`, and nothing else. Returns whether a key was deleted.
+ */
+function removeToolResultErrors(body: JsonRecord): boolean {
+  if (!Array.isArray(body.messages)) return false;
+  let removed = false;
+  for (const message of body.messages) {
+    const content = asRecord(message)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      const item = asRecord(block);
+      if (item === null || item.type !== "tool_result" || !hasOwn(item, "is_error")) continue;
+      delete item.is_error;
+      removed = true;
+    }
+  }
+  return removed;
 }
 
 function plainDecimalText(value: string): string | null {
@@ -568,8 +598,9 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   }
   // Validate once before Node constructs upstream headers: a rejected value is simply not forwarded.
   const sessionId = options.sessionId !== undefined && validSessionId(options.sessionId) ? options.sessionId : null;
-  // A missing map, or one whose only names are inherited, rewrites and buffers nothing.
+  // A missing map, or one whose only names are inherited, adds nothing and buffers nothing for it.
   const addBody = options.addBody !== undefined && Object.keys(options.addBody).length > 0 ? options.addBody : null;
+  const dropToolResultErrors = options.dropToolResultErrors === true;
   const transport = upstream.protocol === "https:" ? https : http;
   // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
   // This is separate from the model child's loopback NO_PROXY exemption.
@@ -716,9 +747,15 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       };
 
       const method = req.method ?? "GET";
-      // addBody applies only to a POST whose pathname, without its query, is a model path.
-      // Everything else streams through untouched, exactly as it arrived.
-      if (addBody === null || method !== "POST" || !isModelPath(requestPathname(req.url))) {
+      // addBody applies only to a POST whose pathname, without its query, is a model path; the
+      // removal of `is_error` only to one that ends in `/messages`. Everything else streams through
+      // untouched, exactly as it arrived.
+      const pathname = requestPathname(req.url);
+      const dropErrors = dropToolResultErrors && method === "POST" && pathname.endsWith("/messages");
+      const addsBody = addBody !== null && method === "POST" && isModelPath(pathname);
+      // Without saved settings the removal alone never refuses a request; it forwards the original.
+      const lenient = !addsBody;
+      if (!addsBody && !dropErrors) {
         const proxyReq = startUpstream(headers);
         req.on("error", () => proxyReq.destroy());
         req.on("aborted", () => proxyReq.destroy());
@@ -727,7 +764,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       }
 
       // Buffer up to the cap so the body and its model can be read. The body is never retained
-      // past this request.
+      // past this request. A request that only needs the removal and cannot take it is streamed.
       const chunks: Buffer[] = [];
       let buffered = 0;
       // True until this request is forwarded or answered; later body events are then ignored.
@@ -774,15 +811,35 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       });
 
       if (Object.prototype.hasOwnProperty.call(req.headers, "content-encoding")) {
-        refuse("content_encoding");
+        if (!lenient) {
+          refuse("content_encoding");
+          return;
+        }
+        buffering = false;
+        const upstreamRequest = startUpstream(headers);
+        proxyReq = upstreamRequest;
+        req.pipe(upstreamRequest);
         return;
       }
 
-      req.on("data", (chunk: Buffer) => {
+      const onData = (chunk: Buffer): void => {
         if (!buffering) return;
         try {
           if (buffered + chunk.length > MAX_JSON_COPY_BYTES) {
-            refuse("too_large");
+            if (!lenient) {
+              refuse("too_large");
+              return;
+            }
+            // Send what was read, this chunk once, and then the rest as it arrives.
+            buffering = false;
+            req.off("data", onData);
+            req.off("end", onEnd);
+            const upstreamRequest = startUpstream(headers);
+            proxyReq = upstreamRequest;
+            upstreamRequest.write(Buffer.concat([...chunks, chunk]));
+            chunks.length = 0;
+            buffered = 0;
+            req.pipe(upstreamRequest);
             return;
           }
           chunks.push(chunk);
@@ -790,9 +847,10 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         } catch {
           failBuffered();
         }
-      });
+      };
+      req.on("data", onData);
 
-      req.on("end", () => {
+      const onEnd = (): void => {
         if (!buffering) return;
         try {
           const original = buffered > 0 ? Buffer.concat(chunks, buffered) : Buffer.alloc(0);
@@ -806,30 +864,50 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           }
           const record = asRecord(parsed);
           if (!record) {
+            if (lenient) {
+              buffering = false;
+              const upstreamRequest = startUpstream({ ...headers, "content-length": String(original.length) });
+              proxyReq = upstreamRequest;
+              req.on("error", () => upstreamRequest.destroy());
+              req.on("aborted", () => upstreamRequest.destroy());
+              upstreamRequest.end(original);
+              return;
+            }
             refuse("not_json_object");
             return;
           }
+          // The removal comes first so the saved settings are spliced into the bytes that go out.
+          let stripped: Buffer | null = null;
+          if (dropErrors) {
+            try {
+              stripped = removeToolResultErrors(record) ? Buffer.from(JSON.stringify(record), "utf8") : null;
+            } catch {
+              stripped = null;
+            }
+          }
+          const base = stripped ?? original;
           // An own key only: a name inherited from the map's prototype is not a listed model.
           const model = record.model;
-          const entry = typeof model === "string" && hasOwn(addBody, model) ? asRecord(addBody[model]) : null;
+          const entry = addBody !== null && typeof model === "string" && hasOwn(addBody, model) ? asRecord(addBody[model]) : null;
           hasSavedBody = entry !== null;
-          const rewritten = entry !== null ? spliceAddedKeys(original, record, entry) : null;
+          const rewritten = entry !== null ? spliceAddedKeys(base, record, entry) : null;
           // Every buffered forward carries the exact length of the bytes it sends, changed or not,
           // because the meter dropped any transfer-encoding.
           const outgoing: OutgoingHttpHeaders = {
             ...headers,
-            "content-length": String((rewritten ?? original).length),
+            "content-length": String((rewritten ?? base).length),
           };
           buffering = false;
           const upstreamRequest = startUpstream(outgoing);
           proxyReq = upstreamRequest;
           req.on("error", () => upstreamRequest.destroy());
           req.on("aborted", () => upstreamRequest.destroy());
-          upstreamRequest.end(rewritten ?? original);
+          upstreamRequest.end(rewritten ?? base);
         } catch {
           failBuffered();
         }
-      });
+      };
+      req.on("end", onEnd);
     } catch {
       dropIfUnforwarded();
       logFailure();
