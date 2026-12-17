@@ -503,6 +503,16 @@ describe("router metadata in the terminal error text", () => {
     );
   });
 
+  it("strips a body after a large run of unmatched opening braces", () => {
+    // A per-brace suffix rescan is quadratic here and would exceed the test timeout; the single
+    // matching-brace pass keeps it linear.
+    const prefix = `${"{".repeat(100_000)} diagnostic: `;
+    const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+    expect(stripRouterMetadata(`${prefix}${withAttempts([429, 404])}${suffix}`)).toBe(
+      `${prefix}${withoutMetadata}${suffix}`,
+    );
+  });
+
   it("removes the key from a body inside a balanced but invalid wrapper", () => {
     const prefix = "diagnostic { unexpected status 404 Not Found: ";
     const suffix = " }";

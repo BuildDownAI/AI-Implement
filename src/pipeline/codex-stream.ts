@@ -45,30 +45,29 @@ export function redactSecrets(text: string): string {
   return text.replace(SECRET_RE, "[redacted]");
 }
 
+const ROUTER_METADATA_KEY = "openrouter_metadata";
 /**
- * Returns the index just past the `}` matching the `{` at `start`, or -1 when the object is not
- * balanced. Braces inside a JSON string — including escaped quotes — do not count.
+ * Failed parse attempts rescan overlapping spans; cap their total size so a malformed text with many
+ * balanced but invalid wrappers cannot make the scan quadratic. Successful parses are disjoint and
+ * are not charged.
  */
-function matchingBrace(text: string, start: number): number {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let index = start; index < text.length; index++) {
-    const char = text[index];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === "{") depth++;
-    else if (char === "}") {
-      depth--;
-      if (depth === 0) return index + 1;
-    }
+const FAILED_PARSE_BUDGET_FACTOR = 2;
+const FAILED_PARSE_BUDGET_BASE = 100_000;
+
+function isJsonWhitespace(char: string): boolean {
+  return char === " " || char === "\t" || char === "\n" || char === "\r";
+}
+
+/** The first key-token start at or after `from`, or -1. `starts` is ascending. */
+function nextKeyAtOrAfter(starts: readonly number[], from: number): number {
+  let low = 0;
+  let high = starts.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (starts[mid] < from) low = mid + 1;
+    else high = mid;
   }
-  return -1;
+  return low < starts.length ? starts[low] : -1;
 }
 
 /**
@@ -79,6 +78,9 @@ function matchingBrace(text: string, start: number): number {
  * A text with no such object, including a JSON object without the key or a broken one, is returned
  * unchanged. A JSON array is not a provider error body (that is an object), so an input that is one
  * whole array is returned unchanged even when an element carries the key.
+ *
+ * One pass records each `{`'s matching `}` on a stack, so an unmatched brace costs constant time
+ * rather than rescanning the suffix, and only objects that contain a key token are parsed.
  */
 export function stripRouterMetadata(text: string): string {
   const trimmed = text.trim();
@@ -89,15 +91,73 @@ export function stripRouterMetadata(text: string): string {
       // Not one complete array: keep scanning for objects embedded in the text.
     }
   }
+  // Without the key's text no parsed object can carry it, so skip the scan entirely.
+  if (!text.includes(ROUTER_METADATA_KEY)) return text;
+
+  const length = text.length;
+  // The index just past the `}` matching the `{` at that index, or -1. A stack keeps the whole
+  // pass linear even when the text holds many unmatched opening braces.
+  const match = new Int32Array(length).fill(-1);
+  const open: number[] = [];
+  const keyStarts: number[] = [];
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  for (let index = 0; index < length; index++) {
+    const char = text[index];
+    if (open.length === 0 && !inString) {
+      // Outside every object, a quote in surrounding prose is not a JSON string delimiter.
+      if (char === "{") open.push(index);
+      continue;
+    }
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') {
+        inString = false;
+        if (
+          index - stringStart - 1 === ROUTER_METADATA_KEY.length &&
+          text.startsWith(ROUTER_METADATA_KEY, stringStart + 1)
+        ) {
+          let after = index + 1;
+          while (after < length && isJsonWhitespace(text[after])) after++;
+          // A string token followed by `:` is a key, not a value.
+          if (after < length && text[after] === ":") keyStarts.push(stringStart);
+        }
+      }
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      escaped = false;
+      stringStart = index;
+    } else if (char === "{") {
+      open.push(index);
+    } else if (char === "}") {
+      const start = open.pop();
+      if (start !== undefined) match[start] = index + 1;
+    }
+  }
+
   let out = "";
   let cursor = 0;
-  let start = text.indexOf("{");
-  while (start !== -1) {
-    const end = matchingBrace(text, start);
+  let index = 0;
+  let failedParseChars = 0;
+  const failedParseBudget = FAILED_PARSE_BUDGET_FACTOR * length + FAILED_PARSE_BUDGET_BASE;
+  while (index < length) {
+    const start = text.indexOf("{", index);
+    if (start === -1) break;
+    const end = match[start];
     // An unmatched brace before the body (a diagnostic prefix, say) must not hide it: try the
     // next opening brace instead of giving up on the rest of the text.
     if (end === -1) {
-      start = text.indexOf("{", start + 1);
+      index = start + 1;
+      continue;
+    }
+    const key = nextKeyAtOrAfter(keyStarts, start);
+    // No key token inside this object means none inside anything nested in it either.
+    if (key === -1 || key >= end) {
+      index = end;
       continue;
     }
     let parsed: unknown;
@@ -109,15 +169,18 @@ export function stripRouterMetadata(text: string): string {
     }
     // A balanced but invalid wrapper can contain a valid body, so look inside it too.
     if (!parsedOk) {
-      start = text.indexOf("{", start + 1);
+      failedParseChars += end - start;
+      if (failedParseChars > failedParseBudget) break;
+      index = start + 1;
       continue;
     }
-    if (record(parsed) && Object.prototype.hasOwnProperty.call(parsed, "openrouter_metadata")) {
+    if (record(parsed) && Object.prototype.hasOwnProperty.call(parsed, ROUTER_METADATA_KEY)) {
       const { openrouter_metadata: _metadata, ...rest } = parsed;
       out += text.slice(cursor, start) + JSON.stringify(rest);
       cursor = end;
     }
-    start = text.indexOf("{", end);
+    // A valid object without the key hides any key inside it, as before.
+    index = end;
   }
   return cursor === 0 ? text : out + text.slice(cursor);
 }
