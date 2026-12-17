@@ -139,8 +139,12 @@ export function setDeployPolicy(patch: Partial<DeployPolicy>): void {
   }
 }
 
-export function setLastActedCommit(sha: string): void {
-  getDb()
-    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
-    .run(LAST_ACTED_COMMIT_KEY, sha);
+/** `null` clears the record, restoring the state before a cycle that turned out not to act. */
+export function setLastActedCommit(sha: string | null): void {
+  const db = getDb();
+  if (sha === null) {
+    db.prepare("DELETE FROM settings WHERE key = ?").run(LAST_ACTED_COMMIT_KEY);
+    return;
+  }
+  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(LAST_ACTED_COMMIT_KEY, sha);
 }

@@ -698,7 +698,14 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
             const result = await selfDeployClient.start({ branch, requestedBy: "auto-deploy" });
             if ("reason" in result) {
               console.warn(`[deploy] Auto-deploy did not start: ${result.reason}`);
-            } else if (!result.alreadyActive && result.commit !== head) {
+            } else if (result.alreadyActive) {
+              // Another caller started a deploy between our status read and this call, so this
+              // cycle did not act on the observed head. Restore the previous value: leaving the
+              // head recorded would lose it, because the active deploy applies an older commit
+              // and the next cycle would see the newer head as already acted on.
+              setLastActedCommit(lastActedCommit);
+              console.log(`[deploy] Auto-deploy already active for ${result.commit.slice(0, 7)}; will retry ${head.slice(0, 7)} after it ends`);
+            } else if (result.commit !== head) {
               // The object resolves HEAD itself, one round trip after the cached read above. A push
               // landing in that window means the commit recorded as acted on is not the commit being
               // deployed, so correct it to what actually went out.

@@ -272,6 +272,36 @@ describe("a poll cycle's automatic deploy on the published path", () => {
     expect(policy.getLastActedCommit()).toBe(HEAD2);
   });
 
+  it("retries a newer head when start reports an older deploy already active", async () => {
+    policy.setDeployPolicy({ autoDeploy: true });
+    const HEAD2 = "3333333333333333333333333333333333333333";
+    // The status reads idle, but a deploy started by another caller between that read and our
+    // start call is still running an older commit. Leaving HEAD2 recorded as acted on would lose
+    // it: the older deploy applies HEAD and the next cycle would skip the newer head forever.
+    const fake = fakeFetch({
+      ...deployableRoutes(),
+      "GET /repos/BuildDownAI/AI-Implement/commits": { json: [{ sha: HEAD2 }] },
+      [`GET /repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD2}`]: { json: { status: "ahead", ahead_by: 2, behind_by: 0 } },
+      "POST /SelfDeploy/orchestrator/status": { json: { deploy: null, options: { applyFlyToml: false, buildOnFly: true } } },
+      "POST /SelfDeploy/orchestrator/start": [
+        { json: { deployId: "deploy-1", commit: HEAD, image: IMAGE, alreadyActive: true } },
+        { json: { deployId: "deploy-2", commit: HEAD2, image: IMAGE, alreadyActive: false } },
+      ],
+    }).install();
+    const registry = makeRegistry({ provider: makeProvider() });
+
+    await index.poll(deployable(), registry);
+    // The newer head was not consumed by the deploy that will apply an older commit.
+    expect(starts(fake)).toHaveLength(1);
+    expect(policy.getLastActedCommit()).toBeNull();
+
+    // The older deploy has ended: the newer head starts on the next cycle.
+    await index.poll(deployable(), registry);
+    expect(starts(fake)).toHaveLength(2);
+    expect(JSON.parse(starts(fake)[1].body)).toEqual({ branch: "testing", requestedBy: "auto-deploy" });
+    expect(policy.getLastActedCommit()).toBe(HEAD2);
+  });
+
   it("does nothing when the status read fails, warns once, and starts the deploy on the next cycle", async () => {
     policy.setDeployPolicy({ autoDeploy: true });
     const fake = fakeFetch({
