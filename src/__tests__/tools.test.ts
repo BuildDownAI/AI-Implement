@@ -35,6 +35,8 @@ import {
   pauseProjectTool,
   setProjectRunLimitTool,
   addProjectTool,
+  updateProjectSettingsTool,
+  UpdateProjectSettingsArgsSchema,
   setProjectAgentModeTool,
   SetProjectAgentModeArgsSchema,
   setProjectExecutionModeTool,
@@ -76,6 +78,7 @@ import { getIssueReportCard, getFleetReport } from "../report-card.js";
 import {
   setProjectAgentModeAction,
   setProjectExecutionModeAction,
+  updateProjectSettingsAction,
   setRunnerModeAction,
   pauseProjectAction,
   setRunLimitAction,
@@ -124,6 +127,7 @@ vi.mock("../admin.js", () => ({
   putProjectAgentConfigAction: vi.fn(),
   setProjectAgentModeAction: vi.fn(),
   setProjectExecutionModeAction: vi.fn(),
+  updateProjectSettingsAction: vi.fn(),
   setRunnerModeAction: vi.fn(),
   pauseProjectAction: vi.fn(),
   setRunLimitAction: vi.fn(),
@@ -2350,6 +2354,142 @@ describe("migrated write handlers (AII-713)", () => {
     });
   });
 
+  describe("update_project_settings", () => {
+    it("journals one ctx.run with the team key, settings and dryRun, and returns the action's reply", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      const runCalls: RunCall[] = [];
+      const result = await updateProjectSettingsTool(fakeContext("update_project_settings", runCalls), {
+        caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 } },
+      });
+      expect(updateProjectSettingsAction).toHaveBeenCalledWith("AII", { maxTurns: 30 }, false, expect.any(Object), expect.any(Object));
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      expect(runCalls).toEqual([{
+        name: "update-project-settings",
+        options: { maxRetryAttempts: 1 },
+        result: { ok: true, teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } } },
+      }]);
+    });
+
+    it.each([
+      ["no-settings", { ok: false, code: "no-settings" }],
+      ["mapping-not-found", { ok: false, code: "mapping-not-found" }],
+    ] as const)("returns the bare refusal %s", async (text, result) => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue(result);
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 } },
+      })).toEqual({ isError: true, content: [{ type: "text", text }] });
+    });
+
+    it("returns the save's own message for a refused value", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "invalid", error: "CPUs must be a whole number of 1 or more." });
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { machineCpus: 0 } },
+      })).toEqual({ isError: true, content: [{ type: "text", text: "CPUs must be a whole number of 1 or more." }] });
+    });
+
+    it("prefixes a Fly refusal with fly-not-eligible", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: false, code: "fly-not-eligible", reason: "no Fly sessions app configured (FLY_SESSIONS_APP)",
+      });
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { executionMode: "fly-machines" } },
+      })).toEqual({ isError: true, content: [{ type: "text", text: "fly-not-eligible: no Fly sessions app configured (FLY_SESSIONS_APP)" }] });
+    });
+
+    it("passes dryRun: true through and omits syncJobId when the action returns none", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: true, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      const result = await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 }, dryRun: true },
+      });
+      expect(updateProjectSettingsAction).toHaveBeenCalledWith("AII", { maxTurns: 30 }, true, expect.any(Object), expect.any(Object));
+      expect(JSON.parse(result.content[0].text)).not.toHaveProperty("syncJobId");
+      expect(JSON.parse(result.content[0].text).dryRun).toBe(true);
+    });
+
+    it("includes syncJobId when the action returns one", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: false,
+        changed: { workflowFile: { from: "a.yml", to: "b.yml" } }, syncJobId: 17,
+      });
+      const result = await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { workflowFile: "b.yml" } },
+      });
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ syncJobId: 17 });
+    });
+
+    it("audits the changed field names and dryRun, never an Extra Env name or value", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: true, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
+        args: { teamKey: "AII", settings: { maxTurns: 30 }, dryRun: true },
+      });
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=update_project_settings actor=admin@example.com role=admin result=ok kind=human teamKey=AII changed=maxTurns dryRun=true",
+      );
+      const logged = logSpy.mock.calls.flat().join(" ");
+      expect(logged).not.toContain("SUPER_SECRET");
+      expect(logged).not.toContain("leak-me");
+      logSpy.mockRestore();
+    });
+
+    it("audits changed=none for a refused call", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "no-settings" });
+      await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
+        args: { teamKey: "AII", settings: {} },
+      });
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=update_project_settings actor=admin@example.com role=admin result=error kind=human teamKey=AII changed=none dryRun=false",
+      );
+      logSpy.mockRestore();
+    });
+
+    it("refuses a caller without the admin role before the action runs", async () => {
+      vi.mocked(updateProjectSettingsAction).mockClear();
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: HUMAN_USER, args: { teamKey: "AII", settings: { maxTurns: 30 } },
+      })).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: update_project_settings requires the admin role" }] });
+      expect(updateProjectSettingsAction).not.toHaveBeenCalled();
+    });
+
+    it("requires teamKey and settings at the schema level", () => {
+      expect(UpdateProjectSettingsArgsSchema.safeParse({}).success).toBe(false);
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII" }).success).toBe(false);
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ settings: {} }).success).toBe(false);
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII", settings: {} }).success).toBe(true);
+    });
+
+    it("refuses unknown and excluded setting names rather than stripping them", () => {
+      for (const settings of [
+        { notASetting: 1 },
+        { extraEnv: { A: "b" } },
+        { owner: "org" },
+        { repo: "repo" },
+        { ticketingProvider: "jira" },
+        { ticketingConfig: { kind: "jira" } },
+      ]) {
+        expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII", settings }).success, JSON.stringify(settings)).toBe(false);
+      }
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII", settings: { maxTurns: 30 }, extra: 1 }).success).toBe(false);
+    });
+
+    it("accepts null to clear awsRegion and referenceRepos", () => {
+      expect(UpdateProjectSettingsArgsSchema.safeParse({
+        teamKey: "AII", settings: { awsRegion: null, referenceRepos: null },
+      }).success).toBe(true);
+    });
+  });
+
   describe("trigger_workflow_sync", () => {
     it("returns an embedded 400 and never calls the action when teamKey is missing", async () => {
       const result = await triggerWorkflowSyncTool(fakeContext("trigger_workflow_sync"), { caller: admin, args: {} });
@@ -3212,8 +3352,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(27);
-    expect(docs).toContain("twenty-seven declared write handlers");
+    expect(writes).toBe(28);
+    expect(docs).toContain("twenty-eight declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });

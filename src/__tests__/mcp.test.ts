@@ -49,6 +49,7 @@ import {
   setProjectRunLimitTool,
   importEnvironmentCredentialTool,
   addProjectTool,
+  updateProjectSettingsTool,
   setProjectExecutionModeTool,
   setKgBaseSettingsTool,
   triggerWorkflowSyncTool,
@@ -82,6 +83,7 @@ vi.mock("../admin.js", () => ({
   triggerWorkflowSyncAction: vi.fn(),
   clearDedupEntryAction: vi.fn(),
   setProjectExecutionModeAction: vi.fn(),
+  updateProjectSettingsAction: vi.fn(),
 }));
 
 /**
@@ -134,6 +136,7 @@ const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   set_project_run_limit: setProjectRunLimitTool,
   import_environment_credential: importEnvironmentCredentialTool,
   add_project: addProjectTool,
+  update_project_settings: updateProjectSettingsTool,
   set_project_execution_mode: setProjectExecutionModeTool,
   set_kg_base_settings: setKgBaseSettingsTool,
   trigger_workflow_sync: triggerWorkflowSyncTool,
@@ -152,6 +155,7 @@ const WRITE_TOOL_NAMES = new Set([
   "set_project_run_limit",
   "import_environment_credential",
   "add_project",
+  "update_project_settings",
   "trigger_workflow_sync",
   "clear_dispatch_dedup",
   "set_project_execution_mode",

@@ -61,6 +61,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
     case "apply_creation_settings": return { settings: { stageDefaults: "legacy" } };
     case "set_project_execution_mode": return { teamKey: "BDS", mode: "github-actions" };
+    case "update_project_settings": return { teamKey: "BDS", settings: { maxTurns: 10 } };
     case "start_deploy": return { branch: "testing", requestedBy: "test" };
     case "add_model_account": return {
       profileId: "grant-test", identity: "operator", agent: "claude",
