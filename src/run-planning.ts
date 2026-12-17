@@ -1,10 +1,10 @@
 import { readFileSync, existsSync, readdirSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { parseWorkflowMd } from "./workflow-md.js";
-import { postRunnerResult } from "./runner-result.js";
+import { buildRunnerResultBody, postRunnerResult } from "./runner-result.js";
 import { decodeRunConfig, type ResolvedAgentSnapshotV1 } from "./run-config.js";
-import { ConfiguredRunError, hasConfiguredIntent, prepareConfiguredRun, validateBorrowedConfiguredRun, type ConfiguredRun, type ConfiguredRunOptions } from "./run-autonomous.js";
+import { ConfiguredRunError, type RunnerCallTool, hasConfiguredIntent, prepareConfiguredRun, validateBorrowedConfiguredRun, type ConfiguredRun, type ConfiguredRunOptions } from "./run-autonomous.js";
 import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
 import { ClaudeCliExecutor } from "./pipeline/executor.js";
 import type { InvocationAttributionV1, InvokeParams, LLMResult } from "./pipeline/types.js";
@@ -15,27 +15,51 @@ import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResul
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
 
+export type PlanningExecutorResult = { status: number | null; stdout: string; stderr: string };
 export type PlanningExecutor = (
   prompt: string,
   args: string[],
   cwd: string,
-) => { status: number | null; stdout: string; stderr: string };
+) => PlanningExecutorResult | Promise<PlanningExecutorResult>;
 
 /** Asynchronous stage executor type for configured runs (AII-944); still referenced by the local full-loop options. */
 export type PlanningStageExecutor = (params: InvokeParams) => Promise<LLMResult>;
 
-const defaultExecutor: PlanningExecutor = (prompt, args, cwd) => {
-  const r = spawnSync("claude", [...args, "-p", prompt], {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    maxBuffer: 100 * 1024 * 1024,
+const PLANNING_MAX_BUFFER = 100 * 1024 * 1024;
+
+/** Async so the runner service's event loop keeps answering Restate while `claude` runs. Never rejects. */
+const defaultExecutor: PlanningExecutor = (prompt, args, cwd) =>
+  new Promise((resolve) => {
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const finish = (r: PlanningExecutorResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("claude", [...args, "-p", prompt], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      finish({ status: null, stdout: "", stderr: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    const collect = (into: Buffer[]) => (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > PLANNING_MAX_BUFFER) {
+        child.kill();
+        return;
+      }
+      into.push(chunk);
+    };
+    child.stdout?.on("data", collect(stdout));
+    child.stderr?.on("data", collect(stderr));
+    child.on("error", (err) => finish({ status: null, stdout: "", stderr: err.message }));
+    child.on("close", (status) =>
+      finish({ status, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() }));
   });
-  return {
-    status: r.status,
-    stdout: r.stdout?.toString() ?? "",
-    stderr: r.stderr?.toString() ?? "",
-  };
-};
 
 function requireEnv(n: string): string {
   const v = process.env[n];
@@ -115,6 +139,10 @@ export interface RunPlanningOptions {
    * They never bypass snapshot, bootstrap or trust validation. Production passes none: the grant comes from the envelope.
    */
   configured?: ConfiguredRunOptions;
+  /** Serve-mode terminal delivery (AII-2476); absent callers keep the HTTP callback. */
+  resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
+  /** Serve-mode tool request. Nothing reads it yet. */
+  callTool?: RunnerCallTool;
 }
 
 /** Only a bounded, credential-free category ever reaches a failure reason or diagnostic. */
@@ -389,9 +417,9 @@ export async function runPlanningLocally(
     ...policy.args,
   ];
   const executor = opts.executor ?? defaultExecutor;
-  let result: ReturnType<PlanningExecutor>;
+  let result: PlanningExecutorResult;
   try {
-    result = executor(prompt, args, opts.workspaceDir);
+    result = await executor(prompt, args, opts.workspaceDir);
   } finally {
     policy.cleanup();
   }
@@ -474,8 +502,12 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   const callbackUrl = envelopeCallbackUrl ?? process.env.RUNNER_CALLBACK_URL?.trim() ?? null;
   // Every result posted after the clone carries its outcomes, so a repository that missed is reported on the ticket.
   let referenceRepoResults: ReferenceRepoResult[] = [];
+  const report = async (params: Parameters<typeof postRunnerResult>[0]): Promise<void> => {
+    if (opts.resultSink) await opts.resultSink(buildRunnerResultBody(params));
+    else await postRunnerResult(params);
+  };
   const failConfigured = async (failureReason: string, attribution?: InvocationAttributionV1): Promise<{ exitCode: number; attribution?: InvocationAttributionV1 }> => {
-    await postRunnerResult({
+    await report({
       phase: "planning",
       workspaceDir,
       outcome: "failure",
@@ -536,7 +568,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   if (configured) {
     const outcome = await invokeConfiguredPlanning({ workspaceDir, prompt, configured, skills, spawnImpl: opts.spawnImpl, ownsLifecycle: true });
     if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution);
-    await postRunnerResult({
+    await report({
       phase: "planning",
       workspaceDir,
       outcome: "success",
@@ -551,7 +583,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   try {
     policy = setupPlanningWritePolicy(workspaceDir, skills);
   } catch {
-    await postRunnerResult({
+    await report({
       phase: "planning",
       workspaceDir,
       outcome: "failure",
@@ -571,14 +603,14 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
     ...policy.args,
   ];
   const executor = opts.executor ?? defaultExecutor;
-  let result: ReturnType<PlanningExecutor>;
+  let result: PlanningExecutorResult;
   try {
-    result = executor(prompt, args, workspaceDir);
+    result = await executor(prompt, args, workspaceDir);
   } finally {
     policy.cleanup();
   }
   if (result.status !== 0) {
-    await postRunnerResult({
+    await report({
       phase: "planning",
       workspaceDir,
       outcome: "failure",
@@ -589,7 +621,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
     });
     return { exitCode: 1 };
   }
-  await postRunnerResult({
+  await report({
     phase: "planning",
     workspaceDir,
     outcome: "success",

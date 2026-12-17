@@ -863,7 +863,7 @@ export async function handleRunnerResult(input: HandleRunnerResultInput): Promis
 /** Trusted result from the workflow-owned runner call. No recursive report forwarding. */
 export async function acceptRunnerCallResult(
   input: Omit<HandleRunnerResultInput, "authorization" | "secret">,
-  identity: { dispatchId: string; issueId: string; teamKey: string; phase: "implementation" | "gap-analysis" },
+  identity: { dispatchId: string; issueId: string; teamKey: string; phase: "planning" | "implementation" | "gap-analysis" },
 ): Promise<HandleRunnerResultOutput> {
   if (input.body.reviewFix !== undefined || input.body.phase !== identity.phase ||
       readAdmission(identity.dispatchId)?.lifecycleOwner.kind !== "restate") return bad(400, "invalid_owned_result");

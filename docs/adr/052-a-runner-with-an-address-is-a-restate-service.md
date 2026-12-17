@@ -71,3 +71,7 @@ The `run` handler may call the allowlisted read tools of the orchestrator's `orc
 ## Amendment 2026-12-09: Fly listener address
 
 Decision 8’s `:::9080` listener now applies to local Docker. On Fly, the process entry binds to `FLY_PRIVATE_IP`, port 9080, as resolved by `resolveRunnerServiceHost` in `src/runner-service.ts`. Local Docker retains the `::` host.
+
+## Amendment 2026-12-17: a planning runner is also a service
+
+A planning runner on Fly and local Docker is such a service too (AII-2476). `createRunnerService` reads `RUNNER_PHASE` from `deps.env`, the variable `session/lib.sh` exports. For `planning` the flight starts `runPlanning` and sends each `invocation` event to `PlanningRun.recordInvocation`; a planning run sends no `step` event. For every other value nothing changes: `runAutonomous` runs and `ImplementationRun` receives the records. `runPlanning` takes the same `resultSink` and `callTool` as `runAutonomous`. With a sink, each result body goes to the sink and no callback is posted; without one, the callback stays. The default planning executor now uses an asynchronous `spawn`, so the service's event loop can answer Restate while `claude` runs. `launchPlanningSession` accepts an optional `serve`, and `acceptRunnerCallResult` accepts the phase `planning`. No workflow calls the service yet, so no run changes. GitHub Actions planning has no address, gets no `serve`, and keeps the callback.

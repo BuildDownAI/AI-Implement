@@ -23,6 +23,7 @@ import { setInvocationListener } from "./pipeline/job-accounting.js";
 import { RestateStepReporter } from "./pipeline/reporter.js";
 import type { Step, InvocationRecordV1 } from "./pipeline/types.js";
 import { serviceCaller } from "./mcp-identity.js";
+import { runPlanning } from "./run-planning.js";
 import { runAutonomous, type RunAutonomousResult, type RunnerToolAnswer } from "./run-autonomous.js";
 
 /** The run id is the dispatch id, set by the launch (AII-2048). */
@@ -76,11 +77,18 @@ export type RunnerEvent =
   | { kind: "settled" }
   | { kind: "failed"; message: string };
 
+/** The seam shared by both run kinds: the flight supplies the sink and the tool call. */
+export type RunnerPipeline = (
+  options: Pick<import("./run-autonomous.js").RunAutonomousOptions, "reporter" | "resultSink" | "callTool">,
+) => Promise<RunAutonomousResult>;
+
 export interface RunnerServiceDeps {
   /** The dispatch id this service is named for. */
   runId: string;
   /** The pipeline. Tests pass a fake; production leaves it unset. */
-  runAutonomous?: (options: import("./run-autonomous.js").RunAutonomousOptions) => Promise<RunAutonomousResult>;
+  runAutonomous?: RunnerPipeline;
+  /** The planning pipeline, chosen when `RUNNER_PHASE` is `planning` (AII-2476). Tests pass a fake. */
+  runPlanning?: RunnerPipeline;
   /**
    * Observes each execution of an `ev-i` step's callback. The engine does not run a
    * callback whose completion is already journaled, so a count above one proves the
@@ -163,7 +171,7 @@ export class RunnerFlight {
   private cancelled: Error | undefined;
 
   constructor(
-    private readonly run: (options: import("./run-autonomous.js").RunAutonomousOptions) => Promise<RunAutonomousResult>,
+    private readonly run: RunnerPipeline,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly onPipelineActivity?: (active: boolean) => void,
     private readonly toolTimeouts: { toolTimeoutMs: number; toolLocalGraceMs: number } = {
@@ -287,8 +295,10 @@ export function runnerServiceName(runId: string): string {
 export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<string, unknown> {
   const runId = deps.runId.trim();
   if (!runId) throw new Error(`${RUNNER_ID_ENV} is required to name a runner service`);
-  const runPipeline = deps.runAutonomous ?? runAutonomous;
   const env = deps.env ?? process.env;
+  const planning = env.RUNNER_PHASE?.trim() === "planning";
+  const runPipeline: RunnerPipeline = planning ? (deps.runPlanning ?? runPlanning) : (deps.runAutonomous ?? runAutonomous);
+  const recordTarget = planning ? { service: "PlanningRun", method: "recordInvocation" } : { service: "ImplementationRun", method: "recordInvocation" };
   const toolTimeoutMs = deps.toolTimeoutMs ?? RUNNER_TOOL_TIMEOUT_MS;
   const toolLocalGraceMs = deps.toolLocalGraceMs ?? RUNNER_TOOL_LOCAL_GRACE_MS;
   const flights = new Map<string, RunnerFlight>();
@@ -338,8 +348,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
       }
       if (event.kind === "invocation") {
         ctx.genericSend({
-          service: "ImplementationRun",
-          method: "recordInvocation",
+          ...recordTarget,
           key: input.workflowKey,
           parameter: event.record,
           inputSerde: restate.serde.json,

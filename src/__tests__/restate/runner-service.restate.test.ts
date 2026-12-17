@@ -40,6 +40,8 @@ import {
   RUNNER_SERVICE_PORT,
   createRunnerService,
   runnerServiceName,
+  type RunnerPipeline,
+  type RunnerServiceDeps,
   startRunnerServiceServer,
 } from "../../runner-service.js";
 import type { GhSpawn } from "../../pipeline/review-ledger.js";
@@ -76,6 +78,19 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 const RUNNER_HOST = "127.0.0.1";
 /** The server under test runs with two-second invoker timeouts (startVariants below). */
 const SERVER_INACTIVITY_TIMEOUT_MS = 2_000;
+
+/** The eight shared scenarios run for both run kinds; `RUNNER_PHASE` chooses which pipeline the service starts. */
+const KINDS = ["implementation", "planning"] as const;
+type RunKind = (typeof KINDS)[number];
+const CASES = VARIANTS.flatMap(([label]) => KINDS.map(kind => ({ label, kind })));
+
+/** The service for one run kind: the fake pipeline goes to the seam that kind starts. */
+function kindService(kind: RunKind, deps: Omit<RunnerServiceDeps, "runAutonomous" | "runPlanning"> & { pipeline: RunnerPipeline }): ServiceDefinition<string, unknown> {
+  const { pipeline, env, ...rest } = deps;
+  return kind === "planning"
+    ? createRunnerService({ ...rest, env: { ...env, RUNNER_PHASE: "planning" }, runPlanning: pipeline })
+    : createRunnerService({ ...rest, ...(env ? { env } : {}), runAutonomous: pipeline });
+}
 
 /** A second endpoint the Restate server under test can reach. */
 interface RunnerEndpoint {
@@ -536,7 +551,7 @@ describe("runner call diagnostics", () => {
 });
 
 describe("Runner_<runId> Restate service (AII-2034)", () => {
-  it.each(VARIANTS)("a tool call reaches orchestratorTools with the service caller and returns its answer (%s)", async label => {
+  it.each(CASES)("a tool call reaches orchestratorTools with the service caller and returns its answer ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const tools = createFakeOrchestratorTools();
@@ -544,9 +559,9 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     tools.setAnswer(answer);
     const args = { query: "past lessons", limit: 3 };
     let result: unknown;
-    const endpoint = await registerRunner(env, [createRunnerService({
+    const endpoint = await registerRunner(env, [kindService(kind, {
       runId,
-      runAutonomous: async options => {
+      pipeline: async options => {
         result = await options.callTool!("kg_hybrid_search", args);
         return { exitCode: 0 };
       },
@@ -588,17 +603,17 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     held.release();
   }, 60_000);
 
-  it.each(VARIANTS)("cancelling while the callee is held ends the run as cancelled (%s)", async label => {
+  it.each(CASES)("cancelling while the callee is held ends the run as cancelled ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const service = runnerServiceName(runId);
     const tools = createFakeOrchestratorTools();
     const held = tools.holdNextCall();
-    const endpoint = await registerRunner(env, [createRunnerService({
+    const endpoint = await registerRunner(env, [kindService(kind, {
       runId,
       toolTimeoutMs: 60_000,
       toolLocalGraceMs: 10_000,
-      runAutonomous: async options => {
+      pipeline: async options => {
         await options.callTool!("kg_hybrid_search", { query: "held for cancel" });
         return { exitCode: 0 };
       },
@@ -691,12 +706,12 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(failure).toHaveLength(2001);
   });
 
-  it.each(VARIANTS)("a signed call to Runner_<runId>.run settles without a result body (%s)", async (label) => {
+  it.each(CASES)("a signed call to Runner_<runId>.run settles without a result body ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const state = fakeState({ exitCode: 3 });
     state.gate.release();
-    const endpoint = await registerRunner(env, createRunnerService({ runId, runAutonomous: fakePipeline(state) }));
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
     endpoints.push(endpoint);
     const result = await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "workflow-key" });
     expect(result).toBeNull();
@@ -705,13 +720,13 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).toContain("ev-0");
   });
 
-  it.each(VARIANTS)("returns the last result body after settlement, including across restart (%s)", async label => {
+  it.each(CASES)("returns the last result body after settlement, including across restart ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const finish = gate("result pipeline settlement");
-    const body = { phase: "implementation" as const, outcome: "failure" as const, comments: [{ body: "summary" }], failureReason: "failed" };
+    const body = { phase: kind, outcome: "failure" as const, comments: [{ body: "summary" }], failureReason: "failed" };
     let starts = 0;
-    const endpoint = await registerRunner(env, createRunnerService({ runId, runAutonomous: async options => {
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: async options => {
       starts++;
       await options.resultSink?.({ ...body, failureReason: "earlier result" });
       await finish.wait();
@@ -853,12 +868,12 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     }
   });
 
-  it.each(VARIANTS)("an unsigned or invalidly signed request is rejected before the pipeline runs (%s)", async (label) => {
+  it.each(CASES)("an unsigned or invalidly signed request is rejected before the pipeline runs ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const service = runnerServiceName(runId);
     const state = fakeState();
-    const endpoint = await registerRunner(env, createRunnerService({ runId, runAutonomous: fakePipeline(state) }));
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
     endpoints.push(endpoint);
     expect(await directStatus(endpoint.port, {})).toBe(401);
     expect(await directStatus(endpoint.port, { "x-restate-signature-scheme": "v1", "x-restate-jwt-v1": "not-a-jwt" })).toBe(401);
@@ -903,12 +918,12 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(names).toEqual(["ev-0"]);
   }, 60_000);
 
-  it.each(VARIANTS)("stopping the runner endpoint ends the caller after the three-attempt kill policy (%s)", async (label) => {
+  it.each(CASES)("stopping the runner endpoint ends the caller after the three-attempt kill policy ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const service = runnerServiceName(runId);
     const state = fakeState();
-    const endpoint = await registerRunner(env, createRunnerService({ runId, runAutonomous: fakePipeline(state) }));
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
     endpoints.push(endpoint);
     const pending = callService<RunAutonomousResult>(env.baseUrl(), service, "run", { workflowKey: "workflow-key" }).then(() => null, (error: Error) => error);
     const invocation = await waitForInvocation(env, service);
@@ -965,7 +980,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(state.starts).toBe(1);
   }, 60_000);
 
-  it.each(VARIANTS)("two runners with two run ids each receive only their own call (%s)", async (label) => {
+  it.each(CASES)("two runners with two run ids each receive only their own call ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const firstId = randomUUID();
     const secondId = randomUUID();
@@ -973,8 +988,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const second = fakeState({ exitCode: 22 });
     first.gate.release();
     second.gate.release();
-    const firstEndpoint = await registerRunner(env, createRunnerService({ runId: firstId, runAutonomous: fakePipeline(first) }));
-    const secondEndpoint = await registerRunner(env, createRunnerService({ runId: secondId, runAutonomous: fakePipeline(second) }));
+    const firstEndpoint = await registerRunner(env, kindService(kind, { runId: firstId, pipeline: fakePipeline(first) }));
+    const secondEndpoint = await registerRunner(env, kindService(kind, { runId: secondId, pipeline: fakePipeline(second) }));
     endpoints.push(firstEndpoint, secondEndpoint);
     const [firstResult, secondResult] = await Promise.all([
       callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(firstId), "run", { workflowKey: "one" }),
@@ -1007,7 +1022,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(state.starts).toBe(1);
   });
 
-  it.each(VARIANTS)("a credential-bearing failure is scrubbed from the input, event and terminal error (%s)", async (label) => {
+  it.each(CASES)("a credential-bearing failure is scrubbed from the input, event and terminal error ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const service = runnerServiceName(runId);
@@ -1017,9 +1032,9 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const marker = `nonsecret-marker-${randomUUID()}`;
     const state = fakeState(undefined, `pipeline failed near ${marker} with ${envSecret} and ${tokenSecret}`);
     state.gate.release();
-    const endpoint = await registerRunner(env, createRunnerService({
+    const endpoint = await registerRunner(env, kindService(kind, {
       runId,
-      runAutonomous: fakePipeline(state),
+      pipeline: fakePipeline(state),
       env: { MODEL_API_KEY: envSecret },
     }));
     endpoints.push(endpoint);
@@ -1160,6 +1175,60 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(text).not.toContain("prompt");
     expect(text).not.toContain("modelOutput");
   }, 60_000);
+});
+
+describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
+  /** Stand-ins for the two workflows' `recordInvocation`, keyed like the real ones. */
+  function recorders() {
+    const calls: Array<{ service: string; key: string; record: InvocationRecordV1 }> = [];
+    const make = (name: string) => restate.object({
+      name,
+      handlers: { recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); } },
+    });
+    return { calls, services: [make("PlanningRun"), make("ImplementationRun")] };
+  }
+
+  it.each(CASES.filter(({ kind }) => kind === "planning"))("a planning run goes to runPlanning and its last result returns ($label)", async ({ label }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const planning = vi.fn(async (options: Parameters<RunnerPipeline>[0]) => {
+      await options.resultSink!({ phase: "planning", outcome: "success", comments: [{ body: "first" }] });
+      await options.resultSink!({ phase: "planning", outcome: "success", comments: [{ body: "plan" }] });
+      return { exitCode: 0 };
+    });
+    const autonomous = vi.fn(async () => ({ exitCode: 0 }));
+    endpoints.push(await registerRunner(env, createRunnerService({ runId, env: { RUNNER_PHASE: "planning" }, runPlanning: planning, runAutonomous: autonomous })));
+    expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId }))
+      .toEqual({ phase: "planning", outcome: "success", comments: [{ body: "plan" }] });
+    expect(planning).toHaveBeenCalledTimes(1);
+    expect(autonomous).not.toHaveBeenCalled();
+  });
+
+  it.each(["implementation", undefined, "gap-analysis", "other"].map(phase => ({ phase })))("RUNNER_PHASE=$phase starts runAutonomous and not runPlanning", async ({ phase }) => {
+    const env = envs.get(VARIANTS[0][0])!;
+    const runId = randomUUID();
+    const planning = vi.fn(async () => ({ exitCode: 0 }));
+    const autonomous = vi.fn(async () => ({ exitCode: 0 }));
+    endpoints.push(await registerRunner(env, createRunnerService({ runId, env: phase ? { RUNNER_PHASE: phase } : {}, runPlanning: planning, runAutonomous: autonomous })));
+    await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+    expect(autonomous).toHaveBeenCalledTimes(1);
+    expect(planning).not.toHaveBeenCalled();
+  });
+
+  it.each(CASES)("an invocation event goes to $kind's workflow only ($label)", async ({ label, kind }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const sent = recorders();
+    const record = invocationRecord(runId, "snapshot", 1);
+    endpoints.push(await registerRunner(env, [
+      kindService(kind, { runId, pipeline: async () => { recordInvocation(record); return { exitCode: 0 }; } }),
+      ...sent.services,
+    ]));
+    await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" });
+    await eventually(() => sent.calls.length, length => length === 1, { label: "the recordInvocation send" });
+    await settle(200);
+    expect(sent.calls).toEqual([{ service: kind === "planning" ? "PlanningRun" : "ImplementationRun", key: "wf-key", record }]);
+  });
 });
 
 describe("runner-service listen host (AII-2272)", () => {
