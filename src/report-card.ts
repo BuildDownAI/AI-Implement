@@ -1,5 +1,6 @@
 import { loadStoredAbTests, loadStoredSnapshot } from "./agent-run-preparation.js";
 import { estimateCallCost, type ModelPriceRates } from "./model-price-estimate.js";
+import type { ProviderUseRow } from "./pipeline/types.js";
 import { cut, toInvocation, toInvocationWithUsage, type ParsedInvocationUsage } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
@@ -157,10 +158,24 @@ export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" 
   stageAvgDurationMs: number | null;
 }
 
+/** One model on one OpenRouter provider; a sum is null when no row gave a value. */
+export interface ProviderAggregate {
+  model: string;
+  provider: string | null;
+  calls: number;
+  failedCalls: number;
+  recoveredCalls: number;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  costUsd: number | null;
+  generationMs: number | null;
+}
+
 export interface FleetReport {
   abTest: Array<{ projectKey: string; stage: AbTestStageName; first: AbTestGroup; second: AbTestGroup }>;
   byRepo: RepoAggregate[];
   byModel: ModelAggregate[];
+  byProvider: ProviderAggregate[];
   oneShotPct: number | null;
   eventualPct: number | null;
   planning: {
@@ -907,6 +922,24 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     }
     return group;
   };
+  const providerGroups = new Map<string, ProviderAggregate>();
+  const addProviderUse = (model: string, rows: ProviderUseRow[] | null) => {
+    for (const use of rows ?? []) {
+      const key = JSON.stringify([model, use.provider]);
+      let entry = providerGroups.get(key);
+      if (!entry) {
+        entry = { model, provider: use.provider, calls: 0, failedCalls: 0, recoveredCalls: 0, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null };
+        providerGroups.set(key, entry);
+      }
+      entry.calls += use.calls;
+      if (use.status !== 200) entry.failedCalls += use.calls;
+      if (use.recovered) entry.recoveredCalls += use.calls;
+      if (use.tokensIn !== null) entry.tokensIn = (entry.tokensIn ?? 0) + use.tokensIn;
+      if (use.tokensOut !== null) entry.tokensOut = (entry.tokensOut ?? 0) + use.tokensOut;
+      if (use.costUsd !== null) entry.costUsd = (entry.costUsd ?? 0) + use.costUsd;
+      if (use.generationMs !== null) entry.generationMs = (entry.generationMs ?? 0) + use.generationMs;
+    }
+  };
   for (const row of calls) {
     const group = modelGroup(row);
     group.dispatchIds.add(row.dispatch_id);
@@ -914,8 +947,15 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     a.calls++;
     if (row.status === "failed") a.failedCalls++;
     if (row.status === "timed_out") a.timedOutCalls++;
-    addCallTotals(a, toInvocationWithUsage(row), prices);
+    const parsed = toInvocationWithUsage(row);
+    addCallTotals(a, parsed, prices);
+    addProviderUse(cut(row.model), parsed.providerUse);
   }
+  const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const byProvider = Array.from(providerGroups.values()).sort((a, b) =>
+    compareText(a.model, b.model)
+    || b.calls - a.calls
+    || (a.provider === null ? (b.provider === null ? 0 : 1) : b.provider === null ? -1 : compareText(a.provider, b.provider)));
   // A frozen implementation selection can attribute a stopped job before its first call.
   // Any real call remains authoritative, even when it belongs to another stage.
   const calledDispatchIds = new Set(calls.map(row => row.dispatch_id));
@@ -1368,6 +1408,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   return {
     byRepo,
     byModel,
+    byProvider,
     abTest,
     oneShotPct,
     eventualPct,
