@@ -61,7 +61,7 @@ import { anonymousImageReadable, availableHeadDeployable, githubImagePublished, 
 import { clearDeployHold, getDeployStartedAt, isDeployHeld, setDeployHold } from "./deploy-hold.js";
 import { decideAvailabilityAction, getDeployPolicy, getLastActedCommit, setLastActedCommit } from "./deploy-policy.js";
 import { canSelfDeploy, createRestateDrainProbes, readKgSourceRepo, parseKgSourceRepo, runSelfDeployFlyctl } from "./deploy.js";
-import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, type SelfDeployClient } from "./restate/self-deploy.js";
+import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, isActiveSelfDeploy, type SelfDeployClient } from "./restate/self-deploy.js";
 import { getInFlightWork } from "./in-flight-work.js";
 import { remediateStuckJob } from "./stuck-watchdog.js";
 import { finalizeImplementation } from "./implementation-finalize.js";
@@ -642,25 +642,46 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
       const resolvedConfig = { ...config, selfDeployTarget: resolvedPollTarget };
       const availability = getAvailability();
       const head = availability?.headCommit ?? null;
-      const imageReady = await availableHeadDeployable({
-        availability,
-        target: resolvedPollTarget,
-        kgSourceRepo: config.kgSourceRepo,
-        imageApp: process.env.FLY_IMAGE_APP || undefined,
-        reads: {
-          published: (commit, context) => githubImagePublished(config.githubAppId, config.githubAppPrivateKey, resolvedPollTarget, commit, context),
-          readable: (image) => anonymousImageReadable(image),
-        },
-      });
+      const configured = canSelfDeploy(resolvedConfig);
+      const lastActedCommit = getLastActedCommit();
 
-      const action = decideAvailabilityAction({
-        configured: canSelfDeploy(resolvedConfig),
+      // One status read, made only when this cycle could act. It answers two things the published
+      // path cannot: with `buildOnFly` on, SelfDeploy builds the image itself, so no published image
+      // is waited for; and a deploy already running must block the cycle before it records a commit.
+      // A build holds no hold yet, so without this the poll would start a newer commit, get
+      // `alreadyActive`, and record a commit that deploy will never apply.
+      let imageReady: boolean | null = null;
+      let deployActive = false;
+      if (configured && availability?.available === true && head && head !== lastActedCommit) {
+        try {
+          const status = await selfDeployClient.status();
+          if (isActiveSelfDeploy(status.deploy)) deployActive = true;
+          else if (status.options.buildOnFly && !config.kgSourceRepo) imageReady = true;
+        } catch (err) {
+          // Acting on a state it could not read is worse than waiting: the next cycle tries again.
+          console.warn(`[deploy] Self-deploy status read failed, trying again next cycle: ${err instanceof Error ? err.message : String(err)}`);
+          deployActive = true;
+        }
+      }
+
+      const action = deployActive ? "none" : decideAvailabilityAction({
+        configured,
         available: availability?.available ?? null,
         headCommit: head,
         held: isDeployHeld(),
         policy: getDeployPolicy(),
-        lastActedCommit: getLastActedCommit(),
-        imageReady,
+        lastActedCommit,
+        // With buildOnFly on the image counts as ready as it is, so the published image is not read.
+        imageReady: imageReady ?? await availableHeadDeployable({
+          availability,
+          target: resolvedPollTarget,
+          kgSourceRepo: config.kgSourceRepo,
+          imageApp: process.env.FLY_IMAGE_APP || undefined,
+          reads: {
+            published: (commit, context) => githubImagePublished(config.githubAppId, config.githubAppPrivateKey, resolvedPollTarget, commit, context),
+            readable: (image) => anonymousImageReadable(image),
+          },
+        }),
       });
 
       if (action !== "none" && head) {

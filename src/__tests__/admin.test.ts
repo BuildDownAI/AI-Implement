@@ -5605,6 +5605,24 @@ describe("GET /api/deployment-status", () => {
     }
   });
 
+  it("reports no image readiness when buildOnFly is on, because no published image is needed", async () => {
+    const running = "4444444444444444444444444444444444444444";
+    const head = "5555555555555555555555555555555555555555";
+    const moved = { available: true, runningCommit: running, headCommit: head, checkedAt: 1_700_000_000_000, isDowngrade: false };
+    availabilityMock.mockReturnValue(moved);
+    const target = { owner: "BuildDownAI", repo: "AI-Implement", branch: "testing", runningCommit: running };
+    // The poll read the head's image and found it not published, which the route reports with the option off.
+    await (await import("../deploy-availability.js")).availableHeadDeployable({
+      availability: moved, target, kgSourceRepo: null, imageApp: undefined,
+      reads: { published: async () => false, readable: async () => true },
+    });
+    const token = await login("secret");
+    const off = fakeSelfDeploy({ status: vi.fn(async () => ({ deploy: null, options: { applyFlyToml: false, buildOnFly: false } })) });
+    expect((await statusRequest(token, { selfDeploy: off, selfDeployTarget: target })).body.imageReadiness).toBe("not-published");
+    const on = fakeSelfDeploy({ status: vi.fn(async () => ({ deploy: null, options: { applyFlyToml: false, buildOnFly: true } })) });
+    expect((await statusRequest(token, { selfDeploy: on, selfDeployTarget: target })).body.imageReadiness).toBeNull();
+  });
+
   it("keeps a resolved false distinct from unknown", async () => {
     availabilityMock.mockReturnValue({
       available: false,
@@ -5750,6 +5768,40 @@ describe("POST /api/deploy-policy", () => {
     const selfDeploy = fakeSelfDeploy();
     expect((await policyRequest(token, { applyFlyToml: "true" }, { selfDeploy })).statusCode).toBe(400);
     expect(selfDeploy.setOptions).not.toHaveBeenCalled();
+  });
+
+  it("stores buildOnFly in SelfDeploy state, sending only the field the caller gave", async () => {
+    const token = await login("secret");
+    // The object keeps the stored value of a field the caller left out, so a save of one option must not reset the other.
+    const stored = { applyFlyToml: true, buildOnFly: false };
+    const selfDeploy = fakeSelfDeploy({
+      status: vi.fn(async () => ({ deploy: null, options: { ...stored } })),
+      setOptions: vi.fn(async (options) => { Object.assign(stored, options); return { ok: true as const, options: { ...stored } }; }),
+    });
+    const res = await policyRequest(token, { buildOnFly: true }, { selfDeploy });
+    expect(res.statusCode).toBe(200);
+    expect(selfDeploy.setOptions).toHaveBeenCalledWith({ buildOnFly: true });
+    expect(stored).toEqual({ applyFlyToml: true, buildOnFly: true });
+  });
+
+  it("rejects a non-boolean buildOnFly", async () => {
+    const token = await login("secret");
+    const selfDeploy = fakeSelfDeploy();
+    expect((await policyRequest(token, { buildOnFly: "true" }, { selfDeploy })).statusCode).toBe(400);
+    expect(selfDeploy.setOptions).not.toHaveBeenCalled();
+  });
+
+  it("accepts buildOnFly on a control-plane machine, where applyFlyToml is refused", async () => {
+    const token = await login("secret");
+    vi.stubEnv("FLY_IMAGE_APP", "owned-images");
+    try {
+      const selfDeploy = fakeSelfDeploy();
+      const res = await policyRequest(token, { buildOnFly: true }, { selfDeploy });
+      expect(res.statusCode).toBe(200);
+      expect(selfDeploy.setOptions).toHaveBeenCalledWith({ buildOnFly: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("returns the full policy so the page renders the server's view", async () => {

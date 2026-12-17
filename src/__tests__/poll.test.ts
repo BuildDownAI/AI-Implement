@@ -154,47 +154,173 @@ describe("a poll cycle's automatic deploy on the published path", () => {
   const RUNNING = "1111111111111111111111111111111111111111";
   const HEAD = "2222222222222222222222222222222222222222";
   const IMAGE = "ghcr.io/builddownai/ai-implement-orchestrator:testing-2222222";
+  // The SelfDeploy object's answer when no deploy is running and the option is off. The poll reads it
+  // once before it checks the published image, so every actionable cycle needs this route.
+  const NO_DEPLOY = { deploy: null, options: { applyFlyToml: false, buildOnFly: false } };
   // An orchestrator without a knowledge graph, watching testing while it runs an older commit.
   // flyOrchestratorApp and the SelfDeploy object's key are both FLY_APP_NAME in production.
-  const deployable = () => makeAppConfig({
+  const deployable = (runningCommit = RUNNING) => makeAppConfig({
     githubAppPrivateKey: makeAppPrivateKey(),
     flyDeployToken: "fly-deploy-token",
     flyOrchestratorApp: "orchestrator",
-    selfDeployTarget: { owner: "BuildDownAI", repo: "AI-Implement", branch: "testing", runningCommit: RUNNING },
+    selfDeployTarget: { owner: "BuildDownAI", repo: "AI-Implement", branch: "testing", runningCommit },
   });
+  const deployableRoutes = () => ({
+    ...EVERY_CYCLE,
+    "GET /app": { json: { slug: "ai-implement" } },
+    "GET /orgs/BuildDownAI/installation": { json: { id: 1, permissions: { contents: "read", statuses: "read" } } },
+    "POST /app/installations/1/access_tokens": { json: { token: "installation-token", expires_at: "2099-01-01T00:00:00Z" } },
+    "GET /repos/BuildDownAI/AI-Implement/pulls": { json: [] },
+    "GET /repos/BuildDownAI/AI-Implement/commits": { json: [{ sha: HEAD }] },
+    [`GET /repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD}`]: { json: { status: "ahead", ahead_by: 1, behind_by: 0 } },
+    "POST /SetupChecks/orchestrator/get": { json: null },
+  });
+  const starts = (fake: ReturnType<typeof fakeFetch>) => fake.calls.filter((call) => call.path === "/SelfDeploy/orchestrator/start");
+  const statusReads = (fake: ReturnType<typeof fakeFetch>) => fake.calls.filter((call) => call.path === "/SelfDeploy/orchestrator/status");
 
   it("starts nothing, and records nothing, until the head's image can be deployed, then starts it once", async () => {
     policy.setDeployPolicy({ autoDeploy: true });
     const fake = fakeFetch({
-      ...EVERY_CYCLE,
-      "GET /app": { json: { slug: "ai-implement" } },
-      "GET /orgs/BuildDownAI/installation": { json: { id: 1, permissions: { contents: "read", statuses: "read" } } },
-      "POST /app/installations/1/access_tokens": { json: { token: "installation-token", expires_at: "2099-01-01T00:00:00Z" } },
-      "GET /repos/BuildDownAI/AI-Implement/pulls": { json: [] },
-      "GET /repos/BuildDownAI/AI-Implement/commits": { json: [{ sha: HEAD }] },
-      // The head is one commit past the running one, as GitHub's compare answers it.
-      [`GET /repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD}`]: { json: { status: "ahead", ahead_by: 1, behind_by: 0 } },
-      "POST /SetupChecks/orchestrator/get": { json: null },
+      ...deployableRoutes(),
+      "POST /SelfDeploy/orchestrator/status": { json: NO_DEPLOY },
       // The status lands after the push: none on the first cycle, success on the second.
       [`GET /repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`]: [{ json: [] }, { json: [{ context: "orchestrator-image/public", state: "success" }] }],
       "GET /token": { json: { token: "anonymous-token" } },
       "HEAD /v2/builddownai/ai-implement-orchestrator/manifests/testing-2222222": { status: 200 },
       "POST /SelfDeploy/orchestrator/start": { json: { deployId: "deploy-1", commit: HEAD, image: IMAGE, alreadyActive: false } },
     }).install();
-    const starts = () => fake.calls.filter((call) => call.path === "/SelfDeploy/orchestrator/start");
     const registry = makeRegistry({ provider: makeProvider() });
 
     await index.poll(deployable(), registry);
-    expect(starts()).toHaveLength(0);
+    expect(starts(fake)).toHaveLength(0);
     expect(policy.getLastActedCommit()).toBeNull();
 
     await index.poll(deployable(), registry);
-    expect(starts()).toHaveLength(1);
-    expect(JSON.parse(starts()[0].body)).toEqual({ branch: "testing", requestedBy: "auto-deploy" });
+    expect(starts(fake)).toHaveLength(1);
+    expect(JSON.parse(starts(fake)[0].body)).toEqual({ branch: "testing", requestedBy: "auto-deploy" });
     expect(policy.getLastActedCommit()).toBe(HEAD);
 
     await index.poll(deployable(), registry);
-    expect(starts()).toHaveLength(1);
+    expect(starts(fake)).toHaveLength(1);
+  });
+
+  it("starts a new head with no published image when buildOnFly is on, and reads no publication status", async () => {
+    policy.setDeployPolicy({ autoDeploy: true });
+    const fake = fakeFetch({
+      ...deployableRoutes(),
+      "POST /SelfDeploy/orchestrator/status": { json: { deploy: null, options: { applyFlyToml: false, buildOnFly: true } } },
+      "POST /SelfDeploy/orchestrator/start": { json: { deployId: "deploy-1", commit: HEAD, image: IMAGE, alreadyActive: false } },
+    }).install();
+
+    await index.poll(deployable(), makeRegistry({ provider: makeProvider() }));
+
+    expect(starts(fake)).toHaveLength(1);
+    expect(statusReads(fake)).toHaveLength(1);
+    expect(policy.getLastActedCommit()).toBe(HEAD);
+    // No publication status read and no registry probe: the deploy builds the image itself.
+    expect(fake.calls.filter((call) => call.path.endsWith("/statuses"))).toEqual([]);
+    expect(fake.calls.filter((call) => call.path === "/token" || call.path.startsWith("/v2/"))).toEqual([]);
+  });
+
+  it("starts nothing with the option off when no image is published, and records nothing", async () => {
+    policy.setDeployPolicy({ autoDeploy: true });
+    const fake = fakeFetch({
+      ...deployableRoutes(),
+      "POST /SelfDeploy/orchestrator/status": { json: NO_DEPLOY },
+      [`GET /repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`]: { json: [] },
+    }).install();
+
+    await index.poll(deployable(), makeRegistry({ provider: makeProvider() }));
+    await index.poll(deployable(), makeRegistry({ provider: makeProvider() }));
+
+    expect(starts(fake)).toHaveLength(0);
+    expect(policy.getLastActedCommit()).toBeNull();
+  });
+
+  it("does nothing while a deploy is active, then starts the newer head once that deploy ends", async () => {
+    policy.setDeployPolicy({ autoDeploy: true });
+    const HEAD2 = "3333333333333333333333333333333333333333";
+    const active = {
+      deployId: "deploy-1",
+      // A build has no hold yet: the draining record with `building` is what keeps the poll off it.
+      phase: "draining", building: true,
+      target: { repo: "BuildDownAI/AI-Implement", branch: "testing", commit: HEAD, image: IMAGE, source: "published" },
+      requestedBy: "auto-deploy", startedAt: 1, finishedAt: null, reason: null,
+    };
+    let head = HEAD;
+    let status: { deploy: Record<string, unknown> | null; options: { applyFlyToml: boolean; buildOnFly: boolean } } = { deploy: active, options: { applyFlyToml: false, buildOnFly: true } };
+    const fake = fakeFetch({
+      ...deployableRoutes(),
+      "GET /repos/BuildDownAI/AI-Implement/commits": () => ({ json: [{ sha: head }] }),
+      [`GET /repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD2}`]: { json: { status: "ahead", ahead_by: 2, behind_by: 0 } },
+      "POST /SelfDeploy/orchestrator/status": () => ({ json: status }),
+      "POST /SelfDeploy/orchestrator/start": () => ({ json: { deployId: "deploy-2", commit: head, image: IMAGE, alreadyActive: false } }),
+    }).install();
+    const registry = makeRegistry({ provider: makeProvider() });
+
+    await index.poll(deployable(), registry);
+    expect(starts(fake)).toHaveLength(0);
+    expect(policy.getLastActedCommit()).toBeNull();
+
+    // The build finishes into a completed deploy, and a newer commit lands while it was running.
+    status = { deploy: { ...active, phase: "succeeded", building: undefined, finishedAt: 2 }, options: status.options };
+    head = HEAD2;
+    await index.poll(deployable(), registry);
+
+    expect(starts(fake)).toHaveLength(1);
+    expect(JSON.parse(starts(fake)[0].body)).toEqual({ branch: "testing", requestedBy: "auto-deploy" });
+    expect(policy.getLastActedCommit()).toBe(HEAD2);
+  });
+
+  it("does nothing when the status read fails, warns once, and starts the deploy on the next cycle", async () => {
+    policy.setDeployPolicy({ autoDeploy: true });
+    const fake = fakeFetch({
+      ...deployableRoutes(),
+      "POST /SelfDeploy/orchestrator/status": [
+        { status: 500, text: "restate unavailable" },
+        { json: { deploy: null, options: { applyFlyToml: false, buildOnFly: true } } },
+      ],
+      "POST /SelfDeploy/orchestrator/start": { json: { deployId: "deploy-1", commit: HEAD, image: IMAGE, alreadyActive: false } },
+    }).install();
+    const warn = vi.mocked(console.warn);
+    warn.mockClear();
+
+    await index.poll(deployable(), makeRegistry({ provider: makeProvider() }));
+    expect(starts(fake)).toHaveLength(0);
+    expect(policy.getLastActedCommit()).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    await index.poll(deployable(), makeRegistry({ provider: makeProvider() }));
+    expect(starts(fake)).toHaveLength(1);
+    expect(policy.getLastActedCommit()).toBe(HEAD);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the SelfDeploy status once per actionable cycle, and not for a head it already acted on or when no new head exists", async () => {
+    const registry = makeRegistry({ provider: makeProvider() });
+    const acted = fakeFetch({
+      ...deployableRoutes(),
+      "POST /SelfDeploy/orchestrator/status": { json: NO_DEPLOY },
+      [`GET /repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`]: { json: [] },
+    }).install();
+    // A new head this orchestrator has not acted on: one read.
+    await index.poll(deployable(), registry);
+    expect(statusReads(acted)).toHaveLength(1);
+    // A head already acted on: none, even though the cycle still runs its image check.
+    policy.setLastActedCommit(HEAD);
+    await index.poll(deployable(), registry);
+    expect(statusReads(acted)).toHaveLength(1);
+    expect(starts(acted)).toHaveLength(0);
+
+    // No new head: availability is false, so the status is not read either.
+    const same = fakeFetch({
+      ...deployableRoutes(),
+      "GET /repos/BuildDownAI/AI-Implement/commits": { json: [{ sha: HEAD }] },
+      "POST /SelfDeploy/orchestrator/status": { json: NO_DEPLOY },
+    }).install();
+    await index.poll(deployable(HEAD), registry);
+    expect(statusReads(same)).toHaveLength(0);
+    expect(starts(same)).toHaveLength(0);
   });
 
   it("reads a watched owner the App is not installed on with a token from an account it is installed on, then starts the deploy once", async () => {
@@ -211,6 +337,7 @@ describe("a poll cycle's automatic deploy on the published path", () => {
       "GET /repos/BuildDownAI/AI-Implement/commits": { json: [{ sha: HEAD }] },
       [`GET /repos/BuildDownAI/AI-Implement/compare/${RUNNING}...${HEAD}`]: { json: { status: "ahead", ahead_by: 1, behind_by: 0 } },
       "POST /SetupChecks/orchestrator/get": { json: null },
+      "POST /SelfDeploy/orchestrator/status": { json: NO_DEPLOY },
       [`GET /repos/BuildDownAI/AI-Implement/commits/${HEAD}/statuses`]: [{ json: [] }, { json: [{ context: "orchestrator-image/public", state: "success" }] }],
       "GET /token": { json: { token: "anonymous-token" } },
       "HEAD /v2/builddownai/ai-implement-orchestrator/manifests/testing-2222222": { status: 200 },
