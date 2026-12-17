@@ -30,7 +30,7 @@ function input(extra: Partial<DispatchFlyGapfillInput> = {}): DispatchFlyGapfill
     flySessionsRegion: null, flyOrchestratorApp: null, sessionImage: "runner:latest",
     runnerCallbackBaseUrl: "https://orch.example", tenantId: null, anthropicApiKey: "key", claudeOAuthToken: null,
     runnerCallbackUrl: "https://orch.example/callback", runToken: "result", runProgressToken: "progress",
-    decision: { kind: "legacy" }, onBeforeLaunch: vi.fn(), ...extra,
+    runName: "gap-fill-d-1", dispatchId: "d-1", decision: { kind: "legacy" }, onBeforeLaunch: vi.fn(), ...extra,
   };
 }
 beforeEach(() => { vi.mocked(getRepoPromptFiles).mockReturnValue("use"); mocks.create.mockReset(); mocks.create.mockImplementation(async (_token, _app, config) => ({ id: "m", name: config.name, config: config.config })); });
@@ -38,10 +38,10 @@ beforeEach(() => { vi.mocked(getRepoPromptFiles).mockReturnValue("use"); mocks.c
 it("preserves defaults and returns only safe machine identity", async () => {
   const result = await dispatchFlyGapfill(input());
   const config = mocks.create.mock.calls[0]![2];
-  expect(config.name).toBe("session-aii-1");
-  expect(config.config.metadata).not.toHaveProperty("dispatch_id");
+  expect(config.name).toBe("gap-fill-d-1");
+  expect(config.config.metadata.dispatch_id).toBe("d-1");
   expect(decodeRunConfig(config.config.env.AI_IMPLEMENT_RUN_CONFIG)).not.toHaveProperty("reviewFix");
-  expect(result).toEqual({ machine: { id: "m", name: "session-aii-1" }, resolvedImage: "runner:latest" });
+  expect(result).toEqual({ machine: { id: "m", name: "gap-fill-d-1" }, resolvedImage: "runner:latest" });
 });
 it("carries a supplied baseBranch and omits it when not given", async () => {
   await dispatchFlyGapfill(input({ baseBranch: "ai-implement/feature/eng-7" }));
@@ -141,7 +141,7 @@ it("passes the resolved repository image to persistence before creating the mach
 });
 it("carries the run name, dispatch metadata and backend-aware marker", async () => {
   const reviewFix = makeReviewFixRunConfig({ executionBackend: "fly-machines" }).reviewFix;
-  await dispatchFlyGapfill(input({ runName: "review-d-1", dispatchId: "d-1", reviewFix }));
+  await dispatchFlyGapfill(input({ runName: "review-d-1", reviewFix }));
   const config = mocks.create.mock.calls[0]![2];
   expect(config.name).toBe("review-d-1");
   expect(config.config.metadata.dispatch_id).toBe("d-1");
@@ -262,12 +262,12 @@ it.each([
 });
 
 it.each([false, true])("passes optional serve through the Fly gap-fill launch (%s)", async (enabled) => {
-  const serve = { identityKey: "publickeyv1_abc", runnerId: "run-42" };
+  const serve = { identityKey: "publickeyv1_abc" };
   await dispatchFlyGapfill(input(enabled ? { serve } : {}));
   const config = mocks.create.mock.calls.at(-1)![2].config;
   expect(config).not.toHaveProperty("services");
   for (const [key, value] of Object.entries({
-    AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: serve.runnerId, RESTATE_IDENTITY_KEY: serve.identityKey,
+    AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: input().dispatchId, RESTATE_IDENTITY_KEY: serve.identityKey,
   })) {
     if (enabled) expect(config.env).toHaveProperty(key, value);
     else expect(config.env).not.toHaveProperty(key);
@@ -299,9 +299,21 @@ it.each(["use", "ignore"] as const)("local gap-fill forwards repo prompt setting
   await dispatchLocalGapfill({
     mapping: makeMapping(), issue: { id: "i", identifier: "AII-1", title: "t" }, prNumber: 7,
     githubToken: "gh", image: "runner:latest", orchestratorUrl: "https://orch.example",
-    runnerCallbackUrl: "https://orch.example/callback", runToken: "result", anthropicApiKey: "key", retryPolicy: null,
+    runnerCallbackUrl: "https://orch.example/callback", runToken: "result", anthropicApiKey: "key", retryPolicy: null, dispatchId: "d-1",
   });
   const cfg = decodeRunConfig(vi.mocked(startLocalRunnerContainer).mock.calls.at(-1)![0].extraEnv!.AI_IMPLEMENT_RUN_CONFIG);
   if (setting === "ignore") expect(cfg).toHaveProperty("repoPromptFiles", "ignore");
   else expect(cfg).not.toHaveProperty("repoPromptFiles");
+});
+
+it("local gap-fill hands its container the serve payload and the dispatch id a serving runner takes as its id", async () => {
+  const { dispatchLocalGapfill } = await import("../local-gapfill.js");
+  const { startLocalRunnerContainer } = await import("../local-docker.js");
+  const serve = { identityKey: "publickeyv1_abc" };
+  await dispatchLocalGapfill({
+    mapping: makeMapping(), issue: { id: "i", identifier: "AII-1", title: "t" }, prNumber: 7,
+    githubToken: "gh", image: "runner:latest", orchestratorUrl: "https://orch.example",
+    runnerCallbackUrl: "https://orch.example/callback", runToken: "result", anthropicApiKey: "key", retryPolicy: null, dispatchId: "d-1", serve,
+  });
+  expect(startLocalRunnerContainer).toHaveBeenLastCalledWith(expect.objectContaining({ serve, dispatchId: "d-1" }));
 });

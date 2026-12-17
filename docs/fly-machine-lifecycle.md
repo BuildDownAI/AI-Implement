@@ -2,7 +2,7 @@
 
 How a pipeline's Fly machine is created, reused, stopped, and destroyed. Today only `kg-refresh` keeps a machine (AII-1106); every other Fly run (`purpose: session`) is one-shot: created per run and destroyed by the stop path or the reaper. Decision record: [ADR 037](adr/037-a-durable-runner-is-a-profile-object-that-owns-one-kept-machine.md).
 
-The sessions app and region live in the `RunnerBackend/fly-machines` Restate object ([ADR 039](adr/039-runner-settings-live-in-per-backend-restate-objects-with-one-contract.md)). `getFlySessionsConfig` (`src/orchestrator-settings.ts`) stays synchronous and reads a process cache that `refreshRunnerBackendCache()` fills from the object at boot and once per poll cycle, so a change takes effect at the next dispatch, with no restart. The tool itself does not refresh the cache; its callers do: the Settings save (`handlePostSettings`, `src/admin.ts`) refreshes after `set_runner_backend` returns, and the `/mcp` door (`src/mcp.ts`) does the same after a successful `set_runner_backend` call, before it answers. Any other write waits for the per-poll refresh. At boot, dispatch and startup reconciliation wait for the registration hook to seed the objects and refresh the cache. Change the app only when no Fly run is in flight: one-shot monitors read a run in the old app as destroyed. During a Restate outage the cache keeps the last value read; before the first successful read, or after a read returns an empty object, app and region are null. `FLY_SESSIONS_APP` / `FLY_SESSIONS_REGION`, else the `fly_sessions_*` settings rows, supply only boot seed input when the object is empty; they never supply runtime fallback values. A later env var applies only through seeding at a boot where the object is empty. The token stays in `FLY_SESSIONS_TOKEN`.
+The sessions app and region live in the `RunnerBackend/fly-machines` Restate object ([ADR 039](adr/039-runner-settings-live-in-per-backend-restate-objects-with-one-contract.md)). `getFlySessionsConfig` (`src/orchestrator-settings.ts`) stays synchronous and reads a process cache that `refreshRunnerBackendCache()` fills from the object at boot and once per poll cycle, so a change takes effect at the next dispatch, with no restart. The tool itself does not refresh the cache; its callers do: the Settings save (`handlePostSettings`, `src/admin.ts`) refreshes after `set_runner_backend` returns, and the `/mcp` door (`src/mcp.ts`) does the same after a successful `set_runner_backend` call, before it answers. Any other write waits for the per-poll refresh. At boot, dispatch and the reaper's first sweep wait for the registration hook to seed the objects and refresh the cache. Change the app only when no Fly run is in flight: one-shot monitors read a run in the old app as destroyed. During a Restate outage the cache keeps the last value read; before the first successful read, or after a read returns an empty object, app and region are null. `FLY_SESSIONS_APP` / `FLY_SESSIONS_REGION`, else the `fly_sessions_*` settings rows, supply only boot seed input when the object is empty; they never supply runtime fallback values. A later env var applies only through seeding at a boot where the object is empty. The token stays in `FLY_SESSIONS_TOKEN`.
 
 ## Optional runner service
 
@@ -46,19 +46,19 @@ stops otherwise behave as before.
 | `FlyMachineProfile/<pipeline>` object | Identity of the one kept machine, who holds it, the idle timer, the scrub on release, the destroy on expiry. Never sees the run's env. | `src/restate/fly-machine-profile.ts` |
 | `KgRefresh` workflow | `claim` before dispatch, `attach` after a create, `release` at the end, stop (not destroy) on timeout and cancel. | `src/restate/kg-refresh-workflow.ts` |
 | The workflow's `dispatch-<attempt>` step | The Fly writes that need the run's tokens: `create`, or `update` then `start`. Tokens are minted and consumed inside this step and never reach a handler input or the journal. | `launchKeptMachine` in `src/restate/kg-refresh-production.ts`, called from the Fly sender in `src/restate/kg-refresh-senders.ts` |
-| Reaper | Backstop only: skips `durable-runner` machines, destroys one past its `durable_until` (rule `durable-expired`). | `src/reaper.ts` |
+| Reaper | Backstop only: skips `durable-runner` machines, destroys one past its `durable_until` (rule `durable-expired`). | the `MachineReaper` object (`src/restate/machine-reaper.ts`), its rules in `src/reaper.ts` |
 
 The Fly write stays in the workflow's step, not in the object, because a handler input is journaled (ADR 037 section 2).
 
 ## Machine metadata
 
-`buildSessionMachineConfig` stamps `purpose`, defaulting to `session`. A kept machine also carries `pipeline` and `dispatch_id`; the keys are constants in `src/restate/fly-machine-profile.ts`.
+`buildSessionMachineConfig` stamps `purpose`, defaulting to `session`, and every machine's `dispatch_id`. A kept machine also carries `pipeline`. The keys are constants in `src/durable-runner.ts`, re-exported by `src/restate/fly-machine-profile.ts`, which defines `durable_until`.
 
 | Key | Value | Set by |
 |---|---|---|
 | `purpose` | `session` (default) or `durable-runner` | the dispatch step |
 | `pipeline` | `kg-refresh` | the dispatch step, only for a durable runner |
-| `dispatch_id` | the workflow's dispatch id | the dispatch step, only for a durable runner |
+| `dispatch_id` | the launch's dispatch id; the reaper keeps a machine while that dispatch's admission is unreleased | every launch |
 | `durable_until` | epoch seconds: release time + idle timeout + 1 day | the object's `release` scrub |
 
 ## A run's life
@@ -131,7 +131,7 @@ The dispatch step is journaled as `dispatch-<attempt>`; the `step` state value s
 - **Expire** destroys the machine (in the recorded app) only if it was released at exactly `releasedAt` and nobody holds it since. A newer `claim` and `release` moves `lastUsedAt`, so the older timer does nothing.
 - **Reaper backstop (`durable-expired`).** The reaper skips every `purpose: durable-runner` machine, bypassing the dispatch_log rules, and destroys one only when `durable_until` is in the past. A missing `durable_until` keeps the machine; a corrupt one counts as expired. This covers an owner lost with the Restate store.
 
-- **Every destroy outside the object is recorded and refuses a `durable-runner` machine (AII-1144).** The legacy monitor (`monitor-stopped`, `monitor-timeout`), the stuck-watchdog stop (`ttl-stop`), the admin stop endpoints (`admin-stop`), the planning cleanup (`planning-end`) and `stopBackendRun` (`backend-stop`) all call `destroyMachineRecorded` (`src/backend-run.ts`). It logs `[fly] destroying machine <id> reason=<reason>`, records a `reaper_actions` row `destroy:<reason>`, then destroys. For a `purpose: durable-runner` machine it instead stops it if started, logs `[fly] kept machine <id> owned by FlyMachineProfile; stop instead of destroy`, and records `durable-skip:<reason>`. To find who destroyed a machine, open `/admin#reaper` (or `GET /api/reaper/recent`) and read the `ruleMatched` of the row for its id. Boot reconciliation (`startupReconciliation`) skips durable-runner machines too, recording `durable-skip:startup-reconcile`, rather than destroying them as orphans or stale-terminal. Only the object (`expire`, `destroy-unscrubbed`) and the reaper (`durable-expired`) call `destroyMachine` directly.
+- **Every destroy outside the object is recorded and refuses a `durable-runner` machine (AII-1144).** The legacy monitor (`monitor-stopped`, `monitor-timeout`), the stuck-watchdog stop (`ttl-stop`), the admin stop endpoints (`admin-stop`), the planning cleanup (`planning-end`) and `stopBackendRun` (`backend-stop`) all call `destroyMachineRecorded` (`src/backend-run.ts`). It logs `[fly] destroying machine <id> reason=<reason>`, records a `reaper_actions` row `destroy:<reason>`, then destroys. For a `purpose: durable-runner` machine it instead stops it if started, logs `[fly] kept machine <id> owned by FlyMachineProfile; stop instead of destroy`, and records `durable-skip:<reason>`. To find who destroyed a machine, open `/admin#reaper` (or `GET /api/reaper/recent`) and read the `ruleMatched` of the row for its id. Only the object (`expire`, `destroy-unscrubbed`) and the reaper call `destroyMachine` directly, and of the reaper's rules only `durable-expired` reaches a durable-runner machine.
 
 ## Rollback
 
@@ -146,8 +146,8 @@ Revert the change. A kept machine left behind is destroyed by the reaper once it
 
 Review-fix attempts use fresh session machines (`auto_destroy: false`), never a kept
 `FlyMachineProfile` machine. Production routes Fly and local attempts to the container
-worker, while new container admission remains gated off in `selectedEntry` pending
-its separate rollout. The worker reconciles uncertain launches by persisted identity
+worker, and admits a new container attempt once its prerequisites hold (`decideAdmission`,
+`src/restate/review-fix-production.ts`). The worker reconciles uncertain launches by persisted identity
 or one exact attempt-name match and retains occupancy until terminal inspection
 confirms stop, including after a lost cancellation acknowledgement.
 

@@ -30,7 +30,7 @@ import {
   resolvePrDispatchBudget,
 } from "./config.js";
 import type { RepoMapping } from "./config.js";
-import { recordReaperAction, markDispatched, closeDb, getDb, getDispatchedRows, deleteDispatched } from "./dedup.js";
+import { markDispatched, closeDb, getDb, getDispatchedRows, deleteDispatched } from "./dedup.js";
 import { reconcileDispatched } from "./dedup-reconcile.js";
 import { canDispatch, acquireDispatch, type DispatchKind, type AcquireDispatchOutcome } from "./dispatch-gate.js";
 import {
@@ -69,7 +69,7 @@ import type { StuckWatchdogConfig } from "./stuck-watchdog.js";
 import { handleAdminRequest } from "./admin.js";
 import type { AdminDeps } from "./admin.js";
 import { trackerAccounting, type TrackerAccounting } from "./job-accounting.js";
-import { initLogTable, appendLog, recordGhaRunCompleted, type MachineSize, countPriorDispatches, completeOrphanedPlanningJobs, attachJobRunIdIfMissing, updateJobRunId, updateJobStatus, updateJobPrUrl, markJobNotified, getInFlightJobs, getInFlightIssueIds, getUnnotifiedTerminalJobs, getClaimedRunIds, suppressStaleNotifications, invalidateNonce, getJobById, getJobByMachineId, getJobByDispatchId, getRecentFailedRunUrls } from "./log.js";
+import { initLogTable, appendLog, recordGhaRunCompleted, type MachineSize, countPriorDispatches, completeOrphanedPlanningJobs, attachJobRunIdIfMissing, updateJobRunId, updateJobStatus, updateJobPrUrl, markJobNotified, getInFlightJobs, getInFlightIssueIds, getUnnotifiedTerminalJobs, getClaimedRunIds, suppressStaleNotifications, invalidateNonce, getJobById, getJobByDispatchId, getRecentFailedRunUrls } from "./log.js";
 import { listParked, recordDispatchFailure, recordDispatchSuccess, shouldCountFailure, initDispatchBreakerTable, parkIssue, prBudgetParkMessage, isParked, breakerPhaseFor, breakerProject, claimPrBudgetNotice, prBudgetMarker, releasePrBudgetNotice, prBudgetTrackerCommentOwed, markTripNotified, type BreakerSubject } from "./dispatch-breaker.js";
 import type { Job, JobStatus } from "./log.js";
 import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallationToken, mintSourceTokenOrJwt, githubTokenSourceBootRequirements, operatorRefreshTokenKey } from "./github-app-auth.js";
@@ -108,8 +108,7 @@ import { postStatusComment } from "./status-events.js";
 import { buildRunUrl, classifyCompletion, deriveLastSuccessfulStage, monitorFailureCommentPrefix, renderClassification, shouldPostMonitorClassificationComment } from "./completion-classification.js";
 import { classifyFlyMachine, classifyLocalContainer, destroyMachineRecorded } from "./backend-run.js";
 import { getMachine, listMachines, updateMachine, generateSessionToken, generateMachineNonce, fetchMachineLogs, updateMachineMetadata, readMachineExitCode } from "./fly-machines.js";
-import { reconcileRestateMachine, reconcileRestateLocalContainers, isDurableRunnerMachine, safeDestroyMachine, sweepOrphanedMachines } from "./reaper.js";
-import type { ReaperHelpers } from "./reaper.js";
+import { reconcileRestateLocalContainers } from "./reaper.js";
 import { getRunnerMode, initSettingsTable, resolveExecutionBackend, resolveRunnerCallbackBaseUrl, checkForcedPathEligibility, type ExecutionBackend } from "./runner-mode.js";
 import { handleGitHubWebhook, type GitHubEventDependencies, type KgPrCheckConfig } from "./webhook.js";
 import { initReconciliationTable } from "./reconciliation.js";
@@ -198,6 +197,7 @@ import { join } from "node:path";
 import { checkPipelineSchedules } from "./restate/pipeline-schedule.js";
 import { checkKgSidecarHealth, probeKgSidecarAfterBoot } from "./restate/kg-sidecar-health.js";
 import { checkDiskSpace } from "./restate/disk-space.js";
+import { machineReaperFor, sweepMachines } from "./restate/machine-reaper.js";
 import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/endpoint.js";
 import { resolveReviewProcess } from "./review-process.js";
 import { createProductionTrackerExportServices, createTrackerExportIngressClient } from "./restate/tracker-export.js";
@@ -213,25 +213,6 @@ import type { KgRefreshHandle } from "./kg-refresh.js";
 import { beginCycle, isCurrentCycle, getPollStats, parsePollIntervalMs, runWithDeadline } from "./poll-cycle.js";
 import { effectiveAccessCode, PLACEHOLDER_ACCESS_CODE } from "./admin-session.js";
 import { scrubOperatorLegacyTokens } from "./restate/operator-legacy-scrub.js";
-
-/**
- * The reaper's helper callbacks. The KgRefresh workflow owns kg-refresh rows, so the
- * reaper has no kg-refresh hook (AII-901).
- */
-export function makeReaperHelpers(config: AppConfig, registry: ProviderRegistry): ReaperHelpers {
-  return {
-    resetTicket: async (job) => {
-      const provider = await providerForJob(registry, job);
-      if (provider) await resetTicket(provider, job);
-    },
-    postSessionLogs: async (job, context) => {
-      const provider = await providerForJob(registry, job);
-      if (provider) await postSessionLogs(config, provider, job, context);
-    },
-    findPrForIssue: async (repo, issueIdentifier) =>
-      (await findPrForIssue(config, repo, issueIdentifier))?.url ?? null,
-  };
-}
 
 // ---------- Configuration ----------
 
@@ -1082,17 +1063,16 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
     const inFlightMachineIds = getInFlightJobs()
       .map((j) => j.machineId)
       .filter((id): id is string => Boolean(id));
-    await reconcileRestateLocalContainers(reaperConfig(config, registry), inFlightMachineIds);
+    await reconcileRestateLocalContainers(reaperConfig(config), inFlightMachineIds);
   }
 
-  // Sweep for orphaned/stale/aged-out Fly machines
-  await sweepOrphanedMachines(reaperConfig(config, registry), makeReaperHelpers(config, registry));
+  // Sweep for orphaned and leftover Fly machines
+  await sweepMachines(reaperConfig(config));
 
   // Reconciliation for admission reservations whose launch response or process was lost
   // (AII-783 review): a committed reservation with no confirmed release eventually frees
-  // its slot here, mirroring the reaper's own machine max-age sweep above. Each candidate
-  // is checked against its actual backend state before release — age alone is not proof
-  // of termination (PR #681 review).
+  // its slot here. Each candidate is checked against its actual backend state before
+  // release — age alone is not proof of termination (PR #681 review).
   for (const released of await sweepStaleAdmissions((candidate) => confirmAdmissionTerminated(config, candidate))) {
     console.log(
       `[admission] released stale reservation dispatch=${released.dispatchId} mapping=${released.mappingKey} age_ms=${released.ageMs}`,
@@ -1907,6 +1887,8 @@ export async function dispatchSession(
       runPublicationToken?: string;
       /** `legacy` for today's path; `launch` carries the snapshot and the one-shot bootstrap. */
       managedAuth: Extract<ManagedDispatchDecision, { kind: "legacy" | "launch" }>;
+      /** The caller-held reservation's dispatch id, or the one minted for this launch. */
+      dispatchId: string;
       /** Call immediately before the actual launch call (createMachine / the local
        *  Docker spawn) — everything the backend does before this point (minting a
        *  credential, resolving an image) is provably side-effect-free for the
@@ -2025,6 +2007,7 @@ export async function dispatchSession(
       runProgressToken: tokens.runProgressToken ?? "",
       runPublicationToken: tokens.runPublicationToken,
       managedAuth: managedDecision,
+      dispatchId,
       markLaunchAttempted,
     });
   } catch (err) {
@@ -2155,7 +2138,7 @@ export async function dispatchFlyMachine(
     isDefinitiveLaunchFailure: isDefinitiveFlyRejectionError,
     branchInfo: shadow ? undefined : { fieldValue: baseBranchFieldValue, defaultBranch: mapping.defaultBranch },
     backend: async (input) => {
-      const launched = await launchImplementationFlySession({ config, issue, mapping, baseBranch, shadow, input, isGroupingParentDispatch });
+      const launched = await launchImplementationFlySession({ config, issue, mapping, baseBranch, shadow, input, isGroupingParentDispatch, dispatchId: input.dispatchId });
       // postDispatch reads ghToken only for GitHub Actions, so the session result never carries one.
       return { ...launched, ghToken: "" };
     },
@@ -2198,7 +2181,7 @@ export async function dispatchLocalDocker(
     isDefinitiveLaunchFailure: isDefinitiveLocalDockerLaunchFailure,
     branchInfo: { fieldValue: baseBranchFieldValue, defaultBranch: mapping.defaultBranch },
     backend: async (input) => {
-      const launched = await launchImplementationLocalSession({ config, issue, mapping, baseBranch, input, isGroupingParentDispatch });
+      const launched = await launchImplementationLocalSession({ config, issue, mapping, baseBranch, input, isGroupingParentDispatch, dispatchId: input.dispatchId });
       // postDispatch reads ghToken only for GitHub Actions, so the session result never carries one.
       return { ...launched, ghToken: "" };
     },
@@ -3180,32 +3163,6 @@ async function monitorLocalDockerJob(
   }
 }
 
-/** Remove AI-Working label and reset issue state after a failed/timed-out job. */
-async function resetTicket(provider: TicketingProvider, job: Job): Promise<void> {
-  if (!job.issueId) return;
-  // See markReadyForReview: guard the scope rather than passing "" downstream.
-  if (!job.teamKey) {
-    console.error(`[monitor] Cannot reset ticket ${job.issueIdentifier}: job has no teamKey`);
-    return;
-  }
-  try {
-    const applied = await provider.clearWorkingState(job.issueId, job.teamKey, job.phase === "planning" ? "planning" : "implementation");
-
-    // Clear the dedup entry so the issue can be re-dispatched. Safe even when the
-    // reset was refused (issue already Merged): the dispatch bucket only selects
-    // Ready/"Plan Approved", so a Merged issue cannot re-dispatch.
-    deleteDispatched(job.issueId);
-
-    if (applied) {
-      console.log(`[monitor] Reset ticket ${job.issueIdentifier}: cleared working state and dedup`);
-    } else {
-      console.log(`[monitor] ${job.issueIdentifier} already Merged — reset suppressed, dedup cleared`);
-    }
-  } catch (err) {
-    console.error(`[monitor] Failed to reset Linear issue ${job.issueIdentifier}:`, err);
-  }
-}
-
 // ---------- Completion notifications ----------
 
 /**
@@ -3432,18 +3389,11 @@ export async function reportJobCompletion(config: AppConfig, registry: ProviderR
 
 // ---------- Startup reconciliation ----------
 
-/**
- * On orchestrator startup, lists all running Fly machines and reconciles them
- * against the dispatch log.  Orphans and stale machines are destroyed
- * immediately; valid in-progress machines are left for the normal monitor.
- */
-function reaperConfig(config: AppConfig, registry: ProviderRegistry) {
+function reaperConfig(config: AppConfig) {
   return {
     flySessionsToken: config.flySessionsToken,
     flySessionsApp: config.flySessionsApp,
     flyOrchestratorApp: config.flyOrchestratorApp,
-    registry,
-    getMappings,
     reaperDryRun: config.reaperDryRun,
     notifyType: config.notifyType,
     notifyWebhookUrl: config.notifyWebhookUrl,
@@ -3451,96 +3401,14 @@ function reaperConfig(config: AppConfig, registry: ProviderRegistry) {
   };
 }
 
-async function startupReconciliation(config: AppConfig, registry: ProviderRegistry): Promise<void> {
+/**
+ * At boot, removes the local containers that finished Restate runs left behind. Fly machines wait for the first poll's
+ * `sweepMachines`, which boot runs right after.
+ */
+async function startupReconciliation(config: AppConfig): Promise<void> {
   if (getRunnerMode().mode === "local") {
-    await reconcileRestateLocalContainers(reaperConfig(config, registry));
+    await reconcileRestateLocalContainers(reaperConfig(config));
   }
-  if (!config.flySessionsToken || !config.flySessionsApp) return;
-
-  console.log("[startup] Running machine reconciliation...");
-
-  let machines;
-  try {
-    machines = await listMachines(config.flySessionsToken, config.flySessionsApp);
-  } catch (err) {
-    console.error("[startup] Failed to list machines for reconciliation:", err);
-    return;
-  }
-
-  if (machines.length === 0) {
-    console.log("[startup] No machines found, reconciliation complete");
-    return;
-  }
-
-  console.log(`[startup] Reconciling ${machines.length} machine(s)...`);
-
-  let destroyed = 0;
-  let resumed = 0;
-
-  for (const machine of machines) {
-    if (machine.state === "destroyed") continue;
-
-    // Skip machines not owned by this orchestrator (same logic as reaper.ts).
-    const machineOrchestrator = machine.config?.metadata?.orchestrator_app;
-    if (config.flyOrchestratorApp && machineOrchestrator !== config.flyOrchestratorApp) {
-      continue;
-    }
-
-    // A durable-runner machine is owned by a FlyMachineProfile object, not a dispatch_log
-    // row: a missing or terminal row is its normal state, so neither rule below may see it.
-    // Only the object's expire and the reaper's durable-expired may destroy it.
-    if (isDurableRunnerMachine(machine)) {
-      console.log(`[startup] Keeping durable-runner machine ${machine.id} (owned by FlyMachineProfile)`);
-      try {
-        recordReaperAction({
-          ruleMatched: "durable-skip:startup-reconcile",
-          machineId: machine.id,
-          tenantId: null,
-          issueIdentifier: null,
-          ageSeconds: Math.floor((Date.now() - new Date(machine.created_at).getTime()) / 1000),
-          dryRun: config.reaperDryRun,
-        });
-      } catch (err) {
-        console.error("[startup] Failed to record durable-skip:", err);
-      }
-      continue;
-    }
-
-    const job = getJobByMachineId(machine.id);
-
-    if (!job) {
-      // No dispatch log entry — orphan
-      await safeDestroyMachine(reaperConfig(config, registry), machine.id, "startup-orphan");
-      if (!config.reaperDryRun) destroyed++;
-      continue;
-    }
-
-    // AII-791: boot recovery never finalizes a Restate-owned attempt, even one that
-    // looks orphaned or stale from this row's own status — Restate's own workflow
-    // owns confirming its termination.
-    if (await reconcileRestateMachine(reaperConfig(config, registry), job, machine.id,
-      Math.floor((Date.now() - new Date(machine.created_at).getTime()) / 1000), "startup-stale-terminal")) continue;
-
-    const isTerminal =
-      job.status === "completed" || job.status === "review_failed" || job.status === "failed" || job.status === "timed_out";
-    if (isTerminal) {
-      // Job is done but machine was left running (e.g. service crashed mid-cleanup)
-      await safeDestroyMachine(reaperConfig(config, registry), machine.id, "startup-stale-terminal");
-      if (!config.reaperDryRun) {
-        invalidateNonce(job.id);
-        destroyed++;
-      }
-      continue;
-    }
-
-    // Valid in-progress machine — the normal poll monitor will pick it up
-    console.log(
-      `[startup] Resuming monitoring for machine ${machine.id} (job ${job.id}, ${job.issueIdentifier})`,
-    );
-    resumed++;
-  }
-
-  console.log(`[startup] Reconciliation complete: ${destroyed} destroyed, ${resumed} resumed`);
 }
 
 // ---------- Reconciliation ----------
@@ -3870,6 +3738,7 @@ async function processLegacyReviewFixQueue(config: AppConfig, registry: Provider
           const childToken = await getTargetRepoToken(config, mapping.owner, mapping.repo);
           container = await dispatchLocalGapfill({
             mapping,
+            dispatchId,
             issue: {
               id: fix.issueId,
               identifier: fix.issueIdentifier ?? fix.issueId,
@@ -5834,7 +5703,7 @@ async function main(): Promise<void> {
   const mergeCapture = createMergeCapture({ appId: config.githubAppId,
     privateKey: config.githubAppPrivateKey, getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone });
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
-    startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices], restateSidecar.identityKey),
+    startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices, machineReaperFor(() => reaperConfig(config))], restateSidecar.identityKey),
     registerRestateEndpoint,
     refreshCache: () => refreshRunnerBackendCache({ readFlyMachines: readFlyMachinesViaAdminQuery }),
     cacheLoaded: () => getRunnerBackendSource() === "restate",
@@ -5930,7 +5799,7 @@ async function main(): Promise<void> {
       }
     },
     refreshCache: refreshRunnerBackendCache,
-    reconcile: () => startupReconciliation(config, registry),
+    reconcile: () => startupReconciliation(config),
     // Notice settings writes happen synchronously before its first await.
     // A hanging webhook must not delay the first poll.
     postBootNotice: () => { void postBootNotice(config, memoryProvider instanceof SidecarMemoryProvider

@@ -57,6 +57,7 @@ vi.mock("../github.js", async (importOriginal) => {
 
 let dedup: typeof DedupModule;
 let managed: typeof import("../managed-dispatch-auth.js");
+let gate: typeof import("../dispatch-gate.js");
 let api: FakeFetch;
 let store: typeof StoreModule;
 let index: typeof IndexModule;
@@ -106,7 +107,7 @@ function dispatchFly(m: RepoMapping = mapping, shadow = false) {
 }
 function machineBody() {
   expect(fly.createMachine).toHaveBeenCalledOnce();
-  return vi.mocked(fly.createMachine).mock.calls[0]![2] as { min_secrets_version?: number; config: { env: Record<string, string> } };
+  return vi.mocked(fly.createMachine).mock.calls[0]![2] as { min_secrets_version?: number; config: { env: Record<string, string>; metadata?: Record<string, string> } };
 }
 
 beforeEach(async () => {
@@ -130,9 +131,10 @@ beforeEach(async () => {
       probe: () => import("../workflow-probe.js"),
       auth: () => import("../github-app-auth.js"),
       managed: () => import("../managed-dispatch-auth.js"),
+      gate: () => import("../dispatch-gate.js"),
     },
   })).modules;
-  ({ dedup, store, index, fly, repoImage, github, probe, managed } = modules);
+  ({ dedup, store, index, fly, repoImage, github, probe, managed, gate } = modules);
   const { own, sessionMod, auth } = modules;
   const sessions = sessionMod.createModelSessionStore({
     keys: KEYS,
@@ -333,6 +335,29 @@ describe("dispatchSession managed guards", () => {
     expect(backend).toHaveBeenCalledOnce();
     expect(vi.mocked(backend).mock.calls[0]![0].managedAuth).toEqual({ kind: "legacy" });
   });
+
+  it("hands its backend the held reservation's dispatch id", async () => {
+    store.setProjectConfigured("AII", false);
+    const backend = vi.fn().mockRejectedValue(new Error("stop"));
+    const admission = gate.acquireDispatch({
+      dispatchId: "d-held", issueId: issue.id, issueIdentifier: issue.identifier, kind: "implementation",
+      teamKey: issue.scopeKey, maxInProgressAiIssues: mapping.maxInProgressAiIssues, backend: "fly-machines",
+    });
+    if (!admission.ok) throw new Error(`admission refused: ${admission.reason}`);
+    await expect(index.dispatchSession(config, provider, issue, mapping, prior, "default", {
+      phase: "implementation", tokenTtlSeconds: 60, doMarkDispatched: false, shadow: false, backendKind: "fly-machines", backend,
+    } as never, { dispatchId: "d-held", admission })).rejects.toThrow("stop");
+    expect(vi.mocked(backend).mock.calls[0]![0].dispatchId).toBe("d-held");
+  });
+
+  it("without a reservation, hands its backend the dispatch id it reserved", async () => {
+    store.setProjectConfigured("AII", false);
+    const backend = vi.fn().mockRejectedValue(new Error("stop"));
+    await expect(session({ backend })).rejects.toThrow("stop");
+    const reserved = dedup.getDb().prepare("SELECT dispatch_id FROM dispatch_admissions").all() as Array<{ dispatch_id: string }>;
+    expect(reserved).toHaveLength(1);
+    expect(vi.mocked(backend).mock.calls[0]![0].dispatchId).toBe(reserved[0]!.dispatch_id);
+  });
 });
 
 describe("GitHub Actions and both mode", () => {
@@ -527,6 +552,7 @@ const LEGACY_FLY_BODY = {
     "metadata": {
       "purpose": "session",
       "implementation_sandbox": "agent-default:unprotected",
+      "dispatch_id": "<dispatch_id>",
       "issue_id": "issue-1389",
       "issue_identifier": "AII-1389",
       "repo": "acme/app",
@@ -559,7 +585,8 @@ const LEGACY_GHA_CALL = {
   "returnRunDetails": true
 };
 // RUN_PROGRESS_TOKEN / RUN_PUBLICATION_TOKEN: added to Fly launches by the shared token mint (AII-1320).
-const RANDOM = new Set(["SESSION_TOKEN", "MACHINE_NONCE", "RUN_TOKEN", "RUN_PROGRESS_TOKEN", "RUN_PUBLICATION_TOKEN", "run_token", "run_progress_token"]);
+// dispatch_id: the id dispatchSession mints for this launch, stamped on every session machine (AII-2029).
+const RANDOM = new Set(["SESSION_TOKEN", "MACHINE_NONCE", "RUN_TOKEN", "RUN_PROGRESS_TOKEN", "RUN_PUBLICATION_TOKEN", "run_token", "run_progress_token", "dispatch_id"]);
 function normalize(v: Record<string, unknown>): Record<string, unknown> {
   return JSON.parse(JSON.stringify(v, (k, x) => (RANDOM.has(k) && typeof x === "string" ? `<${k}>` : x)));
 }
@@ -570,6 +597,13 @@ describe("opted-out dispatch is unchanged", () => {
   it("Fly createMachine body preserves the legacy fixture with sandbox metadata", async () => {
     await dispatchFly({ ...mapping, extraEnv: { FOO: "bar" } } as RepoMapping);
     expect(normalize(machineBody() as never)).toEqual(LEGACY_FLY_BODY);
+  });
+
+  it("Fly tags the machine with the dispatch id it reserved", async () => {
+    await dispatchFly();
+    const reserved = dedup.getDb().prepare("SELECT dispatch_id FROM dispatch_admissions").all() as Array<{ dispatch_id: string }>;
+    expect(reserved).toHaveLength(1);
+    expect(machineBody().config.metadata?.dispatch_id).toBe(reserved[0]!.dispatch_id);
   });
 
   it("GitHub Actions workflow-dispatch call deep-equals the pre-change fixture", async () => {

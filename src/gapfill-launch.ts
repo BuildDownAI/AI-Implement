@@ -16,7 +16,7 @@ export interface DispatchFlyGapfillInput {
   serve?: LocalRunnerServeInput;
   implementationSandbox?: ImplementationSandbox;
   runName?: string;
-  dispatchId?: string;
+  dispatchId: string;
   reviewOnly?: RunConfigV1["reviewOnly"];
   reviewFix?: RunConfigV1["reviewFix"];
   mapping: RepoMapping;
@@ -65,7 +65,7 @@ export async function dispatchFlyGapfill(input: DispatchFlyGapfillInput): Promis
   if (input.runName !== undefined && !/^[a-z0-9][a-z0-9-]*$/.test(input.runName)) {
     throw new Error("Invalid Fly gap-fill runName");
   }
-  if (input.decision.kind === "launch" && input.dispatchId !== undefined && input.dispatchId !== input.decision.dispatchId) {
+  if (input.decision.kind === "launch" && input.dispatchId !== input.decision.dispatchId) {
     throw new Error("managed dispatch refused: dispatchId mismatch");
   }
   const { mapping, issue: prLog, githubToken: ghToken, scopeKey, allTeamKeys,
@@ -149,7 +149,7 @@ export async function dispatchFlyGapfill(input: DispatchFlyGapfillInput): Promis
     ...(input.serve ? { serve: input.serve } : {}),
     implementationSandbox,
     machineName: input.runName,
-    dispatchId: input.dispatchId ?? protectedLaunch?.dispatchId,
+    dispatchId: input.dispatchId,
     image: resolvedImage,
     issueId: prLog.issueId,
     issueIdentifier: prLog.issueIdentifier ?? prLog.issueId,

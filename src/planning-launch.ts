@@ -455,7 +455,7 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
     backendKind: execPath,
     managedAuth: { runtime: getModelAuthRuntime(config), workflowFile: mapping.planningWorkflowFile },
     isDefinitiveLaunchFailure,
-    backend: async ({ sessionToken, machineNonce, runnerCallbackUrl, runToken, runProgressToken, managedAuth, markLaunchAttempted: markAttempted }) => {
+    backend: async ({ sessionToken, machineNonce, runnerCallbackUrl, runToken, runProgressToken, managedAuth, dispatchId, markLaunchAttempted: markAttempted }) => {
       const markLaunchAttempted = () => {
         launchAttempted = true;
         markAttempted();
@@ -567,7 +567,8 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
             const merged = { ...mapping.extraEnv, ...capRunnerEnv(mapping), ...planningEnv, ...(protectedLaunch ? {} : { AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(planningRunConfig) }) };
             return Object.keys(merged).length > 0 ? merged : undefined;
           })(),
-          ...(protectedLaunch && protectedModelBootstrap ? { protectedModelBootstrap, dispatchId: protectedLaunch.dispatchId } : {}),
+          dispatchId,
+          ...(protectedLaunch && protectedModelBootstrap ? { protectedModelBootstrap } : {}),
         });
         if (getFlyProcessLevelSecrets().enabled) {
           const secretNames = machineConfig.config.processes?.[0]?.secrets?.map((s) => s.name ?? s.env_var) ?? [];
@@ -621,6 +622,7 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
           githubToken: targetGhToken,
           sessionToken,
           machineNonce,
+          dispatchId,
           phase: "planning",
           containerName: ownedName,
           sessionMode: mapping.sessionMode,

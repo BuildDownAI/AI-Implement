@@ -17,7 +17,7 @@ export interface LocalGapfillIssue {
 export interface DispatchLocalGapfillInput {
   serve?: StartLocalContainerInput["serve"];
   runName?: string;
-  dispatchId?: string;
+  dispatchId: string;
   reviewOnly?: RunConfigV1["reviewOnly"];
   reviewFix?: RunConfigV1["reviewFix"];
   mapping: RepoMapping;
@@ -111,6 +111,7 @@ export async function dispatchLocalGapfill(input: DispatchLocalGapfillInput): Pr
     githubToken: input.githubToken,
     sessionToken,
     machineNonce,
+    dispatchId: input.dispatchId,
     sessionMode: input.mapping.sessionMode,
     phase: "implementation",
     orchestratorUrl: input.orchestratorUrl,

@@ -3834,6 +3834,20 @@ describe("admin dedup", () => {
   });
 });
 
+describe("admin reaper summary", () => {
+  it("sends the reaper's rules beside the last day's counts by rule", async () => {
+    const token = await login("secret");
+    dedup.recordReaperAction({ ruleMatched: "orphan", machineId: "m-1", tenantId: null, issueIdentifier: null, ageSeconds: 700, dryRun: false });
+
+    const res = await request("/api/reaper/summary", "GET", "secret", undefined, token);
+
+    expect(res.statusCode).toBe(200);
+    const summary = JSON.parse(res.body);
+    expect(summary.rules).toEqual(["orphan", "stale-terminal-job", "durable-expired"]);
+    expect(summary.byRule).toEqual({ orphan: 1 });
+  });
+});
+
 // A Linear team answering with `snapshot` beside a Jira team whose snapshot rejects (AII-1549).
 function oneTrackerFailing(snapshot: AIImplementSnapshot): ProviderRegistry {
   config.upsertMapping("CORE", makeMapping({ owner: "org", repo: "core" }));

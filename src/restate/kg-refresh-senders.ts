@@ -201,6 +201,7 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       githubToken: bootToken,
       sessionToken,
       machineNonce,
+      dispatchId: input.dispatchId,
       phase: "kg-refresh",
       orchestratorUrl: localOrchestratorUrl,
       runnerCallbackUrl: config.runnerCallbackBaseUrl ?? undefined,

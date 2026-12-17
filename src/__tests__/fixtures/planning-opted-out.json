@@ -31,6 +31,7 @@
     "githubToken": "SCOPED-TOKEN-SECRET",
     "sessionToken": "SESSION",
     "machineNonce": "NONCE",
+    "dispatchId": "d-1",
     "phase": "planning",
     "containerName": "planning-d-1",
     "sessionMode": "autonomous",
@@ -78,6 +79,7 @@
       "SIBLINGS": "",
       "DEPENDENCIES": "",
       "AI_IMPLEMENT_RUN_CONFIG": "eyJ2IjoxLCJpc3N1ZSI6eyJpZCI6Imlzc3VlLTEiLCJpZGVudGlmaWVyIjoiRU5HLTEiLCJ0aXRsZSI6IlRlc3QiLCJkZXNjcmlwdGlvbiI6IlRlc3QifSwicnVubmVyUGhhc2UiOiJwbGFubmluZyIsInJ1bm5lckNhbGxiYWNrVXJsIjoiaHR0cHM6Ly9vcmNoLmV4YW1wbGUudGVzdCIsInBsYW5uaW5nQ29udGV4dCI6eyJwYXJlbnQiOiIiLCJzaWJsaW5ncyI6IiIsImRlcGVuZGVuY2llcyI6IiJ9LCJjYWxsRGV0YWlscyI6dHJ1ZX0="
-    }
+    },
+    "dispatchId": "d-1"
   }
 }

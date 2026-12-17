@@ -76,7 +76,7 @@ A wrong credential therefore boots cleanly and surfaces as an error from the fir
 | Work | Credential | Failure log |
 |---|---|---|
 | `applyVolumeSnapshotRetentionAtBoot` (`src/fly-volumes.ts`), fire-and-forget | `FLY_DEPLOY_TOKEN` | `[fly-volumes] snapshot retention not applied: …` |
-| `startupReconciliation` (`src/index.ts`), only when a sessions token and app are set; runs after the successful registration hook and cache refresh | `FLY_SESSIONS_TOKEN` | `[startup] Failed to list machines for reconciliation: …` |
+| The first `MachineReaper` sweep (`src/restate/machine-reaper.ts`), which the first poll cycle sends when a sessions token and app are set | `FLY_SESSIONS_TOKEN` | `[sweep] Failed to list machines: …`, once the `list` step's three attempts fail |
 | The first poll cycle, which `main()` awaits before scheduling the interval | The GitHub App pair, tracker credentials | Per-step errors inside the cycle, for example `[poll] Fatal error during poll cycle: …`, which drops that cycle's snapshot and dispatch work but not the process |
 
 ## Where a setting lives

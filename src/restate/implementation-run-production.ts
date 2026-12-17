@@ -425,7 +425,7 @@ export function createProductionImplementationRunServices(input: ImplementationR
         runnerCallbackUrl = config.runnerCallbackBaseUrl;
       }
       const args = {
-        modelPrices, config, issue, mapping, baseBranch: ctx.baseBranch,
+        modelPrices, config, issue, mapping, baseBranch: ctx.baseBranch, dispatchId: run.dispatchId,
         isGroupingParentDispatch: () => ctx.groupingParent,
         input: {
           containerName: implementationLocalContainerName(run.dispatchId),
@@ -441,8 +441,8 @@ export function createProductionImplementationRunServices(input: ImplementationR
         },
       };
       launched = execPath === "fly-machines"
-        ? await input.launchImplementationFlySession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "", runnerId: run.dispatchId }, shadow: false, implementationSandbox: decideImplementationSandbox({ protectedLaunch: ctx.managedDecision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }) })
-        : await input.launchImplementationLocalSession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "", runnerId: run.dispatchId } });
+        ? await input.launchImplementationFlySession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "" }, shadow: false, implementationSandbox: decideImplementationSandbox({ protectedLaunch: ctx.managedDecision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }) })
+        : await input.launchImplementationLocalSession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "" } });
     } catch (err) {
       const outcome = classifyLaunchError(execPath, launchAttempted, err);
       settleLaunch(ctx.managedDecision, outcome, ctx.managedRuntime);

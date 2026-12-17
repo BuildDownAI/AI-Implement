@@ -39,6 +39,8 @@ export interface LocalRunnerInput {
   githubToken: string;
   sessionToken: string;
   machineNonce: string;
+  /** The dispatch id; a serving runner takes it as `AI_IMPLEMENT_RUNNER_ID`. */
+  dispatchId: string;
   /** @deprecated Ignored; session mode is no longer sent to runners. */
   sessionMode?: string;
   phase?: "implementation" | "planning" | "kg-refresh";
@@ -78,8 +80,6 @@ export interface StartLocalContainerInput extends LocalRunnerInput {
 export interface LocalRunnerServeInput {
   /** The Restate request-identity public key the runner's SDK endpoint accepts. */
   identityKey: string;
-  /** The dispatch id, sent to the runner as `AI_IMPLEMENT_RUNNER_ID`. */
-  runnerId: string;
 }
 
 export interface LocalContainerState {
@@ -151,7 +151,7 @@ export function buildLocalRunnerEnv(input: LocalRunnerInput & { serve?: LocalRun
   if (input.serve) {
     // Authoritative values go after extraEnv, like the protected model-auth values, so a mapping cannot replace them.
     env.AI_IMPLEMENT_RUNNER_SERVE = "1";
-    env.AI_IMPLEMENT_RUNNER_ID = input.serve.runnerId;
+    env.AI_IMPLEMENT_RUNNER_ID = input.dispatchId;
     env.RESTATE_IDENTITY_KEY = input.serve.identityKey;
   }
 

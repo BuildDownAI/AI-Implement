@@ -1,21 +1,21 @@
 import { listAiImplementContainers, removeLocalContainer, selectSweepableContainers } from "./local-docker.js";
-import { listMachines, destroyMachine } from "./fly-machines.js";
-import { getJobByMachineId, updateJobStatus, invalidateNonce } from "./log.js";
-import type { IssueLifecycleState } from "./providers/types.js";
-import type { ProviderRegistry } from "./providers/registry.js";
-import type { RepoMapping } from "./config.js";
+import { listMachines, destroyMachine, type Machine } from "./fly-machines.js";
+import { getJobByMachineId, FINISHED_JOB_STATUSES } from "./log.js";
 import { recordReaperAction } from "./dedup.js";
 import { notifyReaperBurst } from "./notify.js";
-import { read as readAdmission } from "./dispatch-admission.js";
+import { read as readAdmission, type DispatchAdmissionRecord } from "./dispatch-admission.js";
 import type { Job } from "./log.js";
 import {
+  DURABLE_RUNNER_DISPATCH_ID_KEY,
   DURABLE_RUNNER_PURPOSE_KEY,
   DURABLE_RUNNER_PURPOSE_VALUE,
   DURABLE_UNTIL_KEY,
 } from "./restate/fly-machine-profile.js";
 
+/** The longest a session machine is expected to run, stamped on its launch as `expected_ttl_seconds`. */
 export const SWEEP_MACHINE_MAX_AGE_MS = 4 * 60 * 60 * 1000; // 4 hours
-const TERMINAL_LIFECYCLE_STATES = new Set<IssueLifecycleState>(["completed", "cancelled"]);
+/** An untagged machine with no job row is an orphan only past this age (seconds): nothing else says whether a launch still owns it. */
+export const ORPHAN_MIN_AGE_SECONDS = 600;
 
 /**
  * AII-791: Restate owns finalization and admission release. Read the admission
@@ -32,29 +32,16 @@ function isRestateOwnedJob(job: Job): boolean {
 /** Cleanup permission is narrower than terminal status: the same admission generation
  * must have been explicitly released. Never finalize or release a Restate job here. */
 export function canReapFinishedRestateJob(job: Job): boolean {
-  const admission = job.dispatchId ? readAdmission(job.dispatchId) : null;
+  return isReapableRestateJob(job, job.dispatchId ? readAdmission(job.dispatchId) : null);
+}
+
+/** `canReapFinishedRestateJob` on an admission already read, for a caller that keeps its reads apart from its decision. */
+function isReapableRestateJob(job: ReaperJob, admission: DispatchAdmissionRecord | null): boolean {
   return admission?.lifecycleOwner.kind === "restate"
     && admission.releasedAt != null
     && admission.generation === job.admissionGeneration
     && admission.backend === job.executionMode
-    && ["completed", "review_failed", "failed", "timed_out", "dispatch-failed"].includes(job.status);
-}
-
-/** Returns true for every Restate-owned job, retaining the fence even if cleanup
- * is ineligible. Boot and the periodic sweep share this resource-only path. */
-export async function reconcileRestateMachine(config: ReaperConfig, job: Job, machineId: string,
-  ageSeconds: number, reason = "stale-terminal-job", onCleanup?: () => void): Promise<boolean> {
-  if (!isRestateOwnedJob(job)) return false;
-  if (job.executionMode === "fly-machines" && canReapFinishedRestateJob(job)) {
-    recordReaperAction({ ruleMatched: reason, machineId, tenantId: job.teamKey,
-      issueIdentifier: job.issueIdentifier, ageSeconds, dryRun: config.reaperDryRun });
-    await safeDestroyMachine(config, machineId, reason, {
-      tenantId: job.teamKey, issueIdentifier: job.issueIdentifier, ageSeconds,
-    });
-    // Signal an eligible attempt, even when destruction failed, as Legacy does.
-    onCleanup?.();
-  }
-  return true;
+    && FINISHED_JOB_STATUSES.has(job.status);
 }
 
 /** Shared by boot and periodic reconciliation. Optional in-flight IDs enable the
@@ -107,18 +94,10 @@ export interface ReaperConfig {
   flySessionsToken: string | null;
   flySessionsApp: string | null;
   flyOrchestratorApp: string | null;
-  registry: ProviderRegistry;
-  getMappings: () => Record<string, RepoMapping>;
   reaperDryRun: boolean;
   notifyType?: string;
   notifyWebhookUrl?: string | null;
   reaperAlertThreshold?: number;
-}
-
-export interface ReaperHelpers {
-  resetTicket: (job: Job) => Promise<void>;
-  postSessionLogs: (job: Job, context: string) => Promise<void>;
-  findPrForIssue: (repo: string | null, issueIdentifier: string | null) => Promise<string | null>;
 }
 
 export interface DestroyContext {
@@ -134,8 +113,8 @@ export function getLastSweepAt(): number | null {
 }
 
 /**
- * Destroys a single Fly machine. In dry-run mode logs `would destroy` instead
- * of calling the API, so no machines are actually affected.
+ * Destroys a single Fly machine, after logging its `[reaper]` line. In dry-run
+ * mode it stops after the line, so no machines are actually affected.
  *
  * Returns whether the machine's death is confirmed — the API call succeeded, or it
  * 404'd (already gone) — versus a swallowed non-404 error, which leaves the machine's
@@ -180,262 +159,171 @@ export function isDurableRunnerMachine(machine: { config?: { metadata?: Record<s
 }
 
 /**
- * Whether a durable-runner machine's `durable_until` stamp (epoch seconds) is past.
- * Absent keeps the machine; a present value that is not a finite number is a corrupt
- * stamp, treated as past (with one warning) so it cannot keep a machine for ever.
+ * Reads a durable-runner machine's `durable_until` stamp (epoch seconds) against `now`. Absent keeps the machine; a
+ * present value that is not a finite number is a corrupt stamp, treated as past so it cannot keep a machine for ever,
+ * and returned for the destroy step to warn about.
  */
-function isDurableExpired(machineId: string, raw: string | undefined): boolean {
-  if (raw === undefined) return false;
+function durableExpiry(raw: string | undefined, now: number): { expired: boolean; corruptStamp?: string } {
+  if (raw === undefined) return { expired: false };
   const text = String(raw).trim();
   const until = text === "" ? NaN : Number(text);
-  if (!Number.isFinite(until)) {
-    console.warn(
-      `[reaper] machine=${machineId} has a corrupt ${DURABLE_UNTIL_KEY}=${JSON.stringify(raw)}; treating as expired`,
-    );
-    return true;
+  if (!Number.isFinite(until)) return { expired: true, corruptStamp: raw };
+  return { expired: until < now / 1000 };
+}
+
+/** What the sweep reads of a machine: never its env, which holds the run's tokens. */
+export type ReaperMachine = Pick<Machine, "id" | "state" | "created_at"> & { config: { metadata?: Record<string, string> } };
+
+export function toReaperMachine(machine: Machine): ReaperMachine {
+  return { id: machine.id, state: machine.state, created_at: machine.created_at, config: { metadata: machine.config?.metadata } };
+}
+
+/** What the rules and the record read of a job row: never its machine nonce, which is a credential. */
+export type ReaperJob = Pick<Job, "executionMode" | "status" | "admissionGeneration" | "teamKey" | "issueIdentifier">;
+
+function toReaperJob(job: Job): ReaperJob {
+  return {
+    executionMode: job.executionMode,
+    status: job.status,
+    admissionGeneration: job.admissionGeneration,
+    teamKey: job.teamKey,
+    issueIdentifier: job.issueIdentifier,
+  };
+}
+
+/** What the rules read beyond the machine itself, read by the caller so the decision is a pure function of its inputs. */
+export interface ReaperFacts {
+  /** The sweep's clock, epoch milliseconds. */
+  now: number;
+  /** This orchestrator's app; a machine stamped for another orchestrator sharing the sessions app is left to it. */
+  ownerApp: string | null;
+  /** The job row recorded with this machine's id. */
+  job: ReaperJob | null;
+  /** The admission of `job.dispatchId`, when the job has one. */
+  jobAdmission: DispatchAdmissionRecord | null;
+  /** When no job row names the machine, the admission of the dispatch it is tagged with. */
+  dispatchAdmission: DispatchAdmissionRecord | null;
+}
+
+/** Every rule the reaper destroys by, in the order the Reaper page lists them; `/api/reaper/summary` sends it. */
+export const REAPER_RULES = ["orphan", "stale-terminal-job", "durable-expired"] as const;
+
+export type ReaperRule = (typeof REAPER_RULES)[number];
+
+/** A machine the sweep destroys. */
+export interface ReaperDestroy {
+  action: "destroy";
+  rule: ReaperRule;
+  ageSeconds: number;
+  /** The finished job whose machine this is; null for an orphan or a durable runner. */
+  job: ReaperJob | null;
+  /** A durable runner's corrupt `durable_until`, which the decision treated as past; the destroy step warns about it. */
+  corruptStamp?: string;
+}
+
+export type ReaperDecision = { action: "keep" } | ReaperDestroy;
+
+/** Every reaper rule, in the order the sweep applies them; the caller records and carries out a destroy. */
+export function decideReaperAction(machine: ReaperMachine, facts: ReaperFacts): ReaperDecision {
+  const keep: ReaperDecision = { action: "keep" };
+  if (machine.state === "destroyed") return keep;
+
+  // With our app name known, only machines stamped with it are ours: an untagged machine and another orchestrator's
+  // (a local dev orchestrator sharing the sessions app) are both skipped.
+  const metadata = machine.config.metadata;
+  if (facts.ownerApp && metadata?.orchestrator_app !== facts.ownerApp) return keep;
+
+  const ageSeconds = Math.floor((facts.now - new Date(machine.created_at).getTime()) / 1000);
+  const destroy = (rule: ReaperRule, job: ReaperJob | null): ReaperDestroy => ({ action: "destroy", rule, ageSeconds, job });
+
+  // A durable runner is owned by its FlyMachineProfile object, not a job row: its row is terminal or absent by design,
+  // so no rule below may see it. The reaper is only the backstop for an owner lost with the Restate store.
+  if (isDurableRunnerMachine(machine)) {
+    const { expired, corruptStamp } = durableExpiry(metadata?.[DURABLE_UNTIL_KEY], facts.now);
+    if (!expired) return keep;
+    return corruptStamp === undefined ? destroy("durable-expired", null) : { ...destroy("durable-expired", null), corruptStamp };
   }
-  return until < Date.now() / 1000;
+
+  const { job } = facts;
+  if (!job) return launchStillHolds(machine, facts.dispatchAdmission, ageSeconds) ? keep : destroy("orphan", null);
+
+  // A job's machine is its workflow's to stop (AII-791): the reaper removes only one that a finished run left behind
+  // after releasing its admission.
+  return job.executionMode === "fly-machines" && isReapableRestateJob(job, facts.jobAdmission) ? destroy("stale-terminal-job", job) : keep;
 }
 
 /**
- * Per-poll cleanup sweep: lists all Fly machines and destroys any that are
- * orphaned (no dispatch log entry), belong to a completed/failed job, exceed
- * the max session age, or whose Linear issue has reached a terminal state.
- *
- * When `config.reaperDryRun` is true the sweep logs `would destroy` for each
- * machine that would be destroyed but does not call the Fly API or mutate any
- * local state (jobs, nonces, Linear).
+ * Whether a launch may still own a machine no job row names: a launch creates its machine before it writes the row.
+ * A machine tagged with its dispatch id is held while that dispatch's admission is unreleased, since a launch reserves
+ * it before the create; an untagged one, launched before every launch was tagged, only for ORPHAN_MIN_AGE_SECONDS.
  */
-export async function sweepOrphanedMachines(
-  config: ReaperConfig,
-  helpers: ReaperHelpers,
-): Promise<void> {
-  if (!config.flySessionsToken || !config.flySessionsApp) return;
+function launchStillHolds(machine: ReaperMachine, admission: DispatchAdmissionRecord | null, ageSeconds: number): boolean {
+  if (machine.config.metadata?.[DURABLE_RUNNER_DISPATCH_ID_KEY] === undefined) return ageSeconds <= ORPHAN_MIN_AGE_SECONDS;
+  return admission !== null && admission.releasedAt === null;
+}
 
-  let machines;
-  try {
-    machines = await listMachines(config.flySessionsToken, config.flySessionsApp);
-  } catch (err) {
-    console.error("[sweep] Failed to list machines:", err);
-    return;
-  }
+/** One sweep's listing: the sessions app it read, and that app's machines without their env. */
+export interface ReaperListing {
+  app: string;
+  machines: ReaperMachine[];
+}
 
-  if (machines.length === 0) {
-    lastSweepAt = Date.now();
-    return;
-  }
+/** Lists the sessions app's machines, naming the app; null when no Fly sessions app is configured. */
+export async function listReaperMachines(config: ReaperConfig): Promise<ReaperListing | null> {
+  const { flySessionsToken: token, flySessionsApp: app } = config;
+  if (!token || !app) return null;
+  return { app, machines: (await listMachines(token, app)).map(toReaperMachine) };
+}
 
-  // Pre-fetch ticket lifecycle states for in-flight machine jobs so we can
-  // detect machines whose issue was completed/cancelled outside of the normal
-  // flow. We group issue IDs by their mapping's ticketing provider so each
-  // provider is queried only with its own issues.
-  const mappings = config.getMappings();
-  const issueIdsByProvider = new Map<string, Set<string>>();
-  for (const machine of machines) {
-    if (machine.state === "destroyed") continue;
-    const job = getJobByMachineId(machine.id);
-    if (!job) continue;
-    if (!(job.status === "dispatched" || job.status === "running")) continue;
-    if (!job.issueId) continue;
-    if (job.phase === "kg-refresh") continue; // issue-less: no provider record to look up
+/**
+ * Reads what the rules need about one machine, just before its decision: nothing guards a job row's status against a
+ * write, so a run can finish between one machine's read and the next.
+ */
+export function readReaperFacts(config: ReaperConfig, machine: ReaperMachine): ReaperFacts {
+  const job = getJobByMachineId(machine.id);
+  const tag = machine.config.metadata?.[DURABLE_RUNNER_DISPATCH_ID_KEY];
+  return {
+    now: Date.now(),
+    ownerApp: config.flyOrchestratorApp,
+    job: job ? toReaperJob(job) : null,
+    jobAdmission: job?.dispatchId ? readAdmission(job.dispatchId) : null,
+    dispatchAdmission: !job && tag !== undefined ? readAdmission(tag) : null,
+  };
+}
 
-    const mapping = job.teamKey ? mappings[job.teamKey] : undefined;
-    if (!mapping) continue;
-    const key = mapping.ticketingProvider;
-    if (!issueIdsByProvider.has(key)) issueIdsByProvider.set(key, new Set());
-    issueIdsByProvider.get(key)!.add(job.issueId);
-  }
+/** Records a destroy as a `reaper_actions` row, marked as a dry run under dry run. */
+export function recordReaperDecision(config: ReaperConfig, machineId: string, decision: ReaperDestroy): void {
+  const { rule, job, ageSeconds } = decision;
+  recordReaperAction({
+    ruleMatched: rule,
+    machineId,
+    tenantId: job?.teamKey ?? null,
+    issueIdentifier: job?.issueIdentifier ?? null,
+    ageSeconds,
+    dryRun: config.reaperDryRun,
+  });
+}
 
-  const issueStateMap = new Map<string, IssueLifecycleState>();
-  for (const [providerId, ids] of issueIdsByProvider) {
-    if (ids.size === 0) continue;
-    // Pick any mapping with this provider id so the registry can resolve.
-    const sampleMapping = Object.values(mappings).find(
-      (m) => m.ticketingProvider === providerId,
+/** Destroys the machine a decision names, first warning of a corrupt `durable_until`; under dry run it only logs. */
+export function destroyForReaperDecision(config: ReaperConfig, machineId: string, decision: ReaperDestroy): Promise<boolean> {
+  const { rule, job, ageSeconds, corruptStamp } = decision;
+  if (corruptStamp !== undefined) {
+    console.warn(
+      `[reaper] machine=${machineId} has a corrupt ${DURABLE_UNTIL_KEY}=${JSON.stringify(corruptStamp)}; treating as expired`,
     );
-    if (!sampleMapping) continue;
-    try {
-      const provider = await config.registry.forMapping(sampleMapping);
-      const states = await provider.fetchLifecycleStates([...ids]);
-      for (const [k, v] of states) issueStateMap.set(k, v);
-    } catch (err) {
-      console.error("[sweep] Failed to fetch issue states:", err);
-      // Continue — age and orphan checks still work without ticket state
-    }
   }
+  return safeDestroyMachine(config, machineId, rule,
+    job ? { tenantId: job.teamKey, issueIdentifier: job.issueIdentifier, ageSeconds } : { ageSeconds });
+}
 
-  let destroyedCount = 0;
-
-  for (const machine of machines) {
-    if (machine.state === "destroyed") continue;
-
-    // Skip machines not owned by this orchestrator. When we know our own app name,
-    // we only process machines explicitly tagged as ours — untagged machines and
-    // machines tagged for a different orchestrator are both skipped. This prevents
-    // one orchestrator (e.g. prod) from orphan-killing machines created by another
-    // (e.g. local dev) that shares the same sessions app.
-    const machineOrchestrator = machine.config?.metadata?.orchestrator_app;
-    if (config.flyOrchestratorApp && machineOrchestrator !== config.flyOrchestratorApp) {
-      continue;
-    }
-
-    const ageSeconds = Math.floor((Date.now() - new Date(machine.created_at).getTime()) / 1000);
-
-    // A durable-runner machine is owned by a FlyMachineProfile object, not a dispatch_log
-    // row: its job row is terminal (or absent) by design, so none of the four rules below
-    // may see it. The reaper is only the backstop for an owner lost with the Restate store.
-    const metadata = machine.config?.metadata;
-    if (isDurableRunnerMachine(machine)) {
-      if (!isDurableExpired(machine.id, metadata?.[DURABLE_UNTIL_KEY])) continue;
-      recordReaperAction({
-        ruleMatched: "durable-expired",
-        machineId: machine.id,
-        tenantId: null,
-        issueIdentifier: null,
-        ageSeconds,
-        dryRun: config.reaperDryRun,
-      });
-      await safeDestroyMachine(config, machine.id, "durable-expired", { ageSeconds });
-      if (!config.reaperDryRun) destroyedCount++;
-      continue;
-    }
-
-    const job = getJobByMachineId(machine.id);
-
-    if (!job) {
-      // No dispatch log entry — orphaned machine
-      recordReaperAction({
-        ruleMatched: "orphan",
-        machineId: machine.id,
-        tenantId: null,
-        issueIdentifier: null,
-        ageSeconds,
-        dryRun: config.reaperDryRun,
-      });
-      await safeDestroyMachine(config, machine.id, "orphan", { ageSeconds });
-      if (!config.reaperDryRun) destroyedCount++;
-      continue;
-    }
-
-    // AII-791: Restate jobs never enter Legacy finalization; only released,
-    // terminal resources may be removed by the shared reconciliation path.
-    if (await reconcileRestateMachine(config, job, machine.id, ageSeconds, "stale-terminal-job", () => {
-      if (!config.reaperDryRun) destroyedCount++;
-    })) continue;
-
-    const isTerminal =
-      job.status === "completed" || job.status === "review_failed" || job.status === "failed" || job.status === "timed_out";
-    if (isTerminal) {
-      // Job already reached a terminal state but machine was not destroyed
-      recordReaperAction({
-        ruleMatched: "stale-terminal-job",
-        machineId: machine.id,
-        tenantId: job.teamKey ?? null,
-        issueIdentifier: job.issueIdentifier ?? null,
-        ageSeconds,
-        dryRun: config.reaperDryRun,
-      });
-      await safeDestroyMachine(config, machine.id, "stale-terminal-job", {
-        tenantId: job.teamKey,
-        issueIdentifier: job.issueIdentifier,
-        ageSeconds,
-      });
-      if (!config.reaperDryRun) destroyedCount++;
-      continue;
-    }
-
-    // In-flight job: check machine age
-    const ageMs = ageSeconds * 1000;
-    if (ageMs > SWEEP_MACHINE_MAX_AGE_MS) {
-      if (!config.reaperDryRun && job.phase !== "kg-refresh") {
-        // Only dump logs on genuine failures — check for a PR first so we don't
-        // post an unexpected log comment on a session that completed but hasn't
-        // been processed by the monitor loop yet.
-        const sweepPrUrl = await helpers.findPrForIssue(job.repo, job.issueIdentifier);
-        if (!sweepPrUrl && job.runnerMode !== "shadow") {
-          await helpers.postSessionLogs(job, "max_age_sweep");
-        }
-      }
-      recordReaperAction({
-        ruleMatched: "max-age-exceeded",
-        machineId: machine.id,
-        tenantId: job.teamKey ?? null,
-        issueIdentifier: job.issueIdentifier ?? null,
-        ageSeconds,
-        dryRun: config.reaperDryRun,
-      });
-      const maxAgeDestroyConfirmed = await safeDestroyMachine(config, machine.id, "max-age-exceeded", {
-        tenantId: job.teamKey,
-        issueIdentifier: job.issueIdentifier,
-        ageSeconds,
-      });
-      if (!config.reaperDryRun) {
-        destroyedCount++;
-        // A destroy call that failed (and wasn't a 404-already-gone) leaves the machine's
-        // real state unknown — hold the admission reservation for the stale-reservation
-        // sweep rather than releasing a slot whose backend might still be running.
-        if (maxAgeDestroyConfirmed) {
-          updateJobStatus(job.id, "timed_out", "machine_max_age_sweep", undefined, { backendTerminated: true });
-        } else {
-          updateJobStatus(job.id, "timed_out", "machine_max_age_sweep", undefined, { skipAdmissionRelease: true });
-        }
-        invalidateNonce(job.id);
-        // A gap-analysis (review-fix) run leaves the ticket and dispatched entry alone, as in the stuck watchdog.
-        if (job.phase !== "kg-refresh" && job.phase !== "gap-analysis") {
-          await helpers.resetTicket(job);
-        }
-      }
-      continue;
-    }
-
-    // TODO(interactive): heartbeat rule
-
-    // TODO(interactive): PR-closed rule
-
-    // In-flight job: check whether the ticket has reached a terminal lifecycle state
-    const lifecycle = issueStateMap.get(job.issueId ?? "");
-    if (lifecycle !== undefined && TERMINAL_LIFECYCLE_STATES.has(lifecycle)) {
-      recordReaperAction({
-        ruleMatched: "issue-terminal",
-        machineId: machine.id,
-        tenantId: job.teamKey ?? null,
-        issueIdentifier: job.issueIdentifier ?? null,
-        ageSeconds,
-        dryRun: config.reaperDryRun,
-      });
-      const issueTerminalDestroyConfirmed = await safeDestroyMachine(config, machine.id, "issue-terminal", {
-        tenantId: job.teamKey,
-        issueIdentifier: job.issueIdentifier,
-        ageSeconds,
-      });
-      if (!config.reaperDryRun) {
-        destroyedCount++;
-        if (issueTerminalDestroyConfirmed) {
-          updateJobStatus(job.id, "timed_out", "issue_completed_sweep", undefined, { backendTerminated: true });
-        } else {
-          updateJobStatus(job.id, "timed_out", "issue_completed_sweep", undefined, { skipAdmissionRelease: true });
-        }
-        invalidateNonce(job.id);
-        // A gap-analysis (review-fix) run leaves the ticket alone: resetting a cancelled ticket
-        // would set Plan Approved and re-dispatch it.
-        if (job.phase !== "kg-refresh" && job.phase !== "gap-analysis") {
-          await helpers.resetTicket(job);
-        }
-      }
-    }
-  }
-
-  lastSweepAt = Date.now();
-
+/** Sends the burst alert when a live sweep destroyed more machines than the threshold and a webhook is set. */
+export async function alertReaperBurst(config: ReaperConfig, destroyCount: number): Promise<void> {
   const threshold = config.reaperAlertThreshold ?? 10;
-  if (destroyedCount > threshold && config.notifyWebhookUrl) {
-    try {
-      await notifyReaperBurst(config.notifyType ?? "slack", config.notifyWebhookUrl, {
-        count: destroyedCount,
-        threshold,
-      });
-    } catch (err) {
-      console.error("[reaper] Failed to send burst alert:", err);
-    }
-  }
+  if (config.reaperDryRun || destroyCount <= threshold || !config.notifyWebhookUrl) return;
+  await notifyReaperBurst(config.notifyType ?? "slack", config.notifyWebhookUrl, { count: destroyCount, threshold });
+}
+
+/** Marks the end of a sweep for `/admin#reaper`. */
+export function markSweepEnded(): void {
+  lastSweepAt = Date.now();
 }

@@ -102,7 +102,7 @@ it("an empty Docker launch response remains ambiguous and keeps its deterministi
     (cb as (err: null, result: { stdout: string; stderr: string }) => void)(null, { stdout: "", stderr: "" });
     return {} as ReturnType<typeof rawExecFile>;
   });
-  await expect(startLocalRunnerContainer({ image: "runner", containerName: "implementation-dispatch", issueId: "issue", issueIdentifier: "ENG-1", issueTitle: "test", issueDescription: "test", owner: "Org", repo: "repo", defaultBranch: "main", githubToken: "test-token", sessionToken: "test-session", machineNonce: "test-nonce", anthropicApiKey: "test-api" })).rejects.toThrow("empty container identity");
+  await expect(startLocalRunnerContainer({ image: "runner", containerName: "implementation-dispatch", dispatchId: "dispatch", issueId: "issue", issueIdentifier: "ENG-1", issueTitle: "test", issueDescription: "test", owner: "Org", repo: "repo", defaultBranch: "main", githubToken: "test-token", sessionToken: "test-session", machineNonce: "test-nonce", anthropicApiKey: "test-api" })).rejects.toThrow("empty container identity");
 });
 
 describe("local container census", () => {

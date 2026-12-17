@@ -669,7 +669,7 @@ function validateProtectedInput(input: SessionMachineInput, p: ProtectedModelBoo
   if (!sealed.ok || typeof p.projectKey !== "string" || !p.projectKey.trim() || !p.runConfig) {
     throw new ProtectedBootstrapError("protected_input_invalid");
   }
-  if (input.dispatchId !== undefined && input.dispatchId !== sealed.value.dispatchId) {
+  if (input.dispatchId !== sealed.value.dispatchId) {
     throw new ProtectedBootstrapError("protected_input_invalid");
   }
   if (p.runConfig.credentials?.modelAuthGrant !== undefined) {
@@ -736,15 +736,15 @@ export interface SessionMachineInput {
   runPublicationToken?: string;
   orchestratorApp?: string; // Fly app name of this orchestrator, stamped into machine metadata
   tenantId?: string; // client slug (e.g. "acme-corp"), stamped as tenant_id in metadata
-  expectedTtlSeconds?: number; // expected machine lifetime in seconds, stamped in metadata for reaper
+  expectedTtlSeconds?: number; // expected machine lifetime in seconds, stamped in metadata
   extraEnv?: Record<string, string>; // per-mapping env vars injected last, overriding defaults
   machineName?: string; // overrides the default `session-<issue key>` name
   /** Stamped as `purpose` metadata; defaults to "session". "durable-runner" marks a machine a pipeline keeps between runs (the reaper skips it). */
   purpose?: "session" | typeof DURABLE_RUNNER_PURPOSE_VALUE;
   /** Stamped as `pipeline` metadata when set (e.g. "kg-refresh"). */
   pipeline?: string;
-  /** Stamped as `dispatch_id` metadata when set; a retried dispatch step compares it to find its own run. */
-  dispatchId?: string;
+  /** Stamped as `dispatch_id` metadata, and a serving runner's `AI_IMPLEMENT_RUNNER_ID`: the reaper keeps a machine its dispatch still holds, and a retried kept-machine dispatch finds its own run by it. */
+  dispatchId: string;
   /**
    * Opt-in sealed model-auth delivery. When set the builder carries only the sealed envelope and safe
    * dispatch fields, rejects legacy raw credentials and reserved `extraEnv` names, and throws before a
@@ -820,7 +820,7 @@ export function buildSessionMachineConfig(input: SessionMachineInput): CreateMac
   }
   if (input.serve) {
     env.AI_IMPLEMENT_RUNNER_SERVE = "1";
-    env.AI_IMPLEMENT_RUNNER_ID = input.serve.runnerId;
+    env.AI_IMPLEMENT_RUNNER_ID = input.dispatchId;
     env.RESTATE_IDENTITY_KEY = input.serve.identityKey;
   }
   if (protectedBootstrap) {
@@ -851,7 +851,7 @@ export function buildSessionMachineConfig(input: SessionMachineInput): CreateMac
       implementation_sandbox: sandbox.sandbox === "runner-isolated" ? sandbox.sandbox : `agent-default:${sandbox.reason}`,
       [DURABLE_RUNNER_PURPOSE_KEY]: input.purpose ?? "session",
       ...(input.pipeline ? { [DURABLE_RUNNER_PIPELINE_KEY]: input.pipeline } : {}),
-      ...(input.dispatchId ? { [DURABLE_RUNNER_DISPATCH_ID_KEY]: input.dispatchId } : {}),
+      [DURABLE_RUNNER_DISPATCH_ID_KEY]: input.dispatchId,
       issue_id: input.issueId,
       issue_identifier: input.issueIdentifier,
       repo: `${input.owner}/${input.repo}`,

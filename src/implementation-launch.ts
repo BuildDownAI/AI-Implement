@@ -323,6 +323,7 @@ export interface LaunchImplementationSessionArgs {
   input: ImplementationSessionInput;
   /** `isGroupingParentDispatch` from index.ts, passed in to avoid an import cycle. */
   isGroupingParentDispatch: (issue: TicketIssue) => boolean;
+  dispatchId: string;
 }
 
 /** The local Docker implementation launch also accepts the opt-in Restate serve payload (AII-2048).
@@ -458,7 +459,8 @@ export async function launchImplementationFlySession(args: FlyImplementationSess
       const merged = { ...mapping.extraEnv, ...capRunnerEnv(mapping), ...branchPrefixRunnerEnv(mapping), ...skillsRepoRunnerEnv(mapping), ...profilesRunnerEnv(issue), ...assigneeRunnerEnv(issue), ...(protectedLaunch ? {} : { AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(implRunConfig) }) };
       return Object.keys(merged).length > 0 ? merged : undefined;
     })(),
-    ...(protectedLaunch && protectedModelBootstrap ? { protectedModelBootstrap, dispatchId: protectedLaunch.dispatchId } : {}),
+    dispatchId: args.dispatchId,
+    ...(protectedLaunch && protectedModelBootstrap ? { protectedModelBootstrap } : {}),
   });
   if (getFlyProcessLevelSecrets().enabled) {
     const secretNames = machineConfig.config.processes?.[0]?.secrets?.map((s) => s.name ?? s.env_var) ?? [];
@@ -537,6 +539,7 @@ export async function launchImplementationLocalSession(args: LaunchLocalImplemen
     githubToken: ghToken,
     sessionToken,
     machineNonce,
+    dispatchId: args.dispatchId,
     sessionMode: mapping.sessionMode,
     orchestratorUrl: localOrchestratorUrl,
     runnerCallbackUrl: runnerCallbackUrl || undefined,

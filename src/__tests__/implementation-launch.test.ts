@@ -203,7 +203,7 @@ describe("implementation session launches", () => {
     runToken: RUN_TOKEN, runProgressToken: PROGRESS_TOKEN, runPublicationToken: PUBLICATION_TOKEN,
     managedAuth: decision, markLaunchAttempted,
   };
-  const args = { config, issue, mapping, baseBranch: "main", input, isGroupingParentDispatch: () => false };
+  const args = { config, issue, mapping, baseBranch: "main", input, isGroupingParentDispatch: () => false, dispatchId: "d" };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -329,6 +329,14 @@ describe("implementation session launches", () => {
     expect(result.machineSize).toEqual({ cpuKind: machineCpuKind, cpus: 4, memoryMb: 8192 });
   });
 
+  it("fly: stamps the run's dispatch id on an unprotected machine", async () => {
+    const actual = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
+    vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);
+    vi.mocked(createMachine).mockResolvedValueOnce({ id: "m-tag", name: "tag" } as never);
+    await launchImplementationFlySession({ ...args, shadow: false });
+    expect(vi.mocked(createMachine).mock.calls.at(-1)![2].config.metadata?.dispatch_id).toBe(args.dispatchId);
+  });
+
   it("fly shadow: posts no status comment", async () => {
     vi.mocked(createMachine).mockResolvedValue({ id: "m-2", name: "machine-two" } as never);
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -392,18 +400,18 @@ describe("implementation session launches", () => {
 
   it.each([false, true])("fly: forwards serve only when supplied (%s)", async (enabled) => {
     vi.mocked(createMachine).mockResolvedValueOnce({ id: "m", name: "m" } as never);
-    const serve = { identityKey: "publickeyv1_abc", runnerId: "dispatch-42" };
+    const serve = { identityKey: "publickeyv1_abc" };
     await launchImplementationFlySession({ ...args, shadow: false, ...(enabled ? { serve } : {}) });
     const machineInput = vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0];
     if (enabled) expect(machineInput.serve).toEqual(serve);
     else expect(machineInput).not.toHaveProperty("serve");
   });
 
-  it("local: forwards an optional serve payload to the container input", async () => {
+  it("local: forwards an optional serve payload and the run's dispatch id to the container input", async () => {
     vi.mocked(startLocalRunnerContainer).mockResolvedValue({ containerId: "c-1", containerName: "n" } as never);
-    const serve = { identityKey: "publickeyv1_abc", runnerId: "dispatch-42" };
+    const serve = { identityKey: "publickeyv1_abc" };
     await launchImplementationLocalSession({ ...args, serve });
-    expect(startLocalRunnerContainer).toHaveBeenCalledWith(expect.objectContaining({ serve }));
+    expect(startLocalRunnerContainer).toHaveBeenCalledWith(expect.objectContaining({ serve, dispatchId: args.dispatchId }));
   });
 
   it("local: omits serve when the caller does not pass it", async () => {
