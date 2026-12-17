@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { collectedInvocations, collectedOpenRouterGenerations, collectedPushedCommits, recordInvocation, recordOpenRouterGenerations, recordPushedCommits } from "../pipeline/job-accounting.js";
-import { runPlanning, runPlanningLocally, PLANNING_OUTPUT_RULE, PLANNING_READING_RULE, PLANNING_KG_QUERIES_RULE } from "../run-planning.js";
+import { runPlanning, runPlanningLocally, PLANNING_OUTPUT_RULE, PLANNING_READING_RULE, PLANNING_DESIGN_RULE, PLANNING_KG_QUERIES_RULE } from "../run-planning.js";
 import { DEFAULT_MODEL } from "../pipeline/default-model.js";
 import { encodeRunConfig, encodeTrustedRunConfig, type ResolvedAgentSnapshotV1, type RunConfigV1 } from "../run-config.js";
 import type { ReferenceRepo, ReferenceRepoResult } from "../reference-repos.js";
@@ -184,27 +184,28 @@ describe("runPlanning", () => {
     }
 
     it("does not block the event loop while claude runs, and returns its output", async () => {
-      const marker = join(testDir("marker"), "started");
-      const bin = fakeClaude(`touch ${marker}\nsleep 1\nmkdir -p ai-output/comments\necho '## plan' > ai-output/comments/01-plan.md`);
+      const flags = testDir("flags");
+      const marker = join(flags, "started");
+      const release = join(flags, "release");
+      // The child ends only after the test releases it, so an executor that blocks the event loop can never finish.
+      const bin = fakeClaude(`touch ${marker}\nwhile [ ! -f ${release} ]; do sleep 0.05; done\nmkdir -p ai-output/comments\necho '## plan' > ai-output/comments/01-plan.md`);
       vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
       vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
       vi.stubEnv("RUN_TOKEN", "tok");
       const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
-      const order: string[] = [];
-      let startedAtTick = false;
-      // The timer must fire after the child started and before it ends: only a non-blocking executor lets it run then.
-      const tick = new Promise<void>((resolve) => {
-        const poll = setInterval(() => {
-          if (!existsSync(marker)) return;
-          clearInterval(poll);
-          setTimeout(() => { startedAtTick = existsSync(marker); order.push("timer"); resolve(); }, 50);
-        }, 10);
-      });
-      const run = runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch }).then((r) => { order.push("done"); return r; });
-      await tick;
-      expect((await run).exitCode).toBe(0);
-      expect(startedAtTick).toBe(true);
-      expect(order).toEqual(["timer", "done"]);
+      let released = false;
+      const poll = setInterval(() => {
+        if (!existsSync(marker)) return;
+        clearInterval(poll);
+        setTimeout(() => { writeFileSync(release, ""); released = true; }, 0);
+      }, 10);
+      try {
+        const result = await runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch });
+        expect(result.exitCode).toBe(0);
+        expect(released).toBe(true);
+      } finally {
+        clearInterval(poll);
+      }
     });
 
     it("a missing claude command resolves status null with the error text and does not throw", async () => {
@@ -233,8 +234,12 @@ describe("runPlanning", () => {
     expect(seen).toEqual({ invocations: 0, shas: null, generations: 0 });
   });
 
+  it("pins the design rule", () => {
+    expect(PLANNING_DESIGN_RULE).toBe("**Design (runner instruction):** Plan the simplest design that reaches the goal of the issue. First search the code for a function, module, setting or pattern that already does part of the work, and reuse it. Name each one with its path in the Implementation Map. Plan a new file, setting, table, tool or abstraction only when no existing one fits, and say why in one sentence. There is one exception: when a past lesson, a decision record or the docs say that the project moves away from something, do not build on it. Use what replaces it, and name the source.");
+  });
+
   it("pins the harness-neutral knowledge graph rule", () => {
-    expect(PLANNING_KG_QUERIES_RULE).toBe("**Knowledge graph queries (runner instruction):** After inspecting the code, settings, docs and risks relevant to the plan, add one line to the ai-implement-planning machine block: `kgQueries: [\"…\", \"…\"]`. Use a JSON list of 2 or 3 short queries, each 2 to 4 words, about what the plan found. The implementation run searches the project knowledge graph for past lessons with these queries.");
+    expect(PLANNING_KG_QUERIES_RULE).toBe("**Knowledge graph queries (runner instruction):** After inspecting the code, settings, docs and risks relevant to the plan, add one line to the ai-implement-planning machine block: `kgQueries: [\"…\", \"…\"]`. Use a JSON list of 2 or 3 short queries, each 2 to 4 words, about a mechanism or a risk that the plan touches, for example \"registration deadlock\" or \"token expiry retry\", and not about the feature that the issue adds. The implementation run searches the project knowledge graph for past lessons with these queries.");
     for (const named of ["kg_hybrid_search", "Claude", "Codex", "OpenAI", "Anthropic"]) {
       expect(PLANNING_KG_QUERIES_RULE).not.toContain(named);
     }
@@ -260,6 +265,7 @@ describe("runPlanning", () => {
     expect(capturedPrompt).toContain("ENG-42");
     expect(capturedPrompt).toContain("Add widget");
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
     // The built-in prompt already states the output rule; the fixed repo-file paragraph is not appended.
     expect(capturedPrompt).not.toContain(PLANNING_OUTPUT_RULE);
@@ -294,6 +300,7 @@ describe("runPlanning", () => {
     expect(capturedPrompt).not.toContain(PLANNING_OUTPUT_RULE);
     // The ignored repo file still leaves the built-in prompt, which gains the reading rule exactly once.
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
     expect(capturedArgs.join(" ")).toContain(`--model ${DEFAULT_MODEL}`);
     expect(capturedArgs.join(" ")).not.toContain("claude-from-file");
@@ -313,8 +320,9 @@ describe("runPlanning", () => {
       },
     });
     expect(result.exitCode).toBe(0);
-    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
   });
 
@@ -332,6 +340,7 @@ describe("runPlanning", () => {
     expect(capturedPrompt).toContain("You are a senior software architect");
     expect(capturedPrompt).not.toContain(PLANNING_OUTPUT_RULE);
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
   });
 
@@ -526,8 +535,9 @@ describe("runPlanningLocally", () => {
       },
     });
     expect(result.exitCode).toBe(0);
-    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
   });
 
@@ -548,6 +558,7 @@ describe("runPlanningLocally", () => {
       expect(prompt).toContain("You are a senior software architect");
       expect(prompt).not.toContain(PLANNING_OUTPUT_RULE);
       expect(prompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+      expect(prompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
       expect(prompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
     }
   });
@@ -622,7 +633,7 @@ describe("planning write policy wiring", () => {
       // No callback is configured, so nothing is posted.
       fetchImpl: fakeFetch({}).fetch,
     });
-    expect(prompt).toBe(`Custom plan ENG-42\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+    expect(prompt).toBe(`Custom plan ENG-42\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
     expect(existsSync(dir)).toBe(false);
   });
 
@@ -1262,8 +1273,9 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
         expect(codex.calls).toHaveLength(1);
         expect(codex.calls[0].callKind).toBe("plan");
         expect(codex.calls[0]).toMatchObject({ agentStage: "planning", stage: "plan", model: "gpt-plan", invocationTimeoutMs: 4321 });
-        expect(codex.calls[0].prompt).toBe(`Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+        expect(codex.calls[0].prompt).toBe(`Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
         expect(codex.calls[0].prompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+        expect(codex.calls[0].prompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
         expect(codex.calls[0].prompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
       } else {
         expect(codex.created).toEqual([]);
@@ -1272,6 +1284,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
         expect(prompts.join("")).toContain("Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX");
         // Both A/B rows receive the same fixed rule, exactly once.
         expect(prompts.join("").split(PLANNING_READING_RULE)).toHaveLength(2);
+        expect(prompts.join("").split(PLANNING_DESIGN_RULE)).toHaveLength(2);
         expect(prompts.join("").split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
         expect(client.invoke).toHaveBeenCalledTimes(1);
         expect(client.invoke.mock.calls[0][0]).toBe("p-plan");
@@ -1600,7 +1613,7 @@ describe("planning reference repositories", () => {
     writeFileSync(join(ws, "PLANNING.md"), "---\nmodel: m\n---\nPlan ${ISSUE_IDENTIFIER}");
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
     await runPlanning({ workspaceDir: ws, executor, fetchImpl: fakeFetch({ "POST /runner/result": resultAccepted }).fetch });
-    expect(prompts[0].startsWith(`Plan AII-9\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}\n\n## Reference Repositories\n`)).toBe(true);
+    expect(prompts[0].startsWith(`Plan AII-9\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}\n\n## Reference Repositories\n`)).toBe(true);
   });
 
   it("places both fixed rules after the repo body and before the reference-repo and past-lesson sections", async () => {
@@ -1619,7 +1632,9 @@ describe("planning reference repositories", () => {
     expect(bodyAt).toBeGreaterThanOrEqual(0);
     expect(ruleAt).toBeGreaterThan(bodyAt);
     expect(readingAt).toBeGreaterThan(ruleAt);
-    expect(refsAt).toBeGreaterThan(readingAt);
+    const designAt = prompt.indexOf(PLANNING_DESIGN_RULE);
+    expect(designAt).toBeGreaterThan(readingAt);
+    expect(refsAt).toBeGreaterThan(designAt);
     expect(lessonsAt).toBeGreaterThan(refsAt);
     expect(prompt.slice(bodyAt, ruleAt)).toBe(`${body}\n\n`);
     expect(prompt.slice(ruleAt, readingAt)).toBe(`${PLANNING_OUTPUT_RULE}\n\n`);
