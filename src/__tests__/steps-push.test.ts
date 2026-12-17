@@ -1401,6 +1401,98 @@ describe("pushStep draft PRs", () => {
     expect(retryBody.title).toBe("[NEEDS REVIEW — unapproved] ENG-42: Test");
   });
 
+  it("retries the non-draft fallback after a 500", async () => {
+    mockGitSuccess("abc123");
+    const fake = fakeFetch({
+      // The draft create is refused, no PR is open, then the fallback's first try
+      // hits a server error and its retry succeeds.
+      [CREATE_PR]: [unprocessable, { status: 500, text: "Internal Server Error" }, created(10)],
+      [LIST_PRS]: { json: [] },
+    }).install();
+
+    const outputs = await pushStep.run(
+      makeContext(),
+      { ...BASE_INPUTS, prTitle: "ENG-42: Test", draft: true, reviewSummary: REVIEW_SUMMARY },
+      new NoopStepReporter(),
+    );
+
+    expect(outputs.prNumber).toBe(10);
+    expect(outputs.draft).toBe(false);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(3);
+    expect(prRequest(fake, 2).title).toBe("[NEEDS REVIEW — unapproved] ENG-42: Test");
+  });
+
+  it("retries the non-draft fallback after a network error", async () => {
+    mockGitSuccess("abc123");
+    const fake = fakeFetch({
+      [CREATE_PR]: [
+        unprocessable,
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        created(10),
+      ],
+      [LIST_PRS]: { json: [] },
+    }).install();
+
+    const outputs = await pushStep.run(
+      makeContext(),
+      { ...BASE_INPUTS, prTitle: "ENG-42: Test", draft: true, reviewSummary: REVIEW_SUMMARY },
+      new NoopStepReporter(),
+    );
+
+    expect(outputs.prNumber).toBe(10);
+    expect(outputs.draft).toBe(false);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(3);
+  });
+
+  it("resolves an existing PR when the fallback retry answers 422", async () => {
+    mockGitSuccess("abc123");
+    const fake = fakeFetch({
+      // The draft create is refused and no PR is open; the fallback's first try is a
+      // server error, and its retry answers 422 because a concurrent run opened it.
+      [CREATE_PR]: [unprocessable, { status: 500, text: "Internal Server Error" }, unprocessable],
+      [LIST_PRS]: [
+        { json: [] },
+        { json: [{ html_url: "https://github.com/acme/app/pull/8", number: 8, draft: false }] },
+      ],
+    }).install();
+
+    const outputs = await pushStep.run(
+      makeContext(),
+      { ...BASE_INPUTS, prTitle: "ENG-42: Test", draft: true, reviewSummary: REVIEW_SUMMARY },
+      new NoopStepReporter(),
+    );
+
+    expect(outputs.prUrl).toBe("https://github.com/acme/app/pull/8");
+    expect(outputs.prNumber).toBe(8);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === CREATE_PR)).toHaveLength(3);
+    expect(fake.calls.filter((call) => `${call.method} ${call.path}` === LIST_PRS)).toHaveLength(2);
+  });
+
+  it("keeps the fallback context when every non-draft create answers 500", async () => {
+    mockGitSuccess("abc123");
+    fakeFetch({
+      [CREATE_PR]: [
+        unprocessable,
+        { status: 500, text: "Internal Server Error" },
+        { status: 500, text: "Internal Server Error" },
+        { status: 500, text: "Internal Server Error" },
+      ],
+      [LIST_PRS]: { json: [] },
+    }).install();
+
+    await expect(
+      pushStep.run(
+        makeContext(),
+        { ...BASE_INPUTS, prTitle: "ENG-42: Test", draft: true, reviewSummary: REVIEW_SUMMARY },
+        new NoopStepReporter(),
+      ),
+    ).rejects.toThrow(
+      /Draft PR rejected \(422\) and non-draft fallback failed: PR creation failed with HTTP 500 after 3 tries/,
+    );
+  });
+
   it("still resolves an already-open PR on 422 when drafting", async () => {
     mockGitSuccess("abc123");
     fakeFetch({
