@@ -184,16 +184,26 @@ describe("runPlanning", () => {
     }
 
     it("does not block the event loop while claude runs, and returns its output", async () => {
-      const bin = fakeClaude("sleep 1\nmkdir -p ai-output/comments\necho '## plan' > ai-output/comments/01-plan.md");
+      const marker = join(testDir("marker"), "started");
+      const bin = fakeClaude(`touch ${marker}\nsleep 1\nmkdir -p ai-output/comments\necho '## plan' > ai-output/comments/01-plan.md`);
       vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
       vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
       vi.stubEnv("RUN_TOKEN", "tok");
       const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
       const order: string[] = [];
-      const tick = new Promise<void>((resolve) => setTimeout(() => { order.push("timer"); resolve(); }, 50));
+      let startedAtTick = false;
+      // The timer must fire after the child started and before it ends: only a non-blocking executor lets it run then.
+      const tick = new Promise<void>((resolve) => {
+        const poll = setInterval(() => {
+          if (!existsSync(marker)) return;
+          clearInterval(poll);
+          setTimeout(() => { startedAtTick = existsSync(marker); order.push("timer"); resolve(); }, 50);
+        }, 10);
+      });
       const run = runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch }).then((r) => { order.push("done"); return r; });
       await tick;
       expect((await run).exitCode).toBe(0);
+      expect(startedAtTick).toBe(true);
       expect(order).toEqual(["timer", "done"]);
     });
 

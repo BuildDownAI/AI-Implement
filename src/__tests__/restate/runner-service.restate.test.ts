@@ -1181,11 +1181,15 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
   /** Stand-ins for the two workflows' `recordInvocation`, keyed like the real ones. */
   function recorders() {
     const calls: Array<{ service: string; key: string; record: InvocationRecordV1 }> = [];
+    const steps: Array<{ service: string; key: string }> = [];
     const make = (name: string) => restate.object({
       name,
-      handlers: { recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); } },
+      handlers: {
+        recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); },
+        step: async (ctx: restate.ObjectContext, _step: unknown) => { steps.push({ service: name, key: ctx.key }); },
+      },
     });
-    return { calls, services: [make("PlanningRun"), make("ImplementationRun")] };
+    return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun")] };
   }
 
   it.each(CASES.filter(({ kind }) => kind === "planning"))("a planning run goes to runPlanning and its last result returns ($label)", async ({ label }) => {
@@ -1221,13 +1225,22 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     const sent = recorders();
     const record = invocationRecord(runId, "snapshot", 1);
     endpoints.push(await registerRunner(env, [
-      kindService(kind, { runId, pipeline: async () => { recordInvocation(record); return { exitCode: 0 }; } }),
+      kindService(kind, { runId, pipeline: async options => {
+        // Only an implementation pipeline reports steps; runPlanning never does.
+        if (kind === "implementation") {
+          await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
+            ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
+        }
+        recordInvocation(record);
+        return { exitCode: 0 };
+      } }),
       ...sent.services,
     ]));
     await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" });
     await eventually(() => sent.calls.length, length => length === 1, { label: "the recordInvocation send" });
     await settle(200);
     expect(sent.calls).toEqual([{ service: kind === "planning" ? "PlanningRun" : "ImplementationRun", key: "wf-key", record }]);
+    expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: "ImplementationRun", key: "wf-key" }]);
   });
 });
 
