@@ -47,7 +47,7 @@ export function redactSecrets(text: string): string {
 
 const ROUTER_METADATA_KEY = "openrouter_metadata";
 /**
- * Failed parse attempts rescan overlapping spans; cap their total size so a malformed text with many
+ * Failed parse attempts rescan nested spans; cap their total size so a malformed text with many
  * balanced but invalid wrappers cannot make the scan quadratic. Successful parses are disjoint and
  * are not charged.
  */
@@ -58,16 +58,26 @@ function isJsonWhitespace(char: string): boolean {
   return char === " " || char === "\t" || char === "\n" || char === "\r";
 }
 
-/** The first key-token start at or after `from`, or -1. `starts` is ascending. */
-function nextKeyAtOrAfter(starts: readonly number[], from: number): number {
-  let low = 0;
-  let high = starts.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if (starts[mid] < from) low = mid + 1;
-    else high = mid;
+/**
+ * Whether the JSON string token spanning `[start, end)` spells the key, including escaped spellings
+ * such as `openrouter_metadata`. Decoding runs only for a short token that carries a `\u`
+ * escape, so a text full of string tokens costs a bounded amount per token.
+ */
+function isRouterMetadataKeyToken(text: string, start: number, end: number): boolean {
+  const rawLength = end - start;
+  if (rawLength === ROUTER_METADATA_KEY.length && text.startsWith(ROUTER_METADATA_KEY, start)) {
+    return true;
   }
-  return low < starts.length ? starts[low] : -1;
+  if (rawLength <= ROUTER_METADATA_KEY.length || rawLength > ROUTER_METADATA_KEY.length * 6) {
+    return false;
+  }
+  const raw = text.slice(start, end);
+  if (!raw.includes("\\u")) return false;
+  try {
+    return JSON.parse(`"${raw}"`) === ROUTER_METADATA_KEY;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -80,7 +90,9 @@ function nextKeyAtOrAfter(starts: readonly number[], from: number): number {
  * whole array is returned unchanged even when an element carries the key.
  *
  * One pass records each `{`'s matching `}` on a stack, so an unmatched brace costs constant time
- * rather than rescanning the suffix, and only objects that contain a key token are parsed.
+ * rather than rescanning the suffix, and records the innermost object enclosing each key token.
+ * Parsing that object recovers an embedded body directly, so balanced invalid wrappers around it
+ * are never parsed and cannot exhaust the failed-parse budget before the body is reached.
  */
 export function stripRouterMetadata(text: string): string {
   const trimmed = text.trim();
@@ -91,15 +103,16 @@ export function stripRouterMetadata(text: string): string {
       // Not one complete array: keep scanning for objects embedded in the text.
     }
   }
-  // Without the key's text no parsed object can carry it, so skip the scan entirely.
-  if (!text.includes(ROUTER_METADATA_KEY)) return text;
+  // Without the key's text — literal or an escape spelling — no parsed object can carry it.
+  if (!text.includes(ROUTER_METADATA_KEY) && !text.includes("\\u")) return text;
 
   const length = text.length;
   // The index just past the `}` matching the `{` at that index, or -1. A stack keeps the whole
   // pass linear even when the text holds many unmatched opening braces.
   const match = new Int32Array(length).fill(-1);
   const open: number[] = [];
-  const keyStarts: number[] = [];
+  // The start of the innermost object enclosing each key token, in encounter order.
+  const keyObjects: number[] = [];
   let inString = false;
   let escaped = false;
   let stringStart = -1;
@@ -115,14 +128,11 @@ export function stripRouterMetadata(text: string): string {
       else if (char === "\\") escaped = true;
       else if (char === '"') {
         inString = false;
-        if (
-          index - stringStart - 1 === ROUTER_METADATA_KEY.length &&
-          text.startsWith(ROUTER_METADATA_KEY, stringStart + 1)
-        ) {
+        if (isRouterMetadataKeyToken(text, stringStart + 1, index)) {
           let after = index + 1;
           while (after < length && isJsonWhitespace(text[after])) after++;
           // A string token followed by `:` is a key, not a value.
-          if (after < length && text[after] === ":") keyStarts.push(stringStart);
+          if (after < length && text[after] === ":") keyObjects.push(open[open.length - 1]);
         }
       }
       continue;
@@ -139,27 +149,20 @@ export function stripRouterMetadata(text: string): string {
     }
   }
 
+  keyObjects.sort((a, b) => a - b);
   let out = "";
   let cursor = 0;
   let index = 0;
+  let previousStart = -1;
   let failedParseChars = 0;
   const failedParseBudget = FAILED_PARSE_BUDGET_FACTOR * length + FAILED_PARSE_BUDGET_BASE;
-  while (index < length) {
-    const start = text.indexOf("{", index);
-    if (start === -1) break;
+  for (const start of keyObjects) {
+    // A stripped object consumed this token; skip repeated tokens in the same object too.
+    if (start === previousStart || start < index) continue;
+    previousStart = start;
     const end = match[start];
-    // An unmatched brace before the body (a diagnostic prefix, say) must not hide it: try the
-    // next opening brace instead of giving up on the rest of the text.
-    if (end === -1) {
-      index = start + 1;
-      continue;
-    }
-    const key = nextKeyAtOrAfter(keyStarts, start);
-    // No key token inside this object means none inside anything nested in it either.
-    if (key === -1 || key >= end) {
-      index = end;
-      continue;
-    }
+    // The enclosing object never closes (an unmatched brace before the body): nothing to parse.
+    if (end === -1) continue;
     let parsed: unknown;
     let parsedOk = true;
     try {
@@ -167,20 +170,21 @@ export function stripRouterMetadata(text: string): string {
     } catch {
       parsedOk = false;
     }
-    // A balanced but invalid wrapper can contain a valid body, so look inside it too.
     if (!parsedOk) {
       failedParseChars += end - start;
       if (failedParseChars > failedParseBudget) break;
-      index = start + 1;
+      // A balanced but invalid wrapper can still hold a valid body, so keep looking inside it.
       continue;
     }
     if (record(parsed) && Object.prototype.hasOwnProperty.call(parsed, ROUTER_METADATA_KEY)) {
       const { openrouter_metadata: _metadata, ...rest } = parsed;
       out += text.slice(cursor, start) + JSON.stringify(rest);
       cursor = end;
+      index = end;
+    } else {
+      // A valid object without the key hides any key token inside it.
+      index = end;
     }
-    // A valid object without the key hides any key inside it, as before.
-    index = end;
   }
   return cursor === 0 ? text : out + text.slice(cursor);
 }

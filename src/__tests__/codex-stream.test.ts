@@ -521,6 +521,36 @@ describe("router metadata in the terminal error text", () => {
     );
   });
 
+  it("strips a body inside several large balanced invalid wrappers", () => {
+    // Wrapper-first scanning parses each invalid wrapper, exhausting the failed-parse budget
+    // before the valid body. The key token points at the innermost object, so wrappers around it
+    // are never parsed and the body is still recovered.
+    const body = JSON.stringify({
+      error: errorObject,
+      openrouter_metadata: {
+        attempts: [{ provider: "Wafer", model: "m", status: 429 }],
+        padding: "x".repeat(100_000),
+      },
+    });
+    const prefix = "diagnostic { ".repeat(4);
+    const suffix = " }".repeat(4);
+    expect(stripRouterMetadata(`${prefix}${body}${suffix}`)).toBe(`${prefix}${withoutMetadata}${suffix}`);
+  });
+
+  it("removes a key spelled with a JSON escape", () => {
+    const text = '{"error":"boom","openrouter_\\u006detadata":{"attempts":[{"status":429}]}}';
+    expect(JSON.parse(stripRouterMetadata(text))).toEqual({ error: "boom" });
+  });
+
+  it("removes an escaped key from a body inside a longer text", () => {
+    const body = '{"error":"boom","openrouter_\\u006detadata":{"attempts":[{"status":429}]}}';
+    const prefix = "unexpected status 404 Not Found: ";
+    const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+    expect(stripRouterMetadata(`${prefix}${body}${suffix}`)).toBe(
+      `${prefix}${JSON.stringify({ error: "boom" })}${suffix}`,
+    );
+  });
+
   it("classifies a body after an unmatched prefix brace like the same text without metadata", () => {
     const prefix = "diagnostic { unexpected status 404 Not Found: ";
     const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
