@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { CodexStreamParser, parseCodexStream, summarizeCommand, codexAttributionUsage } from "../pipeline/codex-stream.js";
+import { CodexStreamParser, parseCodexStream, stripRouterMetadata, summarizeCommand, codexAttributionUsage } from "../pipeline/codex-stream.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 import { formatLlmResultDetail } from "../pipeline/step-utils.js";
 
@@ -350,6 +350,77 @@ describe("terminal error message", () => {
 
   it("falls back to stderr when the stream carried no error text", () => {
     expect(formatLlmResultDetail({ stdout: "", stderr: "spawn failed" })).toBe(": spawn failed");
+  });
+});
+
+describe("router metadata in the terminal error text", () => {
+  const errorObject = { message: "provider rejected the request", code: 400 };
+  const withAttempts = (attempts: number[]): string =>
+    JSON.stringify({
+      error: errorObject,
+      openrouter_metadata: {
+        attempts: attempts.map((status) => ({ provider: "Wafer", model: "m", status })),
+      },
+    });
+  const withoutMetadata = JSON.stringify({ error: errorObject });
+  const eventsFor = (text: string): unknown[] => [
+    { type: "error", message: text },
+    { type: "turn.failed", error: { message: text } },
+  ];
+
+  it.each([
+    { attempts: [400], label: "400" },
+    { attempts: [429, 400], label: "429, 400" },
+    { attempts: [503, 400], label: "503, 400" },
+    { attempts: [403, 400], label: "403, 400" },
+  ])(
+    "classifies attempts $label the same as the body without metadata",
+    ({ attempts }) => {
+      const withEvents = eventsFor(withAttempts(attempts));
+      const withoutEvents = eventsFor(withoutMetadata);
+      for (let index = 0; index < withEvents.length; index++) {
+        const ctx = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
+        const withMeta = classifyLlmResult(parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 }), ctx);
+        const without = classifyLlmResult(parseCodexStream(j(withoutEvents[index])).toResult({ exitCode: 1 }), ctx);
+        expect([withMeta.category, withMeta.code, withMeta.retryable]).toEqual([
+          without.category, without.code, without.retryable,
+        ]);
+        expect(withMeta.code).toBe("PROCESS_EXIT_NONZERO");
+      }
+    },
+  );
+
+  it("keeps the provider's error object and drops the metadata before the length cut", () => {
+    const body = JSON.stringify({
+      error: errorObject,
+      openrouter_metadata: {
+        attempts: [{ provider: "Wafer", model: "m", status: 400 }],
+        padding: "x".repeat(3000),
+      },
+    });
+    expect(body.length).toBeGreaterThan(2000);
+    const result = parseCodexStream(j({ type: "error", message: body })).toResult({ exitCode: 1 });
+    expect(result.errorMessage).toContain("provider rejected the request");
+    expect(result.errorMessage).toContain('"code":400');
+    expect(result.errorMessage).not.toContain("openrouter_metadata");
+    expect(result.errorMessage).not.toContain("padding");
+    expect(result.errorMessage!.length).toBeLessThanOrEqual(2001);
+  });
+
+  it("returns text that is not a JSON object unchanged", () => {
+    for (const text of ["not json", "[1,2]", '"a string"', "42", "null"]) {
+      expect(stripRouterMetadata(text)).toBe(text);
+    }
+  });
+
+  it("returns a JSON object without the key unchanged", () => {
+    const text = '{ "error": { "message": "boom" } }';
+    expect(stripRouterMetadata(text)).toBe(text);
+  });
+
+  it("removes only the openrouter_metadata key", () => {
+    const text = JSON.stringify({ error: { message: "boom" }, openrouter_metadata: { attempts: [] }, keep: 1 });
+    expect(JSON.parse(stripRouterMetadata(text))).toEqual({ error: { message: "boom" }, keep: 1 });
   });
 });
 

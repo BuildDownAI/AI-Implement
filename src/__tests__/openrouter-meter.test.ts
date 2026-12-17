@@ -1220,6 +1220,78 @@ describe("startOpenRouterMeter", () => {
     expect(meter.refused()).toBe(false);
   });
 
+  it("keeps settingsProblem() null when the client closes before an answer", async () => {
+    let requests = 0;
+    let upstreamClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+    const upstream = await fakeUpstream(async (_req, res) => {
+      requests += 1;
+      if (requests > 1) {
+        replyJson(res, "{}");
+        return;
+      }
+      // Never answer; the meter destroys this connection when the client aborts.
+      res.on("close", upstreamClosed);
+      await new Promise(() => {});
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const controller = new AbortController();
+    const pending = fetch(`${meter.baseUrl}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ model: ADDED_MODEL }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(upstream.hits).toHaveLength(1));
+    controller.abort();
+    await pending;
+    await closed;
+
+    // A successful follow-up call fences the event loop: the upstream error from the abort
+    // has been processed by the time it answers, so the reading is not a race.
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBeNull();
+  });
+
+  it("keeps an earlier saved-model problem when a later client closes before an answer", async () => {
+    let requests = 0;
+    let upstreamClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+    const upstream = await fakeUpstream(async (_req, res) => {
+      requests += 1;
+      if (requests === 1) {
+        replyJson(res, "{}", 500);
+        return;
+      }
+      if (requests > 2) {
+        replyJson(res, "{}");
+        return;
+      }
+      res.on("close", upstreamClosed);
+      await new Promise(() => {});
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBe("upstream.500");
+
+    const controller = new AbortController();
+    const pending = fetch(`${meter.baseUrl}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ model: ADDED_MODEL }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(upstream.hits).toHaveLength(2));
+    controller.abort();
+    await pending;
+    await closed;
+
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBe("upstream.500");
+  });
+
   it("keeps the last saved-model error across retries and gives the first refusal precedence", async () => {
     let status = 400;
     const upstream = await fakeUpstream((_req, res) => { res.statusCode = status; res.end("{}"); });
@@ -1762,6 +1834,150 @@ describe("startOpenRouterMeter", () => {
       await rawCall(meter, "{}", {}, MESSAGES);
 
       expect(meter.providerUse()).toEqual([row({ status: 503, error: "boom" })]);
+    });
+
+    it.each([
+      {
+        label: "response.failed with a null error",
+        path: RESPONSES,
+        contentType: "text/event-stream",
+        body:
+          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "gen-null-error" } })}\n\n` +
+          `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "gen-null-error", error: null } })}\n\n`,
+        expected: row({ generationId: "gen-null-error" }),
+      },
+      {
+        label: "a response.failed JSON reply with a null error",
+        path: RESPONSES,
+        contentType: "application/json",
+        body: JSON.stringify({ type: "response.failed", response: { error: null } }),
+        expected: row({}),
+      },
+      {
+        label: "a flat error event in a stream",
+        path: RESPONSES,
+        contentType: "text/event-stream",
+        body: `event: error\ndata: ${JSON.stringify({ type: "error", code: "503", message: "flat sse" })}\n\n`,
+        expected: row({ status: 503, error: "flat sse" }),
+      },
+      {
+        label: "a flat error JSON reply",
+        path: CHAT,
+        contentType: "application/json",
+        body: JSON.stringify({ type: "error", code: "502", message: "flat json" }),
+        expected: row({ status: 502, error: "flat json" }),
+      },
+    ])("reports $label as a failed try", async ({ path, contentType, body, expected }) => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": contentType });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, path);
+
+      expect(meter.providerUse()).toEqual([expected]);
+    });
+
+    it.each([
+      ["a negative code", -1],
+      ["a fractional code", 1.5],
+      ["an unsafe digit-string code", "99999999999999999999"],
+    ])("ignores %s without dropping the rows", async (_label, code) => {
+      const upstream = await fakeUpstream((_req, res) =>
+        replyJson(res, JSON.stringify({ error: { message: "boom", code } })),
+      );
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows).toEqual([row({ status: null, error: "boom" })]);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    const id128 = `gen-${"a".repeat(124)}`;
+    const id129 = `gen-${"a".repeat(125)}`;
+    const genIdCases: Array<[string, { bodyId?: string; headerId?: string }, string | null]> = [
+      ["a 128-character body id", { bodyId: id128 }, id128],
+      ["a 129-character body id", { bodyId: id129 }, null],
+      ["a 128-character header id", { headerId: id128 }, id128],
+      ["a 129-character header id", { headerId: id129 }, null],
+    ];
+    it.each(genIdCases)("accepts %s only within the 128-character bound", async (_label, source, expected) => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          ...(source.headerId ? { "x-generation-id": source.headerId } : {}),
+        });
+        res.end(JSON.stringify({ ...(source.bodyId ? { id: source.bodyId } : {}), error: { message: "boom" } }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      const rows = meter.providerUse();
+      expect(rows).toEqual([row({ status: null, error: "boom", generationId: expected })]);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    it("keeps counting a repeat of a known error text after the 20-row cap", async () => {
+      let index = 0;
+      const upstream = await fakeUpstream((_req, res) => {
+        const error = `failure-${index < 25 ? index : 0}`;
+        index += 1;
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          error: { message: error },
+          openrouter_metadata: { attempts: [{ provider: "Mistral", model: "m", status: 400 }] },
+        }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      for (let callIndex = 0; callIndex < 30; callIndex++) await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows.find((entry) => entry.error === "failure-0")?.calls).toBe(6);
+    });
+
+    it("stops at 50 rows and skips a try that would add another", async () => {
+      let index = 0;
+      const upstream = await fakeUpstream((_req, res) => {
+        const provider = `p${index++}`;
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          openrouter_metadata: { attempts: [{ provider, model: "m", status: 400 }] },
+        }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      for (let callIndex = 0; callIndex < 55; callIndex++) await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows).toHaveLength(50);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    it("keeps a cost reported before an error event in a status 200 stream", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ usage: { prompt_tokens: 5, completion_tokens: 1, cost: "0.01" } })}\n\n` +
+          `data: ${JSON.stringify({ type: "error", code: 500, message: "boom" })}\n\n`,
+        );
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      expect(meter.calls()).toEqual([{ generationId: null, costUsd: "0.01" }]);
+      expect(meter.providerUse()).toEqual([row({ status: 500, error: "boom" })]);
     });
 
     it("coalesces two identical refusals into one row with calls: 2", async () => {

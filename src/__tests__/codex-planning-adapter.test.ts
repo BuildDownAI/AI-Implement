@@ -18,6 +18,7 @@ import {
   type CodexTransportResult,
 } from "../pipeline/codex-planning-adapter.js";
 import { testDir } from "./helpers/test-dir.js";
+import { classifyLlmResult } from "../pipeline/failure-classification.js";
 
 let ws: string;
 let outside: string;
@@ -726,6 +727,55 @@ describe("planning protocol driver", () => {
     expect(out.result.stderr).not.toContain("SECRETVALUE1");
     expect(out.result.stderr?.length).toBeLessThanOrEqual(prefix.length + PLANNING_LIMITS.errorChars);
   });
+
+  it.each([
+    { attempts: [400], label: "400" },
+    { attempts: [429, 400], label: "429, 400" },
+    { attempts: [503, 400], label: "503, 400" },
+    { attempts: [403, 400], label: "403, 400" },
+  ])(
+    "classifies a failed turn with attempts $label the same with and without router metadata",
+    async ({ attempts }) => {
+      const errorObject = { message: "provider rejected the request", code: 400 };
+      const withMetadata = JSON.stringify({
+        error: errorObject,
+        openrouter_metadata: {
+          attempts: attempts.map((status) => ({ provider: "Wafer", model: "m", status })),
+        },
+      });
+      const withoutMetadata = JSON.stringify({ error: errorObject });
+      const runOne = async (detail: string) => {
+        const server = new FakeServer((m, s) => {
+          if (handshake(m, s)) return;
+          if (m.method === "turn/start") {
+            ack(m, s);
+            s.send(completed({ status: "failed", error: { message: detail } }));
+          }
+        });
+        const out = await drive(server);
+        return {
+          out,
+          failure: classifyLlmResult(out.result, {
+            stage: "implement",
+            attempt: 1,
+            expectsStructuredOutput: false,
+          }),
+        };
+      };
+
+      const withMeta = await runOne(withMetadata);
+      const without = await runOne(withoutMetadata);
+
+      expect([
+        withMeta.failure.category,
+        withMeta.failure.code,
+        withMeta.failure.retryable,
+      ]).toEqual([without.failure.category, without.failure.code, without.failure.retryable]);
+      expect(withMeta.failure.code).toBe("PROCESS_EXIT_NONZERO");
+      expect(withMeta.out.result.stderr).toContain("provider rejected the request");
+      expect(withMeta.out.result.stderr).not.toContain("openrouter_metadata");
+    },
+  );
 
   it.each([
     [{ error: {} }, "error has no readable message"],
