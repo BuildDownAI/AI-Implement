@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { safeDestroyMachine, destroyForReaperDecision, reconcileRestateLocalContainers, canReapFinishedRestateJob, decideReaperAction, getLastSweepAt, markSweepEnded, ORPHAN_MIN_AGE_SECONDS } from "../reaper.js";
+import { safeDestroyMachine, destroyForReaperDecision, recordReaperDecision, reconcileRestateLocalContainers, canReapFinishedRestateJob, decideReaperAction, getLastSweepAt, markSweepEnded, ORPHAN_MIN_AGE_SECONDS } from "../reaper.js";
 import type { ReaperConfig, ReaperFacts, ReaperMachine } from "../reaper.js";
 import type { DispatchAdmissionRecord } from "../dispatch-admission.js";
 import { makeJob } from "./helpers/builders.js";
@@ -193,6 +193,18 @@ describe("markSweepEnded", () => {
   it("records the time it is given, not the clock's", () => {
     markSweepEnded(1_700_000_000_000);
     expect(getLastSweepAt()).toBe(1_700_000_000_000);
+  });
+});
+
+// ---------- recordReaperDecision ----------
+
+describe("recordReaperDecision", () => {
+  it("writes the row at the time and with the key it is handed, with the job's context", () => {
+    const job = makeJob({ teamKey: "ENG", issueIdentifier: "ENG-7" });
+    recordReaperDecision(makeConfig(true), "m-r", { action: "destroy", rule: "stale-terminal-job", ageSeconds: 900, job }, 1_700_000_000_000, "inv_1sweep/m-r");
+
+    expect(recordReaperAction).toHaveBeenCalledWith({ ruleMatched: "stale-terminal-job", machineId: "m-r", tenantId: "ENG", issueIdentifier: "ENG-7",
+      ageSeconds: 900, dryRun: true, createdAt: 1_700_000_000_000, actionKey: "inv_1sweep/m-r" });
   });
 });
 

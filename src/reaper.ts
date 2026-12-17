@@ -299,8 +299,17 @@ export function readReaperFacts(config: ReaperConfig, machine: ReaperMachine): R
   };
 }
 
-/** Records a destroy as a `reaper_actions` row, marked as a dry run under dry run. */
-export function recordReaperDecision(config: ReaperConfig, machineId: string, decision: ReaperDestroy): void {
+/**
+ * Records a destroy as a `reaper_actions` row at `recordedAt`, marked as a dry run under dry run.
+ * The row is written once per `actionKey`, so a record step that runs again after its write adds no second row.
+ */
+export function recordReaperDecision(
+  config: ReaperConfig,
+  machineId: string,
+  decision: ReaperDestroy,
+  recordedAt: number,
+  actionKey: string,
+): void {
   const { rule, job, ageSeconds } = decision;
   recordReaperAction({
     ruleMatched: rule,
@@ -309,6 +318,8 @@ export function recordReaperDecision(config: ReaperConfig, machineId: string, de
     issueIdentifier: job?.issueIdentifier ?? null,
     ageSeconds,
     dryRun: config.reaperDryRun,
+    createdAt: recordedAt,
+    actionKey,
   });
 }
 

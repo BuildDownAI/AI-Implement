@@ -241,6 +241,10 @@ another GitHub read; final decisions receive an epoch-millisecond timestamp.
 In-flight runs and provider errors leave NULL for retry. Link metadata refreshes
 preserve the marker, and rollback leaves the nullable column in place.
 
+### Reaper action keys
+
+At boot, `getDb()` (`src/dedup.ts`) adds nullable `reaper_actions.action_key TEXT` after checking `PRAGMA table_info`, then creates the unique index `idx_reaper_action_key` on it with `IF NOT EXISTS`. Existing rows keep NULL, and so does every writer but the reaper: SQLite never counts two NULLs in a unique index as a conflict. The reaper's record writes with `ON CONFLICT (action_key) DO NOTHING`, its key the sweep's invocation id and the machine id, so a record step that runs again after its write adds no second row ([restate.md](restate.md#a-steps-side-effect-must-be-safe-to-run-twice)). Rollback leaves the column and its index: an older orchestrator's inserts name their columns, so they write NULL keys.
+
 ## Gap-fill dispatch uncertainty
 
 `src/comment-gapfill-queue.ts` owns `comment_gapfill_launch`, keyed by

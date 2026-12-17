@@ -737,6 +737,41 @@ describe("reaper actions", () => {
     expect(summary.total24h).toBe(1);
   });
 
+  it("writes one row for an action key however many times it is recorded, at the time it is given", () => {
+    const action = { ruleMatched: "orphan", machineId: "m-k", tenantId: null, issueIdentifier: null, ageSeconds: 700, dryRun: false,
+      createdAt: Date.now() - 60_000, actionKey: "inv_1sweep/m-k" };
+    dedup.recordReaperAction(action);
+    dedup.recordReaperAction(action);
+
+    const rows = dedup.listReaperActions(10);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ machineId: "m-k", createdAt: action.createdAt });
+  });
+
+  it("keeps every row written with no action key, as the other writers write them", () => {
+    const action = { ruleMatched: "destroy:monitor-stopped", machineId: "m-n", tenantId: null, issueIdentifier: null, ageSeconds: null, dryRun: false };
+    dedup.recordReaperAction(action);
+    dedup.recordReaperAction(action);
+
+    expect(dedup.listReaperActions(10)).toHaveLength(2);
+  });
+
+  it("adds action_key to an old reaper_actions table twice, keeping its rows", () => {
+    const old = new Database(dbPath);
+    old.exec(`CREATE TABLE reaper_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, rule_matched TEXT NOT NULL,
+      machine_id TEXT NOT NULL, tenant_id TEXT, issue_identifier TEXT, age_seconds INTEGER, dry_run INTEGER NOT NULL DEFAULT 0)`);
+    old.prepare("INSERT INTO reaper_actions (created_at, rule_matched, machine_id, dry_run) VALUES (?, ?, ?, ?)").run(Date.now(), "orphan", "m-old", 0);
+    old.close();
+
+    const columns = () => (dedup.getDb().prepare("PRAGMA table_info(reaper_actions)").all() as Array<{ name: string }>).map((c) => c.name);
+    expect(columns()).toContain("action_key");
+    dedup.closeDb();
+    expect(columns().filter((name) => name === "action_key")).toHaveLength(1);
+    const index = dedup.getDb().prepare("SELECT sql FROM sqlite_master WHERE name = 'idx_reaper_action_key'").get() as { sql: string };
+    expect(index.sql).toMatch(/CREATE UNIQUE INDEX/);
+    expect(dedup.getDb().prepare("SELECT machine_id, action_key FROM reaper_actions").all()).toEqual([{ machine_id: "m-old", action_key: null }]);
+  });
+
   it("listReaperActions respects the limit parameter", () => {
     for (let i = 0; i < 5; i++) {
       dedup.recordReaperAction({ ruleMatched: "orphan", machineId: `m-${i}`, tenantId: null, issueIdentifier: null, ageSeconds: null, dryRun: false });

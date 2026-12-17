@@ -43,7 +43,8 @@ export interface MachineReaperDeps {
   /** The sessions app and its machines; null when no Fly sessions app is configured. */
   list(): Promise<ReaperListing | null>;
   readFacts(machine: ReaperMachine): ReaperFacts;
-  record(machineId: string, decision: ReaperDestroy): void;
+  /** Writes the destroy's `reaper_actions` row at `recordedAt`, once per `actionKey`. */
+  record(machineId: string, decision: ReaperDestroy, recordedAt: number, actionKey: string): void;
   /** Destroys the machine in `app`, the app its sweep listed, reading a durable runner again first. */
   destroy(app: string, machineId: string, decision: ReaperDestroy): Promise<ReaperDestroyOutcome>;
   /** Sends the burst alert when the count calls for one. */
@@ -91,7 +92,11 @@ export function createMachineReaper(deps: MachineReaperDeps) {
           const outcome = await ctx.run(`destroy-${machine.id}`, () => deps.destroy(app, machine.id, decision),
             { maxRetryAttempts: STEP_ATTEMPTS });
           if (outcome !== "destroyed") continue;
-          await ctx.run(`record-${machine.id}`, () => deps.record(machine.id, decision), { maxRetryAttempts: STEP_ATTEMPTS });
+          // Keyed by this sweep and machine, and timed by the journaled facts,
+          // so a record step that runs again after its write adds no second row.
+          const actionKey = `${ctx.request().id}/${machine.id}`;
+          await ctx.run(`record-${machine.id}`, () => deps.record(machine.id, decision, facts.now, actionKey),
+            { maxRetryAttempts: STEP_ATTEMPTS });
           destroyCount++;
         }
         const finishedAt = await ctx.date.now();
@@ -121,7 +126,8 @@ export function machineReaperFor(currentConfig: () => ReaperConfig): MachineReap
   return createMachineReaper({
     list: () => listReaperMachines(currentConfig()),
     readFacts: (machine) => readReaperFacts(currentConfig(), machine),
-    record: (machineId, decision) => recordReaperDecision(currentConfig(), machineId, decision),
+    record: (machineId, decision, recordedAt, actionKey) =>
+      recordReaperDecision(currentConfig(), machineId, decision, recordedAt, actionKey),
     destroy: (app, machineId, decision) =>
       destroyForReaperDecision({ ...currentConfig(), flySessionsApp: app }, machineId, decision),
     alertBurst: (destroyCount) => alertReaperBurst(currentConfig(), destroyCount),

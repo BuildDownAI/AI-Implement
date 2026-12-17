@@ -205,6 +205,22 @@ describe("MachineReaper.sweep — orphan rule", () => {
     );
   });
 
+  it("keys the record by its sweep invocation and the machine, at the time the sweep judged it", async () => {
+    const machine = makeMachine("m-orphan", { created_at: pastOrphanFloor() });
+    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
+    vi.mocked(getJobByMachineId).mockReturnValue(null);
+    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
+    useConfig(makeConfig(false));
+    const before = Date.now();
+
+    await sweep();
+
+    const [[row]] = vi.mocked(recordReaperAction).mock.calls;
+    expect(row.actionKey).toMatch(/^inv_\w+\/m-orphan$/);
+    expect(row.createdAt).toBeGreaterThanOrEqual(before);
+    expect(row.createdAt).toBeLessThanOrEqual(Date.now());
+  });
+
   it("logs structured [reaper] line for orphaned machine in dry-run mode", async () => {
     const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const machine = makeMachine("m-orphan", { created_at: pastOrphanFloor() });
@@ -869,7 +885,7 @@ describe("MachineReaper.sweep — the handler's steps", () => {
   const handler = () => createMachineReaper({
     list: () => fake.list(),
     readFacts: (machine) => fake.readFacts(machine),
-    record: () => fake.record(),
+    record: (machineId, decision, recordedAt, actionKey) => fake.record(machineId, decision, recordedAt, actionKey),
     destroy: () => fake.destroy(),
     alertBurst: (destroyCount) => fake.alertBurst(destroyCount),
     sweepEnded: (at) => fake.sweepEnded(at),
@@ -938,6 +954,30 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     await sweepAt(retryEnv.baseUrl());
     expect(fake.destroy).toHaveBeenCalledTimes(2);
     expect(fake.record).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs a record cut off after its write again with the same key and time", async () => {
+    fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
+    fake.readFacts.mockImplementation(noJob);
+    fake.destroy.mockResolvedValue("destroyed");
+    fake.record.mockImplementation(crashAfterFirstCall(async () => undefined));
+    await sweepAt(retryEnv.baseUrl());
+    expect(fake.record).toHaveBeenCalledTimes(2);
+    const [first, second] = fake.record.mock.calls;
+    expect(second).toEqual(first);
+    expect(first[2]).toBe(NOW);
+    expect(first[3]).toMatch(/^inv_\w+\/m-orphan$/);
+  });
+
+  it("keys each sweep's record of a machine apart", async () => {
+    fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
+    fake.readFacts.mockImplementation(noJob);
+    fake.destroy.mockResolvedValue("destroyed");
+    await sweepAt(strictUrl());
+    await sweepAt(strictUrl());
+    const keys = fake.record.mock.calls.map((call) => call[3]);
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(2);
   });
 
   it("tries a burst alert that keeps failing three times, then ends the sweep", async () => {
