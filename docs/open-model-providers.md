@@ -58,11 +58,14 @@ The limit is the `provider` object in a model's `body`, in the [model settings](
 - `order` turns OpenRouter's sticky routing off. The first provider still gets each request while it is up, so its prompt cache stays in use.
 - Use the full slug (`deepinfra/fp8`). It fixes the precision too. A base slug (`deepinfra`) matches each variant and region of that provider.
 
-Three things leave a request without a limit:
+Four things leave a request without a limit:
 
 1. **A new orchestrator.** The built-in entries (`DEFAULT_MODEL_SETTINGS` in `src/model-settings.ts`) hold only `contextTokens`. Save the lists before its first run with an open model.
 2. **Another backend.** Each backend has its own map. Save the entry on `fly-machines`, `github-actions` and `local-docker`. The runner mode can move a project from one to another.
 3. **Another model id.** The key is the exact id. `z-ai/glm-5.3:floor` does not use the entry of `z-ai/glm-5.3`, and the runner gives no warning.
+4. **A local run, the dev harness, or a runner that an older orchestrator started.** They carry no settings map, so the runner uses the built-in entries.
+
+A failed read is safe: when the orchestrator cannot read the map, it does not launch the run (`src/managed-dispatch-auth.ts`).
 
 ## Add or change a model
 
