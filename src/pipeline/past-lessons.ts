@@ -238,7 +238,7 @@ export function renderPastLessons(
 /**
  * Render one guarded block from search answers: for each search, the first
  * eight kept rows of any type, after dropping the run's own rows and rows
- * already shown. A row that does not fit the size limit is left out alone. Not called until the pre-plan study is wired in.
+ * already shown. A row that does not fit the size limit is left out alone. The planning study calls it.
  */
 export function renderSearchResults(
   searches: { query: string; answer: unknown }[],

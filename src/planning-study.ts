@@ -183,7 +183,7 @@ export async function runPlanningStudy(input: PlanningStudyInput): Promise<Plann
     try {
       const result = await input.executor.invoke({ ...input.invokeBase, prompt });
       if (result.exitCode !== 0 || result.failure) {
-        warn(`study call ${calls} failed (exit ${result.exitCode})`);
+        warn(`study call ${calls} failed (exit ${result.exitCode}${result.failure?.code ? `, ${result.failure.code}` : ""})`);
         break;
       }
       answer = result.stdout ?? "";
