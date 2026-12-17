@@ -1,4 +1,5 @@
 import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { readStudyRetained } from "./study-exclusions.js";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { parseWorkflowMd } from "./workflow-md.js";
@@ -317,8 +318,9 @@ function collectLocalPlanningContext(workspaceDir: string): string {
   const dir = join(workspaceDir, "ai-output", "comments");
   if (!existsSync(dir)) return "";
   try {
+    const skip = readStudyRetained(workspaceDir);
     const files = readdirSync(dir)
-      .filter((n) => n.endsWith(".md"))
+      .filter((n) => n.endsWith(".md") && !skip.has(n))
       .sort();
     return files.map((n) => readFileSync(join(dir, n), "utf-8")).join("\n\n");
   } catch {

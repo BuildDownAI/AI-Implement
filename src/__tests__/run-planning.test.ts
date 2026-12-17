@@ -810,7 +810,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   });
 
   /** `script[n]` overrides the n-th spawn: its result text, exit code, and whether it writes the plan or a stray file. */
-  type FakeSpawnStep = { result?: string; exitCode?: number; plan?: boolean; stray?: boolean };
+  type FakeSpawnStep = { result?: string; exitCode?: number; plan?: boolean; stray?: boolean; stuck?: boolean };
   type FakeSpawnOpts = { exitCode?: number; plan?: boolean; throwOnSpawn?: boolean; script?: FakeSpawnStep[]; onSpawn?: () => void };
   const fakeSpawn = (opts: FakeSpawnOpts = {}) => {
     const argv: string[][] = [];
@@ -833,6 +833,11 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
         if (step?.stray) {
           mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
           writeFileSync(join(ws, "ai-output", "comments", "99-x.md"), "STRAY");
+        }
+        if (step?.stuck) {
+          // A non-empty directory named like a Markdown file cannot be removed by the study cleanup.
+          mkdirSync(join(ws, "ai-output", "comments", "00-stuck.md"), { recursive: true });
+          writeFileSync(join(ws, "ai-output", "comments", "00-stuck.md", "inner"), "STRAY");
         }
         const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: step?.result ?? "ok", num_turns: 1 }) + "\n";
         (proc.stdout as EventEmitter).emit("data", Buffer.from(line));
@@ -1071,6 +1076,14 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect((await run()).exitCode).toBe(0);
       expect(JSON.stringify(posted)).not.toContain("STRAY");
       expect(existsSync(join(ws, "ai-output", "comments", "99-x.md"))).toBe(false);
+    });
+
+    it("posts a valid plan without study content when cleanup cannot remove a study output", async () => {
+      configure("claude");
+      const { run } = claudeRun([{ result: "LIST", stuck: true }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(JSON.stringify(posted)).not.toContain("STRAY");
+      expect(JSON.stringify(posted)).toContain("# Plan");
     });
 
     it("runs no study without callTool, and the prompt is today's, with the lessons block", async () => {

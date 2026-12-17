@@ -7,6 +7,7 @@ export interface RollupReviewResult {
   incompleteReviews?: Array<{ reviewerId: string; failure?: Pick<import("./pipeline/failure-classification.js").FailureRecord, "category" | "code"> }>;
 }
 
+import { readStudyRetained } from "./study-exclusions.js";
 import type { ReviewLedgerFinding } from "./pipeline/review-ledger.js";
 import type { SourceResult } from "./kg-source-results.js";
 import { readFileSync, existsSync, readdirSync } from "node:fs";
@@ -88,8 +89,9 @@ function classifyFailureReason(status: number | null, err: unknown): string {
 export function collectRunnerComments(workspaceDir: string): Array<{ body: string }> {
   const dir = join(workspaceDir, "ai-output", "comments");
   if (!existsSync(dir)) return [];
+  const skip = readStudyRetained(workspaceDir);
   return readdirSync(dir)
-    .filter((n) => n.endsWith(".md"))
+    .filter((n) => n.endsWith(".md") && !skip.has(n))
     .sort()
     .map((n) => ({ body: readFileSync(join(dir, n), "utf-8") }));
 }

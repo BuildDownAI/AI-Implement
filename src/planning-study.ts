@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
+import { recordStudyRetained } from "./study-exclusions.js";
 import { join } from "node:path";
 import type { RunnerCallTool } from "./run-autonomous.js";
 import type { InvokeParams, LLMResult } from "./pipeline/types.js";
@@ -140,7 +141,7 @@ export function parseStudyAnswer(answer: string): { searches: string[]; list: st
 
 /**
  * A study call may write Markdown to the planner's output directory; none of it may reach the posted plan. Each file is
- * removed on its own; a file that cannot be removed gets one warning line and the rest go on.
+ * removed on its own; a file that cannot be removed gets one warning line, is recorded so plan collection skips it, and the rest go on.
  */
 function removeCommentFiles(workspaceDir: string): void {
   const dir = join(workspaceDir, "ai-output", "comments");
@@ -151,13 +152,17 @@ function removeCommentFiles(workspaceDir: string): void {
   } catch {
     return;
   }
+  const retained: string[] = [];
   for (const name of names) {
     try {
       rmSync(join(dir, name), { force: true });
+      if (existsSync(join(dir, name))) retained.push(name);
     } catch (err) {
+      retained.push(name);
       console.warn(`[planning-study] could not remove study file ${name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  recordStudyRetained(workspaceDir, retained);
 }
 
 /**
