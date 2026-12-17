@@ -84,6 +84,7 @@ import {
   putProjectAgentConfigAction,
   setProjectAgentModeAction,
   setProjectExecutionModeAction,
+  updateProjectSettingsAction,
   setRunnerModeAction,
   pauseProjectAction,
   setRunLimitAction,
@@ -93,6 +94,7 @@ import {
   type AdminConfig,
   type ReviewFixAttemptsFacade,
   type UpsertMappingBody,
+  type UpdateProjectSettingsPatch,
 } from "../admin.js";
 import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
 import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
@@ -2070,6 +2072,31 @@ export const addProjectArgsSchema = z.object({
   ),
 });
 
+/**
+ * Derived from `addProjectArgsSchema` so a setting added to `add_project` reaches this tool too.
+ * Strict at both levels: an unknown or excluded name is refused rather than silently stripped, since
+ * silently dropping a mistyped name would tell the agent a change happened when it did not.
+ */
+export const UpdateProjectSettingsArgsSchema = z.object({
+  teamKey: z.string().describe("Team key of the mapping"),
+  settings: addProjectArgsSchema
+    .omit({
+      teamKey: true,
+      owner: true,
+      repo: true,
+      extraEnv: true,
+      ticketingProvider: true,
+      ticketingConfig: true,
+    })
+    .extend({
+      awsRegion: z.string().nullable().optional().describe("Required when provider is 'bedrock'; pass null to clear it"),
+      referenceRepos: z.array(z.unknown()).nullable().optional().describe("Repositories cloned as reference source; pass null to clear them"),
+    })
+    .strict()
+    .describe("Only the settings this call names change; every other stored value is kept"),
+  dryRun: z.boolean().optional().describe("Validate the settings and show the changes without writing"),
+}).strict();
+
 function modelAdminDeps() {
   return { agentConfig: createAgentConfigAdminDeps({
     ...mcpAdminConfig(), sessionImage: resolveDefaultRunnerImage(process.env).image,
@@ -2253,6 +2280,65 @@ export const addProjectTool = tool(
     const registry = providerRegistryForTools();
     const result = await ctx.run("upsert-mapping", () => upsertMappingAction(args, config, registry), { maxRetryAttempts: 1 });
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
+export const UPDATE_PROJECT_SETTINGS_DESCRIPTION =
+  "Change only the named settings of a project mapping (admin role). Every setting the call does not name keeps its stored value; null resets a nullable setting to its default. dryRun: true validates the settings and reports the changes with no write. Extra Env, the repository (owner/repo) and the tracker configuration change only on the admin Projects page; read current values with list_projects. Answers { teamKey, dryRun, changed: { <field>: { from, to } } }, plus syncJobId when the change starts a workflow sync. Refusals: no-settings; mapping-not-found; the save's own message for a value it refuses; fly-not-eligible: <reason> when the change would put a project that cannot use Fly on fly-machines.";
+
+/** The changed field names from a successful reply, for the audit line. Never a value. */
+function updateProjectSettingsChangedNames(response?: ToolResponse): string[] {
+  if (!response || response.isError) return [];
+  try {
+    const parsed = JSON.parse(response.content[0]?.text ?? "") as { changed?: unknown };
+    if (parsed?.changed === null || typeof parsed?.changed !== "object") return [];
+    return Object.keys(parsed.changed as Record<string, unknown>);
+  } catch {
+    return [];
+  }
+}
+
+export const updateProjectSettingsTool = tool(
+  {
+    description: UPDATE_PROJECT_SETTINGS_DESCRIPTION,
+    input: UpdateProjectSettingsArgsSchema,
+    role: "admin",
+    operation: "write",
+    auditDetail: (input, response) => {
+      const names = updateProjectSettingsChangedNames(response);
+      return `teamKey=${input.args.teamKey} changed=${names.length ? names.join(",") : "none"} dryRun=${input.args.dryRun === true}`;
+    },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const config = mcpAdminConfig();
+    const registry = providerRegistryForTools();
+    const result = await ctx.run("update-project-settings", () =>
+      updateProjectSettingsAction(
+        input.args.teamKey,
+        input.args.settings as UpdateProjectSettingsPatch,
+        input.args.dryRun === true,
+        config,
+        registry,
+      ),
+    { maxRetryAttempts: 1 });
+    if (!result.ok) {
+      switch (result.code) {
+        case "fly-not-eligible": return toolError(`fly-not-eligible: ${result.reason}`);
+        case "invalid": return toolError(result.error);
+        default: return toolError(result.code);
+      }
+    }
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          teamKey: result.teamKey,
+          dryRun: result.dryRun,
+          changed: result.changed,
+          ...(result.syncJobId !== undefined ? { syncJobId: result.syncJobId } : {}),
+        }),
+      }],
+    };
   },
 );
 
@@ -2618,6 +2704,7 @@ export const orchestratorTools = restate.service({
     set_project_run_limit: setProjectRunLimitTool,
     start_deploy: startDeployTool,
     add_project: addProjectTool,
+    update_project_settings: updateProjectSettingsTool,
     add_model_account: addModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,
     set_project_stage: setProjectStageTool,
