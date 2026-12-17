@@ -893,6 +893,15 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     expect(fake.record).toHaveBeenCalledTimes(1);
   });
 
+  it("tries a burst alert that keeps failing three times, then ends the sweep", async () => {
+    fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
+    fake.readFacts.mockImplementation(noJob);
+    fake.destroy.mockResolvedValue(true);
+    fake.alertBurst.mockRejectedValue(new Error("webhook 500"));
+    await sweepAt(retryEnv.baseUrl());
+    expect(fake.alertBurst).toHaveBeenCalledTimes(3);
+  });
+
   it("marks the sweep's end with the same journaled time on every replay", async () => {
     fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
     fake.readFacts.mockImplementation(noJob);
