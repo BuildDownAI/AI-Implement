@@ -12,7 +12,8 @@
  * callback. Fly Machines and local Docker (`serve: true` in the journaled `dispatch` result,
  * AII-2479) register the runner's deployment, call `Runner_<dispatchId>.run` through Restate and take
  * the plan from the call's result; every end there closes the row and releases, and an end with
- * no plan also parks the issue.
+ * no result at all also parks the issue. A failure that the runner reports closes the row and does
+ * not park it.
  * A `dispatch` result without `serve` replays on the first path, so a run in flight at a deploy
  * keeps its command sequence.
  */
@@ -489,6 +490,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           } catch (err) {
             // A killed runner call ends with a 409 too: only the class tells a workflow cancel from it.
             if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+            ctx.console.error(`[planning-run] runner call failed dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
         if (body && typeof body === "object" && "phase" in body) {

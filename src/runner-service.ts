@@ -3,7 +3,8 @@
  * `Runner_<runId>`, serving the one `run` handler a workflow calls. The
  * pipeline itself is unchanged: `runAutonomous()` reads the same RunConfig
  * environment it reads from `run-autonomous.js` today. This module owns only
- * the bridge from that pipeline to Restate.
+ * the bridge from that pipeline to Restate. `RUNNER_PHASE` chooses the pipeline: `runPlanning` for
+ * `planning`, `runAutonomous` for every other value.
  *
  * The bridge is a flight per invocation id plus a queue of events. The handler
  * takes one event at a time through a journaled `ctx.run("ev-i")`, so every
@@ -11,7 +12,7 @@
  * instead of starting the pipeline again. Events carry step progress, model
  * invocations, results, settlement, or a sanitized failure message.
  *
- * `ImplementationRun` calls `run` for a local Docker run and for a Fly run.
+ * `ImplementationRun` and `PlanningRun` call `run` for a local Docker run and for a Fly run.
  */
 import * as http2 from "node:http2";
 import * as restate from "@restatedev/restate-sdk";
