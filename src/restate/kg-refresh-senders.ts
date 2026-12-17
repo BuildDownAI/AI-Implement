@@ -9,7 +9,7 @@ import { buildKgRefreshGhaDispatchBody, buildPrivateKgRefreshGhaDispatchBody, po
 import { buildSessionMachineConfig, generateSessionToken, guestSize } from "../fly-machines.js";
 import type { startLocalRunnerContainer } from "../local-docker.js";
 import type { getInstallationToken, getScopedInstallationToken } from "../github-app-auth.js";
-import { RunnerImageNotAllowedError, type resolveRunnerImageForDispatch } from "../repo-image.js";
+import { RunnerImageNotAllowedError, flyRunnerImage, type resolveRunnerImageForDispatch } from "../repo-image.js";
 import { encodeRunConfig, type RunConfigV1 } from "../run-config.js";
 import type { resolveWorkflowCapabilities } from "../workflow-probe.js";
 import type { KgRailDeps } from "../kg-refresh-rail.js";
@@ -94,15 +94,19 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(input.envelope),
       ...(baseMode ? { AI_IMPLEMENT_WORKSPACE_MODE: "kg-base" } : {}),
     };
+    // Fly only: a stamped orchestrator boots its paired runner image. The fallback uses the
+    // same value because an implicit default resolves to undefined; a resolved override is
+    // left untouched.
+    const flyDefaultImage = flyRunnerImage(config.sessionImage);
     let flySessionImage: string;
     try {
-      flySessionImage = baseMode ? config.sessionImage : await deps.resolveRunnerImage({
+      flySessionImage = baseMode ? flyDefaultImage : (await deps.resolveRunnerImage({
         owner: repo.owner,
         repo: repo.repo,
         token: bootToken,
-        defaultImage: config.sessionImage,
+        defaultImage: flyDefaultImage,
         runnerImageExplicit: config.runnerImageExplicit,
-      }) ?? config.sessionImage;
+      })) ?? flyDefaultImage;
     } catch (err) {
       if (err instanceof RunnerImageNotAllowedError) return { outcome: "rejected", jobId: null, executionMode, reason: "runner image not allowed" };
       throw err;
