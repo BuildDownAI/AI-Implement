@@ -1173,9 +1173,17 @@ describe("ImplementationRun durable workflow", () => {
     const w = begin(slow, label, { status: "started" });
     await waitForStep(w.read, "wait");
     const record = seedUsage(w.dispatchId, 12, 1, [1]).records[0];
+    const providerUse = [{
+      provider: "Wafer", status: 200, error: null, recovered: false, calls: 1,
+      generationId: null, tokensIn: 10, tokensOut: 2, costUsd: 0.01, generationMs: 5,
+    }];
+    record.details = { kind: "in-loop-review", turns: 1, durationMs: 5, requestUsage: null, providerUse };
     const send = () => callWorkflow(baseUrl(slow, label), "ImplementationRun", w.dispatchId, "recordInvocation", record);
     await send();
     await eventually(() => storedRows(w.dispatchId), (rows) => rows.length === 1, { label: "the first invocation row" });
+    const stored = getDb().prepare("SELECT usage_json FROM model_invocation_attribution WHERE dispatch_id = ?")
+      .get(w.dispatchId) as { usage_json: string };
+    expect(JSON.parse(stored.usage_json).providerUse).toEqual(providerUse);
     await send();
     expect(storedRows(w.dispatchId)).toHaveLength(1);
     const report = getDb().prepare("SELECT invocations_complete FROM dispatch_job_report WHERE dispatch_id = ?")

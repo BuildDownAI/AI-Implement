@@ -91,7 +91,7 @@ afterEach(() => {
 });
 
 function fakeMeter(calls: OpenRouterMeterCall[] = []) {
-  return { settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
+  return { settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), providerUse: vi.fn(() => []), close: vi.fn(async () => {}) };
 }
 const meteredSnapshot: ResolvedAgentSnapshotV1 = {
   ...snapshot,
@@ -773,6 +773,7 @@ describe("OpenRouter metered cost through attribution", () => {
       startMeter: async () => ({
         settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1",
         calls: () => [{ generationId: "gen-a", costUsd: highPrecision }, { generationId: "gen-b", costUsd: highPrecision }],
+        providerUse: () => [],
         close: async () => {},
       }),
       codexOptions: {
@@ -1030,7 +1031,7 @@ describe("static attribution validation", () => {
         });
         await ex.invoke({ ...base, agentStage: "implementation" });
         // Exactly the selected model and its body, plus the existing session id.
-        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), addBody: { [KIMI]: BODY } });
+        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), routerMetadata: true, addBody: { [KIMI]: BODY } });
         expect(executor.invoke).toHaveBeenCalledOnce();
       });
 
@@ -1144,10 +1145,12 @@ describe("static attribution validation", () => {
         const ex = createStageExecutor({
           workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
           auth: fakeAuth(), createClaude: () => executor as never, createCodex: () => executor,
-          startMeter, modelSettings: { [KIMI]: { body: BODY } },
+          startMeter, modelSettings: { [KIMI]: { body: BODY } }, callDetails: true,
         });
         const result = await ex.invoke({ ...base, agentStage: "implementation" });
         expect(startMeter).toHaveBeenCalledExactlyOnceWith({ upstream, addBody: { [KIMI]: BODY } });
+        // The direct proxy is not OpenRouter: it never reads or reports provider rows.
+        expect(collectedInvocations()[0].details).not.toHaveProperty("providerUse");
         const [call, options] = executor.invoke.mock.calls[0];
         if (agent === "claude") {
           expect(options).toEqual({ env: { ...selectedEnv, ANTHROPIC_BASE_URL: "http://127.0.0.1:39999", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
@@ -1155,6 +1158,7 @@ describe("static attribution validation", () => {
         expect(result.telemetry?.costUsd).toBe(0.25);
         expect(collectedOpenRouterGenerations()).toEqual([]);
         expect(meter.calls).not.toHaveBeenCalled();
+        expect(meter.providerUse).not.toHaveBeenCalled();
         expect(meter.close).toHaveBeenCalledOnce();
       });
 
@@ -1782,6 +1786,7 @@ describe("stage-owned OpenRouter meter", () => {
     const meter = {
       settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:4010/api/v1",
       calls: vi.fn(() => [{ generationId: "gen-claude", costUsd: "0.0004" }, { generationId: "gen-claude-2", costUsd: "0.0006" }]),
+      providerUse: vi.fn(() => []),
       close: vi.fn(async () => {}),
     };
     const auth = proxyAwareAuth(
@@ -1858,6 +1863,90 @@ describe("stage-owned OpenRouter meter", () => {
     expect(meter.calls).toHaveBeenCalledTimes(1);
     expect(startMeter).toHaveBeenCalledTimes(1);
     expect(meter.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("stores providerUse rows in call details on success and error, only with callDetails", async () => {
+    const rows = [{
+      provider: "Wafer", status: 200, error: null, recovered: false, calls: 1,
+      generationId: null, tokensIn: 10, tokensOut: 2, costUsd: 0.01, generationMs: 5,
+    }];
+    const meter = { ...fakeMeter([{ generationId: "gen-a", costUsd: "0.01" }]), providerUse: vi.fn(() => rows) };
+    const claude = fakeExec(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => claude as never, startMeter: async () => meter, callDetails: true,
+    });
+
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    claude.invoke.mockRejectedValueOnce(Object.assign(new Error("boom"), { telemetry: { ...ok.telemetry! } }));
+    await ex.invoke({ ...base, agentStage: "implementation" }).catch(() => undefined);
+
+    const recorded = collectedInvocations();
+    expect(recorded[0].details?.providerUse).toEqual(rows);
+    expect(recorded[1].details?.providerUse).toEqual(rows);
+
+    // Without callDetails the rows are not read into a record.
+    resetJobAccounting();
+    const noDetails = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => fakeExec(ok) as never, startMeter: async () => meter,
+    });
+    await noDetails.invoke({ ...base, agentStage: "implementation" });
+    expect(collectedInvocations()[0].details).toBeUndefined();
+  });
+
+  it("omits providerUse from call details when the meter saw no rows", async () => {
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => fakeExec(ok) as never, startMeter: async () => fakeMeter(), callDetails: true,
+    });
+    await ex.invoke({ ...base, agentStage: "implementation", callKind: "in-loop-review" });
+    expect(collectedInvocations()[0].details).toBeDefined();
+    expect(collectedInvocations()[0].details).not.toHaveProperty("providerUse");
+  });
+
+  it("keeps the good calls' cost and only their generation ids when one call is refused", async () => {
+    const upstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (body.includes("refuse")) {
+          res.writeHead(400, { "content-type": "application/json", "x-generation-id": "gen-refused" });
+          res.end(`{"error":{"message":"no"}}`);
+          return;
+        }
+        const first = body.includes("first");
+        res.writeHead(200, { "content-type": "application/json", "x-generation-id": first ? "gen-good-1" : "gen-good-2" });
+        res.end(JSON.stringify({ usage: { cost: first ? "0.1" : "0.2" } }));
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address() as import("node:net").AddressInfo;
+    try {
+      const child = {
+        invoke: async (params: InvokeParams) => {
+          for (const body of ["refuse", "first", "second"]) {
+            const response = await fetch(`${params.openrouterBaseUrl}/chat/completions`, { method: "POST", body });
+            await response.text();
+          }
+          return ok;
+        },
+      };
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: meteredSnapshot, auth: fakeAuth(), createCodex: () => child,
+        startMeter: options => startOpenRouterMeter({ ...options, upstream: `http://127.0.0.1:${address.port}/api/v1` }),
+      });
+
+      const result = await ex.invoke({ ...base, agentStage: "implementation" });
+
+      expect(result.attribution?.usage).toMatchObject({ costUsd: 0.3, costStatus: "reported" });
+      expect(collectedOpenRouterGenerations()).toEqual([
+        { invocationId: result.attribution!.invocationId, generationIds: ["gen-good-1", "gen-good-2"] },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
   });
 
   it.each([
@@ -1962,7 +2051,7 @@ describe("stage-owned OpenRouter meter", () => {
     await ex.invoke({ ...base, agentStage: "implementation" });
 
     expect(startMeter).toHaveBeenCalledTimes(2);
-    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId });
+    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId, routerMetadata: true });
   });
 
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {

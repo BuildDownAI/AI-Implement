@@ -5,7 +5,7 @@ import { collectRunnerComments, fetchPlanningContextFromOrchestrator, postRunner
 import type { ReferenceRepoResult } from "../reference-repos.js";
 import type { FindingDisposition } from "../pipeline/finding-dispositions.js";
 import { recordOpenRouterGenerations, recordTimedOutInvocation, resetJobAccounting } from "../pipeline/job-accounting.js";
-import { sanitizeInvocationRecords } from "../pipeline/types.js";
+import { sanitizeInvocationRecords, sanitizeProviderUse } from "../pipeline/types.js";
 import { makeReviewFixResult } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -860,5 +860,69 @@ describe("sanitizeInvocationRecords details", () => {
   it("drops a record with an unknown outer key, as before", () => {
     const result = sanitizeInvocationRecords([record({ extra: true })]);
     expect(result).toEqual({ valid: [], dropped: 1 });
+  });
+});
+
+describe("sanitizeInvocationRecords providerUse", () => {
+  const attribution = {
+    version: 1 as const, invocationId: "inv-1", stage: "implementation" as const, snapshotId: "snap-1",
+    agent: "claude" as const, provider: "openrouter" as const, model: "claude-x", profileId: "p",
+    authMode: "openrouter-api-key" as const, limit: null, outcome: "success" as const, usage: null,
+  };
+  const record = (details: Record<string, unknown>) => ({
+    attribution, cacheReadTokens: 3, cacheCreationTokens: 4, attempts: 2, details,
+  });
+  const sanitizeOne = (entry: Record<string, unknown>) => {
+    const result = sanitizeInvocationRecords([entry]);
+    expect(result.dropped).toBe(0);
+    expect(result.valid).toHaveLength(1);
+    return result.valid[0]!;
+  };
+  const providerRow = (index = 0) => ({
+    provider: "Wafer", status: 200, error: null, recovered: false, calls: 1, generationId: null,
+    tokensIn: 10 + index, tokensOut: 2, costUsd: 0.01, generationMs: 5,
+  });
+  const baseDetails = { kind: "in-loop-review", turns: 3, durationMs: 1000, requestUsage: [[100, 20, 5, 10]] };
+
+  it("accepts 50 valid rows and preserves the rest of the record", () => {
+    const rows = Array.from({ length: 50 }, (_, index) => providerRow(index));
+    expect(sanitizeProviderUse(rows)).toEqual(rows);
+
+    const output = sanitizeOne(record({ ...baseDetails, providerUse: rows }));
+
+    expect(output.details).toEqual({ ...baseDetails, providerUse: rows });
+    expect([output.cacheReadTokens, output.cacheCreationTokens, output.attempts]).toEqual([3, 4, 2]);
+  });
+
+  it("drops only an oversized providerUse list, keeping the other details", () => {
+    const output = sanitizeOne(record({
+      ...baseDetails,
+      providerUse: Array.from({ length: 51 }, (_, index) => providerRow(index)),
+    }));
+    expect(output.details).toEqual(baseDetails);
+  });
+
+  it.each([
+    ["a non-array value", "rows"],
+    ["an unknown key", [{ ...providerRow(), extra: true }]],
+    ["an oversized provider name", [{ ...providerRow(), provider: "p".repeat(65) }]],
+    ["an oversized error", [{ ...providerRow(), error: "e".repeat(201) }]],
+    ["a negative status", [{ ...providerRow(), status: -1 }]],
+    ["a non-integer status", [{ ...providerRow(), status: 200.5 }]],
+    ["zero calls", [{ ...providerRow(), calls: 0 }]],
+    ["a non-boolean recovered", [{ ...providerRow(), recovered: "yes" }]],
+    ["a non-string generation id", [{ ...providerRow(), generationId: 5 }]],
+    ["a negative token count", [{ ...providerRow(), tokensIn: -1 }]],
+    ["a negative cost", [{ ...providerRow(), costUsd: -0.01 }]],
+    ["an infinite duration", [{ ...providerRow(), generationMs: Number.POSITIVE_INFINITY }]],
+  ])("drops only a malformed providerUse with %s", (_label, providerUse) => {
+    const output = sanitizeOne(record({ ...baseDetails, providerUse }));
+    expect(output.details).toEqual(baseDetails);
+    expect(output.details).not.toHaveProperty("providerUse");
+  });
+
+  it("does not synthesize providerUse when it is absent", () => {
+    const output = sanitizeOne(record(baseDetails));
+    expect(Object.keys(output.details!)).toEqual(["kind", "turns", "durationMs", "requestUsage"]);
   });
 });
