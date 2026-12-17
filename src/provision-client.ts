@@ -1042,7 +1042,7 @@ async function apply(deps: ProvisionDependencies, io: Io, client: ClientFile, fl
   const volumes = await flyListing(deps, ["volumes", "list", "--app", client.app, "--json"], ["name", "region"]);
   if (!volumes.some((volume) => volume.name === "dedup_data" && volume.region === client.region)) {
     io.say(`Creating the dedup_data volume in ${client.region}...`);
-    await fly(deps, ["volumes", "create", "dedup_data", "--size", "1", "--region", client.region, "--app", client.app, "--yes"]);
+    await fly(deps, ["volumes", "create", "dedup_data", "--size", "3", "--region", client.region, "--app", client.app, "--yes"]);
   }
 
   if (answers.env.ADMIN_ACCESS_CODE) {

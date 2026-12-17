@@ -25,7 +25,7 @@ export interface DeployArgsInput {
 const execFile = promisify(nodeExecFile);
 
 // flyctl is fetched per deploy rather than baked into the image:
-// it is 108 MB extracted, and /data is a 1 GB volume that belongs to the database.
+// it is 108 MB extracted, and /data is a volume (3 GB for a new orchestrator) that belongs to the database.
 const FLYCTL_VERSION = "0.4.82";
 const FLYCTL_SHA256: Record<string, string> = {
   x86_64: "154d2f12bc267dee9bd4152702b436aef5889a350972631f636124175dd7117c",

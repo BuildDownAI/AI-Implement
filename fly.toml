@@ -20,6 +20,7 @@ kill_timeout = 15
 [mounts]
   source = "dedup_data"
   destination = "/data"
+  initial_size = "3gb"
 
 # Restart the machine when the orchestrator exits non-zero. Boot exits 1 when the
 # Restate sidecar cannot serve (ADR 023 amendment); policy restarts stop after 10
