@@ -1001,6 +1001,17 @@ describe("getFleetReport", () => {
       expect(byProvider[0]).toMatchObject({ failedCalls: 3, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null });
     });
 
+    it("counts the cost OpenRouter reported for a failed provider row", () => {
+      seedJob();
+      seed("c1", "m1", { providerUse: [
+        row({ provider: "Mistral", status: 500, error: "boom", costUsd: 0.01 }),
+      ] });
+      const { byProvider } = rc.getFleetReport({ days: 365 });
+      expect(byProvider).toEqual([
+        { model: "m1", provider: "Mistral", calls: 1, failedCalls: 1, recoveredCalls: 0, tokensIn: null, tokensOut: null, costUsd: 0.01, generationMs: null },
+      ]);
+    });
+
     it("gives [] for an empty window", () => {
       expect(rc.getFleetReport({ days: 30 }).byProvider).toEqual([]);
     });

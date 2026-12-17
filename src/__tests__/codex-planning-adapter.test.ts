@@ -778,6 +778,56 @@ describe("planning protocol driver", () => {
   );
 
   it.each([
+    { attempts: [429, 404], label: "429, 404" },
+    { attempts: [403, 404], label: "403, 404" },
+  ])(
+    "classifies a prefixed failed turn with attempts $label the same with and without router metadata",
+    async ({ attempts }) => {
+      const errorObject = { message: "provider rejected the request", code: 400 };
+      const withMetadata = JSON.stringify({
+        error: errorObject,
+        openrouter_metadata: {
+          attempts: attempts.map((status) => ({ provider: "Wafer", model: "m", status })),
+        },
+      });
+      const withoutMetadata = JSON.stringify({ error: errorObject });
+      const prefix = "unexpected status 404 Not Found: ";
+      const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+      const runOne = async (body: string) => {
+        const server = new FakeServer((m, s) => {
+          if (handshake(m, s)) return;
+          if (m.method === "turn/start") {
+            ack(m, s);
+            s.send(completed({ status: "failed", error: { message: `${prefix}${body}${suffix}` } }));
+          }
+        });
+        const out = await drive(server);
+        return {
+          out,
+          failure: classifyLlmResult(out.result, {
+            stage: "implement",
+            attempt: 1,
+            expectsStructuredOutput: false,
+          }),
+        };
+      };
+
+      const withMeta = await runOne(withMetadata);
+      const without = await runOne(withoutMetadata);
+
+      expect([
+        withMeta.failure.category,
+        withMeta.failure.code,
+        withMeta.failure.retryable,
+      ]).toEqual([without.failure.category, without.failure.code, without.failure.retryable]);
+      expect(withMeta.failure.code).toBe("PROCESS_EXIT_NONZERO");
+      expect(withMeta.out.result.stderr).toContain(prefix);
+      expect(withMeta.out.result.stderr).toContain(suffix);
+      expect(withMeta.out.result.stderr).not.toContain("openrouter_metadata");
+    },
+  );
+
+  it.each([
     [{ error: {} }, "error has no readable message"],
     [{ result: null }, "response result is not an object"],
   ])("explains unreadable responses %j", async (response, detail) => {

@@ -386,6 +386,10 @@ describe("router metadata in the terminal error text", () => {
           without.category, without.code, without.retryable,
         ]);
         expect(withMeta.code).toBe("PROCESS_EXIT_NONZERO");
+
+        const result = parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 });
+        expect(result.errorMessage).toContain("provider rejected the request");
+        expect(result.errorMessage).not.toContain("openrouter_metadata");
       }
     },
   );
@@ -407,8 +411,44 @@ describe("router metadata in the terminal error text", () => {
     expect(result.errorMessage!.length).toBeLessThanOrEqual(2001);
   });
 
+  it.each([
+    { attempts: [429, 404], label: "429, 404" },
+    { attempts: [403, 404], label: "403, 404" },
+  ])(
+    "classifies a prefixed body with attempts $label like the same text without metadata",
+    ({ attempts }) => {
+      const prefix = "unexpected status 404 Not Found: ";
+      const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+      const withEvents = eventsFor(`${prefix}${withAttempts(attempts)}${suffix}`);
+      const withoutEvents = eventsFor(`${prefix}${withoutMetadata}${suffix}`);
+      for (let index = 0; index < withEvents.length; index++) {
+        const ctx = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
+        const withMeta = classifyLlmResult(parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 }), ctx);
+        const without = classifyLlmResult(parseCodexStream(j(withoutEvents[index])).toResult({ exitCode: 1 }), ctx);
+        expect([withMeta.category, withMeta.code, withMeta.retryable]).toEqual([
+          without.category, without.code, without.retryable,
+        ]);
+        expect(withMeta.code).toBe("PROCESS_EXIT_NONZERO");
+
+        const result = parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 });
+        expect(result.errorMessage).toContain(prefix);
+        expect(result.errorMessage).toContain(suffix);
+        expect(result.errorMessage).not.toContain("openrouter_metadata");
+      }
+    },
+  );
+
   it("returns text that is not a JSON object unchanged", () => {
     for (const text of ["not json", "[1,2]", '"a string"', "42", "null"]) {
+      expect(stripRouterMetadata(text)).toBe(text);
+    }
+  });
+
+  it("returns a text with a broken JSON object unchanged", () => {
+    for (const text of [
+      'prefix {"error": 1, } suffix',
+      'prefix {"openrouter_metadata": {"attempts": []} suffix',
+    ]) {
       expect(stripRouterMetadata(text)).toBe(text);
     }
   });
@@ -422,6 +462,33 @@ describe("router metadata in the terminal error text", () => {
     const text = JSON.stringify({ error: { message: "boom" }, openrouter_metadata: { attempts: [] }, keep: 1 });
     expect(JSON.parse(stripRouterMetadata(text))).toEqual({ error: { message: "boom" }, keep: 1 });
   });
+
+  it("removes the key from an object inside a longer text and keeps the surrounding bytes", () => {
+    const body = JSON.stringify({
+      error: { message: "boom" },
+      openrouter_metadata: { attempts: [{ provider: "Wafer", model: "m", status: 429 }] },
+    });
+    const prefix = "unexpected status 404 Not Found: ";
+    const suffix = ", url: http://host.docker.internal:54599/api/v1/responses";
+    expect(stripRouterMetadata(`${prefix}${body}${suffix}`)).toBe(
+      `${prefix}${JSON.stringify({ error: { message: "boom" } })}${suffix}`,
+    );
+  });
+
+  it("removes a key spelled with a JSON escape", () => {
+    const text = '{"error":"boom","openrouter_\\u006detadata":{"attempts":[{"status":429}]}}';
+    expect(JSON.parse(stripRouterMetadata(text))).toEqual({ error: "boom" });
+  });
+
+  it("removes an escaped key from a body inside a longer text", () => {
+    const body = '{"error":"boom","openrouter_\\u006detadata":{"attempts":[{"status":429}]}}';
+    const prefix = "unexpected status 404 Not Found: ";
+    const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+    expect(stripRouterMetadata(`${prefix}${body}${suffix}`)).toBe(
+      `${prefix}${JSON.stringify({ error: "boom" })}${suffix}`,
+    );
+  });
+
 });
 
 describe("token expiry detection", () => {

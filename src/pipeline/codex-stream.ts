@@ -45,21 +45,30 @@ export function redactSecrets(text: string): string {
   return text.replace(SECRET_RE, "[redacted]");
 }
 
+const ROUTER_METADATA_KEY = "openrouter_metadata";
+
 /**
- * Removes the meter's `openrouter_metadata` field from an error text that is a JSON object, so a
- * provider status recorded in it is never read as this call's own failure. Every other text,
- * including a JSON object without that key, is returned unchanged.
+ * Removes the meter's `openrouter_metadata` field from an error text, so a provider status recorded
+ * in it is never read as this call's own failure. Codex and Claude Code write the reply body either
+ * bare or after a status prefix and before a `, url: ...` suffix, so the body is the text from the
+ * first `{` to the last `}`. When that slice parses to one object with the key, the key is removed
+ * and the text before and after the slice is kept. Every other text, including one with no brace, a
+ * body without the key, or a slice that is not valid JSON, is returned unchanged.
  */
 export function stripRouterMetadata(text: string): string {
+  const start = text.indexOf("{");
+  if (start === -1) return text;
+  const end = text.lastIndexOf("}");
+  if (end < start) return text;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text.slice(start, end + 1));
   } catch {
     return text;
   }
-  if (!record(parsed) || !Object.prototype.hasOwnProperty.call(parsed, "openrouter_metadata")) return text;
+  if (!record(parsed) || !Object.prototype.hasOwnProperty.call(parsed, ROUTER_METADATA_KEY)) return text;
   const { openrouter_metadata: _metadata, ...rest } = parsed;
-  return JSON.stringify(rest);
+  return text.slice(0, start) + JSON.stringify(rest) + text.slice(end + 1);
 }
 
 export function parseCodexLine(line: string): CodexEvent | null {
