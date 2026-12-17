@@ -19,7 +19,8 @@ import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
 import type { DispatchAdmissionReleaseReason } from "../dispatch-admission.js";
 import { PLANNING_TTL_SECONDS } from "../runner-tokens.js";
-import { recordUsage, type RecordedUsage } from "../agent-usage.js";
+import { recordUsage, toRecordedUsage, type RecordedUsage } from "../agent-usage.js";
+import type { InvocationRecordV1 } from "../pipeline/types.js";
 import { acceptOwnedRunReport, cleanupOwnedRun, readBoundedOwnedRun, readOwnedRunStatus, reportOwnedRunOutcome, reserveOwnedRun, type OwnedRunReportResult } from "./owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
 import { restateRetentionMs } from "./retention.js";
@@ -484,6 +485,16 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
     return { ...result, fingerprint: ownedRunReportFingerprint(body ?? {}) };
   }
 
+  /**
+   * One finished model call, sent by a served planning runner while the run is still live (AII-2476).
+   * A singleton list is not a whole list: only the final result may mark usage complete.
+   */
+  async function recordInvocation(ctx: WorkflowSharedContext, record: InvocationRecordV1): Promise<void> {
+    await ctx.run("record-invocation", () => {
+      recordUsage(ctx.key, { ...toRecordedUsage({ invocations: [record] }), listWhole: false });
+    });
+  }
+
   async function status(ctx: WorkflowSharedContext): Promise<PlanningRunStatusResult> {
     const [step, dispatchId, jobId] = await Promise.all([
       ctx.get<string>("step"),
@@ -504,6 +515,9 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         journalRetention: retentionMs,
         idempotencyRetention: retentionMs,
       }, report),
+      recordInvocation: restate.handlers.workflow.shared<void, InvocationRecordV1>({
+        journalRetention: retentionMs,
+      }, recordInvocation),
       status: restate.handlers.workflow.shared(status),
     },
     options: {
