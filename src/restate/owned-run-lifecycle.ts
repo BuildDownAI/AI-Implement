@@ -15,6 +15,10 @@
 import * as restate from "@restatedev/restate-sdk";
 import type { WorkflowContext, WorkflowSharedContext } from "@restatedev/restate-sdk";
 import type { OwnedRunStatus } from "./owned-run-wait.js";
+import type {
+  RunnerDeploymentRegistrationOptions,
+  RunnerDeploymentRegistrationResult,
+} from "./runner-registration.js";
 
 const STEP_ATTEMPTS = 3;
 
@@ -36,6 +40,67 @@ function describeError(err: unknown): string {
 export async function reserveOwnedRun(ctx: WorkflowContext, reserve: () => Promise<boolean> | boolean): Promise<boolean> {
   // A suspension is not caught here, so it propagates.
   return ctx.run("reserve", async () => reserve(), { maxRetryAttempts: STEP_ATTEMPTS });
+}
+
+/** What `startServedRunner` needs beyond the registration attempt sequence. */
+export interface ServedRunnerOptions extends RunnerDeploymentRegistrationOptions {
+  /**
+   * Runs in the journaled `record-runner-deployment` step with the accepted deployment id.
+   * It must be safe to run twice: the step can retry after a committed write.
+   */
+  recordDeployment?: (deploymentId: string) => Promise<void> | void;
+  /**
+   * Called with the accepted deployment id before the journaled record step starts. The caller
+   * stores it immediately, so an interruption or failure during `record-runner-deployment` still
+   * leaves its escape path the deployment it must remove.
+   */
+  onAccepted?: (deploymentId: string) => void;
+}
+
+/**
+ * The open call a served runner answers, or the registration reason it never opened one.
+ * The caller decides what each reason means: `exited` and `bootstrap timeout` are two
+ * different outcomes, and `rejected` is the caller's own policy (release, escape, retry).
+ */
+export type ServedRunnerStartResult =
+  | { ok: true; deploymentId: string; call: restate.InvocationPromise<unknown> }
+  | Extract<RunnerDeploymentRegistrationResult, { ok: false }>;
+
+/**
+ * Registers the runner's deployment with retry, records it and opens the `run` call — the one
+ * sequence every workflow that Restate calls into a runner shares (AII-2480, ADR 036). The
+ * journaled step order is fixed: `register-N` (and its `state-N` and `sleep-N` retries),
+ * `record-runner-deployment`, then the `Call`. The caller journals its own `runner-started`
+ * step after it has stored both returned values, so an interruption during that step still
+ * leaves the escape path the open call and deployment it must await and remove. The accepted
+ * deployment id is handed to `onAccepted` before the record step, so an interruption during
+ * that step leaves the caller's escape path the deployment it must remove as well. A run kind
+ * that calls a runner through Restate uses this helper; none keeps its own copy.
+ */
+export async function startServedRunner(
+  ctx: WorkflowContext,
+  opts: ServedRunnerOptions,
+): Promise<ServedRunnerStartResult> {
+  // Loaded here, not at module load: `runner-registration` imports `endpoint`, whose service
+  // registry pulls in setup checks. The kit is imported by run kinds other than served runners
+  // (ReviewFixAttempt), and they must not inherit that graph just to use the lifecycle functions.
+  const { registerRunnerDeploymentWithRetry } = await import("./runner-registration.js");
+  const registered = await registerRunnerDeploymentWithRetry(ctx, opts);
+  if (!registered.ok) return registered;
+  // Ownership is taken before the journaled step: a cancel or a failure inside the step must not
+  // lose the deployment the caller's escape path removes.
+  opts.onAccepted?.(registered.deploymentId);
+  await ctx.run("record-runner-deployment", async () => { await opts.recordDeployment?.(registered.deploymentId); });
+  // The same call a hand-rolled workflow made: one call, created here so every run kind
+  // journals it in the same place.
+  const call = ctx.genericCall({
+    service: opts.expectedServiceName,
+    method: "run",
+    parameter: { workflowKey: ctx.key },
+    inputSerde: restate.serde.json,
+    outputSerde: restate.serde.json,
+  });
+  return { ok: true, deploymentId: registered.deploymentId, call };
 }
 
 /**

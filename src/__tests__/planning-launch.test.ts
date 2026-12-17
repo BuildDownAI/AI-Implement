@@ -617,6 +617,44 @@ describe("launchPlanningSession", () => {
     });
   });
 
+  const SERVE_VARS = ["AI_IMPLEMENT_RUNNER_SERVE", "AI_IMPLEMENT_RUNNER_ID", "RESTATE_IDENTITY_KEY"];
+
+  it.each([true, false])("Fly planning sets the three serve variables only with serve (%s)", async (enabled) => {
+    const actual = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
+    vi.mocked(flyMachines.buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);
+    vi.mocked(flyMachines.createMachine).mockResolvedValue({ id: "m-serve", name: "serve" } as never);
+    await call({
+      config: { ...baseConfig, flySessionsToken: "ft", flySessionsApp: "fa" }, execPath: "fly-machines", reservation,
+      mapping: { ...mapping, extraEnv: { PROJECT_VAR: "p" } },
+      ...(enabled ? { serve: { identityKey: "publickeyv1_abc" } } : {}),
+    });
+    const env = vi.mocked(flyMachines.createMachine).mock.calls[0][2].config.env as Record<string, string>;
+    if (enabled) {
+      expect(env).toMatchObject({ AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: "d-1", RESTATE_IDENTITY_KEY: "publickeyv1_abc", PROJECT_VAR: "p" });
+      const names = Object.keys(env);
+      for (const name of SERVE_VARS) expect(names.indexOf(name)).toBeGreaterThan(names.indexOf("PROJECT_VAR"));
+    } else {
+      for (const name of SERVE_VARS) expect(env).not.toHaveProperty(name);
+    }
+  });
+
+  it.each([true, false])("local Docker planning sets the three serve variables only with serve (%s)", async (enabled) => {
+    vi.mocked(docker.startLocalRunnerContainer).mockResolvedValue({ containerId: "c", containerName: "n" } as never);
+    const serve = { identityKey: "publickeyv1_abc" };
+    await call({ reservation, mapping: { ...mapping, extraEnv: { PROJECT_VAR: "p" } }, ...(enabled ? { serve } : {}) });
+    const input = vi.mocked(docker.startLocalRunnerContainer).mock.calls[0][0];
+    if (!enabled) {
+      expect(input).not.toHaveProperty("serve");
+      return;
+    }
+    expect(input).toMatchObject({ serve, dispatchId: "d-1" });
+    const actual = await vi.importActual<typeof import("../local-docker.js")>("../local-docker.js");
+    const env = actual.buildLocalRunnerEnv(input);
+    expect(env).toMatchObject({ AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: "d-1", RESTATE_IDENTITY_KEY: "publickeyv1_abc", PROJECT_VAR: "p" });
+    const names = Object.keys(env);
+    for (const name of SERVE_VARS) expect(names.indexOf(name)).toBeGreaterThan(names.indexOf("PROJECT_VAR"));
+  });
+
   it("opted-out Fly planning stamps the reservation's dispatch id on its machine", async () => {
     const actual = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
     vi.mocked(flyMachines.buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);

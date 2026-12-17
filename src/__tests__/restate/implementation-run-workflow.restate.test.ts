@@ -70,11 +70,20 @@ import {
   startRetryEnabled, startVariants, stopAll, waitForStep, type Gate,
 } from "./harness.js";
 import { registerOwnedRunContract, type OwnedRunAdapter, type OwnedRunFaults } from "./owned-run-contract.js";
+import {
+  registerServedRunnerContract,
+  type ServedRunnerAdapter,
+  type ServedRunnerCredentialHandoff,
+  type ServedRunnerHandle,
+} from "./served-runner-contract.js";
 import { createFakeOrchestratorTools } from "./fake-orchestrator-tools.js";
 
 const SLOW = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 240_000, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100 };
 const WINDOW = { ...SLOW, confirmWindowMs: 400 };
 const DEADLINE = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 600, totalMs: 1_200, stopMarginMs: 500, escapeWaitMs: 4_000, escapeTickMs: 100 };
+// Scenario 1's long variant must outlive the bootstrap deadline within a test, so its bootstrap is
+// short while the total deadline stays far beyond it; the adapter derives its threshold from this.
+const SERVE_NORMAL = { ...SLOW, bootstrapMs: 2_000, totalMs: 240_000 };
 
 interface Scenario {
   serve?: boolean;
@@ -113,6 +122,8 @@ interface Scenario {
   /** Parks the `runner-started` step after it marks the row running (before the workflow waits on the runner call). */
   startedGate?: Gate;
   startedGateReachedAt?: number;
+  /** Parks the journaled `record-runner-deployment` step after the accepted deployment id reached the caller. */
+  recordGate?: Gate;
   /** Parks the first `cleanup` call. */
   cleanupGate?: Gate;
   outcomeGate?: Gate;
@@ -121,8 +132,10 @@ interface Scenario {
   reserveImpl?: ImplementationRunDependencies["reserve"];
   releaseImpl?: (dispatchId: string, reason: DispatchAdmissionReleaseReason) => void;
   launchImpl?: (input: ImplementationRunInput) => Promise<ImplementationLaunchResult>;
-  /** Every effect call in order, one string per attempt (the shape the contract suite reads). */
+  /** Every effect call in order, one string per attempt (the shape the owned-run contract suite reads). */
   calls: string[];
+  /** The same effects with the tokens the served-runner contract reads. */
+  contractLog: string[];
   faults: OwnedRunFaults;
   /** `findExistingRun` throws on every attempt once the launch happened (the launch step's own lookup runs before). */
   findThrows?: boolean;
@@ -138,6 +151,8 @@ interface Scenario {
   prMerged: boolean;
   /** Finish, cleanup, outcome and release in the order they ran. */
   events: string[];
+  /** Scenario 10's non-journaled launch → runner credential handoff. */
+  credentials?: ServedRunnerCredentialHandoff;
 }
 
 const SECRET_TOKEN = "ghs_secretlaunchtoken0123456789";
@@ -164,6 +179,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     async acceptRunnerResult(input, body) {
       const sc = scenarioOf(input.dispatchId);
       sc.calls.push("accept-result");
+      sc.contractLog.push("accept-result");
       if (sc.resultIntakeThrows) throw new Error("runner result intake rejected: mapping_not_found");
       expect(body).toMatchObject({ phase: "implementation", outcome: expect.stringMatching(/^(success|failure)$/) });
       const result = await acceptRunnerCallResult({ body, resolveProvider: async () => new FakeProvider() },
@@ -174,6 +190,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     async reserve(input) {
       const sc = scenarioOf(input.dispatchId);
       sc.calls.push("reserve");
+      sc.contractLog.push("reserve");
       if (sc.reserveGate) {
         sc.reserveTaken = true;
         await sc.reserveGate.wait();
@@ -191,8 +208,13 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
       const sc = scenarioOf(input.dispatchId);
       sc.launchCalls++;
       sc.calls.push("launch");
-      // The launch holds a token; it returns ids only (ADR 044).
-      void SECRET_TOKEN;
+      sc.contractLog.push("launch");
+      // The launch holds the sentinel out of band and hands it to the runner; it returns ids only
+      // (ADR 044), so the value reaches neither the step result nor the journal.
+      if (sc.credentials) {
+        expect(sc.credentials.token).toBe(SECRET_TOKEN);
+        sc.credentials.handOff();
+      }
       if (sc.launchGate) await sc.launchGate.wait();
       sc.launched = true;
       return sc.launchImpl ? sc.launchImpl(input) : sc.launchResult;
@@ -203,6 +225,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
         readUri: () => sc.runnerUri ?? null,
         readContainerState: () => sc.status,
         register: async (uri, name) => {
+          sc.contractLog.push("register");
           if (sc.registrationRejected) return { ok: false, reason: "rejected", status: 400 };
           const result = await registerRunnerDeployment(uri, name, { adminBaseUrl: sc.adminUrl });
           if (result.ok) sc.deploymentId = result.deploymentId;
@@ -211,14 +234,21 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
       };
     },
     recordRunnerResult: (input, body) => {
+      scenarioOf(input.dispatchId).contractLog.push("record-result");
       if (scenarioOf(input.dispatchId).resultSaveThrows) throw new Error("intent unavailable");
       const store = implementationIntentStore();
       store.write(input.dispatchId, { serve: true, ...(input.backend === "fly-machines" ? { flyApp: "app" } : {}) });
       store.recordRunnerResult(input.dispatchId, body);
     },
-    recordRunnerDeployment: (input, id) => { scenarioOf(input.dispatchId).savedDeploymentId = id; },
+    recordRunnerDeployment: async (input, id) => {
+      const sc = scenarioOf(input.dispatchId);
+      sc.savedDeploymentId = id;
+      sc.contractLog.push("record-deployment");
+      if (sc.recordGate) await sc.recordGate.wait();
+    },
     markStarted: async input => {
       const sc = scenarioOf(input.dispatchId);
+      sc.contractLog.push("mark-started");
       sc.row.status = "running";
       if (!sc.startedGate) return;
       sc.startedGateReachedAt = Date.now();
@@ -227,7 +257,9 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     removeRunnerDeployment: async id => {
       const sc = [...scenarios.values()].find(sc => sc.deploymentId === id);
       if (!sc) throw new Error("missing registered runner");
-      expect(sc.runnerOpen).toBe(false);
+      sc.contractLog.push("remove-deployment");
+      // The contract suite's runner has returned before the workflow cleans up; the retained tests
+      // assert their own `runnerOpen` at the end. The ordering proof lives in the contract.
       await removeDeployment(id, { adminBaseUrl: sc.adminUrl });
       sc.deploymentRemoved = true;
     },
@@ -235,6 +267,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
       const sc = scenarioOf(input.dispatchId);
       sc.readCalls++;
       sc.calls.push("status");
+      sc.contractLog.push("status");
       await holdAtTick(sc);
       if (sc.readGate) await sc.readGate.wait();
       if (sc.faults.failStatusRead) throw new Error("injected status read failure");
@@ -244,6 +277,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
       const sc = scenarioOf(input.dispatchId);
       sc.stopCalls.push(jobId);
       sc.calls.push("stop");
+      sc.contractLog.push("stop");
       if (sc.stopGate && sc.stopCalls.length === 1) await sc.stopGate.wait();
       if (sc.endOnStop) sc.status = "ended";
       return sc.stopAccepted ?? true;
@@ -251,6 +285,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     async cleanup(input, jobId) {
       const sc = scenarioOf(input.dispatchId);
       sc.calls.push(`cleanup:${jobId}`);
+      sc.contractLog.push(`cleanup:${jobId}`);
       sc.events.push(`cleanup`);
       if (sc.cleanupGate) await sc.cleanupGate.wait();
       if (sc.faults.failCleanup) throw new Error("injected cleanup failure");
@@ -258,6 +293,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     async onOutcome(dispatchId) {
       const sc = scenarioOf(dispatchId);
       sc.calls.push("outcome");
+      sc.contractLog.push("outcome");
       sc.events.push("outcome");
       if (sc.outcomeGate) await sc.outcomeGate.wait();
       if (sc.faults.failOutcome) throw new Error("injected outcome failure");
@@ -265,6 +301,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     async finishJob(dispatchId, outcome) {
       const sc = scenarioOf(dispatchId);
       sc.finishCalls.push(outcome);
+      sc.contractLog.push("finish");
       sc.events.push("finish");
       if (sc.finishThrows) throw new Error("injected finishJob failure");
       return finishImplementationJob({
@@ -278,6 +315,7 @@ function makeDeps(seams: typeof SLOW): ImplementationRunDependencies {
     },
     async release(dispatchId, reason) {
       scenarios.get(dispatchId)?.calls.push("release");
+      scenarios.get(dispatchId)?.contractLog.push(`release:${reason}`);
       scenarios.get(dispatchId)?.events.push("release");
       scenarioOf(dispatchId).releaseImpl?.(dispatchId, reason);
       releases.push({ dispatchId, reason });
@@ -351,6 +389,7 @@ describe("ImplementationRun durable workflow", () => {
   let window: Map<string, RestateEnvironment>;
   let deadline: Map<string, RestateEnvironment>;
   let serveRuns: Map<string, RestateEnvironment>;
+  let serveNormal: Map<string, RestateEnvironment>;
   let serveDeadline: Map<string, RestateEnvironment>;
   let counter = 0;
 
@@ -360,17 +399,18 @@ describe("ImplementationRun durable workflow", () => {
     initDispatchBreakerTable();
     initSettingsTable();
     initMappingsTable();
-    [slow, window, deadline, serveRuns, serveDeadline] = await Promise.all([
+    [slow, window, deadline, serveRuns, serveNormal, serveDeadline] = await Promise.all([
       startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createImplementationRunWorkflow(makeDeps(DEADLINE))]),
       startVariants([createImplementationRunWorkflow(makeDeps(SLOW))]),
+      startVariants([createImplementationRunWorkflow(makeDeps(SERVE_NORMAL))]),
       startVariants([createImplementationRunWorkflow(makeDeps({ ...DEADLINE, bootstrapMs: 5_000, totalMs: 5_000, stopMarginMs: 60_000 }))]),
     ]);
   }, 180_000);
 
   afterAll(async () => {
-    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(serveRuns), stopAll(serveDeadline)]);
+    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(serveRuns), stopAll(serveNormal), stopAll(serveDeadline)]);
   });
 
   const labels = VARIANTS.map(([label]) => label);
@@ -388,7 +428,7 @@ describe("ImplementationRun durable workflow", () => {
       launchResult: { outcome: "accepted", jobId: `job-${dispatchId}` },
       runId: `job-${dispatchId}`,
       launched: false, launchCalls: 0, findCalls: 0, readCalls: 0, stopCalls: [], finishCalls: [], finishThrows: false,
-      status: "unknown", calls: [], faults: {},
+      status: "unknown", calls: [], contractLog: [], faults: {},
       row: makeJob({ dispatchId, status: "running", prUrl: null }), finalizeCalls: [], closeCalls: [], stuckCalls: [], clearCalls: 0,
       prMerged: false, events: [],
       ...overrides,
@@ -629,46 +669,23 @@ describe("ImplementationRun durable workflow", () => {
     }, 60_000,
   );
 
-  it.each(labels.flatMap(label => (["local-docker", "fly-machines"] as const).flatMap(backend => ["exited", "rejected", "bootstrap timeout"].map(mode => ({ label, mode, backend })))))(
-    "$backend registration $mode $label finalizes the launched run", async ({ label, mode, backend }) => {
-      const w = begin(mode === "bootstrap timeout" ? deadline : serveRuns, label, {
-        serve: true, status: mode === "exited" ? "ended" : "started",
-        runnerUri: mode === "rejected" ? "http://127.0.0.1:1" : undefined,
-        registrationRejected: mode === "rejected", endOnStop: true,
-      }, { backend });
-      expect(await w.done).toEqual({ reason: mode === "exited" ? "finalized" : mode === "rejected" ? "launch_rejected" : "deadline_exceeded" });
-      expect(w.sc.finishCalls).toHaveLength(1);
-      expect(w.sc.events).toContain("cleanup");
-      expect(w.sc.stopCalls).toHaveLength(mode === "exited" ? 0 : 1);
-    }, 60_000,
-  );
-
-  it.each(labels.flatMap(label => (["local-docker", "fly-machines"] as const).flatMap(backend => ["success", "restart", "intake failure", "save failure", "delayed discovery", "long", "confirm", "failure", "timeout", "cancel"].map(mode => ({ label, mode, backend })))))(
+  // The shared serve scenarios moved to the served-runner contract (AII-2480). These three are
+  // ImplementationRun-only: a failed result save, an ambiguous launch discovered late, and a late
+  // confirm after `report`.
+  it.each(labels.flatMap(label => (["local-docker", "fly-machines"] as const).flatMap(backend => ["save failure", "delayed discovery", "confirm"].map(mode => ({ label, mode, backend })))))(
     "$backend serve $mode $label waits on one registered call", async ({ label, mode, backend }) => {
       const launchGate = gate("local serve");
       const finishGate = gate("local serve");
-      // The deadline run holds `runner-started` so the runner is already started when the total deadline expires.
-      const startedGate = mode === "timeout" ? gate("serve timeout started") : undefined;
-      const envs = mode === "timeout" ? serveDeadline : serveRuns;
-      const w = begin(envs, label, { serve: true, launchGate, startedGate, row: makeJob({ status: "dispatched", approved: ["success", "restart", "delayed discovery", "long", "confirm"].includes(mode) }) }, { backend });
-      w.sc.resultIntakeThrows = mode === "intake failure";
+      const w = begin(serveRuns, label, { serve: true, launchGate, row: makeJob({ status: "dispatched", approved: ["delayed discovery", "confirm"].includes(mode) }) }, { backend });
       w.sc.resultSaveThrows = mode === "save failure";
       if (mode === "delayed discovery") {
         w.sc.launchResult = { outcome: "unknown" };
         w.sc.runId = null;
       }
-      const env = envs.get(label)!;
-      if (mode === "restart") {
-        upsertMapping("ENG", makeMapping());
-        expect(findLinkByPr(`o/${w.dispatchId}`, 1)).toBeNull();
-        expect(admission.acquire({ dispatchId: w.dispatchId, mappingKey: "ENG",
-          scope: { kind: "issue", issueScope: "ENG", issueId: `issue-${w.dispatchId}` }, kind: "implementation", backend,
-          lifecycleOwner: { kind: "restate", attemptId: w.dispatchId }, cap: 10 }).ok).toBe(true);
-        appendLog({ dispatchId: w.dispatchId, issueId: `issue-${w.dispatchId}`, issueIdentifier: "ENG-1", issueTitle: "Implement", teamKey: "ENG", repo: `o/${w.dispatchId}`, phase: "implementation", status: "running" });
-      }
+      const env = serveRuns.get(label)!;
       let pipelineRuns = 0;
       const sessions = new Set<http2.ServerHttp2Session>();
-      const runner = ["restart", "intake failure", "save failure"].includes(mode) ? createRunnerService({
+      const runner = mode === "save failure" ? createRunnerService({
         runId: w.dispatchId,
         runAutonomous: async options => {
           expect(w.sc.savedDeploymentId).toBe(w.sc.deploymentId);
@@ -714,7 +731,7 @@ describe("ImplementationRun durable workflow", () => {
         w.sc.runnerOpen = false;
       };
       onTestFinished(async () => {
-        finishGate.release(); launchGate.release(); startedGate?.release();
+        finishGate.release(); launchGate.release();
         await closeEndpoint();
       });
       const address = server.address();
@@ -728,141 +745,203 @@ describe("ImplementationRun durable workflow", () => {
       }
       await eventually(() => w.sc.runnerStarted && w.sc.row.status === "running", Boolean);
       expect(w.sc.readCalls).toBe(0);
-      if (mode === "timeout") {
-        // Past the total deadline while `runner-started` is gated: the first wait-loop tick sees `total_timeout`.
-        await eventually(() => Date.now(), (now) => now > w.sc.startedGateReachedAt! + 5_000,
-          { label: "wall clock past the total deadline behind the started gate" });
-        startedGate!.release();
-      }
-      if (mode === "restart") {
-        await finishGate.reached();
-        await env.startedRestateServer.restart();
-        await waitForStep(w.read, "wait");
-      }
-      if (mode === "long") {
-        const rows = await queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'ImplementationRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`);
-        // Keep the runner gated until the workflow has journaled ticks spanning more
-        // than its bootstrap window. The latest timer is still pending, so subtract
-        // one tick to prove time already elapsed rather than a future wake-up time.
-        await eventually(async () => {
-          const entries = await journalEntries(env.adminAPIBaseUrl(), String(rows[0]!.id));
-          const wakes = entries.filter(entry => entry.entry_type === "Command: Sleep").map(entry => {
-            const command = JSON.parse(String(entry.entry_json)) as { Command: { Sleep: { wake_up_time: number } } };
-            return command.Command.Sleep.wake_up_time;
-          });
-          return Math.max(...wakes) - Math.min(...wakes) - SLOW.tickMs;
-        }, elapsed => elapsed > DEADLINE.bootstrapMs, { label: "workflow ticks past bootstrap while runner is gated" });
-        expect(w.sc.runnerOpen).toBe(true);
-        expect(w.sc.stopCalls).toEqual([]);
-        expect(w.sc.row.status).toBe("running");
-      }
-      if (mode === "failure") {
-        const record = seedUsage(w.dispatchId, 12, 1, [1]).records[0];
-        await callWorkflow(env.baseUrl(), "ImplementationRun", w.dispatchId, "recordInvocation", record);
-        expect(storedRows(w.dispatchId)).toHaveLength(1);
-      }
       if (mode === "confirm") { await w.report(); await waitForStep(w.read, "confirm"); }
-      if (mode === "cancel") {
-        const rows = await queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'ImplementationRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`);
-        await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0]!.id));
-        await expect(w.done).rejects.toThrow();
-        await eventually(() => releasesOf(w.dispatchId), reasons => reasons.includes("cancelled"));
-        expect(w.sc.events).toContain("cleanup");
-        expect(w.sc.finishCalls).toContainEqual({ kind: "cancelled" });
-        expect(w.sc.finalizeCalls).toContainEqual({ kind: "failed", conclusion: "workflow_cancelled" });
-        expect(w.sc.events).toEqual(["finish", "cleanup", "outcome", "release"]);
-      } else if (mode === "intake failure" || mode === "save failure") {
+      if (mode === "save failure") {
         finishGate.release();
         await expect(w.done).rejects.toThrow();
         await waitForStep(w.read, "termination_unconfirmed");
-        expect(w.sc.calls.filter(call => call === "accept-result")).toHaveLength(mode === "save failure" ? 0 : 3);
-        if (mode === "intake failure") expect(implementationIntentStore().read<{ runnerResult: unknown }>(w.dispatchId)?.snapshot.runnerResult).toMatchObject({
-          phase: "implementation", outcome: "success", prUrl: `https://github.com/o/${w.dispatchId}/pull/1`,
-        });
+        expect(w.sc.calls.filter(call => call === "accept-result")).toHaveLength(0);
         expect(w.sc.finishCalls).toEqual([]);
         expect(w.sc.finalizeCalls).toEqual([]);
         expect(w.sc.events).toEqual([]);
         expect(releasesOf(w.dispatchId)).toEqual([]);
         expect(w.sc.deploymentRemoved).not.toBe(true);
         expect(w.sc.stopCalls).toEqual([]);
-        if (mode === "intake failure") {
-          const { createProductionImplementationRunServices } = await import("../../restate/implementation-run-production.js");
-          const owners = await import("../../restate/implementation-run-owner.js");
-          const { acquireDispatch } = await import("../../dispatch-gate.js");
-          const docker = await import("../../local-docker.js");
-          const endpoint = await import("../../restate/endpoint.js");
-          const run: ImplementationRunInput = { dispatchId: w.dispatchId, issueId: `issue-${w.dispatchId}`,
-            issueIdentifier: "ENG-1", teamKey: "ENG", launchContext: {}, maxJobMinutes: 90, backend };
-          upsertMapping("ENG", makeMapping());
-          expect(acquireDispatch({ ...run, kind: "implementation", maxInProgressAiIssues: 100,
-            lifecycleOwner: { kind: "restate", attemptId: run.dispatchId } }).ok).toBe(true);
-          expect(findLinkByPr(`o/${run.dispatchId}`, 1)).toBeNull();
-          appendLog({ dispatchId: run.dispatchId, issueId: run.issueId, issueIdentifier: "ENG-1", teamKey: "ENG",
-            repo: `o/${run.dispatchId}`, phase: "implementation", status: "running", executionMode: backend });
-          owners.updateImplementationRunOwner({ ...owners.requireImplementationRunOwner(run), state: "launching", jobId: w.sc.runId });
-          vi.spyOn(docker, "removeLocalContainer").mockResolvedValue(undefined);
-          vi.spyOn(docker, "inspectLocalContainer").mockRejectedValue(new Error("No such container"));
-          const fly = await import("../../fly-machines.js");
-          vi.spyOn(fly, "destroyMachine").mockResolvedValue(undefined);
-          vi.spyOn(fly, "getMachine").mockResolvedValue({ state: "destroyed" } as never);
-          vi.spyOn(endpoint, "removeDeployment").mockResolvedValue(undefined);
-          vi.spyOn(auth, "getInstallationToken").mockResolvedValue("test-token");
-          vi.spyOn(github, "getPullRequestState").mockResolvedValue({ merged: false } as never);
-          onTestFinished(() => { vi.restoreAllMocks(); });
-          const { services } = createProductionImplementationRunServices({ config: { flySessionsToken: "token", flySessionsApp: "app" }, getMapping: () => makeMapping(),
-            resolveProvider: async () => new FakeProvider(), finalizeImplementation: async () => {}, reportTerminalJob: async () => {},
-          } as unknown as ImplementationRunProductionInput);
-          const recoveryEnvs = await startVariants(services);
-          onTestFinished(() => stopAll(recoveryEnvs));
-          expect(await callWorkflow(recoveryEnvs.get(label)!.baseUrl(), "ImplementationRunRecovery", run.dispatchId, "reconcile")).toEqual({ reason: "finalized" });
-          expect(getJobByDispatchId(run.dispatchId)).toMatchObject({ status: "completed", prUrl: `https://github.com/o/${run.dispatchId}/pull/1` });
-          expect(findLinkByPr(`o/${run.dispatchId}`, 1)).toMatchObject({ source: "result" });
-          expect(storedRows(run.dispatchId)).toHaveLength(2);
-          expect(admission.read(run.dispatchId)?.releasedAt).not.toBeNull();
-        }
         return;
-      } else {
-        if (mode === "failure") await closeEndpoint();
-        else if (mode !== "timeout") finishGate.release();
-        expect(await (mode === "restart" ? attachWorkflow<ImplementationRunResult>(env.baseUrl(), "ImplementationRun", w.dispatchId) : w.done)).toMatchObject({ reason: mode === "timeout" ? "deadline_exceeded" : "finalized" });
       }
-      if (mode === "failure") {
-        expect(storedRows(w.dispatchId)).toHaveLength(1);
-        expect(releasesOf(w.dispatchId)).toEqual(["finalized"]);
-        expect(w.sc.events).toEqual(["finish", "cleanup", "outcome", "release"]);
-        expect(w.sc.closeCalls).toContainEqual(["failed", "ended_without_callback", { skipAdmissionRelease: true }]);
-        expect(w.sc.finalizeCalls).toContainEqual({ kind: "failed", conclusion: "ended_without_callback" });
-      }
-      if (mode === "restart") {
-        expect(w.sc.calls.filter(call => call === "accept-result")).toHaveLength(1);
-        expect(storedRows(w.dispatchId)).toHaveLength(2);
-        expect(getJobByDispatchId(w.dispatchId)?.prUrl).toBe(`https://github.com/o/${w.dispatchId}/pull/1`);
-        expect(findLinkByPr(`o/${w.dispatchId}`, 1)?.source).toBe("result");
-        expect(getDb().prepare("SELECT invocations_complete FROM dispatch_job_report WHERE dispatch_id = ?").get(w.dispatchId)).toEqual({ invocations_complete: 1 });
-        admission.releaseByDispatchId(w.dispatchId, "finalized");
-      }
+      finishGate.release();
+      expect(await w.done).toMatchObject({ reason: "finalized" });
       expect(pipelineRuns).toBe(1);
       expect(w.sc.launchCalls).toBe(1);
       expect(w.sc.deploymentRemoved).toBe(true);
       expect(w.sc.runnerOpen).toBe(false);
-      if (mode === "timeout" || mode === "cancel") expect(w.sc.runnerAborted).toBe(true);
-      if (mode === "timeout") expect(w.sc.stuckCalls).toEqual(["ttl_expired"]);
-      if (["success", "restart", "delayed discovery", "long", "confirm"].includes(mode)) expect(w.sc.closeCalls).toContainEqual(["completed", "success", { skipAdmissionRelease: true }]);
+      if (["delayed discovery", "confirm"].includes(mode)) expect(w.sc.closeCalls).toContainEqual(["completed", "success", { skipAdmissionRelease: true }]);
       expect(w.sc.readCalls).toBe(0);
       const calls = await queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'Runner_${w.dispatchId}' AND target_handler_name = 'run'`);
       expect(calls).toHaveLength(1);
-      if (mode === "failure") {
-        expect(calls[0]!.completion_result).toBe("failure");
-        const response = await fetch(`${env.adminAPIBaseUrl()}/query`, { // restate-test-allow: sys_journal_events read, not an invocation lookup
-          method: "POST",
-          headers: { "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify({ query: `SELECT * FROM sys_journal_events WHERE id = '${calls[0]!.id}'` }),
-        });
-        expect(response.ok).toBe(true);
-        const { rows } = await response.json() as { rows: Array<{ event_type: string }> };
-        expect(rows.filter(row => row.event_type === "TransientError")).toHaveLength(RUNNER_SERVICE_RETRY_POLICY.maxAttempts - 1);
-      }
     }, 60_000,
+  );
+
+  // An interruption during `runner-started` happens after `startServedRunner` returned, so the
+  // escape path must already hold the open call and the deployment id. Without that state it
+  // falls back to a status read and never removes the deployment.
+  it.each(labels.flatMap(label => (["local-docker", "fly-machines"] as const).map(backend => ({ label, backend }))))(
+    "$backend cancel during runner-started keeps the open call and deployment for the escape ($label)",
+    async ({ label, backend }) => {
+      const launchGate = gate("started interrupt launch");
+      const finishGate = gate("started interrupt runner");
+      const startedGate = gate("runner-started");
+      const w = begin(serveRuns, label, { serve: true, launchGate, startedGate }, { backend });
+      const sessions = new Set<http2.ServerHttp2Session>();
+      const runner = restate.service({
+        name: `Runner_${w.dispatchId}`,
+        options: { retryPolicy: RUNNER_SERVICE_RETRY_POLICY, explicitCancellation: true, inactivityTimeout: 60_000, abortTimeout: 120_000 },
+        handlers: {
+          run: async (ctx: restate.Context, input: { workflowKey: string }) => {
+            expect(input.workflowKey).toBe(w.dispatchId);
+            w.sc.runnerStarted = true;
+            w.sc.runnerOpen = true;
+            try {
+              await restate.RestatePromise.race([
+                ctx.run("gated-run", () => finishGate.wait()),
+                (ctx as unknown as restate.internal.ContextInternal).cancellation().map((): never => {
+                  w.sc.runnerAborted = true;
+                  throw new restate.TerminalError("Cancelled", { errorCode: 409 });
+                }),
+              ]);
+              return {};
+            } finally { w.sc.runnerOpen = false; }
+          },
+        },
+      });
+      const server = http2.createServer(createEndpointHandler({ services: [runner] }));
+      server.on("session", session => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(async () => {
+        finishGate.release(); launchGate.release(); startedGate.release();
+        await new Promise<void>(resolve => { server.close(() => resolve()); for (const session of sessions) session.destroy(); });
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("runner has no port");
+      w.sc.runnerUri = `http://127.0.0.1:${address.port}`;
+      launchGate.release();
+      // The workflow is parked inside its journaled `runner-started` step.
+      await startedGate.reached();
+      await cancelRun(serveRuns, label, w.dispatchId);
+      startedGate.release();
+      // Escape must await the open call; that await is what delivers the cancellation to the runner.
+      await eventually(() => w.sc.runnerAborted, Boolean, { label: "the runner to observe its cancellation" });
+      finishGate.release();
+      await w.done.catch(() => undefined);
+
+      // Escape awaited the open call (the runner observed cancellation) and removed the deployment.
+      await eventually(() => w.sc.deploymentRemoved, Boolean, { label: "the deployment removal after the cancel" });
+      expect(w.sc.events).toContain("cleanup");
+      expect(releasesOf(w.dispatchId)).toEqual(["cancelled"]);
+      expect(w.sc.deploymentRemoved).toBe(true);
+    }, 60_000,
+  );
+
+  // Ownership of the accepted deployment is taken before the journaled `record-runner-deployment`
+  // step. A cancel arriving while that step is in flight must still remove the registered
+  // deployment, even though no `run` call was opened yet.
+  it.each(labels.flatMap(label => (["local-docker", "fly-machines"] as const).map(backend => ({ label, backend }))))(
+    "$backend cancel during record-runner-deployment still removes the registered deployment ($label)",
+    async ({ label, backend }) => {
+      const launchGate = gate("record interrupt launch");
+      const recordGate = gate("record-runner-deployment");
+      const w = begin(serveRuns, label, {
+        serve: true, launchGate, recordGate, status: "ended", endOnStop: true,
+      }, { backend });
+      const sessions = new Set<http2.ServerHttp2Session>();
+      // Registration only needs a reachable Restate endpoint; the `run` handler is never called
+      // because the workflow is cancelled before it opens the call.
+      const runner = restate.service({
+        name: `Runner_${w.dispatchId}`,
+        options: { retryPolicy: RUNNER_SERVICE_RETRY_POLICY, explicitCancellation: true, inactivityTimeout: 60_000, abortTimeout: 120_000 },
+        handlers: { run: async () => ({}) },
+      });
+      const server = http2.createServer(createEndpointHandler({ services: [runner] }));
+      server.on("session", session => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(async () => {
+        launchGate.release(); recordGate.release();
+        await new Promise<void>(resolve => { server.close(() => resolve()); for (const session of sessions) session.destroy(); });
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("runner has no port");
+      w.sc.runnerUri = `http://127.0.0.1:${address.port}`;
+      launchGate.release();
+      // The workflow is parked inside its journaled record step, after registration succeeded and
+      // the accepted id reached the caller.
+      await recordGate.reached();
+      expect(w.sc.deploymentId).toBeDefined();
+      await cancelRun(serveRuns, label, w.dispatchId);
+      recordGate.release();
+      await w.done.catch(() => undefined);
+
+      await eventually(() => w.sc.deploymentRemoved, Boolean, { label: "the deployment removal after the cancel" });
+      expect(w.sc.events).toContain("cleanup");
+      expect(releasesOf(w.dispatchId)).toEqual(["cancelled"]);
+    }, 60_000,
+  );
+
+  // ImplementationRun-only half of the intake-failure contract scenario: the shared contract
+  // stops at retention, and these are the production recovery assertions for the saved result.
+  // No shared assertion (attempt count, stop count) is repeated here.
+  it.each(labels.flatMap(label => (["local-docker", "fly-machines"] as const).map(backend => ({ label, backend }))))(
+    "$backend saved runner result after a failed intake recovers through the owner ($label)",
+    async ({ label, backend }) => {
+      const launchGate = gate("recovery launch");
+      const w = begin(serveRuns, label, { serve: true, launchGate, resultIntakeThrows: true }, { backend });
+      const sessions = new Set<http2.ServerHttp2Session>();
+      const body = { phase: "implementation" as const, outcome: "success" as const, comments: [],
+        prUrl: `https://github.com/o/${w.dispatchId}/pull/1`, invocations: seedUsage(w.dispatchId).records };
+      const runner = restate.service({
+        name: `Runner_${w.dispatchId}`,
+        options: { retryPolicy: RUNNER_SERVICE_RETRY_POLICY, explicitCancellation: true, inactivityTimeout: 60_000, abortTimeout: 120_000 },
+        handlers: { run: async () => body },
+      });
+      const server = http2.createServer(createEndpointHandler({ services: [runner] }));
+      server.on("session", session => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      onTestFinished(async () => {
+        launchGate.release();
+        await new Promise<void>(resolve => { server.close(() => resolve()); for (const session of sessions) session.destroy(); });
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("runner has no port");
+      w.sc.runnerUri = `http://127.0.0.1:${address.port}`;
+      launchGate.release();
+      await expect(w.done).rejects.toThrow();
+      await waitForStep(w.read, "termination_unconfirmed");
+      // The failed intake retained the runner result for recovery instead of discarding it.
+      expect(implementationIntentStore().read<{ runnerResult: unknown }>(w.dispatchId)?.snapshot.runnerResult).toEqual(body);
+
+      const { createProductionImplementationRunServices } = await import("../../restate/implementation-run-production.js");
+      const owners = await import("../../restate/implementation-run-owner.js");
+      const docker = await import("../../local-docker.js");
+      const endpoint = await import("../../restate/endpoint.js");
+      const { acquireDispatch } = await import("../../dispatch-gate.js");
+      const run: ImplementationRunInput = { dispatchId: w.dispatchId, issueId: `issue-${w.dispatchId}`,
+        issueIdentifier: "ENG-1", teamKey: "ENG", launchContext: {}, maxJobMinutes: 90, backend };
+      upsertMapping("ENG", makeMapping());
+      expect(acquireDispatch({ ...run, kind: "implementation", maxInProgressAiIssues: 100,
+        lifecycleOwner: { kind: "restate", attemptId: run.dispatchId } }).ok).toBe(true);
+      expect(findLinkByPr(`o/${run.dispatchId}`, 1)).toBeNull();
+      appendLog({ dispatchId: run.dispatchId, issueId: run.issueId, issueIdentifier: "ENG-1", teamKey: "ENG",
+        repo: `o/${run.dispatchId}`, phase: "implementation", status: "running", executionMode: backend });
+      owners.updateImplementationRunOwner({ ...owners.requireImplementationRunOwner(run), state: "launching", jobId: w.sc.runId });
+      vi.spyOn(docker, "removeLocalContainer").mockResolvedValue(undefined);
+      vi.spyOn(docker, "inspectLocalContainer").mockRejectedValue(new Error("No such container"));
+      const fly = await import("../../fly-machines.js");
+      vi.spyOn(fly, "destroyMachine").mockResolvedValue(undefined);
+      vi.spyOn(fly, "getMachine").mockResolvedValue({ state: "destroyed" } as never);
+      vi.spyOn(endpoint, "removeDeployment").mockResolvedValue(undefined);
+      vi.spyOn(auth, "getInstallationToken").mockResolvedValue("test-token");
+      vi.spyOn(github, "getPullRequestState").mockResolvedValue({ merged: false } as never);
+      onTestFinished(() => { vi.restoreAllMocks(); });
+      const { services } = createProductionImplementationRunServices({ config: { flySessionsToken: "token", flySessionsApp: "app" }, getMapping: () => makeMapping(),
+        resolveProvider: async () => new FakeProvider(), finalizeImplementation: async () => {}, reportTerminalJob: async () => {},
+      } as unknown as ImplementationRunProductionInput);
+      const recoveryEnvs = await startVariants(services);
+      onTestFinished(() => stopAll(recoveryEnvs));
+      expect(await callWorkflow(recoveryEnvs.get(label)!.baseUrl(), "ImplementationRunRecovery", run.dispatchId, "reconcile")).toEqual({ reason: "finalized" });
+      expect(getJobByDispatchId(run.dispatchId)).toMatchObject({ status: "completed", prUrl: `https://github.com/o/${run.dispatchId}/pull/1` });
+      expect(findLinkByPr(`o/${run.dispatchId}`, 1)).toMatchObject({ source: "result" });
+      expect(storedRows(run.dispatchId)).toHaveLength(2);
+      expect(admission.read(run.dispatchId)?.releasedAt).not.toBeNull();
+    }, 90_000,
   );
 
   it.each(labels.flatMap(label =>
@@ -1631,7 +1710,7 @@ describe("ImplementationRun durable workflow", () => {
       const dispatchId = `implementation-replay-${counter++}`;
       const sc: Scenario = {
         launchResult: { outcome: "accepted", jobId: `job-${dispatchId}` }, runId: `job-${dispatchId}`, launched: false, launchCalls: 0, findCalls: 0,
-        readCalls: 0, stopCalls: [], finishCalls: [], finishThrows: false, status: "started", calls: [], faults: {},
+        readCalls: 0, stopCalls: [], finishCalls: [], finishThrows: false, status: "started", calls: [], contractLog: [], faults: {},
         row: makeJob({ dispatchId, status: "running", approved: true, conclusion: "runner_approved", prUrl: PR }),
         finalizeCalls: [], closeCalls: [], stuckCalls: [], clearCalls: 0, prMerged: false, events: [],
       };
@@ -1683,7 +1762,7 @@ describe("ImplementationRun durable workflow", () => {
       const launch = async () => ({ outcome: "accepted", jobId: runId }) as ImplementationLaunchResult;
       const sc: Scenario = {
         launchResult: { outcome: "accepted", jobId: runId }, runId, launched: false, launchCalls: 0, findCalls: 0, readCalls: 0,
-        stopCalls: [], finishCalls: [], finishThrows: false, status: "started", calls: [], faults,
+        stopCalls: [], finishCalls: [], finishThrows: false, status: "started", calls: [], contractLog: [], faults,
         row: makeJob({ dispatchId: key, status: "running", prUrl: null }), finalizeCalls: [], closeCalls: [], stuckCalls: [], clearCalls: 0,
         prMerged: false, events: [],
         launchImpl: faults.crashAfterLaunch ? crashAfterFirstCall(launch) : launch,
@@ -1721,6 +1800,94 @@ describe("ImplementationRun durable workflow", () => {
 
   registerOwnedRunContract(contractAdapter, (label) => {
     const env = slow.get(label);
+    if (!env) throw new Error(`missing Restate variant ${label}`);
+    return env;
+  });
+
+  // The served-runner contract (AII-2480, ADR 036). It replaces the serve scenarios that used to
+  // live in this file: the ten cases cover them once for every run kind. The runner endpoint, its
+  // gates and its result live in the contract; the adapter supplies the workflow deps and faults.
+  const INTAKE_RESULT_SCENARIOS = new Set(["normal", "restart", "intake-failure", "tokens"]);
+  const servedAdapter: ServedRunnerAdapter = {
+    name: "ImplementationRun",
+    service: "ImplementationRun",
+    intakePolicy: "retain",
+    tokenSentinels: [SECRET_TOKEN],
+    resultBody: (ctx) => ({
+      phase: "implementation", outcome: "success", comments: [],
+      prUrl: `https://github.com/o/${ctx.key}/pull/1`, invocations: seedUsage(ctx.key).records,
+    }),
+    start(ctx) {
+      const { key, backend, scenario, env } = ctx;
+      const startedGate = scenario === "deadline" ? gate("serve deadline started") : undefined;
+      const sc: Scenario = {
+        serve: true,
+        launchResult: { outcome: "accepted", jobId: `job-${key}` },
+        runId: `job-${key}`,
+        launched: false, launchCalls: 0, findCalls: 0, readCalls: 0,
+        stopCalls: [], finishCalls: [], finishThrows: false,
+        status: scenario === "exited" ? "ended" : "started",
+        calls: [], contractLog: [], faults: {},
+        row: makeJob({ dispatchId: key, status: "dispatched", approved: INTAKE_RESULT_SCENARIOS.has(scenario) }),
+        finalizeCalls: [], closeCalls: [], stuckCalls: [], clearCalls: 0,
+        prMerged: false, events: [],
+        endOnStop: true,
+        startedGate,
+        credentials: ctx.credentials,
+      };
+      if (scenario === "intake-failure") sc.resultIntakeThrows = true;
+      // Registration faults per scenario: no URI means the registration retries until it is
+      // `exited` or hits the bootstrap deadline; a rejected attempt is answered directly.
+      if (scenario === "rejected") { sc.runnerUri = "http://127.0.0.1:1"; sc.registrationRejected = true; }
+      else if (scenario !== "exited" && scenario !== "bootstrap-timeout") sc.runnerUri = ctx.runnerUri;
+      sc.adminUrl = env.adminAPIBaseUrl();
+      scenarios.set(key, sc);
+      if (INTAKE_RESULT_SCENARIOS.has(scenario)) {
+        upsertMapping("ENG", makeMapping());
+        expect(admission.acquire({ dispatchId: key, mappingKey: "ENG",
+          scope: { kind: "issue", issueScope: "ENG", issueId: `issue-${key}` }, kind: "implementation", backend,
+          lifecycleOwner: { kind: "restate", attemptId: key }, cap: 10 }).ok).toBe(true);
+        appendLog({ dispatchId: key, issueId: `issue-${key}`, issueIdentifier: "ENG-1", issueTitle: "Implement",
+          teamKey: "ENG", repo: `o/${key}`, phase: "implementation", status: "running" });
+      }
+      const input: ImplementationRunInput = {
+        dispatchId: key, teamKey: "ENG", issueId: `issue-${key}`, issueIdentifier: "ENG-1",
+        launchContext: {}, maxJobMinutes: 90, backend,
+      };
+      const done = callWorkflow<ImplementationRunResult>(env.baseUrl(), "ImplementationRun", key, "run", input);
+      const read = async () => {
+        const status = await callWorkflow<ImplementationRunStatusResult>(env.baseUrl(), "ImplementationRun", key, "status");
+        return { step: status.step };
+      };
+      return {
+        runId: `job-${key}`,
+        done,
+        attach: () => attachWorkflow<ImplementationRunResult>(env.baseUrl(), "ImplementationRun", key),
+        read,
+        totalDeadlineMs: scenario === "deadline" ? 5_000 : 0,
+        startedStepReachedAt: () => sc.startedGateReachedAt ?? 0,
+        awaitStartedStep: async () => { await startedGate!.reached(); },
+        releaseStartedStep: () => { startedGate!.release(); },
+        // Scenario 1 runs against SERVE_NORMAL, so its wake-time proof uses that bootstrap window.
+        tickMs: SERVE_NORMAL.tickMs,
+        longWaitThresholdMs: SERVE_NORMAL.bootstrapMs,
+        seedModelCall: async () => {
+          const record = seedUsage(key, 12, 1, [1]).records[0];
+          await callWorkflow(env.baseUrl(), "ImplementationRun", key, "recordInvocation", record);
+        },
+        storedModelCalls: () => storedRows(key).length,
+        storedResult: () => implementationIntentStore().read<{ runnerResult: unknown }>(key)?.snapshot.runnerResult !== undefined,
+      } satisfies ServedRunnerHandle;
+    },
+    calls: (key) => [...scenarioOf(key).contractLog],
+  };
+
+  registerServedRunnerContract(servedAdapter, (label, scenario) => {
+    const envs = scenario === "deadline" ? serveDeadline
+      : scenario === "bootstrap-timeout" ? deadline
+      : scenario === "normal" ? serveNormal
+      : serveRuns;
+    const env = envs.get(label);
     if (!env) throw new Error(`missing Restate variant ${label}`);
     return env;
   });

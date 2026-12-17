@@ -292,7 +292,7 @@ PATCH the profile, then store the key for its new destination. See [Stored key s
 
 Each A/B group includes cached input counts (`cacheReadTokens` and
 `cacheCreationTokens`) and `byKind`, sorted by kind with `null` last.
-Kinds are `plan`, `implement`, `post-push-fix`, `in-loop-review`,
+Kinds are `plan`, `plan-study`, `implement`, `post-push-fix`, `in-loop-review`,
 `post-mortem`, `post-push:<reviewer id>` and `roll-up:<reviewer id>`.
 A null kind means no valid string kind was stored. Each entry reports distinct
 dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output
