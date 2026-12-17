@@ -809,6 +809,38 @@ describe("SelfDeploy durable phase machine", () => {
       expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
       expect(f.state.outcomes).toHaveLength(1);
     });
+    it.each(VARIANTS)("a cancelled build cannot change a replacement deploy, and the replacement's drain waits for it (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      const uri = `http://127.0.0.1:${env.endpointPort()}`;
+      f.deps.drainProbes = vi.fn(own => ({
+        oldDeploymentInvocations: () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri, own),
+        unresolvedLaunches: async () => 0, unresolvedTerminations: async () => 0, activeOwners: async () => 0,
+      }));
+      const g = gate("old build runs"); f.deps.flyctl = vi.fn(async () => { await g.wait(); });
+      let replacementId: string;
+      try {
+        const first = await start(env) as { deployId: string };
+        await g.reached();
+        expect(await call(env, "cancel", { requestedBy: "owner" })).toEqual({ cancelled: true });
+        // The replacement takes the plain path: published image, hold, then a drain that must see the old build still running.
+        await patchOptions(env, { buildOnFly: false });
+        f.state.status = "success"; f.state.readable = true;
+        const second = await start(env) as { deployId: string; alreadyActive: boolean };
+        expect(second.alreadyActive).toBe(false); expect(second.deployId).not.toBe(first.deployId);
+        replacementId = second.deployId;
+        await eventually(async () => vi.mocked(f.deps.drainProbes).mock.calls.length, n => n >= 2, { label: "replacement drain polled" });
+        expect(await read(env)).toMatchObject({ deployId: replacementId, phase: "draining" });
+        expect(f.state.held).toBe(true);
+        expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
+      } finally { g.release(); }
+      const lateResults = () => queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'SelfDeploy' AND target_handler_name = 'imagesBuilt' AND status = 'completed'");
+      await eventually(lateResults, rows => rows.length > 0, { label: "late result delivered" });
+      // Once the old build is gone the drain can finish, and the replacement is the only deploy that ever applied.
+      const record = await terminal(env, f, "succeeded");
+      expect(record).toMatchObject({ deployId: replacementId });
+      expect(vi.mocked(f.deps.setHold).mock.calls.filter(([held]) => held)).toHaveLength(1);
+      expect(f.deps.fly.updateMachine).toHaveBeenCalledTimes(1);
+    });
   });
   it.each(VARIANTS)("already-target machines need no update (%s)", async label => {
     f = deployFixture(); const env = envs.get(label)!; f.state.work = false;
