@@ -688,7 +688,7 @@ flowchart TD
   `np.savez_compressed`), because the serving machine can never compute them — KGB-8's OOM is
   the proof. The graph stays derived; only the vectors ship. Measured 2026-08-21 at ~21k quads:
   12.0 MB uncompressed (7.0 MB of it fixed-width-column zero-padding), 2.5 MB compressed.
-  Peak refresh footprint on disk is ~75 MB against the 1 GB volume — tenfold headroom. Resident
+  Peak refresh footprint on disk is ~75 MB against the 3 GB volume of a new orchestrator — about fortyfold headroom. Resident
   memory is the tighter budget: the rail's materialize runs as a second Python process beside the
   serving sidecar, and at ~31.6k quads it reached 271 MB RSS — which is what the 512 MB machine
   could not hold on 2026-09-08.

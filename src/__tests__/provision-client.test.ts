@@ -302,7 +302,7 @@ describe("runProvisionClient", () => {
         ["apps", "create", "ai-implement-client", "--org", "personal"],
         ["apps", "create", "ai-implement-sessions-client", "--org", "personal"],
       ]);
-      expect(f.flyCalls("volumes", "create")[0]?.args).toEqual(["volumes", "create", "dedup_data", "--size", "1", "--region", "iad", "--app", "ai-implement-client", "--yes"]);
+      expect(f.flyCalls("volumes", "create")[0]?.args).toEqual(["volumes", "create", "dedup_data", "--size", "3", "--region", "iad", "--app", "ai-implement-client", "--yes"]);
       expect(f.flyCalls("tokens").map((c) => c.args)).toEqual([
         ["tokens", "create", "deploy", "--app", "ai-implement-client", "--expiry", "8760h"],
         ["tokens", "create", "deploy", "--app", "ai-implement-sessions-client"],
