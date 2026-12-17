@@ -42,7 +42,7 @@ import {
 import { buildProtectedFlyBootstrap } from "./fly-protection-key.js";
 import { SWEEP_MACHINE_MAX_AGE_MS } from "./reaper.js";
 import { getFlySecretsMinVersion, getFlyProcessLevelSecrets } from "./runner-mode.js";
-import { resolveSessionImage } from "./repo-image.js";
+import { resolveSessionImage, flyRunnerImage } from "./repo-image.js";
 import { getMappings } from "./config.js";
 import { buildRunConfig, encodeRunConfig, type RunConfigV1, type RunCredentialsV1 } from "./run-config.js";
 
@@ -510,7 +510,8 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
           owner: mapping.owner,
           repo: mapping.repo,
           token: targetGhToken,
-          defaultImage: config.sessionImage,
+          // Fly only: a stamped orchestrator boots its paired runner image.
+          defaultImage: flyRunnerImage(config.sessionImage),
         });
 
         // Every throw here precedes markLaunchAttempted so the grant is settled as rejected.

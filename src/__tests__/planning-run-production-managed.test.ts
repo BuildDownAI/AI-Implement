@@ -60,7 +60,10 @@ vi.mock("../managed-dispatch-auth.js", async (importOriginal) => ({
 }));
 vi.mock("../model-auth-runtime.js", () => ({ getModelAuthRuntime: vi.fn(() => ({ runtime: true })) }));
 vi.mock("../fly-protection-key.js", () => ({ buildProtectedFlyBootstrap: vi.fn(async () => ({ sealed: "SEALED" })) }));
-vi.mock("../repo-image.js", () => ({ resolveSessionImage: vi.fn(async () => ({ image: "default-img", source: "default" })) }));
+vi.mock("../repo-image.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../repo-image.js")>()),
+  resolveSessionImage: vi.fn(async (input: { defaultImage: string }) => ({ image: input.defaultImage, source: "default" })),
+}));
 vi.mock("../planning-context.js", () => ({
   buildPlanningContextInputs: vi.fn(async () => ({ parent: "", siblings: "", dependencies: "" })),
 }));
@@ -173,6 +176,18 @@ describe("PlanningRun launch for an opted-in project (AII-1391)", () => {
       runConfig: { runnerPhase: "planning", agentConfig: snapshot },
     });
     expect(createMachine).toHaveBeenCalled();
+  });
+
+  it("Fly planning boots on the stamped runner image", async () => {
+    const STAMP = "registry.fly.io/ai-implement-sessions:deployment-abc";
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    try {
+      const { d } = compose();
+      expect(await d.launch({ ...INPUT, backend: "fly-machines" })).toEqual({ outcome: "accepted", jobId: "m-1" });
+      expect(vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].image).toBe(STAMP);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("a refuse decision returns rejected without this module releasing the reservation", async () => {

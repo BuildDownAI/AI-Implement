@@ -1,4 +1,5 @@
 import { getDb } from "./dedup.js";
+import { DEPLOY_OUTCOME_KEY, type DeployOutcome } from "./deploy-policy.js";
 import { notifyKgRecovery, notifyDeploy, type DeployNotification } from "./notify.js";
 import { CANARY_DEADLINE_MS, CANARY_RETRY_MS } from "./kg-refresh.js";
 import type { SidecarHealth } from "./kg-provider.js";
@@ -31,17 +32,10 @@ export interface DeployRecordLike {
   reason: string | null;
 }
 
-export interface DeployOutcome {
-  kind: "deployed-ok" | "deployed-not-serving" | "build-failed" | "deploy-failed" | "deploy-cancelled";
-  /** null when the image was not stamped with AI_IMPLEMENT_SOURCE_COMMIT at build time */
-  commit: string | null;
-  timestamp: number;
-  detail?: string;
-}
+export type { DeployOutcome };
 
 const LAST_IMAGE_REF_KEY = "deploy_last_image_ref";
 const LAST_SHUTDOWN_AT_KEY = "deploy_last_shutdown_at";
-const DEPLOY_OUTCOME_KEY = "deploy_last_outcome";
 
 function readSetting(key: string): string | null {
   try {
@@ -120,7 +114,9 @@ export function getDeployOutcome(): DeployOutcome | null {
 
 export function recordDeployOutcome(outcome: DeployOutcome): void {
   try {
-    writeSetting(DEPLOY_OUTCOME_KEY, JSON.stringify(outcome));
+    // The version that was running when this outcome was recorded, so the check can tell a
+    // later manual deploy (another version) from the deploy that just failed.
+    writeSetting(DEPLOY_OUTCOME_KEY, JSON.stringify({ ...outcome, runningCommit: process.env.AI_IMPLEMENT_SOURCE_COMMIT || null }));
   } catch (err) {
     console.error("[deploy-notify] failed to record deploy outcome:", err);
   }

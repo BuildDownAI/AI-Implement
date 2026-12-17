@@ -1,5 +1,5 @@
 import { getRepoPromptFiles } from "../orchestrator-settings.js";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { makeAppConfig, makeIssue, makeMapping, makeProvider } from "./helpers/builders.js";
 import { makeSnapshot } from "./helpers/fixtures/configured-run.js";
 import { decodeTrustedRunConfig } from "../run-config.js";
@@ -43,7 +43,10 @@ vi.mock("../fly-machines.js", async (importOriginal) => {
 });
 vi.mock("../fly-protection-key.js", () => ({ buildProtectedFlyBootstrap: vi.fn() }));
 vi.mock("../local-docker.js", () => ({ startLocalRunnerContainer: vi.fn(), validateProtectedLocalInput: vi.fn() }));
-vi.mock("../repo-image.js", () => ({ resolveSessionImage: vi.fn(async () => ({ image: "default-img", source: "default" })) }));
+vi.mock("../repo-image.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../repo-image.js")>(),
+  resolveSessionImage: vi.fn(async () => ({ image: "default-img", source: "default" })),
+}));
 vi.mock("../config.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../config.js")>();
   return { ...actual, getMappings: vi.fn(() => ({})) };
@@ -344,6 +347,43 @@ describe("implementation session launches", () => {
     expect(result.statusComment).toBeNull();
     expect(log).toHaveBeenCalledWith(expect.stringContaining("(shadow fly-machines, machine: m-2"));
     log.mockRestore();
+  });
+
+  describe("Fly runner image stamp", () => {
+    const STAMP = "registry.fly.io/ai-implement-sessions:deployment-abc";
+
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("boots the Fly machine on the stamped image when there is no repository override", async () => {
+      vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+      const { resolveSessionImage } = await import("../repo-image.js");
+      const actualFly = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
+      vi.mocked(resolveSessionImage).mockImplementationOnce(async ({ defaultImage }) => ({ image: defaultImage, source: "default" }));
+      vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actualFly.buildSessionMachineConfig);
+      vi.mocked(createMachine).mockResolvedValue({ id: "m-stamp", name: "stamp" } as never);
+
+      const result = await launchImplementationFlySession({ ...args, shadow: false });
+
+      expect(resolveSessionImage).toHaveBeenCalledWith(expect.objectContaining({ defaultImage: STAMP }));
+      expect(vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].image).toBe(STAMP);
+      expect(vi.mocked(createMachine).mock.calls.at(-1)![2].config.image).toBe(STAMP);
+      expect(result.sessionImage).toBe(STAMP);
+    });
+
+    it("a repository image.yml override still wins over the stamp", async () => {
+      vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+      const { resolveSessionImage } = await import("../repo-image.js");
+      const actualFly = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
+      vi.mocked(resolveSessionImage).mockResolvedValueOnce({ image: "ghcr.io/acme/my-runner:v3", source: "override" });
+      vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actualFly.buildSessionMachineConfig);
+      vi.mocked(createMachine).mockResolvedValue({ id: "m-override", name: "override" } as never);
+
+      const result = await launchImplementationFlySession({ ...args, shadow: false });
+
+      expect(vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].image).toBe("ghcr.io/acme/my-runner:v3");
+      expect(vi.mocked(createMachine).mock.calls.at(-1)![2].config.image).toBe("ghcr.io/acme/my-runner:v3");
+      expect(result.sessionImage).toBe("ghcr.io/acme/my-runner:v3");
+    });
   });
 
   it("fly: a throw before the launch leaves markLaunchAttempted uncalled", async () => {

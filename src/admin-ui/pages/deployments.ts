@@ -98,6 +98,12 @@ export const deploymentsHtml = `
         </label>
         <div class="kpi-trend text-secondary" id="deployments-fly-toml-hint" style="margin-left: 24px"></div>
 
+        <label class="checkbox-row" id="deployments-build-on-fly-row">
+          <input type="checkbox" id="deployments-build-on-fly" onchange="window.refreshPolicyDirty()">
+          <span>Build images on Fly</span>
+        </label>
+        <div class="kpi-trend text-secondary" id="deployments-build-on-fly-hint" style="margin-left: 24px">This orchestrator builds its own images in its Fly account. Off: it uses the images from GitHub.</div>
+
         <label class="checkbox-row" id="deployments-notify-row">
           <input type="checkbox" id="deployments-notify" onchange="window.refreshPolicyDirty()">
           <span>Announce it to the notification webhook</span>
@@ -259,7 +265,7 @@ export const deploymentsScript = `
     lastCard.hidden = !isResult;
     document.getElementById('deployments-deploy-btn').disabled = deployActive;
     if (deployActive) {
-      window.setStatusBadge(document.getElementById('deployments-active-badge'), phase === 'draining' ? 'warn' : 'running', phase);
+      window.setStatusBadge(document.getElementById('deployments-active-badge'), phase === 'draining' ? 'warn' : 'running', deploy.building ? 'building images' : phase);
       const parts = deployDetails(deploy);
       if (deploy.requestedBy) parts.push('started by ' + deploy.requestedBy);
       if (deploy.startedAt) parts.push('started ' + new Date(deploy.startedAt).toLocaleString());
@@ -286,7 +292,9 @@ export const deploymentsScript = `
     // Same rule as the announcement switch: a disabled control is not part of the form.
     const flyEl = document.getElementById('deployments-fly-toml');
     const flyChanged = !flyEl.disabled && flyEl.checked !== savedPolicy.applyFlyToml;
-    return document.getElementById('deployments-auto').checked !== savedPolicy.autoDeploy || notifyChanged || flyChanged || watchedRepoChanged || watchedRefChanged;
+    // Never disabled: building on Fly needs no fly.toml permission.
+    const buildOnFlyChanged = document.getElementById('deployments-build-on-fly').checked !== savedPolicy.buildOnFly;
+    return document.getElementById('deployments-auto').checked !== savedPolicy.autoDeploy || notifyChanged || flyChanged || buildOnFlyChanged || watchedRepoChanged || watchedRefChanged;
   }
 
   function refreshPolicyDirty() {
@@ -506,6 +514,7 @@ export const deploymentsScript = `
     const watchedRepoEl = document.getElementById('deployments-watched-repo');
     const watchedRefEl = document.getElementById('deployments-watched-ref');
     const flyEl = document.getElementById('deployments-fly-toml');
+    const buildOnFlyEl = document.getElementById('deployments-build-on-fly');
 
     // Before the dirty check below, which ignores a disabled control. A Restate fault
     // leaves selfDeploy null; the stored option is then unknown and reads as off.
@@ -519,6 +528,7 @@ export const deploymentsScript = `
       autoEl.checked = !!data.autoDeploy;
       notifyEl.checked = !!data.notifyAvailable;
       flyEl.checked = flyAllowed && !!(selfDeploy && selfDeploy.options && selfDeploy.options.applyFlyToml);
+      buildOnFlyEl.checked = !!(selfDeploy && selfDeploy.options && selfDeploy.options.buildOnFly);
       watchedRepoEl.value = data.watchedRepo || '';
       // Seed the ref selector with the saved value; the options are loaded on blur.
       const savedRef = data.watchedRef || '';
@@ -542,6 +552,7 @@ export const deploymentsScript = `
       watchedRepo: data.watchedRepo || '',
       watchedRef: data.watchedRef || '',
       applyFlyToml: flyAllowed && !!(selfDeploy && selfDeploy.options && selfDeploy.options.applyFlyToml),
+      buildOnFly: !!(selfDeploy && selfDeploy.options && selfDeploy.options.buildOnFly),
     };
     refreshPolicyDirty();
 
@@ -776,6 +787,10 @@ export const deploymentsScript = `
     // Send null to clear the override when the field is blank.
     const flyEl = document.getElementById('deployments-fly-toml');
     if (!flyEl.disabled) patch.applyFlyToml = flyEl.checked;
+    // Only when the box differs from the saved value: a failed status read renders it off,
+    // so sending it unconditionally would store "off" for an option nobody touched.
+    const buildOnFlyEl = document.getElementById('deployments-build-on-fly');
+    if (savedPolicy && buildOnFlyEl.checked !== savedPolicy.buildOnFly) patch.buildOnFly = buildOnFlyEl.checked;
     patch.watchedRepo = watchedRepoEl.value.trim() || null;
     patch.watchedRef = watchedRefEl.value || null;
     try {

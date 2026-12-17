@@ -88,7 +88,7 @@ import { createSession, accessCodeMatches, authenticateAdminRequest, type AdminG
 import { getEffectiveAllowlist, getEnvAllowlist, listAccessEntries, parseAccessEntries, saveAccessEntries, type AccessRole } from "./access-entries.js";
 import { listAccessChanges } from "./access-audit.js";
 import { listGrantedPages, PAGE_ROUTES, savePageGrants } from "./access-page-grants.js";
-import type { SelfDeployClient } from "./restate/self-deploy.js";
+import type { SelfDeployClient, SelfDeployOptions, SelfDeployStatus } from "./restate/self-deploy.js";
 import { extractSource, parseKgSourceRepo } from "./deploy.js";
 import { getStardogValues, setStardogValues, validateStardogValues } from "./kg-graph-source.js";
 import { isRemoteKgStore } from "./kg-sidecar.js";
@@ -2473,12 +2473,8 @@ async function handleDeploymentStatus(
   const availability = getAvailability();
   const policy = getDeployPolicy();
   const target = resolveDeployTarget(deps.selfDeployTarget ?? null, policy);
-  // Whether the head's published image can be deployed yet, as the poll read it for this target, and "unchecked" until it has.
-  // A KG orchestrator builds its own image, so null.
-  const head = availability?.headCommit ?? null;
-  const imageReadiness = config.kgSourceRepo ? null : ((target && getPublishedImageReadiness(target, head, process.env.FLY_IMAGE_APP || undefined)) ?? "unchecked");
   // A Restate fault must not take the whole page down: the rest of the status is local.
-  let selfDeploy: unknown = null;
+  let selfDeploy: SelfDeployStatus | null = null;
   if (deps.selfDeploy) {
     try {
       selfDeploy = await deps.selfDeploy.status();
@@ -2486,6 +2482,12 @@ async function handleDeploymentStatus(
       console.error("[admin] self-deploy status failed:", err);
     }
   }
+  // Whether the head's published image can be deployed yet, as the poll read it for this target, and "unchecked" until it has.
+  // A KG orchestrator builds its own image, and so does `buildOnFly`, so no published image is needed: null.
+  const head = availability?.headCommit ?? null;
+  const imageReadiness = config.kgSourceRepo || selfDeploy?.options.buildOnFly
+    ? null
+    : ((target && getPublishedImageReadiness(target, head, process.env.FLY_IMAGE_APP || undefined)) ?? "unchecked");
   json(res, 200, {
     configured: !!deps.selfDeploy,
     available: availability?.available ?? null,
@@ -2858,7 +2860,7 @@ async function handleSetDeployPolicy(
   deps: AdminDeps,
 ): Promise<void> {
   try {
-    const body = JSON.parse(await readBody(req)) as Partial<Record<keyof DeployPolicy | "applyFlyToml", unknown>>;
+    const body = JSON.parse(await readBody(req)) as Partial<Record<keyof DeployPolicy | "applyFlyToml" | "buildOnFly", unknown>>;
     const patch: Partial<DeployPolicy> = {};
     for (const key of ["autoDeploy", "notifyAvailable"] as const) {
       if (body[key] === undefined) continue;
@@ -2878,19 +2880,25 @@ async function handleSetDeployPolicy(
       }
       patch[key] = body[key] as string | null;
     }
-    const applyFlyToml = (body as Record<string, unknown>).applyFlyToml;
-    if (applyFlyToml !== undefined && typeof applyFlyToml !== "boolean") {
-      json(res, 400, { error: "applyFlyToml must be a boolean" });
-      return;
+    // The self-deploy options live in the SelfDeploy object, not SQLite: two stores for one setting would drift.
+    // Send only the fields the caller gave — an absent one keeps its stored value — and set them first so a
+    // refusal leaves the rest of the policy unchanged.
+    const options: Partial<SelfDeployOptions> = {};
+    for (const key of ["applyFlyToml", "buildOnFly"] as const) {
+      if (body[key] === undefined) continue;
+      if (typeof body[key] !== "boolean") {
+        json(res, 400, { error: `${key} must be a boolean` });
+        return;
+      }
+      options[key] = body[key];
     }
-    // The option lives in the SelfDeploy object, not SQLite: two stores for one setting would drift.
-    // Set it first so a refusal leaves the rest of the policy unchanged.
-    if (applyFlyToml !== undefined) {
+    if (options.applyFlyToml !== undefined || options.buildOnFly !== undefined) {
       if (!deps.selfDeploy) {
         json(res, 501, { error: "Self-deploy is not configured" });
         return;
       }
-      const result = await deps.selfDeploy.setOptions({ applyFlyToml });
+      // `buildOnFly` is allowed with FLY_IMAGE_APP set; only `applyFlyToml` is refused there.
+      const result = await deps.selfDeploy.setOptions(options);
       if (!result.ok) {
         json(res, 409, { error: result.reason });
         return;

@@ -42,7 +42,7 @@ import {
 import { buildProtectedFlyBootstrap } from "./fly-protection-key.js";
 import { SWEEP_MACHINE_MAX_AGE_MS } from "./reaper.js";
 import { getFlySecretsMinVersion, getFlyProcessLevelSecrets } from "./runner-mode.js";
-import { resolveSessionImage } from "./repo-image.js";
+import { resolveSessionImage, flyRunnerImage } from "./repo-image.js";
 import { getMappings } from "./config.js";
 import { getRetryPolicy, getRepoPromptFiles } from "./orchestrator-settings.js";
 import { buildImplRunConfig, encodeRunConfig, type RunConfigV1, type RunCredentialsV1 } from "./run-config.js";
@@ -375,7 +375,9 @@ export async function launchImplementationFlySession(args: FlyImplementationSess
     owner: mapping.owner,
     repo: mapping.repo,
     token: ghToken,
-    defaultImage: config.sessionImage,
+    // Fly only: a stamped orchestrator boots its paired runner image. GitHub Actions keeps
+    // config.sessionImage (see resolveDispatchRunnerImage).
+    defaultImage: flyRunnerImage(config.sessionImage),
   });
 
   // Protected launch: the capability check and the launch must agree on the paired image,

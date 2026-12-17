@@ -6,6 +6,19 @@ const LAST_ACTED_COMMIT_KEY = "deploy_last_acted_commit";
 const WATCHED_REPO_KEY = "deploy_watched_repo";
 const WATCHED_REF_KEY = "deploy_watched_ref";
 
+/** The settings row that holds the result of the last self-deploy. The setup check `deploy.last-result` reads it, so the key lives here and not in deploy-notify. */
+export const DEPLOY_OUTCOME_KEY = "deploy_last_outcome";
+
+export interface DeployOutcome {
+  kind: "deployed-ok" | "deployed-not-serving" | "build-failed" | "deploy-failed" | "deploy-cancelled";
+  /** null when the image was not stamped with AI_IMPLEMENT_SOURCE_COMMIT at build time */
+  commit: string | null;
+  timestamp: number;
+  detail?: string;
+  /** The orchestrator's AI_IMPLEMENT_SOURCE_COMMIT when the outcome was recorded; absent on rows written before this field existed. */
+  runningCommit?: string | null;
+}
+
 export type AvailabilityAction = "deploy" | "notify" | "none";
 
 export interface DeployPolicy {
@@ -128,8 +141,12 @@ export function setDeployPolicy(patch: Partial<DeployPolicy>): void {
   }
 }
 
-export function setLastActedCommit(sha: string): void {
-  getDb()
-    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
-    .run(LAST_ACTED_COMMIT_KEY, sha);
+/** `null` clears the record, restoring the state before a cycle that turned out not to act. */
+export function setLastActedCommit(sha: string | null): void {
+  const db = getDb();
+  if (sha === null) {
+    db.prepare("DELETE FROM settings WHERE key = ?").run(LAST_ACTED_COMMIT_KEY);
+    return;
+  }
+  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(LAST_ACTED_COMMIT_KEY, sha);
 }

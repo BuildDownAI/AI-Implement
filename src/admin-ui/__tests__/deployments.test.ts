@@ -647,7 +647,7 @@ describe("self-deploy panel", () => {
     ...extra,
   });
 
-  function mount(status: { deploy: Deploy; flyAllowed?: boolean; flyToml?: boolean; outcome?: unknown }, cancelBody: unknown = { cancelled: true }) {
+  function mount(status: { deploy: Deploy; flyAllowed?: boolean; flyToml?: boolean; buildOnFly?: boolean; outcome?: unknown; selfDeployNull?: boolean }, cancelBody: unknown = { cancelled: true }) {
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     const api = async (url: string, init?: { method?: string; body?: string }) => {
       calls.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : undefined });
@@ -665,7 +665,9 @@ describe("self-deploy panel", () => {
             autoDeploy: false,
             notifyConfigured: false,
             lastDeployOutcome: status.outcome ?? null,
-            selfDeploy: { deploy: status.deploy, options: { applyFlyToml: status.flyToml ?? false } },
+            selfDeploy: status.selfDeployNull
+              ? null
+              : { deploy: status.deploy, options: { applyFlyToml: status.flyToml ?? false, buildOnFly: status.buildOnFly ?? false } },
             applyFlyTomlAllowed: status.flyAllowed ?? true,
           }),
         };
@@ -784,6 +786,66 @@ describe("self-deploy panel", () => {
     await win.loadDeployments();
     expect(el("deployments-fly-toml").checked).toBe(true);
     expect(el("deployments-policy-save").disabled).toBe(false);
+  });
+
+  it("build-on-fly checkbox shows the stored value", async () => {
+    const on = mount({ deploy: null, buildOnFly: true });
+    await on.win.loadDeployments();
+    expect(on.el("deployments-build-on-fly").checked).toBe(true);
+    expect(on.el("deployments-policy-save").disabled).toBe(true);
+    const off = mount({ deploy: null, buildOnFly: false });
+    await off.win.loadDeployments();
+    expect(off.el("deployments-build-on-fly").checked).toBe(false);
+  });
+
+  it("build-on-fly change enables Save and is sent, even when fly.toml is not allowed", async () => {
+    const { win, el, calls } = mount({ deploy: null, flyAllowed: false });
+    await win.loadDeployments();
+    expect(el("deployments-build-on-fly").disabled).toBe(false);
+    el("deployments-build-on-fly").checked = true;
+    win.refreshPolicyDirty();
+    expect(el("deployments-policy-save").disabled).toBe(false);
+    await win.saveDeployPolicy();
+    const post = calls.find((c) => c.url === "/api/deploy-policy");
+    expect((post?.body as Record<string, unknown>).buildOnFly).toBe(true);
+    expect(post?.body).not.toHaveProperty("applyFlyToml");
+  });
+
+  it("does not send buildOnFly when a failed status read showed it unchecked", async () => {
+    // selfDeploy null is what a Restate fault renders: the box reads off although the stored
+    // option is unknown. Saving another setting must not then store that display as "off".
+    const { win, el, calls } = mount({ deploy: null, selfDeployNull: true });
+    await win.loadDeployments();
+    expect(el("deployments-build-on-fly").checked).toBe(false);
+    el("deployments-auto").checked = true;
+    win.refreshPolicyDirty();
+    expect(el("deployments-policy-save").disabled).toBe(false);
+    await win.saveDeployPolicy();
+    const post = calls.find((c) => c.url === "/api/deploy-policy");
+    expect((post?.body as Record<string, unknown>).autoDeploy).toBe(true);
+    expect(post?.body).not.toHaveProperty("buildOnFly");
+  });
+
+  it("a dirty build-on-fly checkbox survives a poll", async () => {
+    const { win, el } = mount({ deploy: null });
+    await win.loadDeployments();
+    el("deployments-build-on-fly").checked = true;
+    win.refreshPolicyDirty();
+    await win.loadDeployments();
+    expect(el("deployments-build-on-fly").checked).toBe(true);
+    expect(el("deployments-policy-save").disabled).toBe(false);
+  });
+
+  it("badge reads building images while building, the phase otherwise, and Cancel shows in both", async () => {
+    const building = mount({ deploy: record("draining", { building: true }) });
+    await building.win.loadDeployments();
+    expect(building.el("deployments-active-badge").textContent).toContain("building images");
+    expect(building.el("deployments-cancel-btn").hidden).toBe(false);
+    const plain = mount({ deploy: record("draining") });
+    await plain.win.loadDeployments();
+    expect(plain.el("deployments-active-badge").textContent).toContain("draining");
+    expect(plain.el("deployments-active-badge").textContent).not.toContain("building images");
+    expect(plain.el("deployments-cancel-btn").hidden).toBe(false);
   });
 
   it("renders deploy-failed and deploy-cancelled outcomes", async () => {

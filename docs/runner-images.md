@@ -4,11 +4,15 @@ Which container image a run executes in, how a target repo overrides it, the pub
 
 Reference for `src/repo-image.ts`, the `runner_image` handling in the synced workflows, and `.github/workflows/build-runner.yml`. `CLAUDE.md` carries the summary and points here.
 
+## Base image source
+
+Both `Dockerfile` and `Dockerfile.session` read their Node base image through a `BASE_REGISTRY` build argument, declared before the first `FROM` and defaulting to `docker.io`, so a build with no argument produces the same image as before. A build that must not reach Docker Hub passes `--build-arg BASE_REGISTRY=mirror.gcr.io`; Google's copy at `mirror.gcr.io/library/node` served the same digests on 2026-12-16. `Dockerfile` pins its base image by digest, so the registry cannot change what is built; `Dockerfile.session` uses a tag, as it did before. `Dockerfile.session` also carries no Dockerfile frontend directive, because Docker fetches that from Docker Hub before any build argument can apply.
+
 ## Baked base KG code
 
 `Dockerfile.session` downloads the `main` tar archive of `KG_BASE_REPO` (default `BuildDownAI/bd-knowledge-graph-base`) with remote `ADD`, which revalidates content on every image build. It extracts code to `/opt/kg-base` without `.git`, removes the shipped snapshot, installs `/opt/kg-base/.venv`, and records the tar pax `comment` commit in `.base-commit`. Base code updates reach refreshes at the next runner image build; the Actions build can also be started manually.
 
-A base-mode refresh on Fly always uses the orchestrator's configured session image and ignores the code repo's `.ai-implement/image.yml`, which may name an implement image without base KG code. Local Docker uses `localRunnerImage`. The `kg-base` entrypoint gives the workspace to `coder`, logs its commit, and fails with `the runner image has no base KG code (/opt/kg-base)` if the code is absent. It clones no base repo at runtime.
+A base-mode refresh on Fly uses the result of `flyRunnerImage` — the stamped image when there is one, and otherwise the orchestrator's configured session image — and ignores the code repo's `.ai-implement/image.yml`, which may name an implement image without base KG code. Local Docker uses `localRunnerImage`. The `kg-base` entrypoint gives the workspace to `coder`, logs its commit, and fails with `the runner image has no base KG code (/opt/kg-base)` if the code is absent. It clones no base repo at runtime.
 
 ## The resolution ladder
 
@@ -40,11 +44,23 @@ The channel-derived default is the third forwarded case: when `AI_IMPLEMENT_SOUR
 
 Planning runs honor the identical rule, so a testing orchestrator pinned to `:next` steers planning to `:next` as well. One asymmetry: unlike `claude-implement.yml`, `claude-plan.yml`'s own validate step does **not** read `image.yml`, so orchestrator forwarding is the only path by which a GHA planning run picks up either source — and the target repo must have re-synced `claude-plan.yml` first, or GitHub rejects the dispatch with "unexpected inputs".
 
+## The Fly runner image stamp
+
+An orchestrator image built on Fly names the runner image it pairs with in `AI_IMPLEMENT_FLY_RUNNER_IMAGE` (the `RUNNER_IMAGE` build argument). Fly launches use it: implementation, planning, gap-fill and review-fix, and KG refresh (both its normal and base modes). GitHub Actions dispatches do not — its job runners cannot pull from Fly's registry — and keep the GitHub channel, so one repository can resolve a different default per backend.
+
+`flyRunnerImage` (`src/repo-image.ts`) substitutes the stamp only for the two built-in channel images (`:latest` and `:next`). Any other `defaultImage` is an operator's own choice and comes back unchanged, and a repository `.ai-implement/image.yml` override always wins. The comparison is on the image name, not on which variable set it: an installation whose image variable names a built-in channel image is still steered to the stamp on Fly. With no stamp, every launch behaves as before.
+
+The 60-second resolution cache is keyed by repository alone, so a cached `source: "default"` hit is rebuilt from the current call's `defaultImage`. A Fly launch and a GitHub Actions dispatch for the same repository inside the window therefore each get their own default, while a cached repository override still wins for both.
+
+The stamp is trusted by exact name, and only as a default (`source: "default"`). A repository `image.yml` naming the same image is refused like any other image outside the allowlist, and no `registry.fly.io/` prefix is trusted, because that would let a repository name an image in the orchestrator's sessions app.
+
+`get_deploy_posture`'s `runnerChannel` still reports the GitHub channel (the `ghcr.io/...` image and its `:latest`/`:next` tag) even when Fly runs use the stamped image: it describes the published runner channel, not the per-backend default.
+
 ## Allowlisting
 
 The orchestrator checks the resolved runner image before every GitHub Actions and Fly launch (`resolveSessionImage`, `src/repo-image.ts`). It trusts `ghcr.io/builddownai/`, the repo owner's own `ghcr.io/<owner lowercased>/` namespace, and the extra prefixes stored in the Settings row (see "Extra trusted image prefixes"). Each prefix is matched literally with `startsWith`; no prefix is compiled into a pattern. The check runs on every call, including a hit on the 60 s cache, so removing a prefix at `/admin#settings` takes effect at the next launch.
 
-A refused image throws `RunnerImageNotAllowedError` and logs `[repo-image] runner image <image> for <owner>/<repo> is not allowed; ...`. A disallowed `image.yml` is never replaced by the default image, and the orchestrator's own default (`AI_IMPLEMENT_RUNNER_IMAGE`, `SESSION_IMAGE`, or the built-in) is checked the same way. The Restate review-fix launch and the kg-refresh senders turn the refusal into a `rejected` outcome; the other launch paths treat the throw as a non-launch and release their reservation, so an implementation issue retries at each poll until the image or the allowlist is fixed.
+A refused image throws `RunnerImageNotAllowedError` and logs `[repo-image] runner image <image> for <owner>/<repo> is not allowed; ...`. A disallowed `image.yml` is never replaced by the default image, and the orchestrator's own default (`AI_IMPLEMENT_RUNNER_IMAGE`, `SESSION_IMAGE`, the built-in, or a stamped Fly runner image) is checked the same way. The stamped Fly image is the one addition: it is accepted as a default only when its name equals `AI_IMPLEMENT_FLY_RUNNER_IMAGE` exactly; see [The Fly runner image stamp](#the-fly-runner-image-stamp). The Restate review-fix launch and the kg-refresh senders turn the refusal into a `rejected` outcome; the other launch paths treat the throw as a non-launch and release their reservation, so an implementation issue retries at each poll until the image or the allowlist is fixed.
 
 On GitHub Actions the workflows keep their own check (`validate-runner-image`), which trusts the same built-in prefixes plus the repository variable `AI_IMPLEMENT_ALLOWED_RUNNER_IMAGE_PREFIXES`. A GitHub Actions image must pass both. When the orchestrator sends no `runner_image`, the workflow resolves the image itself and only its own check applies. Local Docker is not checked: `LOCAL_RUNNER_IMAGE` is operator configuration and no repository input reaches it.
 
@@ -79,7 +95,7 @@ The jobs lookup runs only from the second attempt (on the first failure its resu
 | `:latest` | `main` | Production orchestrators and synced target-repo workflows |
 | `:next` | `testing` | Staging and testing orchestrators |
 
-Pair the runner channel with the orchestrator's channel — a testing orchestrator gets `:next` automatically from its source-branch stamp (`AI_IMPLEMENT_SOURCE_BRANCH=testing`, stamped by the image build), and needs the image variable only to pin something else. The env variable wins in every case, so setting it is also the rollback. An image built without the stamp (a hand-run `fly deploy`) falls back to `:latest`. The boot log names the derived image, and `get_deploy_posture` reports it.
+Pair the runner channel with the orchestrator's channel — a testing orchestrator gets `:next` automatically from its source-branch stamp (`AI_IMPLEMENT_SOURCE_BRANCH=testing`, stamped by the image build), and needs the image variable only to pin something else. On GitHub Actions the env variable wins in every case, so setting it is also the rollback. On Fly that is not true when the orchestrator image carries a runner stamp and the variable names `:latest` or `:next`: `flyRunnerImage` substitutes the stamp for those two channel images, so the variable cannot roll a stamped Fly launch back to the GitHub channel — see [The Fly runner image stamp](#the-fly-runner-image-stamp). An image built without the stamp (a hand-run `fly deploy`) falls back to `:latest`. The boot log names the derived image, and `get_deploy_posture` reports it.
 
 kg-refresh dispatches (both GitHub Actions and Fly Machines) resolve the runner image through the same `resolveRunnerImageForDispatch` path as every other run kind — per-repo `image.yml` override, then the orchestrator default, then the built-in channel tag.
 

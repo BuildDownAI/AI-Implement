@@ -677,6 +677,21 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
     expect(repoImage.resolveSessionImage).toHaveBeenCalledWith(expect.objectContaining({ token: "scoped-token" }));
   });
 
+  it("a stamped orchestrator boots the Fly implementation on its paired runner image", async () => {
+    const STAMP = "registry.fly.io/ai-implement-sessions:deployment-abc";
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    try {
+      vi.mocked(repoImage.resolveSessionImage).mockImplementation(async ({ defaultImage }) => ({ image: defaultImage, source: "default" }) as never);
+
+      await indexModule.dispatchFlyMachine(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+
+      expect(repoImage.resolveSessionImage).toHaveBeenCalledWith(expect.objectContaining({ defaultImage: STAMP }));
+      expect(JSON.parse(flyConfigJson()).config.image).toBe(STAMP);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("Fly shadow implementation boots with the scoped token", async () => {
     await indexModule.dispatchFlyMachine(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null, true);
 
@@ -793,6 +808,26 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
       backend: "github-actions",
     });
     expect(retry.ok).toBe(true);
+  });
+
+  it("dispatchGitHubActions keeps the GitHub image default even when a Fly stamp exists", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", "registry.fly.io/ai-implement-sessions:deployment-abc");
+    try {
+      vi.mocked(github.postWorkflowDispatch).mockResolvedValue({
+        success: false,
+        status: 422,
+        error: "unexpected inputs",
+        outcome: "rejected",
+      });
+
+      await indexModule.dispatchGitHubActions(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+
+      expect(repoImage.resolveRunnerImageForDispatch).toHaveBeenCalledWith(
+        expect.objectContaining({ defaultImage: config.sessionImage }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("dispatchGitHubActions: outcome 'unknown' holds the reservation", async () => {

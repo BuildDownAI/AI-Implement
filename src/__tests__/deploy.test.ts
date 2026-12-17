@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import type * as DeployModule from "../deploy.js";
 import { fakeFetch } from "./helpers/fake-fetch.js";
 
@@ -99,6 +100,74 @@ describe("deployArgs", () => {
     "../knowledge-graph-answer9-app",
   ])("rejects malformed KG source repo %s", (kgSourceRepo) => {
     expect(() => deploy.deployArgs({ ...ARGS, kgSourceRepo })).toThrow(/KG_SOURCE_REPO/);
+  });
+});
+
+describe("imageBuildArgs", () => {
+  const BUILD = { app: "orchestrator", tag: "testing-abc1234", sourceCommit: "abc1234", sourceRepo: "Owner/Repo", sourceBranch: "testing", baseRegistry: "mirror.gcr.io" };
+  const base = (app: string) => deploy.deployArgs({ app, kgToken: null, kgSourceRepo: null, sourceCommit: "abc1234", sourceRepo: "Owner/Repo", sourceBranch: "testing" });
+
+  it("builds the orchestrator image with the runner image and no KG field", () => {
+    const args = deploy.imageBuildArgs({ ...BUILD, dockerfile: "Dockerfile", runnerImage: "registry.fly.io/sessions:runner-testing-abc1234" });
+    expect(args).toEqual([...base("orchestrator"), "--build-only", "--push", "--dockerfile", "Dockerfile", "--image-label", "testing-abc1234",
+      "--build-arg", "BASE_REGISTRY=mirror.gcr.io", "--build-arg", "RUNNER_IMAGE=registry.fly.io/sessions:runner-testing-abc1234"]);
+    expect(args.join(" ")).not.toMatch(/kg_token|KG_SOURCE_REPO|--build-secret/);
+  });
+
+  it("passes an empty RUNNER_IMAGE when there is no runner image", () => {
+    expect(deploy.imageBuildArgs({ ...BUILD, dockerfile: "Dockerfile" }).slice(-2)).toEqual(["--build-arg", "RUNNER_IMAGE="]);
+  });
+
+  it("builds the runner image for the sessions app without RUNNER_IMAGE", () => {
+    const args = deploy.imageBuildArgs({ ...BUILD, app: "sessions", dockerfile: "Dockerfile.session", tag: "runner-testing-abc1234", baseRegistry: "docker.io" });
+    expect(args).toEqual([...base("sessions"), "--build-only", "--push", "--dockerfile", "Dockerfile.session", "--image-label", "runner-testing-abc1234", "--build-arg", "BASE_REGISTRY=docker.io"]);
+    expect(args.join(" ")).not.toContain("RUNNER_IMAGE");
+  });
+});
+
+describe("deployScratch", () => {
+  it("gives each call its own owner-only directory", async () => {
+    const [a, b] = await Promise.all([deploy.deployScratch(), deploy.deployScratch()]);
+    try {
+      expect(a).not.toBe(b);
+      expect(statSync(a).mode & 0o777).toBe(0o700);
+      expect(existsSync(b)).toBe(true);
+    } finally { await Promise.all([rm(a, { recursive: true, force: true }), rm(b, { recursive: true, force: true })]); }
+  });
+
+  it("is removed by runSelfDeployFlyctl when the run fails, leaving other directories alone", async () => {
+    vi.doMock("../github-app-auth.js", async (orig) => ({ ...await orig<object>(), mintSourceTokenOrJwt: vi.fn(async () => ({ token: "t", authMode: "app" })) }));
+    vi.doMock("../github.js", async (orig) => ({ ...await orig<object>(), fetchRepoTarball: vi.fn(async () => Buffer.alloc(0)) }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 500 })));
+    vi.resetModules();
+    const mod = await import("../deploy.js");
+    const other = await mod.deployScratch();
+    const before = new Set(readdirSync(os.tmpdir()).filter(n => n.startsWith("ai-implement-deploy-")));
+    try {
+      await expect(mod.runSelfDeployFlyctl({ owner: "o", repo: "r", commit: "abc1234", githubAppId: "1", githubAppPrivateKey: "k", args: [], flyDeployToken: "tok", signal: new AbortController().signal })).rejects.toThrow("download failed");
+      expect(new Set(readdirSync(os.tmpdir()).filter(n => n.startsWith("ai-implement-deploy-")))).toEqual(before);
+      expect(existsSync(other)).toBe(true);
+    } finally { await rm(other, { recursive: true, force: true }); vi.doUnmock("../github-app-auth.js"); vi.doUnmock("../github.js"); vi.unstubAllGlobals(); }
+  });
+});
+
+describe("runFlyctl failure tail", () => {
+  it("redacts every secret from the logged tail of a failing subprocess", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const scratch = await deploy.deployScratch();
+    try {
+      const script = 'echo "auth FlyV1 sessions-secret-1"; echo "retry FlyV1 deploy-secret-2" >&2; exit 3';
+      await expect(deploy.runFlyctl("sh", ["-c", script], { cwd: scratch, env: { PATH: process.env.PATH ?? "" }, timeoutMs: 30_000, secrets: ["FlyV1 sessions-secret-1", "FlyV1 deploy-secret-2"] })).rejects.toThrow("flyctl exited 3");
+      const logged = err.mock.calls.map(c => c.join(" ")).join("\n");
+      expect(logged).toContain("[redacted]");
+      expect(logged).not.toContain("sessions-secret-1");
+      expect(logged).not.toContain("deploy-secret-2");
+    } finally { await rm(scratch, { recursive: true, force: true }); }
+  });
+
+  it("runSelfDeployFlyctl passes the deploy token as a secret to runFlyctl", () => {
+    const src = readFileSync(new URL("../deploy.ts", import.meta.url), "utf8");
+    expect(src).toMatch(/secrets: \[input\.flyDeployToken\]/);
   });
 });
 

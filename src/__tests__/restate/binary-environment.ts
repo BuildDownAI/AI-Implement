@@ -233,6 +233,7 @@ export async function startBinaryEnvironment(options: BinaryEnvironmentOptions):
     throw new Error("restate-server ingress not ready");
   };
 
+  let endpointPort = 0;
   const endpoint = http2.createServer(createEndpointHandler(identityKey ? { services: options.services, identityKeys: [identityKey] } : { services: options.services }));
   // Restate holds HTTP/2 sessions open; close() alone would wait on them forever.
   const sessions = new Set<http2.ServerHttp2Session>();
@@ -257,7 +258,7 @@ export async function startBinaryEnvironment(options: BinaryEnvironmentOptions):
       endpoint.once("error", reject);
       endpoint.listen(0, "127.0.0.1", resolve);
     });
-    const endpointPort = (endpoint.address() as net.AddressInfo).port;
+    endpointPort = (endpoint.address() as net.AddressInfo).port;
 
     for (let attempt = 1; ; attempt++) {
       await pickPorts();
@@ -301,7 +302,7 @@ export async function startBinaryEnvironment(options: BinaryEnvironmentOptions):
         await waitForIngress();
       },
     },
-    endpointPort: () => (endpoint.address() as net.AddressInfo).port,
+    endpointPort: () => endpointPort,
     identityKey: () => identityKey,
     childPid: () => (child as ChildProcess | null)?.pid,
     baseDir: () => root,

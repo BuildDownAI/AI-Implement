@@ -61,7 +61,7 @@ import { anonymousImageReadable, availableHeadDeployable, githubImagePublished, 
 import { clearDeployHold, getDeployStartedAt, isDeployHeld, setDeployHold } from "./deploy-hold.js";
 import { decideAvailabilityAction, getDeployPolicy, getLastActedCommit, setLastActedCommit } from "./deploy-policy.js";
 import { canSelfDeploy, createRestateDrainProbes, readKgSourceRepo, parseKgSourceRepo, runSelfDeployFlyctl } from "./deploy.js";
-import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, type SelfDeployClient } from "./restate/self-deploy.js";
+import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, isActiveSelfDeploy, type SelfDeployClient } from "./restate/self-deploy.js";
 import { getInFlightWork } from "./in-flight-work.js";
 import { remediateStuckJob } from "./stuck-watchdog.js";
 import { finalizeImplementation } from "./implementation-finalize.js";
@@ -627,25 +627,49 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
       const resolvedConfig = { ...config, selfDeployTarget: resolvedPollTarget };
       const availability = getAvailability();
       const head = availability?.headCommit ?? null;
-      const imageReady = await availableHeadDeployable({
-        availability,
-        target: resolvedPollTarget,
-        kgSourceRepo: config.kgSourceRepo,
-        imageApp: process.env.FLY_IMAGE_APP || undefined,
-        reads: {
-          published: (commit, context) => githubImagePublished(config.githubAppId, config.githubAppPrivateKey, resolvedPollTarget, commit, context),
-          readable: (image) => anonymousImageReadable(image),
-        },
-      });
+      const configured = canSelfDeploy(resolvedConfig);
+      const lastActedCommit = getLastActedCommit();
 
-      const action = decideAvailabilityAction({
-        configured: canSelfDeploy(resolvedConfig),
+      // One status read, made whenever this cycle has a new head. It answers two things the
+      // published path cannot: with `buildOnFly` on, SelfDeploy builds the image itself, so no
+      // published image is waited for; and a deploy already running must block the cycle before
+      // it records a commit. A build holds no hold yet, so without this the poll would start a
+      // newer commit, get `alreadyActive`, and record a commit that deploy will never apply.
+      // Reading it for a head already acted on is deliberate: `buildOnFly` then makes the
+      // publication check below unnecessary, and decideAvailabilityAction still refuses a second
+      // start for that head.
+      let imageReady: boolean | null = null;
+      let deployActive = false;
+      if (configured && availability?.available === true && head) {
+        try {
+          const status = await selfDeployClient.status();
+          if (isActiveSelfDeploy(status.deploy)) deployActive = true;
+          else if (status.options.buildOnFly && !config.kgSourceRepo) imageReady = true;
+        } catch (err) {
+          // Acting on a state it could not read is worse than waiting: the next cycle tries again.
+          console.warn(`[deploy] Self-deploy status read failed, trying again next cycle: ${err instanceof Error ? err.message : String(err)}`);
+          deployActive = true;
+        }
+      }
+
+      const action = deployActive ? "none" : decideAvailabilityAction({
+        configured,
         available: availability?.available ?? null,
         headCommit: head,
         held: isDeployHeld(),
         policy: getDeployPolicy(),
-        lastActedCommit: getLastActedCommit(),
-        imageReady,
+        lastActedCommit,
+        // With buildOnFly on the image counts as ready as it is, so the published image is not read.
+        imageReady: imageReady ?? await availableHeadDeployable({
+          availability,
+          target: resolvedPollTarget,
+          kgSourceRepo: config.kgSourceRepo,
+          imageApp: process.env.FLY_IMAGE_APP || undefined,
+          reads: {
+            published: (commit, context) => githubImagePublished(config.githubAppId, config.githubAppPrivateKey, resolvedPollTarget, commit, context),
+            readable: (image) => anonymousImageReadable(image),
+          },
+        }),
       });
 
       if (action !== "none" && head) {
@@ -662,7 +686,14 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
             const result = await selfDeployClient.start({ branch, requestedBy: "auto-deploy" });
             if ("reason" in result) {
               console.warn(`[deploy] Auto-deploy did not start: ${result.reason}`);
-            } else if (!result.alreadyActive && result.commit !== head) {
+            } else if (result.alreadyActive) {
+              // Another caller started a deploy between our status read and this call, so this
+              // cycle did not act on the observed head. Restore the previous value: leaving the
+              // head recorded would lose it, because the active deploy applies an older commit
+              // and the next cycle would see the newer head as already acted on.
+              setLastActedCommit(lastActedCommit);
+              console.log(`[deploy] Auto-deploy already active for ${result.commit.slice(0, 7)}; will retry ${head.slice(0, 7)} after it ends`);
+            } else if (result.commit !== head) {
               // The object resolves HEAD itself, one round trip after the cached read above. A push
               // landing in that window means the commit recorded as acted on is not the commit being
               // deployed, so correct it to what actually went out.
@@ -5674,6 +5705,8 @@ async function main(): Promise<void> {
       selfDeployTarget: config.selfDeployTarget,
       imageApp: process.env.FLY_IMAGE_APP || undefined,
       kgSourceRepo: config.kgSourceRepo,
+      flySessionsToken: config.flySessionsToken ?? undefined,
+      flySessionsApp: config.flySessionsApp ?? undefined,
     }),
     head: async (target, branch) => {
       const { token } = await mintSourceTokenOrJwt(config.githubAppId, config.githubAppPrivateKey, target.owner, { permissions: { contents: "read" }, repositories: [target.repo] });
