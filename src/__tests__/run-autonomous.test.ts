@@ -2598,10 +2598,11 @@ describe("runAutonomous", () => {
         return openedPr(9, { draft: inputs.draft });
       });
       const runner = new PipelineRunner()
+        .register("clone", { run: vi.fn(async (_ctx, inputs: Record<string, unknown>) => ({ workspaceDir: inputs.workspaceDir })) })
         .register("install", { run: vi.fn().mockResolvedValue({ installFailed: true, installError: "dependency conflict" }) })
         .register("feedback-loop", feedbackLoopStep)
         .register("push", { run: push });
-      const pipeline = { ...DEFAULT_PIPELINE, steps: DEFAULT_PIPELINE.steps.filter(s => ["install", "feedback-loop", "push"].includes(s.id)) };
+      const pipeline = { ...DEFAULT_PIPELINE, steps: DEFAULT_PIPELINE.steps.filter(s => ["clone", "install", "feedback-loop", "push"].includes(s.id)) };
       let loop: Record<string, unknown> | undefined;
       const capture: StepReporter = { report: async () => {} };
       // Capture the real loop result while retaining the production push skip predicate.
@@ -2609,6 +2610,7 @@ describe("runAutonomous", () => {
       runner.register("feedback-loop", { run: async (...args) => { loop = await original(args[0], args[1] as Parameters<typeof original>[1], args[2]); return loop; } });
       await runAutonomous({ workspaceDir, pipeline, runner, reporter: capture, llmExecutor: makeExecutor(), fetchImpl: fake.fetch, ghSpawn: noReviewThreads });
       expect(loop).toMatchObject({ approved: false, terminationReason: "verify_failed", iterations: 1 });
+      expect(existsSync(join(workspaceDir, "ai-output", "comments", "80-reviewer-feedback.md"))).toBe(true);
       expect(implement).toHaveBeenCalledTimes(1);
       expect(review).toHaveBeenCalledTimes(1);
       if (mode === "initial") {
