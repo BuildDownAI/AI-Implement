@@ -672,7 +672,7 @@ describe("SelfDeploy durable phase machine", () => {
     const fixture = deployFixture();
     fixture.state.work = false;
     fixture.deps.limits!.imageWaitMs = 1;
-    fixture.deps.limits!.imageWaitTimeoutMs = 50;
+    fixture.deps.limits!.imageWaitTries = 5;
     let local: Map<string, RestateEnvironment>;
     beforeAll(async () => { local = await startVariants([createSelfDeploy(fixture.deps)]); }, 60_000);
     afterAll(async () => stopAll(local));
@@ -699,7 +699,7 @@ describe("SelfDeploy durable phase machine", () => {
       expect(detail).toContain("failed to get manifest");
       expect(detail).toContain("not found");
       // Waits are counted apart from the three ordinary attempts.
-      expect(vi.mocked(fixture.deps.fly.updateMachine).mock.calls.length).toBeGreaterThan(3);
+      expect(vi.mocked(fixture.deps.fly.updateMachine).mock.calls.length).toBe(6);
       expect(fixture.state.held).toBe(false);
       expect(fixture.deps.flyctl).not.toHaveBeenCalled();
     });
