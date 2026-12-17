@@ -11,7 +11,11 @@
 ARG KG_SOURCE_REPO
 ARG KG_ARTIFACT_KIND=${KG_SOURCE_REPO:+customer}
 
-FROM node:24.15.0-slim@sha256:4e6b70dd6cbfc88c8157ba19aa3d9f9cce6ba4703576d55459e45efcbc9c5f5d AS builder
+# Source of the Node base image. The default reads Docker Hub; a build that must
+# not (for example on Fly) passes --build-arg BASE_REGISTRY=mirror.gcr.io.
+ARG BASE_REGISTRY=docker.io
+
+FROM ${BASE_REGISTRY}/library/node:24.15.0-slim@sha256:4e6b70dd6cbfc88c8157ba19aa3d9f9cce6ba4703576d55459e45efcbc9c5f5d AS builder
 
 WORKDIR /app
 
@@ -31,7 +35,7 @@ RUN npm run build
 # Prune to production deps in-place; native addon binaries stay (same glibc ABI).
 RUN npm prune --omit=dev
 
-FROM node:24.15.0-slim@sha256:4e6b70dd6cbfc88c8157ba19aa3d9f9cce6ba4703576d55459e45efcbc9c5f5d AS kg-runtime
+FROM ${BASE_REGISTRY}/library/node:24.15.0-slim@sha256:4e6b70dd6cbfc88c8157ba19aa3d9f9cce6ba4703576d55459e45efcbc9c5f5d AS kg-runtime
 
 FROM kg-runtime AS kg-artifact-base
 ARG KG_BASE_REPO=BuildDownAI/bd-knowledge-graph-base
@@ -169,13 +173,15 @@ RUN mkdir -p /data
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Commit/repo/branch this image was built from. Last in the stage — a changing ARG busts every layer below it.
+# Commit/repo/branch this image was built from, and the runner image it pairs with. Last in the stage — a changing ARG busts every layer below it.
 ARG SOURCE_COMMIT=unknown
 ARG SOURCE_REPO=unknown
 ARG SOURCE_BRANCH=unknown
+ARG RUNNER_IMAGE=
 ENV AI_IMPLEMENT_SOURCE_COMMIT=$SOURCE_COMMIT \
     AI_IMPLEMENT_SOURCE_REPO=$SOURCE_REPO \
-    AI_IMPLEMENT_SOURCE_BRANCH=$SOURCE_BRANCH
+    AI_IMPLEMENT_SOURCE_BRANCH=$SOURCE_BRANCH \
+    AI_IMPLEMENT_FLY_RUNNER_IMAGE=$RUNNER_IMAGE
 
 USER node
 
