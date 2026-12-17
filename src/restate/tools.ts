@@ -2468,7 +2468,7 @@ export const releaseDispatchReservationTool = tool(
 
 export const unparkIssueTool = tool(
   {
-    description: "Unpark an issue by its tracker identifier, resolved case-insensitively from its newest dispatch across all repositories. Omit phase to clear all phases. Returns { identifier, issueId, unparked }; a nonparked issue is unchanged.",
+    description: "Unpark an issue by its tracker identifier, resolved case-insensitively from its newest dispatch across all repositories, or, when no dispatch exists, from a currently parked issue whose identifier matches case-insensitively (a park that happened before the first dispatch). Omit phase to clear all phases. Returns { identifier, issueId, unparked }; a nonparked issue is unchanged.",
     input: z.object({
       identifier: z.string().min(1),
       phase: z.string().optional(),
@@ -2483,10 +2483,16 @@ export const unparkIssueTool = tool(
   async (ctx, input): Promise<ToolResponse> => {
     const { identifier, phase } = input.args;
     const result = await ctx.run("unpark-issue", () => {
-      const issueId = getLatestIssueIdForIdentifier(identifier);
+      // Read the parked rows once: they both resolve an identifier that has no dispatch
+      // row yet (a pre-first-dispatch park) and decide whether a matching phase is parked.
+      const parkedRows = listParked();
+      const wanted = identifier.toLowerCase();
+      const issueId = getLatestIssueIdForIdentifier(identifier)
+        ?? parkedRows.find(row => row.identifier !== null && row.identifier.toLowerCase() === wanted)?.issueId
+        ?? null;
       if (issueId === null) return null;
       // unpark also resets nonparked rows; call it only when a matching phase is parked.
-      const parked = listParked().some(row => row.issueId === issueId && (phase === undefined || row.phase === phase));
+      const parked = parkedRows.some(row => row.issueId === issueId && (phase === undefined || row.phase === phase));
       return { identifier, issueId, unparked: parked ? unpark(issueId, phase) : false };
     }, { maxRetryAttempts: 1 });
     if (result === null) {
