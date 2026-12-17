@@ -56,6 +56,7 @@ export async function replaceEndpoint(env: RestateEnvironment, services: Restate
     replacement.once("error", reject);
     replacement.listen(address.port, address.address, resolve);
   });
+  env.startedRestateHttpServer = replacement;
   return replacement;
 }
 

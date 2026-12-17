@@ -1,7 +1,7 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { promisify } from "node:util";
 import crypto from "node:crypto";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -106,10 +106,10 @@ export function createRestateDrainProbes(excludeInvocationId?: string): RestateD
 * spawn rather than execFile (the shape local-docker uses) because a --no-cache build
 * far exceeds execFile's 1 MB buffer, which kills the child with ENOBUFS mid-build.
 */
-function runFlyctl(
+export function runFlyctl(
   binary: string,
   args: string[],
-  opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal },
+  opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; signal?: AbortSignal; secrets?: string[] },
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"], signal: opts.signal });
@@ -128,7 +128,11 @@ function runFlyctl(
     child.stderr.on("data", capture);
     
     const fail = (message: string) => {
-      if (chunks.length) console.error(`[deploy] flyctl output (tail):\n${chunks.join("")}`);
+      if (chunks.length) {
+        let tail = chunks.join("");
+        for (const secret of opts.secrets ?? []) if (secret) tail = tail.split(secret).join("[redacted]");
+        console.error(`[deploy] flyctl output (tail):\n${tail}`);
+      }
       reject(new Error(message));
     };
     
@@ -177,6 +181,28 @@ export function deployArgs(input: DeployArgsInput): string[] {
   return args;
 }
 
+export interface ImageBuildArgsInput {
+  /** The Fly app that receives the image. */
+  app: string;
+  dockerfile: "Dockerfile" | "Dockerfile.session";
+  /** The image label, without the registry or app. */
+  tag: string;
+  sourceCommit: string;
+  sourceRepo: string;
+  sourceBranch: string;
+  baseRegistry: string;
+  /** Passed to `Dockerfile` only; an empty value means no runner image. */
+  runnerImage?: string;
+}
+
+/** Arguments for a build that pushes an image and neither releases nor applies fly.toml. Carries no KG field. */
+export function imageBuildArgs(input: ImageBuildArgsInput): string[] {
+  const args = deployArgs({ app: input.app, kgToken: null, kgSourceRepo: null, sourceCommit: input.sourceCommit, sourceRepo: input.sourceRepo, sourceBranch: input.sourceBranch });
+  args.push("--build-only", "--push", "--dockerfile", input.dockerfile, "--image-label", input.tag, "--build-arg", `BASE_REGISTRY=${input.baseRegistry}`);
+  if (input.dockerfile === "Dockerfile") args.push("--build-arg", `RUNNER_IMAGE=${input.runnerImage ?? ""}`);
+  return args;
+}
+
 /** flyctl's release assets use `x86_64` where Node reports `x64`. */
 export function flyctlArch(nodeArch: string = process.arch): "x86_64" | "arm64" {
   if (nodeArch === "x64") return "x86_64";
@@ -214,12 +240,12 @@ export async function resolveFlyctl(dir: string, fetchImpl: typeof fetch = fetch
   return binary;
 }
 
-/** Scratch space for one deploy. Ephemeral by design — /data belongs to the database. */
+/**
+ * Scratch space for one deploy, a directory of its own: a cancelled build can still run when the next
+ * one starts. The caller removes it. Ephemeral by design — /data belongs to the database.
+ */
 export async function deployScratch(): Promise<string> {
-  const dir = join(tmpdir(), "ai-implement-deploy");
-  await rm(dir, { recursive: true, force: true }); // leftovers from an interrupted run
-  await mkdir(dir, { recursive: true });
-  return dir;
+  return mkdtemp(join(tmpdir(), "ai-implement-deploy-"));
 }
 
 /**
@@ -294,15 +320,20 @@ export async function runSelfDeployFlyctl(input: FlyctlRunInput): Promise<void> 
     throw err;
   }
   const scratch = await deployScratch();
-  const flyctl = await resolveFlyctl(scratch);
-  const context = await extractSource(tarball, scratch);
-  console.log(`[deploy] running flyctl for ${owner}/${repo}@${commit.slice(0, 7)}`);
-  await runFlyctl(flyctl, input.args, {
-    cwd: context,
-    // A deliberate allowlist, not process.env: the orchestrator's environment
-    // holds every credential it has, and none of them belong in a build.
-    env: { PATH: process.env.PATH ?? "", HOME: scratch, FLY_API_TOKEN: input.flyDeployToken },
-    timeoutMs: FLYCTL_TIMEOUT_MS,
-    signal: input.signal,
-  });
+  try {
+    const flyctl = await resolveFlyctl(scratch);
+    const context = await extractSource(tarball, scratch);
+    console.log(`[deploy] running flyctl for ${owner}/${repo}@${commit.slice(0, 7)}`);
+    await runFlyctl(flyctl, input.args, {
+      cwd: context,
+      // A deliberate allowlist, not process.env: the orchestrator's environment
+      // holds every credential it has, and none of them belong in a build.
+      env: { PATH: process.env.PATH ?? "", HOME: scratch, FLY_API_TOKEN: input.flyDeployToken },
+      timeoutMs: FLYCTL_TIMEOUT_MS,
+      signal: input.signal,
+      secrets: [input.flyDeployToken],
+    });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }

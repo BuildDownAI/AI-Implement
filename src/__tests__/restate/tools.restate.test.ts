@@ -208,7 +208,7 @@ const selfDeployStub = restate.object({
     },
     status: restate.handlers.object.shared(async (_ctx: restate.ObjectSharedContext): Promise<SelfDeployStatus> => {
       if (selfDeployStatusThrows) throw new restate.TerminalError("unavailable");
-      return { deploy: selfDeployRecord, options: { applyFlyToml: false } };
+      return { deploy: selfDeployRecord, options: { applyFlyToml: false, buildOnFly: false } };
     }),
   },
 });

@@ -4446,7 +4446,7 @@ function fakeSelfDeploy(over: Partial<SelfDeployClient> = {}): SelfDeployClient 
     releaseUnownedHold: vi.fn(async () => ({ released: true })),
     start: vi.fn(async () => ({ deployId: "d1", commit: "abc1234", image: "registry.fly.io/app:testing-abc1234", alreadyActive: false })),
     cancel: vi.fn(async () => ({ cancelled: true })),
-    status: vi.fn(async () => ({ deploy: null, options: { applyFlyToml: false } })),
+    status: vi.fn(async () => ({ deploy: null, options: { applyFlyToml: false, buildOnFly: false } })),
     setOptions: vi.fn(async (options) => ({ ok: true as const, options })),
     ...over,
   };
@@ -5508,7 +5508,7 @@ describe("GET /api/deployment-status", () => {
 
   it("includes SelfDeploy's status, and null when it is not configured", async () => {
     const token = await login("secret");
-    const status = { deploy: null, options: { applyFlyToml: true } };
+    const status = { deploy: null, options: { applyFlyToml: true, buildOnFly: true } };
     const res = await statusRequest(token, { selfDeploy: fakeSelfDeploy({ status: vi.fn(async () => status) }) });
     expect(res.body.selfDeploy).toEqual(status);
     expect((await statusRequest(token, {})).body.selfDeploy).toBeNull();

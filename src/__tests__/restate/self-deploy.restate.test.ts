@@ -5,9 +5,9 @@ import { callToolAsSystem } from "../../restate/tools-client.js";
 import { decideAvailabilityAction } from "../../deploy-policy.js";
 import * as restate from "@restatedev/restate-sdk";
 import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, type SelfDeployConfig, type SelfDeployRecord, type SelfDeployStartResult, type SelfDeployStatus, type SelfDeploySetOptionsResult } from "../../restate/self-deploy.js";
-import { callObject, callService, killInvocation, gate, eventually, queryInvocations, replaceEndpoint, setObjectState, startRetryEnabled, startVariants, stopAll, VARIANTS, type RestateEnvironment } from "./harness.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, type SelfDeployConfig, type SelfDeployRecord, type SelfDeployStartResult, type SelfDeployStatus, type SelfDeploySetOptionsResult, type SelfDeployOptions } from "../../restate/self-deploy.js";
+import { callObject, callService, killInvocation, gate, eventually, journalEntries, journalText, queryInvocations, replaceEndpoint, setObjectState, startRetryEnabled, startVariants, stopAll, VARIANTS, type RestateEnvironment } from "./harness.js";
 import * as githubAuth from "../../github-app-auth.js";
 import { anonymousImageReadable, githubImagePublished } from "../../deploy-availability.js";
 import { fakeFetch, type Routes } from "../helpers/fake-fetch.js";
@@ -26,6 +26,7 @@ describe("SelfDeploy durable phase machine", () => {
   const start = (env: RestateEnvironment) => call<SelfDeployStartResult>(env, "start", { branch: "testing", requestedBy: "owner" });
   const read = async (env: RestateEnvironment) => (await call<SelfDeployStatus>(env, "status")).deploy;
   const setOptions = (env: RestateEnvironment, applyFlyToml: boolean) => call<SelfDeploySetOptionsResult>(env, "setOptions", { applyFlyToml });
+  const patchOptions = (env: RestateEnvironment, patch: Partial<SelfDeployOptions>) => call<SelfDeploySetOptionsResult>(env, "setOptions", patch);
   const terminal = async (env: RestateEnvironment, fixture: ReturnType<typeof deployFixture>, expected: string, reason: SelfDeployRecord["reason"] = null) => {
     const record = await phase(env, expected);
     await eventually(async () => fixture.state.outcomes, outcomes => outcomes.some(r => r.deployId === record!.deployId), { label: "terminal callback" });
@@ -672,16 +673,174 @@ describe("SelfDeploy durable phase machine", () => {
   });
   it.each(VARIANTS)("setOptions defaults off, persists across a restart and is refused when the control plane owns the machine (%s)", async label => {
     f = deployFixture(); const env = envs.get(label)!;
-    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: false });
+    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: false, buildOnFly: false });
     f.config.imageApp = "owned-images";
     expect(await setOptions(env, true)).toEqual({ ok: false, reason: "apply-fly-toml-refused" });
-    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: false });
-    expect(await setOptions(env, false)).toEqual({ ok: true, options: { applyFlyToml: false } });
+    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: false, buildOnFly: false });
+    expect(await setOptions(env, false)).toEqual({ ok: true, options: { applyFlyToml: false, buildOnFly: false } });
     delete f.config.imageApp;
-    expect(await setOptions(env, true)).toEqual({ ok: true, options: { applyFlyToml: true } });
+    expect(await setOptions(env, true)).toEqual({ ok: true, options: { applyFlyToml: true, buildOnFly: false } });
     await replaceEndpoint(env, [object()]);
-    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: true });
+    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: true, buildOnFly: false });
     await setOptions(env, false);
+  });
+  it.each(VARIANTS)("a one-field setOptions patch keeps the other option, also with the control plane's image app (%s)", async label => {
+    f = deployFixture(); const env = envs.get(label)!;
+    expect(await patchOptions(env, { buildOnFly: true })).toEqual({ ok: true, options: { applyFlyToml: false, buildOnFly: true } });
+    await replaceEndpoint(env, [object()]);
+    expect((await call<SelfDeployStatus>(env, "status")).options).toEqual({ applyFlyToml: false, buildOnFly: true });
+    expect(await patchOptions(env, { applyFlyToml: true })).toEqual({ ok: true, options: { applyFlyToml: true, buildOnFly: true } });
+    expect(await patchOptions(env, { applyFlyToml: false })).toEqual({ ok: true, options: { applyFlyToml: false, buildOnFly: true } });
+    f.config.imageApp = "owned-images";
+    expect(await patchOptions(env, { applyFlyToml: true })).toEqual({ ok: false, reason: "apply-fly-toml-refused" });
+    expect(await patchOptions(env, { buildOnFly: true })).toEqual({ ok: true, options: { applyFlyToml: false, buildOnFly: true } });
+    expect(await patchOptions(env, { buildOnFly: false })).toEqual({ ok: true, options: { applyFlyToml: false, buildOnFly: false } });
+  });
+  describe("build on Fly", () => {
+    const OWN = "registry.fly.io/test-app:testing-abcdef0";
+    const RUNNER = "registry.fly.io/sessions-app:runner-testing-abcdef0";
+    const prepare = async (env: RestateEnvironment, opts: { sessions?: boolean; imageApp?: boolean } = {}) => {
+      f = deployFixture(); f.state.work = false; f.state.status = null; f.state.readable = false;
+      if (opts.sessions !== false) { f.config.flySessionsApp = "sessions-app"; f.config.flySessionsToken = "secret-sessions"; }
+      if (opts.imageApp) f.config.imageApp = "owned-images";
+      await patchOptions(env, { buildOnFly: true });
+    };
+    // The option is durable per object key, so every scenario restores the default-off path for the tests after it.
+    afterEach(async () => { for (const env of envs.values()) await patchOptions(env, { buildOnFly: false }); });
+    const buildJournals = async (env: RestateEnvironment) => {
+      const rows = await queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'SelfDeploy' AND target_handler_name = 'buildImages' AND status = 'completed'");
+      expect(rows.length).toBeGreaterThan(0);
+      return (await Promise.all(rows.map(async row => journalText(await journalEntries(env.adminAPIBaseUrl(), String(row.id)))))).join("\n");
+    };
+    const builds = () => vi.mocked(f.deps.flyctl).mock.calls.map(([, args, token]) => ({ args, token, dockerfile: args[args.indexOf("--dockerfile") + 1], registry: args.find(a => a.startsWith("BASE_REGISTRY="))!.split("=")[1], runnerImage: args.find(a => a.startsWith("RUNNER_IMAGE=")) }));
+    it.each(VARIANTS.flatMap(([variant]) => [false, true].map(imageApp => [variant, imageApp] as const)))("builds the runner, then the orchestrator, before any hold, then updates the machine (%s, imageApp %s)", async (label, imageApp) => {
+      const env = envs.get(label)!; await prepare(env, { imageApp });
+      const heldDuring: boolean[] = [];
+      f.deps.flyctl = vi.fn(async () => { heldDuring.push(f.state.held); });
+      const started = await start(env);
+      expect(started).toMatchObject({ alreadyActive: false, image: OWN });
+      await terminal(env, f, "succeeded");
+      expect(builds().map(b => [b.dockerfile, b.token, b.registry, b.runnerImage])).toEqual([
+        ["Dockerfile.session", "secret-sessions", "docker.io", undefined],
+        ["Dockerfile", "secret-fly", "docker.io", `RUNNER_IMAGE=${RUNNER}`],
+      ]);
+      expect(heldDuring).toEqual([false, false]);
+      expect(f.deps.imagePublished).not.toHaveBeenCalled(); expect(f.deps.imageReadable).not.toHaveBeenCalled();
+      expect(vi.mocked(f.deps.setHold).mock.calls.filter(([held]) => held)).toHaveLength(1);
+      expect(f.deps.fly.updateMachine).toHaveBeenCalledTimes(1);
+      expect(f.deps.fly.updateMachine).toHaveBeenCalledWith("secret-fly", "test-app", "m1", expect.objectContaining({ image: OWN }));
+      expect((await read(env))).not.toHaveProperty("building");
+    });
+    it.each(VARIANTS)("records building without a hold while the build runs (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      const g = gate("build runs"); f.deps.flyctl = vi.fn(async () => { await g.wait(); });
+      try {
+        await start(env); await g.reached();
+        expect(await read(env)).toMatchObject({ phase: "draining", building: true });
+        expect(f.state.held).toBe(false);
+      } finally { g.release(); }
+      await terminal(env, f, "succeeded");
+    });
+    it.each(VARIANTS)("tries mirror.gcr.io after a failed docker.io build and the orchestrator starts at the source that worked (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      f.deps.flyctl = vi.fn(async (_r, args) => { if (args.includes("Dockerfile.session") && args.includes("BASE_REGISTRY=docker.io")) throw new Error("flyctl exited 1"); });
+      await start(env); await terminal(env, f, "succeeded");
+      expect(builds().map(b => [b.dockerfile, b.registry, b.runnerImage])).toEqual([
+        ["Dockerfile.session", "docker.io", undefined], ["Dockerfile.session", "mirror.gcr.io", undefined], ["Dockerfile", "mirror.gcr.io", `RUNNER_IMAGE=${RUNNER}`],
+      ]);
+    });
+    it.each(VARIANTS)("continues with an empty RUNNER_IMAGE when the runner build fails (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      f.deps.flyctl = vi.fn(async (_r, args, token) => { if (args.includes("Dockerfile.session")) throw new Error(`flyctl exited 1 token=${token} secret-fly secret-sessions`); });
+      await start(env); await terminal(env, f, "succeeded");
+      expect(builds().filter(b => b.dockerfile === "Dockerfile").map(b => [b.registry, b.runnerImage])).toEqual([["docker.io", "RUNNER_IMAGE="]]);
+      const journal = await buildJournals(env);
+      expect(journal).toContain("build runner from mirror.gcr.io");
+      for (const secret of ["secret-fly", "secret-sessions"]) expect(journal).not.toContain(secret);
+    });
+    it.each(VARIANTS)("builds no runner image without a sessions app or token (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env, { sessions: false });
+      await start(env); await terminal(env, f, "succeeded");
+      expect(builds().map(b => [b.dockerfile, b.runnerImage])).toEqual([["Dockerfile", "RUNNER_IMAGE="]]);
+      f.config.flySessionsApp = "sessions-app";
+      f.deps.flyctl = vi.fn(async () => {});
+      await start(env); await terminal(env, f, "succeeded");
+      expect(builds().map(b => b.dockerfile)).toEqual(["Dockerfile"]);
+    });
+    it.each(VARIANTS)("ends failed with apply-failed, no hold and no machine change when the orchestrator build fails, without any token in the detail or logs (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      const logs: string[] = [];
+      const spies = (["log", "info", "warn", "error"] as const).map(m => vi.spyOn(console, m).mockImplementation((...a) => { logs.push(a.join(" ")); }));
+      f.deps.flyctl = vi.fn(async (_r, args, token) => { if (args.includes("Dockerfile")) throw new Error(`flyctl exited 1 token=${token} secret-fly secret-sessions`); });
+      try {
+        await start(env);
+        const record = await terminal(env, f, "failed", "apply-failed");
+        expect(record).not.toHaveProperty("building");
+      } finally { spies.forEach(spy => spy.mockRestore()); }
+      expect(f.state.held).toBe(false);
+      expect(vi.mocked(f.deps.setHold).mock.calls.filter(([held]) => held)).toHaveLength(0);
+      expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
+      const detail = vi.mocked(f.deps.onOutcome).mock.calls.at(-1)![1]!;
+      expect(detail).toContain("build orchestrator from mirror.gcr.io");
+      const journal = await buildJournals(env);
+      expect(journal).toContain("build orchestrator from mirror.gcr.io");
+      for (const secret of ["secret-fly", "secret-sessions"]) expect(journal).not.toContain(secret);
+      for (const text of [detail, ...logs, JSON.stringify(await read(env))]) for (const secret of ["secret-fly", "secret-sessions"]) expect(text).not.toContain(secret);
+    });
+    it.each(VARIANTS)("answers status and alreadyActive during a build, cancels without building, and ignores a late result (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      const g = gate("build runs"); f.deps.flyctl = vi.fn(async () => { await g.wait(); });
+      let started: SelfDeployStartResult;
+      const lateResults = () => queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'SelfDeploy' AND target_handler_name = 'imagesBuilt' AND status = 'completed'");
+      const before = (await lateResults()).length;
+      try {
+        started = await start(env); await g.reached();
+        expect((await read(env))?.building).toBe(true);
+        expect(await start(env)).toMatchObject({ deployId: (started as { deployId: string }).deployId, alreadyActive: true });
+        expect(await call(env, "cancel", { requestedBy: "owner" })).toEqual({ cancelled: true });
+        const cancelled = await read(env);
+        expect(cancelled).toMatchObject({ phase: "cancelled" }); expect(cancelled).not.toHaveProperty("building");
+      } finally { g.release(); }
+      await eventually(async () => vi.mocked(f.deps.flyctl).mock.calls.length, n => n >= 2, { label: "released builds finish" });
+      // Only this build's result raises the completed count past the one taken before it started.
+      await eventually(lateResults, rows => rows.length > before, { label: "late result delivered" });
+      expect(await read(env)).toMatchObject({ phase: "cancelled" });
+      expect(vi.mocked(f.deps.setHold).mock.calls.filter(([held]) => held)).toHaveLength(0);
+      expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
+      expect(f.state.outcomes).toHaveLength(1);
+    });
+    it.each(VARIANTS)("a cancelled build cannot change a replacement deploy, and the replacement's drain waits for it (%s)", async label => {
+      const env = envs.get(label)!; await prepare(env);
+      const uri = `http://127.0.0.1:${env.endpointPort()}`;
+      f.deps.drainProbes = vi.fn(own => ({
+        oldDeploymentInvocations: () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri, own),
+        unresolvedLaunches: async () => 0, unresolvedTerminations: async () => 0, activeOwners: async () => 0,
+      }));
+      const g = gate("old build runs"); f.deps.flyctl = vi.fn(async () => { await g.wait(); });
+      let replacementId: string;
+      try {
+        const first = await start(env) as { deployId: string };
+        await g.reached();
+        expect(await call(env, "cancel", { requestedBy: "owner" })).toEqual({ cancelled: true });
+        // The replacement takes the plain path: published image, hold, then a drain that must see the old build still running.
+        await patchOptions(env, { buildOnFly: false });
+        f.state.status = "success"; f.state.readable = true;
+        const second = await start(env) as { deployId: string; alreadyActive: boolean };
+        expect(second.alreadyActive).toBe(false); expect(second.deployId).not.toBe(first.deployId);
+        replacementId = second.deployId;
+        await eventually(async () => vi.mocked(f.deps.drainProbes).mock.calls.length, n => n >= 2, { label: "replacement drain polled" });
+        expect(await read(env)).toMatchObject({ deployId: replacementId, phase: "draining" });
+        expect(f.state.held).toBe(true);
+        expect(f.deps.fly.updateMachine).not.toHaveBeenCalled();
+      } finally { g.release(); }
+      const lateResults = () => queryInvocations(env.adminAPIBaseUrl(), "target_service_name = 'SelfDeploy' AND target_handler_name = 'imagesBuilt' AND status = 'completed'");
+      await eventually(lateResults, rows => rows.length > 0, { label: "late result delivered" });
+      // Once the old build is gone the drain can finish, and the replacement is the only deploy that ever applied.
+      const record = await terminal(env, f, "succeeded");
+      expect(record).toMatchObject({ deployId: replacementId });
+      expect(vi.mocked(f.deps.setHold).mock.calls.filter(([held]) => held)).toHaveLength(1);
+      expect(f.deps.fly.updateMachine).toHaveBeenCalledTimes(1);
+    });
   });
   it.each(VARIANTS)("already-target machines need no update (%s)", async label => {
     f = deployFixture(); const env = envs.get(label)!; f.state.work = false;
@@ -729,7 +888,7 @@ describe("SelfDeploy durable phase machine", () => {
         for (const handler of ["checkDrain", "apply", "verify"] as const) {
           if ((handler === "checkDrain" && current === "draining") || (handler === "apply" && current === "applying") || (handler === "verify" && current === "verifying")) continue;
           await callService(env.baseUrl(), "PhaseDriver", "invoke", { key, handler });
-          expect(await callObject(env.baseUrl(), "SelfDeploy", key, "status", {})).toEqual({ deploy: record, options: { applyFlyToml: false } });
+          expect(await callObject(env.baseUrl(), "SelfDeploy", key, "status", {})).toEqual({ deploy: record, options: { applyFlyToml: false, buildOnFly: false } });
         }
         if (current !== "draining") expect(await callObject(env.baseUrl(), "SelfDeploy", key, "cancel", { requestedBy: "owner" })).toEqual({ cancelled: false, reason: current === "applying" || current === "verifying" ? "too-late" : "no-active-deploy" });
       }
