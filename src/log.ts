@@ -23,6 +23,9 @@ export type JobStatus =
   | "timed_out"
   | "dispatch-failed";
 
+/** The statuses a job row ends in: its run is over, whatever the outcome. */
+export const FINISHED_JOB_STATUSES: ReadonlySet<JobStatus> = new Set<JobStatus>(["completed", "review_failed", "failed", "timed_out", "dispatch-failed"]);
+
 export interface Job {
   id: number;
   issueId: string;
@@ -612,7 +615,7 @@ export function updateJobStatus(
     skipAdmissionRelease?: boolean;
   },
 ): void {
-  const isTerminal = status === "completed" || status === "review_failed" || status === "failed" || status === "timed_out" || status === "dispatch-failed";
+  const isTerminal = FINISHED_JOB_STATUSES.has(status);
   // AII-277: a comment-triggered (gap-fill) run reaching a terminal state must
   // terminalize its queue row, or hasPendingConflictResolution stays true
   // forever and conflict-recovery attempt 2 is unreachable (observed livelock).

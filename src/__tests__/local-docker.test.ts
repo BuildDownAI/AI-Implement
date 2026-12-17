@@ -28,6 +28,7 @@ const baseInput: LocalRunnerInput = {
   githubToken: "ghs_test_token",
   sessionToken: "session-token",
   machineNonce: "nonce-123",
+  dispatchId: "d1",
   anthropicApiKey: "sk-ant-test",
   orchestratorUrl: "http://host.docker.internal:8080",
 };
@@ -247,7 +248,7 @@ describe("buildDockerRunArgs default name", () => {
 });
 
 describe("serve mode (AII-2048)", () => {
-  const serve = { identityKey: "publickeyv1_abc", runnerId: "dispatch-42" };
+  const serve = { identityKey: "publickeyv1_abc" };
 
   it("adds the three authoritative env vars after extraEnv", () => {
     const env = buildLocalRunnerEnv({
@@ -260,7 +261,7 @@ describe("serve mode (AII-2048)", () => {
       },
     });
     expect(env.AI_IMPLEMENT_RUNNER_SERVE).toBe("1");
-    expect(env.AI_IMPLEMENT_RUNNER_ID).toBe("dispatch-42");
+    expect(env.AI_IMPLEMENT_RUNNER_ID).toBe(baseInput.dispatchId);
     expect(env.RESTATE_IDENTITY_KEY).toBe("publickeyv1_abc");
   });
 
@@ -321,7 +322,7 @@ describe("serve mode (AII-2048)", () => {
     const env = buildLocalRunnerEnv(input);
     // The three serve variables, and the protected model-auth values, all reach the env.
     expect(env.AI_IMPLEMENT_RUNNER_SERVE).toBe("1");
-    expect(env.AI_IMPLEMENT_RUNNER_ID).toBe("dispatch-42");
+    expect(env.AI_IMPLEMENT_RUNNER_ID).toBe(baseInput.dispatchId);
     expect(env.RESTATE_IDENTITY_KEY).toBe("publickeyv1_abc");
     const { secretEnv } = splitLocalRunnerEnv(env, { protectedModelAuth: true });
     expect(secretEnv.AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID).toBe("d1");

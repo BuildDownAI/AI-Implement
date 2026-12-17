@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { safeDestroyMachine, sweepOrphanedMachines, getLastSweepAt, reconcileRestateMachine, reconcileRestateLocalContainers, canReapFinishedRestateJob } from "../reaper.js";
-import type { ReaperConfig, ReaperHelpers } from "../reaper.js";
-import { makeJob, makeMapping, makeProvider, makeRegistry } from "./helpers/builders.js";
+import { safeDestroyMachine, destroyForReaperDecision, recordReaperDecision, reconcileRestateLocalContainers, canReapFinishedRestateJob, decideReaperAction, getLastSweepAt, markSweepEnded, ORPHAN_MIN_AGE_SECONDS } from "../reaper.js";
+import type { ReaperConfig, ReaperFacts, ReaperMachine } from "../reaper.js";
+import type { DispatchAdmissionRecord } from "../dispatch-admission.js";
+import { makeJob } from "./helpers/builders.js";
 
 vi.mock("../fly-machines.js", () => ({
   listMachines: vi.fn(),
+  getMachine: vi.fn(),
   destroyMachine: vi.fn(),
 }));
 
@@ -13,7 +15,8 @@ vi.mock("../local-docker.js", async (importOriginal) => ({
   selectSweepableContainers: (await importOriginal<typeof import("../local-docker.js")>()).selectSweepableContainers,
 }));
 
-vi.mock("../log.js", () => ({
+vi.mock("../log.js", async (importOriginal) => ({
+  FINISHED_JOB_STATUSES: (await importOriginal<typeof import("../log.js")>()).FINISHED_JOB_STATUSES,
   getJobByMachineId: vi.fn(),
   updateJobStatus: vi.fn(),
   invalidateNonce: vi.fn(),
@@ -27,17 +30,15 @@ vi.mock("../notify.js", () => ({
   notifyReaperBurst: vi.fn(() => Promise.resolve()),
 }));
 
-// Default: no admission row for any dispatchId, so every existing test (none of which
-// cares about the Restate-owner fence) keeps exercising the pre-AII-791 code paths.
-// Restate-owner tests below override this per-case with mockReturnValueOnce.
+// Default: no admission row for any dispatch id, so no job is Restate-owned and no tag holds its machine.
+// Tests that need a reservation set one per case.
 vi.mock("../dispatch-admission.js", () => ({
   read: vi.fn(() => null),
 }));
 
-import { listMachines, destroyMachine } from "../fly-machines.js";
+import { listMachines, getMachine, destroyMachine } from "../fly-machines.js";
 import { getJobByMachineId, updateJobStatus, invalidateNonce } from "../log.js";
 import { recordReaperAction } from "../dedup.js";
-import { notifyReaperBurst } from "../notify.js";
 import { read as readAdmission } from "../dispatch-admission.js";
 
 const TOKEN = "fly-test-token";
@@ -48,40 +49,47 @@ function makeConfig(reaperDryRun: boolean, overrides?: Partial<ReaperConfig>): R
     flySessionsToken: TOKEN,
     flySessionsApp: APP,
     flyOrchestratorApp: "my-orchestrator",
-    registry: makeRegistry(),
-    getMappings: () => ({}),
     reaperDryRun,
     ...overrides,
   };
 }
 
-function makeHelpers(): ReaperHelpers {
+/** A reservation as `ImplementationRun`'s `reserve` step writes it (`acquireDispatch`), released at `releasedAt`. */
+function restateAdmission(dispatchId: string, overrides: Partial<DispatchAdmissionRecord> = {}): DispatchAdmissionRecord {
   return {
-    resetTicket: vi.fn(() => Promise.resolve()),
-    postSessionLogs: vi.fn(() => Promise.resolve()),
-    findPrForIssue: vi.fn(() => Promise.resolve(null)),
-  };
-}
-
-function makeMachine(id: string, overrides: Record<string, unknown> = {}) {
-  return {
-    id,
-    name: `session-${id}`,
-    state: "started",
-    region: "iad",
-    created_at: new Date(Date.now() - 60_000).toISOString(),
-    updated_at: new Date().toISOString(),
-    config: {
-      image: "ghcr.io/test/runner:latest",
-      env: {},
-      guest: { cpu_kind: "shared", cpus: 1, memory_mb: 1024 },
-      auto_destroy: false,
-      restart: { policy: "no" },
-      metadata: { orchestrator_app: "my-orchestrator" },
-    },
+    dispatchId,
+    mappingKey: "ENG",
+    scope: { kind: "issue", issueScope: "ENG", issueId: "issue-1" },
+    kind: "implementation",
+    backend: "fly-machines",
+    lifecycleOwner: { kind: "restate", attemptId: dispatchId },
+    generation: 7,
+    createdAt: Date.now() - 3600_000,
+    releasedAt: null,
+    releaseReason: null,
+    executionId: null,
     ...overrides,
   };
 }
+
+/** A released reservation, as the workflow's `release` step leaves it once the run is finished. */
+function releasedAdmission(dispatchId: string, overrides: Partial<DispatchAdmissionRecord> = {}): DispatchAdmissionRecord {
+  return restateAdmission(dispatchId, { releasedAt: Date.now() - 600_000, releaseReason: "finalized", ...overrides });
+}
+
+/** A finished `ImplementationRun` job row on Fly, its admission released (`releasedAdmission`). */
+const finishedRestateJob = makeJob({
+  dispatchedAt: Date.now() - 3600_000,
+  dispatchId: "disp-done",
+  admissionGeneration: 7,
+  status: "completed",
+  conclusion: "success",
+  completedAt: Date.now() - 1800_000,
+  executionMode: "fly-machines",
+  machineId: "m-terminal",
+  runnerMode: "default",
+  sessionImage: "ghcr.io/builddownai/ai-implement-runner:latest",
+});
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -128,19 +136,26 @@ describe("safeDestroyMachine", () => {
     const config = makeConfig(false);
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
 
-    await safeDestroyMachine(config, "m-ctx", "max-age-exceeded", {
+    await safeDestroyMachine(config, "m-ctx", "stale-terminal-job", {
       tenantId: "my-team",
       issueIdentifier: "ENG-42",
       ageSeconds: 14400,
     });
 
     expect(consoleSpy).toHaveBeenCalledWith(
-      "[reaper] rule=max-age-exceeded machine=m-ctx tenant=my-team issue=ENG-42 age_s=14400 dry_run=false",
+      "[reaper] rule=stale-terminal-job machine=m-ctx tenant=my-team issue=ENG-42 age_s=14400 dry_run=false",
     );
   });
 
+  it("does not count a failed destroy as gone because the machine's id contains 404", async () => {
+    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("Failed to destroy machine 3d84041c5e6a28 (500): internal error"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(safeDestroyMachine(makeConfig(false), "3d84041c5e6a28", "orphan")).resolves.toBe(false);
+  });
+
   it("swallows 404 errors in live mode and reports the machine confirmed gone", async () => {
-    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("404 not found"));
+    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("Failed to destroy machine gone-machine (404): not found"));
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const config = makeConfig(false);
 
@@ -172,906 +187,126 @@ describe("safeDestroyMachine", () => {
   });
 });
 
-// ---------- sweepOrphanedMachines — orphan rule ----------
+// ---------- markSweepEnded ----------
 
-describe("sweepOrphanedMachines — orphan rule", () => {
-  it("destroys orphaned machine in live mode", async () => {
-    const machine = makeMachine("m-orphan");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).toHaveBeenCalledOnce();
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-orphan");
-  });
-
-  it("does not destroy orphaned machine in dry-run mode", async () => {
-    const machine = makeMachine("m-orphan");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-
-    await sweepOrphanedMachines(makeConfig(true), makeHelpers());
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-  });
-
-  it("records reaper action for orphaned machine", async () => {
-    const machine = makeMachine("m-orphan");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(recordReaperAction).toHaveBeenCalledOnce();
-    expect(recordReaperAction).toHaveBeenCalledWith(
-      expect.objectContaining({ ruleMatched: "orphan", machineId: "m-orphan", dryRun: false }),
-    );
-  });
-
-  it("logs structured [reaper] line for orphaned machine in dry-run mode", async () => {
-    const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const machine = makeMachine("m-orphan");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-
-    await sweepOrphanedMachines(makeConfig(true), makeHelpers());
-
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/\[reaper\] rule=orphan machine=m-orphan tenant=- issue=- age_s=\d+ dry_run=true/),
-    );
+describe("markSweepEnded", () => {
+  it("records the time it is given, not the clock's", () => {
+    markSweepEnded(1_700_000_000_000);
+    expect(getLastSweepAt()).toBe(1_700_000_000_000);
   });
 });
 
-// ---------- sweepOrphanedMachines — stale terminal job ----------
+// ---------- recordReaperDecision ----------
 
-describe("sweepOrphanedMachines — stale terminal job rule", () => {
-  const terminalJob = makeJob({
-    id: 1,
-    issueId: "issue-1",
-    issueIdentifier: "ENG-1",
-    issueTitle: "Test",
-    teamKey: "ENG",
-    repo: "org/repo",
-    dispatchedAt: Date.now() - 3600_000,
-    dispatchNumber: 1,
-    issueState: null,
-    runId: null,
-    status: "completed" as const,
-    conclusion: "success",
-    prUrl: null,
-    completedAt: Date.now() - 1800_000,
-    notifiedAt: null,
-    machineNonce: null,
-    executionMode: "fly-machines",
-    machineId: "m-terminal",
-    runnerMode: "autonomous",
-  });
+describe("recordReaperDecision", () => {
+  it("writes the row at the time and with the key it is handed, with the job's context", () => {
+    const job = makeJob({ teamKey: "ENG", issueIdentifier: "ENG-7" });
+    recordReaperDecision(makeConfig(true), "m-r", { action: "destroy", rule: "stale-terminal-job", ageSeconds: 900, job }, 1_700_000_000_000, "inv_1sweep/m-r");
 
-  it("destroys stale terminal-job machine in live mode", async () => {
-    const machine = makeMachine("m-terminal");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).toHaveBeenCalledOnce();
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-terminal");
-  });
-
-  it("does not destroy stale terminal-job machine in dry-run mode", async () => {
-    const machine = makeMachine("m-terminal");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-
-    await sweepOrphanedMachines(makeConfig(true), makeHelpers());
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-  });
-
-  it("records reaper action with job context for stale terminal-job machine", async () => {
-    const machine = makeMachine("m-terminal");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(recordReaperAction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ruleMatched: "stale-terminal-job",
-        machineId: "m-terminal",
-        tenantId: "ENG",
-        issueIdentifier: "ENG-1",
-        dryRun: false,
-      }),
-    );
-  });
-
-  it("logs structured [reaper] line for stale terminal-job machine in dry-run mode", async () => {
-    const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    const machine = makeMachine("m-terminal");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-
-    await sweepOrphanedMachines(makeConfig(true), makeHelpers());
-
-    expect(consoleSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/\[reaper\] rule=stale-terminal-job machine=m-terminal tenant=ENG issue=ENG-1/),
-    );
+    expect(recordReaperAction).toHaveBeenCalledWith({ ruleMatched: "stale-terminal-job", machineId: "m-r", tenantId: "ENG", issueIdentifier: "ENG-7",
+      ageSeconds: 900, dryRun: true, createdAt: 1_700_000_000_000, actionKey: "inv_1sweep/m-r" });
   });
 });
 
-// ---------- sweepOrphanedMachines — side effects guarded in dry-run ----------
+// ---------- destroyForReaperDecision ----------
 
-describe("sweepOrphanedMachines — side effects skipped in dry-run", () => {
-  const inflight = makeJob({
-    id: 2,
-    issueId: "issue-2",
-    issueIdentifier: "ENG-2",
-    issueTitle: "Another",
-    teamKey: "ENG",
-    repo: "org/repo",
-    dispatchedAt: Date.now() - 6 * 3600_000,
-    dispatchNumber: 2,
-    issueState: null,
-    runId: null,
-    status: "running" as const,
-    conclusion: null,
-    prUrl: null,
-    completedAt: null,
-    notifiedAt: null,
-    machineNonce: "nonce-abc",
-    executionMode: "fly-machines",
-    machineId: "m-aged",
-    runnerMode: "autonomous",
-  });
-
-  it("skips updateJobStatus and invalidateNonce in dry-run for max-age rule", async () => {
-    const oldMachine = makeMachine("m-aged", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(inflight);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(true), helpers);
-
-    expect(updateJobStatus).not.toHaveBeenCalled();
-    expect(invalidateNonce).not.toHaveBeenCalled();
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-  });
-
-  it("calls updateJobStatus and invalidateNonce in live mode for max-age rule", async () => {
-    const oldMachine = makeMachine("m-aged", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(inflight);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(updateJobStatus).toHaveBeenCalledWith(inflight.id, "timed_out", "machine_max_age_sweep", undefined, { backendTerminated: true });
-    expect(invalidateNonce).toHaveBeenCalledWith(inflight.id);
-    expect(helpers.resetTicket).toHaveBeenCalledWith(inflight);
-  });
-
-  // AII-783 gap-fill (review finding on PR #681): a destroy call that fails (and isn't a
-  // 404-already-gone) must not read as verified termination — log.ts's updateJobStatus
-  // only releases the admission reservation when skipAdmissionRelease is unset/false, so
-  // this uncertain case must be written with it set.
-  it("marks skipAdmissionRelease when the machine destroy fails with a non-404 error (max-age rule)", async () => {
-    const oldMachine = makeMachine("m-aged", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(inflight);
-    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("500 internal error"));
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(updateJobStatus).toHaveBeenCalledWith(
-      inflight.id,
-      "timed_out",
-      "machine_max_age_sweep",
-      undefined,
-      { skipAdmissionRelease: true },
-    );
-    // The job is still finalized (ticket reset, nonce invalidated) — only the admission
-    // release is withheld, not the rest of the sweep's cleanup.
-    expect(invalidateNonce).toHaveBeenCalledWith(inflight.id);
-    expect(helpers.resetTicket).toHaveBeenCalledWith(inflight);
-  });
-
-  it("does not mark skipAdmissionRelease when the machine destroy 404s (already gone)", async () => {
-    const oldMachine = makeMachine("m-aged", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(inflight);
-    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("404 not found"));
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(updateJobStatus).toHaveBeenCalledWith(inflight.id, "timed_out", "machine_max_age_sweep", undefined, { backendTerminated: true });
-  });
-});
-
-// ---------- sweepOrphanedMachines — Restate-owned reservation fence (AII-791) ----------
-
-describe("sweepOrphanedMachines — Restate-owned reservation fence (AII-791)", () => {
-  function restateOwnedRecord(attemptId = "attempt-1") {
-    return { lifecycleOwner: { kind: "restate", attemptId } } as never;
+describe("destroyForReaperDecision", () => {
+  const expired = { action: "destroy", rule: "durable-expired", ageSeconds: 86_400, job: null } as const;
+  const orphan = { action: "destroy", rule: "orphan", ageSeconds: 3600, job: null } as const;
+  /** The kept machine as Fly answers it now: a knowledge graph refresh's, released a day ago unless `metadata` says otherwise. */
+  function keptOnFly(metadata: Record<string, string>, state = "stopped") {
+    return { id: "m-d", state, created_at: new Date(Date.now() - 2 * 86_400_000).toISOString(), config: { metadata: {
+      orchestrator_app: "my-orchestrator", purpose: "durable-runner", pipeline: "kg-refresh", dispatch_id: "disp-kg", ...metadata,
+    } } } as never;
   }
+  const pastStamp = () => String(Math.floor(Date.now() / 1000) - 3600);
 
-  const inflightJob = makeJob({
-    id: 2,
-    issueId: "issue-2",
-    issueIdentifier: "ENG-2",
-    issueTitle: "Another",
-    teamKey: "ENG",
-    repo: "org/repo",
-    dispatchedAt: Date.now() - 6 * 3600_000,
-    dispatchNumber: 2,
-    issueState: null,
-    runId: null,
-    status: "running" as const,
-    conclusion: null,
-    prUrl: null,
-    completedAt: null,
-    notifiedAt: null,
-    machineNonce: "nonce-abc",
-    executionMode: "fly-machines",
-    machineId: "m-aged",
-    runnerMode: "autonomous",
-    sessionImage: null,
-    phase: "implementation",
-    contract: null,
-    groupingParent: false,
-    approved: false,
-    failure: null,
-    failureCommentedAt: null,
-  });
-
-  it("does not destroy or finalize a Restate-owned max-age-exceeded machine", async () => {
-    const restateJob = { ...inflightJob, id: 30, dispatchId: "disp-restate-1" };
-    const oldMachine = makeMachine("m-restate-aged", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(restateJob);
-    vi.mocked(readAdmission).mockReturnValueOnce(restateOwnedRecord());
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(updateJobStatus).not.toHaveBeenCalled();
-    expect(invalidateNonce).not.toHaveBeenCalled();
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-    expect(recordReaperAction).not.toHaveBeenCalled();
-  });
-
-  it("does not destroy or finalize a young, in-flight Restate-owned machine even though it resolves an admission row", async () => {
-    const restateJob = { ...inflightJob, id: 31, dispatchId: "disp-restate-2" };
-    const machine = makeMachine("m-restate-terminal");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(restateJob);
-    vi.mocked(readAdmission).mockReturnValueOnce(restateOwnedRecord());
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(updateJobStatus).not.toHaveBeenCalled();
-    expect(invalidateNonce).not.toHaveBeenCalled();
-  });
-
-  it("does not destroy a Restate-owned stale-terminal-job machine", async () => {
-    const restateTerminalJob = makeJob({
-      id: 32,
-      issueId: "issue-restate",
-      issueIdentifier: "ENG-9",
-      issueTitle: "Restate-owned",
-      teamKey: "ENG",
-      repo: "org/repo",
-      dispatchedAt: Date.now() - 3600_000,
-      dispatchId: "disp-restate-3",
-      dispatchNumber: 1,
-      issueState: null,
-      runId: null,
-      status: "completed" as const,
-      conclusion: "success",
-      prUrl: null,
-      completedAt: Date.now() - 1800_000,
-      notifiedAt: null,
-      machineNonce: null,
-      executionMode: "fly-machines",
-      machineId: "m-restate-stale",
-      runnerMode: "autonomous",
-      sessionImage: null,
-      phase: "implementation",
-      contract: null,
-      groupingParent: false,
-      approved: false,
-      failure: null,
-      failureCommentedAt: null,
-    });
-    const machine = makeMachine("m-restate-stale");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(restateTerminalJob);
-    vi.mocked(readAdmission).mockReturnValueOnce(restateOwnedRecord());
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(recordReaperAction).not.toHaveBeenCalled();
-  });
-
-  it("still destroys a Legacy-owned max-age-exceeded machine (regression: owner check does not over-fence)", async () => {
-    const legacyJob = { ...inflightJob, id: 33, dispatchId: "disp-legacy-1" };
-    const oldMachine = makeMachine("m-legacy-aged", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(legacyJob);
-    vi.mocked(readAdmission).mockReturnValueOnce({ lifecycleOwner: { kind: "legacy" } } as never);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-legacy-aged");
-    expect(updateJobStatus).toHaveBeenCalledWith(legacyJob.id, "timed_out", "machine_max_age_sweep", undefined, { backendTerminated: true });
-  });
-});
-
-// ---------- sweepOrphanedMachines — skips destroyed machines ----------
-
-describe("sweepOrphanedMachines — skips destroyed machines", () => {
-  it("skips machines with state=destroyed", async () => {
-    const machine = makeMachine("m-dead", { state: "destroyed" });
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(getJobByMachineId).not.toHaveBeenCalled();
-  });
-});
-
-// ---------- sweepOrphanedMachines — cross-orchestrator safety ----------
-
-describe("sweepOrphanedMachines — cross-orchestrator safety", () => {
-  it("skips machines tagged with a different orchestrator", async () => {
-    const machine = makeMachine("m-other");
-    (machine.config.metadata as Record<string, string>).orchestrator_app = "other-orchestrator";
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).not.toHaveBeenCalled();
-  });
-});
-
-// ---------- sweepOrphanedMachines — lastSweepAt ----------
-
-describe("sweepOrphanedMachines — lastSweepAt", () => {
-  it("sets lastSweepAt after a sweep with no machines", async () => {
-    vi.mocked(listMachines).mockResolvedValueOnce([] as never);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(getLastSweepAt()).toBeGreaterThan(0);
-  });
-
-  it("sets lastSweepAt after a sweep that destroys machines", async () => {
-    const machine = makeMachine("m-orphan");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
+  it("reads a durable runner again in the listed app, and destroys one still past durable_until", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ durable_until: pastStamp() }));
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
 
-    const before = Date.now();
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("destroyed");
 
-    expect(getLastSweepAt()).toBeGreaterThanOrEqual(before);
-  });
-});
-
-// ---------- sweepOrphanedMachines — threshold alert ----------
-
-describe("sweepOrphanedMachines — threshold alert", () => {
-  it("fires notifyReaperBurst when destroyed count exceeds threshold", async () => {
-    const machines = Array.from({ length: 3 }, (_, i) => makeMachine(`m-burst-${i}`));
-    vi.mocked(listMachines).mockResolvedValueOnce(machines as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-    vi.mocked(destroyMachine).mockResolvedValue(undefined);
-
-    const config = makeConfig(false, {
-      reaperAlertThreshold: 2,
-      notifyWebhookUrl: "https://hooks.example.com/burst",
-      notifyType: "slack",
-    });
-    await sweepOrphanedMachines(config, makeHelpers());
-
-    expect(notifyReaperBurst).toHaveBeenCalledOnce();
-    expect(notifyReaperBurst).toHaveBeenCalledWith("slack", "https://hooks.example.com/burst", {
-      count: 3,
-      threshold: 2,
-    });
-  });
-
-  it("does not fire notifyReaperBurst when destroyed count is at or below threshold", async () => {
-    const machines = [makeMachine("m-solo")];
-    vi.mocked(listMachines).mockResolvedValueOnce(machines as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-    vi.mocked(destroyMachine).mockResolvedValue(undefined);
-
-    const config = makeConfig(false, {
-      reaperAlertThreshold: 2,
-      notifyWebhookUrl: "https://hooks.example.com/burst",
-    });
-    await sweepOrphanedMachines(config, makeHelpers());
-
-    expect(notifyReaperBurst).not.toHaveBeenCalled();
-  });
-
-  it("does not fire notifyReaperBurst in dry-run mode even when threshold exceeded", async () => {
-    const machines = Array.from({ length: 5 }, (_, i) => makeMachine(`m-dry-${i}`));
-    vi.mocked(listMachines).mockResolvedValueOnce(machines as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-
-    const config = makeConfig(true, {
-      reaperAlertThreshold: 1,
-      notifyWebhookUrl: "https://hooks.example.com/burst",
-    });
-    await sweepOrphanedMachines(config, makeHelpers());
-
-    expect(notifyReaperBurst).not.toHaveBeenCalled();
-  });
-
-  it("does not fire notifyReaperBurst when webhook URL is not set", async () => {
-    const machines = Array.from({ length: 5 }, (_, i) => makeMachine(`m-nowh-${i}`));
-    vi.mocked(listMachines).mockResolvedValueOnce(machines as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-    vi.mocked(destroyMachine).mockResolvedValue(undefined);
-
-    const config = makeConfig(false, { reaperAlertThreshold: 1, notifyWebhookUrl: null });
-    await sweepOrphanedMachines(config, makeHelpers());
-
-    expect(notifyReaperBurst).not.toHaveBeenCalled();
-  });
-});
-
-// ---------- sweepOrphanedMachines — kg-refresh job fixture ----------
-
-const kgRefreshJob = makeJob({
-  id: 10,
-  issueId: "kg-refresh",
-  issueIdentifier: null,
-  issueTitle: null,
-  teamKey: null,
-  repo: null,
-  dispatchedAt: Date.now() - 60_000,
-  dispatchId: "disp-kg",
-  dispatchNumber: 1,
-  issueState: null,
-  runId: null,
-  status: "running" as const,
-  conclusion: null,
-  prUrl: null,
-  completedAt: null,
-  notifiedAt: null,
-  machineNonce: "nonce-kg",
-  executionMode: "fly-machines",
-  machineId: "m-kg",
-  runnerMode: null,
-  sessionImage: null,
-  phase: "kg-refresh",
-  contract: null,
-  groupingParent: false,
-});
-
-// ---------- sweepOrphanedMachines — kg-refresh max-age rule ----------
-
-const kgRefreshInflight = {
-  ...kgRefreshJob,
-  status: "running" as const,
-  machineId: "m-kg",
-};
-
-describe("sweepOrphanedMachines — kg-refresh max-age rule", () => {
-  it("destroys an aged-out kg-refresh machine", async () => {
-    const oldMachine = makeMachine("m-kg", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(kgRefreshInflight);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-kg");
-  });
-
-  it("does not call resetTicket for an aged-out kg-refresh machine", async () => {
-    const oldMachine = makeMachine("m-kg", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(kgRefreshInflight);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-  });
-
-  it("does not call postSessionLogs for a kg-refresh max-age eviction", async () => {
-    const oldMachine = makeMachine("m-kg", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(kgRefreshInflight);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(helpers.postSessionLogs).not.toHaveBeenCalled();
-  });
-
-  it("closes the job row and invalidates the nonce for an aged-out kg-refresh machine", async () => {
-    const oldMachine = makeMachine("m-kg", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(kgRefreshInflight);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-
-    expect(updateJobStatus).toHaveBeenCalledWith(kgRefreshInflight.id, "timed_out", "machine_max_age_sweep", undefined, { backendTerminated: true });
-    expect(invalidateNonce).toHaveBeenCalledWith(kgRefreshInflight.id);
-  });
-
-  it("does not call resetTicket for an aged-out gap-analysis machine", async () => {
-    const gapJob = { ...kgRefreshInflight, id: 30, issueId: "issue-200", issueIdentifier: "ENG-200", teamKey: "ENG", repo: "org/repo", phase: "gap-analysis" };
-    const oldMachine = makeMachine("m-kg", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(gapJob);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(updateJobStatus).toHaveBeenCalledWith(30, "timed_out", "machine_max_age_sweep", undefined, { backendTerminated: true });
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-  });
-
-  it("does not call resetTicket for an in-flight gap-analysis machine on a cancelled ticket", async () => {
-    const gapJob = { ...kgRefreshInflight, id: 31, issueId: "issue-201", issueIdentifier: "ENG-201", teamKey: "ENG", repo: "org/repo", phase: "gap-analysis" };
-    const machine = makeMachine("m-gap", { created_at: new Date(Date.now() - 60_000).toISOString() });
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(gapJob);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-    const fakeProv = makeProvider();
-    vi.mocked(fakeProv.fetchLifecycleStates).mockResolvedValue(new Map([["issue-201", "cancelled"]]) as never);
-    const config = makeConfig(false, {
-      registry: makeRegistry({ provider: fakeProv }),
-      getMappings: () => ({ ENG: makeMapping() }),
-    });
-
-    await sweepOrphanedMachines(config, helpers);
-
-    expect(updateJobStatus).toHaveBeenCalledWith(31, "timed_out", "issue_completed_sweep", undefined, { backendTerminated: true });
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-  });
-
-  it("issue-keyed max-age still calls resetTicket (regression pin)", async () => {
-    const issueJob = makeJob({
-      id: 20,
-      issueId: "issue-100",
-      issueIdentifier: "ENG-100",
-      issueTitle: "Fix thing",
-      teamKey: "ENG",
-      repo: "org/repo",
-      dispatchedAt: Date.now() - 5 * 3600_000,
-      dispatchId: null,
-      dispatchNumber: 1,
-      issueState: null,
-      runId: null,
-      status: "running" as const,
-      conclusion: null,
-      prUrl: null,
-      completedAt: null,
-      notifiedAt: null,
-      machineNonce: "nonce-issue",
-      executionMode: "fly-machines",
-      machineId: "m-issue",
-      runnerMode: "autonomous",
-      sessionImage: null,
-      phase: "implementation",
-      contract: null,
-      groupingParent: false,
-    });
-    const oldMachine = makeMachine("m-issue", {
-      created_at: new Date(Date.now() - 5 * 3600_000).toISOString(),
-    });
-    vi.mocked(listMachines).mockResolvedValueOnce([oldMachine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(issueJob);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    const helpers = makeHelpers();
-
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-
-    expect(helpers.resetTicket).toHaveBeenCalledWith(issueJob);
-  });
-});
-
-// ---------- sweepOrphanedMachines — kg-refresh issue-terminal exclusion (regression pin) ----------
-
-describe("sweepOrphanedMachines — kg-refresh issue-terminal exclusion", () => {
-  it("does not query the ticketing provider for an in-flight kg-refresh machine", async () => {
-    // Machine is alive and young (below max-age), so the issue-terminal rule is
-    // the only one that would invoke the provider. Verify it is never called.
-    const machine = makeMachine("m-kg");
-    vi.mocked(listMachines).mockResolvedValueOnce([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(kgRefreshJob);
-    const provider = makeProvider();
-    // Configure a mapping so the provider lookup path is reachable for any
-    // issue-keyed job — the guard must fire before that path for kg-refresh.
-    const config = makeConfig(false, {
-      registry: makeRegistry({ provider }),
-      getMappings: () => ({ ENG: makeMapping() }),
-    });
-
-    await sweepOrphanedMachines(config, makeHelpers());
-
-    expect(provider.fetchLifecycleStates).not.toHaveBeenCalled();
-  });
-});
-
-// ---------- sweepOrphanedMachines — durable-runner machines ----------
-
-describe("sweepOrphanedMachines — durable-runner machines", () => {
-  const terminalJob = makeJob({ id: 7, status: "completed", teamKey: "ENG", issueIdentifier: "ENG-7" });
-
-  function durableMachine(id: string, extra: Record<string, string> = {}, purpose = "durable-runner") {
-    return makeMachine(id, {
-      config: {
-        ...makeMachine(id).config,
-        metadata: { orchestrator_app: "my-orchestrator", purpose, ...extra },
-      },
-    });
-  }
-  const nowSec = () => Math.floor(Date.now() / 1000);
-
-  it("skips a durable-runner machine with no durable_until, recording nothing", async () => {
-    vi.mocked(listMachines).mockResolvedValueOnce([durableMachine("m-d")] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(recordReaperAction).not.toHaveBeenCalled();
-  });
-
-  it("skips a durable-runner machine with no job row (not an orphan)", async () => {
-    vi.mocked(listMachines).mockResolvedValueOnce([durableMachine("m-d")] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(null);
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(recordReaperAction).not.toHaveBeenCalled();
-  });
-
-  it("skips a durable-runner machine whose durable_until is in the future", async () => {
-    const m = durableMachine("m-d", { durable_until: String(nowSec() + 3600) });
-    vi.mocked(listMachines).mockResolvedValueOnce([m] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(recordReaperAction).not.toHaveBeenCalled();
-  });
-
-  it("destroys a durable-runner machine past durable_until with rule durable-expired", async () => {
-    const m = durableMachine("m-d", { durable_until: String(nowSec() - 3600) });
-    vi.mocked(listMachines).mockResolvedValueOnce([m] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
-    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
+    expect(getMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
     expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
-    expect(recordReaperAction).toHaveBeenCalledTimes(1);
-    expect(recordReaperAction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        ruleMatched: "durable-expired",
-        machineId: "m-d",
-        tenantId: null,
-        issueIdentifier: null,
-        ageSeconds: expect.any(Number),
-        dryRun: false,
-      }),
-    );
   });
 
-  it.each(["soon", "", "NaN"])("treats durable_until %j as expired with one warning", async (bad) => {
+  it("keeps a durable runner a new run has taken since its sweep listed it", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    // A reuse replaces the whole config, so the stamp is gone and the new dispatch id is on it.
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ dispatch_id: "disp-next" }, "started"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("kept");
+
+    expect(destroyMachine).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith("[reaper] rule=durable-expired machine=m-d kept: its current metadata no longer qualifies");
+  });
+
+  it("counts a durable runner Fly no longer has as destroyed, sending no destroy", async () => {
+    vi.mocked(getMachine).mockRejectedValueOnce(new Error("Failed to get machine m-d (404): not found"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("destroyed");
+
+    expect(destroyMachine).not.toHaveBeenCalled();
+  });
+
+  it("never destroys a durable runner it cannot read", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(getMachine).mockRejectedValueOnce(new Error("Failed to get machine m-d (500): unavailable"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("failed");
+
+    expect(destroyMachine).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
+  it("warns once of a corrupt durable_until it reads, naming the machine and the stamp, then destroys", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.mocked(listMachines).mockResolvedValueOnce([durableMachine("m-d", { durable_until: bad })] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ durable_until: "soon" }));
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("destroyed");
+
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
-    expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ ruleMatched: "durable-expired" }));
+    expect(warn).toHaveBeenCalledWith('[reaper] machine=m-d has a corrupt durable_until="soon"; treating as expired');
   });
 
-  it("still destroys a session machine with a terminal job via stale-terminal-job", async () => {
-    vi.mocked(listMachines).mockResolvedValueOnce([durableMachine("m-s", {}, "session")] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
+  it("warns of nothing for a durable runner whose stamp it reads is valid", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ durable_until: pastStamp() }));
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-s");
-    expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ ruleMatched: "stale-terminal-job" }));
+
+    await destroyForReaperDecision(makeConfig(false), "m-d", expired);
+
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it("dry run logs would-destroy for durable-expired and makes no Fly call", async () => {
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const m = durableMachine("m-d", { durable_until: String(nowSec() - 3600) });
-    vi.mocked(listMachines).mockResolvedValueOnce([m] as never);
-    await sweepOrphanedMachines(makeConfig(true), makeHelpers());
-    expect(destroyMachine).not.toHaveBeenCalled();
-    expect(log).toHaveBeenCalledWith(
-      expect.stringMatching(/\[reaper\] rule=durable-expired machine=m-d tenant=- issue=- age_s=\d+ dry_run=true/),
-    );
-    expect(recordReaperAction).toHaveBeenCalledWith(
-      expect.objectContaining({ ruleMatched: "durable-expired", dryRun: true }),
-    );
+  it("reads no other rule's machine again, and reports whether its destroy succeeded", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("500 internal error"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-o", orphan)).resolves.toBe("destroyed");
+    await expect(destroyForReaperDecision(makeConfig(false), "m-o", orphan)).resolves.toBe("failed");
+
+    expect(getMachine).not.toHaveBeenCalled();
   });
 });
-
 
 describe("finished Restate resource cleanup", () => {
   const job = makeJob({ dispatchId: "owned", admissionGeneration: 7,
-    status: "completed", executionMode: "fly-machines", machineId: "leftover" });
-  function admission(releasedAt: number | null, generation = 7) {
-    return { lifecycleOwner: { kind: "restate", attemptId: "owned" },
-      releasedAt, generation, backend: "fly-machines" } as NonNullable<ReturnType<typeof readAdmission>>;
+    status: "completed", executionMode: "local-docker", machineId: "leftover" });
+  function admission(releasedAt: number | null) {
+    return restateAdmission("owned", { backend: "local-docker", releasedAt, releaseReason: releasedAt === null ? null : "finalized" });
   }
-  it.each([
-    { count: 3, threshold: 2, alert: true },
-    { count: 2, threshold: 2, alert: false },
-    { count: 10, threshold: undefined, alert: false },
-    { count: 11, threshold: undefined, alert: true },
-  ])("counts Restate-only attempts: $count at threshold $threshold", async ({ count, threshold, alert }) => {
-    vi.mocked(listMachines).mockResolvedValue(Array.from({ length: count }, (_, i) => makeMachine(`owned-${i}`)) as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(job);
-    vi.mocked(readAdmission).mockReturnValue(admission(123));
-    await sweepOrphanedMachines(makeConfig(false, {
-      reaperAlertThreshold: threshold, notifyWebhookUrl: "https://hooks.example.com/burst",
-    }), makeHelpers());
-    expect(destroyMachine).toHaveBeenCalledTimes(count);
-    expect(recordReaperAction).toHaveBeenCalledTimes(count);
-    expect(notifyReaperBurst).toHaveBeenCalledTimes(alert ? 1 : 0);
-    if (alert) expect(notifyReaperBurst).toHaveBeenCalledWith("slack", "https://hooks.example.com/burst", {
-      count, threshold: threshold ?? 10,
-    });
-  });
-
-  it.each([false, true])("counts mixed attempts once, including failed destroys, dryRun=%s", async (dryRun) => {
-    const machines = [makeMachine("owned"), makeMachine("legacy"), makeMachine("orphan")];
-    vi.mocked(listMachines).mockResolvedValue(machines as never);
-    vi.mocked(getJobByMachineId).mockImplementation((id) => id === "orphan" ? null :
-      id === "owned" ? job : makeJob({ status: "completed", dispatchId: null }));
-    vi.mocked(readAdmission).mockReturnValue(admission(123));
-    vi.mocked(destroyMachine).mockRejectedValue(new Error("503 unavailable"));
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    const helpers = makeHelpers();
-    await sweepOrphanedMachines(makeConfig(dryRun, {
-      reaperAlertThreshold: 2, notifyWebhookUrl: "https://hooks.example.com/burst",
-    }), helpers);
-    expect(recordReaperAction).toHaveBeenCalledTimes(3);
-    for (const machine of machines) {
-      expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id, dryRun }));
-      if (!dryRun) expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, machine.id);
-    }
-    expect(destroyMachine).toHaveBeenCalledTimes(dryRun ? 0 : 3);
-    expect(notifyReaperBurst).toHaveBeenCalledTimes(dryRun ? 0 : 1);
-    if (!dryRun) expect(notifyReaperBurst).toHaveBeenCalledWith("slack", "https://hooks.example.com/burst", { count: 3, threshold: 2 });
-    expect(updateJobStatus).not.toHaveBeenCalled();
-    expect(invalidateNonce).not.toHaveBeenCalled();
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-  });
-
-  it("requires a webhook for Restate burst notifications", async () => {
-    vi.mocked(listMachines).mockResolvedValue([makeMachine("owned")] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue(job);
-    vi.mocked(readAdmission).mockReturnValue(admission(123));
-    await sweepOrphanedMachines(makeConfig(false, { reaperAlertThreshold: 0 }), makeHelpers());
-    expect(destroyMachine).toHaveBeenCalledOnce();
-    expect(notifyReaperBurst).not.toHaveBeenCalled();
-  });
-
-  it.each(["held", "nonterminal", "wrong-generation", "wrong-backend", "outer-backend", "foreign", "untagged", "destroyed", "durable", "kept-KG"])(
-    "excludes %s resources from burst accounting", async (scenario) => {
-      const machine = makeMachine("leftover");
-      let record = admission(scenario === "held" ? null : 123, scenario === "wrong-generation" ? 8 : 7);
-      // Direct admission/job mismatch, distinct from the outer Fly sweep backend fence.
-      if (scenario === "wrong-backend") record = { ...record, backend: "local-docker" };
-      const candidate = { ...job, status: scenario === "nonterminal" ? "running" as const : job.status };
-      if (scenario === "outer-backend") {
-        candidate.executionMode = "local-docker";
-        record = { ...record, backend: "local-docker" };
-      }
-      if (scenario === "foreign") machine.config.metadata.orchestrator_app = "other";
-      if (scenario === "untagged") machine.config.metadata = {} as typeof machine.config.metadata;
-      if (scenario === "destroyed") machine.state = "destroyed";
-      if (scenario === "durable" || scenario === "kept-KG") {
-        machine.config.metadata = { ...machine.config.metadata, purpose: "durable-runner" } as typeof machine.config.metadata;
-        if (scenario === "kept-KG") candidate.phase = "kg-refresh";
-      }
-      vi.mocked(listMachines).mockResolvedValue([machine] as never);
-      vi.mocked(getJobByMachineId).mockReturnValue(candidate);
-      vi.mocked(readAdmission).mockReturnValue(record);
-      await sweepOrphanedMachines(makeConfig(false, {
-        reaperAlertThreshold: 0, notifyWebhookUrl: "https://hooks.example.com/burst",
-      }), makeHelpers());
-      expect(recordReaperAction).not.toHaveBeenCalled();
-      expect(destroyMachine).not.toHaveBeenCalled();
-      expect(notifyReaperBurst).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["completed", "failed", "review_failed", "timed_out", "dispatch-failed"] as const)("removes released %s sessions without finalizing", async (status) => {
-    vi.mocked(listMachines).mockResolvedValue([makeMachine("leftover", { state: "stopped" })] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue({ ...job, status });
-    vi.mocked(readAdmission).mockReturnValue(admission(123));
-    const helpers = makeHelpers();
-    const log = vi.spyOn(console, "log");
-    await sweepOrphanedMachines(makeConfig(false), helpers);
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "leftover");
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("[reaper] rule=stale-terminal-job machine=leftover"));
-    expect(updateJobStatus).not.toHaveBeenCalled();
-    expect(invalidateNonce).not.toHaveBeenCalled();
-    expect(helpers.resetTicket).not.toHaveBeenCalled();
-  });
-  it.each([[null, 7, "completed"], [123, 8, "completed"], [123, 7, "running"]] as const)("fences admission %s generation %s status %s", async (released, generation, status) => {
-    vi.mocked(listMachines).mockResolvedValue([makeMachine("leftover")] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue({ ...job, status });
-    vi.mocked(readAdmission).mockReturnValue(admission(released, generation));
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-    expect(destroyMachine).not.toHaveBeenCalled();
-  });
-  it("keeps a KG profile machine even when its last admission is released", async () => {
-    const machine = makeMachine("leftover");
-    machine.config.metadata = { ...machine.config.metadata, purpose: "durable-runner" } as typeof machine.config.metadata;
-    vi.mocked(listMachines).mockResolvedValue([machine] as never);
-    vi.mocked(getJobByMachineId).mockReturnValue({ ...job, phase: "kg-refresh" });
-    vi.mocked(readAdmission).mockReturnValue(admission(123));
-    await sweepOrphanedMachines(makeConfig(false), makeHelpers());
-    expect(destroyMachine).not.toHaveBeenCalled();
-  });
-  it.each([null, 123])("boot reconciliation only removes released admissions (%s)", async (released) => {
-    vi.mocked(readAdmission).mockReturnValue(admission(released));
-    expect(await reconcileRestateMachine(makeConfig(false), job, "leftover", 60, "startup-stale-terminal")).toBe(true);
-    expect(destroyMachine).toHaveBeenCalledTimes(released === null ? 0 : 1);
-    expect(invalidateNonce).not.toHaveBeenCalled();
-    expect(updateJobStatus).not.toHaveBeenCalled();
-  });
   it.each(["No such container: leftover", "daemon unavailable"])("handles local removal error: %s", async (message) => {
     const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
     vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "leftover", name: "runner", status: "Exited (0) 5 minutes ago" }]);
-    vi.mocked(getJobByMachineId).mockReturnValue({ ...job, executionMode: "local-docker" });
-    vi.mocked(readAdmission).mockReturnValue({ ...admission(123), backend: "local-docker" });
+    vi.mocked(getJobByMachineId).mockReturnValue(job);
+    vi.mocked(readAdmission).mockReturnValue(admission(123));
     vi.mocked(removeLocalContainer).mockRejectedValue(new Error(message));
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     await reconcileRestateLocalContainers(makeConfig(false));
@@ -1080,8 +315,8 @@ describe("finished Restate resource cleanup", () => {
   it.each([false, true])("reconciles local containers with dry run=%s", async (dryRun) => {
     const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
     vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "leftover", name: "runner", status: "Exited (0) 5 minutes ago" }]);
-    vi.mocked(getJobByMachineId).mockReturnValue({ ...job, executionMode: "local-docker" });
-    vi.mocked(readAdmission).mockReturnValue({ ...admission(123), backend: "local-docker" });
+    vi.mocked(getJobByMachineId).mockReturnValue(job);
+    vi.mocked(readAdmission).mockReturnValue(admission(123));
     expect(await reconcileRestateLocalContainers(makeConfig(dryRun))).toEqual(["leftover"]);
     expect(removeLocalContainer).toHaveBeenCalledTimes(dryRun ? 0 : 1);
     expect(updateJobStatus).not.toHaveBeenCalled();
@@ -1089,8 +324,8 @@ describe("finished Restate resource cleanup", () => {
   it("protects terminal held local containers from the Legacy sweep", async () => {
     const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
     vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "leftover", name: "runner", status: "Exited (0) 5 minutes ago" }]);
-    vi.mocked(getJobByMachineId).mockReturnValue({ ...job, executionMode: "local-docker" });
-    vi.mocked(readAdmission).mockReturnValue({ ...admission(null), backend: "local-docker" });
+    vi.mocked(getJobByMachineId).mockReturnValue(job);
+    vi.mocked(readAdmission).mockReturnValue(admission(null));
     expect(await reconcileRestateLocalContainers(makeConfig(false), [])).toEqual(["leftover"]);
     expect(removeLocalContainer).not.toHaveBeenCalled();
   });
@@ -1098,22 +333,20 @@ describe("finished Restate resource cleanup", () => {
 
 // Execute the production boot function with its dependencies supplied explicitly,
 // without starting the orchestrator's HTTP server or poll loop.
+// It is handed the mocked listMachines, so a Fly pass back in boot would reach the mock.
 async function runBoot(config: ReaperConfig, local = false) {
   const { readFileSync } = await import("node:fs");
   const ts = await import("typescript");
   const source = readFileSync("src/index.ts", "utf8");
   const start = source.indexOf("async function startupReconciliation(");
   const end = source.indexOf("// ---------- Reconciliation", start);
-  const { isDurableRunnerMachine } = await import("../reaper.js");
   const dependencies = { getRunnerMode: () => ({ mode: local ? "local" : "default" }),
-    reconcileRestateLocalContainers, reaperConfig: () => config, listMachines,
-    isDurableRunnerMachine, recordReaperAction, getJobByMachineId, safeDestroyMachine,
-    reconcileRestateMachine, invalidateNonce };
+    reconcileRestateLocalContainers, reaperConfig: () => config, listMachines };
   const compiled = ts.transpileModule(source.slice(start, end), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
   const boot = new Function(...Object.keys(dependencies), `${compiled}; return startupReconciliation;`)(...Object.values(dependencies));
-  await boot(config, config.registry);
+  await boot(config);
 }
 
 async function runPeriodicLocal(config: ReaperConfig) {
@@ -1122,9 +355,8 @@ async function runPeriodicLocal(config: ReaperConfig) {
   const source = readFileSync("src/index.ts", "utf8");
   const start = source.indexOf('  if (getRunnerMode().mode === "local") {', source.indexOf("// Local mode: reap exited containers"));
   const end = source.indexOf("// Reconciliation for admission reservations", start);
-  const dependencies = { config, registry: config.registry, getRunnerMode: () => ({ mode: "local" }),
-    getInFlightJobs: () => [], reconcileRestateLocalContainers, reaperConfig: () => config,
-    sweepOrphanedMachines, makeReaperHelpers: makeHelpers };
+  const dependencies = { config, getRunnerMode: () => ({ mode: "local" }),
+    getInFlightJobs: () => [], reconcileRestateLocalContainers, reaperConfig: () => config };
   const compiled = ts.transpileModule(`async function reconcile() { ${source.slice(start, end)} }`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
@@ -1144,7 +376,6 @@ describe("finished Restate cleanup integration regressions", () => {
     const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
     vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "legacy", name: "runner", status }]);
     vi.mocked(getJobByMachineId).mockReturnValue(makeJob({ status: "completed" }));
-    vi.mocked(listMachines).mockResolvedValue([]);
     await runPeriodicLocal(makeConfig(false));
     expect(removeLocalContainer).not.toHaveBeenCalled();
   });
@@ -1159,53 +390,185 @@ describe("finished Restate cleanup integration regressions", () => {
     const source = readFileSync("src/index.ts", "utf8");
     if (entry === "periodic") {
       // Pin the monitor call site as well as exercising its shared reconciliation below.
-      expect(source).toContain("await reconcileRestateLocalContainers(reaperConfig(config, registry), inFlightMachineIds)");
-      expect(source).toContain("await sweepOrphanedMachines(reaperConfig(config, registry), makeReaperHelpers(config, registry))");
+      expect(source).toContain("await reconcileRestateLocalContainers(reaperConfig(config), inFlightMachineIds)");
+      // The sweep is sent before the cycle deadline, so a stalled tracker or monitor read never holds it back.
+      const pollStart = source.indexOf("export async function poll(");
+      const send = source.indexOf("await sweepMachines(reaperConfig(config))", pollStart);
+      expect(send).toBeGreaterThan(pollStart);
+      expect(send).toBeLessThan(source.indexOf("await runWithDeadline(", pollStart));
+      expect(source).toContain('import { machineReaperFor, sweepMachines } from "./restate/machine-reaper.js";');
+      expect(source).toContain("machineReaperFor(() => reaperConfig(config))]");
     } else {
-      vi.mocked(listMachines).mockResolvedValue([]);
       const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
       vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "local", name: "runner", status: "Exited" }]);
       vi.mocked(getJobByMachineId).mockReturnValue(makeJob({ dispatchId: "owned", admissionGeneration: 7, status: "completed", executionMode: "local-docker" }));
-      vi.mocked(readAdmission).mockReturnValue({ lifecycleOwner: { kind: "restate", attemptId: "owned" }, generation: 7, backend: "local-docker", releasedAt: 123 } as NonNullable<ReturnType<typeof readAdmission>>);
+      vi.mocked(readAdmission).mockReturnValue(releasedAdmission("owned", { backend: "local-docker" }));
       await runBoot(makeConfig(false), true);
       expect(removeLocalContainer).toHaveBeenCalledWith("local");
     }
   });
 
-  for (const backend of ["fly-machines", "local-docker"] as const) {
-    for (const entry of ["boot", "periodic"] as const) {
-      it.each(["released", "held", "running", "backend-mismatch", "github-actions", "running-container-released", "running-container-held"] as const)(`${entry} ${backend}: %s preserves workflow state`, async (scenario) => {
-        const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
-        const job = makeJob({ dispatchId: "owned", admissionGeneration: 7, machineId: "leftover",
-          executionMode: scenario === "github-actions" ? "github-actions" : scenario === "backend-mismatch" ? (backend === "fly-machines" ? "local-docker" : "fly-machines") : backend,
-          status: scenario === "running" ? "running" : "completed", dispatchedAt: Date.now() - 10 * 60 * 60 * 1000 });
-        const admission = { lifecycleOwner: { kind: "restate", attemptId: "owned" }, generation: 7,
-          backend: job.executionMode, releasedAt: (scenario === "held" || scenario === "running-container-held") ? null : 123 } as NonNullable<ReturnType<typeof readAdmission>>;
-        const before = structuredClone(admission);
-        vi.mocked(readAdmission).mockReturnValue(admission);
-        vi.mocked(getJobByMachineId).mockReturnValue(job);
-        vi.mocked(listMachines).mockResolvedValue(backend === "fly-machines" ? [makeMachine("leftover", {
-          state: "stopped", created_at: new Date(job.dispatchedAt).toISOString(),
-        })] as never : []);
-        vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "leftover", name: "runner", status: scenario.startsWith("running-container-") ? "Up 10 hours" : "Exited" }]);
-        const helpers = makeHelpers();
-        const config = makeConfig(false, { getMappings: () => ({ [job.teamKey!]: makeMapping() }),
-          registry: makeRegistry({ provider: makeProvider({ fetchLifecycleStates: vi.fn(async () => new Map([[job.issueId!, "completed" as const]])) }) }) });
-        const log = vi.spyOn(console, "log");
-        if (entry === "boot") await runBoot(config, backend === "local-docker");
-        else if (backend === "fly-machines") await sweepOrphanedMachines(config, helpers);
-        else await runPeriodicLocal(config);
-        const removal = backend === "fly-machines" ? destroyMachine : removeLocalContainer;
-        expect(removal).toHaveBeenCalledTimes((scenario === "released" || scenario === "running-container-released") ? 1 : 0);
-        if (scenario === "released" || scenario === "running-container-released") {
-          expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ machineId: "leftover", dryRun: false }));
-          expect(log).toHaveBeenCalledWith(expect.stringMatching(/\[reaper\] rule=.* machine=leftover/));
-        }
-        expect(updateJobStatus).not.toHaveBeenCalled();
-        expect(invalidateNonce).not.toHaveBeenCalled();
-        expect(helpers.resetTicket).not.toHaveBeenCalled();
-        expect(admission).toEqual(before);
-      });
-    }
+  it("boot lists no Fly machine, leaving them all to the first poll's sweep", async () => {
+    await runBoot(makeConfig(false));
+    expect(listMachines).not.toHaveBeenCalled();
+  });
+
+  // The periodic Fly sweep runs in MachineReaper; its scenarios are in restate/machine-reaper.restate.test.ts.
+  for (const entry of ["boot", "periodic"] as const) {
+    it.each(["released", "held", "running", "backend-mismatch", "github-actions", "running-container-released", "running-container-held"] as const)(`${entry} local-docker: %s preserves workflow state`, async (scenario) => {
+      const { listAiImplementContainers, removeLocalContainer } = await import("../local-docker.js");
+      const job = makeJob({ dispatchId: "owned", admissionGeneration: 7, machineId: "leftover",
+        executionMode: scenario === "github-actions" ? "github-actions" : scenario === "backend-mismatch" ? "fly-machines" : "local-docker",
+        status: scenario === "running" ? "running" : "completed", dispatchedAt: Date.now() - 10 * 60 * 60 * 1000 });
+      const held = scenario === "held" || scenario === "running-container-held";
+      const admission = restateAdmission("owned", { backend: job.executionMode as DispatchAdmissionRecord["backend"],
+        releasedAt: held ? null : 123, releaseReason: held ? null : "finalized" });
+      const before = structuredClone(admission);
+      vi.mocked(readAdmission).mockReturnValue(admission);
+      vi.mocked(getJobByMachineId).mockReturnValue(job);
+      vi.mocked(listAiImplementContainers).mockResolvedValue([{ id: "leftover", name: "runner", status: scenario.startsWith("running-container-") ? "Up 10 hours" : "Exited" }]);
+      const config = makeConfig(false);
+      const log = vi.spyOn(console, "log");
+      if (entry === "boot") await runBoot(config, true);
+      else await runPeriodicLocal(config);
+      expect(removeLocalContainer).toHaveBeenCalledTimes((scenario === "released" || scenario === "running-container-released") ? 1 : 0);
+      if (scenario === "released" || scenario === "running-container-released") {
+        expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ machineId: "leftover", dryRun: false }));
+        expect(log).toHaveBeenCalledWith(expect.stringMatching(/\[reaper\] rule=.* machine=leftover/));
+      }
+      expect(updateJobStatus).not.toHaveBeenCalled();
+      expect(invalidateNonce).not.toHaveBeenCalled();
+      expect(admission).toEqual(before);
+    });
   }
+});
+
+// ---------- decideReaperAction ----------
+
+describe("decideReaperAction", () => {
+  const NOW = Date.UTC(2026, 11, 16, 12);
+  const FOUR_HOURS = 4 * 3600;
+
+  /** A session machine as a Fly launch stamps it (`buildSessionMachineConfig`), created `ageSeconds` before NOW. */
+  function sessionMachine(ageSeconds: number, { tagged = true, state = "started", metadata = {} }:
+    { tagged?: boolean; state?: string; metadata?: Record<string, string> } = {}): ReaperMachine {
+    return {
+      id: "m-1",
+      state,
+      created_at: new Date(NOW - ageSeconds * 1000).toISOString(),
+      config: {
+        metadata: {
+          implementation_sandbox: "runner-isolated",
+          purpose: "session",
+          ...(tagged ? { dispatch_id: "d-1" } : {}),
+          issue_id: "issue-1",
+          issue_identifier: "ENG-1",
+          repo: "test-org/test-repo",
+          orchestrator_app: "my-orchestrator",
+          expected_ttl_seconds: "14400",
+          ...metadata,
+        },
+      },
+    };
+  }
+
+  /** A knowledge graph refresh's kept machine (`kg-refresh-senders.ts`), its stamp set when the profile released it. */
+  function keptMachine(ageSeconds: number, durableUntil?: string): ReaperMachine {
+    return sessionMachine(ageSeconds, { metadata: { purpose: "durable-runner", pipeline: "kg-refresh",
+      issue_id: "kg-refresh", ...(durableUntil === undefined ? {} : { durable_until: durableUntil }) } });
+  }
+
+  function facts(overrides: Partial<ReaperFacts> = {}): ReaperFacts {
+    return { now: NOW, ownerApp: "my-orchestrator", job: null, jobAdmission: null, dispatchAdmission: null, ...overrides };
+  }
+
+  const finished = { ...finishedRestateJob, dispatchId: "d-1", machineId: "m-1" };
+  const inFlight = { ...finished, status: "running" as const, conclusion: null, completedAt: null, machineNonce: "nonce-1" };
+  /** A knowledge graph refresh's row on its kept machine, as `recordKgDispatchRow` writes it: no admission. */
+  const kgRow = makeJob({ issueId: "kg-refresh", issueIdentifier: null, issueTitle: null, teamKey: null, phase: "kg-refresh",
+    dispatchId: "d-kg", status: "completed", executionMode: "fly-machines", machineId: "m-1" });
+
+  describe("a machine no job row names", () => {
+    it.each([60, 5 * 3600])("keeps a tagged machine %ss old while its dispatch's admission is unreleased (run 3927's window)", (age) => {
+      expect(decideReaperAction(sessionMachine(age), facts({ dispatchAdmission: restateAdmission("d-1") }))).toEqual({ action: "keep" });
+    });
+
+    it.each([60, 5 * 3600])("destroys a tagged machine %ss old once its dispatch's admission is released", (age) => {
+      expect(decideReaperAction(sessionMachine(age), facts({ dispatchAdmission: releasedAdmission("d-1") })))
+        .toEqual({ action: "destroy", rule: "orphan", ageSeconds: age, job: null });
+    });
+
+    it("destroys a tagged machine whose dispatch has no admission at all", () => {
+      expect(decideReaperAction(sessionMachine(60), facts())).toEqual({ action: "destroy", rule: "orphan", ageSeconds: 60, job: null });
+    });
+
+    it.each([[ORPHAN_MIN_AGE_SECONDS, "keep"], [ORPHAN_MIN_AGE_SECONDS + 1, "destroy"]] as const)(
+      "judges an untagged machine %ss old by its age alone: %s", (age, action) => {
+        const decision = decideReaperAction(sessionMachine(age, { tagged: false }), facts({ dispatchAdmission: restateAdmission("d-1") }));
+        expect(decision.action).toBe(action);
+      },
+    );
+  });
+
+  describe("a machine a job row names", () => {
+    it("destroys the machine a finished run left after releasing its admission", () => {
+      expect(decideReaperAction(sessionMachine(3600), facts({ job: finished, jobAdmission: releasedAdmission("d-1") })))
+        .toEqual({ action: "destroy", rule: "stale-terminal-job", ageSeconds: 3600, job: finished });
+    });
+
+    it.each([
+      ["an in-flight run, past four hours", inFlight, restateAdmission("d-1")],
+      ["a finished run whose admission is still held", finished, restateAdmission("d-1")],
+      ["a finished run whose admission is another generation's", finished, releasedAdmission("d-1", { generation: 8 })],
+      ["a finished run whose admission is another backend's", finished, releasedAdmission("d-1", { backend: "local-docker" })],
+      ["a finished job that is not Restate-owned", finished, releasedAdmission("d-1", { lifecycleOwner: { kind: "legacy" } })],
+      ["a finished job with no admission", finished, null],
+    ] as const)("keeps the machine of %s", (_name, job, admission) => {
+      expect(decideReaperAction(sessionMachine(FOUR_HOURS + 3600), facts({ job, jobAdmission: admission }))).toEqual({ action: "keep" });
+    });
+
+    it("keeps a finished, released run's machine when the run was not on Fly", () => {
+      const local = { ...finished, executionMode: "local-docker" };
+      expect(decideReaperAction(sessionMachine(3600), facts({ job: local, jobAdmission: releasedAdmission("d-1", { backend: "local-docker" }) })))
+        .toEqual({ action: "keep" });
+    });
+  });
+
+  describe("a durable runner", () => {
+    it.each([
+      ["no durable_until", undefined],
+      ["a durable_until an hour ahead", String(Math.floor(NOW / 1000) + 3600)],
+    ])("keeps it with %s, with or without its row", (_name, until) => {
+      expect(decideReaperAction(keptMachine(60, until), facts())).toEqual({ action: "keep" });
+      expect(decideReaperAction(keptMachine(60, until), facts({ job: kgRow }))).toEqual({ action: "keep" });
+    });
+
+    it("destroys it past durable_until, its row present", () => {
+      const machine = keptMachine(2 * 86_400, String(Math.floor(NOW / 1000) - 60));
+      expect(decideReaperAction(machine, facts({ job: kgRow }))).toEqual({ action: "destroy", rule: "durable-expired", ageSeconds: 2 * 86_400, job: null });
+    });
+
+    it("destroys it when durable_until is corrupt, carrying the stamp and logging nothing", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      expect(decideReaperAction(keptMachine(60, "soon"), facts()))
+        .toEqual({ action: "destroy", rule: "durable-expired", ageSeconds: 60, job: null, corruptStamp: "soon" });
+      expect(warn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("machines the sweep never judges", () => {
+    it("keeps a destroyed machine that would otherwise be an orphan", () => {
+      expect(decideReaperAction(sessionMachine(5 * 3600, { state: "destroyed" }), facts())).toEqual({ action: "keep" });
+    });
+
+    it("keeps another orchestrator's machine that would otherwise be an orphan", () => {
+      const other = sessionMachine(5 * 3600, { metadata: { orchestrator_app: "other-orchestrator" } });
+      expect(decideReaperAction(other, facts())).toEqual({ action: "keep" });
+    });
+
+    it("judges every machine when this orchestrator's app is unknown", () => {
+      const other = sessionMachine(5 * 3600, { metadata: { orchestrator_app: "other-orchestrator" } });
+      expect(decideReaperAction(other, facts({ ownerApp: null })).action).toBe("destroy");
+    });
+  });
 });

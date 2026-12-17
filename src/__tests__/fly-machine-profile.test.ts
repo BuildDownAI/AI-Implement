@@ -79,6 +79,15 @@ describe("decideClaim", () => {
   it("same dispatch re-claims a pending (no id) hold at the same attempt", () => {
     expect(decideClaim(held(undefined, "d1", 1), "d1", 1, 500)).toMatchObject({ kind: "grant", machineId: null });
   });
+  // As `release` leaves it: released at 100 with the shortest idle timeout a profile allows (60 s).
+  const released: KeptMachineState = { ...idle("A", 100), app: "app-a", expiresAt: 100 + 60_000 };
+  it("an unheld machine at or past its expiry: answers null, holds no machine, and names the one left behind", () => {
+    expect(decideClaim(released, "d1", 1, 60_100)).toEqual({ kind: "grant", machineId: null, next: held(undefined, "d1", 1, 60_100), expired: "A" });
+    expect(decideClaim(released, "d1", 1, 90_000)).toEqual({ kind: "grant", machineId: null, next: held(undefined, "d1", 1, 90_000), expired: "A" });
+  });
+  it("an unheld machine before its expiry: takes the hold, which carries no expiry", () => {
+    expect(decideClaim(released, "d1", 1, 60_099)).toEqual({ kind: "grant", machineId: "A", next: { ...held("A", "d1", 1, 60_099), app: "app-a" } });
+  });
 });
 
 describe("decideAttach", () => {

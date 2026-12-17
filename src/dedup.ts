@@ -77,6 +77,17 @@ function ensureDispatchedColumns(): void {
   }
 }
 
+/**
+ * AII-2029: `action_key` names one record of one destroy (the reaper keys it by its sweep and the machine),
+ * so a record step that runs again after its write adds no second row. Other writers leave it NULL, which never conflicts.
+ */
+function ensureReaperActionKey(): void {
+  if (!db) return;
+  const names = new Set((db.prepare("PRAGMA table_info(reaper_actions)").all() as Array<{ name: string }>).map((c) => c.name));
+  if (!names.has("action_key")) db.exec("ALTER TABLE reaper_actions ADD COLUMN action_key TEXT");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_reaper_action_key ON reaper_actions(action_key)");
+}
+
 function ensureAdminSessionColumns(): void {
   if (!db) return;
   const info = db.prepare("PRAGMA table_info(admin_sessions)").all() as Array<{ name: string }>;
@@ -815,6 +826,7 @@ export function getDb(): Database.Database {
     db.exec(`
       CREATE INDEX IF NOT EXISTS idx_reaper_created_at ON reaper_actions(created_at)
     `);
+    ensureReaperActionKey();
     db.exec(`
       CREATE TABLE IF NOT EXISTS chatgpt_pairing_codes (
         code_hash  TEXT PRIMARY KEY,
@@ -924,21 +936,27 @@ export interface ReaperSummary {
   byRule: Record<string, number>;
 }
 
+/**
+ * Writes one `reaper_actions` row, at `createdAt` when given (else now). A row with an `actionKey` is written once:
+ * a second write with the same key changes nothing.
+ */
 export function recordReaperAction(
-  action: Omit<ReaperAction, "id" | "createdAt">,
+  action: Omit<ReaperAction, "id" | "createdAt"> & { createdAt?: number; actionKey?: string },
 ): void {
   getDb()
     .prepare(
-      "INSERT INTO reaper_actions (created_at, rule_matched, machine_id, tenant_id, issue_identifier, age_seconds, dry_run) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO reaper_actions (created_at, rule_matched, machine_id, tenant_id, issue_identifier, age_seconds, dry_run, action_key)"
+        + " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (action_key) DO NOTHING",
     )
     .run(
-      Date.now(),
+      action.createdAt ?? Date.now(),
       action.ruleMatched,
       action.machineId,
       action.tenantId ?? null,
       action.issueIdentifier ?? null,
       action.ageSeconds ?? null,
       action.dryRun ? 1 : 0,
+      action.actionKey ?? null,
     );
 }
 

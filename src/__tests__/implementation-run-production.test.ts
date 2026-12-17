@@ -613,7 +613,7 @@ describe("production deps", () => {
       expect(d.readLaunchServe?.({ ...INPUT, backend })).toBe(true);
       const launch = backend === "local-docker" ? input.launchImplementationLocalSession : input.launchImplementationFlySession;
       const args = vi.mocked(launch).mock.calls[0]![0];
-      expect(args).toMatchObject({ serve: { identityKey: "public-identity-key", runnerId: INPUT.dispatchId } });
+      expect(args).toMatchObject({ dispatchId: INPUT.dispatchId, serve: { identityKey: "public-identity-key" } });
       expect(appendLogIfAbsent).toHaveBeenCalledWith(expect.objectContaining({
         dispatchId: "d-1", executionMode: backend, machineId: backend === "fly-machines" ? "m-1" : "c-1", machineNonce: "MACHINE-NONCE",
       }));

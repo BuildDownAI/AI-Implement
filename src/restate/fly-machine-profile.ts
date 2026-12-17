@@ -84,6 +84,8 @@ export interface KeptMachineState {
   app?: string;
   lastUsedAt: number;
   heldBy: MachineHold | null;
+  /** When `release` scheduled `expire` (epoch ms); a claim at or after it treats the machine as none. Unset while held, and in state written before it was recorded. */
+  expiresAt?: number;
 }
 
 const claimSchema = z.object({ dispatchId: z.string().min(1), attempt: z.number().int().min(1).optional(), app: z.string().min(1).optional() }).strict();
@@ -93,7 +95,8 @@ const expireSchema = z.object({ releasedAt: z.number() }).strict();
 
 export type ClaimDecision =
   | { kind: "conflict"; message: string }
-  | { kind: "grant"; machineId: string | null; next: KeptMachineState };
+  /** `expired` names a machine past its expiry that the claim left behind, for the handler to log. */
+  | { kind: "grant"; machineId: string | null; next: KeptMachineState; expired?: string };
 
 /** Pure: who may take the kept machine. `now` stamps `lastUsedAt` on a new or changed hold. */
 export function decideClaim(machine: KeptMachineState | null, dispatchId: string, attempt: number, now: number): ClaimDecision {
@@ -107,6 +110,11 @@ export function decideClaim(machine: KeptMachineState | null, dispatchId: string
     }
     if (attempt === held.attempt) return { kind: "grant", machineId: machine.machineId ?? null, next: machine };
     return { kind: "grant", machineId: machine.machineId ?? null, next: { ...machine, lastUsedAt: now, heldBy: { dispatchId, attempt } } };
+  }
+  // Past its expiry a machine is due for destruction, whether `expire` failed or has not run yet, so it is never handed out:
+  // the reaper destroys it once its `durable_until` passes, even under a new run.
+  if (machine?.machineId !== undefined && machine.expiresAt !== undefined && now >= machine.expiresAt) {
+    return { kind: "grant", machineId: null, next: { lastUsedAt: now, heldBy: { dispatchId, attempt } }, expired: machine.machineId };
   }
   const next: KeptMachineState = { ...(machine?.machineId ? { machineId: machine.machineId } : {}), ...(machine?.app ? { app: machine.app } : {}), lastUsedAt: now, heldBy: { dispatchId, attempt } };
   return { kind: "grant", machineId: machine?.machineId ?? null, next };
@@ -279,6 +287,9 @@ export function createFlyMachineProfile(deps: FlyMachineProfileDeps) {
       return { machineId: null };
     }
     if (decision.next !== machine) ctx.set<KeptMachineState>(MACHINE_KEY, decision.next);
+    if (decision.expired !== undefined) {
+      ctx.console.warn(`[FlyMachineProfile] claim ${ctx.key} left machine ${decision.expired} behind: it is past its expiry, and the reaper destroys it once its ${DURABLE_UNTIL_KEY} passes`);
+    }
     ctx.console.info(`[FlyMachineProfile] claim ${ctx.key} dispatch=${input.dispatchId} attempt=${attempt} machine=${decision.machineId ?? "none"}`);
     return { machineId: decision.machineId };
   }
@@ -347,7 +358,7 @@ export function createFlyMachineProfile(deps: FlyMachineProfileDeps) {
       }
       ctx.clear(MACHINE_KEY);
     } else {
-      ctx.set<KeptMachineState>(MACHINE_KEY, { machineId, ...(app !== undefined && { app }), lastUsedAt: now, heldBy: null });
+      ctx.set<KeptMachineState>(MACHINE_KEY, { machineId, ...(app !== undefined && { app }), lastUsedAt: now, heldBy: null, expiresAt: now + idleTimeoutMs });
     }
     ctx.console.info(`[FlyMachineProfile] release ${ctx.key} by ${input.dispatchId} machine=${machineId} scrubbed=${scrubbed}`);
     // Scheduled on both paths (the machine is already gone on the failure path, so it is a no-op).

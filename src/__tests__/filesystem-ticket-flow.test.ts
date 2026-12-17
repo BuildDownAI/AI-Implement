@@ -139,6 +139,7 @@ describe("filesystem tickets through the local PR loop", () => {
       mapping: filesystemMapping(),
       issue: { id: "filesystem:FS:FS-1", identifier: "FS-1", title: "Iteration" },
       prNumber: 1,
+      dispatchId: "fs-dispatch-1",
       githubToken: "fake-gh-token",
       image: missing === "image" ? "" : "ai-implement-runner:local",
       orchestratorUrl: "http://host.docker.internal:8080",

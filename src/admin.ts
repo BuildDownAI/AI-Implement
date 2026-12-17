@@ -98,7 +98,7 @@ import { getDeployPolicy, getLastActedCommit, setDeployPolicy, type DeployPolicy
 import { getDeployStartedAt, isDeployHeld } from "./deploy-hold.js";
 import { getInFlightWork } from "./in-flight-work.js";
 import { notifyText } from "./notify.js";
-import { getLastSweepAt } from "./reaper.js";
+import { getLastSweepAt, REAPER_RULES } from "./reaper.js";
 import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, getIssueEnrichment } from "./log.js";
 import { getStepsByJobId } from "./step-log.js";
 import { destroyMachineRecorded } from "./backend-run.js";
@@ -1291,7 +1291,7 @@ export function handleAdminRequest(
 
     if (url === "/api/reaper/summary" && method === "GET") {
       const summary = getReaperSummary();
-      json(res, 200, { ...summary, lastSweepAt: getLastSweepAt() });
+      json(res, 200, { ...summary, lastSweepAt: getLastSweepAt(), rules: REAPER_RULES });
       return true;
     }
 

@@ -662,7 +662,8 @@ it.each([undefined, "restate-identity"])("Fly gap-fill persists serve evidence b
   createProductionImplementationRunServices(input);
   const deps = captured.deps as ImplementationRunDependencies;
   vi.mocked(dispatchFlyGapfill).mockImplementationOnce(async args => {
-    expect(args.serve).toEqual({ identityKey: identityKey ?? "", runnerId: run.dispatchId });
+    expect(args.serve).toEqual({ identityKey: identityKey ?? "" });
+    expect(args.dispatchId).toBe(run.dispatchId);
     args.onBeforeLaunch({ cpuKind: "shared", cpus: 1, memoryMb: 1024 }, "NONCE-SENTINEL", "resolved-image");
     expect(intents.get(run.dispatchId)).toMatchObject({ flyApp: "sessions", accepted: false });
     expect(ordinaryIntents.get(run.dispatchId)?.snapshot).toEqual({ serve: true, flyApp: "sessions" });

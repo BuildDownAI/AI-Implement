@@ -333,12 +333,13 @@ describe("launchPlanningSession", () => {
   const reservation = { dispatchId: "d-1", admission: { ok: true, admissionGeneration: 3, release: vi.fn() } } as never;
 
   /** What the real dispatchSession (src/index.ts) hands its backend: the callback URL and minted run tokens only when
-   *  the config carries both callback settings, else empty. */
-  const backendArgs = (c: AppConfig) => {
+   *  the config carries both callback settings, else empty; and the held reservation's dispatch id, else a minted one. */
+  const backendArgs = (c: AppConfig, held?: { dispatchId: string }) => {
     const callback = Boolean(c.runnerCallbackBaseUrl && c.runnerTokenSecret);
     return {
       sessionToken: "SESSION", machineNonce: "NONCE",
       runnerCallbackUrl: callback ? c.runnerCallbackBaseUrl! : "", runToken: callback ? "RUN" : "", runProgressToken: callback ? "PROGRESS" : "",
+      dispatchId: held?.dispatchId ?? "d-minted",
     };
   };
 
@@ -385,8 +386,8 @@ describe("launchPlanningSession", () => {
     vi.mocked(managed.isManagedProject).mockReturnValue(false);
     vi.mocked(auth.getInstallationToken).mockResolvedValue("CONTROL-TOKEN-SECRET");
     vi.mocked(auth.getScopedInstallationToken).mockResolvedValue(scopedToken());
-    dispatchSession.mockImplementation(async (c, _p, _i, _m, _pr, _rm, opts) => {
-      const r = await opts.backend({ ...backendArgs(c), managedAuth: { kind: "legacy" }, markLaunchAttempted: () => {} });
+    dispatchSession.mockImplementation(async (c, _p, _i, _m, _pr, _rm, opts, held) => {
+      const r = await opts.backend({ ...backendArgs(c, held), managedAuth: { kind: "legacy" }, markLaunchAttempted: () => {} });
       return { admitted: true, machineId: r.machineId, executionMode: r.executionMode };
     });
   });
@@ -485,7 +486,7 @@ describe("launchPlanningSession", () => {
   it("a throw before markLaunchAttempted is rejected", async () => {
     vi.mocked(auth.getInstallationToken).mockRejectedValue(new Error("mint failed"));
     dispatchSession.mockImplementation(async (_c, _p, _i, _m, _pr, _rm, opts) => {
-      await opts.backend({ sessionToken: "s", machineNonce: "n", runnerCallbackUrl: "", runToken: "", managedAuth: { kind: "legacy" }, markLaunchAttempted: () => {} });
+      await opts.backend({ sessionToken: "s", machineNonce: "n", runnerCallbackUrl: "", runToken: "", dispatchId: "d-1", managedAuth: { kind: "legacy" }, markLaunchAttempted: () => {} });
     });
     expect(await call({ reservation })).toEqual({ outcome: "rejected", executionMode: "local-docker" });
   });
@@ -523,13 +524,13 @@ describe("launchPlanningSession", () => {
       launches = [];
       bootstrapTaken = false;
       attempted = vi.fn();
-      dispatchSession.mockImplementation(async (c, _p, _i, _m, _pr, _rm, opts) => {
+      dispatchSession.mockImplementation(async (c, _p, _i, _m, _pr, _rm, opts, held) => {
         expect(opts.managedAuth.workflowFile).toBe(mapping.planningWorkflowFile);
         // The decision prepareManagedDispatch returns for this launch's reservation, project and backend.
         const { decision, bootstrap } = makeLaunchDecision(snapshot, opts.backendKind, { dispatchId: "d-1", projectKey: issue.scopeKey });
         launches.push(bootstrap);
         if (bootstrapTaken) decision.takeBootstrap();
-        const r = await opts.backend({ ...backendArgs(c), managedAuth: decision, markLaunchAttempted: attempted });
+        const r = await opts.backend({ ...backendArgs(c, held), managedAuth: decision, markLaunchAttempted: attempted });
         return { admitted: true, machineId: r.machineId, executionMode: r.executionMode };
       });
       vi.mocked(docker.startLocalRunnerContainer).mockResolvedValue({ containerId: "c-1", containerName: "n" } as never);
@@ -611,6 +612,14 @@ describe("launchPlanningSession", () => {
     expect(vi.mocked(flyMachines.createMachine).mock.calls[0][2].config.guest).toEqual({
       cpu_kind: machineCpuKind, cpus: 4, memory_mb: 8192,
     });
+  });
+
+  it("opted-out Fly planning stamps the reservation's dispatch id on its machine", async () => {
+    const actual = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
+    vi.mocked(flyMachines.buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);
+    vi.mocked(flyMachines.createMachine).mockResolvedValue({ id: "m-tag", name: "tag" } as never);
+    await call({ config: { ...baseConfig, flySessionsToken: "ft", flySessionsApp: "fa" }, execPath: "fly-machines", reservation });
+    expect(vi.mocked(flyMachines.createMachine).mock.calls[0][2].config.metadata?.dispatch_id).toBe("d-1");
   });
 
   it("opted-out Fly launch: the machine input matches the fixture", async () => {

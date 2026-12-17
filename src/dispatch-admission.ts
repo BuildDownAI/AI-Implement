@@ -571,11 +571,10 @@ export interface StaleAdmissionSweepResult {
 }
 
 /**
- * Age-based reconciliation sweep, mirroring reaper.ts's own SWEEP_MACHINE_MAX_AGE_MS
- * pattern: candidate rows are Legacy reservations still unreleased past `maxAgeMs`,
+ * Age-based reconciliation sweep: candidate rows are Legacy reservations still unreleased past `maxAgeMs`,
  * whether or not a matching `dispatch_log` row was ever written. Restate owns
  * its own deadline/termination wait and must never enter this Legacy sweep.
- * Intended to run once per poll cycle alongside `sweepOrphanedMachines`.
+ * Intended to run once per poll cycle alongside the machine reaper's sweep (`sweepMachines`).
  *
  * A candidate is only released once `confirmTerminated` resolves `true` for it — the
  * caller is expected to check the actual backend (GHA run status, Fly machine state,

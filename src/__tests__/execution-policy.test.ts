@@ -136,7 +136,7 @@ describe("workflow probe: supportsExecutionPolicy", () => {
 describe("Fly and local never accept the opt-in or the launch variable", () => {
   const fly = {
     image: "img", issueId: "i", issueIdentifier: "ENG-1", issueTitle: "t", issueDescription: "d", owner: "o", repo: "r",
-    defaultBranch: "main", githubToken: "gt", sessionToken: "st", machineNonce: "n",
+    defaultBranch: "main", githubToken: "gt", sessionToken: "st", machineNonce: "n", dispatchId: "d",
   };
   const local = { ...fly, image: "local", orchestratorUrl: "http://host" };
   const names = [EPHEMERAL_FULL_ACCESS_EXTRA_ENV, "AI_IMPLEMENT_EXECUTION_POLICY", "ai_implement_execution_policy"];

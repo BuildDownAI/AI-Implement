@@ -316,8 +316,8 @@ describe("JiraProvider lifecycle status setters", () => {
     expect(fake.calls).toHaveLength(2);
   });
 
-  it("clearWorkingState refuses to reset an already-Merged issue (reaper max-age sweep)", async () => {
-    // The reaper's resetTicket path also clears dedup; with the status write refused
+  it("clearWorkingState refuses to reset an already-Merged issue (stuck-run reset)", async () => {
+    // The stuck watchdog's bounded cleanup also clears dedup; with the status write refused
     // the issue stays out of the Ready/"Plan Approved" dispatch bucket, so cleared
     // dedup cannot re-dispatch already-merged work.
     const fake = fakeFetch({ [FIELDS]: FIELDS_REPLY, [STATUS_READ]: statusRead("Merged") }).install(); // guard pre-read

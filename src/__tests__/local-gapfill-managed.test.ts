@@ -43,6 +43,7 @@ function input(extra: Record<string, unknown> = {}) {
     runnerCallbackUrl: "http://cb",
     runToken: "run-token",
     retryPolicy: null,
+    dispatchId: "d-1",
     ...extra,
   };
 }

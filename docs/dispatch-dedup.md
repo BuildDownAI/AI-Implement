@@ -83,6 +83,5 @@ blocked` when it clears. The Blockers page lists a parked candidate with reason 
 phase it would run next. The gate checks `dedup` before `parked`, the page the reverse, so an
 issue with both rows logs `dedup` but shows `parked`.
 
-Mappings that share a `ticketingProvider` are asked through one sample mapping, as the
-reaper's sweep does; per-mapping tracker instances of the same provider id are not
-distinguished.
+Mappings that share a `ticketingProvider` are asked through one sample mapping;
+per-mapping tracker instances of the same provider id are not distinguished.

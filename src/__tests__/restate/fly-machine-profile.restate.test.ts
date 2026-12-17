@@ -267,6 +267,8 @@ describe("FlyMachineProfile kept machine", () => {
     expect(mine[0]).toMatch(new RegExp(`^clear:${machineId}:\\{"durable_until":"\\d{10}"\\}$`));
     expect(mine.some((c) => c.startsWith("meta:"))).toBe(false);
     expect((await h.status())).toMatchObject({ machineId, heldBy: null });
+    const { expiresAt, lastUsedAt } = (await h.status())!;
+    expect(expiresAt).toBe(lastUsedAt + FLY_MACHINE_PROFILE_DEFAULTS["kg-refresh"].idleTimeoutMs);
     const rows = await eventually(() => h.expires(), (found) => found.length === 1, { label: "one scheduled FlyMachineProfile.expire", timeoutMs: 30_000 });
     expect(rows).toHaveLength(1);
   }, 30_000);
@@ -479,6 +481,28 @@ describe("FlyMachineProfile kept machine", () => {
     await h.call("release", { dispatchId: "d1" });
     await eventually(() => h.status(), (m) => m === null, { label: "machine cleared by expire", timeoutMs: 20_000, intervalMs: 50 });
     expect(shortFly.calls).toContain(`destroy:${machineId}`);
+  }, 30_000);
+
+  it.each(labels)("a claim after a failed expire answers null and leaves the expired machine behind (%s)", async (label) => {
+    const key = fresh();
+    const h = mk(() => short, label, key);
+    const machineId = `m-${randomUUID()}`;
+    await h.call("claim", { dispatchId: "d1" });
+    await h.call("attach", { dispatchId: "d1", machineId });
+    shortFly.failDestroyWith = "(500)";
+    try {
+      await h.call("release", { dispatchId: "d1" });
+      const [expire] = await eventually(() => h.expires(), (rows) => rows.length === 1 && rows[0].status === "completed",
+        { label: "the scheduled expire ended", timeoutMs: 20_000, intervalMs: 50 });
+      expect(expire.completion_result).toBe("failure");
+    } finally {
+      shortFly.failDestroyWith = null;
+    }
+    expect(await h.status()).toMatchObject({ machineId, heldBy: null });
+    const before = mark(shortFly);
+    expect(await h.call("claim", { dispatchId: "d2" })).toEqual({ machineId: null });
+    expect(await h.status()).toEqual({ lastUsedAt: expect.any(Number), heldBy: { dispatchId: "d2", attempt: 1 } });
+    expect(shortFly.calls.length).toBe(before);
   }, 30_000);
 
   it.each(labels)("a scrub that always fails still destroys the machine, clears it, and releases (%s)", async (label) => {

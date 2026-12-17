@@ -354,7 +354,7 @@ export function createImplementationGapfillDependencies(input: ImplementationRun
           if (run.backend === "fly-machines") {
             const result = await dispatchFlyGapfill({ implementationSandbox: decideImplementationSandbox({ protectedLaunch: decision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }), ...common, issue, issueDescription, owner: mapping.owner, repo: mapping.repo,
               issueIdentifier: run.issueIdentifier, scopeKey: run.teamKey, allTeamKeys: Object.keys(getMappings()),
-              serve: { identityKey: input.restateIdentityKey ?? "", runnerId: run.dispatchId },
+              serve: { identityKey: input.restateIdentityKey ?? "" },
               flySessionsToken: config.flySessionsToken!, flySessionsApp: flyApp!,
               flySessionsRegion: config.flySessionsRegion, flyOrchestratorApp: config.flyOrchestratorApp,
               sessionImage: config.sessionImage, runnerCallbackBaseUrl: config.runnerCallbackBaseUrl,
@@ -365,7 +365,7 @@ export function createImplementationGapfillDependencies(input: ImplementationRun
           } else {
             const modelAuthUrl = config.localRunnerOrchestratorUrl ?? config.runnerCallbackBaseUrl ?? "";
             const result = await dispatchLocalGapfill({ ...common,
-              serve: { identityKey: input.restateIdentityKey ?? "", runnerId: run.dispatchId },
+              serve: { identityKey: input.restateIdentityKey ?? "" },
               issue: { id: issue.issueId, identifier: issue.issueIdentifier, title: issue.issueTitle ?? issue.issueId,
                 description: issueDescription ?? issue.issueTitle ?? issue.issueId },
               image: localImage, orchestratorUrl: modelAuthUrl,

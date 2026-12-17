@@ -121,12 +121,12 @@ describe("PlanningRun launch for an opted-in project (AII-1391)", () => {
     vi.mocked(readAdmission).mockReturnValue({ dispatchId: "d-1", generation: 3, releasedAt: null } as never);
     vi.mocked(recordDispatchFailure).mockReturnValue({ tripped: true, failures: 3 } as never);
     vi.spyOn(console, "error").mockImplementation(() => {});
-    dispatchSession.mockImplementation(async (_c, _p, _i, _m, _pr, _rm, opts) => {
+    dispatchSession.mockImplementation(async (_c, _p, _i, _m, _pr, _rm, opts, held) => {
       // The decision prepareManagedDispatch returns for this launch's reservation, project and backend.
       const { decision } = makeLaunchDecision(snapshot, opts.backendKind, { dispatchId: "d-1", projectKey: issue.scopeKey });
       const r = await opts.backend({
         sessionToken: "S", machineNonce: "N", runnerCallbackUrl: "https://orch.example.test", runToken: "R",
-        managedAuth: decision, markLaunchAttempted: attempted,
+        dispatchId: held.dispatchId, managedAuth: decision, markLaunchAttempted: attempted,
       });
       return { admitted: true, machineId: r.machineId, executionMode: r.executionMode };
     });

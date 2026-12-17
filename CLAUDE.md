@@ -121,7 +121,8 @@ Entry points for areas that are easy to miss. Each names the module to start fro
 | Merge reconciliation | `src/reconciliation.ts`, `src/reconcile-merged.ts`, `src/poll-merged-prs.ts` | |
 | Workflow sync to target repos | `src/workflow-sync.ts`, `src/workflow-sync-queue.ts` | [docs/workflow-sync.md](docs/workflow-sync.md) |
 | `/ai-implement` comment rail | `src/webhook.ts`, `src/comment-gapfill-drain.ts` | [docs/comment-gapfill-rail.md](docs/comment-gapfill-rail.md) |
-| Stuck-run recovery | `src/reaper.ts`, `src/stuck-watchdog.ts` | |
+| Stuck-run recovery | `src/stuck-watchdog.ts` | |
+| Machine reaper (orphaned and leftover Fly machines) | `src/restate/machine-reaper.ts`, `src/reaper.ts` | [docs/restate.md](docs/restate.md#the-machinereaper-object) |
 | Per-team dispatch capacity | `src/poll-selection.ts` | |
 | Run classification and autopsy | `src/completion-classification.ts`, `src/run-autopsy.ts` | |
 | Admin SSO / OIDC, roles, page grants | `src/oauth/`, `src/admin-session.ts`, `src/access-entries.ts`, `src/access-page-grants.ts` | [docs/access-model.md](docs/access-model.md) |

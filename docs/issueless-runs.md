@@ -500,7 +500,7 @@ While a runner step is in flight, `status` and `get_kg_status` also show `runner
 if (job.phase === "kg-refresh") return;
 ```
 
-The stuck-watchdog path re-queues issues through the ticketing system. Since there is no tracker issue, that path would corrupt state — the carve-out is required for every issueless run kind. The reaper (`src/reaper.ts`, line 138) likewise skips kg-refresh rows, since there is no provider record to look up; the workflow's deadlines are the only timeout.
+The stuck-watchdog path re-queues issues through the ticketing system. Since there is no tracker issue, that path would corrupt state — the carve-out is required for every issueless run kind. The reaper reads no ticketing system, and keeps a kg-refresh run's kept machine, a durable runner, until its `durable_until` passes (`decideReaperAction`, `src/reaper.ts`); the workflow's deadlines are the only timeout.
 
 ### Deploy interlock
 
@@ -754,7 +754,7 @@ Add one tool handler on `orchestratorTools` that runs the synchronous checks ins
 | Outcome notification | `src/notify.ts` (`notifyKgRefreshOutcome`) |
 | Completion classification | `src/completion-classification.ts` |
 | Stuck-watchdog carve-out | `src/stuck-watchdog.ts` (line 276) |
-| Reaper carve-out | `src/reaper.ts` (line 138) |
+| Reaper's durable-runner rule | `decideReaperAction` (`src/reaper.ts`) |
 | Deploy interlock | `src/in-flight-work.ts` (`getInFlightWork`) |
 | Operator cancel | `src/admin.ts` (`handleDestroySession`, kg-refresh branch), `src/index.ts` (`makeKgRefreshAdminDeps`) |
 | Admin log proxy | `src/admin.ts` (`GET /api/sessions/:id/logs`) |

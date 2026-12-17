@@ -65,6 +65,7 @@ const baseInput: SessionMachineInput = {
   sessionToken: "tok_abc",
   machineNonce: "nonce_def",
   anthropicApiKey: "sk-ant-test",
+  dispatchId: "dispatch-1",
 };
 const session = buildSessionMachineConfig(baseInput);
 
@@ -371,11 +372,11 @@ describe("app secrets through Machines REST", () => {
 
 describe("buildSessionMachineConfig", () => {
   it.each([false, true])("keeps runner service private with serve=%s", (enabled) => {
-    const serve = { identityKey: "publickeyv1_abc", runnerId: "run-42" };
+    const serve = { identityKey: "publickeyv1_abc" };
     const result = buildSessionMachineConfig({ ...baseInput, ...(enabled ? { serve } : {}) });
     expect(result.config).not.toHaveProperty("services");
     for (const [key, value] of Object.entries({
-      AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: serve.runnerId, RESTATE_IDENTITY_KEY: serve.identityKey,
+      AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: baseInput.dispatchId, RESTATE_IDENTITY_KEY: serve.identityKey,
     })) {
       if (enabled) expect(result.config.env).toHaveProperty(key, value);
       else expect(result.config.env).not.toHaveProperty(key);
@@ -384,10 +385,10 @@ describe("buildSessionMachineConfig", () => {
 
   it("makes serve values authoritative over extraEnv", () => {
     const env = buildSessionMachineConfig({ ...baseInput,
-      serve: { identityKey: "identity", runnerId: "run-42" },
+      serve: { identityKey: "identity" },
       extraEnv: { AI_IMPLEMENT_RUNNER_SERVE: "0", AI_IMPLEMENT_RUNNER_ID: "other", RESTATE_IDENTITY_KEY: "other" },
     }).config.env;
-    expect(env).toMatchObject({ AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: "run-42", RESTATE_IDENTITY_KEY: "identity" });
+    expect(env).toMatchObject({ AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: baseInput.dispatchId, RESTATE_IDENTITY_KEY: "identity" });
   });
 
   it("maps issue metadata to env vars", () => {
@@ -485,6 +486,7 @@ describe("buildSessionMachineConfig", () => {
       issue_id: "uuid-123",
       issue_identifier: "ENG-42",
       repo: "test-org/test-repo",
+      dispatch_id: "dispatch-1",
     });
   });
 
@@ -493,11 +495,11 @@ describe("buildSessionMachineConfig", () => {
     expect(result.config.metadata).toMatchObject({ purpose: "durable-runner", pipeline: "kg-refresh", dispatch_id: "d1" });
   });
 
-  it("leaves pipeline and dispatch_id out of a default session machine", () => {
+  it("stamps a session machine's dispatch_id and leaves pipeline out", () => {
     const metadata = buildSessionMachineConfig(baseInput).config.metadata!;
     expect(metadata.purpose).toBe("session");
     expect(metadata).not.toHaveProperty("pipeline");
-    expect(metadata).not.toHaveProperty("dispatch_id");
+    expect(metadata.dispatch_id).toBe("dispatch-1");
   });
 
   it("includes orchestrator_app in metadata when provided", () => {
@@ -1560,7 +1562,7 @@ describe("buildSessionMachineConfig — protected model bootstrap (AII-500)", ()
 describe("buildSessionMachineConfig — legacy config and protection key hiding (AII-1388)", () => {
   const base: SessionMachineInput = {
     image: "img", issueId: "id1", issueIdentifier: "ENG-42", issueTitle: "T", issueDescription: "D",
-    owner: "o", repo: "r", defaultBranch: "main", githubToken: "gt", sessionToken: "st", machineNonce: "n",
+    owner: "o", repo: "r", defaultBranch: "main", githubToken: "gt", sessionToken: "st", machineNonce: "n", dispatchId: "d-legacy",
   };
   const names = ["ENG_DB", "OPS_X", "GLOBAL"];
   const fixture = JSON.parse(
@@ -1568,6 +1570,8 @@ describe("buildSessionMachineConfig — legacy config and protection key hiding 
   ) as { a: { config: { metadata: Record<string, string> } }; b: { config: { metadata: Record<string, string> } } };
   fixture.a.config.metadata.implementation_sandbox = "agent-default:unprotected";
   fixture.b.config.metadata.implementation_sandbox = "agent-default:unprotected";
+  fixture.a.config.metadata.dispatch_id = "d-legacy";
+  fixture.b.config.metadata.dispatch_id = "d-legacy";
 
   it("is byte-identical to the pre-change config for a listing without the key", () => {
     const common = { ...base, teamKey: "eng", teamSecretNames: names, allTeamKeys: ["eng", "ops"] };
