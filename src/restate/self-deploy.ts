@@ -360,7 +360,8 @@ export function createSelfDeploy(deps: SelfDeployDeps) {
   }
   return restate.object({ name: "SelfDeploy", handlers: {
     start: restate.handlers.object.exclusive({ input: serde.zod(startSchema) }, start),
-    buildImages: restate.handlers.object.shared({ ingressPrivate: true, inactivityTimeout: 65 * 60_000, abortTimeout: 70 * 60_000, input: serde.zod(buildInputSchema) }, buildImages),
+    // Up to four sequential 20-minute builds (two registries x two images) must fit before the handler limit.
+    buildImages: restate.handlers.object.shared({ ingressPrivate: true, inactivityTimeout: 85 * 60_000, abortTimeout: 90 * 60_000, input: serde.zod(buildInputSchema) }, buildImages),
     imagesBuilt: restate.handlers.object.exclusive({ ingressPrivate: true, input: serde.zod(z.object({ error: z.string().nullable() }).strict()) }, imagesBuilt),
     checkDrain: restate.handlers.object.exclusive({ ingressPrivate: true }, checkDrain),
     // A built deploy makes one flyctl attempt with a twenty-minute deadline per effect.
