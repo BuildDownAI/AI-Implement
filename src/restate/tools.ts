@@ -35,7 +35,7 @@ import { setBuilddownAccess, type AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, resolveReviewProcessId, type RepoMapping } from "../config.js";
-import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByDispatchId, getJobByMachineId, parseFailureJson, type Job } from "../log.js";
+import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByDispatchId, getJobByMachineId, listParkedIssues, parseFailureJson, type Job } from "../log.js";
 import {
   classifyFlySecretNames, listAppSecrets, FlyApiError, getMachine, listMachines, fetchMachineLogs, readMachineExit,
   type Machine,
@@ -2502,6 +2502,22 @@ export const unparkIssueTool = tool(
   },
 );
 
+export const LIST_PARKED_ISSUES_DESCRIPTION =
+  "Lists every issue the dispatch breaker has parked, newest park first: dispatch has stopped for that phase until someone unparks it. Each entry holds identifier, title, teamKey, repo, phase, failures, lastConclusion, lastFailureAt, parkedAt and issueId; a value the orchestrator does not know is null. Optional teamKey keeps only the parks whose breaker row recorded that project; a park with no recorded project appears only in the unfiltered list, and an unknown teamKey returns an empty array. Clear a park with unpark_issue, but fix its cause first or the issue parks again.";
+
+export const listParkedIssuesTool = tool(
+  {
+    description: LIST_PARKED_ISSUES_DESCRIPTION,
+    input: z.object({ teamKey: z.string().optional() }).strict(),
+    role: "user",
+    operation: "read",
+  },
+  async (_ctx, input): Promise<ToolResponse> => {
+    const result = listParkedIssues(input.args.teamKey);
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
 /** The Stardog test step's budget: long enough for a sleeping endpoint (2–5 min) to wake. */
 export const STARDOG_TEST_MAX_RETRY_DURATION_MS = 6 * 60_000;
 /** Production pause between tries. Tests pass 0. */
@@ -2742,5 +2758,6 @@ export const orchestratorTools = restate.service({
     list_dispatch_reservations: listDispatchReservationsTool,
     release_dispatch_reservation: releaseDispatchReservationTool,
     unpark_issue: unparkIssueTool,
+    list_parked_issues: listParkedIssuesTool,
   },
 });

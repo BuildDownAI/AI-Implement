@@ -3742,6 +3742,101 @@ describe("unpark_issue (AII-2018)", () => {
   });
 });
 
+describe("list_parked_issues (AII-2510)", () => {
+  let tools: typeof ToolsModule;
+  let log: typeof LogModule;
+  let breaker: typeof import("../dispatch-breaker.js");
+  let db: ReturnType<typeof import("../dedup.js").getDb>;
+  const parse = (r: { content: { text: string }[] }) => JSON.parse(r.content[0].text);
+  const call = (args: { teamKey?: string } = {}, caller = HUMAN_USER) =>
+    tools.listParkedIssuesTool(fakeContext("list_parked_issues"), { caller, args });
+
+  /** Three failures trip the breaker at its default threshold, recording the phase and project. */
+  function parkThree(issueId: string, project: string, identifier: string): void {
+    for (let i = 0; i < 3; i++) {
+      breaker.recordDispatchFailure(issueId, "implementation", "MAX_TURNS_EXHAUSTED", { project, identifier });
+    }
+  }
+  /** Distinct park times, since Date.now() can return the same millisecond twice. */
+  function setTimes(issueId: string, parkedAt: number, lastFailureAt: number | null): void {
+    db.prepare("UPDATE dispatch_breaker SET parked_at = ?, last_failure_at = ? WHERE issue_id = ?")
+      .run(parkedAt, lastFailureAt, issueId);
+  }
+
+  beforeEach(async () => {
+    const fixture = await testDb({ modules: {
+      tools: () => import("../restate/tools.js"),
+      log: () => import("../log.js"),
+      breaker: () => import("../dispatch-breaker.js"),
+      dedup: () => import("../dedup.js"),
+    } });
+    ({ tools, log, breaker } = fixture.modules);
+    db = fixture.modules.dedup.getDb();
+
+    // The log's team_key deliberately disagrees with the breaker's project: the filter must
+    // read the breaker row, because a pre-first-dispatch park has no log row at all.
+    log.appendLog(makeAppendLogEntry({
+      issueId: "issue-logged", issueIdentifier: "AII-1", issueTitle: "Logged issue",
+      repo: "org/logged", teamKey: "OTHER", phase: "implementation",
+    }));
+    parkThree("issue-logged", "AII", "AII-1");
+    setTimes("issue-logged", 2000, 9001);
+
+    // No dispatch_log row: the identifier and title come only from the breaker row.
+    parkThree("issue-no-log", "BET", "BET-2");
+    setTimes("issue-no-log", 1000, 8002);
+
+    // A park written with no project at all.
+    breaker.parkIssue("issue-null-project", "planning", "DISPATCH_FAILED", null);
+    setTimes("issue-null-project", 1500, null);
+
+    // A breaker row that never reached the threshold is not parked and must not appear.
+    breaker.recordDispatchFailure("issue-not-parked", "implementation", "FAILED", { project: "AII", identifier: "AII-9" });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("returns every parked issue newest first with every field, to a user", async () => {
+    const result = await call();
+    expect(result.isError).toBeUndefined();
+    expect(parse(result)).toEqual([
+      {
+        issueId: "issue-logged", identifier: "AII-1", title: "Logged issue", teamKey: "AII",
+        repo: "org/logged", phase: "implementation", failures: 3,
+        lastConclusion: "MAX_TURNS_EXHAUSTED", lastFailureAt: 9001, parkedAt: 2000,
+      },
+      {
+        issueId: "issue-null-project", identifier: null, title: null, teamKey: null,
+        repo: null, phase: "planning", failures: 0,
+        lastConclusion: "DISPATCH_FAILED", lastFailureAt: null, parkedAt: 1500,
+      },
+      {
+        issueId: "issue-no-log", identifier: "BET-2", title: null, teamKey: "BET",
+        repo: null, phase: "implementation", failures: 3,
+        lastConclusion: "MAX_TURNS_EXHAUSTED", lastFailureAt: 8002, parkedAt: 1000,
+      },
+    ]);
+  });
+
+  it("filters on the breaker's project, keeps the null-project row unfiltered, and excludes nonparked rows", async () => {
+    const issueIds = (rows: Array<{ issueId: string }>) => rows.map((r) => r.issueId);
+    const unfiltered = parse(await call());
+    expect(issueIds(unfiltered)).toEqual(["issue-logged", "issue-null-project", "issue-no-log"]);
+    expect(issueIds(unfiltered)).not.toContain("issue-not-parked");
+
+    expect(issueIds(parse(await call({ teamKey: "AII" })))).toEqual(["issue-logged"]);
+    expect(issueIds(parse(await call({ teamKey: "BET" })))).toEqual(["issue-no-log"]);
+    expect(parse(await call({ teamKey: "NOPE" }))).toEqual([]);
+    expect(issueIds(parse(await call({ teamKey: "AII" })))).not.toContain("issue-null-project");
+  });
+
+  it("rejects extra arguments at the strict SDK boundary", async () => {
+    const calls: RunCall[] = [];
+    await expect(invokeModelTool(tools.listParkedIssuesTool, "list_parked_issues", { unexpected: true }, calls))
+      .rejects.toThrow("deserialize");
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("set_kg_base_settings", () => {
   const caller: Caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] };
   let api: typeof import("../restate/tools.js");

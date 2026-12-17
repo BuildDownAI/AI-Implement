@@ -56,6 +56,7 @@ import {
   clearDispatchDedupTool,
   listDispatchReservationsTool,
   releaseDispatchReservationTool,
+  listParkedIssuesTool,
   type ToolResponse,
 } from "../restate/tools.js";
 import {
@@ -143,6 +144,7 @@ const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   clear_dispatch_dedup: clearDispatchDedupTool,
   list_dispatch_reservations: listDispatchReservationsTool,
   release_dispatch_reservation: releaseDispatchReservationTool,
+  list_parked_issues: listParkedIssuesTool,
 };
 
 /** The seven writes plus two privileged review-fix reads declare role: "admin"; every other discoverable tool is "user". */
@@ -1686,6 +1688,7 @@ describe("handleMcpRequest", () => {
         "get_session_machine",
         "list_session_machines",
         "get_issue_dispatch_status",
+        "list_parked_issues",
         "get_issue_report_card",
         "get_fleet_report",
         "get_reviewer_scorecard",
