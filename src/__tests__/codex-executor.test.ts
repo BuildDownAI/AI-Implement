@@ -546,7 +546,7 @@ describe("timeout, cancellation and termination", () => {
 
   it("terminates on timeout with INVOCATION_TIMEOUT and keeps partial telemetry", async () => {
     const partial = [ev({ type: "turn.started" }), ev({ type: "item.completed", item: { id: "m", type: "agent_message", text: "partial" } })];
-    const { executor, log } = make([{ stdout: partial, hang: true, dieOn: ["SIGTERM"] }]);
+    const { executor, log } = make([{ stdout: partial, hang: true, dieOn: ["SIGTERM"] }], { nowImpl: () => 0 });
     const result = await executor.invoke({ ...base, invocationTimeoutMs: 30 });
     expect(result.failure).toMatchObject({ code: "INVOCATION_TIMEOUT", retryable: false });
     expect(result.stdout).toBe("partial");
@@ -555,7 +555,7 @@ describe("timeout, cancellation and termination", () => {
   });
 
   it("escalates TERM to KILL and still resolves once the child dies", async () => {
-    const { executor, log } = make([{ hang: true, dieOn: ["SIGKILL"] }]);
+    const { executor, log } = make([{ hang: true, dieOn: ["SIGKILL"] }], { nowImpl: () => 0 });
     const result = await executor.invoke({ ...base, invocationTimeoutMs: 20 });
     expect(result.failure?.code).toBe("INVOCATION_TIMEOUT");
     expect(log[0].signals).toEqual(["SIGTERM", "SIGKILL"]);
@@ -579,7 +579,7 @@ describe("timeout, cancellation and termination", () => {
   });
 
   it("holds for recovery when the child ignores TERM and KILL, and refuses the next invocation", async () => {
-    const { executor, log, auth } = make([{ hang: true, dieOn: [] }]);
+    const { executor, log, auth } = make([{ hang: true, dieOn: [] }], { nowImpl: () => 0 });
     await expect(executor.invoke({ ...base, invocationTimeoutMs: 10 })).rejects.toBeInstanceOf(CodexRecoveryRequiredError);
     expect(log[0].signals).toEqual(["SIGTERM", "SIGKILL"]);
     // No session read/checkpoint while the child may still be alive.
@@ -590,7 +590,7 @@ describe("timeout, cancellation and termination", () => {
 
   it("keeps the shared profile held so no second executor can invoke while the child may live", async () => {
     const auth = makeAuth({ mode: "subscription" });
-    const first = make([{ hang: true, dieOn: [] }], {}, auth);
+    const first = make([{ hang: true, dieOn: [] }], { nowImpl: () => 0 }, auth);
     await expect(first.executor.invoke({ ...base, invocationTimeoutMs: 10 })).rejects.toMatchObject({ reason: "child_not_terminated" });
     const second = make([{ stdout: message("ok") }], {}, auth);
     await expect(second.executor.invoke(base)).rejects.toMatchObject({ category: "invocation_in_progress" });
@@ -620,7 +620,7 @@ describe("timeout, cancellation and termination", () => {
       return proc;
     }) as unknown as typeof spawn;
     const auth = makeAuth();
-    const executor = new CodexExecutor(workspace, { auth: auth.client, profileId: "p", allowRepositoryWrites: true, spawnImpl, termWaitMs: 50, killWaitMs: 50 });
+    const executor = new CodexExecutor(workspace, { auth: auth.client, profileId: "p", allowRepositoryWrites: true, spawnImpl, termWaitMs: 50, killWaitMs: 50, nowImpl: () => 0 });
     const result = await executor.invoke({ ...base, invocationTimeoutMs: 10 });
     expect(result.failure?.code).toBe("INVOCATION_TIMEOUT");
     expect(killSpy).toHaveBeenCalledWith(-4242, "SIGTERM");
@@ -1193,7 +1193,7 @@ describe("app-server trusted view (AII-1002)", () => {
   it("removes the view on timeout and cancel", async () => {
     const halting: CodexProtocolDriver["run"] = (i) =>
       new Promise((resolve) => i.io.halt.addEventListener("abort", () => resolve({ ...okResult(), stopReason: null })));
-    const { executor } = run([{ hang: true, dieOn: ["SIGTERM"] }], [], halting);
+    const { executor } = run([{ hang: true, dieOn: ["SIGTERM"] }], [], halting, { nowImpl: () => 0 });
     const result = await executor.invoke({ ...base, invocationTimeoutMs: 20 });
     expect(result.failure?.code).toBe("INVOCATION_TIMEOUT");
     expect(viewDirs()).toEqual([]);
@@ -1540,7 +1540,7 @@ describe("ChatGPT plan provider", () => {
 
   it("exec: leaves the sessions directory in place while a child may still be alive", async () => {
     testTempRoot("codex-sessions");
-    const { executor, log } = build(true, [{ hang: true, dieOn: [] }]);
+    const { executor, log } = build(true, [{ hang: true, dieOn: [] }], { nowImpl: () => 0 });
     await expect(executor.invoke({ ...base, invocationTimeoutMs: 10 })).rejects.toMatchObject({ reason: "child_not_terminated" });
     const home = log[0].env.CODEX_HOME;
     expect(home).not.toBe(selected);
