@@ -14,6 +14,7 @@ import { cloneReferenceRepos } from "./pipeline/steps/reference-repos.js";
 import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResult } from "./reference-repos.js";
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
+import { buildStudyBlock, runPlanningStudy, type PlanningStudyIssue } from "./planning-study.js";
 
 export type PlanningExecutorResult = { status: number | null; stdout: string; stderr: string };
 export type PlanningExecutor = (
@@ -144,7 +145,7 @@ export interface RunPlanningOptions {
   configured?: ConfiguredRunOptions;
   /** Serve-mode terminal delivery (AII-2476); absent callers keep the HTTP callback. */
   resultSink?: (body: import("./runner-callback.js").RunnerResultBody) => void | Promise<void>;
-  /** Serve-mode tool request. Nothing reads it yet. */
+  /** Serve-mode tool request. A configured run uses it for the pre-plan study (AII-2491); without it no study runs. */
   callTool?: RunnerCallTool;
 }
 
@@ -215,6 +216,10 @@ const INVALID_SNAPSHOT_REASON = "Configured planning failed (invalid_snapshot)";
 interface ConfiguredPlanningInput {
   workspaceDir: string;
   prompt: string;
+  /** The past lessons block of the envelope: appended to the prompt unless a study list takes its place. */
+  pastLessons?: string;
+  /** Present only when the runner service gave `runPlanning` a `callTool`; absent means no study. */
+  study?: { callTool: RunnerCallTool; issue: PlanningStudyIssue; referenceSection?: string };
   configured: ConfiguredRun;
   skills?: PlanningSkillInput;
   spawnImpl?: typeof spawn;
@@ -223,16 +228,17 @@ interface ConfiguredPlanningInput {
 }
 
 type ConfiguredPlanningOutcome =
-  | { ok: true; planningContext: string; attribution?: InvocationAttributionV1 }
+  | { ok: true; planningContext: string; excludedFiles: string[]; attribution?: InvocationAttributionV1 }
   | { ok: false; reason: string; attribution?: InvocationAttributionV1 };
 
 /**
- * Configured (opted-in) planning: one invocation through the shared selected stage executor with the frozen planning
- * selection. Model and timeout come from the snapshot; legacy model sources are not consulted. Never falls back to
+ * Configured (opted-in) planning: with a `study`, up to three study calls first, then one planning invocation, all
+ * through the one shared selected stage executor with the frozen planning selection. Model and timeout come from the snapshot; legacy model sources are not consulted. Never falls back to
  * the legacy executor, and never retries on another account. Success requires a readable Markdown plan.
  */
 async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise<ConfiguredPlanningOutcome> {
-  const { workspaceDir, prompt, configured, skills } = input;
+  const { workspaceDir, configured, skills } = input;
+  let prompt = input.pastLessons ? `${input.prompt}\n\n${input.pastLessons}` : input.prompt;
   const selection = configured.snapshot.stages.planning;
   let completed = false;
 
@@ -255,21 +261,33 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
     }) as unknown as typeof spawn;
 
     let result: LLMResult;
+    let excluded: string[] = [];
     try {
       const executor = configured.createExecutor({
         workspaceDir,
         legacy: new ClaudeCliExecutor(workspaceDir, "summary", false, guardedSpawn),
         logLevel: "summary",
       });
-      result = await executor.invoke({
-        prompt,
+      const callFields = {
         model: selection.model,
         invocationTimeoutMs: selection.invocationTimeoutMs,
-        agentStage: "planning",
+        agentStage: "planning" as const,
         stage: "plan",
-        callKind: "plan",
         ...(selection.agent === "claude" ? { maxTurns: configured.turnLimit("planning") ?? 50 } : {}),
-      });
+      };
+      if (input.study) {
+        const study = await runPlanningStudy({
+          executor,
+          invokeBase: { ...callFields, callKind: "plan-study" },
+          callTool: input.study.callTool,
+          issue: input.study.issue,
+          referenceSection: input.study.referenceSection,
+          workspaceDir,
+        });
+        excluded = study.retainedFiles;
+        if (study.list) prompt = `${input.prompt}\n\n${buildStudyBlock(study.list)}`;
+      }
+      result = await executor.invoke({ prompt, ...callFields, callKind: "plan" });
     } catch (err) {
       const attribution = (err as { attribution?: InvocationAttributionV1 } | null)?.attribution;
       return { ok: false, reason: describeConfiguredFailure(err), ...(attribution ? { attribution } : {}) };
@@ -280,7 +298,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
       const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
       return { ok: false, reason: configuredFailureText(category, result), ...attr };
     }
-    const planningContext = collectLocalPlanningContext(workspaceDir);
+    const planningContext = collectLocalPlanningContext(workspaceDir, excluded);
     if (!planningContext.trim()) {
       return {
         ok: false,
@@ -289,7 +307,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
       };
     }
     completed = true;
-    return { ok: true, planningContext, ...attr };
+    return { ok: true, planningContext, excludedFiles: excluded, ...attr };
   } finally {
     policy?.cleanup();
     // The executor has returned or thrown, so no child is running here; a possibly-live child holds inside finish().
@@ -297,12 +315,12 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
   }
 }
 
-function collectLocalPlanningContext(workspaceDir: string): string {
+function collectLocalPlanningContext(workspaceDir: string, excluded: readonly string[] = []): string {
   const dir = join(workspaceDir, "ai-output", "comments");
   if (!existsSync(dir)) return "";
   try {
     const files = readdirSync(dir)
-      .filter((n) => n.endsWith(".md"))
+      .filter((n) => n.endsWith(".md") && !excluded.includes(n))
       .sort();
     return files.map((n) => readFileSync(join(dir, n), "utf-8")).join("\n\n");
   } catch {
@@ -565,17 +583,43 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   prompt = withPlanningReadingRule(prompt);
   const skills = installPlanningSkills(skillsRepo, agentConfig);
   ({ prompt, results: referenceRepoResults } = await withPlanningReferenceRepos(prompt, { referenceRepos, callbackUrl, workspaceDir, fetchImpl: opts.fetchImpl }));
-  if (typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()) {
-    prompt += `\n\n${envelopePlanningContext.pastLessons}`;
-  }
+  const pastLessons = typeof envelopePlanningContext?.pastLessons === "string" && envelopePlanningContext.pastLessons.trim()
+    ? envelopePlanningContext.pastLessons
+    : undefined;
   if (configured) {
-    const outcome = await invokeConfiguredPlanning({ workspaceDir, prompt, configured, skills, spawnImpl: opts.spawnImpl, ownsLifecycle: true });
+    const referenceSection = referenceRepoResults.length > 0 ? buildReferenceReposSection(referenceRepoResults, "planning") : undefined;
+    const outcome = await invokeConfiguredPlanning({
+      workspaceDir,
+      prompt,
+      pastLessons,
+      ...(opts.callTool
+        ? {
+            study: {
+              callTool: opts.callTool,
+              issue: {
+                identifier: subs.ISSUE_IDENTIFIER,
+                title: subs.ISSUE_TITLE,
+                description: subs.ISSUE_DESCRIPTION,
+                parent: subs.PARENT,
+                siblings: subs.SIBLINGS,
+                dependencies: subs.DEPENDENCIES,
+              },
+              referenceSection,
+            },
+          }
+        : {}),
+      configured,
+      skills,
+      spawnImpl: opts.spawnImpl,
+      ownsLifecycle: true,
+    });
     if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution);
     await report({
       phase: "planning",
       workspaceDir,
       outcome: "success",
       ...(outcome.attribution ? { attribution: outcome.attribution } : {}),
+      ...(outcome.excludedFiles.length > 0 ? { excludeCommentFiles: outcome.excludedFiles } : {}),
       referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
@@ -608,7 +652,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
   const executor = opts.executor ?? defaultExecutor;
   let result: PlanningExecutorResult;
   try {
-    result = await executor(prompt, args, workspaceDir);
+    result = await executor(pastLessons ? `${prompt}\n\n${pastLessons}` : prompt, args, workspaceDir);
   } finally {
     policy.cleanup();
   }
