@@ -4,7 +4,28 @@ import { recordRechecks } from "./helpers/fixtures/setup-checks.js";
 import type { ImplementationRunDependencies, ImplementationRunInput } from "../restate/implementation-run-workflow.js";
 import type { ImplementationRunProductionInput } from "../restate/implementation-run-production.js";
 vi.mock("../agent-run-preparation.js", async original => ({ ...await original<object>(), persistedPreparationState: vi.fn(() => "absent"), loadStoredSnapshot: vi.fn(() => null) }));
-vi.mock("../backend-run.js", () => ({ classifyFlyMachine: vi.fn(async () => "started"), stopBackendRun: vi.fn(async () => true), destroyMachineRecorded: vi.fn(async () => {}) }));
+vi.mock("../backend-run.js", async () => ({
+  classifyFlyMachine: vi.fn(async () => "started"),
+  stopBackendRun: vi.fn(async () => true),
+  destroyMachineRecorded: vi.fn(async () => {}),
+  // The production composer now builds the serve readers through this helper (AII-2480).
+  // Dynamic imports reach the mocked modules at call time, so the Fly readers still hit the
+  // `getMachineRunnerAddress` and `classifyFlyMachine` doubles these composition tests assert on.
+  servedRunnerReaders: (mode: string, id: string, readFlyConfig: () => { flySessionsToken: string | null; flySessionsApp: string | null }) =>
+    mode === "fly-machines"
+      ? {
+          readUri: async () => {
+            const { getMachineRunnerAddress } = await import("../fly-machines.js");
+            const config = readFlyConfig();
+            return getMachineRunnerAddress(config.flySessionsToken!, config.flySessionsApp!, id);
+          },
+          readContainerState: async () => {
+            const { classifyFlyMachine } = await import("../backend-run.js");
+            return classifyFlyMachine(readFlyConfig(), id);
+          },
+        }
+      : { readUri: async () => null, readContainerState: async () => "started" },
+}));
 import { classifyFlyMachine, stopBackendRun, destroyMachineRecorded } from "../backend-run.js";
 vi.mock("../repo-image.js", () => ({ resolveSessionImage: vi.fn() }));
 import { resolveSessionImage } from "../repo-image.js";

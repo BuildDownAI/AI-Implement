@@ -22,7 +22,7 @@ import { getMappings } from "../config.js";
 import { acquireDispatch } from "../dispatch-gate.js";
 import { read as readAdmission } from "../dispatch-admission.js";
 import type { AppConfig } from "../index.js";
-import { classifyFlyMachine, classifyLocalContainer, destroyMachineRecorded, stopBackendRun } from "../backend-run.js";
+import { classifyFlyMachine, classifyLocalContainer, destroyMachineRecorded, servedRunnerReaders, stopBackendRun } from "../backend-run.js";
 import { getFlyProcessLevelSecrets, getRunnerMode } from "../runner-mode.js";
 import type { TicketIssue, TicketingProvider } from "../providers/types.js";
 import { APP_TOKEN_STEP, cancelWorkflowRun, getFailedRunStepJob, getPullRequestState, getWorkflowRunStatus, listWorkflowDispatchRuns } from "../github.js";
@@ -39,8 +39,8 @@ import {
   type MachineSize,
 } from "../log.js";
 import { trackerAccounting } from "../job-accounting.js";
-import { generateMachineNonce, generateSessionToken, listMachines, getMachine, getMachineRunnerAddress, machineNeverStarted } from "../fly-machines.js";
-import { findLocalContainerIdByName, removeLocalContainer, readPublishedPort } from "../local-docker.js";
+import { generateMachineNonce, generateSessionToken, listMachines, getMachine, machineNeverStarted } from "../fly-machines.js";
+import { findLocalContainerIdByName, removeLocalContainer } from "../local-docker.js";
 import { markDispatched } from "../dedup.js";
 import { recordDispatchFailure } from "../dispatch-breaker.js";
 import type { SetupCheckId } from "../setup-checks/contract.js";
@@ -878,19 +878,13 @@ export function createProductionImplementationRunServices(input: ImplementationR
     },
     recordRunnerResult: (run, body) => { implementationIntentStore().recordRunnerResult(run.dispatchId, body); },
     recordRunnerDeployment: (run, deploymentId) => { implementationIntentStore().recordRunnerDeployment(run.dispatchId, deploymentId); },
-    runnerRegistration: (run, jobId) => run.backend === "fly-machines" ? {
-      readUri: () => {
-        const config = backendConfig(run);
-        return getMachineRunnerAddress(config.flySessionsToken!, config.flySessionsApp!, jobId);
-      },
-      readContainerState: () => classifyFlyMachine(backendConfig(run), jobId),
-    } : ({
-      readUri: async () => {
-        const port = await readPublishedPort(jobId, 9080);
-        return port === null ? null : `http://127.0.0.1:${port}`;
-      },
-      readContainerState: () => classifyLocalContainer(jobId),
-    }),
+    // One reader pair for both container backends lives beside the classifiers (AII-2480); the
+    // Fly config is read inside each read because it can throw, and a throw is `unreachable`.
+    runnerRegistration: (run, jobId) => servedRunnerReaders(
+      run.backend === "fly-machines" ? "fly-machines" : "local-docker",
+      jobId,
+      () => backendConfig(run),
+    ),
     markStarted: (run) => {
       const job = getJobByDispatchId(run.dispatchId);
       if (job?.status === "dispatched") updateJobStatus(job.id, "running");

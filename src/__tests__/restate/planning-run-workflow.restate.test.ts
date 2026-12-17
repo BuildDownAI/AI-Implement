@@ -15,7 +15,11 @@ import { orchestratorTools } from "../../restate/tools.js";
 import { JobAccountingPageSchema } from "../../job-accounting.js";
 import type { OwnedRunReportResult } from "../../restate/owned-run-lifecycle.js";
 import type { RestateEnvironment } from "./harness.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as http2 from "node:http2";
+import * as restate from "@restatedev/restate-sdk";
+import { createEndpointHandler } from "@restatedev/restate-sdk/node";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
 import type { DispatchAdmissionReleaseReason } from "../../dispatch-admission.js";
 import type { OwnedRunStatus } from "../../restate/owned-run-wait.js";
 import {
@@ -29,16 +33,66 @@ import {
   type PlanningRunStatusResult,
 } from "../../restate/planning-run-workflow.js";
 import {
-  VARIANTS, killInvocation, callService, callWorkflow, cancelInvocation, crashAfterFirstCall, eventually, gate, queryInvocations, startVariants, stopAll, waitForStep, type Gate,
+  VARIANTS, attachWorkflow, killInvocation, callService, callWorkflow, cancelInvocation, crashAfterFirstCall, eventually, gate, queryInvocations, startVariants, stopAll, waitForStep, type Gate,
 } from "./harness.js";
 import { registerOwnedRunContract, type OwnedRunAdapter, type OwnedRunFaults } from "./owned-run-contract.js";
+import {
+  registerServedRunnerContract,
+  type ServedRunnerAdapter,
+  type ServedRunnerCredentialHandoff,
+  type ServedRunnerHandle,
+} from "./served-runner-contract.js";
+
+// A usage write that throws for the dispatch ids in the set, to prove the plan survives a failed `report` step.
+const usageFaults = vi.hoisted(() => ({ failing: new Set<string>() }));
+vi.mock("../../agent-usage.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../agent-usage.js")>();
+  return {
+    ...actual,
+    recordUsage: (dispatchId: string, usage: Parameters<typeof actual.recordUsage>[1]) => {
+      if (usageFaults.failing.has(dispatchId) && usage.listWhole) throw new Error("injected usage failure");
+      return actual.recordUsage(dispatchId, usage);
+    },
+  };
+});
 
 const SLOW = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 120_000, totalMs: 240_000, stopMarginMs: 60_000, escapeWaitMs: 4_000, escapeTickMs: 100 };
 const WINDOW = { ...SLOW, confirmWindowMs: 400 };
 const DEADLINE = { tickMs: 50, confirmTickMs: 50, confirmWindowMs: 60_000, bootstrapMs: 600, totalMs: 1_200, stopMarginMs: 500, escapeWaitMs: 4_000, escapeTickMs: 100 };
+// A served run's intake retries for 15 minutes in production; the short bound lets an intake that never works end the run.
+const SERVE = { ...SLOW, intakeMaxRetryDurationMs: 1_500 };
+// Scenario 1's long variant must outlive the bootstrap deadline within a test, so its bootstrap is
+// short while the total deadline stays far beyond it; the adapter derives its threshold from this.
+const SERVE_NORMAL = { ...SERVE, bootstrapMs: 2_000, totalMs: 240_000 };
+const SERVE_DEADLINE = { ...DEADLINE, bootstrapMs: 5_000, totalMs: 5_000, stopMarginMs: 60_000, intakeMaxRetryDurationMs: 1_500 };
+const SECRET_TOKEN = "ghs_secretlaunchtoken0123456789";
+
+type Seams = typeof SLOW & { intakeMaxRetryDurationMs?: number };
 
 interface Scenario {
   planningContext?: Record<string, string>;
+  backend?: PlanningRunInput["backend"];
+  /** The URI the runner registration reads; absent means the runner has no address yet. */
+  runnerUri?: string;
+  adminUrl?: string;
+  registrationRejected?: boolean;
+  deploymentId?: string;
+  deploymentRemoved?: boolean;
+  /** Parks the `runner-started` step after the runner registered. */
+  startedGate?: Gate;
+  startedGateReachedAt?: number;
+  /** The intake throws on every attempt. */
+  resultIntakeThrows?: boolean;
+  /** The intake throws this many times, then works. */
+  intakeFailures?: number;
+  /** How many plans the intake accepted. */
+  plansPosted?: number;
+  /** A stop ends the run, as a destroyed machine does. */
+  endOnStop?: boolean;
+  /** The same effects with the tokens the served-runner contract reads. */
+  contractLog: string[];
+  /** Scenario 10's non-journaled launch → runner credential handoff. */
+  credentials?: ServedRunnerCredentialHandoff;
   launchResult: PlanningLaunchResult;
   /** What `findExistingRun` answers once a launch happened; `null` models a backend that never shows an id. */
   runId: string | null;
@@ -88,12 +142,54 @@ async function holdAtTick(sc: Scenario): Promise<void> {
   await sc.tickGate.wait();
 }
 
-function makeDeps(seams: typeof SLOW): PlanningRunDependencies {
+function makeDeps(seams: Seams): PlanningRunDependencies {
   return {
     ...seams,
+    async acceptRunnerResult(input, body) {
+      const sc = scenarioOf(input.dispatchId);
+      sc.calls.push("accept-result");
+      sc.contractLog.push("accept-result");
+      expect(body).toMatchObject({ phase: "planning", outcome: expect.stringMatching(/^(success|failure)$/) });
+      if (sc.resultIntakeThrows) throw new Error("runner result intake rejected: mapping_not_found");
+      if ((sc.intakeFailures ?? 0) > 0) {
+        sc.intakeFailures = (sc.intakeFailures ?? 0) - 1;
+        throw new Error("runner result intake failed once");
+      }
+      sc.plansPosted = (sc.plansPosted ?? 0) + 1;
+    },
+    runnerRegistration: (input) => {
+      if (input.backend === "github-actions") throw new Error("a GitHub Actions run registered a runner");
+      const sc = scenarioOf(input.dispatchId);
+      return {
+        readUri: () => sc.runnerUri ?? null,
+        readContainerState: () => sc.status,
+        register: async (uri, name) => {
+          sc.contractLog.push("register");
+          if (sc.registrationRejected) return { ok: false, reason: "rejected", status: 400 };
+          const result = await registerRunnerDeployment(uri, name, { adminBaseUrl: sc.adminUrl });
+          if (result.ok) sc.deploymentId = result.deploymentId;
+          return result;
+        },
+      };
+    },
+    markStarted: async (input) => {
+      const sc = scenarioOf(input.dispatchId);
+      sc.contractLog.push("mark-started");
+      if (!sc.startedGate) return;
+      sc.startedGateReachedAt = Date.now();
+      await sc.startedGate.wait();
+    },
+    removeRunnerDeployment: async (id) => {
+      const sc = [...scenarios.values()].find((candidate) => candidate.deploymentId === id);
+      if (!sc) throw new Error("missing registered runner");
+      sc.contractLog.push("remove-deployment");
+      await removeDeployment(id, { adminBaseUrl: sc.adminUrl });
+      sc.deploymentRemoved = true;
+    },
     async reserve(input) {
       const sc = scenarioOf(input.dispatchId);
       sc.calls.push("reserve");
+      sc.contractLog.push("reserve");
       if (sc.reserveGate) {
         sc.reserveTaken = true;
         await sc.reserveGate.wait();
@@ -111,6 +207,13 @@ function makeDeps(seams: typeof SLOW): PlanningRunDependencies {
       const sc = scenarioOf(input.dispatchId);
       sc.launchCalls++;
       sc.calls.push("launch");
+      sc.contractLog.push("launch");
+      // The launch holds the sentinel out of band and hands it to the runner; it returns ids only,
+      // so the value reaches neither the step result nor the journal.
+      if (sc.credentials) {
+        expect(sc.credentials.token).toBe(SECRET_TOKEN);
+        sc.credentials.handOff();
+      }
       if (sc.launchGate) await sc.launchGate.wait();
       sc.launched = true;
       return sc.launchImpl ? sc.launchImpl(input) : sc.launchResult;
@@ -119,6 +222,7 @@ function makeDeps(seams: typeof SLOW): PlanningRunDependencies {
       const sc = scenarioOf(input.dispatchId);
       sc.readCalls++;
       sc.calls.push("status");
+      sc.contractLog.push("status");
       await holdAtTick(sc);
       if (sc.readGate) await sc.readGate.wait();
       if (sc.faults.failStatusRead) throw new Error("injected status read failure");
@@ -128,27 +232,33 @@ function makeDeps(seams: typeof SLOW): PlanningRunDependencies {
       const sc = scenarioOf(input.dispatchId);
       sc.stopCalls.push(jobId);
       sc.calls.push("stop");
+      sc.contractLog.push("stop");
       if (sc.stopGate && sc.stopCalls.length === 1) await sc.stopGate.wait();
+      if (sc.endOnStop) sc.status = "ended";
       return true;
     },
     async cleanup(input, jobId) {
       const sc = scenarioOf(input.dispatchId);
       sc.calls.push(`cleanup:${jobId}`);
+      sc.contractLog.push(`cleanup:${jobId}`);
       if (sc.cleanupGate) await sc.cleanupGate.wait();
       if (sc.faults.failCleanup) throw new Error("injected cleanup failure");
     },
     async onOutcome(dispatchId) {
       const sc = scenarioOf(dispatchId);
       sc.calls.push("outcome");
+      sc.contractLog.push("outcome");
       if (sc.faults.failOutcome) throw new Error("injected outcome failure");
     },
     async finishJob(dispatchId, outcome) {
       const sc = scenarioOf(dispatchId);
       sc.finishCalls.push(outcome);
+      sc.contractLog.push("finish");
       if (sc.finishThrows) throw new Error("injected finishJob failure");
     },
     async release(dispatchId, reason) {
       scenarios.get(dispatchId)?.calls.push("release");
+      scenarios.get(dispatchId)?.contractLog.push(`release:${reason}`);
       releases.push({ dispatchId, reason });
     },
   };
@@ -183,6 +293,9 @@ describe("PlanningRun durable workflow", () => {
   let deadline: Map<string, RestateEnvironment>;
   let lessons: Map<string, RestateEnvironment>;
   let lessonsTimeout: Map<string, RestateEnvironment>;
+  let serveRuns: Map<string, RestateEnvironment>;
+  let serveNormal: Map<string, RestateEnvironment>;
+  let serveDeadline: Map<string, RestateEnvironment>;
   const tools = createFakeOrchestratorTools();
   const timeoutTools = createFakeOrchestratorTools();
   let counter = 0;
@@ -190,17 +303,20 @@ describe("PlanningRun durable workflow", () => {
   beforeAll(async () => {
     getDb();
     initLogTable();
-    [slow, window, deadline, lessons, lessonsTimeout] = await Promise.all([
+    [slow, window, deadline, lessons, lessonsTimeout, serveRuns, serveNormal, serveDeadline] = await Promise.all([
       startVariants([createPlanningRunWorkflow(makeDeps(SLOW)), orchestratorTools]),
       startVariants([createPlanningRunWorkflow(makeDeps(WINDOW))]),
       startVariants([createPlanningRunWorkflow(makeDeps(DEADLINE))]),
       startVariants([createPlanningRunWorkflow({ ...makeDeps(SLOW), lessonsTimeoutMs: 60 * 60 * 1000 }), tools.service]),
       startVariants([createPlanningRunWorkflow({ ...makeDeps(SLOW), lessonsTimeoutMs: 100 }), timeoutTools.service]),
+      startVariants([createPlanningRunWorkflow(makeDeps(SERVE))]),
+      startVariants([createPlanningRunWorkflow(makeDeps(SERVE_NORMAL))]),
+      startVariants([createPlanningRunWorkflow(makeDeps(SERVE_DEADLINE))]),
     ]);
   }, 180_000);
 
   afterAll(async () => {
-    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(lessons), stopAll(lessonsTimeout)]);
+    await Promise.all([stopAll(slow), stopAll(window), stopAll(deadline), stopAll(lessons), stopAll(lessonsTimeout), stopAll(serveRuns), stopAll(serveNormal), stopAll(serveDeadline)]);
   });
 
   const labels = VARIANTS.map(([label]) => label);
@@ -217,13 +333,13 @@ describe("PlanningRun durable workflow", () => {
       launchResult: { outcome: "accepted", jobId: `job-${dispatchId}` },
       runId: `job-${dispatchId}`,
       launched: false, launchCalls: 0, findCalls: 0, readCalls: 0, stopCalls: [], finishCalls: [], finishThrows: false,
-      status: "unknown", calls: [], faults: {},
+      status: "unknown", calls: [], contractLog: [], faults: {},
       ...overrides,
     };
     scenarios.set(dispatchId, sc);
     const url = baseUrl(envs, label);
     const input: PlanningRunInput = {
-      dispatchId, teamKey: "ENG", issueId: `issue-${dispatchId}`, issueIdentifier: "ENG-1", planningContext: sc.planningContext ?? {}, backend: "github-actions",
+      dispatchId, teamKey: "ENG", issueId: `issue-${dispatchId}`, issueIdentifier: "ENG-1", planningContext: sc.planningContext ?? {}, backend: sc.backend ?? "github-actions",
     };
     const done = callWorkflow<PlanningRunResult>(url, "PlanningRun", dispatchId, "run", input);
     // A scenario that expects `run` to fail reads `done` itself; keep the early rejection from being unhandled.
@@ -450,6 +566,22 @@ describe("PlanningRun durable workflow", () => {
     expect(job).toBeDefined();
     expect(job?.invocations).toHaveLength(2);
   });
+
+  it.each(labels)("recordInvocation stores each sent call once and never marks the list complete (%s)", async (label) => {
+    const w = begin(slow, label, {}, randomUUID());
+    await waitForStep(w.read, "wait");
+    const record = seedUsage(w.dispatchId, 12, 1, [1]).records[0];
+    const send = () => callWorkflow(baseUrl(slow, label), "PlanningRun", w.dispatchId, "recordInvocation", record);
+    await send();
+    await eventually(() => storedRows(w.dispatchId), (rows) => rows.length === 1, { label: "the first invocation row" });
+    await send();
+    expect(storedRows(w.dispatchId)).toHaveLength(1);
+    const report = getDb().prepare("SELECT invocations_complete FROM dispatch_job_report WHERE dispatch_id = ?")
+      .get(w.dispatchId) as { invocations_complete: number } | undefined;
+    expect(report?.invocations_complete ?? 0).toBe(0);
+    w.sc.status = "ended";
+    await w.done;
+  }, 60_000);
 
   it.each(labels)("accepts an empty HTTP report body (%s)", async (label) => {
     const w = begin(slow, label);
@@ -761,7 +893,7 @@ describe("PlanningRun durable workflow", () => {
       const launch = async () => ({ outcome: "accepted", jobId: runId }) as PlanningLaunchResult;
       const sc: Scenario = {
         launchResult: { outcome: "accepted", jobId: runId }, runId, launched: false, launchCalls: 0, findCalls: 0, readCalls: 0,
-        stopCalls: [], finishCalls: [], finishThrows: false, status: "started", calls: [], faults,
+        stopCalls: [], finishCalls: [], finishThrows: false, status: "started", calls: [], contractLog: [], faults,
         launchImpl: faults.crashAfterLaunch ? crashAfterFirstCall(launch) : launch,
       };
       scenarios.set(key, sc);
@@ -800,4 +932,256 @@ describe("PlanningRun durable workflow", () => {
     if (!env) throw new Error(`missing Restate variant ${label}`);
     return env;
   });
+
+  // The served-runner contract (AII-2480, ADR 036) for the container backends (AII-2479). The runner endpoint, its
+  // gates and its result live in the contract; the adapter supplies the workflow deps and faults. Intake is a fake
+  // here (the whole path with the real intake is in planning-run-pilot.restate.test.ts), and its retry is bounded by
+  // time, not by a count.
+  const servedAdapter: ServedRunnerAdapter = {
+    name: "PlanningRun",
+    service: "PlanningRun",
+    intakePolicy: "release",
+    intakeAttempts: "until-duration",
+    tokenSentinels: [SECRET_TOKEN],
+    resultBody: (ctx) => ({ phase: "planning", outcome: "success", comments: [], invocations: seedUsage(ctx.key).records }),
+    start(ctx) {
+      const { key, backend, scenario, env } = ctx;
+      const startedGate = scenario === "deadline" ? gate("serve deadline started") : undefined;
+      const sc: Scenario = {
+        backend,
+        launchResult: { outcome: "accepted", jobId: `job-${key}` },
+        runId: `job-${key}`,
+        launched: false, launchCalls: 0, findCalls: 0, readCalls: 0,
+        stopCalls: [], finishCalls: [], finishThrows: false,
+        status: scenario === "exited" ? "ended" : "started",
+        calls: [], contractLog: [], faults: {},
+        endOnStop: true,
+        startedGate,
+        credentials: ctx.credentials,
+        adminUrl: env.adminAPIBaseUrl(),
+      };
+      if (scenario === "intake-failure") sc.resultIntakeThrows = true;
+      // Registration faults per scenario: no URI means the registration retries until it is
+      // `exited` or hits the bootstrap deadline; a rejected attempt is answered directly.
+      if (scenario === "rejected") { sc.runnerUri = "http://127.0.0.1:1"; sc.registrationRejected = true; }
+      else if (scenario !== "exited" && scenario !== "bootstrap-timeout") sc.runnerUri = ctx.runnerUri;
+      scenarios.set(key, sc);
+      const input: PlanningRunInput = { dispatchId: key, teamKey: "ENG", issueId: `issue-${key}`, issueIdentifier: "ENG-1", planningContext: {}, backend };
+      const done = callWorkflow<PlanningRunResult>(env.baseUrl(), "PlanningRun", key, "run", input);
+      const read = async () => {
+        const status = await callWorkflow<PlanningRunStatusResult>(env.baseUrl(), "PlanningRun", key, "status");
+        return { step: status.step };
+      };
+      return {
+        runId: `job-${key}`,
+        done,
+        attach: () => attachWorkflow<PlanningRunResult>(env.baseUrl(), "PlanningRun", key),
+        read,
+        totalDeadlineMs: scenario === "deadline" ? 5_000 : 0,
+        startedStepReachedAt: () => sc.startedGateReachedAt ?? 0,
+        awaitStartedStep: async () => { await startedGate!.reached(); },
+        releaseStartedStep: () => { startedGate!.release(); },
+        // Scenario 1 runs against SERVE_NORMAL, so its wake-time proof uses that bootstrap window.
+        tickMs: SERVE_NORMAL.tickMs,
+        longWaitThresholdMs: SERVE_NORMAL.bootstrapMs,
+        seedModelCall: async () => {
+          const record = seedUsage(key, 12, 1, [1]).records[0];
+          await callWorkflow(env.baseUrl(), "PlanningRun", key, "recordInvocation", record);
+        },
+        storedModelCalls: () => storedRows(key).length,
+        // PlanningRun has no recovery object, so a failed intake keeps no stored result.
+        storedResult: () => false,
+      } satisfies ServedRunnerHandle;
+    },
+    calls: (key) => [...scenarioOf(key).contractLog],
+  };
+
+  registerServedRunnerContract(servedAdapter, (label, scenario) => {
+    const envs = scenario === "deadline" ? serveDeadline
+      : scenario === "bootstrap-timeout" ? deadline
+      : scenario === "normal" ? serveNormal
+      : serveRuns;
+    const env = envs.get(label);
+    if (!env) throw new Error(`missing Restate variant ${label}`);
+    return env;
+  });
+
+  // Focused cases of the served path (AII-2479), each with a runner endpoint of its own named for the dispatch id.
+  interface FocusedRunner {
+    uri: string;
+    finish(): void;
+    aborted(): boolean;
+    close(): Promise<void>;
+  }
+  /** `holdOnCancel` parks the runner after it saw the cancel and before its call settles. */
+  async function startRunner(key: string, result: unknown, holdOnCancel?: Gate): Promise<FocusedRunner> {
+    let aborted = false;
+    let release!: () => void;
+    const finished = new Promise<void>((resolve) => { release = resolve; });
+    const service = restate.service({
+      name: `Runner_${key}`,
+      options: { explicitCancellation: true, inactivityTimeout: 60_000, abortTimeout: 120_000 },
+      handlers: {
+        run: async (ctx: restate.Context) => {
+          const cancelled = (ctx as unknown as restate.internal.ContextInternal).cancellation().map(() => "cancelled" as const);
+          const outcome = await restate.RestatePromise.race([ctx.run("gated-run", async () => { await finished; return "done" as const; }), cancelled]);
+          if (outcome === "cancelled") {
+            aborted = true;
+            if (holdOnCancel) await ctx.run("hold", () => holdOnCancel.wait());
+            await ctx.run("settled", () => { scenarios.get(key)?.contractLog.push("runner-settled"); });
+            throw new restate.TerminalError("Cancelled", { errorCode: 409 });
+          }
+          return result;
+        },
+      },
+    });
+    const sessions = new Set<http2.ServerHttp2Session>();
+    const server = http2.createServer(createEndpointHandler({ services: [service] }));
+    server.on("session", (session) => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing runner address");
+    const runner: FocusedRunner = {
+      uri: `http://127.0.0.1:${address.port}`,
+      finish: () => release(),
+      aborted: () => aborted,
+      close: async () => {
+        release();
+        holdOnCancel?.release();
+        await new Promise<void>((resolve) => { server.close(() => resolve()); for (const session of sessions) session.destroy(); });
+      },
+    };
+    onTestFinished(() => runner.close());
+    return runner;
+  }
+
+  const planBody = (key: string) => ({ phase: "planning", outcome: "success", comments: [], invocations: seedUsage(key, 12, 1, [1]).records });
+  /** A served run on `backend`, its runner endpoint and its scenario, held until the test finishes the runner. */
+  async function beginServed(label: string, overrides: Partial<Scenario> = {}, holdOnCancel?: Gate, envs: Map<string, RestateEnvironment> = serveRuns) {
+    const dispatchId = `planning-served-${label}-${counter++}`;
+    const runner = await startRunner(dispatchId, planBody(dispatchId), holdOnCancel);
+    const w = begin(envs, label, {
+      backend: "local-docker", runnerUri: runner.uri, adminUrl: envs.get(label)!.adminAPIBaseUrl(), endOnStop: true,
+      ...overrides,
+    }, dispatchId);
+    return { ...w, runner };
+  }
+
+  it.each(labels)("an intake that fails one time and then works posts the plan one time (%s)", async (label) => {
+    const w = await beginServed(label, { intakeFailures: 1 });
+    await waitForStep(w.read, "wait");
+    w.runner.finish();
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(w.sc.plansPosted).toBe(1);
+    expect(w.sc.contractLog.filter((call) => call === "accept-result")).toHaveLength(2);
+    // The plan and its usage are in; the row closes as an ended run (the real intake closes it first), and the release is one.
+    expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
+    expect(releasesOf(w.dispatchId)).toEqual(["finalized"]);
+    expect(storedRows(w.dispatchId)).toHaveLength(1);
+  }, 60_000);
+
+  it.each(labels)("an intake that fails on each attempt closes the row and releases one time, with no plan (%s)", async (label) => {
+    const w = await beginServed(label, { resultIntakeThrows: true });
+    await waitForStep(w.read, "wait");
+    w.runner.finish();
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(w.sc.plansPosted ?? 0).toBe(0);
+    expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
+    expect(releasesOf(w.dispatchId)).toEqual(["finalized"]);
+    expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
+    expect(storedRows(w.dispatchId)).toHaveLength(0);
+  }, 60_000);
+
+  it.each(labels)("a usage report that fails after the plan was posted still reaches cleanup and release (%s)", async (label) => {
+    const w = await beginServed(label);
+    usageFaults.failing.add(w.dispatchId);
+    onTestFinished(() => { usageFaults.failing.delete(w.dispatchId); });
+    await waitForStep(w.read, "wait");
+    w.runner.finish();
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(w.sc.plansPosted).toBe(1);
+    expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
+    expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
+    expect(w.sc.contractLog).toContain("outcome");
+    expect(releasesOf(w.dispatchId)).toEqual(["finalized"]);
+    expect(storedRows(w.dispatchId)).toHaveLength(0);
+  }, 60_000);
+
+  it.each(labels)("a machine removal that fails still removes the deployment (%s)", async (label) => {
+    const w = await beginServed(label, { faults: { failCleanup: true } });
+    await waitForStep(w.read, "wait");
+    w.runner.finish();
+    expect(await w.done).toEqual({ reason: "finalized" });
+    // Each attempt of the cleanup step failed at the machine and still removed the deployment.
+    expect(w.sc.contractLog.filter((call) => call.startsWith("cleanup:")).length).toBeGreaterThanOrEqual(1);
+    expect(w.sc.contractLog).toContain("remove-deployment");
+    expect(w.sc.deploymentRemoved).toBe(true);
+    expect(releasesOf(w.dispatchId)).toEqual(["finalized"]);
+  }, 60_000);
+
+  it.each(labels)("a killed runner call is an ended run, not a cancel of the workflow (%s)", async (label) => {
+    const w = await beginServed(label);
+    await waitForStep(w.read, "wait");
+    const env = serveRuns.get(label)!;
+    const rows = await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'Runner_${w.dispatchId}' AND target_handler_name = 'run'`),
+      (found) => found.length === 1, { label: "the runner call" });
+    await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    // The kill ends the call with a 409, as a cancel does. The workflow ends as a normal run with no plan.
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
+    expect(releasesOf(w.dispatchId)).toEqual(["finalized"]);
+    expect(w.sc.stopCalls).toEqual([]);
+    expect(w.sc.plansPosted ?? 0).toBe(0);
+  }, 60_000);
+
+  it.each(labels)("a cancel cancels the call and waits for it before the cleanup removes the machine (%s)", async (label) => {
+    const hold = gate("runner settles");
+    const w = await beginServed(label, {}, hold);
+    await waitForStep(w.read, "wait");
+    const env = serveRuns.get(label)!;
+    const rows = await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'PlanningRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`),
+      (found) => found.length === 1, { label: "the run invocation" });
+    await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    await hold.reached();
+    expect(w.runner.aborted()).toBe(true);
+    // The workflow has stopped the machine and now waits for the call: no cleanup can be in the log yet.
+    await eventually(() => w.sc.contractLog, (log) => log.includes("stop"), { label: "the stop after the cancel" });
+    expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(false);
+    hold.release();
+    await eventually(() => releasesOf(w.dispatchId), (reasons) => reasons.length === 1, { label: "the release after the cancel" });
+    const log = w.sc.contractLog;
+    expect(log.indexOf("runner-settled")).toBeGreaterThanOrEqual(0);
+    expect(log.indexOf("runner-settled")).toBeLessThan(log.findIndex((call) => call.startsWith("cleanup:")));
+    expect(log.findIndex((call) => call.startsWith("cleanup:"))).toBeLessThan(log.indexOf("remove-deployment"));
+    expect(releasesOf(w.dispatchId)).toEqual(["cancelled"]);
+    expect(w.sc.finishCalls).toEqual([{ kind: "cancelled" }]);
+  }, 60_000);
+
+  it.each(labels)("a cancel while the intake retries closes the row one time and releases one time (%s)", async (label) => {
+    const w = await beginServed(label, { resultIntakeThrows: true });
+    await waitForStep(w.read, "wait");
+    w.runner.finish();
+    const env = serveRuns.get(label)!;
+    await eventually(() => w.sc.contractLog, (log) => log.includes("accept-result"), { label: "the first intake attempt" });
+    const rows = await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'PlanningRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`),
+      (found) => found.length === 1, { label: "the run invocation" });
+    await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    await eventually(() => releasesOf(w.dispatchId), (reasons) => reasons.length === 1, { label: "the release after the cancel" });
+    expect(w.sc.finishCalls).toHaveLength(1);
+    expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
+    expect(w.sc.contractLog).toContain("remove-deployment");
+    expect(releasesOf(w.dispatchId)).toHaveLength(1);
+  }, 60_000);
+
+  it.each(labels)("a GitHub Actions run makes no registration, no call and no result intake (%s)", async (label) => {
+    const w = begin(slow, label, { status: "ended" });
+    expect(await w.done).toEqual({ reason: "finalized" });
+    expect(w.sc.contractLog).not.toContain("register");
+    expect(w.sc.contractLog).not.toContain("accept-result");
+    expect(w.sc.contractLog).not.toContain("remove-deployment");
+    expect(w.sc.readCalls).toBeGreaterThan(0);
+  }, 60_000);
 });

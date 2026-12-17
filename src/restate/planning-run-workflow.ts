@@ -7,7 +7,15 @@
  * Modeled on `createKgRefreshWorkflow` (`src/restate/kg-refresh-workflow.ts`): the factory, the
  * reconcile-first `dispatch` step, the `awaitOwnedRun` call with `readStatus`, and the
  * `finally` release. Contract: ADR 034 / ADR 035, `docs/restate.md` § "The owned-run wait".
- * No production path calls it yet; a later change supplies the real deps and registers it.
+ *
+ * Two paths share the `dispatch` step. GitHub Actions keeps the status reads and the `report`
+ * callback. Fly Machines and local Docker (`serve: true` in the journaled `dispatch` result,
+ * AII-2479) register the runner's deployment, call `Runner_<dispatchId>.run` through Restate and take
+ * the plan from the call's result; every end there closes the row and releases, and an end with
+ * no result at all also parks the issue. A failure that the runner reports closes the row and does
+ * not park it.
+ * A `dispatch` result without `serve` replays on the first path, so a run in flight at a deploy
+ * keeps its command sequence.
  */
 import { LESSON_SEARCH_LIMIT, pastLessonsSearchArgs, renderPastLessons } from "../pipeline/past-lessons.js";
 import { serviceCaller } from "../mcp-identity.js";
@@ -19,9 +27,12 @@ import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
 import type { DispatchAdmissionReleaseReason } from "../dispatch-admission.js";
 import { PLANNING_TTL_SECONDS } from "../runner-tokens.js";
-import { recordUsage, type RecordedUsage } from "../agent-usage.js";
-import { acceptOwnedRunReport, cleanupOwnedRun, readBoundedOwnedRun, readOwnedRunStatus, reportOwnedRunOutcome, reserveOwnedRun, type OwnedRunReportResult } from "./owned-run-lifecycle.js";
+import { recordUsage, toRecordedUsage, type RecordedUsage } from "../agent-usage.js";
+import type { InvocationRecordV1 } from "../pipeline/types.js";
+import { acceptOwnedRunReport, cleanupOwnedRun, readBoundedOwnedRun, readOwnedRunStatus, reportOwnedRunOutcome, reserveOwnedRun, startServedRunner, type OwnedRunReportResult } from "./owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
+import type { RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
+import { removeDeployment } from "./endpoint.js";
 import { restateRetentionMs } from "./retention.js";
 
 export const PLANNING_CONTEXT_ISSUE_TITLE_KEY = "issueTitle";
@@ -63,6 +74,8 @@ export const PLANNING_RUN_ESCAPE_WAIT_MS = 60 * 1000;
 export const PLANNING_RUN_ESCAPE_TICK_MS = 5 * 1000;
 /** How long the workflow waits for `ended` after it stops a run at a deadline. */
 export const PLANNING_RUN_STOP_MARGIN_MS = 10 * 60 * 1000;
+/** How long the intake of a served runner's result retries: the runner repeats its callback for about 18 minutes. */
+export const PLANNING_RUN_INTAKE_RETRY_MS = 15 * 60 * 1000;
 
 /** Message of the 404 `TerminalError` `report` throws for a key no `run` has started under. */
 export const PLANNING_RUN_NOT_FOUND_MESSAGE = "planning-run workflow not found";
@@ -83,6 +96,8 @@ export type PlanningRunInput = z.infer<typeof planningRunInputSchema>;
 export interface PlanningLaunchResult {
   outcome: "accepted" | "rejected" | "unknown";
   jobId?: string;
+  /** Frozen launch-time mode: the runner is a Restate service the workflow calls. Absent in historical dispatch journals. */
+  serve?: boolean;
 }
 
 export type PlanningFinishOutcome = { kind: "run_ended" } | { kind: "deadline" } | { kind: "cancelled" };
@@ -112,6 +127,14 @@ export interface PlanningRunDependencies {
   launch(input: PlanningRunInput): Promise<PlanningLaunchResult>;
   /** The status of the exact run or machine. */
   readStatus(input: PlanningRunInput, jobId: string): Promise<OwnedRunStatus>;
+  /** Serve readers; the shared helper owns registration retries. Called only for a served run. */
+  runnerRegistration?(input: PlanningRunInput, jobId: string): Pick<RunnerDeploymentRegistrationOptions, "readUri" | "readContainerState" | "register">;
+  /** The shared callback lifecycle intake for the plan the runner call returned. Throws when the intake did not accept it. */
+  acceptRunnerResult?(input: PlanningRunInput, body: import("../runner-callback.js").RunnerResultBody): Promise<void>;
+  /** Called after the runner registered, in the `runner-started` step. */
+  markStarted?(input: PlanningRunInput): void | Promise<void>;
+  /** Test seam; production uses `removeDeployment`. */
+  removeRunnerDeployment?: typeof removeDeployment;
   /** Stops the exact run or machine. */
   stop(input: PlanningRunInput, jobId: string): Promise<boolean>;
   /** Closes the job row when the callback did not. */
@@ -130,6 +153,8 @@ export interface PlanningRunDependencies {
   stopMarginMs?: number;
   escapeWaitMs?: number;
   escapeTickMs?: number;
+  /** Replaces `PLANNING_RUN_INTAKE_RETRY_MS`. */
+  intakeMaxRetryDurationMs?: number;
 }
 
 export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
@@ -142,6 +167,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
   const stopMarginMs = deps.stopMarginMs ?? PLANNING_RUN_STOP_MARGIN_MS;
   const escapeWaitMs = deps.escapeWaitMs ?? PLANNING_RUN_ESCAPE_WAIT_MS;
   const escapeTickMs = deps.escapeTickMs ?? PLANNING_RUN_ESCAPE_TICK_MS;
+  const intakeMaxRetryDurationMs = deps.intakeMaxRetryDurationMs ?? PLANNING_RUN_INTAKE_RETRY_MS;
 
   async function run(ctx: WorkflowContext, input: PlanningRunInput): Promise<PlanningRunResult> {
     if (input?.dispatchId !== ctx.key) {
@@ -178,6 +204,9 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
     }
     ctx.set("step", "dispatch");
 
+    let serve = false;
+    let runnerCall: restate.InvocationPromise<unknown> | undefined;
+    let deploymentId: string | undefined;
     let suspended = false;
     // Set when the `dispatch` step started and did not return `rejected`: a run may exist.
     let mayHaveLaunched = false;
@@ -197,13 +226,55 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
       if (id !== null && !cleanupStarted) {
         cleanupStarted = true;
         ctx.set("step", "cleanup");
-        await cleanupOwnedRun(ctx, () => deps.cleanup(input, id));
+        if (serve) await cleanupServedRun(id);
+        else await cleanupOwnedRun(ctx, () => deps.cleanup(input, id));
       }
       if (!outcomeStarted) {
         outcomeStarted = true;
         ctx.set("step", "outcome");
         await reportOwnedRunOutcome(ctx, () => deps.onOutcome(dispatchId));
       }
+    }
+
+    /** The machine or container first, then the deployment, which goes even when the machine removal failed.
+     *  Best effort like `cleanupOwnedRun`: only a suspension and a cancel propagate. */
+    async function cleanupServedRun(id: string): Promise<void> {
+      try {
+        await ctx.run("cleanup", async () => {
+          try {
+            await deps.cleanup(input, id);
+          } finally {
+            if (deploymentId) await (deps.removeRunnerDeployment ?? removeDeployment)(deploymentId);
+          }
+        }, { maxRetryAttempts: 3 });
+      } catch (err) {
+        if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+        ctx.console.error(`[planning-run] cleanup failed after 3 attempts dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    /** Cancels the open runner call. Best effort; a killed runner call ends with a 409 too, so callers never read the code. */
+    async function cancelRunnerCall(): Promise<void> {
+      if (!runnerCall) return;
+      try {
+        ctx.cancel(await runnerCall.invocationId);
+      } catch (err) {
+        if (restate.internal.isSuspendedError(err)) throw err;
+        ctx.console.error(`[planning-run] cancelling the runner call failed dispatch=${dispatchId}`);
+      }
+    }
+
+    /** Waits for the open call to settle, or for the stop margin. A settled call fails or succeeds; both end the wait. */
+    async function awaitCallSettled(): Promise<void> {
+      if (!runnerCall) return;
+      await awaitOwnedRun(ctx, {
+        signals: [],
+        resultSignal: "runner-stop",
+        totalDeadlineAt: (await ctx.date.now()) + stopMarginMs,
+        tickMs: confirmTickMs,
+        startedSeen: true,
+        callArm: runnerCall,
+      });
     }
 
     async function wrapUpAndRelease(reason: DispatchAdmissionReleaseReason): Promise<PlanningRunResult> {
@@ -236,6 +307,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         }
       }
       const id = currentJobId;
+      if (serve && !runEnded) await cancelRunnerCall();
       if (id !== null && !stopTried && !runEnded) {
         stopTried = true;
         try {
@@ -245,6 +317,8 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           ctx.console.error(`[planning-run] stop after escape failed dispatch=${dispatchId}`);
         }
       }
+      // The call ends first, or the stop margin does; cleanup then removes the machine and the deployment.
+      if (serve && !runEnded) await awaitCallSettled();
       if (!rowCloseTried) {
         rowCloseTried = true;
         try {
@@ -305,14 +379,22 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         "dispatch",
         async (): Promise<PlanningLaunchResult> => {
           // Reconcile first: a retry after a committed-but-unacknowledged launch must adopt that run.
+          // A container backend serves its runner; GitHub Actions never does, so its result keeps its shape.
+          const serveLaunch = input.backend !== "github-actions";
           const existing = await deps.findExistingRun(input, dispatchedAt);
-          if (existing !== null) return { outcome: "accepted", jobId: existing };
+          if (existing !== null) return { outcome: "accepted", jobId: existing, ...(serveLaunch ? { serve: true } : {}) };
           const result = await deps.launch(launchInput);
-          return result.jobId === undefined ? { outcome: result.outcome } : { outcome: result.outcome, jobId: result.jobId };
+          return {
+            outcome: result.outcome,
+            ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
+            ...(serveLaunch && result.outcome !== "rejected" ? { serve: true } : {}),
+          };
         },
         { maxRetryAttempts: 3 },
       );
 
+      // A result without `serve` (a historical journal, or GitHub Actions) keeps the polling/callback sequence.
+      serve = launched.serve === true;
       if (launched.outcome === "rejected") {
         mayHaveLaunched = false;
         return await release("launch_rejected");
@@ -367,6 +449,7 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
       async function deadlinePath(): Promise<PlanningRunResult> {
         pendingReason = "deadline_exceeded";
         ctx.set("step", "stop");
+        if (serve) await cancelRunnerCall();
         if (jobId !== null) {
           const id = jobId;
           try {
@@ -384,17 +467,117 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           const marginEnd = (await ctx.date.now()) + stopMarginMs;
           await awaitOwnedRun(ctx, {
             signals: [],
-            resultSignal: "report",
+            resultSignal: serve ? "runner-stop" : "report",
             totalDeadlineAt: marginEnd,
             tickMs: confirmTickMs,
             startedSeen: true,
-            readStatus,
+            ...(serve && runnerCall ? { callArm: runnerCall } : { readStatus }),
           });
         }
         rowCloseTried = true;
         runEnded = true;
         await ctx.run("finish-job-deadline", () => deps.finishJob(dispatchId, { kind: "deadline" }), { maxRetryAttempts: 3 });
         return wrapUpAndRelease("deadline_exceeded");
+      }
+
+      /** The served run ended: the call's result is the plan. Without one, the row closes as an ended run. */
+      async function servedEndedPath(): Promise<PlanningRunResult> {
+        runEnded = true;
+        let body: unknown;
+        if (runnerCall) {
+          try {
+            body = await runnerCall;
+          } catch (err) {
+            // A killed runner call ends with a 409 too: only the class tells a workflow cancel from it.
+            if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+            ctx.console.error(`[planning-run] runner call failed dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (body && typeof body === "object" && "phase" in body) {
+          const result = body as import("../runner-callback.js").RunnerResultBody;
+          let accepted = false;
+          try {
+            await ctx.run("accept-runner-result", async () => {
+              if (!deps.acceptRunnerResult) throw new Error("runner result intake unavailable");
+              await deps.acceptRunnerResult(input, result);
+            }, { maxRetryDuration: intakeMaxRetryDurationMs });
+            accepted = true;
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+            ctx.console.error(`[planning-run] runner result intake failed dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (accepted) {
+            try {
+              await report(ctx, { usage: toRecordedUsage(result) });
+            } catch (err) {
+              // The plan is posted: a usage failure must not hold cleanup or the release.
+              if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+              ctx.console.error(`[planning-run] usage report failed dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        }
+        // PlanningRun has no recovery object: the row always closes, which parks the issue when no plan arrived.
+        // A row the intake already closed stays as it is.
+        pendingReason = "finalized";
+        rowCloseTried = true;
+        await ctx.run("finish-job", () => deps.finishJob(dispatchId, { kind: "run_ended" }), { maxRetryAttempts: 3 });
+        return wrapUpAndRelease("finalized");
+      }
+
+      if (serve) {
+        // An ambiguous launch can become discoverable later. Adopt it without launching again,
+        // sharing the original bootstrap budget with registration.
+        while (jobId === null) {
+          const remaining = Math.min(bootstrapDeadlineAt, totalDeadlineAt) - await ctx.date.now();
+          if (remaining <= 0) return await deadlinePath();
+          await readStatus();
+          if (jobId === null) await ctx.sleep(Math.min(tickMs, remaining));
+        }
+        if (!deps.runnerRegistration) throw new restate.TerminalError("runner registration requires readers");
+        const started = await startServedRunner(ctx, {
+          ...deps.runnerRegistration(input, jobId),
+          expectedServiceName: `Runner_${dispatchId}`,
+          bootstrapDeadlineAt: Math.min(bootstrapDeadlineAt, totalDeadlineAt),
+          sleepMs: confirmTickMs,
+          // Own the deployment before the journaled record step: a cancel inside it must still leave
+          // the escape path the deployment to remove.
+          onAccepted: (acceptedDeploymentId) => { deploymentId = acceptedDeploymentId; },
+        });
+        if (!started.ok) {
+          if (started.reason === "exited") return await servedEndedPath();
+          if (started.reason === "bootstrap timeout") return await deadlinePath();
+          // A rejected registration: stop the runner, close the row and park. Not the escape path,
+          // which writes `operator_cancelled` and would let the next poll plan the issue again.
+          pendingReason = "launch_rejected";
+          stopTried = true;
+          const id = jobId;
+          try {
+            await ctx.run("stop-escape", () => deps.stop(input, id), { maxRetryAttempts: 3 });
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+            ctx.console.error(`[planning-run] stop after a rejected registration failed dispatch=${dispatchId}`);
+          }
+          runEnded = true;
+          rowCloseTried = true;
+          await ctx.run("finish-job", () => deps.finishJob(dispatchId, { kind: "run_ended" }), { maxRetryAttempts: 3 });
+          return await wrapUpAndRelease("launch_rejected");
+        }
+        // Store both before the journaled `runner-started` step: a cancel inside it must still find the open call.
+        deploymentId = started.deploymentId;
+        runnerCall = started.call;
+        await ctx.run("runner-started", async () => { await deps.markStarted?.(input); });
+        ctx.set("step", "wait");
+        // Registration is the started evidence; the call is the only event besides the deadline.
+        const event = await awaitOwnedRun(ctx, {
+          signals: [],
+          resultSignal: "runner-ended",
+          totalDeadlineAt,
+          tickMs,
+          startedSeen: true,
+          callArm: runnerCall,
+        });
+        if (event.kind === "total_timeout" || event.kind === "bootstrap_timeout") return await deadlinePath();
+        return await servedEndedPath();
       }
 
       for (;;) {
@@ -484,6 +667,16 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
     return { ...result, fingerprint: ownedRunReportFingerprint(body ?? {}) };
   }
 
+  /**
+   * One finished model call, sent by a served planning runner while the run is still live (AII-2476).
+   * A singleton list is not a whole list: only the final result may mark usage complete.
+   */
+  async function recordInvocation(ctx: WorkflowSharedContext, record: InvocationRecordV1): Promise<void> {
+    await ctx.run("record-invocation", () => {
+      recordUsage(ctx.key, { ...toRecordedUsage({ invocations: [record] }), listWhole: false });
+    });
+  }
+
   async function status(ctx: WorkflowSharedContext): Promise<PlanningRunStatusResult> {
     const [step, dispatchId, jobId] = await Promise.all([
       ctx.get<string>("step"),
@@ -504,6 +697,9 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         journalRetention: retentionMs,
         idempotencyRetention: retentionMs,
       }, report),
+      recordInvocation: restate.handlers.workflow.shared<void, InvocationRecordV1>({
+        journalRetention: retentionMs,
+      }, recordInvocation),
       status: restate.handlers.workflow.shared(status),
     },
     options: {

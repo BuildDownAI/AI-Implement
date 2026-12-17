@@ -1,11 +1,11 @@
 /** Backend-run rules shared by `confirmAdmissionTerminated` (src/index.ts) and the Restate composers
  * (`planning-run-production.ts`, `kg-refresh-production.ts`), so each rule exists once. */
 import type { AppConfig } from "./index.js";
-import { destroyMachine, getMachine, readMachineExit, stopMachine, type Machine, type MachineExit } from "./fly-machines.js";
+import { destroyMachine, getMachine, getMachineRunnerAddress, readMachineExit, stopMachine, type Machine, type MachineExit } from "./fly-machines.js";
 import { recordReaperAction } from "./dedup.js";
 import { stampComputeStopped } from "./log.js";
 import { DURABLE_RUNNER_PURPOSE_KEY, DURABLE_RUNNER_PURPOSE_VALUE } from "./durable-runner.js";
-import { inspectLocalContainer, stopLocalContainer } from "./local-docker.js";
+import { inspectLocalContainer, readPublishedPort, stopLocalContainer } from "./local-docker.js";
 
 export type BackendRunState = "ended" | "started" | "unknown";
 
@@ -46,6 +46,42 @@ export async function classifyLocalContainer(containerId: string): Promise<Backe
   } catch (err) {
     return err instanceof Error && /No such container/i.test(err.message) ? "ended" : "unknown";
   }
+}
+
+/** The serve-mode runner readers: its Restate URI and its container state (AII-2480). */
+export interface ServedRunnerReaders {
+  readUri: () => Promise<string | null>;
+  readContainerState: () => Promise<BackendRunState>;
+}
+
+/**
+ * One backend's readers for a served runner, beside `classifyFlyMachine` and `classifyLocalContainer`.
+ * `readFlyConfig` is called inside each read, not once up front: it can throw, and the registration
+ * helper treats a throw from `readUri` as `unreachable`. Its `readContainerState` is deliberately not
+ * caught (a throw there propagates), which is the behavior every caller already had; making it
+ * `unreachable` would be a behavior change.
+ */
+export function servedRunnerReaders(
+  mode: "fly-machines" | "local-docker",
+  machineId: string,
+  readFlyConfig: () => FlyConfig,
+): ServedRunnerReaders {
+  if (mode === "fly-machines") {
+    return {
+      readUri: () => {
+        const config = readFlyConfig();
+        return getMachineRunnerAddress(config.flySessionsToken!, config.flySessionsApp!, machineId);
+      },
+      readContainerState: () => classifyFlyMachine(readFlyConfig(), machineId),
+    };
+  }
+  return {
+    readUri: async () => {
+      const port = await readPublishedPort(machineId, 9080);
+      return port === null ? null : `http://127.0.0.1:${port}`;
+    },
+    readContainerState: () => classifyLocalContainer(machineId),
+  };
 }
 
 export type DestroyReason =

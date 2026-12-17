@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { collectedInvocations, collectedOpenRouterGenerations, collectedPushedCommits, recordInvocation, recordOpenRouterGenerations, recordPushedCommits } from "../pipeline/job-accounting.js";
-import { runPlanning, runPlanningLocally, PLANNING_OUTPUT_RULE, PLANNING_READING_RULE, PLANNING_KG_QUERIES_RULE } from "../run-planning.js";
+import { runPlanning, runPlanningLocally, PLANNING_OUTPUT_RULE, PLANNING_READING_RULE, PLANNING_DESIGN_RULE, PLANNING_KG_QUERIES_RULE } from "../run-planning.js";
 import { DEFAULT_MODEL } from "../pipeline/default-model.js";
 import { encodeRunConfig, encodeTrustedRunConfig, type ResolvedAgentSnapshotV1, type RunConfigV1 } from "../run-config.js";
 import type { ReferenceRepo, ReferenceRepoResult } from "../reference-repos.js";
@@ -135,6 +135,90 @@ describe("runPlanning", () => {
     expect(JSON.parse(orchestrator.calls[0].body)).toMatchObject({ phase: "planning", outcome: "failure" });
   });
 
+  describe("serve-mode result sink (AII-2476)", () => {
+    const okExecutor = () => {
+      mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
+      writeFileSync(join(ws, "ai-output", "comments", "01-plan.md"), "## plan\nok");
+      return { status: 0, stdout: "", stderr: "" };
+    };
+
+    it.each([
+      { name: "success", executor: okExecutor, outcome: "success" },
+      { name: "failure", executor: () => ({ status: 1, stdout: "", stderr: "boom" }), outcome: "failure" },
+    ])("a $name run gives one result to the sink and posts no callback", async ({ executor, outcome }) => {
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const sink = vi.fn();
+      await runPlanning({ workspaceDir: ws, executor, fetchImpl: orchestrator.fetch, resultSink: sink });
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(sink.mock.calls[0][0]).toMatchObject({ phase: "planning", outcome });
+      expect(orchestrator.calls).toEqual([]);
+    });
+
+    it("a malformed configured envelope gives one failure to the sink and posts no callback", async () => {
+      vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", Buffer.from(JSON.stringify({ runnerCallbackUrl: "http://orch", agentConfig: { bad: true } })).toString("base64"));
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const sink = vi.fn();
+      const result = await runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch, resultSink: sink });
+      expect(result.exitCode).toBe(1);
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(sink.mock.calls[0][0]).toMatchObject({ phase: "planning", outcome: "failure" });
+      expect(orchestrator.calls).toEqual([]);
+    });
+
+    it("with no sink the same runs post the callback", async () => {
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      await runPlanning({ workspaceDir: ws, executor: okExecutor, fetchImpl: orchestrator.fetch });
+      expect(orchestrator.calls).toHaveLength(1);
+    });
+  });
+
+  describe("default executor (AII-2476)", () => {
+    function fakeClaude(script: string): string {
+      const bin = testDir("fake-bin");
+      writeFileSync(join(bin, "claude"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      return bin;
+    }
+
+    it("does not block the event loop while claude runs, and returns its output", async () => {
+      const flags = testDir("flags");
+      const marker = join(flags, "started");
+      const release = join(flags, "release");
+      // The child ends only after the test releases it, so an executor that blocks the event loop can never finish.
+      const bin = fakeClaude(`touch ${marker}\nwhile [ ! -f ${release} ]; do sleep 0.05; done\nmkdir -p ai-output/comments\necho '## plan' > ai-output/comments/01-plan.md`);
+      vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      let released = false;
+      const poll = setInterval(() => {
+        if (!existsSync(marker)) return;
+        clearInterval(poll);
+        setTimeout(() => { writeFileSync(release, ""); released = true; }, 0);
+      }, 10);
+      try {
+        const result = await runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch });
+        expect(result.exitCode).toBe(0);
+        expect(released).toBe(true);
+      } finally {
+        clearInterval(poll);
+      }
+    });
+
+    it("a missing claude command resolves status null with the error text and does not throw", async () => {
+      vi.stubEnv("PATH", testDir("empty-bin"));
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+      vi.stubEnv("RUN_TOKEN", "tok");
+      const orchestrator = fakeFetch({ "POST /runner/result": resultAccepted });
+      const result = await runPlanning({ workspaceDir: ws, fetchImpl: orchestrator.fetch });
+      expect(result.exitCode).toBe(1);
+      expect(JSON.parse(orchestrator.calls[0].body)).toMatchObject({ outcome: "failure", failureReason: expect.stringContaining("ENOENT") });
+    });
+  });
+
   it("starts with no invocations or pushed SHAs left by an earlier run in the process (AII-1566)", async () => {
     recordInvocation({ attribution: { invocationId: "stale" } as never, cacheReadTokens: null, cacheCreationTokens: null, attempts: 1 });
     recordPushedCommits(["a".repeat(40)]);
@@ -150,8 +234,12 @@ describe("runPlanning", () => {
     expect(seen).toEqual({ invocations: 0, shas: null, generations: 0 });
   });
 
+  it("pins the design rule", () => {
+    expect(PLANNING_DESIGN_RULE).toBe("**Design (runner instruction):** Plan the simplest design that reaches the goal of the issue. First search the code for a function, module, setting or pattern that already does part of the work, and reuse it. Name each one with its path in the Implementation Map. Plan a new file, setting, table, tool or abstraction only when no existing one fits, and say why in one sentence. There is one exception: when a past lesson, a decision record or the docs say that the project moves away from something, do not build on it. Use what replaces it, and name the source.");
+  });
+
   it("pins the harness-neutral knowledge graph rule", () => {
-    expect(PLANNING_KG_QUERIES_RULE).toBe("**Knowledge graph queries (runner instruction):** After inspecting the code, settings, docs and risks relevant to the plan, add one line to the ai-implement-planning machine block: `kgQueries: [\"…\", \"…\"]`. Use a JSON list of 2 or 3 short queries, each 2 to 4 words, about what the plan found. The implementation run searches the project knowledge graph for past lessons with these queries.");
+    expect(PLANNING_KG_QUERIES_RULE).toBe("**Knowledge graph queries (runner instruction):** After inspecting the code, settings, docs and risks relevant to the plan, add one line to the ai-implement-planning machine block: `kgQueries: [\"…\", \"…\"]`. Use a JSON list of 2 or 3 short queries, each 2 to 4 words, about a mechanism or a risk that the plan touches, for example \"registration deadlock\" or \"token expiry retry\", and not about the feature that the issue adds. The implementation run searches the project knowledge graph for past lessons with these queries.");
     for (const named of ["kg_hybrid_search", "Claude", "Codex", "OpenAI", "Anthropic"]) {
       expect(PLANNING_KG_QUERIES_RULE).not.toContain(named);
     }
@@ -177,6 +265,7 @@ describe("runPlanning", () => {
     expect(capturedPrompt).toContain("ENG-42");
     expect(capturedPrompt).toContain("Add widget");
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
     // The built-in prompt already states the output rule; the fixed repo-file paragraph is not appended.
     expect(capturedPrompt).not.toContain(PLANNING_OUTPUT_RULE);
@@ -211,6 +300,7 @@ describe("runPlanning", () => {
     expect(capturedPrompt).not.toContain(PLANNING_OUTPUT_RULE);
     // The ignored repo file still leaves the built-in prompt, which gains the reading rule exactly once.
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
     expect(capturedArgs.join(" ")).toContain(`--model ${DEFAULT_MODEL}`);
     expect(capturedArgs.join(" ")).not.toContain("claude-from-file");
@@ -230,8 +320,9 @@ describe("runPlanning", () => {
       },
     });
     expect(result.exitCode).toBe(0);
-    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
   });
 
@@ -249,6 +340,7 @@ describe("runPlanning", () => {
     expect(capturedPrompt).toContain("You are a senior software architect");
     expect(capturedPrompt).not.toContain(PLANNING_OUTPUT_RULE);
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
   });
 
@@ -443,8 +535,9 @@ describe("runPlanningLocally", () => {
       },
     });
     expect(result.exitCode).toBe(0);
-    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+    expect(capturedPrompt).toBe(`${body}\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
     expect(capturedPrompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+    expect(capturedPrompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
     expect(capturedPrompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
   });
 
@@ -465,6 +558,7 @@ describe("runPlanningLocally", () => {
       expect(prompt).toContain("You are a senior software architect");
       expect(prompt).not.toContain(PLANNING_OUTPUT_RULE);
       expect(prompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+      expect(prompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
       expect(prompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
     }
   });
@@ -539,7 +633,7 @@ describe("planning write policy wiring", () => {
       // No callback is configured, so nothing is posted.
       fetchImpl: fakeFetch({}).fetch,
     });
-    expect(prompt).toBe(`Custom plan ENG-42\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+    expect(prompt).toBe(`Custom plan ENG-42\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
     expect(existsSync(dir)).toBe(false);
   });
 
@@ -651,7 +745,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   const S_API = "sk-synthetic-planning-key-000000";
   let ws: string;
   let authRoot: string;
-  const posted: Array<{ outcome: string; failureReason?: string }> = [];
+  const posted: Array<{ outcome: string; failureReason?: string; comments?: Array<{ body: string }> }> = [];
   const urls: string[] = [];
   /** The orchestrator's result route, at the envelope's callback URL and at the legacy RUNNER_CALLBACK_URL. */
   let orchestrator: FakeFetch;
@@ -664,14 +758,14 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   const okResult: LLMResult = { stdout: "done", exitCode: 0, tokensUsed: 1 };
 
   /** Managed dispatch environment: trusted envelope (snapshot + protected grant) and the launcher's bootstrap context. */
-  function configure(agent: "claude" | "codex", opts: { grant?: boolean; snapshot?: boolean; referenceRepos?: ReferenceRepo[] } = {}) {
+  function configure(agent: "claude" | "codex", opts: { grant?: boolean; snapshot?: boolean; referenceRepos?: ReferenceRepo[]; pastLessons?: string } = {}) {
     const snapshot = snapshotFor(agent);
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeTrustedRunConfig({
       v: 1,
       issue: { id: "i1", identifier: "ENG-9", title: "T", description: "D" },
       runnerPhase: "planning",
       runnerCallbackUrl: "http://cb.test/cb",
-      planningContext: { parent: "PARENT-CTX", siblings: "SIB-CTX", dependencies: "DEP-CTX" },
+      planningContext: { parent: "PARENT-CTX", siblings: "SIB-CTX", dependencies: "DEP-CTX", ...(opts.pastLessons ? { pastLessons: opts.pastLessons } : {}) },
       ...(opts.referenceRepos ? { referenceRepos: opts.referenceRepos } : {}),
       ...(opts.snapshot === false ? {} : { agentConfig: snapshot }),
       ...(opts.grant === false ? {} : { credentials: { version: 1, modelAuthGrant: makeGrant(snapshot) } }),
@@ -715,12 +809,16 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     vi.useRealTimers();
   });
 
-  type FakeSpawnOpts = { exitCode?: number; plan?: boolean; throwOnSpawn?: boolean };
+  /** `script[n]` overrides the n-th spawn: its result text, exit code, and whether it writes the plan or a stray file. */
+  type FakeSpawnStep = { result?: string; exitCode?: number; plan?: boolean; stray?: boolean };
+  type FakeSpawnOpts = { exitCode?: number; plan?: boolean; throwOnSpawn?: boolean; script?: FakeSpawnStep[]; onSpawn?: () => void };
   const fakeSpawn = (opts: FakeSpawnOpts = {}) => {
     const argv: string[][] = [];
     const prompts: string[] = [];
     const impl = ((_cmd: string, args: readonly string[]) => {
       argv.push([...args]);
+      opts.onSpawn?.();
+      const step = opts.script?.[argv.length - 1];
       if (opts.throwOnSpawn) throw Object.assign(new Error("spawn boom"), { code: "ENOENT" });
       const proc = new EventEmitter() as EventEmitter & Record<string, unknown>;
       const stream = () => Object.assign(new EventEmitter(), { destroy: () => {}, end: () => {} });
@@ -731,10 +829,14 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       proc.pid = 0;
       proc.kill = () => true;
       setImmediate(() => {
-        if (opts.plan) writePlan();
-        const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok", num_turns: 1 }) + "\n";
+        if (step?.plan ?? opts.plan) writePlan();
+        if (step?.stray) {
+          mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
+          writeFileSync(join(ws, "ai-output", "comments", "99-x.md"), "STRAY");
+        }
+        const line = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: step?.result ?? "ok", num_turns: 1 }) + "\n";
         (proc.stdout as EventEmitter).emit("data", Buffer.from(line));
-        proc.emit("close", opts.exitCode ?? 0, null);
+        proc.emit("close", step?.exitCode ?? opts.exitCode ?? 0, null);
       });
       return proc;
     }) as unknown as typeof spawn;
@@ -851,6 +953,171 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch });
     expect(r.exitCode).toBe(1);
     expect(posted[0]).toMatchObject({ outcome: "failure", referenceRepoResults: [missed] });
+  });
+
+  // ---- AII-2491: the pre-plan study ----
+
+  describe("pre-plan study", () => {
+    const LESSONS = "<past_lessons>ENVELOPE-LESSON</past_lessons>";
+    const hit = { iri: "kg:1", type: "Learning", title: "Lesson one", snippet: "Snippet" };
+    const callTool = vi.fn(async () => ({ content: [], structuredContent: { results: [hit], degraded: false } }));
+    const tail = (prompt: string) => prompt.slice(prompt.indexOf(PLANNING_KG_QUERIES_RULE) + PLANNING_KG_QUERIES_RULE.length);
+    /** A codex run whose n-th invoke answers with `replies[n]`; the last invoke (the plan) writes the plan. */
+    const scriptedCodex = (replies: Array<LLMResult | Error>) => {
+      const calls: InvokeParams[] = [];
+      const createCodex = () => ({
+        invoke: async (p: InvokeParams) => {
+          calls.push(p);
+          const reply = replies[calls.length - 1] ?? okResult;
+          if (p.callKind === "plan") writePlan();
+          if (reply instanceof Error) throw reply;
+          return reply;
+        },
+      });
+      return { calls, createCodex };
+    };
+    const codexOk = (stdout: string): LLMResult => ({ stdout, exitCode: 0, tokensUsed: 1 });
+    const claudeRun = (script: FakeSpawnStep[], extra: Partial<Parameters<typeof runPlanning>[0]> = {}) => {
+      const spawned = fakeSpawn({ script });
+      return {
+        ...spawned,
+        run: () => runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: spawned.impl, fetchImpl: orchestrator.fetch, callTool, configured: { modelAuthClient: fakeClient() }, ...extra }),
+      };
+    };
+    let warn: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+      callTool.mockClear();
+      warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "log").mockImplementation(() => {});
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it("ends the Claude planner prompt with the study list once, and no past lessons block and no SEARCH: line", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run, prompts, argv } = claudeRun([{ result: "STUDY-LIST-A\nSEARCH: alpha beta" }, { result: "STUDY-LIST-B" }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(argv).toHaveLength(3);
+      expect(callTool).toHaveBeenCalledWith("kg_hybrid_search", { query: "alpha beta", limit: 30 });
+      expect(prompts[1]).toContain("STUDY-LIST-A");
+      const planner = prompts[2];
+      expect(planner.match(/<study>/g)).toHaveLength(1);
+      expect(planner).toContain("STUDY-LIST-B");
+      expect(planner).not.toContain("STUDY-LIST-A");
+      expect(planner).not.toContain("SEARCH:");
+      expect(planner).not.toContain("<past_lessons>");
+      expect(planner.trimEnd().endsWith("In your plan, name each past result that you used.")).toBe(true);
+      expect(posted[0].outcome).toBe("success");
+    });
+
+    it("gives the Codex planner the same text as the Claude one, with the study fields on every call", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const claude = claudeRun([{ result: "STUDY-LIST" }, { plan: true }]);
+      await claude.run();
+      vi.unstubAllEnvs();
+      setEnv();
+      vi.stubEnv("RUN_TOKEN", "tok");
+      configure("codex", { pastLessons: LESSONS });
+      const codex = scriptedCodex([codexOk("STUDY-LIST")]);
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, callTool, fetchImpl: orchestrator.fetch, configured: { createCodex: codex.createCodex, modelAuthClient: fakeClient() } });
+      expect(r.exitCode).toBe(0);
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan"]);
+      expect(codex.calls[0]).toMatchObject({ agentStage: "planning", stage: "plan", model: "gpt-plan", invocationTimeoutMs: 4321 });
+      expect(Object.keys(codex.calls[0]).filter((k) => /session|resume/i.test(k))).toEqual([]);
+      expect(codex.calls[1].prompt).toContain("<study>\nSTUDY-LIST\n</study>");
+      expect(codex.calls[1].prompt).not.toContain("<past_lessons>");
+      expect(tail(codex.calls[1].prompt)).toBe(tail(claude.prompts[1]));
+    });
+
+    it.each([
+      ["exits non-zero", { script: [{ exitCode: 1 }, { plan: true }] }],
+      ["gives an empty list", { script: [{ result: "SEARCH: a" }, { result: "" }, { plan: true }] }],
+    ])("keeps today's prompt with the past lessons block and one warning when the first study call %s", async (_label, { script }) => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run, prompts } = claudeRun(script as FakeSpawnStep[]);
+      expect((await run()).exitCode).toBe(0);
+      const planner = prompts[prompts.length - 1];
+      expect(planner.endsWith(`\n\n${LESSONS}`)).toBe(true);
+      expect(planner).not.toContain("<study>");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(posted[0].outcome).toBe("success");
+    });
+
+    it.each([
+      ["throws", new Error("study boom")],
+      ["times out", { stdout: "", exitCode: 143, tokensUsed: 0, signal: "SIGTERM", failure: { code: "INVOCATION_TIMEOUT" } } as unknown as LLMResult],
+    ])("keeps today's prompt with the past lessons block, one warning and a posted success when the first study invocation %s", async (_label, reply) => {
+      configure("codex", { pastLessons: LESSONS });
+      const codex = scriptedCodex([reply]);
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, callTool, fetchImpl: orchestrator.fetch, configured: { createCodex: codex.createCodex, modelAuthClient: fakeClient() } });
+      expect(r.exitCode).toBe(0);
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan"]);
+      expect(codex.calls[1].prompt.endsWith(`\n\n${LESSONS}`)).toBe(true);
+      expect(codex.calls[1].prompt).not.toContain("<study>");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(posted[0].outcome).toBe("success");
+    });
+
+    it("keeps the earlier list when a later study call fails", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run, prompts } = claudeRun([{ result: "EARLY-LIST\nSEARCH: a" }, { exitCode: 1 }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(prompts[2]).toContain("<study>\nEARLY-LIST\n</study>");
+      expect(prompts[2]).not.toContain("<past_lessons>");
+    });
+
+    it("leaves a file that a study call wrote out of the posted plan", async () => {
+      configure("claude");
+      const { run } = claudeRun([{ result: "LIST", stray: true }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(JSON.stringify(posted)).not.toContain("STRAY");
+      expect(existsSync(join(ws, "ai-output", "comments", "99-x.md"))).toBe(false);
+    });
+
+    it("runs no study without callTool, and the prompt is today's, with the lessons block", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const spawned = fakeSpawn({ plan: true });
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: spawned.impl, fetchImpl: orchestrator.fetch, configured: { modelAuthClient: fakeClient() } });
+      expect(r.exitCode).toBe(0);
+      expect(spawned.prompts).toHaveLength(1);
+      expect(spawned.prompts[0].endsWith(`\n\n${LESSONS}`)).toBe(true);
+      expect(spawned.prompts[0]).not.toContain("<study>");
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    it("runPlanningLocally invokes once with the plan kind", async () => {
+      const codex = scriptedCodex([okResult]);
+      const r = await runPlanningLocally({
+        workspaceDir: ws, issueIdentifier: "L-1", issueTitle: "T", issueDescription: "D",
+        agentConfig: snapshotFor("codex"), executor: legacy,
+        configured: { localCredentialPort: { load: vi.fn(async ({ profileId, authMode }: { profileId: string; authMode: string }) => ({ kind: "api-key" as const, apiKey: S_API, profileId, authMode })) } as never, modelAuthClient: fakeClient(), createCodex: codex.createCodex },
+      });
+      expect(r.diagnostics).toBe("");
+      expect(r.exitCode).toBe(0);
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan"]);
+    });
+
+    it("with the real hosted client: one checkout, the study and planning agent calls, then one finish, the guard on every spawn", async () => {
+      configure("claude");
+      const order: string[] = [];
+      fakeFetch({
+        [`POST /model-auth${MODEL_AUTH_ROUTES.checkout}`]: () => {
+          order.push("checkout");
+          return { json: { version: 1, ok: true, profileId: "p-plan", authMode: "anthropic-api-key", secret: { kind: "api-key", apiKey: S_API } } };
+        },
+        [`POST /model-auth${MODEL_AUTH_ROUTES.finish}`]: () => {
+          order.push("finish");
+          return { json: { version: 1, ok: true, acknowledged: true } };
+        },
+      }).install();
+      const { impl, argv } = fakeSpawn({ script: [{ result: "LIST\nSEARCH: a" }, { result: "LIST 2" }, { plan: true }], onSpawn: () => void order.push("agent") });
+      const r = await runPlanning({ workspaceDir: ws, executor: legacy, spawnImpl: impl, fetchImpl: orchestrator.fetch, callTool });
+      expect(r.exitCode).toBe(0);
+      expect(order).toEqual(["checkout", "agent", "agent", "agent", "finish"]);
+      for (const args of argv) {
+        expect(args[args.indexOf("--tools") + 1]).toBe("Read,Glob,Grep,Write");
+        expect(args.indexOf("--settings")).toBeLessThan(args.lastIndexOf("-p"));
+      }
+    });
   });
 
   // ---- AII-1427: the trusted launch context arrives from the real GHA bootstrap, never from the test ----
@@ -1179,8 +1446,9 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
         expect(codex.calls).toHaveLength(1);
         expect(codex.calls[0].callKind).toBe("plan");
         expect(codex.calls[0]).toMatchObject({ agentStage: "planning", stage: "plan", model: "gpt-plan", invocationTimeoutMs: 4321 });
-        expect(codex.calls[0].prompt).toBe(`Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
+        expect(codex.calls[0].prompt).toBe(`Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}`);
         expect(codex.calls[0].prompt.split(PLANNING_READING_RULE)).toHaveLength(2);
+        expect(codex.calls[0].prompt.split(PLANNING_DESIGN_RULE)).toHaveLength(2);
         expect(codex.calls[0].prompt.split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
       } else {
         expect(codex.created).toEqual([]);
@@ -1189,6 +1457,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
         expect(prompts.join("")).toContain("Plan ENG-9 PARENT-CTX/SIB-CTX/DEP-CTX");
         // Both A/B rows receive the same fixed rule, exactly once.
         expect(prompts.join("").split(PLANNING_READING_RULE)).toHaveLength(2);
+        expect(prompts.join("").split(PLANNING_DESIGN_RULE)).toHaveLength(2);
         expect(prompts.join("").split(PLANNING_KG_QUERIES_RULE)).toHaveLength(2);
         expect(client.invoke).toHaveBeenCalledTimes(1);
         expect(client.invoke.mock.calls[0][0]).toBe("p-plan");
@@ -1517,7 +1786,7 @@ describe("planning reference repositories", () => {
     writeFileSync(join(ws, "PLANNING.md"), "---\nmodel: m\n---\nPlan ${ISSUE_IDENTIFIER}");
     vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", envelope({ referenceRepos }));
     await runPlanning({ workspaceDir: ws, executor, fetchImpl: fakeFetch({ "POST /runner/result": resultAccepted }).fetch });
-    expect(prompts[0].startsWith(`Plan AII-9\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_KG_QUERIES_RULE}\n\n## Reference Repositories\n`)).toBe(true);
+    expect(prompts[0].startsWith(`Plan AII-9\n\n${PLANNING_OUTPUT_RULE}\n\n${PLANNING_READING_RULE}\n\n${PLANNING_DESIGN_RULE}\n\n${PLANNING_KG_QUERIES_RULE}\n\n## Reference Repositories\n`)).toBe(true);
   });
 
   it("places both fixed rules after the repo body and before the reference-repo and past-lesson sections", async () => {
@@ -1536,7 +1805,9 @@ describe("planning reference repositories", () => {
     expect(bodyAt).toBeGreaterThanOrEqual(0);
     expect(ruleAt).toBeGreaterThan(bodyAt);
     expect(readingAt).toBeGreaterThan(ruleAt);
-    expect(refsAt).toBeGreaterThan(readingAt);
+    const designAt = prompt.indexOf(PLANNING_DESIGN_RULE);
+    expect(designAt).toBeGreaterThan(readingAt);
+    expect(refsAt).toBeGreaterThan(designAt);
     expect(lessonsAt).toBeGreaterThan(refsAt);
     expect(prompt.slice(bodyAt, ruleAt)).toBe(`${body}\n\n`);
     expect(prompt.slice(ruleAt, readingAt)).toBe(`${PLANNING_OUTPUT_RULE}\n\n`);

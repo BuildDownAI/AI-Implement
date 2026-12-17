@@ -74,3 +74,27 @@ The AII-1058 gaps are closed in `PlanningRun`. The table above lists each fenced
 The authenticated runner callback checks a Restate-owned run's token without consuming it and forwards sanitized usage with a dispatch-scoped idempotency key. It does not write usage itself. Runner result posts use one bounded retry policy: deadline plus grace, or eight attempts. AI-Implement records model usage; the control plane calculates costs from its own price table, and the `list_job_accounting` contract is unchanged.
 
 Every owned-run result uses the authenticated dispatch id as its forwarding idempotency key, including ReviewFixAttempt. Identical retries reuse the cached acknowledgement, including after admission release. The review-fix client compares the returned result fingerprint with the forwarded metadata and usage, detecting changed bodies even when ingress returns a cached acknowledgement. On a mismatch it awaits a fresh, unkeyed result invocation so the owning workflow persists metadata conflicts and revokes approval authority before the callback returns 409; a transport failure remains retryable.
+
+## Amendment 2026-12-17: a run kind whose runner Restate calls (AII-2480)
+
+`ImplementationRun` had the only code and the only tests for a run kind whose runner is a Restate service: register the runner's deployment, call its `run` handler, wait, take the result, stop it, remove it. Planning is next and other runners follow. A copy of that block per workflow is the same mistake ADR 036 rejects for the lifecycle steps, so the block is now one helper and its tests are one contract suite.
+
+**1. One helper opens the served runner.** `startServedRunner` in `src/restate/owned-run-lifecycle.ts` performs the block every such run kind shares, in this journal order:
+
+| Step | What it does |
+| -- | -- |
+| `register-N` (+ `state-N`, `sleep-N`) | `registerRunnerDeploymentWithRetry` retries a deployment registration while the runner has no URI or is unreachable, until `bootstrapDeadlineAt` |
+| `record-runner-deployment` | runs the caller's recording function with the accepted deployment id, so recovery can remove it |
+| `Call` | opens `Runner_<dispatchId>.run` with `{ workflowKey }`; the helper returns the open call |
+
+It returns `{ deploymentId, call }` on success, or the registration reason (`exited`, `bootstrap timeout`, `rejected`). The caller decides what each reason means: an exit can be a normal end, a bootstrap timeout is the caller's deadline path, and a rejection is the caller's release policy. The helper never interprets them.
+
+**Ownership is taken before the record step.** The helper calls the caller's `onAccepted(deploymentId)` as soon as registration is accepted, before it journals `record-runner-deployment`. The caller stores the id there, so a cancel or a failure inside that step still leaves its escape path the deployment to remove; a helper that only returned the id after the step would lose it at exactly that moment. The recorded value and the returned `deploymentId` are the same id.
+
+**The caller owns `runner-started`.** It stores the returned deployment id and call first, then journals the `runner-started` step that marks started evidence. The step is in the caller rather than the helper because the escape path reads those two values: if `markStarted` throws or a cancel arrives while the step is in flight, the caller's `escape` still has the open call to await and the deployment to remove. A helper that returned only after the step would leave both unset at exactly the moment the escape path needs them. The step order and names are the ones `ImplementationRun` journaled by hand — `record-runner-deployment`, the `Call`, then `runner-started` — so live journals replay unchanged.
+
+**2. The backend readers are one function.** `servedRunnerReaders(mode, machineId, readFlyConfig)` in `src/backend-run.ts` sits beside `classifyFlyMachine` and `classifyLocalContainer` and returns `readUri` and `readContainerState` for Fly or local Docker. It calls `readFlyConfig` inside each read, because that function can throw and a throw from `readUri` is one unreachable attempt. A throw from `readContainerState` still propagates, as it did before; making it unreachable would be a behavior change.
+
+**3. The rule for a served run kind.** A run kind whose runner Restate calls uses `startServedRunner` and passes the served-runner contract. It does not keep its own registration/call block and does not keep its own copy of the serve scenarios. The contract is `src/__tests__/restate/served-runner-contract.ts`, described in [restate-testing.md](../restate-testing.md#the-served-runner-contract-suite-aii-2480). A run kind that has not reached a scenario registers it as skipped through `options.pending`, as the owned-run contract allows, so a new kind adopts the suite incrementally without pretending a scenario passed.
+
+`ImplementationRun` is the first run kind to use both and passes all ten scenarios on Fly and on local Docker, with no `pending` entry. Its four journal snapshots are unchanged.

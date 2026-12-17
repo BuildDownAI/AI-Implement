@@ -28,7 +28,7 @@ import { buildPlanningContextInputs } from "./planning-context.js";
 import { postBranchComment } from "./base-branch.js";
 import { appendLog, countPriorDispatches } from "./log.js";
 import { createMachine, buildSessionMachineConfig, listAppSecrets, guestSize } from "./fly-machines.js";
-import { startLocalRunnerContainer, validateProtectedLocalInput, type LocalRunnerInput, type StartLocalContainerInput } from "./local-docker.js";
+import { startLocalRunnerContainer, validateProtectedLocalInput, type LocalRunnerInput, type LocalRunnerServeInput, type StartLocalContainerInput } from "./local-docker.js";
 import { getModelAuthRuntime, type ModelAuthRuntime } from "./model-auth-runtime.js";
 import {
   ghaLaunchOutcome,
@@ -381,6 +381,8 @@ export interface LaunchPlanningSessionArgs {
   runnerMode: string;
   resolvedPlanningBranch: string;
   planningFieldValue: string | null;
+  /** The opt-in Restate serve payload (AII-2476). Planning on Fly Machines and local Docker sets it (AII-2479); planning on GitHub Actions does not. */
+  serve?: LocalRunnerServeInput;
   /** A reservation the caller already holds. Absent: `dispatchSession` acquires a Legacy
    * one and releases it on a proven non-launch, and a launch error is rethrown. Present:
    * the caller owns the reservation, nothing here releases it, and errors become outcomes. */
@@ -532,6 +534,7 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
         }
 
         const machineConfig = buildSessionMachineConfig({
+          ...(args.serve ? { serve: args.serve } : {}),
           image: resolvedImage,
           issueId: issue.id,
           issueIdentifier: issue.identifier,
@@ -626,6 +629,7 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
           dispatchId,
           phase: "planning",
           containerName: ownedName,
+          ...(args.serve ? { serve: args.serve } : {}),
           sessionMode: mapping.sessionMode,
           orchestratorUrl: localOrchestratorUrl,
           runnerCallbackUrl: runnerCallbackUrl || undefined,
