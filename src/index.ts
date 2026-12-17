@@ -5804,6 +5804,8 @@ async function main(): Promise<void> {
       selfDeployTarget: config.selfDeployTarget,
       imageApp: process.env.FLY_IMAGE_APP || undefined,
       kgSourceRepo: config.kgSourceRepo,
+      flySessionsToken: config.flySessionsToken ?? undefined,
+      flySessionsApp: config.flySessionsApp ?? undefined,
     }),
     head: async (target, branch) => {
       const { token } = await mintSourceTokenOrJwt(config.githubAppId, config.githubAppPrivateKey, target.owner, { permissions: { contents: "read" }, repositories: [target.repo] });

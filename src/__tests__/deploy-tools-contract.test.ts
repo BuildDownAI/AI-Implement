@@ -30,7 +30,7 @@ function selfDeploy(start: SelfDeployStartResult, deploy: SelfDeployRecord | nul
   let statuses = 0;
   const client: Pick<SelfDeployClient, "start" | "status"> = {
     start: async (input) => { starts.push(input); return start; },
-    status: async (): Promise<SelfDeployStatus> => { statuses++; return { deploy, options: { applyFlyToml: false } }; },
+    status: async (): Promise<SelfDeployStatus> => { statuses++; return { deploy, options: { applyFlyToml: false, buildOnFly: false } }; },
   };
   return { starts, get statuses() { return statuses; }, objectClient: (_definition: unknown, _key: string) => client };
 }
