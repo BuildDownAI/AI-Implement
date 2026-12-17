@@ -5,6 +5,7 @@ declare global {
     interface ProcessEnv {
       AI_IMPLEMENT_RUNNER_IMAGE?: string;
       SESSION_IMAGE?: string;
+      AI_IMPLEMENT_FLY_RUNNER_IMAGE?: string;
     }
   }
 }
@@ -69,9 +70,20 @@ export function isRunnerImageAllowed(image: string, owner: string, extraPrefixes
   return allowedPrefixList(owner, extraPrefixes).some((prefix) => prefix !== "" && image.startsWith(prefix));
 }
 
+/** The image build stamps the runner image a Fly-launched orchestrator pairs with. */
+function stampedFlyRunnerImage(): string | null {
+  const stamped = process.env.AI_IMPLEMENT_FLY_RUNNER_IMAGE?.trim();
+  return stamped ? stamped : null;
+}
+
 function assertRunnerImageAllowed(result: ResolveSessionImageResult, owner: string, repo: string): void {
   const extra = getRunnerImageAllowedPrefixes();
   if (isRunnerImageAllowed(result.image, owner, extra)) return;
+  // The stamp is trusted only as the fallback image, by exact name. A repository override
+  // naming the same image is still refused: otherwise an `image.yml` could point at the
+  // orchestrator's own sessions app. Deliberately not a `registry.fly.io/` prefix for the
+  // same reason.
+  if (result.source === "default" && result.image === stampedFlyRunnerImage()) return;
   const err = new RunnerImageNotAllowedError(result.image, owner, allowedPrefixList(owner, extra), repo);
   console.warn(`[repo-image] ${err.message}`);
   throw err;
@@ -87,7 +99,10 @@ export async function resolveSessionImage(
   const cacheKey = `${owner}/${repo}`;
   const cached = cache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
-    const hit = { image: cached.image, source: cached.source };
+    // A default is not a property of the repository: Fly launches pass the stamped image and
+    // GitHub Actions dispatches pass the GitHub one for the same repo, so rebuild a cached
+    // default from this call. An override is the repository's own choice and stays cached.
+    const hit = { image: cached.source === "default" ? defaultImage : cached.image, source: cached.source };
     assertRunnerImageAllowed(hit, owner, repo);
     return hit;
   }
@@ -160,6 +175,27 @@ async function fetchImage(
 
 const DEFAULT_RUNNER_IMAGE = "ghcr.io/builddownai/ai-implement-runner:latest";
 const NEXT_RUNNER_IMAGE = "ghcr.io/builddownai/ai-implement-runner:next";
+
+/**
+ * The default image a Fly launch boots on.
+ *
+ * An orchestrator image built on Fly stamps the runner image it pairs with in
+ * `AI_IMPLEMENT_FLY_RUNNER_IMAGE`. Fly can pull it; GitHub Actions cannot reach Fly's
+ * registry, so only Fly launches pass the result of this function. It substitutes for the
+ * built-in channel images only: an operator-selected image (`AI_IMPLEMENT_RUNNER_IMAGE` or
+ * `SESSION_IMAGE`) wins, and a per-repo `.ai-implement/image.yml` override always wins.
+ *
+ * The comparison is on the image name, not on which variable set it, because an
+ * installation can set the image variable to a built-in channel image. With no stamp the
+ * default comes back unchanged.
+ */
+export function flyRunnerImage(defaultImage: string): string {
+  const stamped = stampedFlyRunnerImage();
+  if (!stamped) return defaultImage;
+  return defaultImage === DEFAULT_RUNNER_IMAGE || defaultImage === NEXT_RUNNER_IMAGE
+    ? stamped
+    : defaultImage;
+}
 
 /**
  * State of the deprecated SESSION_IMAGE env var relative to its replacement:

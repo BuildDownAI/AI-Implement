@@ -1,6 +1,6 @@
 import { getRepoPromptFiles } from "../orchestrator-settings.js";
 import { readFileSync } from "node:fs";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeMapping, makeReviewFixRunConfig } from "./helpers/builders.js";
 import { decodeRunConfig } from "../run-config.js";
 import type { DispatchFlyGapfillInput } from "../gapfill-launch.js";
@@ -13,7 +13,10 @@ vi.mock("../fly-machines.js", async (original) => ({
   generateMachineNonce: () => "fixed-machine-nonce",
   listAppSecrets: vi.fn(async () => []),
 }));
-vi.mock("../repo-image.js", () => ({ resolveSessionImage: vi.fn(async () => ({ image: "runner:latest", source: "default" })) }));
+vi.mock("../repo-image.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../repo-image.js")>(),
+  resolveSessionImage: vi.fn(async () => ({ image: "runner:latest", source: "default" })),
+}));
 vi.mock("../orchestrator-settings.js", async (original) => ({ ...await original<typeof import("../orchestrator-settings.js")>(), getRetryPolicy: () => null, getRepoPromptFiles: vi.fn(() => "use") }));
 vi.mock("../local-docker.js", () => ({
   startLocalRunnerContainer: vi.fn(async () => ({ containerId: "c", containerName: "n" })),
@@ -126,6 +129,36 @@ it("preserves the previous environment and run config for omitted and explicit a
   } finally {
     log.mockRestore();
   }
+});
+
+describe("Fly runner image stamp", () => {
+  const STAMP = "registry.fly.io/ai-implement-sessions:deployment-abc";
+  const BUILTIN = "ghcr.io/builddownai/ai-implement-runner:latest";
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("boots the Fly gap-fill machine on the stamped image when there is no repository override", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    const { resolveSessionImage } = await import("../repo-image.js");
+    vi.mocked(resolveSessionImage).mockImplementationOnce(async ({ defaultImage }) => ({ image: defaultImage, source: "default" }));
+
+    const result = await dispatchFlyGapfill(input({ sessionImage: BUILTIN }));
+
+    expect(resolveSessionImage).toHaveBeenCalledWith(expect.objectContaining({ defaultImage: STAMP }));
+    expect(mocks.create.mock.calls.at(-1)![2].config.image).toBe(STAMP);
+    expect(result.resolvedImage).toBe(STAMP);
+  });
+
+  it("a repository image.yml override still wins over the stamp", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    const { resolveSessionImage } = await import("../repo-image.js");
+    vi.mocked(resolveSessionImage).mockResolvedValueOnce({ image: "ghcr.io/acme/my-runner:v3", source: "override" });
+
+    const result = await dispatchFlyGapfill(input({ sessionImage: BUILTIN }));
+
+    expect(mocks.create.mock.calls.at(-1)![2].config.image).toBe("ghcr.io/acme/my-runner:v3");
+    expect(result.resolvedImage).toBe("ghcr.io/acme/my-runner:v3");
+  });
 });
 
 it("passes the resolved repository image to persistence before creating the machine", async () => {

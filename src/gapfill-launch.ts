@@ -9,7 +9,7 @@ import { buildEnvelopeDispatchInputs, assertPrivateTransportForCredentials, asse
 import { buildRunConfig, encodeRunConfig, type RunConfigV1 } from "./run-config.js";
 import { getRetryPolicy, getRepoPromptFiles } from "./orchestrator-settings.js";
 import { createMachine, listAppSecrets, generateSessionToken, generateMachineNonce, buildSessionMachineConfig, guestSize } from "./fly-machines.js";
-import { resolveSessionImage } from "./repo-image.js";
+import { resolveSessionImage, flyRunnerImage } from "./repo-image.js";
 import { buildProtectedFlyBootstrap } from "./fly-protection-key.js";
 
 export interface DispatchFlyGapfillInput {
@@ -87,7 +87,8 @@ export async function dispatchFlyGapfill(input: DispatchFlyGapfillInput): Promis
     owner: input.owner,
     repo: input.repo,
     token: ghToken,
-    defaultImage: input.sessionImage,
+    // Fly only: a stamped orchestrator boots its paired runner image.
+    defaultImage: flyRunnerImage(input.sessionImage),
   });
   const resolvedImage = resolved.image;
   // Every throw in this block precedes the launch, so the grant is settled as rejected.

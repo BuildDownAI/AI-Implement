@@ -48,7 +48,10 @@ vi.mock("../log.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../log.js")>()),
   appendLogIfAbsent: (entry: unknown) => appendLogIfAbsent(entry),
 }));
-vi.mock("../repo-image.js", () => ({ resolveRunnerImageForDispatch: vi.fn(async () => "runner:test") }));
+vi.mock("../repo-image.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../repo-image.js")>()),
+  resolveRunnerImageForDispatch: vi.fn(async () => "runner:test"),
+}));
 const resolvedPath = { current: "github-actions" };
 vi.mock("../runner-mode.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../runner-mode.js")>()),
@@ -332,6 +335,23 @@ describe("fly dispatch without a Fly sessions app (AII-1130)", () => {
 });
 
 describe("non-GHA dispatch", () => {
+  it("Fly dispatch boots on the stamped image when the resolver has no explicit answer", async () => {
+    resolvedPath.current = "fly-machines";
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", "registry.fly.io/ai-implement-sessions:deployment-abc");
+    try {
+      const createMachine = vi.fn(async (_config: unknown) => ({ id: "m-1" }));
+      const input = makeInput({
+        resolveRunnerImage: vi.fn(async () => undefined),
+        keptMachineFly: () => ({ ...makeKeptFly(), createMachine } as unknown as KeptMachineFly),
+      });
+      await createKgRefreshDispatch(input)({ ...dispatchInput, machineNonce: "n" });
+      const config = createMachine.mock.calls[0]![0] as { config: { image: string } };
+      expect(config.config.image).toBe("registry.fly.io/ai-implement-sessions:deployment-abc");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("passes the workflow's dispatch id through to the Fly machine config", async () => {
     resolvedPath.current = "fly-machines";
     const createMachine = vi.fn(async (_config: unknown) => ({ id: "m-1" }));

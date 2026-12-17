@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveSessionImage, resolveDefaultRunnerImage, selectRunnerImageInput, resolveRunnerImageForDispatch, resolveChannelCommit, stripImageTag, isRunnerImageAllowed, RunnerImageNotAllowedError, __clearRepoImageCacheForTests } from "../repo-image.js";
+import { resolveSessionImage, resolveDefaultRunnerImage, selectRunnerImageInput, resolveRunnerImageForDispatch, resolveChannelCommit, stripImageTag, isRunnerImageAllowed, flyRunnerImage, RunnerImageNotAllowedError, __clearRepoImageCacheForTests } from "../repo-image.js";
 import * as settings from "../orchestrator-settings.js";
 import { fakeFetch, hangUntilAborted, type FakeFetch, type Reply, type Routes } from "./helpers/fake-fetch.js";
 import { githubError, githubFile } from "./helpers/replies/github.js";
@@ -304,6 +304,89 @@ describe("selectRunnerImageInput", () => {
     // built-in default), so repos that pin via that variable are not silently overridden.
     const resolved = { image: DEFAULT_IMAGE, source: "default" as const };
     expect(selectRunnerImageInput({ resolved, runnerImageExplicit: false })).toBeUndefined();
+  });
+});
+
+// ── flyRunnerImage ────────────────────────────────────────────────────────────
+
+describe("flyRunnerImage", () => {
+  const NEXT = "ghcr.io/builddownai/ai-implement-runner:next";
+  const STAMP = "registry.fly.io/builddown-sessions:deployment-abc123";
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("leaves every default unchanged when the stamp is unset", () => {
+    for (const image of [DEFAULT_IMAGE, NEXT, "ghcr.io/acme/runner:v1"]) {
+      expect(flyRunnerImage(image)).toBe(image);
+    }
+  });
+
+  it("leaves the default unchanged when the stamp is empty or whitespace", () => {
+    for (const value of ["", "   "]) {
+      vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", value);
+      expect(flyRunnerImage(DEFAULT_IMAGE)).toBe(DEFAULT_IMAGE);
+      expect(flyRunnerImage(NEXT)).toBe(NEXT);
+    }
+  });
+
+  it.each([DEFAULT_IMAGE, NEXT])("substitutes the stamp for the built-in channel image %s", (image) => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    expect(flyRunnerImage(image)).toBe(STAMP);
+  });
+
+  it("keeps an image the operator chose, because the stamp only replaces a built-in default", () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    expect(flyRunnerImage("ghcr.io/acme/runner:v1")).toBe("ghcr.io/acme/runner:v1");
+    expect(flyRunnerImage("registry.example/runner:pin")).toBe("registry.example/runner:pin");
+  });
+
+  it("compares the default image value, so an explicit SESSION_IMAGE naming :next is still substituted", () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    // SESSION_IMAGE explicitly set to the same string as the built-in :next default.
+    expect(flyRunnerImage(resolveDefaultRunnerImage({ SESSION_IMAGE: NEXT }).image)).toBe(STAMP);
+  });
+});
+
+// ── Fly and GitHub Actions share one cache ───────────────────────────────────
+
+describe("one image cache for Fly and GitHub Actions", () => {
+  const STAMP = "registry.fly.io/builddown-sessions:deployment-abc123";
+  const flyDefault = () => flyRunnerImage(DEFAULT_IMAGE);
+  const flyResolve = (github: FakeFetch) => resolveSessionImage({
+    owner: "acme", repo: "widgets", token: "t", defaultImage: flyDefault(), fetchImpl: github.fetch,
+  });
+  // Explicit forwarding surfaces the resolved default, which is what the GHA workflow would use.
+  const ghaResolve = (github: FakeFetch) => resolveRunnerImageForDispatch({
+    owner: "acme", repo: "widgets", token: "t", defaultImage: DEFAULT_IMAGE,
+    runnerImageExplicit: true, fetchImpl: github.fetch,
+  });
+
+  beforeEach(() => {
+    __clearRepoImageCacheForTests();
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ["Fly first", async (github: FakeFetch) => {
+      expect((await flyResolve(github)).image).toBe(STAMP);
+      expect(await ghaResolve(github)).toBe(DEFAULT_IMAGE);
+    }],
+    ["GitHub Actions first", async (github: FakeFetch) => {
+      expect(await ghaResolve(github)).toBe(DEFAULT_IMAGE);
+      expect((await flyResolve(github)).image).toBe(STAMP);
+    }],
+  ] as const)("%s: each backend gets its default from one contents fetch", async (_name, run) => {
+    const github = imageYml({ status: 404 });
+    await run(github);
+    expect(github.calls).toHaveLength(1);
+  });
+
+  it("a cached repository override still wins for both backends", async () => {
+    const github = imageYml(githubFile("image: ghcr.io/acme/my-runner:v3\n"));
+    expect((await flyResolve(github)).image).toBe("ghcr.io/acme/my-runner:v3");
+    expect(await ghaResolve(github)).toBe("ghcr.io/acme/my-runner:v3");
+    expect(github.calls).toHaveLength(1);
   });
 });
 
@@ -875,5 +958,36 @@ describe("resolveSessionImage allowlist", () => {
     extra = [];
     await expect(resolve(github)).rejects.toBeInstanceOf(RunnerImageNotAllowedError);
     expect(github.calls).toHaveLength(1);
+  });
+
+  describe("stamped Fly runner image", () => {
+    const STAMP = "registry.fly.io/ai-implement-sessions:deployment-abc";
+
+    beforeEach(() => vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP));
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("accepts the stamped image as the default", async () => {
+      expect(await resolve(noOverride(), STAMP)).toEqual({ image: STAMP, source: "default" });
+    });
+
+    it("refuses an image.yml override naming the stamped image", async () => {
+      await expect(resolve(override(STAMP))).rejects.toBeInstanceOf(RunnerImageNotAllowedError);
+    });
+
+    it("does not trust the Fly registry or a name merely sharing the stamp's prefix", async () => {
+      for (const image of [
+        "registry.fly.io/ai-implement-sessions:deployment-other",
+        "registry.fly.io/ai-implement-sessions-evil:tag",
+        "registry.fly.io/anything:tag",
+      ]) {
+        await expect(resolve(override(image))).rejects.toBeInstanceOf(RunnerImageNotAllowedError);
+        await expect(resolve(noOverride(), image)).rejects.toBeInstanceOf(RunnerImageNotAllowedError);
+      }
+    });
+
+    it("accepts only the current stamp value", async () => {
+      vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", "registry.fly.io/other:tag");
+      await expect(resolve(noOverride(), STAMP)).rejects.toBeInstanceOf(RunnerImageNotAllowedError);
+    });
   });
 });

@@ -1,5 +1,5 @@
 // Unit tests for the three KG refresh senders (AII-1148). Fakes for every dependency: no Docker, Fly, or GitHub.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createKgRefreshSenders, type KgRefreshSendInput, type KgRefreshSenderDeps } from "../restate/kg-refresh-senders.js";
 import { syncRowToMachineNonce, type KeptMachineFly } from "../restate/kg-refresh-production.js";
 import { buildLocalRunnerEnv, type LocalRunnerInput } from "../local-docker.js";
@@ -359,6 +359,51 @@ describe("model-auth refusal", () => {
     const result = await createKgRefreshSenders(deps)["github-actions"](makeInput({
       machineNonce: null, envelope: { ...envelope, credentials: { version: 1 } as never } }));
     expect(result.outcome).toBe("accepted");
+  });
+});
+
+describe("Fly runner image stamp", () => {
+  const STAMP = "registry.fly.io/ai-implement-sessions:deployment-abc";
+  const BUILTIN = "ghcr.io/builddownai/ai-implement-runner:latest";
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("normal mode falls back to the stamped image when resolution has no explicit answer", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    const { deps, created } = makeDeps({ resolveRunnerImage: vi.fn(async () => undefined) }, { sessionImage: BUILTIN });
+
+    await createKgRefreshSenders(deps)["fly-machines"](makeInput());
+
+    expect(deps.resolveRunnerImage).toHaveBeenCalledWith(expect.objectContaining({ defaultImage: STAMP }));
+    expect(created[0]!.config.image).toBe(STAMP);
+  });
+
+  it("normal mode keeps an image the resolver returned", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    const { deps, created } = makeDeps({ resolveRunnerImage: vi.fn(async () => "ghcr.io/acme/my-runner:v3") }, { sessionImage: BUILTIN });
+
+    await createKgRefreshSenders(deps)["fly-machines"](makeInput());
+
+    expect(created[0]!.config.image).toBe("ghcr.io/acme/my-runner:v3");
+  });
+
+  it("base mode uses the stamped image and resolves no repository override", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    const { deps, created } = makeDeps({}, { sessionImage: BUILTIN });
+
+    await createKgRefreshSenders(deps)["fly-machines"](makeInput({ envelope: { ...envelope, kgBaseMode: true } }));
+
+    expect(deps.resolveRunnerImage).not.toHaveBeenCalled();
+    expect(created[0]!.config.image).toBe(STAMP);
+  });
+
+  it("keeps an operator-selected image even when a stamp exists", async () => {
+    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
+    const { deps, created } = makeDeps({ resolveRunnerImage: vi.fn(async () => undefined) }, { sessionImage: "ghcr.io/acme/runner:pin" });
+
+    await createKgRefreshSenders(deps)["fly-machines"](makeInput());
+
+    expect(created[0]!.config.image).toBe("ghcr.io/acme/runner:pin");
   });
 });
 
