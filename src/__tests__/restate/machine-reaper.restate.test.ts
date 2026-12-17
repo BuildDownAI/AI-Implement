@@ -6,7 +6,8 @@
 // Run with `npm run test:restate`; excluded from `npm test`.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  getLastSweepAt, ORPHAN_MIN_AGE_SECONDS, type ReaperConfig, type ReaperFacts, type ReaperListing, type ReaperMachine,
+  getLastSweepAt, ORPHAN_MIN_AGE_SECONDS, type ReaperConfig, type ReaperDestroyOutcome, type ReaperFacts, type ReaperListing,
+  type ReaperMachine,
 } from "../../reaper.js";
 import type { DispatchAdmissionRecord } from "../../dispatch-admission.js";
 import { MACHINE_REAPER_KEY, createMachineReaper, machineReaperFor } from "../../restate/machine-reaper.js";
@@ -19,6 +20,7 @@ import {
 
 vi.mock("../../fly-machines.js", () => ({
   listMachines: vi.fn(),
+  getMachine: vi.fn(),
   destroyMachine: vi.fn(),
 }));
 
@@ -43,7 +45,7 @@ vi.mock("../../dispatch-admission.js", () => ({
   read: vi.fn(() => null),
 }));
 
-import { listMachines, destroyMachine } from "../../fly-machines.js";
+import { listMachines, getMachine, destroyMachine } from "../../fly-machines.js";
 import { getJobByMachineId, updateJobStatus, invalidateNonce } from "../../log.js";
 import { recordReaperAction } from "../../dedup.js";
 import { notifyReaperBurst } from "../../notify.js";
@@ -552,6 +554,7 @@ describe("MachineReaper.sweep — durable-runner machines", () => {
   it("destroys a durable-runner machine past durable_until with rule durable-expired", async () => {
     const m = durableMachine("m-d", { durable_until: String(nowSec() - 3600) });
     vi.mocked(listMachines).mockResolvedValueOnce([m] as never);
+    vi.mocked(getMachine).mockResolvedValue(m as never);
     vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
     useConfig(makeConfig(false));
@@ -570,10 +573,26 @@ describe("MachineReaper.sweep — durable-runner machines", () => {
     );
   });
 
+  it("keeps a kept machine a new run took after the sweep listed it, recording nothing", async () => {
+    const listedExpired = durableMachine("m-d", { durable_until: String(nowSec() - 3600) });
+    // The new run's launch replaced the whole config: no stamp, its own dispatch id, and the machine started.
+    const reused = { ...durableMachine("m-d", { dispatch_id: "disp-next" }), state: "started" };
+    vi.mocked(listMachines).mockResolvedValueOnce([listedExpired] as never);
+    vi.mocked(getMachine).mockResolvedValue(reused as never);
+    vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    useConfig(makeConfig(false));
+    await sweep();
+    expect(getMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
+    expect(destroyMachine).not.toHaveBeenCalled();
+    expect(recordReaperAction).not.toHaveBeenCalled();
+  });
+
   it.each(["soon", "", "NaN"])("treats durable_until %j as expired with one warning", async (bad) => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.mocked(listMachines).mockResolvedValueOnce([durableMachine("m-d", { durable_until: bad })] as never);
+    vi.mocked(getMachine).mockResolvedValue(durableMachine("m-d", { durable_until: bad }) as never);
     vi.mocked(getJobByMachineId).mockReturnValue(terminalJob);
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
     useConfig(makeConfig(false));
@@ -596,10 +615,11 @@ describe("MachineReaper.sweep — durable-runner machines", () => {
     expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ ruleMatched: "stale-terminal-job" }));
   });
 
-  it("dry run logs the [reaper] line for durable-expired and makes no Fly call", async () => {
+  it("dry run logs the [reaper] line for durable-expired and destroys nothing", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const m = durableMachine("m-d", { durable_until: String(nowSec() - 3600) });
     vi.mocked(listMachines).mockResolvedValueOnce([m] as never);
+    vi.mocked(getMachine).mockResolvedValue(m as never);
     useConfig(makeConfig(true));
     await sweep();
     expect(destroyMachine).not.toHaveBeenCalled();
@@ -640,27 +660,33 @@ describe("finished Restate resource cleanup", () => {
     });
   });
 
-  it.each([false, true])("counts mixed attempts once, including failed destroys, dryRun=%s", async (dryRun) => {
+  it.each([
+    { dryRun: false, destroyFails: false, records: 3, alert: true },
+    { dryRun: false, destroyFails: true, records: 0, alert: false },
+    { dryRun: true, destroyFails: false, records: 3, alert: false },
+  ])("records and counts only confirmed destroys across rules: dryRun=$dryRun destroyFails=$destroyFails", async ({ dryRun, destroyFails, records, alert }) => {
     const durable = makeMachine("durable", { config: { ...makeMachine("durable").config, metadata: { orchestrator_app: "my-orchestrator",
       purpose: "durable-runner", durable_until: String(Math.floor(Date.now() / 1000) - 3600) } } });
     const machines = [makeMachine("owned"), durable, makeMachine("orphan", { created_at: pastOrphanFloor() })];
     vi.mocked(listMachines).mockResolvedValue(machines as never);
+    vi.mocked(getMachine).mockResolvedValue(durable as never);
     vi.mocked(getJobByMachineId).mockImplementation((id) => id === "owned" ? job : null);
     vi.mocked(readAdmission).mockReturnValue(admission(123));
-    vi.mocked(destroyMachine).mockRejectedValue(new Error("503 unavailable"));
+    if (destroyFails) vi.mocked(destroyMachine).mockRejectedValue(new Error("503 unavailable"));
+    else vi.mocked(destroyMachine).mockResolvedValue(undefined);
     vi.spyOn(console, "error").mockImplementation(() => {});
     useConfig(makeConfig(dryRun, {
       reaperAlertThreshold: 2, notifyWebhookUrl: "https://hooks.example.com/burst",
     }));
     await sweep();
-    expect(recordReaperAction).toHaveBeenCalledTimes(3);
-    for (const machine of machines) {
-      expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id, dryRun }));
-      if (!dryRun) expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, machine.id);
-    }
     expect(destroyMachine).toHaveBeenCalledTimes(dryRun ? 0 : 3);
-    expect(notifyReaperBurst).toHaveBeenCalledTimes(dryRun ? 0 : 1);
-    if (!dryRun) expect(notifyReaperBurst).toHaveBeenCalledWith("slack", "https://hooks.example.com/burst", { count: 3, threshold: 2 });
+    expect(recordReaperAction).toHaveBeenCalledTimes(records);
+    for (const machine of machines) {
+      if (!dryRun) expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, machine.id);
+      if (records > 0) expect(recordReaperAction).toHaveBeenCalledWith(expect.objectContaining({ machineId: machine.id, dryRun }));
+    }
+    expect(notifyReaperBurst).toHaveBeenCalledTimes(alert ? 1 : 0);
+    if (alert) expect(notifyReaperBurst).toHaveBeenCalledWith("slack", "https://hooks.example.com/burst", { count: 3, threshold: 2 });
   });
 
   it("requires a webhook for Restate burst notifications", async () => {
@@ -836,8 +862,8 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     list: vi.fn<() => Promise<ReaperListing | null>>(),
     readFacts: vi.fn<(machine: ReaperMachine) => ReaperFacts>(),
     record: vi.fn(),
-    destroy: vi.fn<() => Promise<boolean>>(),
-    alertBurst: vi.fn<() => Promise<void>>(),
+    destroy: vi.fn<() => Promise<ReaperDestroyOutcome>>(),
+    alertBurst: vi.fn<(destroyCount: number) => Promise<void>>(),
     sweepEnded: vi.fn<(at: number) => void>(),
   };
   const handler = () => createMachineReaper({
@@ -845,7 +871,7 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     readFacts: (machine) => fake.readFacts(machine),
     record: () => fake.record(),
     destroy: () => fake.destroy(),
-    alertBurst: () => fake.alertBurst(),
+    alertBurst: (destroyCount) => fake.alertBurst(destroyCount),
     sweepEnded: (at) => fake.sweepEnded(at),
   });
   let strictEnvs: Map<string, RestateEnvironment>;
@@ -877,17 +903,38 @@ describe("MachineReaper.sweep — the handler's steps", () => {
     "judges an untagged machine %ss old on a fixed clock, destroying it %s times", async (ageSeconds, destroys) => {
       fake.list.mockResolvedValue(listed(untagged("m-u", ageSeconds * 1000)));
       fake.readFacts.mockImplementation(noJob);
-      fake.destroy.mockResolvedValue(true);
+      fake.destroy.mockResolvedValue("destroyed");
       await sweepAt(strictUrl());
       expect(fake.destroy).toHaveBeenCalledTimes(destroys);
       expect(fake.record).toHaveBeenCalledTimes(destroys);
     },
   );
 
-  it("retries a failed destroy without recording it again", async () => {
+  it("records a confirmed destroy after it, and counts it toward the burst alert", async () => {
     fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
     fake.readFacts.mockImplementation(noJob);
-    fake.destroy.mockImplementation(crashAfterFirstCall(async () => true));
+    fake.destroy.mockResolvedValue("destroyed");
+    fake.alertBurst.mockResolvedValue(undefined);
+    await sweepAt(strictUrl());
+    expect(fake.record).toHaveBeenCalledOnce();
+    expect(fake.destroy.mock.invocationCallOrder[0]).toBeLessThan(fake.record.mock.invocationCallOrder[0]);
+    expect(fake.alertBurst).toHaveBeenCalledWith(1);
+  });
+
+  it.each(["kept", "failed"] as const)("records and counts nothing for a destroy that ended %s", async (outcome) => {
+    fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
+    fake.readFacts.mockImplementation(noJob);
+    fake.destroy.mockResolvedValue(outcome);
+    await sweepAt(strictUrl());
+    expect(fake.destroy).toHaveBeenCalledOnce();
+    expect(fake.record).not.toHaveBeenCalled();
+    expect(fake.alertBurst).not.toHaveBeenCalled();
+  });
+
+  it("runs a destroy cut off before it was journaled again, then records it once", async () => {
+    fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
+    fake.readFacts.mockImplementation(noJob);
+    fake.destroy.mockImplementation(crashAfterFirstCall(async () => "destroyed" as const));
     await sweepAt(retryEnv.baseUrl());
     expect(fake.destroy).toHaveBeenCalledTimes(2);
     expect(fake.record).toHaveBeenCalledTimes(1);
@@ -896,7 +943,7 @@ describe("MachineReaper.sweep — the handler's steps", () => {
   it("tries a burst alert that keeps failing three times, then ends the sweep", async () => {
     fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
     fake.readFacts.mockImplementation(noJob);
-    fake.destroy.mockResolvedValue(true);
+    fake.destroy.mockResolvedValue("destroyed");
     fake.alertBurst.mockRejectedValue(new Error("webhook 500"));
     await sweepAt(retryEnv.baseUrl());
     expect(fake.alertBurst).toHaveBeenCalledTimes(3);
@@ -905,7 +952,7 @@ describe("MachineReaper.sweep — the handler's steps", () => {
   it("marks the sweep's end with the same journaled time on every replay", async () => {
     fake.list.mockResolvedValue(listed(untagged("m-orphan", 3600_000)));
     fake.readFacts.mockImplementation(noJob);
-    fake.destroy.mockResolvedValue(true);
+    fake.destroy.mockResolvedValue("destroyed");
     fake.alertBurst.mockResolvedValue(undefined);
     await sweepAt(strictUrl());
     const times = fake.sweepEnded.mock.calls.map(([at]) => at);

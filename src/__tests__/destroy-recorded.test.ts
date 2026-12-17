@@ -101,7 +101,7 @@ describe("safeDestroyMachine callers", () => {
     expect(out.split("\n").filter(Boolean)).toEqual(["src/reaper.ts"]);
     const src = readFileSync("src/reaper.ts", "utf8");
     const calls = [...src.matchAll(/(?<!function )safeDestroyMachine\(/g)].map((match) => match.index);
-    const start = src.indexOf("export function destroyForReaperDecision(");
+    const start = src.indexOf("export async function destroyForReaperDecision(");
     const end = src.indexOf("\nexport ", start);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toBeGreaterThan(start);

@@ -34,3 +34,9 @@ The decisions are the pure functions `decideClaim`, `decideAttach`, and `decideE
 ## Consequences
 
 The object touches Fly only inside `ctx.run` closures, through `FlyMachineProfileDeps.fly`, bound to `FLY_SESSIONS_TOKEN` + the sessions app (`getFlySessionsConfig`, backed by `RunnerBackend/fly-machines`, ADR 039) by the composer; if either is unset the object still registers and a handler that needs Fly fails when it runs. Nothing calls `claim`, `attach`, `release`, or `expire` yet; the workflow wiring is step 3b and the reaper rule is step 3c.
+
+## Amendment (2026-12-16): an expired machine is never handed out
+
+**Decision.** `release` also records `expiresAt`, the moment it schedules `expire` (its time plus the idle timeout it read). `claim` treats an unheld machine at or past `expiresAt` as no machine: it answers `null`, records the hold with no machine, and logs the machine it left behind, which the reaper's `durable_until` rule removes (decision 5). A hold carries no `expiresAt`, and a state written before the field is claimed as before until its next `release`.
+
+**Why.** `expire` is a delayed message that can fail (its destroy step ends after three attempts and leaves `machine` as it was) or run late (Restate cannot serve when it is due). Either way `claim` handed out a machine whose `durable_until` could pass while the new run used it, and the reaper destroys a `durable-runner` machine past its `durable_until` by id, with a forced destroy that kills the run on it ([AII-2029](https://linear.app/eudoxus/issue/AII-2029), #2149's review). A machine past its expiry was due for destruction anyway, so the next run loses nothing by creating a new one. The reaper also reads the machine again inside its destroy step and keeps one whose current metadata no longer qualifies ([restate.md](../restate.md#the-machinereaper-object)), which covers a `claim` replayed with a clock it journaled before an outage.

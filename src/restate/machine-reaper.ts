@@ -17,6 +17,7 @@ import {
   recordReaperDecision,
   type ReaperConfig,
   type ReaperDestroy,
+  type ReaperDestroyOutcome,
   type ReaperFacts,
   type ReaperListing,
   type ReaperMachine,
@@ -43,8 +44,8 @@ export interface MachineReaperDeps {
   list(): Promise<ReaperListing | null>;
   readFacts(machine: ReaperMachine): ReaperFacts;
   record(machineId: string, decision: ReaperDestroy): void;
-  /** Destroys the machine in `app`, the app its sweep listed. */
-  destroy(app: string, machineId: string, decision: ReaperDestroy): Promise<boolean>;
+  /** Destroys the machine in `app`, the app its sweep listed, reading a durable runner again first. */
+  destroy(app: string, machineId: string, decision: ReaperDestroy): Promise<ReaperDestroyOutcome>;
   /** Sends the burst alert when the count calls for one. */
   alertBurst(destroyCount: number): Promise<void>;
   /** Sets this process's in-memory `lastSweepAt` to `at`, the sweep's journaled end, so a replay sets the same time again. */
@@ -85,9 +86,12 @@ export function createMachineReaper(deps: MachineReaperDeps) {
           const facts = await ctx.run(`facts-${machine.id}`, () => deps.readFacts(machine), { maxRetryAttempts: STEP_ATTEMPTS });
           const decision = decideReaperAction(machine, facts);
           if (decision.action === "keep") continue;
-          // Two steps, so retrying a failed destroy does not record it again.
+          // The record follows the destroy and writes only a confirmed one,
+          // so a row names a machine the reaper removed (or, under dry run, would have).
+          const outcome = await ctx.run(`destroy-${machine.id}`, () => deps.destroy(app, machine.id, decision),
+            { maxRetryAttempts: STEP_ATTEMPTS });
+          if (outcome !== "destroyed") continue;
           await ctx.run(`record-${machine.id}`, () => deps.record(machine.id, decision), { maxRetryAttempts: STEP_ATTEMPTS });
-          await ctx.run(`destroy-${machine.id}`, () => deps.destroy(app, machine.id, decision), { maxRetryAttempts: STEP_ATTEMPTS });
           destroyCount++;
         }
         const finishedAt = await ctx.date.now();

@@ -6,6 +6,7 @@ import { makeJob } from "./helpers/builders.js";
 
 vi.mock("../fly-machines.js", () => ({
   listMachines: vi.fn(),
+  getMachine: vi.fn(),
   destroyMachine: vi.fn(),
 }));
 
@@ -35,7 +36,7 @@ vi.mock("../dispatch-admission.js", () => ({
   read: vi.fn(() => null),
 }));
 
-import { listMachines, destroyMachine } from "../fly-machines.js";
+import { listMachines, getMachine, destroyMachine } from "../fly-machines.js";
 import { getJobByMachineId, updateJobStatus, invalidateNonce } from "../log.js";
 import { recordReaperAction } from "../dedup.js";
 import { read as readAdmission } from "../dispatch-admission.js";
@@ -146,8 +147,15 @@ describe("safeDestroyMachine", () => {
     );
   });
 
+  it("does not count a failed destroy as gone because the machine's id contains 404", async () => {
+    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("Failed to destroy machine 3d84041c5e6a28 (500): internal error"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(safeDestroyMachine(makeConfig(false), "3d84041c5e6a28", "orphan")).resolves.toBe(false);
+  });
+
   it("swallows 404 errors in live mode and reports the machine confirmed gone", async () => {
-    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("404 not found"));
+    vi.mocked(destroyMachine).mockRejectedValueOnce(new Error("Failed to destroy machine gone-machine (404): not found"));
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const config = makeConfig(false);
 
@@ -191,28 +199,88 @@ describe("markSweepEnded", () => {
 // ---------- destroyForReaperDecision ----------
 
 describe("destroyForReaperDecision", () => {
-  it("warns once of a corrupt durable_until, naming the machine and the stamp, then destroys", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const expired = { action: "destroy", rule: "durable-expired", ageSeconds: 86_400, job: null } as const;
+  const orphan = { action: "destroy", rule: "orphan", ageSeconds: 3600, job: null } as const;
+  /** The kept machine as Fly answers it now: a knowledge graph refresh's, released a day ago unless `metadata` says otherwise. */
+  function keptOnFly(metadata: Record<string, string>, state = "stopped") {
+    return { id: "m-d", state, created_at: new Date(Date.now() - 2 * 86_400_000).toISOString(), config: { metadata: {
+      orchestrator_app: "my-orchestrator", purpose: "durable-runner", pipeline: "kg-refresh", dispatch_id: "disp-kg", ...metadata,
+    } } } as never;
+  }
+  const pastStamp = () => String(Math.floor(Date.now() / 1000) - 3600);
+
+  it("reads a durable runner again in the listed app, and destroys one still past durable_until", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ durable_until: pastStamp() }));
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
 
-    await destroyForReaperDecision(makeConfig(false), "m-d",
-      { action: "destroy", rule: "durable-expired", ageSeconds: 60, job: null, corruptStamp: "soon" });
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("destroyed");
 
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith('[reaper] machine=m-d has a corrupt durable_until="soon"; treating as expired');
+    expect(getMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
     expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
   });
 
-  it("warns of nothing for a destroy no corrupt stamp decided", async () => {
+  it("keeps a durable runner a new run has taken since its sweep listed it", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    // A reuse replaces the whole config, so the stamp is gone and the new dispatch id is on it.
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ dispatch_id: "disp-next" }, "started"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("kept");
+
+    expect(destroyMachine).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith("[reaper] rule=durable-expired machine=m-d kept: its current metadata no longer qualifies");
+  });
+
+  it("counts a durable runner Fly no longer has as destroyed, sending no destroy", async () => {
+    vi.mocked(getMachine).mockRejectedValueOnce(new Error("Failed to get machine m-d (404): not found"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("destroyed");
+
+    expect(destroyMachine).not.toHaveBeenCalled();
+  });
+
+  it("never destroys a durable runner it cannot read", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(getMachine).mockRejectedValueOnce(new Error("Failed to get machine m-d (500): unavailable"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("failed");
+
+    expect(destroyMachine).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
+  it("warns once of a corrupt durable_until it reads, naming the machine and the stamp, then destroys", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ durable_until: "soon" }));
     vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
 
-    await destroyForReaperDecision(makeConfig(false), "m-d", { action: "destroy", rule: "durable-expired", ageSeconds: 60, job: null });
+    await expect(destroyForReaperDecision(makeConfig(false), "m-d", expired)).resolves.toBe("destroyed");
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('[reaper] machine=m-d has a corrupt durable_until="soon"; treating as expired');
+  });
+
+  it("warns of nothing for a durable runner whose stamp it reads is valid", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.mocked(getMachine).mockResolvedValueOnce(keptOnFly({ durable_until: pastStamp() }));
+    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined);
+
+    await destroyForReaperDecision(makeConfig(false), "m-d", expired);
 
     expect(warn).not.toHaveBeenCalled();
-    expect(destroyMachine).toHaveBeenCalledWith(TOKEN, APP, "m-d");
+  });
+
+  it("reads no other rule's machine again, and reports whether its destroy succeeded", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(destroyMachine).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("500 internal error"));
+
+    await expect(destroyForReaperDecision(makeConfig(false), "m-o", orphan)).resolves.toBe("destroyed");
+    await expect(destroyForReaperDecision(makeConfig(false), "m-o", orphan)).resolves.toBe("failed");
+
+    expect(getMachine).not.toHaveBeenCalled();
   });
 });
 

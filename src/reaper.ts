@@ -1,5 +1,5 @@
 import { listAiImplementContainers, removeLocalContainer, selectSweepableContainers } from "./local-docker.js";
-import { listMachines, destroyMachine, type Machine } from "./fly-machines.js";
+import { listMachines, destroyMachine, getMachine, type Machine } from "./fly-machines.js";
 import { getJobByMachineId, FINISHED_JOB_STATUSES } from "./log.js";
 import { recordReaperAction } from "./dedup.js";
 import { notifyReaperBurst } from "./notify.js";
@@ -106,6 +106,14 @@ export interface DestroyContext {
   ageSeconds?: number | null;
 }
 
+/**
+ * Whether a Fly call failed because the machine does not exist.
+ * Fly's errors carry the status in parentheses (`Failed to get machine <id> (404): …`), so an id or body holding 404 never matches.
+ */
+function isFlyNotFound(err: unknown): boolean {
+  return err instanceof Error && /\(404\)/.test(err.message);
+}
+
 let lastSweepAt: number | null = null;
 
 export function getLastSweepAt(): number | null {
@@ -145,7 +153,7 @@ export async function safeDestroyMachine(
     await destroyMachine(config.flySessionsToken, config.flySessionsApp, machineId);
     return true;
   } catch (err) {
-    if (err instanceof Error && err.message.includes("404")) {
+    if (isFlyNotFound(err)) {
       return true; // already gone — confirmed dead
     }
     console.error(`[reaper] Failed to destroy machine=${machineId} rule=${reason}:`, err);
@@ -304,16 +312,51 @@ export function recordReaperDecision(config: ReaperConfig, machineId: string, de
   });
 }
 
-/** Destroys the machine a decision names, first warning of a corrupt `durable_until`; under dry run it only logs. */
-export function destroyForReaperDecision(config: ReaperConfig, machineId: string, decision: ReaperDestroy): Promise<boolean> {
-  const { rule, job, ageSeconds, corruptStamp } = decision;
+/** What a destroy step did: removed the machine (or, under dry run, would have), kept it on a fresh read, or failed. */
+export type ReaperDestroyOutcome = "destroyed" | "kept" | "failed";
+
+/**
+ * Carries out a destroy decision; under dry run it only logs.
+ * A durable runner is read again first, since its owner can hand it to a new run after the sweep listed it:
+ * one whose current metadata no longer makes it `durable-expired` is kept.
+ * A corrupt `durable_until` is warned of before its destroy.
+ */
+export async function destroyForReaperDecision(
+  config: ReaperConfig,
+  machineId: string,
+  decision: ReaperDestroy,
+): Promise<ReaperDestroyOutcome> {
+  if (!config.flySessionsToken || !config.flySessionsApp) return "failed";
+  let current = decision;
+  if (decision.rule === "durable-expired") {
+    let fresh: ReaperDecision;
+    try {
+      const machine = toReaperMachine(await getMachine(config.flySessionsToken, config.flySessionsApp, machineId));
+      fresh = decideReaperAction(machine, {
+        now: Date.now(), ownerApp: config.flyOrchestratorApp, job: null, jobAdmission: null, dispatchAdmission: null,
+      });
+    } catch (err) {
+      // Already gone counts as destroyed, as in `safeDestroyMachine`; an unread machine is never destroyed blind.
+      if (isFlyNotFound(err)) return "destroyed";
+      console.error(`[reaper] Failed to read machine=${machineId} before its destroy rule=durable-expired:`, err);
+      return "failed";
+    }
+    // Only a machine still past its stamp is destroyed: another rule is the next sweep's to judge, with its job facts.
+    if (fresh.action !== "destroy" || fresh.rule !== "durable-expired") {
+      console.log(`[reaper] rule=durable-expired machine=${machineId} kept: its current metadata no longer qualifies`);
+      return "kept";
+    }
+    current = fresh;
+  }
+  const { rule, job, ageSeconds, corruptStamp } = current;
   if (corruptStamp !== undefined) {
     console.warn(
       `[reaper] machine=${machineId} has a corrupt ${DURABLE_UNTIL_KEY}=${JSON.stringify(corruptStamp)}; treating as expired`,
     );
   }
-  return safeDestroyMachine(config, machineId, rule,
+  const destroyed = await safeDestroyMachine(config, machineId, rule,
     job ? { tenantId: job.teamKey, issueIdentifier: job.issueIdentifier, ageSeconds } : { ageSeconds });
+  return destroyed ? "destroyed" : "failed";
 }
 
 /** Sends the burst alert when a live sweep destroyed more machines than the threshold and a webhook is set. */
