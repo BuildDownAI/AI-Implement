@@ -162,6 +162,8 @@ interface CallState extends OpenRouterMeterCall {
   forwarded: boolean;
   /** An upstream reply arrived (an absent reply is a connection failure before an answer). */
   answered: boolean;
+  /** The connection to OpenRouter failed before any answer, while the client still read. */
+  connectFailed: boolean;
   httpStatus: number | null;
   terminalSeen: boolean;
   clientClosed: boolean;
@@ -352,7 +354,10 @@ function readRouterMetadata(value: unknown): RouterMetadata | null {
       const item = asRecord(entry);
       return {
         provider: providerName(item?.provider),
-        status: typeof item?.status === "number" && Number.isFinite(item.status) ? item.status : null,
+        // Only a whole status of 0 or more is usable; a fraction or a negative is not a status.
+        status: typeof item?.status === "number" && Number.isSafeInteger(item.status) && item.status >= 0
+          ? item.status
+          : null,
       };
     });
   }
@@ -372,7 +377,8 @@ function readRouterMetadata(value: unknown): RouterMetadata | null {
 }
 
 function usageCount(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  // A token count is a whole number of 0 or more; a fraction would be dropped by the sanitizer.
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 /** Only the keys this event actually carries, so the observer can keep the last value of each. */
@@ -394,6 +400,8 @@ function readUsagePatch(usage: JsonRecord | null): UsagePatch | null {
 
 /** The message and numeric code of a reply's error object, if it has one. */
 function readRouterError(root: JsonRecord, response: JsonRecord | null): RouterError | null {
+  // A top-level string error is a failed try with no code.
+  if (typeof root.error === "string") return { message: root.error, code: null };
   const error = asRecord(root.error) ?? (response ? asRecord(response.error) : null);
   if (!error) return null;
   const message = typeof error.message === "string" ? error.message : null;
@@ -430,6 +438,9 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
   const response = asRecord(root.response) ?? null;
   const scope = response ?? root;
   const usage = asRecord(scope.usage) ?? asRecord(root.usage);
+  // A Messages stream reports its counts under `message.usage`; that scope supplies counts only,
+  // never the cost or the generation id (`message.id` is not a generation id).
+  const countUsage = usage ?? asRecord(asRecord(root.message)?.usage);
   const hasResponseId = response !== null && hasOwn(response, "id");
   const hasRootId = allowRootId && hasOwn(root, "id");
   const hasId = hasResponseId || hasRootId;
@@ -450,7 +461,7 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
     metadata: {
       type, hasResponseEnvelope: response !== null, hasId, hasResponseId, id, hasCost, costUsd,
       routerMetadata: readRouterMetadata(root.openrouter_metadata ?? (response ? response.openrouter_metadata : undefined)),
-      usagePatch: readUsagePatch(usage),
+      usagePatch: readUsagePatch(countUsage),
       error: readRouterError(root, response),
     },
   };
@@ -574,7 +585,12 @@ class SseObserver implements Observer {
     this.dataLines = [];
     this.dataBytes = 0;
     this.eventName = "";
-    if (data.length === 0 || data.trim() === "[DONE]") return;
+    if (data.length === 0) return;
+    if (data.trim() === "[DONE]") {
+      // `[DONE]` ends a Chat Completions stream; it is not a terminal event of the other forms.
+      if (this.state.kind === "chat") this.state.terminalSeen = true;
+      return;
+    }
 
     const parsed = parseEventJson(data, name, false);
     if (!parsed.ok) {
@@ -801,8 +817,10 @@ function tokensOutFor(call: CallState): number | null {
 
 /** The tries of one call, or null when the agent program closed before the reply's last event. */
 function providerUseTries(call: CallState): TryObservation[] | null {
-  // A forwarded model request whose connection failed before any answer still happened.
   if (!call.answered) {
+    // Only a failed connection to OpenRouter is a try. A request the agent program stopped first,
+    // or one that is still open, counts nothing.
+    if (!call.connectFailed) return null;
     return [{
       provider: null, status: null, error: null, recovered: false, good: false,
       generationId: null, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null,
@@ -976,6 +994,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     const kind = req.method === "POST" ? modelKind(requestPathname(req.url)) : null;
     const call: CallState = {
       generationId: null, costUsd: null, kind, counted: kind !== null, forwarded: false, answered: false,
+      connectFailed: false,
       httpStatus: null, terminalSeen: false, clientClosed: false, upstreamEnded: false, upstreamErrored: false,
       errorSeen: false, errorMessage: null, errorCode: null, routerMetadata: null,
       inputTokens: null, cacheReadInputTokens: null, cacheCreationInputTokens: null,
@@ -983,6 +1002,16 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     };
     // Reserve the entry on arrival, before any body is buffered, so calls() keeps request order.
     calls.push(call);
+    // The forwarded request this call currently owns, so a client that goes away before an answer
+    // can end it.
+    let activeUpstream: ClientRequest | null = null;
+    // A client that goes away before an answer leaves no try behind. Recording it here also keeps
+    // the upstream error that follows the abort from being read as a connection failure.
+    res.on("close", () => {
+      if (call.answered) return;
+      call.clientClosed = true;
+      if (activeUpstream !== null && !activeUpstream.destroyed) activeUpstream.destroy();
+    });
     let forwarded = false;
     let hasSavedBody = false;
     const dropIfUnforwarded = (): void => {
@@ -1102,9 +1131,12 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         );
         forwarded = true;
         call.forwarded = true;
+        activeUpstream = proxyReq;
         activeRequests.add(proxyReq);
         proxyReq.on("close", () => activeRequests.delete(proxyReq));
         proxyReq.on("error", () => {
+          // The connection to OpenRouter failed before any answer while the client still read.
+          if (!call.answered && !call.clientClosed && !res.destroyed) call.connectFailed = true;
           if (!closed && !res.destroyed) logFailure();
           if (res.headersSent) res.destroy();
           else {
@@ -1121,8 +1153,12 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       // Everything else streams through untouched, exactly as it arrived.
       if (addBody === null || method !== "POST" || !isModelPath(requestPathname(req.url))) {
         const proxyReq = startUpstream(headers);
-        req.on("error", () => proxyReq.destroy());
-        req.on("aborted", () => proxyReq.destroy());
+        const clientGone = (): void => {
+          if (!call.answered) call.clientClosed = true;
+          proxyReq.destroy();
+        };
+        req.on("error", clientGone);
+        req.on("aborted", clientGone);
         req.pipe(proxyReq);
         return;
       }
@@ -1166,11 +1202,13 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       req.on("error", () => {
         chunks.length = 0;
         buffered = 0;
+        if (!call.answered) call.clientClosed = true;
         proxyReq?.destroy();
       });
       req.on("aborted", () => {
         chunks.length = 0;
         buffered = 0;
+        if (!call.answered) call.clientClosed = true;
         proxyReq?.destroy();
       });
 
@@ -1224,8 +1262,14 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           buffering = false;
           const upstreamRequest = startUpstream(outgoing);
           proxyReq = upstreamRequest;
-          req.on("error", () => upstreamRequest.destroy());
-          req.on("aborted", () => upstreamRequest.destroy());
+          req.on("error", () => {
+            if (!call.answered) call.clientClosed = true;
+            upstreamRequest.destroy();
+          });
+          req.on("aborted", () => {
+            if (!call.answered) call.clientClosed = true;
+            upstreamRequest.destroy();
+          });
           upstreamRequest.end(rewritten ?? original);
         } catch {
           failBuffered();

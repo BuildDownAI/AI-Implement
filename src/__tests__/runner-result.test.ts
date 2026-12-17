@@ -913,6 +913,7 @@ describe("sanitizeInvocationRecords providerUse", () => {
     ["a non-boolean recovered", [{ ...providerRow(), recovered: "yes" }]],
     ["a non-string generation id", [{ ...providerRow(), generationId: 5 }]],
     ["a negative token count", [{ ...providerRow(), tokensIn: -1 }]],
+    ["a fractional token count", [{ ...providerRow(), tokensIn: 10.5 }]],
     ["a negative cost", [{ ...providerRow(), costUsd: -0.01 }]],
     ["an infinite duration", [{ ...providerRow(), generationMs: Number.POSITIVE_INFINITY }]],
   ])("drops only a malformed providerUse with %s", (_label, providerUse) => {

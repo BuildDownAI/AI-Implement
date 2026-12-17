@@ -490,10 +490,6 @@ function nonNegativeSafeInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
-function nullableFiniteCount(v: unknown): v is number | null {
-  return v === null || (typeof v === "number" && Number.isFinite(v) && v >= 0);
-}
-
 const PROVIDER_USE_KEYS = [
   "provider", "status", "error", "recovered", "calls", "generationId", "tokensIn", "tokensOut", "costUsd", "generationMs",
 ];
@@ -516,8 +512,10 @@ export function sanitizeProviderUse(value: unknown): ProviderUseRow[] | null {
     if (typeof recovered !== "boolean") return null;
     if (!nonNegativeSafeInt(calls) || calls < 1) return null;
     if (generationId !== null && (typeof generationId !== "string" || generationId.length > 128)) return null;
-    if (!nullableCount(tokensIn) || !nullableCount(tokensOut)) return null;
-    if (!nullableFiniteCount(costUsd) || !nullableFiniteCount(generationMs)) return null;
+    // Token counts are whole numbers of 0 or more; the cost and duration may be fractional.
+    if (!(tokensIn === null || nonNegativeSafeInt(tokensIn))) return null;
+    if (!(tokensOut === null || nonNegativeSafeInt(tokensOut))) return null;
+    if (!nullableCount(costUsd) || !nullableCount(generationMs)) return null;
     rows.push({ provider, status, error, recovered, calls, generationId, tokensIn, tokensOut, costUsd, generationMs });
   }
   return rows;
