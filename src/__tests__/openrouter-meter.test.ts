@@ -1977,7 +1977,7 @@ describe("startOpenRouterMeter", () => {
       await rawCall(meter, "{}", {}, CHAT);
 
       expect(meter.calls()).toEqual([{ generationId: null, costUsd: "0.01" }]);
-      expect(meter.providerUse()).toEqual([row({ status: 500, error: "boom" })]);
+      expect(meter.providerUse()).toEqual([row({ status: 500, error: "boom", costUsd: 0.01 })]);
     });
 
     it("coalesces two identical refusals into one row with calls: 2", async () => {

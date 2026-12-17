@@ -898,7 +898,7 @@ function providerUseTries(call: CallState): TryObservation[] | null {
     generationId: good ? null : call.generationId,
     tokensIn: good ? tokensInFor(call) : null,
     tokensOut: good ? tokensOutFor(call) : null,
-    costUsd: good ? call.costUsd : null,
+    costUsd: call.costUsd,
     generationMs: good ? (call.routerMetadata?.generationTime ?? null) : null,
   });
   return tries;

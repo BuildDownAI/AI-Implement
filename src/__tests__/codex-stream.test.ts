@@ -407,8 +407,49 @@ describe("router metadata in the terminal error text", () => {
     expect(result.errorMessage!.length).toBeLessThanOrEqual(2001);
   });
 
+  it.each([
+    { attempts: [429, 404], label: "429, 404" },
+    { attempts: [403, 404], label: "403, 404" },
+  ])(
+    "classifies a prefixed body with attempts $label like the same text without metadata",
+    ({ attempts }) => {
+      const prefix = "unexpected status 404 Not Found: ";
+      const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+      const withEvents = eventsFor(`${prefix}${withAttempts(attempts)}${suffix}`);
+      const withoutEvents = eventsFor(`${prefix}${withoutMetadata}${suffix}`);
+      for (let index = 0; index < withEvents.length; index++) {
+        const ctx = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
+        const withMeta = classifyLlmResult(parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 }), ctx);
+        const without = classifyLlmResult(parseCodexStream(j(withoutEvents[index])).toResult({ exitCode: 1 }), ctx);
+        expect([withMeta.category, withMeta.code, withMeta.retryable]).toEqual([
+          without.category, without.code, without.retryable,
+        ]);
+        expect(withMeta.code).toBe("PROCESS_EXIT_NONZERO");
+
+        const result = parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 });
+        expect(result.errorMessage).toContain(prefix);
+        expect(result.errorMessage).toContain(suffix);
+        expect(result.errorMessage).not.toContain("openrouter_metadata");
+      }
+    },
+  );
+
   it("returns text that is not a JSON object unchanged", () => {
     for (const text of ["not json", "[1,2]", '"a string"', "42", "null"]) {
+      expect(stripRouterMetadata(text)).toBe(text);
+    }
+  });
+
+  it("returns a JSON array unchanged even when an element carries the key", () => {
+    const text = '[{"openrouter_metadata":{"attempts":[]},"error":"boom"}]';
+    expect(stripRouterMetadata(text)).toBe(text);
+  });
+
+  it("returns a text with a broken JSON object unchanged", () => {
+    for (const text of [
+      'prefix {"error": 1, } suffix',
+      'prefix {"openrouter_metadata": {"attempts": []} suffix',
+    ]) {
       expect(stripRouterMetadata(text)).toBe(text);
     }
   });
@@ -421,6 +462,72 @@ describe("router metadata in the terminal error text", () => {
   it("removes only the openrouter_metadata key", () => {
     const text = JSON.stringify({ error: { message: "boom" }, openrouter_metadata: { attempts: [] }, keep: 1 });
     expect(JSON.parse(stripRouterMetadata(text))).toEqual({ error: { message: "boom" }, keep: 1 });
+  });
+
+  it("removes the key from an object inside a longer text and keeps the surrounding bytes", () => {
+    const body = JSON.stringify({
+      error: { message: "boom" },
+      openrouter_metadata: { attempts: [{ provider: "Wafer", model: "m", status: 429 }] },
+    });
+    const prefix = "unexpected status 404 Not Found: ";
+    const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+    expect(stripRouterMetadata(`${prefix}${body}${suffix}`)).toBe(
+      `${prefix}${JSON.stringify({ error: { message: "boom" } })}${suffix}`,
+    );
+  });
+
+  it("removes the key from every JSON object in the text", () => {
+    const first = JSON.stringify({ error: { message: "one" }, openrouter_metadata: { attempts: [] } });
+    const second = JSON.stringify({ error: { message: "two" }, openrouter_metadata: { attempts: [] } });
+    expect(stripRouterMetadata(`a ${first} b ${second} c`)).toBe(
+      `a ${JSON.stringify({ error: { message: "one" } })} b ${JSON.stringify({ error: { message: "two" } })} c`,
+    );
+  });
+
+  it("ignores braces and escaped quotes inside JSON strings", () => {
+    const body = JSON.stringify({
+      error: { message: 'a } brace "quoted" \\ and { another' },
+      openrouter_metadata: { attempts: [] },
+    });
+    const text = `prefix ${body} suffix`;
+    expect(stripRouterMetadata(text)).toBe(
+      `prefix ${JSON.stringify({ error: { message: 'a } brace "quoted" \\ and { another' } })} suffix`,
+    );
+  });
+
+  it("removes the key from a body after an unmatched brace in the prefix", () => {
+    const prefix = "diagnostic { unexpected status 404 Not Found: ";
+    const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+    expect(stripRouterMetadata(`${prefix}${withAttempts([429, 404])}${suffix}`)).toBe(
+      `${prefix}${withoutMetadata}${suffix}`,
+    );
+  });
+
+  it("removes the key from a body inside a balanced but invalid wrapper", () => {
+    const prefix = "diagnostic { unexpected status 404 Not Found: ";
+    const suffix = " }";
+    expect(stripRouterMetadata(`${prefix}${withAttempts([403, 404])}${suffix}`)).toBe(
+      `${prefix}${withoutMetadata}${suffix}`,
+    );
+  });
+
+  it("classifies a body after an unmatched prefix brace like the same text without metadata", () => {
+    const prefix = "diagnostic { unexpected status 404 Not Found: ";
+    const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+    const withEvents = eventsFor(`${prefix}${withAttempts([429, 404])}${suffix}`);
+    const withoutEvents = eventsFor(`${prefix}${withoutMetadata}${suffix}`);
+    for (let index = 0; index < withEvents.length; index++) {
+      const ctx = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
+      const withMeta = classifyLlmResult(parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 }), ctx);
+      const without = classifyLlmResult(parseCodexStream(j(withoutEvents[index])).toResult({ exitCode: 1 }), ctx);
+      expect([withMeta.category, withMeta.code, withMeta.retryable]).toEqual([
+        without.category, without.code, without.retryable,
+      ]);
+      const result = parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 });
+      expect(result.errorMessage).toContain(prefix);
+      expect(result.errorMessage).toContain(suffix);
+      expect(result.errorMessage).not.toContain("openrouter_metadata");
+    }
   });
 });
 

@@ -46,20 +46,80 @@ export function redactSecrets(text: string): string {
 }
 
 /**
- * Removes the meter's `openrouter_metadata` field from an error text that is a JSON object, so a
- * provider status recorded in it is never read as this call's own failure. Every other text,
- * including a JSON object without that key, is returned unchanged.
+ * Returns the index just past the `}` matching the `{` at `start`, or -1 when the object is not
+ * balanced. Braces inside a JSON string — including escaped quotes — do not count.
+ */
+function matchingBrace(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index++) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === "{") depth++;
+    else if (char === "}") {
+      depth--;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Removes the meter's `openrouter_metadata` field from every JSON object inside an error text, so a
+ * provider status recorded in it is never read as this call's own failure. The text may be one bare
+ * JSON object or a longer text with an object embedded in it (Codex and Claude Code prefix their
+ * reply body with a status line); the bytes before and after each object are kept as they are.
+ * A text with no such object, including a JSON object without the key or a broken one, is returned
+ * unchanged. A JSON array is not a provider error body (that is an object), so an input that is one
+ * whole array is returned unchanged even when an element carries the key.
  */
 export function stripRouterMetadata(text: string): string {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return text;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      if (Array.isArray(JSON.parse(trimmed))) return text;
+    } catch {
+      // Not one complete array: keep scanning for objects embedded in the text.
+    }
   }
-  if (!record(parsed) || !Object.prototype.hasOwnProperty.call(parsed, "openrouter_metadata")) return text;
-  const { openrouter_metadata: _metadata, ...rest } = parsed;
-  return JSON.stringify(rest);
+  let out = "";
+  let cursor = 0;
+  let start = text.indexOf("{");
+  while (start !== -1) {
+    const end = matchingBrace(text, start);
+    // An unmatched brace before the body (a diagnostic prefix, say) must not hide it: try the
+    // next opening brace instead of giving up on the rest of the text.
+    if (end === -1) {
+      start = text.indexOf("{", start + 1);
+      continue;
+    }
+    let parsed: unknown;
+    let parsedOk = true;
+    try {
+      parsed = JSON.parse(text.slice(start, end));
+    } catch {
+      parsedOk = false;
+    }
+    // A balanced but invalid wrapper can contain a valid body, so look inside it too.
+    if (!parsedOk) {
+      start = text.indexOf("{", start + 1);
+      continue;
+    }
+    if (record(parsed) && Object.prototype.hasOwnProperty.call(parsed, "openrouter_metadata")) {
+      const { openrouter_metadata: _metadata, ...rest } = parsed;
+      out += text.slice(cursor, start) + JSON.stringify(rest);
+      cursor = end;
+    }
+    start = text.indexOf("{", end);
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
 }
 
 export function parseCodexLine(line: string): CodexEvent | null {
