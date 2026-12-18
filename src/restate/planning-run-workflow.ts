@@ -98,6 +98,12 @@ export interface PlanningLaunchResult {
   jobId?: string;
   /** Frozen launch-time mode: the runner is a Restate service the workflow calls. Absent in historical dispatch journals. */
   serve?: boolean;
+  /**
+   * Frozen with `serve`: this orchestrator made the dispatch, so it may make the second call when the
+   * runner asks for one. Absent in a historical dispatch journal, whose run keeps its old command
+   * sequence (AII-2534).
+   */
+  planCheck?: true;
 }
 
 export type PlanningFinishOutcome = { kind: "run_ended" } | { kind: "deadline" } | { kind: "cancelled" };
@@ -382,12 +388,12 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           // A container backend serves its runner; GitHub Actions never does, so its result keeps its shape.
           const serveLaunch = input.backend !== "github-actions";
           const existing = await deps.findExistingRun(input, dispatchedAt);
-          if (existing !== null) return { outcome: "accepted", jobId: existing, ...(serveLaunch ? { serve: true } : {}) };
+          if (existing !== null) return { outcome: "accepted", jobId: existing, ...(serveLaunch ? { serve: true, planCheck: true } : {}) };
           const result = await deps.launch(launchInput);
           return {
             outcome: result.outcome,
             ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
-            ...(serveLaunch && result.outcome !== "rejected" ? { serve: true } : {}),
+            ...(serveLaunch && result.outcome !== "rejected" ? { serve: true, planCheck: true } : {}),
           };
         },
         { maxRetryAttempts: 3 },
@@ -480,9 +486,76 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         return wrapUpAndRelease("deadline_exceeded");
       }
 
+      /** The body a runner result must have to reach the intake; `undefined` for anything else (a `null` result). */
+      function resultBody(value: unknown): import("../runner-callback.js").RunnerResultBody | undefined {
+        return value && typeof value === "object" && "phase" in value
+          ? value as import("../runner-callback.js").RunnerResultBody
+          : undefined;
+      }
+
+      /**
+       * The second call a planning pipeline asked for (AII-2492). It opens `Runner_<dispatchId>.check` on the
+       * same runner and waits on it under the run's total deadline, while this call is the open runner call:
+       * a cancel of the workflow cancels it and stops the machine, as it does during the first call.
+       *
+       * The answer is the body to use — the check's own successful result — or `undefined`, which means the
+       * first plan. At the deadline the call is cancelled and the runner stopped first, so a runner that does
+       * not answer cannot hold a good plan for the stop margin; the run then ends as a normal run.
+       */
+      async function awaitPlanCheck(): Promise<unknown | undefined> {
+        ctx.set("step", "check");
+        const call = ctx.genericCall({
+          service: `Runner_${dispatchId}`,
+          method: "check",
+          parameter: { workflowKey: ctx.key },
+          inputSerde: restate.serde.json,
+          outputSerde: restate.serde.json,
+        });
+        runnerCall = call;
+        const event = await awaitOwnedRun(ctx, {
+          signals: [],
+          resultSignal: "runner-check-ended",
+          totalDeadlineAt,
+          tickMs,
+          startedSeen: true,
+          callArm: call,
+        });
+        if (event.kind === "call_ended") {
+          try {
+            return await call;
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;
+            ctx.console.error(`[planning-run] plan check call failed dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
+            return undefined;
+          }
+        }
+        if (event.kind === "call_failed") {
+          ctx.console.error(`[planning-run] plan check call failed dispatch=${dispatchId}: ${event.message}`);
+          return undefined;
+        }
+        // The run's total deadline. Cancel the call and stop the runner, then wait for the call to settle,
+        // exactly as the first call's deadline does; the first plan is still good.
+        ctx.set("step", "stop");
+        await cancelRunnerCall();
+        if (jobId !== null) {
+          const id = jobId;
+          try {
+            const stopped = await ctx.run("stop-check", () => deps.stop(input, id), { maxRetryAttempts: 3 });
+            stopTried = true;
+            ctx.console.log(`[planning-run] stop after the plan check deadline dispatch=${dispatchId} stopped=${stopped}`);
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err)) throw err;
+            if (!(err instanceof restate.TerminalError) || err.code === 409) throw err;
+            stopTried = true;
+            ctx.console.error(`[planning-run] stop after the plan check deadline failed dispatch=${dispatchId}: ${err.message}`);
+          }
+        }
+        await awaitCallSettled();
+        return undefined;
+      }
+
       /** The served run ended: the call's result is the plan. Without one, the row closes as an ended run. */
       async function servedEndedPath(): Promise<PlanningRunResult> {
-        runEnded = true;
         let body: unknown;
         if (runnerCall) {
           try {
@@ -493,8 +566,26 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
             ctx.console.error(`[planning-run] runner call failed dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-        if (body && typeof body === "object" && "phase" in body) {
-          const result = body as import("../runner-callback.js").RunnerResultBody;
+        const first = resultBody(body);
+        let intakeBody = first;
+        let checkStarted = false;
+        // Two markers must agree: this orchestrator journaled that it made a served dispatch
+        // (`launched.planCheck`, set with `serve`), and the runner says it kept a second function.
+        // A historical dispatch journal has no such field, so its run keeps its old command sequence;
+        // and a missing `check` handler would make the workflow retry for ever instead of answering an error.
+        if (launched.planCheck === true && first?.outcome === "success" && first.planCheck === true) {
+          checkStarted = true;
+          const improved = resultBody(await awaitPlanCheck());
+          if (improved?.outcome === "success") {
+            // A successful check with no plan text must not replace a good first plan.
+            if (Array.isArray(improved.comments) && improved.comments.length > 0) intakeBody = improved;
+            else ctx.console.error(`[planning-run] successful check supplied no plan text dispatch=${dispatchId}; keeping the first plan`);
+          }
+        }
+        // `runEnded` only after the second call ended: until then the escape path must cancel it and stop the runner.
+        runEnded = true;
+        if (intakeBody) {
+          const result = intakeBody;
           let accepted = false;
           try {
             await ctx.run("accept-runner-result", async () => {
@@ -508,7 +599,10 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           }
           if (accepted) {
             try {
-              await report(ctx, { usage: toRecordedUsage(result) });
+              const usage = toRecordedUsage(result);
+              // The first plan was made before the second call started, so its list of model calls is not
+              // the whole list: it must not mark the list complete.
+              await report(ctx, { usage: checkStarted && result === first ? { ...usage, listWhole: false } : usage });
             } catch (err) {
               // The plan is posted: a usage failure must not hold cleanup or the release.
               if (restate.internal.isSuspendedError(err) || err instanceof restate.CancelledError) throw err;

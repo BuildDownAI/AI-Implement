@@ -161,7 +161,7 @@ import { JiraApiError } from "../../providers/jira-client.js";
 import { initDispatchBreakerTable, isParked, recordDispatchFailure } from "../../dispatch-breaker.js";
 import { acquire, read as readAdmission, releaseHeldReservation, reconcileTerminalCallbackAdmissions, sweepStaleAdmissions } from "../../dispatch-admission.js";
 import { appendLog, getJobByDispatchId, getStuckAttempts, initLogTable, updateJobStatus } from "../../log.js";
-import { initStepLogTable } from "../../step-log.js";
+import { getStepRecord, initStepLogTable } from "../../step-log.js";
 import { planningSessionName } from "../../planning-launch.js";
 import { PLANNING_RUN_TITLE_PREFIX, createProductionPlanningRunServices } from "../../restate/planning-run-production.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "../../restate/planning-run-client.js";
@@ -182,7 +182,7 @@ import { EXPECTED, fakeClient, makeGrant, makeSnapshot } from "../helpers/fixtur
 import { encodeTrustedRunConfig } from "../../run-config.js";
 import { recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import type { InvokeParams, LLMResult } from "../../pipeline/types.js";
-import { VARIANTS, journalEntries, journalEntryNames, journalText, journaledRunResult, callWorkflow, cancelInvocation, eventually, queryInvocations, gate, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate } from "./harness.js";
+import { VARIANTS, journalEntries, journalEntryNames, journalText, journaledRunResult, callWorkflow, cancelInvocation, eventually, killInvocation, queryInvocations, gate, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate } from "./harness.js";
 
 const OWNER = "TestOrg";
 const REPO = "test-repo";
@@ -295,7 +295,7 @@ const simRunners = {
   /** The model calls the fake executor served. */
   modelCalls: [] as string[],
   /** A configured run (a Codex planning snapshot, fake model calls) that studies the issue before it plans (AII-2491). */
-  study: undefined as undefined | { answers: string[]; calls: InvokeParams[] },
+  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; profiles: string[]; holdCheck?: Gate; corrects?: boolean },
   async start(dispatchId: string, backendId: string): Promise<void> {
     const resultGate = gate(`runner ${dispatchId}`);
     this.gates.set(dispatchId, resultGate);
@@ -316,6 +316,16 @@ const simRunners = {
           const snapshot = makeSnapshot();
           snapshot.stages.planning = { agent: "codex", provider: "openai", model: "gpt-plan", accountProfileId: "p-plan", invocationTimeoutMs: 1000 };
           snapshot.profiles.planning = { id: "p-plan", identity: "a", revision: 1, agent: "codex", provider: "openai", authMode: "openai-api-key" };
+          // AII-2525: the planning A/B row's other account is frozen beside the snapshot and bound in the grant.
+          // The study and the plan keep the planner's row; only the check selects this entry, for its one call.
+          const otherRow = {
+            accountProfileId: "p-check", profileRevision: 1, agent: "codex" as const, provider: "openai" as const,
+            authMode: "openai-api-key" as const, model: "gpt-check",
+          };
+          const bindings = [
+            ...makeGrant(snapshot).bindings,
+            { stage: "planning" as const, profileId: "p-check", profileRevision: 1, authMode: "openai-api-key" as const },
+          ];
           const env: Record<string, string> = {
             AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
               v: 1,
@@ -323,7 +333,8 @@ const simRunners = {
               runnerPhase: "planning",
               runnerCallbackUrl: "http://cb.test/cb",
               agentConfig: snapshot,
-              credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 3_600_000 }) },
+              accountFallbacks: { planning: [otherRow] },
+              credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 3_600_000, bindings }) },
             }),
             AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID: EXPECTED.dispatchId,
             AI_IMPLEMENT_MODEL_AUTH_PROJECT_KEY: EXPECTED.projectKey,
@@ -339,12 +350,21 @@ const simRunners = {
               workspaceDir,
               configured: {
                 modelAuthClient: fakeClient(),
-                createCodex: () => ({
+                createCodex: (profileId) => ({
                   invoke: async (p: InvokeParams): Promise<LLMResult> => {
                     study.calls.push(p);
+                    study.profiles.push(profileId);
                     if (p.callKind === "plan") {
                       mkdirSync(join(workspaceDir, "ai-output", "comments"), { recursive: true });
                       writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
+                      return { stdout: "", exitCode: 0, tokensUsed: 1 };
+                    }
+                    if (p.callKind === "plan-check") {
+                      // A held check lets the test kill the invocation while it is in flight.
+                      if (study.holdCheck) await study.holdCheck.wait();
+                      if (study.corrects) {
+                        writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The corrected plan for ${dispatchId}`);
+                      }
                       return { stdout: "", exitCode: 0, tokensUsed: 1 };
                     }
                     return { stdout: study.answers[study.calls.length - 1] ?? "", exitCode: 0, tokensUsed: 1 };
@@ -1156,7 +1176,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       content: [{ type: "text", text: "rows" }],
       structuredContent: { results: [{ ...recordedKgSearchRow, iri: "kg:study-1", title: "A past lesson" }] },
     });
-    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [] };
+    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [], profiles: [], corrects: true };
     const w = await dispatch(labels[0], "PLT-STUDY", "fly-machines");
     await waitForStep(w.read, "wait");
     simRunners.finish(w.dispatchId);
@@ -1164,12 +1184,61 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     const queries = orchestratorToolsFake.calls.map((c) => c.args.query);
     expect(queries).toContain("study mechanism");
     expect(orchestratorToolsFake.calls.find((c) => c.args.query === "study mechanism")!.args).toMatchObject({ limit: 30 });
-    const { calls } = simRunners.study!;
-    expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan"]);
+    const { calls, profiles } = simRunners.study!;
+    // AII-2478: the check is the second call after the plan, and it posts the corrected plan when it changes it.
+    expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan", "plan-check"]);
     expect(calls[1].prompt).toContain("A past lesson");
     expect(calls[2].prompt).toContain("<study>\nLIST TWO\n</study>");
+    // The study and the plan use the planner's own row, model and account.
+    expect(calls.slice(0, 3).map((c) => c.model)).toEqual(["gpt-plan", "gpt-plan", "gpt-plan"]);
+    expect(profiles).toEqual(["p-plan", "p-plan", "p-plan", "p-check"]);
+    // AII-2525: the check uses the other A/B row's model and account, at high effort. The Codex executor
+    // removes the turn limit, as it does for every Codex call.
+    expect(calls[3]).toMatchObject({
+      agentStage: "planning", stage: "plan", model: "gpt-check", otherRow: true, effort: "high",
+    });
+    expect(calls[3]).not.toHaveProperty("maxTurns");
+    expect(calls[3].prompt).toContain("You check and correct a plan before the build starts.");
+    // The corrected plan is posted one time, not the planner's.
+    expect(comments).toEqual([`The corrected plan for ${w.dispatchId}`]);
+    expect(planningFailedCalls).toEqual([]);
+    // The study's record is stored as one step of the job, readable by get_run_details' stepId.
+    const stored = getStepRecord(getJobByDispatchId(w.dispatchId)!.id, "planning-study");
+    expect(stored).toBeDefined();
+    expect(JSON.parse(stored!.outputsJson)).toEqual({
+      calls: 2,
+      list: "LIST TWO",
+      searches: [{ query: "study mechanism", results: [{ iri: "kg:study-1", title: "A past lesson" }] }],
+    });
+  }, 60_000);
+
+  // AII-2478: a runner that dies during the check must not lose the plan. The check invocation is killed while
+  // it is in flight, the workflow's `call_failed` arm falls back to the first plan, and that plan is posted once.
+  it("a runner that dies during the check posts the planner's plan", async () => {
+    orchestratorToolsFake.reset();
+    const hold = gate("plan check held");
+    simRunners.study = { answers: ["LIST"], calls: [], profiles: [], holdCheck: hold };
+    const w = await dispatch(labels[0], "PLT-CHECK-DEATH", "fly-machines");
+    await waitForStep(w.read, "wait");
+    simRunners.finish(w.dispatchId);
+    await waitForStep(w.read, "check");
+    const env = environments.get(labels[0])!;
+    try {
+      const rows = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'Runner_${w.dispatchId}' AND target_handler_name = 'check'`),
+        (found) => found.length === 1,
+        { label: "the check invocation" },
+      );
+      await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    } finally {
+      hold.release();
+    }
+    await untilReleased(w.dispatchId);
+    // The first plan is the one posted, exactly once; the check's death is logged, not a failed run.
     expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
     expect(planningFailedCalls).toEqual([]);
+    expect(simRunners.study!.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan", "plan-check"]);
+    expect(simRunners.study!.profiles).toEqual(["p-plan", "p-plan", "p-check"]);
   }, 60_000);
 
   describe("the switched dispatchPlanning (AII-1021)", () => {
@@ -1628,6 +1697,10 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
         // after `finish()` finds no token for any reason. The entry must be present before its absence counts.
         const journal = await journalOf(label, w.dispatchId);
         expect(() => journaledRunResult(journal, "dispatch")).not.toThrow();
+        // The frozen marker of the second call: set beside `serve` on the container backends only.
+        const dispatched = journaledRunResult(journal, "dispatch") as { serve?: boolean; planCheck?: boolean };
+        if (backend === "github-actions") expect(dispatched).not.toHaveProperty("planCheck");
+        else expect(dispatched).toMatchObject({ serve: true, planCheck: true });
         const text = journalText(journal);
         for (const token of received[0].tokens) expect(text).not.toContain(token);
         await finish(w, backend);
