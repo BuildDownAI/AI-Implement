@@ -21,6 +21,13 @@ vi.mock("node:child_process", async importOriginal => {
   return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
 });
 
+// Pass-through spy: the step's git calls are real, and a base-mode test can prove
+// the shared helper is never reached.
+vi.mock("../pipeline/git-run.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../pipeline/git-run.js")>();
+  return { ...actual, runGit: vi.fn(actual.runGit) };
+});
+
 // Pass-through spy: every test keeps the real refresh unless it overrides the
 // implementation for one call.
 vi.mock("../runner-token.js", async (importOriginal) => {
@@ -130,6 +137,7 @@ import { kgIngestStep, KgIngestError, isSignalLine } from "../pipeline/steps/kg-
 import { kgScopeReconcileStep } from "../pipeline/steps/kg-scope-reconcile.js";
 import { refreshRunnerGithubCredentials } from "../runner-token.js";
 import { __resetPublicationCredentialForTests } from "../publication-credential.js";
+import { runGit } from "../pipeline/git-run.js";
 import { modelProcessEnv } from "../pipeline/process-env.js";
 import type { PipelineContextData } from "../pipeline/types.js";
 
@@ -7038,7 +7046,7 @@ describe("base-mode runner", () => {
     mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
     writeFileSync(join(dir, "snapshot/parts/a.nt"), "<s> <p> <o> .\n");
     const log = vi.spyOn(console, "log");
-    const git = vi.mocked(spawnSync);
+    const git = vi.mocked(runGit);
     git.mockClear();
     const ctx = makeContext({ baseline: { parts: { "a.nt": 1 }, at: 123, triggerId: "last-load" }, kgBaseMode: true, kgRunStartedAt: Date.parse("2026-11-20T12:34:56Z") });
     if (verdict === "warnings") ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 0, failedTeams: ["EMPTY"] });
@@ -7076,7 +7084,7 @@ describe("base-mode snapshot guard failures", () => {
     }
     const ctx = makeContext({ kgBaseMode: true, kgRunStartedAt: Date.parse("2026-11-20T12:34:56Z") });
     ctx.setOutputs("kg-ingest", { sourceResults: [{ source: "code", kind: "code", status: "failed", reason: "fetch failed", counts: {} }] });
-    const git = vi.mocked(spawnSync);
+    const git = vi.mocked(runGit);
     git.mockClear();
     try {
       await expect(kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "unused", defaultBranch: "main", clonedRef: "not-a-repo" }, noopReporter)).rejects.toMatchObject({ code: verdict === "held" ? "KG_SNAPSHOT_HELD" : "KG_SNAPSHOT_MISSING", ...(verdict === "held" ? { prNumber: null, commitSha: null } : {}) });
@@ -7181,7 +7189,7 @@ describe("base snapshot baseline", () => {
     writeFileSync(join(dir, "snapshot/parts/new.nt"), "new\n");
     const ctx = makeContext({ kgBaseMode: true, ...(previous === undefined ? {} : { baseline: { parts: { "issue.nt": previous }, at: 123, triggerId: "last" } }) });
     ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 0, failedTeams: team === true ? ["X"] : [], teamResults: team === "skipped" ? [{ source: "tracker:X", kind: "tracker", status: "skipped", counts: {} }] : [] });
-    const git = vi.mocked(spawnSync);
+    const git = vi.mocked(runGit);
     git.mockClear();
     vi.mocked(sendStardogPackage).mockClear();
     const run = kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter);
