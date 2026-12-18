@@ -671,6 +671,56 @@ describe("callTool", () => {
     expect(result).toEqual({ status: "ok", content: [{ type: "text", text: "hello" }], isError: undefined });
   });
 
+  it("passes a nested structuredContent through on status: \"ok\"", async () => {
+    const structuredContent = { answer: { rows: [{ id: "1", text: "hello" }] }, total: 1 };
+    const fake = fakeFetch({ [GET_WIDGET]: [{ json: { content: [{ type: "text", text: "hello" }], structuredContent } }] });
+
+    const result = await callTool("get_widget", {}, HUMAN_USER, {
+      ingressBaseUrl: "http://ingress.example",
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result).toEqual({
+      status: "ok",
+      content: [{ type: "text", text: "hello" }],
+      isError: undefined,
+      structuredContent,
+    });
+  });
+
+  it("retains an empty structuredContent object", async () => {
+    const fake = fakeFetch({ [GET_WIDGET]: [{ json: { content: [], structuredContent: {} } }] });
+
+    const result = await callTool("get_widget", {}, HUMAN_USER, {
+      ingressBaseUrl: "http://ingress.example",
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result).toEqual({ status: "ok", content: [], isError: undefined, structuredContent: {} });
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["null", null],
+    ["an array", [{ id: "1" }]],
+    ["a string", "answer"],
+    ["a number", 7],
+    ["a boolean", true],
+  ])("omits structuredContent when the ingress answer carries %s", async (_label, value) => {
+    const body: Record<string, unknown> = { content: [{ type: "text", text: "hello" }] };
+    if (value !== undefined) body.structuredContent = value;
+    const fake = fakeFetch({ [GET_WIDGET]: [{ json: body }] });
+
+    const result = await callTool("get_widget", {}, HUMAN_USER, {
+      ingressBaseUrl: "http://ingress.example",
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result.status).toBe("ok");
+    expect(result).not.toHaveProperty("structuredContent");
+    expect(result).toEqual({ status: "ok", content: [{ type: "text", text: "hello" }], isError: undefined });
+  });
+
   it("maps a thrown fetch to status: \"unavailable\"", async () => {
     const fake = fakeFetch({
       [GET_WIDGET]: [() => {

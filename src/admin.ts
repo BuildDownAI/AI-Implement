@@ -2590,7 +2590,14 @@ async function handleToolCall(
       json(res, 503, { error: "restate-unavailable" });
       return;
     }
-    json(res, 200, { content: result.content, isError: result.isError });
+    json(res, 200, {
+      content: result.content,
+      isError: result.isError,
+      // Omitted rather than `undefined`: the control plane's recorded contracts compare the
+      // whole body, and a key serialized as `undefined` would still be absent but the
+      // conditional spread keeps the intent explicit.
+      ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+    });
   } catch (err) {
     console.error("[admin] tool call failed:", err);
     json(res, 500, { error: "Internal server error" });
