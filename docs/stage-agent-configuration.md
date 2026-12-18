@@ -448,6 +448,13 @@ providers keep today's arguments exactly. For Claude Code the executor sets
 each call reaches the same OpenRouter path as the fixed endpoint, and
 `call.openrouterBaseUrl` is set but unused by `ClaudeCliExecutor`.
 
+The meter also removes the `is_error` field from the tool results of each Claude Code
+`/messages` request it sends to OpenRouter. Some providers behind OpenRouter, Mistral first,
+refuse a request that holds the field; the result text still says the call failed, so the
+model loses nothing. Only that field in direct tool-result blocks is removed, and the body is
+re-serialized only when a field was removed. See
+[OpenRouter usage meter](pipeline-architecture.md#openrouter-usage-meter).
+
 Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
 to the child's `NO_PROXY` and `no_proxy` while a meter is active, so meter
 loopback traffic never goes to the proxy. Existing entries are kept. The meter’s

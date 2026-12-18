@@ -327,6 +327,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
             meter = await (options.startMeter ?? startOpenRouterMeter)({
               sessionId: openrouterSessionId,
               routerMetadata: true,
+              dropToolResultErrors: true,
               ...(addBody ? { addBody: { [selection.model]: addBody } } : {}),
             });
             call.openrouterBaseUrl = meter.baseUrl;

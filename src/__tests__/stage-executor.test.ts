@@ -1031,7 +1031,7 @@ describe("static attribution validation", () => {
         });
         await ex.invoke({ ...base, agentStage: "implementation" });
         // Exactly the selected model and its body, plus the existing session id.
-        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), routerMetadata: true, addBody: { [KIMI]: BODY } });
+        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), routerMetadata: true, dropToolResultErrors: true, addBody: { [KIMI]: BODY } });
         expect(executor.invoke).toHaveBeenCalledOnce();
       });
 
@@ -1149,6 +1149,7 @@ describe("static attribution validation", () => {
         });
         const result = await ex.invoke({ ...base, agentStage: "implementation" });
         expect(startMeter).toHaveBeenCalledExactlyOnceWith({ upstream, addBody: { [KIMI]: BODY } });
+        expect(startMeter.mock.calls[0][0]).not.toHaveProperty("dropToolResultErrors");
         // The direct proxy is not OpenRouter: it never reads or reports provider rows.
         expect(collectedInvocations()[0].details).not.toHaveProperty("providerUse");
         const [call, options] = executor.invoke.mock.calls[0];
@@ -1207,6 +1208,7 @@ describe("static attribution validation", () => {
         await ex.invoke({ ...base, agentStage: "implementation" });
         expect(startMeter).toHaveBeenCalledOnce();
         expect(startMeter.mock.calls[0][0]).not.toHaveProperty("addBody");
+        expect(startMeter.mock.calls[0][0]).toHaveProperty("dropToolResultErrors", true);
       });
 
       it("throws MODEL_SETTINGS_NOT_APPLIED and starts no model process when the meter cannot start with a body", async () => {
@@ -2051,7 +2053,7 @@ describe("stage-owned OpenRouter meter", () => {
     await ex.invoke({ ...base, agentStage: "implementation" });
 
     expect(startMeter).toHaveBeenCalledTimes(2);
-    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId, routerMetadata: true });
+    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId, routerMetadata: true, dropToolResultErrors: true });
   });
 
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {
