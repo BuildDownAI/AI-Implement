@@ -78,6 +78,7 @@ const emptyBySize = {
 
 const baseReport: FleetReport = {
   byModel: [],
+  byProvider: [],
   abTest: [],
   byRepo: [
     { repo: "org/repo-a", jobs: 10, issues: 8, completed: 7, failed: 2, merged: 5, avgPasses: 1.5, costUsd: 12.34 },

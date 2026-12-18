@@ -5,7 +5,7 @@ import type { RepoMapping } from "./config.js";
 import type { TicketingProvider } from "./providers/types.js";
 import { z } from "zod";
 import { getDb } from "./dedup.js";
-import { INVOCATION_RECORDS_MAX } from "./pipeline/types.js";
+import { INVOCATION_RECORDS_MAX, sanitizeProviderUse, type ProviderUseRow } from "./pipeline/types.js";
 
 /** The tracker facts a job row saves at dispatch time, since the mapping can change after the job. */
 export interface TrackerAccounting {
@@ -250,6 +250,8 @@ export interface ParsedInvocationUsage {
   invocation: z.infer<typeof JobAccountingInvocationSchema>;
   /** `usage_json.requestUsage` as stored, unvalidated; the caller's estimator decides its shape. */
   requestUsage: unknown;
+  /** `usage_json.providerUse` after validation; null when absent or malformed. Not part of the served record. */
+  providerUse: ProviderUseRow[] | null;
 }
 
 /** The invocation and request usage of one stored call, parsing `usage_json` exactly once. */
@@ -284,6 +286,7 @@ export function toInvocationWithUsage(row: InvocationRow): ParsedInvocationUsage
       attempts,
     },
     requestUsage: u.requestUsage,
+    providerUse: sanitizeProviderUse(u.providerUse),
   };
 }
 

@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type Database from "better-sqlite3";
@@ -21,12 +21,18 @@ describe("testDir", () => {
 
     expect(statSync(first).isDirectory()).toBe(true);
     expect(readdirSync(first)).toEqual([]);
-    expect(first.startsWith(join(tmpdir(), "ai-implement-test-"))).toBe(true);
+    expect(first.startsWith(join(realpathSync(tmpdir()), "ai-implement-test-"))).toBe(true);
     expect(second).not.toBe(first);
   });
 
+  it("returns the real path of the directory, so a canonical comparison matches", () => {
+    const dir = testDir();
+
+    expect(dir).toBe(realpathSync(dir));
+  });
+
   it("names the directory after the prefix", () => {
-    expect(testDir("workflow-sync")).toContain(join(tmpdir(), "ai-implement-workflow-sync-"));
+    expect(testDir("workflow-sync")).toContain(join(realpathSync(tmpdir()), "ai-implement-workflow-sync-"));
   });
 
   describe("removes the directory and its contents once the test finishes", () => {
@@ -117,7 +123,7 @@ describe("testTempRoot", () => {
 
     root = testTempRoot("redirect");
 
-    expect(root.startsWith(join(realTemp, "ai-implement-redirect-"))).toBe(true);
+    expect(root.startsWith(join(realpathSync(realTemp), "ai-implement-redirect-"))).toBe(true);
     expect(tmpdir()).toBe(root);
     expect(tempVars()).toEqual({ TMPDIR: root, TEMP: root, TMP: root });
   });

@@ -893,4 +893,43 @@ describe("call details storage", () => {
     }))).toBe(0);
     expect(usageJson("details-unconfigured")).toMatchObject({ ...DETAILS, attribution: "absent" });
   });
+
+  it("stores providerUse only when supplied and never replaces it on a later delivery", async () => {
+    const { testDb } = await import("./helpers/test-db.js");
+    const { modules: { usage, dedup } } = await testDb({ modules: {
+      usage: () => import("../agent-usage.js"), dedup: () => import("../dedup.js"),
+    } });
+    const db = dedup.getDb();
+    insertSnapshot(db, "provider-use");
+    const attribution = claim("implementation");
+    const other = claim("implementation", { invocationId: "inv-no-provider" });
+    const providerUse = [{
+      provider: "Wafer", status: 200, error: null, recovered: false, calls: 1,
+      generationId: null, tokensIn: 10, tokensOut: 2, costUsd: 0.01, generationMs: 5,
+    }];
+    const stored = (invocationId: string) => JSON.parse((db.prepare(
+      "SELECT usage_json FROM model_invocation_attribution WHERE dispatch_id = ? AND invocation_id = ?")
+      .get("provider-use", invocationId) as { usage_json: string }).usage_json) as Record<string, unknown>;
+
+    expect(usage.recordUsage("provider-use", usage.toRecordedUsage({ invocations: [
+      { attribution, cacheReadTokens: 0, attempts: 1, details: { ...DETAILS, providerUse } },
+      { attribution: other, cacheReadTokens: 0, attempts: 1, details: DETAILS },
+    ] }))).toBe(0);
+
+    expect(stored("inv-implementation").providerUse).toEqual(providerUse);
+    expect(stored("inv-implementation")).toMatchObject(DETAILS);
+    // Absent is omitted, not stored as null.
+    expect(stored("inv-no-provider")).not.toHaveProperty("providerUse");
+    expect(stored("inv-no-provider")).toMatchObject(DETAILS);
+
+    // A later delivery, including the timeout upgrade, never replaces the first rows.
+    expect(usage.recordUsage("provider-use", usage.toRecordedUsage({
+      attribution,
+      invocations: [{ attribution, details: { ...DETAILS, providerUse: [{ ...providerUse[0], calls: 9 }] } }],
+      failureCode: "INVOCATION_TIMEOUT",
+    }))).toBe(0);
+    expect(stored("inv-implementation").providerUse).toEqual(providerUse);
+    expect(db.prepare("SELECT status FROM model_invocation_attribution WHERE dispatch_id = ? AND invocation_id = ?")
+      .get("provider-use", "inv-implementation")).toEqual({ status: "timed_out" });
+  });
 });
