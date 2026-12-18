@@ -230,9 +230,17 @@ describe("ModelAbTest project assignments", () => {
 
       const unknown = `unknown-${randomUUID()}`;
       expect(await invoke("get_ab_test_share", USER, { teamKey: unknown }))
-        .toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+        .toEqual({
+          isError: true,
+          structuredContent: { refused: { status: 404, error: "mapping-not-found" } },
+          content: [{ type: "text", text: "mapping-not-found" }],
+        });
       expect(await invoke("set_ab_test_share", ADMIN, { teamKey: unknown, every: 3 }))
-        .toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+        .toEqual({
+          isError: true,
+          structuredContent: { refused: { status: 404, error: "mapping-not-found" } },
+          content: [{ type: "text", text: "mapping-not-found" }],
+        });
 
       const refused = await invoke("set_ab_test_share", USER, { teamKey, every: 3 });
       expect(refused.isError).toBe(true);

@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "STAGEREAD"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: get_project_stage_settings requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

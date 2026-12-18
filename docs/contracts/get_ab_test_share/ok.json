@@ -1,0 +1,20 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ABREAD"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"teamKey\": \"ABREAD\",\n  \"every\": 2\n}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "ABREAD",
+      "every": 2
+    }
+  }
+}

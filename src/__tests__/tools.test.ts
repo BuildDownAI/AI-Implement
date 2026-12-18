@@ -41,6 +41,8 @@ import {
   SetProjectExecutionModeArgsSchema,
   addModelAccountTool,
   setProjectStageTool,
+  setAbTestShareTool,
+  setModelSettingsTool,
   SET_PROJECT_STAGE_DESCRIPTION,
   AddModelAccountArgsSchema,
   SetProjectStageArgsSchema,
@@ -668,6 +670,56 @@ describe("callTool", () => {
       fetchImpl: fake.fetch,
     });
 
+    expect(result).toEqual({ status: "ok", content: [{ type: "text", text: "hello" }], isError: undefined });
+  });
+
+  it("passes a nested structuredContent through on status: \"ok\"", async () => {
+    const structuredContent = { answer: { rows: [{ id: "1", text: "hello" }] }, total: 1 };
+    const fake = fakeFetch({ [GET_WIDGET]: [{ json: { content: [{ type: "text", text: "hello" }], structuredContent } }] });
+
+    const result = await callTool("get_widget", {}, HUMAN_USER, {
+      ingressBaseUrl: "http://ingress.example",
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result).toEqual({
+      status: "ok",
+      content: [{ type: "text", text: "hello" }],
+      isError: undefined,
+      structuredContent,
+    });
+  });
+
+  it("retains an empty structuredContent object", async () => {
+    const fake = fakeFetch({ [GET_WIDGET]: [{ json: { content: [], structuredContent: {} } }] });
+
+    const result = await callTool("get_widget", {}, HUMAN_USER, {
+      ingressBaseUrl: "http://ingress.example",
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result).toEqual({ status: "ok", content: [], isError: undefined, structuredContent: {} });
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["null", null],
+    ["an array", [{ id: "1" }]],
+    ["a string", "answer"],
+    ["a number", 7],
+    ["a boolean", true],
+  ])("omits structuredContent when the ingress answer carries %s", async (_label, value) => {
+    const body: Record<string, unknown> = { content: [{ type: "text", text: "hello" }] };
+    if (value !== undefined) body.structuredContent = value;
+    const fake = fakeFetch({ [GET_WIDGET]: [{ json: body }] });
+
+    const result = await callTool("get_widget", {}, HUMAN_USER, {
+      ingressBaseUrl: "http://ingress.example",
+      fetchImpl: fake.fetch,
+    });
+
+    expect(result.status).toBe("ok");
+    expect(result).not.toHaveProperty("structuredContent");
     expect(result).toEqual({ status: "ok", content: [{ type: "text", text: "hello" }], isError: undefined });
   });
 
@@ -2914,6 +2966,8 @@ describe("model tools shared action dispatch", () => {
     });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("stale_inputs");
+    // `code` is copied without an `error`: the two fields are independently optional.
+    expect(result.structuredContent).toEqual({ refused: { status: 409, code: "stale_inputs" } });
     vi.mocked(admin.createModelAccountAction).mockReturnValue({ status: 201, body: { profileStatus: "active" } });
     const accountCalls: RunCall[] = [];
     const created = await addModelAccountTool(fakeContext("add_model_account", accountCalls), {
@@ -2921,6 +2975,69 @@ describe("model tools shared action dispatch", () => {
     });
     expect(accountCalls).toHaveLength(1);
     expect(JSON.parse(created.content[0].text)).toEqual({ profileStatus: "active" });
+  });
+
+  it("names each write target in the audit line and never the entry", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const entry = { contextTokens: 1000000, body: { provider: { only: ["cohere/fp8"] } } };
+      await setProjectStageTool(fakeContext("set_project_stage"), {
+        caller: HUMAN_USER, args: { teamKey: "AII", stage: "implementation" },
+      });
+      await setAbTestShareTool(fakeContext("set_ab_test_share"), {
+        caller: HUMAN_USER, args: { teamKey: "AII", every: 4 },
+      });
+      await setModelSettingsTool(fakeContext("set_model_settings"), {
+        caller: HUMAN_USER, args: { backend: "fly-machines", model: "open/model", entry },
+      });
+      const lines = log.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[mcp] write"));
+      expect(lines.some((line) => line.includes("tool=set_project_stage") && line.includes("teamKey=AII stage=implementation"))).toBe(true);
+      expect(lines.some((line) => line.includes("tool=set_ab_test_share") && line.includes("teamKey=AII every=4"))).toBe(true);
+      expect(lines.some((line) => line.includes("tool=set_model_settings") && line.includes("backend=fly-machines model=open/model"))).toBe(true);
+      for (const line of lines) {
+        expect(line).not.toContain("contextTokens");
+        expect(line).not.toContain("provider");
+      }
+    } finally { log.mockRestore(); }
+  });
+
+  it("writes invalid for a caller value that could forge an audit line", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const teamKey of ["AII forged", "AII\nforged", "x".repeat(201)]) {
+        await setProjectStageTool(fakeContext("set_project_stage"), {
+          caller: HUMAN_USER, args: { teamKey, stage: "implementation" },
+        });
+      }
+      for (const model of ["open model", "open\nmodel", "x".repeat(201)]) {
+        await setModelSettingsTool(fakeContext("set_model_settings"), {
+          caller: HUMAN_USER, args: { backend: "fly-machines", model, entry: { contextTokens: 1 } },
+        });
+      }
+      for (const teamKey of ["AII forged", "AII\nforged", "x".repeat(201)]) {
+        await setProjectAgentModeTool(fakeContext("set_project_agent_mode"), {
+          caller: HUMAN_USER, args: { teamKey, mode: "configured" },
+        });
+        await setProjectExecutionModeTool(fakeContext("set_project_execution_mode"), {
+          caller: HUMAN_USER, args: { teamKey, mode: "fly-machines" },
+        });
+      }
+      const lines = log.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[mcp] write"));
+      const agentModeLines = lines.filter((line) => line.includes("tool=set_project_agent_mode"));
+      expect(agentModeLines).toHaveLength(3);
+      for (const line of agentModeLines) expect(line).toContain("teamKey=invalid mode=configured");
+      const executionModeLines = lines.filter((line) => line.includes("tool=set_project_execution_mode"));
+      expect(executionModeLines).toHaveLength(3);
+      for (const line of executionModeLines) expect(line).toContain("teamKey=invalid mode=fly-machines");
+      expect(lines.filter((line) => line.includes("tool=set_project_stage")))
+        .toHaveLength(3);
+      for (const line of lines.filter((line) => line.includes("tool=set_project_stage"))) {
+        expect(line).toContain("teamKey=invalid stage=implementation");
+      }
+      for (const line of lines.filter((line) => line.includes("tool=set_model_settings"))) {
+        expect(line).toContain("backend=fly-machines model=invalid");
+      }
+    } finally { log.mockRestore(); }
   });
 
   it("preserves configured state on readiness and stale-input refusals", async () => {
@@ -3709,6 +3826,7 @@ describe("model settings tools", () => {
     const objectClient = vi.fn().mockReturnValue({ get, set });
     const ctx = { ...fakeContext("get_model_settings"), objectClient } as unknown as restate.Context;
     const result = await getModelSettingsTool(ctx, { caller: HUMAN_USER, args: { backend: "fly-machines" } });
+    expect(result.structuredContent).toEqual({ backend: "fly-machines", settings });
     expect(result.content).toHaveLength(2);
     expect(result.content[0]).toEqual({ type: "text", text: JSON.stringify(settings, null, 2) });
     expect(JSON.parse(result.content[1].text)).toEqual({ allowedKeys: MODEL_SETTING_KEYS });
@@ -3724,11 +3842,15 @@ describe("model settings tools", () => {
     expect(saved.content).toHaveLength(2);
     expect(saved.content[0]).toEqual(result.content[0]);
     expect(JSON.parse(saved.content[1].text)).toEqual({ results: { contextTokens: { status: "applied" } } });
+    expect(saved.structuredContent).toEqual({
+      backend: "fly-machines", settings, results: { contextTokens: { status: "applied" } },
+    });
     expect(set).toHaveBeenCalledWith({ model: "model", entry: settings.model });
     set.mockRejectedValue(new restate.TerminalError('Invalid entry "model".', { errorCode: 400 }));
     const bad = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: settings.model } });
     expect(bad.content).toHaveLength(1);
     expect(JSON.parse(bad.content[0].text)).toEqual({ status: 400, body: { error: 'Invalid entry "model".' } });
+    expect(bad.structuredContent).toEqual({ refused: { status: 400, error: 'Invalid entry "model".' } });
   });
   it("reports one result per key of a save, including a JSON-text entry", async () => {
     const { setModelSettingsTool } = await import("../restate/tools.js");
@@ -3766,6 +3888,8 @@ describe("model settings tools", () => {
     const removed = await setModelSettingsTool(ctx, { caller: SYSTEM_ADMIN, args: { backend: "fly-machines", model: "model", entry: null } });
     expect(removed.content).toHaveLength(1);
     expect(removed.content[0]).toEqual({ type: "text", text: JSON.stringify(before, null, 2) });
+    // A removal answers with the map alone, so no `results` key is added.
+    expect(removed.structuredContent).toEqual({ backend: "fly-machines", settings: before });
     expect(set).toHaveBeenCalledWith({ model: "model", entry: null });
   });
 

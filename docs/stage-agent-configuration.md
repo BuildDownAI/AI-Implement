@@ -58,12 +58,12 @@ by implementation when review has `abTest: true`.
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Each stage's checkbox is set on its own.
-The admin-only `set_project_stage` tool can also set `abTest`.
+The admin-only `set_project_stage` tool — also reachable with the control plane's `projects` grant — can also set `abTest`.
 
 Below the stage blocks the same tab shows the project's share as one list, **A/B test share: row 2
 gets one new issue in every**, with the numbers 2 (`2 (50/50)`) to 10 (`10 (90/10)`). The tab reads
 it with `get_ab_test_share` and **Save share** writes it with the admin-only `set_ab_test_share`
-tool, so it has a button of its own: **Save agent settings** checks the project's readiness and can
+tool (also reachable with the control plane's `projects` grant), so it has a button of its own: **Save agent settings** checks the project's readiness and can
 refuse, while a share change needs no such check. The list and button stay disabled until the read
 answers with a whole number from 2 to 10, and a read that fails, a refused tool, or a late answer
 for a project the operator has since left leaves them disabled with a message of their own while
@@ -94,7 +94,7 @@ With `every` 3 to 10, a stage's row is `second` when
 `(mix + position) % every === every - 1`, where `position` is the stage's place among the
 stages under test: row 2 gets one new issue in every `every`, so 2 is 50/50 and 10 is
 90/10. The share is stored on the project's `ModelAbTest` object (absent means 2) and is
-saved with the admin-only `set_ab_test_share` tool, or `ModelAbTest.setEvery`; a saved
+saved with the admin-only `set_ab_test_share` tool (also reachable with the control plane's `projects` grant), or `ModelAbTest.setEvery`; a saved
 number takes effect at the next new issue, with no deploy. With more than one stage under
 test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
 stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9.

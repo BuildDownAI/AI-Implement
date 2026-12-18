@@ -5,6 +5,7 @@ import { readKeyBinding } from "./key-bindings.js";
 import type { KeyBindOutcome } from "./restate/key-binding.js";
 import { MODEL_AUTH_ENV, hasEphemeralFullAccessOptIn, EPHEMERAL_FULL_ACCESS_ASSERTION, EPHEMERAL_FULL_ACCESS_EXTRA_ENV, EXECUTION_POLICY_ENV, isEphemeralPolicyEnvName } from "./model-auth-contract.js";
 import http from "node:http";
+import type { SetProjectStageAnswer } from "./model-setup-answers.js";
 import type { InvocationAttributionV1 } from "./pipeline/types.js";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -2590,7 +2591,14 @@ async function handleToolCall(
       json(res, 503, { error: "restate-unavailable" });
       return;
     }
-    json(res, 200, { content: result.content, isError: result.isError });
+    json(res, 200, {
+      content: result.content,
+      isError: result.isError,
+      // Omitted rather than `undefined`: the control plane's recorded contracts compare the
+      // whole body, and a key serialized as `undefined` would still be absent but the
+      // conditional spread keeps the intent explicit.
+      ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+    });
   } catch (err) {
     console.error("[admin] tool call failed:", err);
     json(res, 500, { error: "Internal server error" });
@@ -4665,12 +4673,12 @@ function saveAccountWriteAction(
   }
 }
 
-function storedConfigView(stored: { configRevisionId: string; revision: number; config: StageAgentConfigurationV1; createdAt: number }): Record<string, unknown> {
+function storedConfigView(stored: { configRevisionId: string; revision: number; config: StageAgentConfigurationV1; createdAt: number }): Omit<SetProjectStageAnswer, "projectKey"> {
   return {
     enabled: stored.config.mode === "configured",
     mode: stored.config.mode,
     stages: stored.config.stages ?? {},
-    abTestStages: AB_TEST_STAGE_NAMES,
+    abTestStages: [...AB_TEST_STAGE_NAMES],
     revision: stored.revision,
     configRevisionId: stored.configRevisionId,
     updatedAt: stored.createdAt,
@@ -4918,7 +4926,7 @@ async function putProjectAgentConfigLocked(
     }
     return { status: 400, body: { error: err instanceof Error ? err.message : "invalid stage configuration" } };
   }
-  return { status: 200, body: { projectKey, ...storedConfigView(stored) } };
+  return { status: 200, body: { projectKey, ...storedConfigView(stored) } satisfies SetProjectStageAnswer };
 }
 
 /**

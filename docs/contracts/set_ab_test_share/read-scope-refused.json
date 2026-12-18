@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ABWRITE",
+      "every": 4
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: set_ab_test_share requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

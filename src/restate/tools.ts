@@ -70,7 +70,14 @@ import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
 import { ModelAbTestObject } from "./model-ab-test.js";
-import { MODEL_SETTING_KEYS, checkModelSettings } from "../model-settings.js";
+import { MODEL_SETTING_KEYS, checkModelSettings, type StoredModelSettings } from "../model-settings.js";
+import type {
+  AbTestShareAnswer,
+  GetModelSettingsAnswer,
+  GetProjectStageSettingsAnswer,
+  ModelSetupRefusal,
+  SetModelSettingsAnswer,
+} from "../model-setup-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -156,6 +163,10 @@ export type WireInput<I extends z.ZodType> = z.infer<ReturnType<typeof wireInput
 export function auditActor(caller: { email: string | null; kind: string }, fallback: string): string {
   return caller.email ?? (caller.kind === "service" ? "control-plane" : fallback);
 }
+
+/** A caller-supplied audit value is written only when it cannot forge a second line. */
+const AUDIT_VALUE = /^[A-Za-z0-9._:/-]{1,200}$/;
+const auditValue = (value: string): string => (AUDIT_VALUE.test(value) ? value : "invalid");
 
 /** The one retry policy every tool handler gets; ToolOptions has no way to change it. */
 const TOOL_RETRY_POLICY: restate.RetryPolicy = { maxAttempts: 1, onMaxAttempts: "kill" };
@@ -517,6 +528,17 @@ function latestJobForIssue(issueIdentifier: string): Job | null {
 
 function toolError(text: string): ToolResponse {
   return { isError: true, content: [{ type: "text", text }] };
+}
+
+/** The `structuredContent` of a model setup refusal; `error` and `code` are copied when present. */
+function refusalDetail(status: number, body?: { error?: unknown; code?: unknown }): ModelSetupRefusal {
+  return {
+    refused: {
+      status,
+      ...(typeof body?.error === "string" ? { error: body.error } : {}),
+      ...(typeof body?.code === "string" ? { code: body.code } : {}),
+    },
+  };
 }
 
 export const GET_SESSION_MACHINE_DESCRIPTION =
@@ -1740,63 +1762,86 @@ export const setRunProfileTool = tool(
   },
 );
 
+export const GetModelSettingsArgsSchema = z.object({ backend: modelSettingsBackendSchema }).strict();
+
 export const getModelSettingsTool = tool(
   {
     description: "Read a runner backend’s model settings map, or its default before the first save. Returns two text items: the map as JSON, then {\"allowedKeys\": [...]} naming every key an entry may carry, each with its description, valueType and harness.",
-    input: z.object({ backend: modelSettingsBackendSchema }).strict(),
+    input: GetModelSettingsArgsSchema,
     role: "user",
     operation: "read",
   },
-  async (ctx, input): Promise<ToolResponse> => ({
-    content: [
-      { type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, input.args.backend).get(), null, 2) },
-      { type: "text", text: JSON.stringify({ allowedKeys: MODEL_SETTING_KEYS }, null, 2) },
-    ],
-  }),
+  async (ctx, input): Promise<ToolResponse> => {
+    const settings = await ctx.objectClient(ModelSettingsObject, input.args.backend).get();
+    return {
+      structuredContent: { backend: input.args.backend, settings } satisfies GetModelSettingsAnswer,
+      content: [
+        { type: "text", text: JSON.stringify(settings, null, 2) },
+        { type: "text", text: JSON.stringify({ allowedKeys: MODEL_SETTING_KEYS }, null, 2) },
+      ],
+    };
+  },
 );
 
 const modelSettingsEntrySchema = z.record(z.string(), z.unknown()).nullable();
 
+export const SetModelSettingsArgsSchema = z.object({
+  backend: modelSettingsBackendSchema,
+  model: z.string().min(1),
+  entry: z.union([modelSettingsEntrySchema, z.string()]),
+}).strict();
+
 export const setModelSettingsTool = tool(
   {
     description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map. A save also returns a second text item, {\"results\": {<key>: {status, reason?}}}, with one result per key of the saved entry and one dotted result <key>.<name> for each nested name of codexConfig or turnLimits; a top-level key that contains a dot is refused with 400, because dotted names are reserved for nested results; a removal returns only the map.",
-    input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
+    input: SetModelSettingsArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `backend=${input.args.backend} model=${auditValue(input.args.model)}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
-    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    const refusal = (status: number, body: { error: string }): ToolResponse => ({
+      structuredContent: refusalDetail(status, body),
+      content: [{ type: "text", text: JSON.stringify({ status, body }, null, 2) }],
+    });
     let entry = input.args.entry;
     if (typeof entry === "string") {
       let parsed: unknown;
       try {
         parsed = JSON.parse(entry);
       } catch {
-        return reply({ status: 400, body: { error: "entry JSON text must be valid JSON representing an object or null." } });
+        return refusal(400, { error: "entry JSON text must be valid JSON representing an object or null." });
       }
       const checked = modelSettingsEntrySchema.safeParse(parsed);
       if (!checked.success) {
-        return reply({ status: 400, body: { error: "entry JSON text must represent an object or null." } });
+        return refusal(400, { error: "entry JSON text must represent an object or null." });
       }
       entry = checked.data;
     }
-    let saved: unknown;
+    let saved: StoredModelSettings;
     try {
       saved = await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry });
     } catch (err) {
-      if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
+      if (err instanceof restate.TerminalError && err.code === 400) return refusal(400, { error: err.message });
       throw err;
     }
-    const mapReply = reply(saved);
-    if (entry === null) return mapReply;
+    const mapAnswer = { backend: input.args.backend, settings: saved } satisfies SetModelSettingsAnswer;
+    const mapReply = (): ToolResponse => ({
+      structuredContent: mapAnswer,
+      content: [{ type: "text", text: JSON.stringify(saved, null, 2) }],
+    });
+    if (entry === null) return mapReply();
     // The set succeeded, so this repeats the object's own check: a result per key of the saved
     // entry, unknown keys reported rather than dropped.
     const checkedEntry = checkModelSettings({ [input.args.model]: entry }, "save");
-    if (!checkedEntry.ok) return mapReply;
+    if (!checkedEntry.ok) return mapReply();
+    const results = checkedEntry.results[input.args.model];
     return {
+      structuredContent: { ...mapAnswer, results } satisfies SetModelSettingsAnswer,
       content: [
-        ...mapReply.content,
-        { type: "text", text: JSON.stringify({ results: checkedEntry.results[input.args.model] }, null, 2) },
+        ...mapReply().content,
+        { type: "text", text: JSON.stringify({ results }, null, 2) },
       ],
     };
   },
@@ -1805,46 +1850,76 @@ export const setModelSettingsTool = tool(
 export const GET_AB_TEST_SHARE_DESCRIPTION =
   "Read a project's A/B test share: how often row 2 gets a new issue. Returns { teamKey, every }; 2 is 50/50 and 10 is 90/10. An unknown project answers mapping-not-found.";
 
+export const GetAbTestShareArgsSchema = z.object({ teamKey: z.string() }).strict();
+
 export const getAbTestShareTool = tool(
   {
     description: GET_AB_TEST_SHARE_DESCRIPTION,
-    input: z.object({ teamKey: z.string() }).strict(),
+    input: GetAbTestShareArgsSchema,
     role: "user",
     operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey } = input.args;
     const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
-    if (!known) return toolError("mapping-not-found");
+    if (!known) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
     const every = await ctx.objectClient(ModelAbTestObject, teamKey).getEvery();
-    return { content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }] };
+    return {
+      structuredContent: { teamKey, every } satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }],
+    };
   },
 );
 
 export const SET_AB_TEST_SHARE_DESCRIPTION =
   "Set a project's A/B test share: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
 
+export const SetAbTestShareArgsSchema = z.object({
+  teamKey: z.string(),
+  every: z.number().int().min(2).max(10),
+}).strict();
+
 export const setAbTestShareTool = tool(
   {
     description: SET_AB_TEST_SHARE_DESCRIPTION,
-    input: z.object({ teamKey: z.string(), every: z.number().int().min(2).max(10) }).strict(),
+    input: SetAbTestShareArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} every=${input.args.every}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey, every } = input.args;
     const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
-    if (!known) return toolError("mapping-not-found");
+    if (!known) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
     let saved: number;
     try {
       saved = await ctx.objectClient(ModelAbTestObject, teamKey).setEvery(every);
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) {
-        return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: err.message } }, null, 2) }] };
+        return {
+          structuredContent: refusalDetail(400, { error: err.message }),
+          content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: err.message } }, null, 2) }],
+        };
       }
       throw err;
     }
-    return { content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }] };
+    return {
+      structuredContent: { teamKey, every: saved } satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }],
+    };
   },
 );
 
@@ -2117,10 +2192,13 @@ export const addModelAccountTool = tool(
   },
 );
 
+export const GetProjectStageSettingsArgsSchema = z.object({ teamKey: z.string() }).strict();
+
 export const getProjectStageSettingsTool = tool(
   {
     description: "Read stored project stage settings and safe model account profiles, without resolving defaults.",
-    input: z.object({ teamKey: z.string() }).strict(),
+    input: GetProjectStageSettingsArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "read",
   },
@@ -2136,10 +2214,19 @@ export const getProjectStageSettingsTool = tool(
         ...(stored?.config.stages === undefined ? {} : { stages: stored.config.stages }),
         accounts: listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) =>
           ({ profileId, agent, provider, authMode, status })),
-      };
+      } satisfies GetProjectStageSettingsAnswer;
     })();
-    if (!result) return toolError("mapping-not-found");
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    if (!result) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
+    return {
+      structuredContent: result,
+      content: [{ type: "text", text: JSON.stringify(result) }],
+    };
   },
 );
 
@@ -2149,8 +2236,10 @@ export const setProjectStageTool = tool(
   {
     description: SET_PROJECT_STAGE_DESCRIPTION,
     input: SetProjectStageArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} stage=${input.args.stage}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey, stage, ...patch } = input.args;
@@ -2158,8 +2247,17 @@ export const setProjectStageTool = tool(
       putProjectAgentConfigAction(teamKey, modelAdminDeps(), auditActor(input.caller, "system"), {
         stages: { [stage]: patch },
       }), { maxRetryAttempts: 1 });
-    if (result.status >= 400) return toolError(JSON.stringify(result));
-    return { content: [{ type: "text", text: JSON.stringify(result.body) }] };
+    if (result.status >= 400) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(result.status, result.body),
+        content: [{ type: "text", text: JSON.stringify(result) }],
+      };
+    }
+    return {
+      structuredContent: result.body,
+      content: [{ type: "text", text: JSON.stringify(result.body) }],
+    };
   },
 );
 
@@ -2175,7 +2273,7 @@ export const setProjectAgentModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("set-project-agent-mode", () =>
@@ -2232,7 +2330,7 @@ export const setProjectExecutionModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("set-project-execution-mode", () =>
