@@ -10,7 +10,7 @@ import { read as readAdmission } from "./dispatch-admission.js";
 import { dispatchFlyGapfill, type DispatchFlyGapfillInput } from "./gapfill-launch.js";
 import { dispatchLocalGapfill, type DispatchLocalGapfillInput } from "./local-gapfill.js";
 import { listMachines } from "./fly-machines.js";
-import { findLocalContainerIdByName, inspectLocalContainer } from "./local-docker.js";
+import { findLocalContainerIdByName, inspectLocalContainer, type LocalRunnerServeInput } from "./local-docker.js";
 import { readBackendRun, stopBackendRun } from "./backend-run.js";
 import { appendLogIfAbsent, getJobByDispatchId, getJobById, getJobByMachineId, setJobMachineId, updateJobStatus } from "./log.js";
 import { classifyLaunchError, isManagedProject, prepareManagedDispatch, settleLaunch, type ManagedDispatchDecision } from "./managed-dispatch-auth.js";
@@ -28,6 +28,11 @@ export interface ContainerReviewFixWorkerDeps {
   scopeStore?: GithubReviewFixWorkerDeps["scopeStore"];
   fly: FlySettings;
   local: Pick<DispatchLocalGapfillInput, "image" | "orchestratorUrl" | "anthropicApiKey" | "claudeOAuthToken">;
+  /**
+   * Opt-in Restate service mode for the launched review fix. No caller sets it yet; when set,
+   * the launch gives the runner its service name and the server's identity key.
+   */
+  serve?: LocalRunnerServeInput;
   /** Docker names are unique; the array seam also permits conservative duplicate handling. */
   localCandidates?: (name: string) => Promise<readonly string[]>;
   getPullRequestHeadSha?: typeof githubActionsReviewFixWorkerTransport.getPullRequestHeadSha;
@@ -111,11 +116,11 @@ export class ContainerReviewFixWorker implements ReviewFixWorkerPort {
       };
       let id: string;
       if (backend === "fly-machines") {
-        const result = await dispatchFlyGapfill({ implementationSandbox: decideImplementationSandbox({ protectedLaunch: decision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }), ...this.deps.fly, ...common, issue: { issueId: issue.id, issueIdentifier: issue.identifier, issueTitle: issue.title }, owner: mapping.owner, repo: mapping.repo, issueIdentifier: issue.identifier, scopeKey: teamKey, allTeamKeys: Object.keys(getMappings()), decision,
+        const result = await dispatchFlyGapfill({ implementationSandbox: decideImplementationSandbox({ protectedLaunch: decision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }), ...this.deps.fly, ...common, ...(this.deps.serve ? { serve: this.deps.serve } : {}), issue: { issueId: issue.id, issueIdentifier: issue.identifier, issueTitle: issue.title }, owner: mapping.owner, repo: mapping.repo, issueIdentifier: issue.identifier, scopeKey: teamKey, allTeamKeys: Object.keys(getMappings()), decision,
           runnerCallbackUrl: tokens.runner_callback_url ?? "", runToken: tokens.run_token ?? "", runProgressToken: tokens.run_progress_token ?? "", onBeforeLaunch: (size, n) => beforeLaunch(n, size) });
         id = result.machine.id;
       } else {
-        const result = await dispatchLocalGapfill({ ...this.deps.local, ...common, issue, retryPolicy: getRetryPolicy(), ...(decision.kind === "launch" ? { managed: { decision, modelAuthUrl: tokens.runner_callback_url! } } : {}), onBeforeLaunch: beforeLaunch });
+        const result = await dispatchLocalGapfill({ ...this.deps.local, ...common, ...(this.deps.serve ? { serve: this.deps.serve } : {}), issue, retryPolicy: getRetryPolicy(), ...(decision.kind === "launch" ? { managed: { decision, modelAuthUrl: tokens.runner_callback_url! } } : {}), onBeforeLaunch: beforeLaunch });
         id = result.containerId;
       }
       created = true;

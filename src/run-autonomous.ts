@@ -236,6 +236,16 @@ export function resolveActivityReporting(
   };
 }
 
+/** Sends every step to each reporter, so a supplied reporter cannot displace the activity stream. */
+class FanoutStepReporter implements StepReporter {
+  constructor(private readonly reporters: readonly StepReporter[]) {}
+
+  async report(step: Step): Promise<void> {
+    // Start every delivery before awaiting, so one reporter cannot suppress the other.
+    await Promise.all(this.reporters.map((reporter) => reporter.report(step)));
+  }
+}
+
 type RunAutopsyPasses = StatsPass[];
 
 export interface RunAutonomousOptions {
@@ -672,6 +682,10 @@ async function reportRunnerResult(
       `[runner] pilot result delivery skipped for attempt ${identity?.attemptId}: ${resolution.reason} — ` +
         "refusing to send an unmarked Legacy result for a pilot-owned attempt",
     );
+    // A served runner's result goes through its own signed call, not the Legacy callback, so it
+    // cannot be mistaken for a Legacy result. It carries the reason (failure fields and usage)
+    // without the marker; without a sink there is no safe delivery and nothing is sent.
+    if (resultSink) await resultSink(buildRunnerResultBody({ ...params, reviewFix: undefined }));
     return;
   }
   const delivery = {
@@ -1473,14 +1487,19 @@ export async function runAutonomous(opts: RunAutonomousOptions = {}): Promise<Ru
   if (orchestratorUrl && !nonce) {
     console.warn("ORCHESTRATOR_URL is set but MACHINE_NONCE is empty — step reports will be rejected (403).");
   }
-  const baseReporter: StepReporter =
-    opts.reporter ??
+  const fallbackReporter: StepReporter =
     activityReporting?.stepReporter ??
     (callbackUrl && progressToken
       ? new TokenStepReporter(callbackUrl, progressToken, { fetchImpl: opts.fetchImpl })
       : orchestratorUrl && nonce
       ? new HttpStepReporter(orchestratorUrl, nonce)
       : new NoopStepReporter());
+  // A review fix reports each step to the activity stream even when a caller supplies its own
+  // reporter: the attempt's evidence needs both, or `evidenceComplete` reads it as incomplete.
+  const baseReporter: StepReporter =
+    opts.reporter && activityReporting
+      ? new FanoutStepReporter([opts.reporter, activityReporting.stepReporter])
+      : opts.reporter ?? fallbackReporter;
 
   const timing = new TimingCollector(logLevel);
   const reporter: StepReporter = new TimingStepReporter(baseReporter, timing);

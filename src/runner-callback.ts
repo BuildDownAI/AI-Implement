@@ -603,6 +603,60 @@ export function reviewFixResultIntakeResponse(outcome: ResultIntakeOutcome): Han
   }
 }
 
+export interface AcceptReviewFixResultInput {
+  /** The result body; its usage and cycle summaries are read here. */
+  body: RunnerResultBody;
+  /** The marker the caller validated. */
+  result: ReviewFixResultMetadataV1;
+  /** The dispatch id from the authenticated credential; it is also the intake idempotency key. */
+  dispatchId: string;
+  /** The persistence seam; absent fails closed rather than acknowledging an unstored result. */
+  onReviewFixResult?: HandleRunnerResultInput["onReviewFixResult"];
+}
+
+/**
+ * The review-fix result intake, with no token check of its own. The HTTP callback calls it after
+ * authenticating the prepared credential and matching the marker's attempt; a served review fix
+ * calls it from the workflow that owns the signed runner call. It returns the intake's answers
+ * rather than throwing them: 200 for stored/duplicate, 409 for a conflict, 410 for a stale result,
+ * and 503 when the intake is unavailable. An unexpected persistence failure still throws.
+ */
+export async function acceptReviewFixResult(input: AcceptReviewFixResultInput): Promise<HandleRunnerResultOutput> {
+  const { body, result, dispatchId, onReviewFixResult } = input;
+  if (!onReviewFixResult) {
+    console.warn(`[runner-callback] forward failed kind=review-fix dispatch=${dispatchId}`);
+    return bad(503, "reviewfix_result_intake_unavailable");
+  }
+  let outcome: ResultIntakeOutcome;
+  try {
+    outcome = await onReviewFixResult({ ...result, usage: toRecordedUsage(body) }, { idempotencyKey: dispatchId });
+  } catch (e) {
+    console.warn(`[runner-callback] forward failed kind=review-fix dispatch=${dispatchId}`);
+    if (e instanceof ReviewFixIntakeUnavailableError) return bad(503, "reviewfix_result_intake_unavailable");
+    throw e;
+  }
+
+  // The result marker may have committed just before a process crash, leaving
+  // its attached cycles unwritten. A byte-identical duplicate may repair only
+  // that evidence; nothing else here is ever replayed.
+  if (outcome.status === "duplicate" && outcome.attemptId === result.attemptId) {
+    const { valid, dropped } = sanitizeCycleSummaries(body.cycleSummaries);
+    if (dropped > 0) console.warn(`[runner-callback] Dropped ${dropped} invalid cycle summary record(s)`);
+    recordCycleSummaries(outcome.attemptId, valid);
+    return reviewFixResultIntakeResponse(outcome);
+  }
+  if (outcome.status !== "stored") {
+    return reviewFixResultIntakeResponse(outcome);
+  }
+
+  const { valid, dropped } = sanitizeCycleSummaries(body.cycleSummaries);
+  if (dropped > 0) console.warn(`[runner-callback] Dropped ${dropped} invalid cycle summary record(s)`);
+  recordCycleSummaries(result.attemptId, valid);
+
+  console.log(`[runner-callback] pilot result accepted attempt=${result.attemptId}`);
+  return reviewFixResultIntakeResponse(outcome);
+}
+
 /**
  * `review_fix_cycles` predates AII-801 and keys evidence on `(attemptId, cycle)` alone (AII-786,
  * src/dedup.ts) — it has no stage column to separate a feedback-loop implement/review pass from a
@@ -980,38 +1034,12 @@ async function handleRunnerResultInternal(
       return bad(401, reason);
     }
 
-    if (!input.onReviewFixResult) {
-      console.warn(`[runner-callback] forward failed kind=review-fix dispatch=${authenticated.claims.dispatchId}`);
-      return bad(503, "reviewfix_result_intake_unavailable");
-    }
-    let outcome: ResultIntakeOutcome;
-    try {
-      outcome = await input.onReviewFixResult({ ...validated.value, usage: toRecordedUsage(body) }, { idempotencyKey: authenticated.claims.dispatchId });
-    } catch (e) {
-      console.warn(`[runner-callback] forward failed kind=review-fix dispatch=${authenticated.claims.dispatchId}`);
-      if (e instanceof ReviewFixIntakeUnavailableError) return bad(503, "reviewfix_result_intake_unavailable");
-      throw e;
-    }
-
-    // The result marker may have committed just before a process crash, leaving
-    // its attached cycles unwritten. A byte-identical duplicate may repair only
-    // that evidence; nothing else here is ever replayed.
-    if (outcome.status === "duplicate" && outcome.attemptId === validated.value.attemptId) {
-      const { valid, dropped } = sanitizeCycleSummaries(body.cycleSummaries);
-      if (dropped > 0) console.warn(`[runner-callback] Dropped ${dropped} invalid cycle summary record(s)`);
-      recordCycleSummaries(outcome.attemptId, valid);
-      return reviewFixResultIntakeResponse(outcome);
-    }
-    if (outcome.status !== "stored") {
-      return reviewFixResultIntakeResponse(outcome);
-    }
-
-    const { valid, dropped } = sanitizeCycleSummaries(body.cycleSummaries);
-    if (dropped > 0) console.warn(`[runner-callback] Dropped ${dropped} invalid cycle summary record(s)`);
-    recordCycleSummaries(validated.value.attemptId, valid);
-
-    console.log(`[runner-callback] pilot result accepted attempt=${validated.value.attemptId}`);
-    return reviewFixResultIntakeResponse(outcome);
+    return acceptReviewFixResult({
+      body: input.body,
+      result: validated.value,
+      dispatchId: authenticated.claims.dispatchId,
+      onReviewFixResult: input.onReviewFixResult,
+    });
   }
 
   // kg-refresh is verify-only (AII-899): signature and row are checked, the token is never

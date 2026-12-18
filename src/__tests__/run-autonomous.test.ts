@@ -72,6 +72,11 @@ function routesRequested(fake: FakeFetch): string[] {
   return fake.calls.map((call) => `${call.method} ${call.path}`);
 }
 
+/** The requested routes without the attempt's activity batches, which a review fix also sends. */
+function nonActivityRoutes(fake: FakeFetch): string[] {
+  return routesRequested(fake).filter((route) => route !== ACTIVITY);
+}
+
 /** The body of the run's one result callback. */
 function resultBody(fake: FakeFetch): Record<string, unknown> {
   const results = fake.calls.filter((call) => `${call.method} ${call.path}` === RESULT);
@@ -1463,6 +1468,11 @@ describe("runAutonomous", () => {
       vi.stubEnv("RUN_PROGRESS_TOKEN", "pilot-progress");
     }
 
+    // A review fix reports each step to the activity stream beside any supplied reporter.
+    function reviewFixFetch(routes: Parameters<typeof fakeFetch>[0] = {}): FakeFetch {
+      return fakeFetch({ [ACTIVITY]: activityAccepted(REVIEW_FIX_IDENTITY.attemptId), ...routes });
+    }
+
     it("attaches the full reviewFix result marker on success, reporting the actual published commit (not GITHUB_SHA)", async () => {
       stubReviewFixEnvelope();
       vi.stubEnv("RUN_TOKEN", "run-token");
@@ -1471,7 +1481,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_SHA", "0".repeat(40));
 
       const publishedCommit = "b".repeat(40);
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockResolvedValue(updatedPr(42, { commitSha: publishedCommit })) }],
@@ -1488,7 +1498,8 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(fake.calls.map((call) => `${call.method} ${call.url.href}`)).toEqual([
+      expect(fake.calls.map((call) => `${call.method} ${call.url.href}`)
+        .filter((route) => !route.includes("/runner/activity"))).toEqual([
         "GET https://orchestrator.example/runner/planning-context",
         "POST https://orchestrator.example/runner/result",
       ]);
@@ -1500,6 +1511,79 @@ describe("runAutonomous", () => {
         installationId: 12345,
         repository: "acme/app",
         prNumber: 42,
+        deadlineAt: REVIEW_FIX_IDENTITY.deadlineAt,
+        githubRunId: 999888,
+        githubRunAttempt: 2,
+        outputCommit: publishedCommit,
+      });
+    });
+
+    it("gives a sink one unmarked body with its model calls and failure when a review fix pushed no commit", async () => {
+      stubReviewFixEnvelope();
+      vi.stubEnv("RUN_TOKEN", "run-token");
+      vi.stubEnv("GITHUB_RUN_ID", "42");
+      vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
+
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext });
+      const sink = vi.fn();
+      const { pipeline, runner } = makeStepsPipeline([
+        ["feedback-loop", { run: vi.fn(async (ctx) => {
+          await ctx.llmExecutor.invoke({ prompt: "p", model: ctx.data.model!, agentStage: "implementation" });
+          return makeFeedbackLoopOutputs({ approved: false });
+        }) }],
+        // A gap-fill that produced no change pushes nothing, so there is no output commit.
+        ["push", { run: vi.fn().mockResolvedValue(updatedPr(42, { branchPushed: false, commitSha: null })) }],
+      ]);
+
+      const result = await runAutonomous({
+        workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(),
+        fetchImpl: fake.fetch, resultSink: sink, ghSpawn: noReviewThreads,
+      });
+
+      expect(result.exitCode).toBe(0);
+      // The result goes through the sink, never a Legacy POST.
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT]);
+      expect(sink).toHaveBeenCalledTimes(1);
+      const body = sink.mock.calls[0][0] as Record<string, unknown>;
+      expect(body).toMatchObject({
+        phase: "gap-analysis",
+        outcome: "failure",
+        failureCode: "REVIEW_UNAPPROVED",
+      });
+      expect(body).not.toHaveProperty("reviewFix");
+      expect(body.invocations).toHaveLength(1);
+    });
+
+    it("gives a sink one fully marked body when a review fix pushed a commit", async () => {
+      stubReviewFixEnvelope();
+      vi.stubEnv("RUN_TOKEN", "run-token");
+      vi.stubEnv("GITHUB_RUN_ID", "999888");
+      vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
+
+      const publishedCommit = "e".repeat(40);
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext });
+      const sink = vi.fn();
+      const { pipeline, runner } = makeStepsPipeline([
+        ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
+        ["push", { run: vi.fn().mockResolvedValue(updatedPr(42, { commitSha: publishedCommit })) }],
+      ]);
+
+      const result = await runAutonomous({
+        workspaceDir, pipeline, runner, reporter: new NoopStepReporter(), llmExecutor: makeExecutor(),
+        fetchImpl: fake.fetch, resultSink: sink, ghSpawn: noReviewThreads,
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT]);
+      expect(sink).toHaveBeenCalledTimes(1);
+      const body = sink.mock.calls[0][0] as { outcome: string; reviewFix?: Record<string, unknown> };
+      expect(body.outcome).toBe("success");
+      expect(body.reviewFix).toEqual({
+        version: 1,
+        attemptId: "attempt-1",
+        installationId: REVIEW_FIX_IDENTITY.installationId,
+        repository: REVIEW_FIX_IDENTITY.repository,
+        prNumber: REVIEW_FIX_IDENTITY.prNumber,
         deadlineAt: REVIEW_FIX_IDENTITY.deadlineAt,
         githubRunId: 999888,
         githubRunAttempt: 2,
@@ -1534,7 +1618,7 @@ describe("runAutonomous", () => {
         JSON.stringify([{ findingKey: "f".repeat(64), disposition: "fixed", reason: "done" }]));
 
       const publishedCommit = "b".repeat(40);
-      const fake = fakeFetch({
+      const fake = reviewFixFetch({
         [PLANNING_CONTEXT]: noPlanningContext,
         [CYCLE_SUMMARY]: cycleSummaryRecorded,
         [RESULT]: reviewFixResultStored,
@@ -1555,18 +1639,20 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT, CYCLE_SUMMARY, CYCLE_SUMMARY, RESULT]);
-      expect(JSON.parse(fake.calls[1].body)).toEqual({ summary: cycleSummary });
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT, CYCLE_SUMMARY, CYCLE_SUMMARY, RESULT]);
+      const cycleCalls = fake.calls.filter((call) => `${call.method} ${call.path}` === CYCLE_SUMMARY);
+      expect(cycleCalls).toHaveLength(2);
+      expect(JSON.parse(cycleCalls[0].body)).toEqual({ summary: cycleSummary });
       // The pre-push record is forwarded unchanged; a distinct publication record follows with the
       // real pushed commit and the validated dispositions file, then the result.
       const findingKey = "f".repeat(64);
-      const publication = (JSON.parse(fake.calls[2].body) as { summary: CycleSummary }).summary;
+      const publication = (JSON.parse(cycleCalls[1].body) as { summary: CycleSummary }).summary;
       expect(publication).toMatchObject({ id: "publication.1", stage: "publication", outputCommit: publishedCommit,
         outputCommitStatus: "committed", dispositions: [{ key: findingKey, disposition: "fixed" }],
         tests: cycleSummary.tests, verdict: cycleSummary.verdict,
         usage: { tokensIn: null, tokensOut: null, costUsd: null } });
       // Measured usage stays on the source cycle; the publication record never duplicates it.
-      expect((JSON.parse(fake.calls[1].body) as { summary: CycleSummary }).summary.usage).toEqual(cycleSummary.usage);
+      expect((JSON.parse(cycleCalls[0].body) as { summary: CycleSummary }).summary.usage).toEqual(cycleSummary.usage);
       const body = resultBody(fake) as { cycleSummaries?: CycleSummary[] };
       expect(body.cycleSummaries).toEqual([cycleSummary, publication]);
     });
@@ -1586,7 +1672,7 @@ describe("runAutonomous", () => {
       writeFileSync(join(workspaceDir, CYCLE_SUMMARY_FILE), `${JSON.stringify(rejected)}\n`);
       writeFileSync(join(workspaceDir, "ai-output", "finding-dispositions.json"),
         JSON.stringify([{ findingKey: "f".repeat(64), disposition: "fixed", reason: "done" }]));
-      const fake = fakeFetch({
+      const fake = reviewFixFetch({
         [PLANNING_CONTEXT]: noPlanningContext,
         [CYCLE_SUMMARY]: cycleSummaryRecorded,
         [RESULT]: reviewFixResultStored,
@@ -1625,7 +1711,7 @@ describe("runAutonomous", () => {
       const routes = { [PLANNING_CONTEXT]: noPlanningContext, [CYCLE_SUMMARY]: cycleSummaryRecorded, [RESULT]: reviewFixResultStored };
       const summariesSent = (fake: FakeFetch) => fake.calls.filter((c) => `${c.method} ${c.path}` === CYCLE_SUMMARY)
         .map((c) => (JSON.parse(c.body) as { summary: CycleSummary }).summary);
-      const first = fakeFetch(routes);
+      const first = reviewFixFetch(routes);
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockResolvedValue(pushed) }],
@@ -1637,7 +1723,7 @@ describe("runAutonomous", () => {
 
       // Nothing was pushed (no commit): the pending record alone is forwarded and no publication is built.
       // The push step's no-change gap-fill answer, when HEAD cannot be resolved.
-      const second = fakeFetch(routes);
+      const second = reviewFixFetch(routes);
       const none = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockResolvedValue({ prUrl: null, prNumber: 42, branchPushed: false, commitSha: null, draft: false }) }],
@@ -1664,16 +1750,18 @@ describe("runAutonomous", () => {
       };
       mkdirSync(join(workspaceDir, "ai-output"), { recursive: true });
       writeFileSync(join(workspaceDir, CYCLE_SUMMARY_FILE), `${JSON.stringify(summary)}\n`);
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [CYCLE_SUMMARY]: cycleSummaryRecorded });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext, [CYCLE_SUMMARY]: cycleSummaryRecorded });
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs({ terminationReason: "provider_unavailable" })) }],
         ["push", { run: vi.fn().mockRejectedValue(new Error("push failed before publishing")) }],
       ]);
       await runAutonomous({ workspaceDir, pipeline, runner, reporter: new NoopStepReporter(),
         llmExecutor: makeExecutor(), fetchImpl: fake.fetch, ghSpawn: noReviewThreads });
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT, CYCLE_SUMMARY]);
-      expect(fake.calls[1].url.href).toBe("https://orchestrator.example/runner/cycle-summary");
-      expect(JSON.parse(fake.calls[1].body)).toEqual({ summary });
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT, CYCLE_SUMMARY]);
+      const cycleCalls = fake.calls.filter((call) => `${call.method} ${call.path}` === CYCLE_SUMMARY);
+      expect(cycleCalls).toHaveLength(1);
+      expect(cycleCalls[0].url.href).toBe("https://orchestrator.example/runner/cycle-summary");
+      expect(JSON.parse(cycleCalls[0].body)).toEqual({ summary });
     });
 
     it("sends no cycleSummaries field when the run wrote none", async () => {
@@ -1682,7 +1770,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ID", "999888");
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
 
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockResolvedValue(updatedPr(42)) }],
@@ -1710,7 +1798,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
       const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext });
       const pushRun = vi.fn().mockResolvedValue(updatedPr(42));
       // The default pipeline's push skip (pipeline-loader.ts): an unapproved gap-fill pushes nothing.
       const pipeline: PipelineDefinition = {
@@ -1743,7 +1831,7 @@ describe("runAutonomous", () => {
 
       expect(result.exitCode).toBe(0);
       expect(pushRun).not.toHaveBeenCalled();
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT]);
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT]);
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("pilot result delivery skipped"));
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("attempt-1"));
       errSpy.mockRestore();
@@ -1756,7 +1844,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "");
       const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext });
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockResolvedValue(updatedPr(42)) }],
@@ -1773,7 +1861,7 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT]);
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT]);
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("pilot result delivery skipped"));
       errSpy.mockRestore();
     });
@@ -1789,7 +1877,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", githubIdsPresent ? "1" : "");
       const publishedCommit = "b".repeat(40);
 
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockResolvedValue(updatedPr(42, { commitSha: publishedCommit })) }],
@@ -1820,7 +1908,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
       const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext });
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
         ["push", { run: vi.fn().mockRejectedValue(new Error("push failed")) }],
@@ -1837,7 +1925,7 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(1);
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT]);
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT]);
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("pilot result delivery skipped"));
       errSpy.mockRestore();
     });
@@ -1849,7 +1937,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
       const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext });
       const { pipeline, runner } = makeStepsPipeline([
         ["setup", { run: vi.fn().mockRejectedValue(new Error("setup exploded before push ran")) }],
       ]);
@@ -1865,7 +1953,7 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(1);
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT]);
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT]);
       expect(errSpy).toHaveBeenCalledWith(expect.stringContaining("pilot result delivery skipped"));
       errSpy.mockRestore();
     });
@@ -1877,7 +1965,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
 
       const publishedCommit = "d".repeat(40);
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
       // verify runs after push on an approved run; post-push review never runs on a gap-fill.
       const { pipeline, runner } = makeStepsPipeline([
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
@@ -1911,7 +1999,7 @@ describe("runAutonomous", () => {
       vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
 
       const publishedCommit = "f".repeat(40);
-      const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
+      const fake = reviewFixFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
       const { pipeline, runner } = makeStepsPipeline([
         ["install", { run: vi.fn().mockResolvedValue({ installFailed: true, installMethod: "npm ci" }) }],
         ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
@@ -1930,7 +2018,7 @@ describe("runAutonomous", () => {
       });
 
       expect(result.exitCode).toBe(0);
-      expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT, RESULT]);
+      expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT, RESULT]);
       const body = resultBody(fake);
       expect(body).toMatchObject({
         outcome: "failure",
@@ -2165,7 +2253,7 @@ describe("runAutonomous", () => {
         expect(batches[batches.length - 1].body.finalSequence).toBeTypeOf("number");
       });
 
-      it("lets opts.reporter win over the activity step reporter", async () => {
+      it("sends each step to both the supplied reporter and the activity stream, and finalizes the producer", async () => {
         stubAttemptEnv();
         const posts: Post[] = [];
         const reported: string[] = [];
@@ -2174,8 +2262,12 @@ describe("runAutonomous", () => {
 
         await runAutonomous({ workspaceDir, pipeline, runner, reporter, llmExecutor: makeExecutor(), fetchImpl: recordingApi(posts).fetch, ghSpawn: noReviewThreads });
 
+        // A supplied reporter no longer displaces the attempt's evidence stream.
         expect(reported).toContain("do-work");
-        expect(stepPosts(posts)).toHaveLength(0);
+        const events = stepPosts(posts).flatMap((p) => p.body.events ?? []);
+        expect(events.map((e) => (JSON.parse(e.payload) as { action: string }).action)).toContain("do-work");
+        const batches = stepPosts(posts);
+        expect(batches.at(-1)?.body.finalSequence).toBeTypeOf("number");
       });
 
       it("keeps TokenStepReporter (/runner/progress) for a run that is not an attempt", async () => {
@@ -2260,7 +2352,7 @@ describe("runAutonomous", () => {
         vi.stubEnv("GITHUB_RUN_ID", "1");
         vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
 
-        const fake = fakeFetch({ [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
+        const fake = fakeFetch({ [ACTIVITY]: activityAccepted("attempt-1"), [PLANNING_CONTEXT]: noPlanningContext, [RESULT]: reviewFixResultStored });
         const { pipeline, runner } = makeStepsPipeline([
           ["feedback-loop", { run: vi.fn().mockResolvedValue(makeFeedbackLoopOutputs()) }],
           ["push", { run: vi.fn().mockResolvedValue(updatedPr(7)) }],
@@ -2277,7 +2369,9 @@ describe("runAutonomous", () => {
         });
 
         expect(result.exitCode).toBe(0);
-        expect(routesRequested(fake)).toEqual([PLANNING_CONTEXT, RESULT]);
+        // The supplied reporter no longer suppresses the activity stream.
+        expect(nonActivityRoutes(fake)).toEqual([PLANNING_CONTEXT, RESULT]);
+        expect(routesRequested(fake)).toContain(ACTIVITY);
       });
 
       it("never constructs activity reporting for a Legacy (non-pilot) dispatch, even with a callback URL and progress token set", async () => {
