@@ -1455,8 +1455,9 @@ describe("postDispatch — a GitHub Actions launch links only its own issue's ru
     return log.getJobById(jobId)?.runId ?? null;
   }
 
-  const now = new Date();
-  const titled = (id: number, identifier: string, createdAt = now) => ({
+  // Timestamps are generated at call time: postDispatch only considers runs created within
+  // 30 seconds of its invocation, so a collection-time fixture would expire before the test runs.
+  const titled = (id: number, identifier: string, createdAt = new Date()) => ({
     id,
     created_at: createdAt.toISOString(),
     display_title: `Claude AI Implementation — ${identifier}`,
@@ -1471,13 +1472,13 @@ describe("postDispatch — a GitHub Actions launch links only its own issue's ru
   });
 
   it("links an untitled run of an old template when no other run fits", async () => {
-    expect(await postDispatchFor([{ id: 997, created_at: now.toISOString() }])).toBe(997);
+    expect(await postDispatchFor([{ id: 997, created_at: new Date().toISOString() }])).toBe(997);
   });
 
   it("links its own run when another issue's run is first in the list", async () => {
     expect(await postDispatchFor([
       titled(999, "OTHER-1"),
-      titled(998, issue.identifier, new Date(now.getTime() - 10_000)),
+      titled(998, issue.identifier, new Date(Date.now() - 10_000)),
     ])).toBe(998);
   });
 });
