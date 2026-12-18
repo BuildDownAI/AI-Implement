@@ -838,13 +838,16 @@ describe("resolveKgExecutionMode (AII-1130, AII-1218)", () => {
     ["fly", gha, unconfigured, "github-actions", "fly-unconfigured"],
     ["local", fly, configured, "local-docker", "runner-mode"],
     ["local", gha, unconfigured, "local-docker", "runner-mode"],
-    ["shadow", gha, configured, "github-actions", "kg-setting"],
-    ["shadow", fly, configured, "fly-machines", "kg-setting"],
-    ["shadow", fly, unconfigured, "github-actions", "fly-unconfigured"],
   ] as const)("runner mode %s, setting %j, Fly %j answers %s (%s)", (mode, setting, flyCfg, expected, source) => {
     runnerMode.current = mode;
     kgSetting.current = setting;
     expect(resolveKgExecutionMode(flyCfg)).toEqual({ mode: expected, source });
+  });
+
+  it("routes a legacy stored shadow row as gha, ignoring a Fly graph setting", () => {
+    runnerMode.current = "gha";
+    kgSetting.current = fly;
+    expect(resolveKgExecutionMode(configured)).toEqual({ mode: "github-actions", source: "runner-mode" });
   });
 
   it("with nothing set, keeps today's result", () => {

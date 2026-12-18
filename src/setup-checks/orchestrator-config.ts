@@ -148,7 +148,9 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
       if (isRunnerMode(env.RUNNER_MODE)) return [{ state: "pass", detail: `RUNNER_MODE=${env.RUNNER_MODE}` }];
       return [{
         state: "warn",
-        detail: `RUNNER_MODE=${env.RUNNER_MODE} is not a runner mode, so it is ignored`,
+        detail: env.RUNNER_MODE === "shadow"
+          ? "RUNNER_MODE=shadow was removed and works as gha"
+          : `RUNNER_MODE=${env.RUNNER_MODE} is not a runner mode, so it is ignored`,
         fix: `Set RUNNER_MODE to one of ${VALID_RUNNER_MODES.join(", ")}, or unset it.`,
       }];
     },

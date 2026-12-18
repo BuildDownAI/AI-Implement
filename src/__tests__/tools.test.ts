@@ -2145,17 +2145,17 @@ describe("migrated write handlers (AII-713)", () => {
       expect(setRunnerModeAction).not.toHaveBeenCalled();
     });
 
-    it("calls setRunnerModeAction through ctx.run with the parsed mode and returns its result verbatim, whatever the status", async () => {
-      (setRunnerModeAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } });
+    it.each(["bogus", "shadow"])("calls setRunnerModeAction through ctx.run with the parsed mode %s and returns its result verbatim, whatever the status", async (mode) => {
+      (setRunnerModeAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 400, body: { error: "mode must be one of: default, gha, fly, local" } });
       const runCalls: RunCall[] = [];
-      const result = await setRunnerModeTool(fakeContext("set_runner_mode", runCalls), { caller: admin, args: { mode: "bogus" } });
-      expect(setRunnerModeAction).toHaveBeenCalledWith(expect.any(Object), { mode: "bogus" });
+      const result = await setRunnerModeTool(fakeContext("set_runner_mode", runCalls), { caller: admin, args: { mode } });
+      expect(setRunnerModeAction).toHaveBeenCalledWith(expect.any(Object), { mode });
       expect(result.isError).toBeUndefined();
-      expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "mode must be one of: default, gha, fly, local" } });
       expect(runCalls).toEqual([{
         name: "set-runner-mode",
         options: { maxRetryAttempts: 1 },
-        result: { status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } },
+        result: { status: 400, body: { error: "mode must be one of: default, gha, fly, local" } },
       }]);
     });
   });

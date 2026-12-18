@@ -163,16 +163,6 @@ describe("shouldReleaseAdmissionOnDispatchError", () => {
 });
 
 describe("resolveExecutionPath", () => {
-  describe("shadow mode", () => {
-    it("returns both for shadow + github-actions mapping", () => {
-      expect(resolveExecutionPath("shadow", "github-actions")).toBe("both");
-    });
-
-    it("returns both for shadow + fly-machines mapping", () => {
-      expect(resolveExecutionPath("shadow", "fly-machines")).toBe("both");
-    });
-  });
-
   describe("gha override", () => {
     it("returns github-actions for gha + github-actions mapping", () => {
       expect(resolveExecutionPath("gha", "github-actions")).toBe("github-actions");
@@ -215,14 +205,10 @@ describe("resolveExecutionPath", () => {
 });
 
 describe("resolveExecutionBackend", () => {
-  describe("shadow mode — collapses to GHA-only (no double-posting Linear comments)", () => {
-    it("returns github-actions for shadow + github-actions mapping", () => {
-      expect(resolveExecutionBackend("shadow", "github-actions")).toBe("github-actions");
-    });
-
-    it("returns github-actions for shadow + fly-machines mapping", () => {
-      expect(resolveExecutionBackend("shadow", "fly-machines")).toBe("github-actions");
-    });
+  it.each(["default", "gha", "fly", "local"] as const)("equals resolveExecutionPath under %s", (mode) => {
+    for (const mapping of ["github-actions", "fly-machines"] as const) {
+      expect(resolveExecutionBackend(mode, mapping)).toBe(resolveExecutionPath(mode, mapping));
+    }
   });
 
   describe("gha override", () => {
@@ -1267,7 +1253,6 @@ describe("preparePlanningDispatch — feature-branch chain resolution (AII-898)"
   // The context's backend is the one dispatchPlanning submits, so a forced runner mode reaches planning only through it.
   it.each([
     ["local", "github-actions", "local-docker"],
-    ["shadow", "fly-machines", "github-actions"],
   ] as const)("under runner mode %s, sends a %s project's planning to %s", async (runnerMode, executionMode, backend) => {
     (await import("../runner-mode.js")).setRunnerMode(runnerMode);
     const flatIssue = makeIssue({ identifier: "AII-935", scopeKey: "AII", nativeStatus: "Ready" });
@@ -1611,11 +1596,11 @@ describe("dispatchPlanning — PlanningRun for every project", () => {
     expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
   });
 
-  it.each(["github-actions", "fly-machines"] as const)("shadow resolves %s to GitHub Actions", async (executionMode) => {
+  it.each(["github-actions", "fly-machines"] as const)("gha resolves %s to GitHub Actions", async (executionMode) => {
     const mapping = { ...legacyMapping, executionMode };
-    const backend = resolveExecutionBackend("shadow", executionMode);
+    const backend = resolveExecutionBackend("gha", executionMode);
     expect(backend).toBe("github-actions");
-    await indexModule.dispatchPlanning(config, provider, issue, mapping, { ...ctxFor(backend), runnerMode: "shadow" });
+    await indexModule.dispatchPlanning(config, provider, issue, mapping, { ...ctxFor(backend), runnerMode: "gha" });
     expect(planningIngress.submit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ backend: "github-actions" }));
     expect(activeRows()).toEqual([]);
   });
@@ -1655,7 +1640,6 @@ describe("poll implementation submission — ImplementationRun for every project
     expect(implementationIngress.submit.mock.calls[0]![1].launchContext.hasIssueModels).toBe("true");
   });
 
-  // Shadow reaches here already resolved to GitHub Actions (resolveExecutionBackend, above), since the field takes only a backend.
   it.each(["github-actions", "fly-machines", "local-docker"] as const)("submits %s with a schema-valid credential-free input", async (backend) => {
     const { implementationRunInputSchema } = await import("../restate/implementation-run-workflow.js");
     const { normalizeGithubActionsJobTimeoutMinutes } = await import("../github-actions-watchdog.js");
@@ -1717,13 +1701,13 @@ describe("poll implementation submission — ImplementationRun for every project
     });
   });
 
-  // Shadow mode runs every run kind on GitHub Actions alone, so the poll resolves the backend from the runner mode, not the project's own mode.
-  it("submits a Fly project's implementation through ImplementationRun on GitHub Actions under shadow mode", async () => {
+  // The poll resolves the backend from the runner mode, not the project's own mode.
+  it("submits a Fly project's implementation through ImplementationRun on GitHub Actions under gha mode", async () => {
     fakeFetch(POLL_CYCLE_ROUTES).install();
     const store = await import("../config.js");
     const auth = await import("../github-app-auth.js");
     const docker = await import("../local-docker.js");
-    (await import("../runner-mode.js")).setRunnerMode("shadow");
+    (await import("../runner-mode.js")).setRunnerMode("gha");
     vi.mocked(docker.sweepExitedLocalContainers).mockResolvedValue([]);
     store.upsertMapping("AII", jiraMapping("AII", { executionMode: "fly-machines", defaultBranch: "release/poll", maxJobMinutes: 42 }));
     const provider = jiraProvider();
@@ -1735,7 +1719,7 @@ describe("poll implementation submission — ImplementationRun for every project
     await indexModule.poll(config, makeRegistry({ provider, mappings: store.getMappings() }));
 
     expect(implementationIngress.submit).toHaveBeenCalledTimes(1);
-    expect(implementationIngress.submit.mock.calls[0][1]).toMatchObject({ backend: "github-actions", launchContext: { runnerMode: "shadow" } });
+    expect(implementationIngress.submit.mock.calls[0][1]).toMatchObject({ backend: "github-actions", launchContext: { runnerMode: "gha" } });
   });
 
   it("skips a project the forced runner mode cannot run, naming the check and asking for it to run again for the project", async () => {
@@ -2054,10 +2038,10 @@ describe("poll implementation submission — ImplementationRun for every project
     store.setOrchestratorDefaults({ version: 1, mode: "configured", stages: { planning: stage, implementation: stage, review: stage } });
     store.setProjectConfigured("AII", true);
     await indexModule.submitImplementationRun(config, issue, jiraMapping("AII"), {
-      ...ctx, runnerMode: "shadow", baseBranch: "release", baseBranchFieldValue: "release",
+      ...ctx, runnerMode: "gha", baseBranch: "release", baseBranchFieldValue: "release",
     });
     expect(implementationIngress.submit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
-      launchContext: { baseBranch: "release", baseBranchFieldValue: "release", runnerMode: "shadow", groupingParent: "false" },
+      launchContext: { baseBranch: "release", baseBranchFieldValue: "release", runnerMode: "gha", groupingParent: "false" },
     }));
     expect(prepare).not.toHaveBeenCalled();
   });
