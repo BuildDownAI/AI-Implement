@@ -133,6 +133,19 @@ function captureLogs(): unknown[][] {
   return logs;
 }
 
+/** The host's first non-internal IPv4 address, or undefined when it has none. On CI its absence
+ *  fails the test: the loopback-only proof needs an outside address, and skipping the probe
+ *  there would let a wildcard bind pass. */
+function outsideIPv4Address(): string | undefined {
+  const address = Object.values(os.networkInterfaces())
+    .flatMap((entries) => entries ?? [])
+    .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+  if (!address && process.env.CI) {
+    throw new Error("CI host has no non-internal IPv4 address, so the loopback-only probe cannot run");
+  }
+  return address;
+}
+
 describe("startOpenRouterMeter", () => {
   const meters: OpenRouterMeter[] = [];
   const servers: http.Server[] = [];
@@ -547,15 +560,14 @@ describe("startOpenRouterMeter", () => {
     // Prove loopback-only by behavior: a connection to another address of this host is refused.
     // A bind probe would test the platform's bind rules instead (macOS allows a wildcard bind
     // beside a loopback listener), so it would not prove anything about the meter.
-    const outsideAddress = Object.values(os.networkInterfaces())
-      .flatMap((entries) => entries ?? [])
-      .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+    const outsideAddress = outsideIPv4Address();
     if (outsideAddress) {
       await new Promise<void>((resolve, reject) => {
         const socket = net.createConnection({ host: outsideAddress, port: Number(port) });
-        socket.once("error", () => {
+        socket.once("error", (error: NodeJS.ErrnoException) => {
           socket.destroy();
-          resolve();
+          if (error.code === "ECONNREFUSED") resolve();
+          else reject(new Error(`expected ECONNREFUSED from ${outsideAddress}:${port}, got ${error.code ?? error.message}`));
         });
         socket.once("connect", () => {
           socket.destroy();
@@ -563,9 +575,10 @@ describe("startOpenRouterMeter", () => {
         });
       });
     }
-    // Some CI containers have no non-internal IPv4 address; only that outside-address probe is
-    // skipped there. The loopback hostname check, the loopback request and the close/rebind
-    // checks below still run.
+    // Off CI, a host with no non-internal IPv4 address skips only the outside-address probe; the
+    // loopback hostname check, the loopback request and the close/rebind checks below still run.
+    // On CI the missing address is a failure (outsideIPv4Address throws), since a skipped probe
+    // cannot prove the meter refused a connection it never tried.
 
     await meter.close();
     const probe = http.createServer();
@@ -574,6 +587,18 @@ describe("startOpenRouterMeter", () => {
       probe.listen(Number(port), "127.0.0.1", () => resolve());
     });
     await closeServer(probe);
+  });
+
+  it("fails rather than skips the loopback-only probe on a CI host with no outside IPv4 address", () => {
+    vi.spyOn(os, "networkInterfaces").mockReturnValue({
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+    });
+    vi.stubEnv("CI", "true");
+    try {
+      expect(() => outsideIPv4Address()).toThrow("CI host has no non-internal IPv4 address");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("parses SSE across arbitrary chunk splits, CRLF, multiline data and a last-terminal-wins cost", async () => {

@@ -597,6 +597,14 @@ describe("Restate managed Codex review-fix on GHA: production composition", () =
         expect(launch.backend).toBe(backend);
         profiles.setProjectConfigured("AII", false);
         profiles.setOrchestratorDefaults({ version: 1, mode: "configured", stages: { planning: stage("cdx"), implementation: stage("cdx"), review: stage("cdx") } });
+        // The fake launcher records its container before the launch step returns, so wait for the
+        // journaled result itself: an output written after this read would be missed, and the
+        // secret check below would pass without ever seeing it.
+        await eventually(async () => {
+          const rows = await queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}'`);
+          try { journaledRunResult(await journalEntries(env.adminAPIBaseUrl(), rows[0].id as string), "launch-once"); return true; }
+          catch { return false; }
+        }, Boolean, { timeoutMs: 20_000, label: "launch-once journaled before restart" });
         // Read the journals before the restart: the admin query can answer HTTP 500 while the server is coming back up.
         const text = await journalsOf(attemptId, pr);
         await env.startedRestateServer.restart();
