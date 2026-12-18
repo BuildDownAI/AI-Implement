@@ -24,6 +24,9 @@ export const BASE_ENV_ALLOWLIST: EnvAllowlist = {
       "It also turns the real `git config --global` writes some tests reach into harmless failures, instead of replacing the developer's credential helper. " +
       "The test run's file turns off maintenance.auto for every repository (rule 7 in docs/unit-tests.md).",
     PATH: "Tests spawn git, bash and other binaries by name, and cannot start them without it.",
+    CI:
+      "openrouter-meter.test.ts's loopback-only probe must fail on a CI host with no non-internal IPv4 address, not skip the proof. " +
+      "Deleted, the test cannot tell CI from a developer's machine and would silently skip there.",
     DEDUP_DB_PATH:
       "Both vitest configs set it to :memory: through test.env. " +
       "Without it, dedup.ts opens /data/dedup.sqlite or /tmp/ai-implement.sqlite, a real database every test file shares.",
