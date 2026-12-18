@@ -56,6 +56,7 @@ import {
   clearDispatchDedupTool,
   listDispatchReservationsTool,
   releaseDispatchReservationTool,
+  unparkIssueTool,
   listParkedIssuesTool,
   type ToolResponse,
 } from "../restate/tools.js";
@@ -144,10 +145,11 @@ const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   clear_dispatch_dedup: clearDispatchDedupTool,
   list_dispatch_reservations: listDispatchReservationsTool,
   release_dispatch_reservation: releaseDispatchReservationTool,
+  unpark_issue: unparkIssueTool,
   list_parked_issues: listParkedIssuesTool,
 };
 
-/** The seven writes plus two privileged review-fix reads declare role: "admin"; every other discoverable tool is "user". */
+/** The admin writes plus three privileged reads declare role: "admin"; every other discoverable tool is "user". */
 const WRITE_TOOL_NAMES = new Set([
   "trigger_kg_refresh",
   "set_runner_mode",
@@ -164,6 +166,8 @@ const WRITE_TOOL_NAMES = new Set([
   "set_kg_base_settings",
   "release_dispatch_reservation",
 ]);
+/** AII-2511: the sole user-role write; it is still a write for discovery and idempotency. */
+const USER_WRITE_TOOL_NAMES = new Set(["unpark_issue"]);
 const ADMIN_READ_TOOL_NAMES = new Set(["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup"]);
 
 const DISCOVERED_TOOLS = Object.keys(TOOL_HANDLERS).map((name) => ({
@@ -171,7 +175,7 @@ const DISCOVERED_TOOLS = Object.keys(TOOL_HANDLERS).map((name) => ({
   description: name === "get_tenant_health" ? GET_TENANT_HEALTH_DESCRIPTION : name,
   inputSchema: { type: "object", properties: {} },
   role: (WRITE_TOOL_NAMES.has(name) || ADMIN_READ_TOOL_NAMES.has(name) ? "admin" : "user") as "admin" | "user",
-  operation: (WRITE_TOOL_NAMES.has(name) ? "write" : "read") as "read" | "write",
+  operation: (WRITE_TOOL_NAMES.has(name) || USER_WRITE_TOOL_NAMES.has(name) ? "write" : "read") as "read" | "write",
 }));
 
 // AII-717: every write handler now runs its side effect through ctx.run — this fake just
@@ -1676,6 +1680,22 @@ describe("handleMcpRequest", () => {
       ]) {
         expect(names).not.toContain(writeTool);
       }
+    });
+
+    it("tools/list as user lists unpark_issue and no other write tool", async () => {
+      mockRole("user");
+      const result = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}',
+      );
+      const names = JSON.parse(result.body).result.tools.map((t: { name: string }) => t.name);
+      const writeNames = DISCOVERED_TOOLS.filter((t) => t.operation === "write").map((t) => t.name);
+      expect(writeNames).toContain("unpark_issue");
+      expect(names.filter((name: string) => writeNames.includes(name))).toEqual(["unpark_issue"]);
     });
 
     it("lists get_session_identity and every existing read tool for both roles", async () => {

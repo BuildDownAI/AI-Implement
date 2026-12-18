@@ -393,6 +393,82 @@ describe("tool()", () => {
       expect(logSpy).not.toHaveBeenCalled();
     });
   });
+
+  // ---- AII-2511: a machine caller is admitted to a write only by a declared grant it
+  // holds, never by its `user` role alone. The first user-role write is unpark_issue.
+  describe("machine callers on writes (AII-2511)", () => {
+    function userWrite(opts: { grant?: "deploy" } = {}) {
+      const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+      const handler = tool(
+        { description: "d", input: z.object({}), role: "user", operation: "write", ...(opts.grant ? { grant: opts.grant } : {}) },
+        handlerBody,
+      );
+      return { handler, handlerBody };
+    }
+
+    it.each([
+      ["human user", HUMAN_USER],
+      ["human admin", { kind: "human", email: "admin@example.com", role: "admin", grants: [] } as Caller],
+      ["system", SYSTEM_ADMIN],
+    ])("admits a %s to a user-role write", async (_label, caller) => {
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller, args: {} });
+      expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+      expect(handlerBody).toHaveBeenCalledOnce();
+    });
+
+    it("refuses a grantless service caller admitted only by role: user, without running the handler", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller: serviceCaller(), args: {} });
+      expect(result).toEqual({
+        isError: true,
+        content: [{ type: "text", text: "forbidden: my_user_write is not available to a machine caller" }],
+      });
+      expect(handlerBody).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=my_user_write actor=control-plane role=user result=forbidden kind=service",
+      );
+      logSpy.mockRestore();
+    });
+
+    it("refuses a service caller holding an unrelated grant", async () => {
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller: serviceCaller({ grants: ["deploy"] }), args: {} });
+      expect(result.content[0].text).toBe("forbidden: my_user_write is not available to a machine caller");
+      expect(handlerBody).not.toHaveBeenCalled();
+    });
+
+    it("admits a service caller holding the grant the write declares", async () => {
+      const { handler, handlerBody } = userWrite({ grant: "deploy" });
+      const result = await handler(fakeContext("my_user_write"), { caller: serviceCaller({ grants: ["deploy"] }), args: {} });
+      expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+      expect(handlerBody).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the admin-role refusal for a service caller on an admin write", async () => {
+      const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+      const handler = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
+      const result = await handler(fakeContext("my_admin_write"), { caller: serviceCaller(), args: {} });
+      expect(result.content[0].text).toBe("forbidden: my_admin_write requires the admin role");
+      expect(handlerBody).not.toHaveBeenCalled();
+    });
+
+    it("keeps the user-role refusal for a caller whose role is null", async () => {
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller: NO_ROLE, args: {} });
+      expect(result.content[0].text).toBe("forbidden: my_user_write requires the user role");
+      expect(handlerBody).not.toHaveBeenCalled();
+    });
+
+    it("keeps a user read open to a grantless service caller", async () => {
+      const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+      const handler = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
+      const result = await handler(fakeContext("my_user_read"), { caller: serviceCaller(), args: {} });
+      expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+      expect(handlerBody).toHaveBeenCalledOnce();
+    });
+  });
 });
 
 describe("review-fix read tools", () => {
@@ -3390,7 +3466,8 @@ describe("model administration acceptance through shared actions", () => {
     const docs = readFileSync("docs/mcp-server.md", "utf8");
     for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
       expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service[name]).toBe(handler);
-      expect(docs).toContain(`| \`${name}\` | admin |`);
+      // unpark_issue is the sole user-role write (AII-2511); every other write is admin.
+      expect(docs).toContain(`| \`${name}\` | ${name === "unpark_issue" ? "user" : "admin"} |`);
     }
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
@@ -3634,12 +3711,12 @@ describe("unpark_issue (AII-2018)", () => {
     breaker.markTripNotified(issueId, phase);
   }
 
-  it("clears all phases, counters and notices in one journaled step and audits the resolved identity", async () => {
+  it("clears all phases, counters and notices for a human user and audits exactly one success line", async () => {
     park();
     park("tracker-id", "planning");
     const audit = vi.spyOn(console, "log").mockImplementation(() => {});
     const calls: RunCall[] = [];
-    const result = await call({ identifier: "con-146" }, SYSTEM_ADMIN, calls);
+    const result = await call({ identifier: "con-146" }, HUMAN_USER, calls);
     expect(result.isError).toBeUndefined();
     expect(parse(result)).toEqual({ identifier: "con-146", issueId: "tracker-id", unparked: true });
     expect(calls).toHaveLength(1);
@@ -3649,7 +3726,10 @@ describe("unpark_issue (AII-2018)", () => {
     for (const row of rows()) expect(row).toMatchObject({
       parked_at: null, consecutive_failures: 0, trip_notified_at: null, pr_budget_notified_at: null,
     });
-    expect(audit.mock.calls.some(c => String(c[0]).includes("identifier=con-146 issue=tracker-id phase=all"))).toBe(true);
+    expect(audit.mock.calls.map(c => String(c[0])).filter(line => line.startsWith("[mcp] write tool=unpark_issue")))
+      .toEqual([
+        "[mcp] write tool=unpark_issue actor=user@example.com role=user result=ok kind=human identifier=con-146 issue=tracker-id phase=all",
+      ]);
   });
 
   it("clears only the specified phase", async () => {
@@ -3719,13 +3799,23 @@ describe("unpark_issue (AII-2018)", () => {
     expect(rows()).toEqual(before);
   });
 
-  it("refuses callers without the admin role before running the mutation", async () => {
+  it("refuses a machine caller without a declared grant before running the mutation", async () => {
     park();
     const before = rows();
     const calls: RunCall[] = [];
-    const result = await call({ identifier: "CON-146" }, HUMAN_USER, calls);
+    const result = await call({ identifier: "CON-146" }, serviceCaller(), calls);
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toBe("forbidden: unpark_issue requires the admin role");
+    expect(result.content[0].text).toBe("forbidden: unpark_issue is not available to a machine caller");
+    expect(calls).toEqual([]);
+    expect(rows()).toEqual(before);
+  });
+
+  it("refuses a service caller holding an unrelated grant without running the mutation", async () => {
+    park();
+    const before = rows();
+    const calls: RunCall[] = [];
+    const result = await call({ identifier: "CON-146" }, serviceCaller({ grants: ["deploy"] }), calls);
+    expect(result.content[0].text).toBe("forbidden: unpark_issue is not available to a machine caller");
     expect(calls).toEqual([]);
     expect(rows()).toEqual(before);
   });
@@ -3970,6 +4060,45 @@ describe("grant-only discovery", () => {
     expect(tools.filter(t => toolAllowsCaller(t, SYSTEM_ADMIN))).toEqual([]);
     expect(tools.filter(t => toolAllowsCaller(t, HUMAN_USER))).toEqual([]);
     expect(toolAllowsCaller({ ...tools[0], grant: undefined }, SYSTEM_ADMIN)).toBe(false);
+  });
+});
+
+describe("toolAllowsCaller — machine callers on writes (AII-2511)", () => {
+  const userWrite = (grant?: "deploy") => ({
+    name: "user_write",
+    description: "",
+    inputSchema: {},
+    role: "user" as const,
+    operation: "write" as const,
+    ...(grant ? { grant } : {}),
+  });
+
+  it("hides a role-user write from a grantless service caller and from an unrelated grant", () => {
+    const tool = userWrite();
+    expect(toolAllowsCaller(tool, serviceCaller())).toBe(false);
+    expect(toolAllowsCaller(tool, serviceCaller({ grants: ["deploy", "projects"] }))).toBe(false);
+  });
+
+  it("shows a role-user write to a service caller holding the declared grant", () => {
+    expect(toolAllowsCaller(userWrite("deploy"), serviceCaller({ grants: ["deploy"] }))).toBe(true);
+    expect(toolAllowsCaller(userWrite("deploy"), serviceCaller({ grants: ["projects"] }))).toBe(false);
+  });
+
+  it("shows a role-user write to human user, human admin and system callers", () => {
+    const tool = userWrite();
+    expect(toolAllowsCaller(tool, HUMAN_USER)).toBe(true);
+    expect(toolAllowsCaller(tool, { kind: "human", email: "admin@example.com", role: "admin", grants: [] })).toBe(true);
+    expect(toolAllowsCaller(tool, SYSTEM_ADMIN)).toBe(true);
+  });
+
+  it("keeps a user read visible to a grantless service caller", () => {
+    expect(toolAllowsCaller({ ...userWrite(), name: "user_read", operation: "read" }, serviceCaller())).toBe(true);
+  });
+
+  it("keeps an admin write hidden from a service caller and visible to an admin", () => {
+    const adminWrite = { ...userWrite(), role: "admin" as const };
+    expect(toolAllowsCaller(adminWrite, serviceCaller())).toBe(false);
+    expect(toolAllowsCaller(adminWrite, { kind: "human", email: "admin@example.com", role: "admin", grants: [] })).toBe(true);
   });
 });
 
