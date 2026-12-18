@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "backend": {
+      "type": "string",
+      "enum": [
+        "fly-machines",
+        "github-actions",
+        "local-docker"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "entry": {
+      "anyOf": [
+        {
+          "anyOf": [
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        {
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "required": [
+    "backend",
+    "model",
+    "entry"
+  ],
+  "additionalProperties": false
+}

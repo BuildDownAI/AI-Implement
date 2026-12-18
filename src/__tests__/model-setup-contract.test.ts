@@ -1,0 +1,425 @@
+// The recorded exchanges of the six model setup tools (AII-2520): each
+// docs/contracts/<tool>/<scenario>.json holds one `{ request, status, response }` made through
+// the real route as the control-plane `service` caller — the request body, the HTTP status, and
+// the exact response body the route returns (the MCP envelope included). The control plane
+// copies these files, so a change to an answer must change them on purpose:
+// regenerate with UPDATE_CONTRACT_FIXTURES=1 npx vitest run src/__tests__/model-setup-contract.test.ts
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import {
+  GetAbTestShareArgsSchema,
+  GetModelSettingsArgsSchema,
+  GetProjectStageSettingsArgsSchema,
+  SetAbTestShareArgsSchema,
+  SetModelSettingsArgsSchema,
+  SetProjectStageArgsSchema,
+} from "../restate/tools.js";
+import {
+  AbTestShareAnswerSchema,
+  GetModelSettingsAnswerSchema,
+  GetProjectStageSettingsAnswerSchema,
+  ModelSetupRefusalSchema,
+  SetModelSettingsAnswerSchema,
+  SetProjectStageAnswerSchema,
+} from "../model-setup-answers.js";
+import { makeMapping } from "./helpers/builders.js";
+import { testDb } from "./helpers/test-db.js";
+import { checkExchange, recordExchange, type Exchange } from "./contract-recorder.js";
+
+const T = 1_800_000_000_000;
+// `appendConfig` mints a UUID and stamps `Date.now()`; the recorded file must not change per run.
+const { CONFIG_REVISION_ID } = vi.hoisted(() => ({
+  CONFIG_REVISION_ID: "11111111-1111-4111-8111-111111111111",
+}));
+vi.mock("node:crypto", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:crypto")>();
+  return { ...actual, randomUUID: () => CONFIG_REVISION_ID };
+});
+
+/**
+ * Literal maps, never `DEFAULT_MODEL_SETTINGS`: a later change of the default must not change
+ * a recording. `set_model_settings` keeps every model it does not touch.
+ */
+const MERGE_FIXTURE_MAP = {
+  "test/merge-model": { contextTokens: 1000000, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },
+  "test/current-model": { contextTokens: 1000000, body: { provider: { only: ["cohere/fp8"], allow_fallbacks: true } } },
+};
+
+/** The ordinary model write uses another id, so its request body never matches a `provider-merge-*` one. */
+const ORDINARY_MODEL = "test/set-model";
+
+const ARG_SCHEMAS = {
+  get_model_settings: GetModelSettingsArgsSchema,
+  set_model_settings: SetModelSettingsArgsSchema,
+  get_ab_test_share: GetAbTestShareArgsSchema,
+  set_ab_test_share: SetAbTestShareArgsSchema,
+  get_project_stage_settings: GetProjectStageSettingsArgsSchema,
+  set_project_stage: SetProjectStageArgsSchema,
+} as const;
+
+let config: typeof import("../config.js");
+let store: typeof import("../agent-config-store.js");
+
+beforeEach(async () => {
+  const loaded = await testDb({
+    modules: {
+      config: () => import("../config.js"),
+      store: () => import("../agent-config-store.js"),
+    },
+  });
+  config = loaded.modules.config;
+  store = loaded.modules.store;
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+/** The fake `ModelSettings` object: reads the literal map and replaces one entry per save. */
+function modelSettingsClient() {
+  let map = structuredClone(MERGE_FIXTURE_MAP) as Record<string, unknown>;
+  return {
+    get: async () => structuredClone(map),
+    set: async ({ model, entry }: { model: string; entry: unknown }) => {
+      map = structuredClone(map);
+      if (entry === null) delete map[model];
+      else map[model] = entry;
+      return structuredClone(map);
+    },
+  };
+}
+
+/** The fake `ModelAbTest` object: the default share until a save names another. */
+function modelAbTestClient() {
+  let every = 2;
+  return {
+    getEvery: async () => every,
+    setEvery: async (value: number) => (every = value),
+  };
+}
+
+function objectClient(definition: unknown): unknown {
+  const name = (definition as { name?: string }).name;
+  if (name === "ModelSettings") return modelSettingsClient();
+  if (name === "ModelAbTest") return modelAbTestClient();
+  throw new Error(`unexpected Restate object ${String(name)}`);
+}
+
+function expectAnswer(recorded: Exchange, schema: z.ZodType): Record<string, unknown> {
+  const value = recorded.response.body.structuredContent;
+  expect(value, "the answer carries structuredContent").toBeDefined();
+  const parsed = schema.safeParse(value);
+  expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
+  return value!;
+}
+
+function expectRefusal(recorded: Exchange, status: number, error: string, code?: string): void {
+  expect(recorded.response.body.isError).toBe(true);
+  expect(expectAnswer(recorded, ModelSetupRefusalSchema)).toEqual({
+    refused: { status, error, ...(code === undefined ? {} : { code }) },
+  });
+}
+
+describe("published argument schemas", () => {
+  for (const [tool, schema] of Object.entries(ARG_SCHEMAS)) {
+    it(`records ${tool}'s strict argument schema`, () => {
+      const dir = new URL(`../../docs/contracts/${tool}/`, import.meta.url);
+      const file = new URL("args.schema.json", dir);
+      const text = `${JSON.stringify(z.toJSONSchema(schema), null, 2)}\n`;
+      if (process.env.UPDATE_CONTRACT_FIXTURES === "1") {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(file, text);
+      }
+      expect(readFileSync(file, "utf8")).toBe(text);
+    });
+  }
+});
+
+describe("get_model_settings", () => {
+  it.each(["fly-machines", "github-actions", "local-docker"] as const)("records the map read on %s", async (backend) => {
+    const recorded = await recordExchange("get_model_settings", { args: { backend } }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, GetModelSettingsAnswerSchema)).toEqual({ backend, settings: MERGE_FIXTURE_MAP });
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(MERGE_FIXTURE_MAP, null, 2));
+    checkExchange("get_model_settings", `ok-${backend}`, recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await recordExchange("get_model_settings", { args: { backend: "not-a-backend" } }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("get_model_settings", "invalid-args", recorded);
+  });
+});
+
+describe("set_model_settings", () => {
+  it("records one save and its per-key results", async () => {
+    const recorded = await recordExchange("set_model_settings", {
+      args: { backend: "fly-machines", model: ORDINARY_MODEL, entry: { contextTokens: 1000000 } },
+    }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, SetModelSettingsAnswerSchema)).toEqual({
+      backend: "fly-machines",
+      settings: { ...MERGE_FIXTURE_MAP, [ORDINARY_MODEL]: { contextTokens: 1000000 } },
+      results: { contextTokens: { status: "applied" } },
+    });
+    checkExchange("set_model_settings", "ok", recorded);
+  });
+
+  for (const backend of ["fly-machines", "github-actions", "local-docker"] as const) {
+    it(`records the provider merge on ${backend}`, async () => {
+      const entry = {
+        contextTokens: 1000000,
+        env: { CLAUDE_CODE_EFFORT_LEVEL: "low" },
+        body: { provider: { only: ["cohere/fp8"], allow_fallbacks: true } },
+      };
+      const recorded = await recordExchange("set_model_settings", {
+        args: { backend, model: "test/merge-model", entry },
+      }, { scope: "orchestrator:projects", objectClient });
+      expect(recorded.response.body.isError).toBeFalsy();
+      const answer = expectAnswer(recorded, SetModelSettingsAnswerSchema);
+      expect(answer).toMatchObject({
+        backend,
+        settings: {
+          "test/merge-model": entry,
+          // The save replaces one entry and keeps the others.
+          "test/current-model": MERGE_FIXTURE_MAP["test/current-model"],
+        },
+      });
+      checkExchange("set_model_settings", `provider-merge-${backend}`, recorded);
+    });
+  }
+
+  it("records an embedded 400 without isError", async () => {
+    const recorded = await recordExchange("set_model_settings", {
+      args: { backend: "fly-machines", model: "test/invalid", entry: "{" },
+    }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({
+      status: 400,
+      body: { error: "entry JSON text must be valid JSON representing an object or null." },
+    }, null, 2));
+    expect(expectAnswer(recorded, ModelSetupRefusalSchema)).toEqual({
+      refused: { status: 400, error: "entry JSON text must be valid JSON representing an object or null." },
+    });
+    checkExchange("set_model_settings", "invalid-entry", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await recordExchange("set_model_settings", {
+      args: { backend: "fly-machines", model: "", entry: null },
+    }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("set_model_settings", "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    const recorded = await recordExchange("set_model_settings", {
+      args: { backend: "fly-machines", model: ORDINARY_MODEL, entry: { contextTokens: 1000000 } },
+    }, { scope: "orchestrator:read", objectClient });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: set_model_settings requires the admin role" }],
+    });
+    checkExchange("set_model_settings", "read-scope-refused", recorded);
+  });
+});
+
+describe("get_ab_test_share", () => {
+  it("records the share read", async () => {
+    const teamKey = "ABREAD";
+    config.upsertMapping(teamKey, makeMapping());
+    const recorded = await recordExchange("get_ab_test_share", { args: { teamKey } }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, AbTestShareAnswerSchema)).toEqual({ teamKey, every: 2 });
+    checkExchange("get_ab_test_share", "ok", recorded);
+  });
+
+  it("records an unknown project", async () => {
+    const recorded = await recordExchange("get_ab_test_share", { args: { teamKey: "UNKNOWN-AB" } }, { scope: "orchestrator:projects", objectClient });
+    expectRefusal(recorded, 404, "mapping-not-found");
+    expect(recorded.response.body.content[0].text).toBe("mapping-not-found");
+    checkExchange("get_ab_test_share", "mapping-not-found", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await recordExchange("get_ab_test_share", { args: { teamKey: "ABREAD", extra: true } }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("get_ab_test_share", "invalid-args", recorded);
+  });
+});
+
+describe("set_ab_test_share", () => {
+  it("records the share save", async () => {
+    const teamKey = "ABWRITE";
+    config.upsertMapping(teamKey, makeMapping());
+    const recorded = await recordExchange("set_ab_test_share", { args: { teamKey, every: 4 } }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, AbTestShareAnswerSchema)).toEqual({ teamKey, every: 4 });
+    checkExchange("set_ab_test_share", "ok", recorded);
+  });
+
+  it("records an unknown project", async () => {
+    const recorded = await recordExchange("set_ab_test_share", { args: { teamKey: "UNKNOWN-AB", every: 3 } }, { scope: "orchestrator:projects", objectClient });
+    expectRefusal(recorded, 404, "mapping-not-found");
+    expect(recorded.response.body.content[0].text).toBe("mapping-not-found");
+    checkExchange("set_ab_test_share", "mapping-not-found", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await recordExchange("set_ab_test_share", { args: { teamKey: "ABWRITE", every: 1 } }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("set_ab_test_share", "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    const recorded = await recordExchange("set_ab_test_share", { args: { teamKey: "ABWRITE", every: 4 } }, {
+      scope: "orchestrator:read", objectClient,
+    });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: set_ab_test_share requires the admin role" }],
+    });
+    checkExchange("set_ab_test_share", "read-scope-refused", recorded);
+  });
+});
+
+describe("get_project_stage_settings", () => {
+  it("records the stored stage settings and safe accounts", async () => {
+    const teamKey = "STAGEREAD";
+    config.upsertMapping(teamKey, makeMapping());
+    store.saveAccountProfileRevision({
+      profileId: "stage-primary", revision: 1, identity: "PRIVATE PRIMARY", agent: "claude",
+      provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    store.saveAccountProfileRevision({
+      profileId: "stage-read", revision: 1, identity: "PRIVATE IDENTITY", agent: "claude",
+      provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    store.setProjectStageConfig(teamKey, {
+      version: 1,
+      mode: "legacy",
+      stages: { implementation: { model: "claude-sonnet-4-6", abTest: true } },
+    }, "seed");
+    const recorded = await recordExchange("get_project_stage_settings", { args: { teamKey } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, GetProjectStageSettingsAnswerSchema)).toEqual({
+      teamKey,
+      agentMode: "legacy",
+      revision: 1,
+      stages: { implementation: { model: "claude-sonnet-4-6", abTest: true } },
+      accounts: [
+        { profileId: "stage-primary", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", status: "active" },
+        { profileId: "stage-read", agent: "claude", provider: "anthropic", authMode: "anthropic-api-key", status: "active" },
+      ],
+    });
+    checkExchange("get_project_stage_settings", "ok", recorded);
+  });
+
+  it("records an unknown project", async () => {
+    const recorded = await recordExchange("get_project_stage_settings", { args: { teamKey: "UNKNOWN-STAGE" } }, { scope: "orchestrator:projects" });
+    expectRefusal(recorded, 404, "mapping-not-found");
+    expect(recorded.response.body.content[0].text).toBe("mapping-not-found");
+    checkExchange("get_project_stage_settings", "mapping-not-found", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await recordExchange("get_project_stage_settings", { args: { teamKey: "STAGEREAD", extra: true } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("get_project_stage_settings", "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    const recorded = await recordExchange("get_project_stage_settings", { args: { teamKey: "STAGEREAD" } }, {
+      scope: "orchestrator:read",
+    });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: get_project_stage_settings requires the admin role" }],
+    });
+    checkExchange("get_project_stage_settings", "read-scope-refused", recorded);
+  });
+});
+
+describe("set_project_stage", () => {
+  it("records a stage overlay in legacy mode with a pinned revision id and time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T);
+    const teamKey = "STAGEWRITE";
+    config.upsertMapping(teamKey, makeMapping());
+    const args = {
+      teamKey, stage: "implementation", agent: "claude", provider: "anthropic",
+      model: "claude-sonnet-4-6", invocationTimeoutMs: 60000,
+    };
+    const recorded = await recordExchange("set_project_stage", { args }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, SetProjectStageAnswerSchema)).toEqual({
+      projectKey: teamKey,
+      enabled: false,
+      mode: "legacy",
+      stages: { implementation: {
+        agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", invocationTimeoutMs: 60000,
+      } },
+      abTestStages: ["implementation", "planning", "review"],
+      revision: 1,
+      configRevisionId: CONFIG_REVISION_ID,
+      updatedAt: T,
+    });
+    checkExchange("set_project_stage", "ok", recorded);
+  });
+
+  it("records a 400 from the project config action", async () => {
+    const teamKey = "STAGEWRITE";
+    config.upsertMapping(teamKey, makeMapping());
+    const recorded = await recordExchange("set_project_stage", {
+      args: { teamKey, stage: "implementation", model: "" },
+    }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({
+      status: 400,
+      body: { error: "stages.implementation.model is malformed" },
+    }));
+    expect(expectAnswer(recorded, ModelSetupRefusalSchema)).toEqual({
+      refused: { status: 400, error: "stages.implementation.model is malformed" },
+    });
+    checkExchange("set_project_stage", "refused", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await recordExchange("set_project_stage", { args: { teamKey: "STAGEWRITE", stage: "unknown" } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("set_project_stage", "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    const recorded = await recordExchange("set_project_stage", {
+      args: { teamKey: "STAGEWRITE", stage: "implementation" },
+    }, { scope: "orchestrator:read" });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: set_project_stage requires the admin role" }],
+    });
+    checkExchange("set_project_stage", "read-scope-refused", recorded);
+  });
+});

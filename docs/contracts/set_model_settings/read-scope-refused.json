@@ -1,0 +1,21 @@
+{
+  "request": {
+    "args": {
+      "backend": "fly-machines",
+      "model": "test/set-model",
+      "entry": {
+        "contextTokens": 1000000
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: set_model_settings requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}
