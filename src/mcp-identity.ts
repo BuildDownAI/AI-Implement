@@ -20,18 +20,25 @@ export type IdentityKind = "human" | "system" | "service";
 export interface Caller {
   kind: IdentityKind;
   email: string | null;
+  /**
+   * The provider subject and sign-in provider a verified human token carries. Null for a
+   * system, service or access-code caller. A tool that needs a person's full identity (the
+   * sign-in link, AII-2536) reads these from `caller`, never from `args`.
+   */
+  sub?: string | null;
+  provider?: string | null;
   role: AccessRole | null;
   grants: readonly ("deploy" | "projects" | "secrets" | "webhooks" | "access")[];
 }
 
 /** The identity in-process/system code acts under: unrestricted, unattributed to a person. */
 export function systemCaller(): Caller {
-  return { kind: "system", email: null, role: "admin", grants: [] };
+  return { kind: "system", email: null, sub: null, provider: null, role: "admin", grants: [] };
 }
 
 /** The identity a trusted machine (the BuildDown control plane) acts under: user role with explicit grants, never `admin`. */
 export function serviceCaller(options: { grants?: readonly ("deploy" | "projects" | "secrets" | "webhooks" | "access")[] } = {}): Caller {
-  return { kind: "service", email: null, role: "user", grants: options.grants ?? [] };
+  return { kind: "service", email: null, sub: null, provider: null, role: "user", grants: options.grants ?? [] };
 }
 
 export interface RefreshInput {

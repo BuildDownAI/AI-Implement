@@ -230,7 +230,7 @@ export async function handleMcpRequest(
     };
     const discovered = await discoverTools();
     const restateTools = discovered
-      .filter((t) => toolAllowsCaller(t, { kind: identity.kind, email: identity.email, role, grants: [] }) && kgToolVisible(t.name))
+      .filter((t) => toolAllowsCaller(t, { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] }) && kgToolVisible(t.name))
       .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
     json(res, 200, {
       jsonrpc: "2.0",
@@ -268,7 +268,7 @@ export async function handleMcpRequest(
     // ingress as a 4xx, which callTool() returns as a tool error (`404 ...`), the same answer
     // as POST /api/tools/<name>. A non-string or malformed name is still a JSON-RPC unknown tool.
     if (typeof rawName === "string" && TOOL_NAME_SHAPE.test(rawName)) {
-      const caller: Caller = { kind: identity.kind, email: identity.email, role, grants: [] };
+      const caller: Caller = { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] };
       // A write carries an idempotency key only when the caller states one explicitly via
       // the MCP `_meta` extension point (see IDEMPOTENCY_KEY_SHAPE above) — the server never
       // derives one, but it does scope the caller's key by the caller's identity
@@ -303,7 +303,11 @@ export async function handleMcpRequest(
       json(res, 200, {
         jsonrpc: "2.0",
         id: rpc.id ?? null,
-        result: { content: callResult.content, isError: callResult.isError },
+        result: {
+          content: callResult.content,
+          isError: callResult.isError,
+          ...(callResult.structuredContent !== undefined ? { structuredContent: callResult.structuredContent } : {}),
+        },
       });
       return;
     }

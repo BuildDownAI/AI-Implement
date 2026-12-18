@@ -18,7 +18,7 @@ export const accessHtml = `
       The allowlist could not be read, so sign-in is denied until it can be. Nothing here can be edited and no change has been lost.
     </div>
     <div id="access-readonly" class="warning hidden" style="margin-bottom:12px">
-      Signed in with an access code, so this list is read-only &#x2014; a change here could not be attributed to anyone. Sign in with SSO to edit it.
+      This session cannot edit the list &#x2014; a change here could not be attributed to a person. Sign in with SSO to edit it.
     </div>
     <div id="access-seed" class="warning hidden" style="margin-bottom:12px">
       Nobody can sign in. Set <span class="mono">OAUTH_ALLOWED_DOMAINS</span> or <span class="mono">OAUTH_ALLOWED_EMAILS</span> on this app and restart &#x2014; once someone can sign in with SSO, this page takes over from there.

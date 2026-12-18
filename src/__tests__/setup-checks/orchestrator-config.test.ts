@@ -676,6 +676,33 @@ describe("admin.allowlist", () => {
 });
 
 
+describe("admin.sign-in-link", () => {
+  it("is a feature-tier, non-admin-path, per-orchestrator check that reads only env", () => {
+    const check = ORCHESTRATOR_CONFIG_CHECKS.find((c) => c.id === "admin.sign-in-link");
+    expect(check).toMatchObject({ tier: "feature", onAdminPath: false, perProject: false, contextReaders: ["env"] });
+  });
+
+  it("leaves the eight admin-path checks unchanged", () => {
+    expect(ORCHESTRATOR_CONFIG_CHECKS.filter((c) => c.onAdminPath).map((c) => c.id)).toEqual([
+      "env.github-app", "env.admin-access-code", "volume.database", "restate",
+      "admin.path", "admin.providers", "admin.redirect-url", "admin.allowlist",
+    ]);
+  });
+
+  it.each([undefined, "false", "TRUE", "1", "yes", ""])("is not applicable for %s", async (value) => {
+    const env = value === undefined ? {} : { ADMIN_SIGN_IN_LINK_ENABLED: value };
+    expect(await run("admin.sign-in-link", { env })).toEqual([
+      { state: "not-applicable", detail: "The one-time admin sign-in link is off" },
+    ]);
+  });
+
+  it("warns that the link is for a test orchestrator only when it is exactly true", async () => {
+    expect(await run("admin.sign-in-link", { env: { ADMIN_SIGN_IN_LINK_ENABLED: "true" } })).toMatchObject([
+      { state: "warn", detail: expect.stringContaining("test orchestrator only"), fix: expect.stringContaining("Unset ADMIN_SIGN_IN_LINK_ENABLED") },
+    ]);
+  });
+});
+
 describe("isAdminPathConfigured", () => {
   const redirect = { OAUTH_REDIRECT_BASE_URL: "https://orchestrator.example.com" };
   const builddown = { BUILDDOWN_OIDC_ISSUER: "https://cp.example.com", BUILDDOWN_OIDC_CLIENT_ID: "b", BUILDDOWN_OIDC_CLIENT_SECRET: "s" };
