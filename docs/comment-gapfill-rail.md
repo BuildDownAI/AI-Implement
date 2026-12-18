@@ -56,7 +56,7 @@ For an open PR, the drain resolves its dispatch row in this order:
 
 ## ImplementationRun ownership
 
-After the existing mapping, paused/filesystem, `canDispatch`, budget-notice and ephemeral full-access checks, the drain submits `ImplementationRun` with the queue item ID and PR-scoped gap-fill input. This applies to every project on GitHub Actions, Fly Machines and local Docker, including `CONFLICT_COMMENTER` feature-branch re-queues. Stored review-fix lifecycle is not read; shadow mode selects GitHub Actions only. There is no Legacy fallback.
+After the existing mapping, paused/filesystem, `canDispatch`, budget-notice and ephemeral full-access checks, the drain submits `ImplementationRun` with the queue item ID and PR-scoped gap-fill input. This applies to every project on GitHub Actions, Fly Machines and local Docker, including `CONFLICT_COMMENTER` feature-branch re-queues. Stored review-fix lifecycle is not read. There is no Legacy fallback.
 
 Restate unavailability or an unavailable submission leaves the item pending and logs `skipped: Restate unavailable`. An unregistered service also leaves it pending. Accepted and conflict submissions mark it dispatched; the workflow reserves capacity and PR occupancy, restoring pending if reservation is refused. Token minting, managed preparation and backend launch happen inside the workflow.
 
