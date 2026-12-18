@@ -103,7 +103,19 @@ describe("runPlanningStudy", () => {
     expect(prompts[1].prompt.endsWith("SEARCH: <2 to 4 words>")).toBe(true);
     expect(prompts[2].prompt).not.toContain("When one more search");
     expect(prompts[0].prompt).toContain("You can also have the project's knowledge graph searched");
-    expect(out).toEqual({ list: "LIST THREE", calls: 3, searches: 3 });
+    expect(out).toEqual({
+      list: "LIST THREE",
+      calls: 3,
+      searches: [
+        { query: "one", results: [{ iri: "kg:1", title: "Lesson 1" }] },
+        { query: "two", results: [{ iri: "kg:2", title: "Lesson 2" }] },
+        // Each render call has its own duplicate set, as before; this search's row is new to it.
+        { query: "three", results: [{ iri: "kg:2", title: "Lesson 2" }] },
+      ],
+    });
+    // The search on the third answer's line is not run: the study has no call left, so it adds no entry.
+    expect(out.searches.map((s) => s.query)).not.toContain("four");
+    expect(console.log).toHaveBeenCalledWith("[planning-study] calls=3 searches=3 list=used");
   });
 
   it("makes every call with the planner's fields, a study kind and no session", async () => {
@@ -138,8 +150,16 @@ describe("runPlanningStudy", () => {
       return { content: [], structuredContent: { results: [], degraded: false } } as RunnerToolAnswer;
     });
     const { prompts, result } = run([ok("L\nSEARCH: a\nSEARCH: b")], failing);
-    expect(await result).toEqual({ list: "L", calls: 1, searches: 2 });
+    expect(await result).toEqual({
+      list: "L",
+      calls: 1,
+      searches: [
+        { query: "a", results: [], failed: true },
+        { query: "b", results: [] },
+      ],
+    });
     expect(prompts).toHaveLength(1);
+    expect(console.log).toHaveBeenCalledWith("[planning-study] calls=1 searches=2 list=used");
   });
 
   it("uses the result of the search that worked when another one fails", async () => {
@@ -150,6 +170,55 @@ describe("runPlanningStudy", () => {
     const { prompts, result } = run([ok("L\nSEARCH: a\nSEARCH: b"), ok("L2")], tool);
     expect(await result).toMatchObject({ list: "L2", calls: 2 });
     expect(prompts[1].prompt).toContain("Results for: b");
+  });
+
+  it("records two searches in query order, the rows that reached the prompt, and the one that failed", async () => {
+    const tool = vi.fn(async (_n: string, args: Record<string, unknown>) => {
+      if (args.query === "one") throw new Error("down");
+      return answerWith(hit(1), hit(2));
+    });
+    const { result } = run([ok("LIST\nSEARCH: one\nSEARCH: two")], tool);
+    expect((await result).searches).toEqual([
+      { query: "one", results: [], failed: true },
+      {
+        query: "two",
+        results: [
+          { iri: "kg:1", title: "Lesson 1" },
+          { iri: "kg:2", title: "Lesson 2" },
+        ],
+      },
+    ]);
+  });
+
+  it("marks an error answer as failed, not as a search with no results", async () => {
+    const tool = vi.fn(async () => ({ content: [], isError: true, structuredContent: { results: [hit(1)] } } as RunnerToolAnswer));
+    const { result } = run([ok("LIST\nSEARCH: broken")], tool);
+    expect((await result).searches).toEqual([{ query: "broken", results: [], failed: true }]);
+  });
+
+  it("records only the rows that reached the next prompt: no duplicate, own-issue, oversized or post-eight rows", async () => {
+    const own = { ...hit(9), title: "ENG-1 own issue" };
+    const oversized = { ...hit(8), title: "x".repeat(20_001) };
+    const many = Array.from({ length: 10 }, (_, i) => hit(100 + i));
+    const tool = vi.fn(async (_n: string, args: Record<string, unknown>) => {
+      if (args.query === "first") return answerWith(hit(1), own, oversized, ...many);
+      return answerWith(hit(1), hit(2)); // kg:1 already reached the prompt through "first".
+    });
+    const { prompts, result } = run([ok("L\nSEARCH: first\nSEARCH: second"), ok("L2")], tool);
+    const out = await result;
+    // Eight kept: kg:1, then the own row and the oversized row are dropped, then the first seven of `many`.
+    expect(out.searches[0].results).toEqual([
+      { iri: "kg:1", title: "Lesson 1" },
+      ...many.slice(0, 7).map((r) => ({ iri: r.iri, title: r.title })),
+    ]);
+    expect(out.searches[1]).toEqual({ query: "second", results: [{ iri: "kg:2", title: "Lesson 2" }] });
+    // Every recorded row is in the next prompt; the rows that did not reach it are not.
+    for (const row of [...out.searches[0].results, ...out.searches[1].results]) {
+      expect(prompts[1].prompt).toContain(row.title);
+    }
+    for (const absent of [own.title, oversized.title, "Lesson 107", "Lesson 108", "Lesson 109"]) {
+      expect(prompts[1].prompt).not.toContain(absent);
+    }
   });
 
   it.each([
@@ -218,7 +287,7 @@ describe("runPlanningStudy", () => {
       },
     ]);
     const r = await result;
-    expect(r).toEqual({ list: "LIST", calls: 1, searches: 0 });
+    expect(r).toEqual({ list: "LIST", calls: 1, searches: [] });
     expect(existsSync(join(dir, "99-x.md"))).toBe(false);
     expect(console.warn).toHaveBeenCalledTimes(1);
     expect(vi.mocked(console.warn).mock.calls[0][0]).toContain("00-stuck.md");

@@ -161,7 +161,7 @@ import { JiraApiError } from "../../providers/jira-client.js";
 import { initDispatchBreakerTable, isParked, recordDispatchFailure } from "../../dispatch-breaker.js";
 import { acquire, read as readAdmission, releaseHeldReservation, reconcileTerminalCallbackAdmissions, sweepStaleAdmissions } from "../../dispatch-admission.js";
 import { appendLog, getJobByDispatchId, getStuckAttempts, initLogTable, updateJobStatus } from "../../log.js";
-import { initStepLogTable } from "../../step-log.js";
+import { getStepRecord, initStepLogTable } from "../../step-log.js";
 import { planningSessionName } from "../../planning-launch.js";
 import { PLANNING_RUN_TITLE_PREFIX, createProductionPlanningRunServices } from "../../restate/planning-run-production.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "../../restate/planning-run-client.js";
@@ -1170,6 +1170,14 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     expect(calls[2].prompt).toContain("<study>\nLIST TWO\n</study>");
     expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
     expect(planningFailedCalls).toEqual([]);
+    // The study's record is stored as one step of the job, readable by get_run_details' stepId.
+    const stored = getStepRecord(getJobByDispatchId(w.dispatchId)!.id, "planning-study");
+    expect(stored).toBeDefined();
+    expect(JSON.parse(stored!.outputsJson)).toEqual({
+      calls: 2,
+      list: "LIST TWO",
+      searches: [{ query: "study mechanism", results: [{ iri: "kg:study-1", title: "A past lesson" }] }],
+    });
   }, 60_000);
 
   describe("the switched dispatchPlanning (AII-1021)", () => {

@@ -17,6 +17,10 @@ import { APP_TOKEN_STEP, cancelWorkflowRun, getFailedRunStepJob, getWorkflowRunS
 import { pointAtSetupChecks } from "../setup-checks/recheck.js";
 import { getInstallationToken } from "../github-app-auth.js";
 import { findLogIdByDispatchId, getJobByDispatchId, markJobFailureCommented, recordGhaRunCompleted, updateJobRunId, updateJobStatus, type Job } from "../log.js";
+import { upsertStepRecord } from "../step-log.js";
+import { redactStepCredentials } from "../pipeline/step-redaction.js";
+import type { Step } from "../pipeline/types.js";
+import type { PlanningStudyResult } from "../planning-study.js";
 import { planningSessionName, type launchPlanningRun, type launchPlanningSession, type preparePlanningLaunch } from "../planning-launch.js";
 import { listMachines, getMachine, machineNeverStarted } from "../fly-machines.js";
 import { findLocalContainerIdByName, removeLocalContainer } from "../local-docker.js";
@@ -72,6 +76,88 @@ export interface PlanningRunProductionInput {
   sessionDeps: Parameters<typeof launchPlanningSession>[0]["deps"];
   /** Test seam: awaited after the reservation was taken, inside the `reserve` step. Production leaves it unset. */
   afterReserve?: (run: PlanningRunInput) => Promise<void>;
+}
+
+/** A study makes at most three calls of at most three searches, each with at most eight kept rows. */
+const MAX_PLANNING_STUDY_SEARCHES = 9;
+const MAX_PLANNING_STUDY_RESULTS = 8;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * The runner's study record, rebuilt from only the declared fields: `calls`, an optional `list`, and one
+ * entry per search in order. `results` holds `{ iri, title }` rows; `failed` may only be `true`. Extra
+ * fields at every level are dropped rather than passed on, so neither the search/result limits nor the
+ * step store's redaction and size limit can be bypassed by data the runner did not declare.
+ */
+function parsePlanningStudy(raw: unknown): PlanningStudyResult | null {
+  if (!isPlainObject(raw)) return null;
+  const calls = raw.calls;
+  if (typeof calls !== "number" || !Number.isSafeInteger(calls) || calls < 0) return null;
+  const list = raw.list;
+  if (list !== undefined && typeof list !== "string") return null;
+  const rawSearches = raw.searches;
+  if (!Array.isArray(rawSearches) || rawSearches.length > MAX_PLANNING_STUDY_SEARCHES) return null;
+
+  const searches: PlanningStudyResult["searches"] = [];
+  for (const search of rawSearches) {
+    if (!isPlainObject(search)) return null;
+    const query = search.query;
+    if (typeof query !== "string") return null;
+    const rawResults = search.results;
+    if (!Array.isArray(rawResults) || rawResults.length > MAX_PLANNING_STUDY_RESULTS) return null;
+    const results: Array<{ iri: string; title: string }> = [];
+    for (const row of rawResults) {
+      if (!isPlainObject(row) || typeof row.iri !== "string" || typeof row.title !== "string") return null;
+      results.push({ iri: row.iri, title: row.title });
+    }
+    const failed = search.failed;
+    if (failed !== undefined && failed !== true) return null;
+    searches.push(failed === true ? { query, results, failed: true } : { query, results });
+  }
+
+  return list === undefined ? { calls, searches } : { calls, list, searches };
+}
+
+/**
+ * Stores a study record as the run's `planning-study` step. Best-effort: a malformed record, or any
+ * failure while redacting or writing it, is dropped with one warning line and the accepted plan stands,
+ * because evidence for a study must never lose a plan. The upsert is idempotent, so a second delivery
+ * of the same result keeps one row.
+ */
+function storePlanningStudy(dispatchId: string, raw: unknown): void {
+  if (raw === undefined) return;
+  try {
+    const study = parsePlanningStudy(raw);
+    if (!study) {
+      console.warn(`[planning-run] dropping malformed planning study record dispatch=${dispatchId}`);
+      return;
+    }
+    const job = getJobByDispatchId(dispatchId);
+    if (!job) {
+      console.warn(`[planning-run] planning study record has no job row dispatch=${dispatchId}`);
+      return;
+    }
+    const now = new Date().toISOString();
+    const step: Step = {
+      id: "planning-study",
+      type: "custom",
+      status: "completed",
+      started_at: now,
+      ended_at: now,
+      parent_step_id: null,
+      inputs: {},
+      outputs: study as unknown as Record<string, unknown>,
+      logs_url: null,
+    };
+    upsertStepRecord(job.id, redactStepCredentials(step));
+  } catch (err) {
+    console.warn(
+      `[planning-run] dropping planning study record after an error dispatch=${dispatchId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 /** The two container backends; the GitHub Actions path has its own deps. */
@@ -353,6 +439,9 @@ export function createProductionPlanningRunServices(input: PlanningRunProduction
       { dispatchId: run.dispatchId, issueId: run.issueId, teamKey: run.teamKey, phase: "planning" },
     );
     if (result.status >= 300) throw new Error(`runner result intake failed: ${result.status}`);
+    // Only after the plan is accepted: a refused intake must store nothing, and a malformed record
+    // must never turn an accepted plan into a retry.
+    storePlanningStudy(run.dispatchId, body.planningStudy);
   }
 
   const deps: PlanningRunDependencies = {
