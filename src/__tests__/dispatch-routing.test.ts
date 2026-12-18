@@ -1423,8 +1423,66 @@ describe("reconcileTerminalCallbackAdmissions — per-poll reconciliation for te
 
 // AII-1023: the run lookup that follows an implementation dispatch must send the issue key,
 // so a run titled for another issue is never linked to this job. Only the GitHub run listing
-// (a fake fetch) and postWorkflowDispatch are stubbed; findWorkflowRunId, dedup and the job
-// table are real.
+// (a fake fetch) and the ticket provider are stubbed; findWorkflowRunId, the database and the
+// job table are real.
+describe("postDispatch — a GitHub Actions launch links only its own issue's run (AII-1023)", () => {
+  const loaders = {
+    indexModule: () => import("../index.js"),
+    log: () => import("../log.js"),
+  };
+  let indexModule: typeof import("../index.js");
+  let log: typeof import("../log.js");
+
+  const issue = makeIssue({ identifier: "AII-743", scopeKey: "AII" });
+  const mapping = makeMapping();
+  const provider = makeProvider();
+  const config = makeAppConfig();
+  const RUNS = `GET /repos/${mapping.owner}/${mapping.repo}/actions/workflows/${mapping.workflowFile}/runs` as const;
+
+  beforeEach(async () => {
+    ({ indexModule, log } = (await testDb({ modules: loaders })).modules);
+  });
+
+  /** A job row as appendLog writes it, then the real postDispatch for that row. */
+  async function postDispatchFor(runs: unknown[]): Promise<number | null> {
+    fakeFetch({ [RUNS]: { json: { workflow_runs: runs } } }).install();
+    const jobId = log.appendLog(makeAppendLogEntry({
+      issueId: issue.id,
+      issueIdentifier: issue.identifier,
+      repo: `${mapping.owner}/${mapping.repo}`,
+    }));
+    await indexModule.postDispatch(config, provider, issue, mapping, "gh-token", jobId, "github-actions");
+    return log.getJobById(jobId)?.runId ?? null;
+  }
+
+  // Timestamps are generated at call time: postDispatch only considers runs created within
+  // 30 seconds of its invocation, so a collection-time fixture would expire before the test runs.
+  const titled = (id: number, identifier: string, createdAt = new Date()) => ({
+    id,
+    created_at: createdAt.toISOString(),
+    display_title: `Claude AI Implementation — ${identifier}`,
+  });
+
+  it("does not link a run titled for another issue", async () => {
+    expect(await postDispatchFor([titled(999, "OTHER-1")])).toBeNull();
+  });
+
+  it("links the run titled for this issue", async () => {
+    expect(await postDispatchFor([titled(998, issue.identifier)])).toBe(998);
+  });
+
+  it("links an untitled run of an old template when no other run fits", async () => {
+    expect(await postDispatchFor([{ id: 997, created_at: new Date().toISOString() }])).toBe(997);
+  });
+
+  it("links its own run when another issue's run is first in the list", async () => {
+    expect(await postDispatchFor([
+      titled(999, "OTHER-1"),
+      titled(998, issue.identifier, new Date(Date.now() - 10_000)),
+    ])).toBe(998);
+  });
+});
+
 // Every backend submits PlanningRun regardless of the stored lifecycle.
 describe("dispatchPlanning — PlanningRun for every project", () => {
   const loaders = {
