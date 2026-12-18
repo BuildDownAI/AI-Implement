@@ -17,7 +17,6 @@ import { readDiskSpace } from "./disk-space.js";
 import { BEFORE_FIRST_SYNC, getCachedSetupCheckRun, getSetupCheckProgress, runProjectSetupChecks, setupChecksHealthField } from "./setup-checks/index.js";
 import { gitHubAppErrorChecks, pointAtSetupChecks, readOnSetupPage, setSetupCheckRecheckSender } from "./setup-checks/recheck.js";
 import { createSetupCheckChangeDetector, readSavedSetup } from "./setup-checks/change-detector.js";
-import { managedRunConfigFields } from "./managed-dispatch-auth.js";
 import { armModelPricesSchedule } from "./restate/model-prices.js";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
@@ -27,27 +26,23 @@ import crypto from "node:crypto";
 import {
   getMappings,
   initMappingsTable,
-  resolvePrDispatchBudget,
 } from "./config.js";
 import type { RepoMapping } from "./config.js";
 import { markDispatched, closeDb, getDb, getDispatchedRows, deleteDispatched } from "./dedup.js";
 import { reconcileDispatched } from "./dedup-reconcile.js";
 import { canDispatch, acquireDispatch, type DispatchKind, type AcquireDispatchOutcome } from "./dispatch-gate.js";
 import {
-  acquire as acquireAdmission,
   count as countAdmissionReservations,
   sweepStaleAdmissions,
   reconcileTerminalCallbackAdmissions,
   read as readAdmission,
-  release as releaseAdmission,
   type StaleAdmissionCandidate,
 } from "./dispatch-admission.js";
 import { reconcileFilesystemFailures } from "./filesystem-ticket-lifecycle.js";
-import { dispatchWorkflow, getClaudeReviewPullRequest, postWorkflowDispatch, findWorkflowRunId, getWorkflowRunStatus, findPrForRun, providerDispatchFields, capDispatchFields, skillsRepoDispatchFields, getPullRequestState, buildEnvelopeDispatchInputs, assertPrivateTransportForCredentials, assertExecutionPolicyCapability, postPrComment, listPrComments, defaultFetchSignal, fetchRepoTarball, getRefSha, mergePullRequest, closePullRequest, deleteBranch, postOrUpdateStickyComment, setCommitStatus, cancelWorkflowRun, listAllOpenPullRequests, type DispatchInputs } from "./github.js";
-import { resolveWorkflowCapabilities, type WorkflowContract } from "./workflow-probe.js";
+import { dispatchWorkflow, getClaudeReviewPullRequest, postWorkflowDispatch, findWorkflowRunId, getWorkflowRunStatus, findPrForRun, getPullRequestState, postPrComment, listPrComments, defaultFetchSignal, fetchRepoTarball, getRefSha, mergePullRequest, closePullRequest, deleteBranch, postOrUpdateStickyComment, setCommitStatus, cancelWorkflowRun, listAllOpenPullRequests } from "./github.js";
+import { resolveWorkflowCapabilities } from "./workflow-probe.js";
 import { breakerSetupChecks, surfaceDispatchFailure } from "./dispatch-failure.js";
 import { providerConfigFromEnv, ProviderRegistry } from "./providers/index.js";
-import { dispatchLocalGapfill } from "./local-gapfill.js";
 import { getIssueEnrichment, getLatestDispatchForPr, getLatestPrUrlForIssue, getLatestTeamKeyForIssue, hasPlanningRowNewerThanLatestPr } from "./log.js";
 import { listOpenLinksForIssue, type TrackerKind } from "./pr-links.js";
 import type { TicketingProvider, FeatureNodeRollUp } from "./providers/types.js";
@@ -68,9 +63,9 @@ import { finalizeImplementation } from "./implementation-finalize.js";
 import type { StuckWatchdogConfig } from "./stuck-watchdog.js";
 import { handleAdminRequest } from "./admin.js";
 import type { AdminDeps } from "./admin.js";
-import { trackerAccounting, type TrackerAccounting } from "./job-accounting.js";
-import { initLogTable, appendLog, recordGhaRunCompleted, type MachineSize, countPriorDispatches, completeOrphanedPlanningJobs, attachJobRunIdIfMissing, updateJobRunId, updateJobStatus, updateJobPrUrl, markJobNotified, getInFlightJobs, getInFlightIssueIds, getUnnotifiedTerminalJobs, getClaimedRunIds, suppressStaleNotifications, invalidateNonce, getJobById, getJobByDispatchId, getRecentFailedRunUrls } from "./log.js";
-import { listParked, recordDispatchFailure, recordDispatchSuccess, shouldCountFailure, initDispatchBreakerTable, parkIssue, prBudgetParkMessage, isParked, breakerPhaseFor, breakerProject, claimPrBudgetNotice, prBudgetMarker, releasePrBudgetNotice, prBudgetTrackerCommentOwed, markTripNotified, type BreakerSubject } from "./dispatch-breaker.js";
+import { trackerAccounting } from "./job-accounting.js";
+import { initLogTable, appendLog, recordGhaRunCompleted, type MachineSize, countPriorDispatches, completeOrphanedPlanningJobs, attachJobRunIdIfMissing, updateJobRunId, updateJobStatus, markJobNotified, getInFlightJobs, getInFlightIssueIds, getUnnotifiedTerminalJobs, getClaimedRunIds, suppressStaleNotifications, invalidateNonce, getJobById, getJobByDispatchId, getRecentFailedRunUrls } from "./log.js";
+import { listParked, recordDispatchFailure, recordDispatchSuccess, shouldCountFailure, initDispatchBreakerTable, parkIssue, prBudgetParkMessage, breakerPhaseFor, breakerProject, claimPrBudgetNotice, prBudgetMarker, releasePrBudgetNotice, prBudgetTrackerCommentOwed, markTripNotified, type BreakerSubject } from "./dispatch-breaker.js";
 import type { Job, JobStatus } from "./log.js";
 import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallationToken, mintSourceTokenOrJwt, githubTokenSourceBootRequirements, operatorRefreshTokenKey } from "./github-app-auth.js";
 import { configureLinearAuthFromEnv } from "./linear-app-auth.js";
@@ -86,8 +81,6 @@ import { createModelAuthRoutes } from "./model-auth-routes.js";
 import { createAgentConfigAdminDeps, getModelAuthRuntime, type ModelAuthRuntime } from "./model-auth-runtime.js";
 import {
   classifyLaunchError,
-  ghaLaunchOutcome,
-  ghaManagedCredentials,
   isManagedProject,
   prepareManagedDispatch,
   refusalText,
@@ -115,12 +108,12 @@ import { initReconciliationTable } from "./reconciliation.js";
 import { runReconciliations, resolvePrMapping } from "./reconcile-merged.js";
 import { resolveDefaultRunnerImage, resolveRunnerImageForDispatch, type SessionImageStatus } from "./repo-image.js";
 import { getStepRecord, getStepsByJobId, initStepLogTable } from "./step-log.js";
-import { getOrchestratorSettings, getFlySessionsConfig, getRetryPolicy, getRepoPromptFiles, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache, readFlyMachinesViaAdminQuery } from "./orchestrator-settings.js";
+import { getOrchestratorSettings, getFlySessionsConfig, getRunnerBackendSource, seedRunnerBackends, refreshRunnerBackendCache, readFlyMachinesViaAdminQuery } from "./orchestrator-settings.js";
 import { seedSettingsFromEnv } from "./seed-once-settings.js";
 import { handleRunnerReviewPublication, createReviewPublicationIngressClient, handleRunnerPlanningContext, handleRunnerProgress, handleRunnerCycleSummary, handleRunnerResult, resubmitPendingGapFillReviews, ReviewFixIntakeUnavailableError, handleRunnerActivity, handleKgTrackerDataRequest, handleKgScopeRequest, planningDispatchBlockReason } from "./runner-callback.js";
 import { CYCLE_SUMMARY_MAX_BYTES } from "./pipeline/cycle-summary.js";
 import type { RunnerProgressBody, RunnerResultBody, RunnerActivityBody, ActivityIntakeOutcome } from "./runner-callback.js";
-import { mintLaunchTokens, implementationTtlSeconds, type LaunchTokens } from "./runner-tokens.js";
+import { mintLaunchTokens, type LaunchTokens } from "./runner-tokens.js";
 import { SqliteReviewFixAttemptStore } from "./review-fix-attempt-store.js";
 import { createReviewFixAdminFacade } from "./review-fix-admin-facade.js";
 import { GithubReviewFixWorker, createGithubAppCredentialResolver, reviewFixAttemptStoreScopeStore } from "./review-fix-worker.js";
@@ -144,17 +137,15 @@ import {
 import { clearPrNotFoundGrace, decideCleanExitOutcome, shouldSkipCompletionNotice, workflowFileForJob } from "./monitor-status.js";
 import type { RunPrCandidate, RunPrMatch } from "./monitor-status.js";
 import { pickPrForRun } from "./monitor-status.js";
-import { type RunCredentialsV1 } from "./run-config.js";
 import { resolveBaseBranch, findOpenRollUpPr, resolvePlanningBranch } from "./feature-branch.js";
 import { validateIssueBaseBranch, postBranchComment } from "./base-branch.js";
 import { runMergeUps, reconcileRollupReviewChildren, clearRollUpHandledMarkersByIdentifier } from "./merge-up.js";
 import { runAutoMerges } from "./auto-merge.js";
-import { getPendingReviewFixes, listReviewFixEvents, recordReviewFixDispatch, updateReviewFixStatus, shouldSkipReviewFix, acceptReviewFixWebhookEvent, prepareReviewFixTask, previewReviewFixText } from "./review-fix-queue.js";
+import { getPendingReviewFixes, listReviewFixEvents, updateReviewFixStatus, shouldSkipReviewFix, acceptReviewFixWebhookEvent } from "./review-fix-queue.js";
 import { initReviewFixEvidenceTable, sweepExpiredReviewFixEvidence } from "./review-fix-evidence.js";
 import { drainCommentGapfillQueue } from "./comment-gapfill-drain.js";
 import { sweepOrphanedGapfillRows } from "./comment-gapfill-queue.js";
 import { processPendingWorkflowSyncs } from "./workflow-sync-queue.js";
-import { listOpenReviewFindings } from "./review-ledger-store.js";
 import { sweepUnlinkedPulls } from "./pr-link-sweep.js";
 import { detectMergedPrs } from "./poll-merged-prs.js";
 import {
@@ -562,16 +553,6 @@ const setupCheckChangeDetector = createSetupCheckChangeDetector({
   send: (run) => setupChecksClient.send(run),
   log: (line) => { console.log(line); },
 });
-
-/** Tracker kind and issue URL for a review-fix job row; a lookup failure never blocks the row. */
-async function reviewFixAccounting(
-  registry: ProviderRegistry,
-  mapping: RepoMapping,
-  fix: { issueId: string; issueIdentifier?: string | null },
-): Promise<TrackerAccounting> {
-  const provider = await registry.forMapping(mapping).catch(() => null);
-  return trackerAccounting(mapping, provider, { id: fix.issueId, identifier: fix.issueIdentifier });
-}
 
 const claudeReviewRepair = createClaudeReviewRepair();
 const reviewRepairClient = claudeReviewRepairClient();
@@ -1012,9 +993,8 @@ export async function poll(config: AppConfig, registry: ProviderRegistry): Promi
           }
 
           // Resolve the base branch once per issue (feature-branch grouping). Doing it
-          // here — before the exec-path switch — guarantees the "both" shadow path's two
-          // dispatches agree on one base, and never creates the branch twice. The token
-          // is per-owner cached, so the in-dispatch-fn fetches below are cache hits.
+          // here — before the exec-path switch — never creates the branch twice. The
+          // token is per-owner cached, so the in-dispatch-fn fetches below are cache hits.
           const baseGhToken = await getInstallationToken(config.githubAppId, config.githubAppPrivateKey, mapping.owner);
 
           // AII-752: an issue with an already-open PR is never re-implemented — route it
@@ -1452,157 +1432,11 @@ async function resolveDispatchRunnerImage(
   });
 }
 
-// Exported for direct testing of the pre-launch-failure release path — see
-// "real entry-point/monitor regressions" in dispatch-routing.test.ts. Not part of the
-// module's public API otherwise; every production call site is within this file.
-/** "both" mode: GHA is primary, Fly the shadow. Decision 6: an opted-in project gets no Fly shadow
- *  (the GHA primary refused it), so the shadow is skipped rather than promoted. */
-export async function dispatchBothMode(
-  config: AppConfig,
-  provider: TicketingProvider,
-  issue: DispatchableIssue,
-  mapping: RepoMapping,
-  prior: { count: number; lastDispatchedAt: number | null },
-  runnerMode: string,
-  baseBranch: string,
-  baseBranchFieldValue: string | null,
-): Promise<void> {
-  await dispatchGitHubActions(config, provider, issue, mapping, prior, runnerMode, baseBranch, baseBranchFieldValue);
-  if (issue.issueModels === undefined && !isManagedProject(issue.scopeKey)) {
-    await dispatchFlyMachine(config, provider, issue, mapping, prior, runnerMode, baseBranch, baseBranchFieldValue, true);
-  }
-}
-
-export async function dispatchGitHubActions(
-  config: AppConfig,
-  provider: TicketingProvider,
-  issue: DispatchableIssue,
-  mapping: RepoMapping,
-  prior: { count: number; lastDispatchedAt: number | null },
-  runnerMode: string,
-  baseBranch: string,
-  /** The validated "AI-Implement Base Branch" field value, or null when unset. Distinct
-   *  from baseBranch, which also covers the feature-branch-grouping fallback. */
-  baseBranchFieldValue: string | null,
-  /** Typed trusted-preparation seam (AII-958 composes it): private credentials such as a
-   *  model-auth grant. Requires supportsPrivateRunConfig at the exact workflow/ref; an
-   *  unsupported reader fails before launch rather than dropping them. */
-  trustedCredentials?: RunCredentialsV1,
-): Promise<void> {
-  // Final admission authority: one transaction reserves team capacity and per-issue
-  // occupancy before any credential mint or launch call. canDispatch (checked earlier,
-  // in poll()) is only the preview.
-  const dispatchId = crypto.randomUUID();
-  const admission = acquireDispatch({
-    dispatchId,
-    issueId: issue.id,
-    issueIdentifier: issue.identifier,
-    kind: "implementation",
-    teamKey: issue.scopeKey,
-    maxInProgressAiIssues: mapping.maxInProgressAiIssues,
-    backend: "github-actions",
-  });
-  if (!admission.ok) return;
-
-  // Managed model authentication (AII-1420): decided after admission and before any run token is minted.
-  // The decision carries the frozen snapshot and the one-shot bootstrap; a refusal launches nothing.
-  const managedRuntime = getModelAuthRuntime(config);
-  let managedDecision: Extract<ManagedDispatchDecision, { kind: "legacy" | "launch" }> = { kind: "legacy" };
-  if (issue.issueModels !== undefined || isManagedProject(issue.scopeKey, dispatchId)) {
-    let decision: ManagedDispatchDecision;
-    try {
-      decision = await prepareManagedDispatch(
-        { dispatchId, projectKey: issue.scopeKey, issueModels: issue.issueModels, backend: "github-actions", owner: mapping.owner, repo: mapping.repo, workflowFile: mapping.workflowFile },
-        managedRuntime,
-      );
-    } catch (err) {
-      admission.release("launch_rejected");
-      throw err;
-    }
-    console.log(`[poll] Managed dispatch for ${issue.identifier}: ${decision.kind}${"code" in decision ? ` (${decision.code})` : ""}`);
-    if (decision.kind === "legacy" || decision.kind === "launch") {
-      managedDecision = decision;
-    } else {
-      admission.release("launch_rejected");
-      if (decision.kind === "refuse") {
-        await provider.markImplementationFailed(issue.id, issue.scopeKey, refusalText(decision));
-        // Count the refusal so a persistently refused issue parks instead of re-commenting every poll.
-        const breakerRefuse = recordDispatchFailure(issue.id, "implementation", decision.code, { project: issue.scopeKey, identifier: issue.identifier });
-        if (breakerRefuse.tripped) {
-          await fireBreakerTrip(config, provider, issue.id, issue.identifier, "implementation", breakerRefuse.failures, decision.code);
-        }
-      } else {
-        console.log(`[poll] ${refusalText(decision)} (${issue.identifier})`);
-      }
-      return;
-    }
-  }
-
-  // True whenever base_branch is forwarded as a legacy workflow input — set by the
-  // field OR by feature-branch grouping. Used only to attribute a 422 below.
-  const implSentBaseBranch = baseBranch !== mapping.defaultBranch;
-
-  // Pure prep — no launch call has fired yet. A throw anywhere in here (e.g. an
-  // installation-token mint failure) is by construction a definitive non-launch, so
-  // the grant is revoked by the prep and the reservation is released here, unlike the
-  // launch call after it, whose failure modes are deliberately not all definitive.
-  const launch = await prepareImplementationLaunch({
-    config, issue, mapping, dispatchId, baseBranch, managedDecision, managedRuntime,
-    trustedCredentials,
-    resolveRunnerImage: resolveDispatchRunnerImage,
-    isGroupingParentDispatch,
-  }).catch((err) => {
-    admission.release("launch_rejected");
-    throw err;
-  });
-  const { ghToken, runnerImage, contract } = launch;
-
-  const launched = await launchImplementationRun({
-    config, provider, issue, mapping, launch, implSentBaseBranch, managedDecision, managedRuntime,
-    fireBreakerTrip,
-    onRejected: () => admission.release("launch_rejected"),
-  });
-  if (launched.outcome !== "accepted") return;
-
-  markDispatched(issue.id, issue.scopeKey, issue.identifier, issue.title);
-  const jobId = appendLog({
-    issueId: issue.id,
-    issueIdentifier: issue.identifier,
-    issueTitle: issue.title,
-    teamKey: issue.scopeKey,
-    repo: `${mapping.owner}/${mapping.repo}`,
-    issueState: issue.nativeStatus,
-    dispatchId,
-    admissionGeneration: admission.admissionGeneration,
-    dispatchNumber: prior.count + 1,
-    executionMode: "github-actions",
-    runnerMode,
-    sessionImage: runnerImage ?? null,
-    contract,
-    groupingParent: isGroupingParentDispatch(issue),
-    trackerKind: mapping.ticketingProvider ?? null,
-    issueUrl: provider.issueUrl(issue),
-  });
-
-  // Suppress pending notifications for earlier failed attempts — they're stale.
-  const suppressed = suppressStaleNotifications(issue.id, jobId);
-  if (suppressed > 0) {
-    console.log(`[poll] Suppressed ${suppressed} stale notification(s) for ${issue.identifier} (superseded by new dispatch)`);
-  }
-
-  await postDispatch(config, provider, issue, mapping, ghToken, jobId, "github-actions");
-
-  postBranchComment(provider, issue, baseBranchFieldValue, mapping.defaultBranch, "implementation");
-
-  console.log(`[poll] Dispatched ${issue.identifier} -> ${mapping.owner}/${mapping.repo} (github-actions, image: ${runnerImage ?? "workflow-default"})`);
-}
-
 // ---------- Dispatch: Planning ----------
 
 /**
  * Dispatch the planning workflow for an issue that needs planning.
- * Routes via resolveExecutionBackend: GHA (primary, also handles shadow to avoid
- * double-posting Linear comments), Fly Machines, or local Docker. Uses
+ * Routes via resolveExecutionBackend: GHA, Fly Machines, or local Docker. Uses
  * AI-Planning label as the in-progress marker and intentionally does NOT call
  * markDispatched() so the dedup table stays clear for the subsequent
  * implementation dispatch.
@@ -1624,8 +1458,7 @@ export type PlanningDispatchContext = {
  * Pre-admission checks and the base-branch credential mint for planning dispatch,
  * run once in poll() before dispatchPlanning is called — mirroring the
  * implementation path, where this same work (checkForcedPathEligibility,
- * validateIssueBaseBranch) happens in poll() ahead of dispatchGitHubActions /
- * dispatchFlyMachine / dispatchLocalDocker.
+ * validateIssueBaseBranch) happens in poll() ahead of the ImplementationRun submit.
  *
  * dispatchPlanning itself also defers `buildPlanningContextInputs` — a real Linear
  * GraphQL call — until after its own admission check succeeds (acquireDispatch
@@ -1880,8 +1713,8 @@ export interface HeldReservation {
   admission: Extract<AcquireDispatchOutcome, { ok: true }>;
 }
 
-/** What `dispatchSession` reports to a caller that cares (the shadow and implementation
- * callers ignore it). `admitted: false` means `acquireDispatch` refused and nothing ran. */
+/** What `dispatchSession` reports to a caller that cares. `admitted: false` means
+ * `acquireDispatch` refused and nothing ran. */
 export type DispatchSessionResult =
   | { admitted: false; refusal?: string }
   | { admitted: true; machineId: string; executionMode: "fly-machines" | "local-docker" };
@@ -1897,10 +1730,7 @@ export async function dispatchSession(
     phase: "implementation" | "planning";
     tokenTtlSeconds: number;
     doMarkDispatched: boolean;
-    shadow: boolean;
-    /** Admission backend label for the acquire call. Ignored when shadow is true —
-     *  the shadow Fly dispatch mirrors an already-admitted GHA primary and must not
-     *  compete for (or be blocked by) the same issue's reservation. */
+    /** Admission backend label for the acquire call. */
     backendKind: "fly-machines" | "local-docker";
     /** Managed model authentication (AII-958). Absent means the caller is not wired: an
      *  opted-in project then refuses with `phase_not_wired` instead of launching legacy. */
@@ -1953,11 +1783,11 @@ export async function dispatchSession(
   const machineNonce = generateMachineNonce();
   const dispatchId = reservation?.dispatchId ?? crypto.randomUUID();
 
-  // Final admission authority — see the matching comment in dispatchGitHubActions.
-  // Skipped for the shadow Fly mirror: the primary (GHA) dispatch already holds the
-  // reservation for this issue, and the shadow run is not a competing dispatch path.
+  // Final admission authority: one transaction reserves team capacity and per-issue
+  // occupancy before any credential mint or launch call. `canDispatch` (checked
+  // earlier, in poll()) is only the preview.
   let admission: Extract<AcquireDispatchOutcome, { ok: true }> | null = null;
-  if (!opts.shadow && !reservation) {
+  if (!reservation) {
     const decision = acquireDispatch({
       dispatchId,
       issueId: issue.id,
@@ -1980,8 +1810,6 @@ export async function dispatchSession(
       console.warn(`[poll] Managed dispatch for ${issue.identifier}: phase_not_wired (${opts.phase}); nothing launched`);
       return { admitted: false, refusal: "phase_not_wired" };
     }
-  } else if (opts.shadow && isManagedProject(issue.scopeKey, dispatchId)) {
-    return { admitted: false };
   } else {
     const decision = await prepareManagedDispatch(
       { dispatchId, projectKey: issue.scopeKey, issueModels: issue.issueModels, backend: opts.backendKind, owner: mapping.owner, repo: mapping.repo, workflowFile: opts.managedAuth.workflowFile },
@@ -2085,29 +1913,25 @@ export async function dispatchSession(
       computeStartedAt: result.computeStartedAt ?? null,
     });
 
-    if (!opts.shadow) {
-      const suppressed = suppressStaleNotifications(issue.id, jobId);
-      if (suppressed > 0) {
-        console.log(`[poll] Suppressed ${suppressed} stale notification(s) for ${issue.identifier} (superseded by new dispatch)`);
-      }
+    const suppressed = suppressStaleNotifications(issue.id, jobId);
+    if (suppressed > 0) {
+      console.log(`[poll] Suppressed ${suppressed} stale notification(s) for ${issue.identifier} (superseded by new dispatch)`);
+    }
 
-      const doPostDispatch = opts.onPostDispatch ?? postDispatch;
-      await doPostDispatch(config, provider, issue, mapping, result.ghToken, jobId, result.executionMode);
+    const doPostDispatch = opts.onPostDispatch ?? postDispatch;
+    await doPostDispatch(config, provider, issue, mapping, result.ghToken, jobId, result.executionMode);
 
-      // No-op unless the caller passed branchInfo — the shadow Fly dispatch
-      // deliberately passes none, so "both" mode posts exactly once.
-      if (opts.branchInfo) {
-        postBranchComment(provider, issue, opts.branchInfo.fieldValue, opts.branchInfo.defaultBranch, opts.phase);
-      }
+    if (opts.branchInfo) {
+      postBranchComment(provider, issue, opts.branchInfo.fieldValue, opts.branchInfo.defaultBranch, opts.phase);
+    }
 
-      if (result.statusComment) {
-        postStatusComment(provider, issue.id, {
-          type: "machine_created",
-          machineName: result.statusComment.machineName,
-        }, result.statusComment.logsUrl).catch((err) => {
-          console.error(`[poll] Failed to post machine_created status for ${issue.identifier}:`, err);
-        });
-      }
+    if (result.statusComment) {
+      postStatusComment(provider, issue.id, {
+        type: "machine_created",
+        machineName: result.statusComment.machineName,
+      }, result.statusComment.logsUrl).catch((err) => {
+        console.error(`[poll] Failed to post machine_created status for ${issue.identifier}:`, err);
+      });
     }
 
     if (result.dispatchedLogLine) {
@@ -2125,102 +1949,6 @@ export async function dispatchSession(
   }
 
   return { admitted: true, machineId: result.machineId, executionMode: result.executionMode };
-}
-
-// ---------- Dispatch: Fly Machines ----------
-
-// Exported for direct testing of the launch contract — see the matching comment on
-// dispatchGitHubActions. Not part of the module's public API otherwise.
-export async function dispatchFlyMachine(
-  config: AppConfig,
-  provider: TicketingProvider,
-  issue: DispatchableIssue,
-  mapping: RepoMapping,
-  prior: { count: number; lastDispatchedAt: number | null },
-  runnerMode: string,
-  baseBranch: string,
-  /** The validated "AI-Implement Base Branch" field value, or null when unset. */
-  baseBranchFieldValue: string | null,
-  shadow = false,
-): Promise<void> {
-  if (mapping.provider === "bedrock") {
-    const level = shadow ? "warn" : "error";
-    console[level](
-      `[poll] ${shadow ? "Shadow Fly dispatch skipped" : "Cannot dispatch"} ${issue.identifier} via Fly Machines: provider=bedrock is not supported on fly-machines`,
-    );
-    return;
-  }
-
-  if (!config.flySessionsToken || !config.flySessionsApp) {
-    const level = shadow ? "warn" : "error";
-    console[level](`[poll] ${shadow ? "Shadow Fly dispatch skipped" : "Cannot dispatch"} ${issue.identifier} via Fly Machines: FLY_SESSIONS_TOKEN or FLY_SESSIONS_APP not set`);
-    return;
-  }
-
-  if (!config.anthropicApiKey && !config.claudeOAuthToken && issue.issueModels === undefined && !isManagedProject(issue.scopeKey)) {
-    const level = shadow ? "warn" : "error";
-    console[level](`[poll] ${shadow ? "Shadow Fly dispatch skipped" : "Cannot dispatch"} ${issue.identifier} via Fly Machines: neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN is set`);
-    return;
-  }
-
-  await dispatchSession(config, provider, issue, mapping, prior, runnerMode, {
-    phase: "implementation",
-    tokenTtlSeconds: implementationTtlSeconds(mapping.maxJobMinutes),
-    doMarkDispatched: !shadow,
-    shadow,
-    backendKind: "fly-machines",
-    managedAuth: { runtime: getModelAuthRuntime(config), workflowFile: mapping.workflowFile },
-    isDefinitiveLaunchFailure: isDefinitiveFlyRejectionError,
-    branchInfo: shadow ? undefined : { fieldValue: baseBranchFieldValue, defaultBranch: mapping.defaultBranch },
-    backend: async (input) => {
-      const launched = await launchImplementationFlySession({ config, issue, mapping, baseBranch, shadow, input, isGroupingParentDispatch, dispatchId: input.dispatchId });
-      // postDispatch reads ghToken only for GitHub Actions, so the session result never carries one.
-      return { ...launched, ghToken: "" };
-    },
-  });
-}
-
-// ---------- Dispatch: Local Docker ----------
-
-// Exported for direct testing of the pre-launch-failure release path — see the matching
-// comment on dispatchGitHubActions.
-export async function dispatchLocalDocker(
-  config: AppConfig,
-  provider: TicketingProvider,
-  issue: DispatchableIssue,
-  mapping: RepoMapping,
-  prior: { count: number; lastDispatchedAt: number | null },
-  runnerMode: string,
-  baseBranch: string,
-  /** The validated "AI-Implement Base Branch" field value, or null when unset. Distinct
-   *  from baseBranch, which also covers the feature-branch-grouping fallback. */
-  baseBranchFieldValue: string | null,
-): Promise<void> {
-  if (mapping.provider === "bedrock") {
-    console.error(`[poll] Cannot dispatch ${issue.identifier} via local Docker: provider=bedrock is not supported on container runners`);
-    return;
-  }
-
-  if (!config.anthropicApiKey && !config.claudeOAuthToken && issue.issueModels === undefined && !isManagedProject(issue.scopeKey)) {
-    console.error(`[poll] Cannot dispatch ${issue.identifier} via local Docker: neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN is set`);
-    return;
-  }
-
-  await dispatchSession(config, provider, issue, mapping, prior, runnerMode, {
-    phase: "implementation",
-    tokenTtlSeconds: implementationTtlSeconds(mapping.maxJobMinutes),
-    doMarkDispatched: true,
-    shadow: false,
-    backendKind: "local-docker",
-    managedAuth: { runtime: getModelAuthRuntime(config), workflowFile: mapping.workflowFile },
-    isDefinitiveLaunchFailure: isDefinitiveLocalDockerLaunchFailure,
-    branchInfo: { fieldValue: baseBranchFieldValue, defaultBranch: mapping.defaultBranch },
-    backend: async (input) => {
-      const launched = await launchImplementationLocalSession({ config, issue, mapping, baseBranch, input, isGroupingParentDispatch, dispatchId: input.dispatchId });
-      // postDispatch reads ghToken only for GitHub Actions, so the session result never carries one.
-      return { ...launched, ghToken: "" };
-    },
-  });
 }
 
 // ---------- Shared post-dispatch logic ----------
@@ -2467,7 +2195,7 @@ function ttlStopRunnerForJob(config: AppConfig, job: Job): (() => Promise<boolea
  *   covers both "the launch was never attempted" (safe to confirm) AND "GitHub/Fly/local
  *   accepted the launch but the process crashed before `appendLog` recorded the job row"
  *   (a live run with no way to look it up — the exact gap the second review round on PR
- *   #681 flagged: `dispatchGitHubActions` calls `dispatchWorkflow` before `appendLog`, and
+ *   #681 flagged: a launch calls the backend before `appendLog`, and
  *   the Fly/local session backends create the machine/container before returning the ID
  *   `appendLog` records). The admission row alone carries no owner/repo/workflow/machine
  *   identity to check against a backend directly, so there is no way to tell these two
@@ -2884,14 +2612,12 @@ async function monitorFlyMachineJob(
   // Check machine age timeout — also destroy the machine to stop accruing cost
   if (Date.now() - job.dispatchedAt > jobTimeoutMs(job)) {
     // Fetch logs before destroying so the machine is still accessible
-    if (job.runnerMode !== "shadow") {
-      await postSessionLogs(config, provider, job, "machine_timeout");
-    }
+    await postSessionLogs(config, provider, job, "machine_timeout");
 
     const elapsedMin = Math.round((Date.now() - job.dispatchedAt) / 60000);
 
-    // Post timeout status comment to Linear (best-effort, skip shadow jobs)
-    if (job.runnerMode !== "shadow" && job.issueId) {
+    // Post timeout status comment to Linear (best-effort)
+    if (job.issueId) {
       const machineLogsUrl = `https://fly.io/apps/${config.flySessionsApp}/machines/${job.machineId}`;
       postStatusComment(provider, job.issueId, {
         type: "timeout",
@@ -2999,9 +2725,9 @@ async function monitorFlyMachineJob(
     if (machineConclusion !== "destroyed") {
       // Fetch logs before destroy on failure — machine is still accessible here.
       // Skip for "destroyed" (manual/external destroy; machine is already gone).
-      if (jobStatus === "failed" && job.runnerMode !== "shadow") {
+      if (jobStatus === "failed") {
         await postSessionLogs(config, provider, job, "session_failed");
-      } else if (reviewNeedsAttention && job.runnerMode !== "shadow") {
+      } else if (reviewNeedsAttention) {
         await postSessionLogs(config, provider, job, "post_push_review_not_approved");
       }
 
@@ -3030,8 +2756,8 @@ async function monitorFlyMachineJob(
       await finalizeImplementation({ kind: "no_work" }, provider, flyWatchdogConfig, job);
     }
 
-    // Post machine_destroyed status comment to Linear (best-effort, skip shadow jobs)
-    if (job.runnerMode !== "shadow" && job.issueId) {
+    // Post machine_destroyed status comment to Linear (best-effort)
+    if (job.issueId) {
       const machineLogsUrl = `https://fly.io/apps/${config.flySessionsApp}/machines/${job.machineId}`;
       postStatusComment(provider, job.issueId, {
         type: "machine_destroyed",
@@ -3462,45 +3188,6 @@ async function processReconciliations(registry: ProviderRegistry): Promise<void>
 
 // ---------- Late Review Fix Queue ----------
 
-/**
- * Final admission authority for gap-fill dispatch (review-fix and comment gap-fill):
- * one transaction reserves per-team capacity and PR-scoped occupancy, and records the
- * dispatch identity, before any credential mint or launch call. `canDispatch` (checked
- * earlier by both callers) is only the non-transactional preview — this closes the race
- * window between that preview and the actual launch (AII-787).
- */
-function acquireGapfillAdmission(input: {
-  dispatchId: string;
-  issueId: string;
-  teamKey: string;
-  maxInProgressAiIssues: number;
-  backend: "github-actions" | "fly-machines" | "local-docker";
-  installationId: string;
-  repository: string;
-  prNumber: number;
-  prDispatchBudget?: number;
-  humanRequested?: boolean;
-}): ReturnType<typeof acquireAdmission> {
-  return acquireAdmission({
-    dispatchId: input.dispatchId,
-    mappingKey: input.teamKey,
-    scope: {
-      kind: "pr",
-      issueId: input.issueId,
-      installationId: input.installationId,
-      repository: input.repository,
-      prNumber: input.prNumber,
-    },
-    kind: "gap-fill",
-    backend: input.backend,
-    lifecycleOwner: { kind: "legacy" },
-    cap: input.maxInProgressAiIssues,
-    prDispatchBudget: input.prDispatchBudget,
-    humanRequested: input.humanRequested,
-    parked: isParked(input.issueId, "gap-analysis"),
-  });
-}
-
 export async function processReviewFixQueue(config: AppConfig, _registry: ProviderRegistry): Promise<void> {
   const pending = getPendingReviewFixes();
   if (pending.length === 0) return;
@@ -3555,510 +3242,6 @@ export async function processReviewFixQueue(config: AppConfig, _registry: Provid
       }
     } catch (err) {
       console.warn(`[review-fix] Could not process feedback for #${fix.id}; keeping pending:`, err);
-    }
-  }
-}
-
-// C7a rollback boundary: retained without a caller until C7b removes the Legacy drain.
-// Referencing the function keeps noUnusedLocals enabled without invoking it.
-void processLegacyReviewFixQueue;
-
-async function processLegacyReviewFixQueue(config: AppConfig, registry: ProviderRegistry): Promise<void> {
-  const pending = getPendingReviewFixes();
-  if (pending.length === 0) return;
-
-  console.log(`[review-fix] Processing ${pending.length} pending review fix run(s)`);
-
-  const teamRepoMap = getMappings();
-
-  for (const fix of pending) {
-    try {
-      const [fixOwner, fixRepo] = fix.repo.split("/");
-      const previousDispatch = getLatestDispatchForPr(fixOwner, fixRepo, fix.prNumber);
-      const mappingEntry = Object.entries(teamRepoMap).find(
-        ([key, mapping]) => `${mapping.owner}/${mapping.repo}` === fix.repo &&
-          (!previousDispatch?.teamKey || key === previousDispatch.teamKey),
-      );
-
-      if (!mappingEntry) {
-        console.warn(`[review-fix] No mapping found for repo ${fix.repo}, skipping review fix #${fix.id}`);
-        updateReviewFixStatus(fix.id, "skipped");
-        continue;
-      }
-
-      const [scopeKey, mapping] = mappingEntry;
-      const runnerMode = getRunnerMode().mode;
-      // The repository's auto-fix owns the PR: the ledger findings stay for LateExternalReview, nothing dispatches.
-      if (resolveReviewProcess(mapping.reviewProcess).fixer === "repository") {
-        updateReviewFixStatus(fix.id, "skipped");
-        console.log(`[review-fix] Project ${fix.repo} delegates fixes to the repository `
-          + `(${resolveReviewProcess(mapping.reviewProcess).id}), skipping review fix #${fix.id}`);
-        continue;
-      }
-      if (mapping.ticketingProvider === "filesystem" && runnerMode !== "local") {
-        console.warn(`[review-fix] Filesystem project ${scopeKey} requires local runner mode`);
-        updateReviewFixStatus(fix.id, "skipped");
-        continue;
-      }
-      if (mapping.paused) {
-        console.log(`[review-fix] Project ${mapping.owner}/${mapping.repo} is paused, skipping review fix #${fix.id}`);
-        updateReviewFixStatus(fix.id, "skipped");
-        continue;
-      }
-
-      const prBudget = resolvePrDispatchBudget(mapping);
-      const gateDecision = canDispatch({
-        issueId: fix.issueId,
-        kind: "gap-fill",
-        teamKey: scopeKey,
-        maxInProgressAiIssues: mapping.maxInProgressAiIssues,
-        prUrl: `https://github.com/${fix.repo}/pull/${fix.prNumber}`,
-        prDispatchBudget: prBudget,
-        humanRequested: false,
-      });
-      if (!gateDecision.ok) {
-        if (gateDecision.reason === "pr_budget") {
-          await firePrBudgetPark(config, registry, mapping, fix.issueId, { project: scopeKey, identifier: fix.issueIdentifier }, fix.repo, fix.prNumber, prBudget);
-        }
-        console.log(`[review-fix] Deferring review fix #${fix.id} for PR #${fix.prNumber}: ${gateDecision.reason}`);
-        continue;
-      }
-
-      let runnerCallbackUrl = "";
-      let runToken = "";
-      let runProgressToken = "";
-      let mintedPublicationToken: string | undefined;
-      let dispatchId: string | undefined;
-      // This snapshot defines the findings this specific gap-fill dispatch is
-      // allowed to resolve. Findings that arrive after the snapshot remain open
-      // for a later queue event rather than being cleared by an older run.
-      const openFindings = listOpenReviewFindings(fix.repo, fix.prNumber);
-      const [owner] = fix.repo.split("/");
-      const ghToken = await getInstallationToken(config.githubAppId, config.githubAppPrivateKey, owner);
-      const installationId = String(await getInstallationId(config.githubAppId, config.githubAppPrivateKey, owner));
-
-      let prState: Awaited<ReturnType<typeof getPullRequestState>>;
-      try {
-        prState = await getPullRequestState(ghToken, mapping.owner, mapping.repo, fix.prNumber);
-      } catch {
-        // A transport error or timeout is as inconclusive as an HTTP error.
-        // The outer catch marks items failed, so handle lookup failures here
-        // to preserve this item for a later poll.
-        console.warn(`[review-fix] PR state lookup failed for #${fix.prNumber}; deferring review fix #${fix.id}`);
-        continue;
-      }
-      if (prState === null) {
-        // A transient GitHub lookup failure is not evidence that this PR is
-        // still open. Leave the item pending for a later poll instead of
-        // launching a runner against a PR that may already have merged.
-        console.warn(`[review-fix] PR state unavailable for #${fix.prNumber}; deferring review fix #${fix.id}`);
-        continue;
-      }
-      if (shouldSkipReviewFix(prState)) {
-        console.log(`[review-fix] PR #${fix.prNumber} is ${prState?.merged ? "merged" : "closed"}, skipping review fix #${fix.id}`);
-        updateReviewFixStatus(fix.id, "skipped");
-        continue;
-      }
-
-      let issueDescription: string | null = null;
-      if (fix.issueIdentifier) {
-        try {
-          const provider = await registry.forMapping(mapping);
-          const issue = await provider.findByKey(fix.issueIdentifier);
-          issueDescription = issue?.description ?? null;
-        } catch (err) {
-          console.error(`[review-fix] Failed to fetch issue ${fix.issueIdentifier} for review fix #${fix.id}:`, err);
-        }
-      }
-
-      // One admission contract shared with the durable path: every open finding is rendered
-      // in full or the item stays pending. The installation token above is for repository
-      // reads only; preparation precedes admission and runner launch-token minting, so an
-      // overflow leaks neither, and dispatchFindingIds is exactly the rendered set.
-      const prepared = prepareReviewFixTask({
-        prNumber: fix.prNumber,
-        reason: fix.reason,
-        findings: openFindings.map((finding) => ({
-          finding_key: finding.findingKey,
-          source: finding.source,
-          severity: finding.severity,
-          path: finding.path ?? null,
-          line: finding.line ?? null,
-          body: finding.body,
-          url: finding.url ?? null,
-        })),
-        issueDescription,
-      });
-      if (prepared.status === "incomplete") {
-        console.warn(`[review-fix] Incomplete feedback (${prepared.category}) for PR #${fix.prNumber}; keeping review fix #${fix.id} pending: ${previewReviewFixText(prepared.reason)}`);
-        continue;
-      }
-      const taskDescription = prepared.text;
-      const dispatchFindingIds = openFindings.map((finding) => finding.id);
-
-      if (config.runnerCallbackBaseUrl && config.runnerTokenSecret) {
-        // Gap-fill dispatches run the implementation workflow and can take as
-        // long as the initial implementation, even though they report back as
-        // gap-analysis so Linear status does not regress.
-        dispatchId = crypto.randomUUID();
-        const minted = mintLaunchTokens({
-          issueId: fix.issueId,
-          mappingTeamKey: scopeKey,
-          phase: "gap-analysis",
-          dispatchId,
-          ttlSeconds: implementationTtlSeconds(mapping.maxJobMinutes),
-          secret: config.runnerTokenSecret,
-          repository: `${mapping.owner}/${mapping.repo}`,
-        });
-        runnerCallbackUrl = config.runnerCallbackBaseUrl;
-        runToken = minted.runToken;
-        runProgressToken = minted.runProgressToken;
-        mintedPublicationToken = minted.runPublicationToken;
-      }
-
-      if (runnerMode === "local") {
-        if (mapping.provider === "bedrock") {
-          console.error(`[review-fix] Cannot dispatch ${fix.issueIdentifier ?? fix.issueId} via local Docker: provider=bedrock not supported`);
-          updateReviewFixStatus(fix.id, "failed");
-          continue;
-        }
-        if (!dispatchId) dispatchId = crypto.randomUUID();
-        const admission = acquireGapfillAdmission({
-          dispatchId,
-          issueId: fix.issueId,
-          teamKey: scopeKey,
-          maxInProgressAiIssues: mapping.maxInProgressAiIssues,
-          backend: "local-docker",
-          installationId,
-          repository: fix.repo,
-          prNumber: fix.prNumber,
-          prDispatchBudget: prBudget,
-          humanRequested: false,
-        });
-        if (!admission.ok) {
-          if (admission.reason === "budget_exhausted") {
-            await firePrBudgetPark(config, registry, mapping, fix.issueId, { project: scopeKey, identifier: fix.issueIdentifier }, fix.repo, fix.prNumber, prBudget);
-          }
-          console.log(`[review-fix] Deferring local review fix #${fix.id} for PR #${fix.prNumber}: ${admission.reason}`);
-          continue;
-        }
-        let reviewFixDecision: Extract<ManagedDispatchDecision, { kind: "legacy" | "launch" }> = { kind: "legacy" };
-        const reviewFixRuntime = getModelAuthRuntime(config);
-        if (isManagedProject(scopeKey)) {
-          let decision: ManagedDispatchDecision;
-          try {
-            decision = await prepareManagedDispatch(
-              { dispatchId, projectKey: scopeKey, backend: "local-docker", owner: mapping.owner, repo: mapping.repo, workflowFile: mapping.workflowFile },
-              reviewFixRuntime,
-            );
-          } catch (err) {
-            releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-            throw err;
-          }
-          console.log(`[review-fix] Managed dispatch for review fix #${fix.id}: ${decision.kind}${"code" in decision ? ` (${decision.code})` : ""}`);
-          if (decision.kind === "legacy" || decision.kind === "launch") {
-            reviewFixDecision = decision;
-          } else {
-            releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-            console.log(`[review-fix] ${refusalText(decision)} (${fix.issueIdentifier ?? fix.issueId})`);
-            if (decision.kind === "refuse") updateReviewFixStatus(fix.id, "failed");
-            continue;
-          }
-        }
-        let launchStarted = false;
-        let localMachineNonce: string | undefined;
-        let container: Awaited<ReturnType<typeof dispatchLocalGapfill>>;
-        try {
-          // The child boots repo-scoped; a mint failure aborts the launch (no broad fallback).
-          const childToken = await getTargetRepoToken(config, mapping.owner, mapping.repo);
-          container = await dispatchLocalGapfill({
-            mapping,
-            dispatchId,
-            issue: {
-              id: fix.issueId,
-              identifier: fix.issueIdentifier ?? fix.issueId,
-              title: `Review feedback fix for PR #${fix.prNumber}`,
-              description: taskDescription,
-            },
-            prNumber: fix.prNumber,
-            githubToken: childToken,
-            image: config.localRunnerImage,
-            orchestratorUrl: config.localRunnerOrchestratorUrl ?? config.runnerCallbackBaseUrl ?? `http://host.docker.internal:${config.healthPort}`,
-            runnerCallbackUrl: runnerCallbackUrl || undefined,
-            runToken: runToken || undefined,
-            runProgressToken: runProgressToken || undefined,
-            runPublicationToken: mintedPublicationToken,
-            anthropicApiKey: reviewFixDecision.kind === "launch" ? undefined : config.anthropicApiKey,
-            claudeOAuthToken: reviewFixDecision.kind === "launch" ? undefined : config.claudeOAuthToken,
-            retryPolicy: getRetryPolicy(),
-            onBeforeLaunch: (nonce) => { localMachineNonce = nonce; launchStarted = true; },
-            ...(reviewFixDecision.kind === "launch"
-              ? {
-                  managed: {
-                    decision: reviewFixDecision,
-                    modelAuthUrl: config.localRunnerOrchestratorUrl ?? config.runnerCallbackBaseUrl ?? `http://host.docker.internal:${config.healthPort}`,
-                  },
-                }
-              : {}),
-          });
-        } catch (err) {
-          settleLaunch(reviewFixDecision, classifyLaunchError("local-docker", launchStarted, err), reviewFixRuntime);
-          if (!launchStarted) releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-          throw err;
-        }
-        const prior = countPriorDispatches(fix.issueId, "implementation");
-        const jobId = appendLog({
-          issueId: fix.issueId,
-          issueIdentifier: fix.issueIdentifier ?? undefined,
-          issueTitle: `Review feedback fix for PR #${fix.prNumber}`,
-          teamKey: scopeKey,
-          repo: fix.repo,
-          dispatchId,
-          admissionGeneration: admission.record.generation,
-          dispatchNumber: prior.count + 1,
-          executionMode: "local-docker",
-          runnerMode,
-          sessionImage: config.localRunnerImage,
-          machineNonce: localMachineNonce,
-          machineId: container.containerId,
-          computeStartedAt: Date.now(),
-          phase: "gap-analysis",
-          ...(await reviewFixAccounting(registry, mapping, fix)),
-        });
-        updateJobPrUrl(jobId, `https://github.com/${fix.repo}/pull/${fix.prNumber}`);
-        if (dispatchId) {
-          recordReviewFixDispatch({ queueId: fix.id, dispatchId, repo: fix.repo,
-            prNumber: fix.prNumber, findingIds: dispatchFindingIds });
-        }
-        suppressStaleNotifications(fix.issueId, jobId);
-        updateReviewFixStatus(fix.id, "dispatched");
-        console.log(`[review-fix] Dispatched local review fix for ${fix.issueIdentifier ?? fix.issueId} (PR #${fix.prNumber}, container: ${container.containerId})`);
-        continue;
-      }
-
-      // Final admission authority: one transaction reserves team capacity and PR-scoped
-      // occupancy before any credential mint or launch call. gateDecision (checked above)
-      // is only the preview. Reuse a dispatchId already minted above (callback configured);
-      // otherwise mint one now so the reservation and this launch share one stable identity.
-      if (!dispatchId) dispatchId = crypto.randomUUID();
-      const admission = acquireGapfillAdmission({
-        dispatchId,
-        issueId: fix.issueId,
-        teamKey: scopeKey,
-        maxInProgressAiIssues: mapping.maxInProgressAiIssues,
-        backend: "github-actions",
-        installationId,
-        repository: fix.repo,
-        prNumber: fix.prNumber,
-        prDispatchBudget: prBudget,
-        humanRequested: false,
-      });
-      if (!admission.ok) {
-        if (admission.reason === "budget_exhausted") {
-          await firePrBudgetPark(config, registry, mapping, fix.issueId, { project: scopeKey, identifier: fix.issueIdentifier }, fix.repo, fix.prNumber, prBudget);
-        }
-        console.log(`[review-fix] Deferring review fix #${fix.id} for PR #${fix.prNumber}: ${admission.reason}`);
-        continue;
-      }
-
-      // Managed model authentication (AII-1420): decided after admission and before any launch call.
-      let ghaFixDecision: Extract<ManagedDispatchDecision, { kind: "legacy" | "launch" }> = { kind: "legacy" };
-      const ghaFixRuntime = getModelAuthRuntime(config);
-      if (isManagedProject(scopeKey, dispatchId)) {
-        let decision: ManagedDispatchDecision;
-        try {
-          decision = await prepareManagedDispatch(
-            { dispatchId, projectKey: scopeKey, backend: "github-actions", owner: mapping.owner, repo: mapping.repo, workflowFile: mapping.workflowFile },
-            ghaFixRuntime,
-          );
-        } catch (err) {
-          releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-          throw err;
-        }
-        console.log(`[review-fix] Managed dispatch for review fix #${fix.id}: ${decision.kind}${"code" in decision ? ` (${decision.code})` : ""}`);
-        if (decision.kind === "legacy" || decision.kind === "launch") {
-          ghaFixDecision = decision;
-        } else {
-          releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-          console.log(`[review-fix] ${refusalText(decision)} (${fix.issueIdentifier ?? fix.issueId})`);
-          if (decision.kind === "refuse") updateReviewFixStatus(fix.id, "failed");
-          continue;
-        }
-      }
-
-      // Everything below is pure prep — no launch call has fired yet. A throw anywhere in
-      // here (e.g. a workflow-capabilities probe failure) is by construction a definitive
-      // non-launch, so it releases the reservation and rethrows for the outer per-item catch
-      // to log and mark the item failed, unlike dispatchWorkflow below, whose failure is
-      // handled explicitly (release only on !result.success, held otherwise).
-      let runnerImage: string | undefined;
-      let reviewFixContract: WorkflowContract;
-      let reviewFixInputs: DispatchInputs;
-      try {
-        runnerImage = await resolveDispatchRunnerImage(config, mapping, ghToken);
-
-        const reviewFixCapabilities = await resolveWorkflowCapabilities({
-          owner: mapping.owner,
-          repo: mapping.repo,
-          workflowFile: mapping.workflowFile,
-          token: ghToken,
-          ref: mapping.defaultBranch,
-        });
-        reviewFixContract = reviewFixCapabilities.contract;
-        const ghaFixCredentials = ghaManagedCredentials(ghaFixDecision, config.runnerCallbackBaseUrl, { extraEnv: mapping.extraEnv });
-        assertPrivateTransportForCredentials(
-          ghaFixCredentials, reviewFixCapabilities,
-          `${mapping.owner}/${mapping.repo}/${mapping.workflowFile}@${mapping.defaultBranch}`,
-        );
-        assertExecutionPolicyCapability(
-          ghaFixCredentials, reviewFixCapabilities,
-          `${mapping.owner}/${mapping.repo}/${mapping.workflowFile}@${mapping.defaultBranch}`,
-        );
-        const runPublicationToken = reviewFixContract === "envelope" && reviewFixCapabilities.supportsRunPublicationToken
-          ? mintedPublicationToken
-          : undefined;
-
-        const fixIssue = {
-          id: fix.issueId,
-          identifier: fix.issueIdentifier ?? fix.issueId,
-          title: `Review feedback fix for PR #${fix.prNumber}`,
-          description: taskDescription,
-        };
-
-        reviewFixInputs = reviewFixContract === "envelope"
-          ? buildEnvelopeDispatchInputs(mapping, fixIssue, {
-              runnerPhase: "gap-analysis",
-              prNumber: String(fix.prNumber),
-              runnerCallbackUrl: runnerCallbackUrl || undefined,
-              runToken,
-              runProgressToken,
-              runPublicationToken,
-              privateTransport: reviewFixCapabilities.supportsPrivateRunConfig === true,
-              credentials: ghaFixCredentials,
-              ...managedRunConfigFields(ghaFixDecision),
-              runnerImage,
-              retryPolicy: getRetryPolicy(),
-              repoPromptFiles: getRepoPromptFiles() === "ignore" ? "ignore" : undefined,
-            })
-          : {
-              issue_id: fix.issueId,
-              issue_identifier: fix.issueIdentifier ?? fix.issueId,
-              issue_title: `Review feedback fix for PR #${fix.prNumber}`,
-              issue_description: taskDescription,
-              pr_number: String(fix.prNumber),
-              runner_phase: "gap-analysis" as const,
-              ...providerDispatchFields(mapping),
-              ...capDispatchFields(mapping),
-              ...skillsRepoDispatchFields(mapping),
-              // No profilesDispatchFields here: profiles are per-issue (read off the fresh
-              // TicketIssue at poll time), and review-fix queue entries only persist the
-              // issue id — re-fetching the ticket just for profiles isn't worth it for a
-              // gap-fill pass on a PR the profile-aware initial run already produced.
-              runner_callback_url: runnerCallbackUrl,
-              run_token: runToken,
-              run_progress_token: runProgressToken,
-              ...(runnerImage ? { runner_image: runnerImage } : {}),
-            };
-      } catch (err) {
-        settleLaunch(ghaFixDecision, "rejected", ghaFixRuntime);
-        releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-        throw err;
-      }
-
-      let result: Awaited<ReturnType<typeof dispatchWorkflow>>;
-      try {
-        result = await dispatchWorkflow(ghToken, mapping, reviewFixInputs, { returnRunDetails: true });
-      } catch (err) {
-        settleLaunch(ghaFixDecision, "unknown", ghaFixRuntime);
-        throw err;
-      }
-      settleLaunch(ghaFixDecision, ghaLaunchOutcome(result), ghaFixRuntime);
-
-      if (!result.success) {
-        if (result.outcome !== "rejected") {
-          // GitHub may have started the run despite a lost/5xx response. Leave a job
-          // identity for the monitor and stale-admission oracle to reconcile.
-          const prior = countPriorDispatches(fix.issueId, "gap-analysis");
-          const jobId = appendLog({
-            issueId: fix.issueId,
-            issueIdentifier: fix.issueIdentifier ?? undefined,
-            issueTitle: `Review feedback fix for PR #${fix.prNumber}`,
-            teamKey: scopeKey,
-            repo: fix.repo,
-            dispatchId,
-            admissionGeneration: admission.record.generation,
-            dispatchNumber: prior.count + 1,
-            executionMode: "github-actions",
-            runnerMode: "default",
-            contract: reviewFixContract,
-            phase: "gap-analysis",
-            ...(await reviewFixAccounting(registry, mapping, fix)),
-          });
-          updateJobPrUrl(jobId, `https://github.com/${fix.repo}/pull/${fix.prNumber}`);
-          recordReviewFixDispatch({ queueId: fix.id, dispatchId, repo: fix.repo,
-            prNumber: fix.prNumber, findingIds: dispatchFindingIds });
-          suppressStaleNotifications(fix.issueId, jobId);
-          console.warn(`[review-fix] Unknown GitHub launch outcome for PR #${fix.prNumber}; retained dispatch ${dispatchId} for reconciliation`);
-        }
-        if (result.outcome === "rejected") {
-          try {
-            await surfaceDispatchFailure(
-              result, config.notifyType, config.notifyWebhookUrl,
-              {
-                site: "review-fix",
-                issueId: fix.issueId,
-                issueIdentifier: fix.issueIdentifier ?? undefined,
-                issueTitle: `Review feedback fix for PR #${fix.prNumber}`,
-                teamKey: scopeKey,
-                repo: fix.repo,
-                workflowFile: mapping.workflowFile,
-                contract: reviewFixContract,
-                phase: "gap-analysis",
-                ...(await reviewFixAccounting(registry, mapping, fix)),
-              },
-            );
-          } catch (err) {
-            console.error(`[review-fix] Failed to report rejected dispatch for PR #${fix.prNumber}:`, err);
-          } finally {
-            releaseAdmission(admission.record.dispatchId, admission.record.lifecycleOwner, admission.record.generation, "launch_rejected");
-          }
-        }
-        updateReviewFixStatus(fix.id, result.outcome === "rejected" ? "failed" : "dispatched");
-        continue;
-      }
-
-      const prior = countPriorDispatches(fix.issueId, "gap-analysis");
-      const jobId = appendLog({
-        issueId: fix.issueId,
-        issueIdentifier: fix.issueIdentifier ?? undefined,
-        issueTitle: `Review feedback fix for PR #${fix.prNumber}`,
-        teamKey: scopeKey,
-        repo: fix.repo,
-        dispatchId,
-        admissionGeneration: admission.record.generation,
-        dispatchNumber: prior.count + 1,
-        executionMode: "github-actions",
-        runnerMode: "default",
-        contract: reviewFixContract,
-        phase: "gap-analysis",
-        ...(await reviewFixAccounting(registry, mapping, fix)),
-      });
-      updateJobPrUrl(jobId, `https://github.com/${fix.repo}/pull/${fix.prNumber}`);
-      if (dispatchId) {
-        recordReviewFixDispatch({
-          queueId: fix.id,
-          dispatchId,
-          repo: fix.repo,
-          prNumber: fix.prNumber,
-          findingIds: dispatchFindingIds,
-        });
-      }
-      suppressStaleNotifications(fix.issueId, jobId);
-      updateReviewFixStatus(fix.id, "dispatched");
-      console.log(`[review-fix] Dispatched review fix for ${fix.issueIdentifier ?? fix.issueId} (PR #${fix.prNumber} in ${fix.repo}, image: ${runnerImage ?? "workflow-default"})`);
-    } catch (err) {
-      console.error(`[review-fix] Error processing review fix #${fix.id}:`, err);
-      updateReviewFixStatus(fix.id, "failed");
     }
   }
 }

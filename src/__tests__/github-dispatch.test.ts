@@ -257,7 +257,7 @@ describe("legacy dispatch shape regression pin (case b)", () => {
     const issue = { ...baseIssue, profiles: [] as string[] };
     const baseBranch = "main"; // same as defaultBranch
 
-    // Mirrors the inline assembly in dispatchGitHubActions for legacy mode
+    // Mirrors the inline assembly in prepareImplementationLaunch for legacy mode
     const legacyInputs = {
       issue_id: issue.id,
       issue_identifier: issue.identifier,
@@ -303,7 +303,7 @@ describe("legacy dispatch shape regression pin (case b)", () => {
     // synced version of claude-implement.yml (unlike `profiles`, which predates the
     // envelope) — see docs/workflow-envelope.md. Forwarding it on the legacy contract
     // would 422 every dispatch for an assigned ticket, the common case. Mirrors the
-    // inline assembly in dispatchGitHubActions for legacy mode.
+    // inline assembly in prepareImplementationLaunch for legacy mode.
     const mapping = makeMapping();
     const issue = { ...baseIssue, profiles: [] as string[], assigneeName: "Paz" };
     const baseBranch = "main"; // same as defaultBranch

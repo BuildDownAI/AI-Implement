@@ -284,7 +284,7 @@ The submit is skipped when that row is still `dispatched` or `running`: that run
 
 ## One writer per PR
 
-Every dispatch path — the poll loop, the review-fix drain (`processReviewFixQueue`), and the comment gap-fill drain (`drainCommentGapfillQueue`) — asks one predicate before starting a run: `canDispatch` (`src/dispatch-gate.ts:24-64`). It is keyed by **issue id, not PR**: every gap-fill run record carries its issue's id, so "a run for this issue is in flight" already means "a run is writing to this issue's PR" (ADR 026).
+Every dispatch path — the poll loop and the comment gap-fill drain (`drainCommentGapfillQueue`) — asks one predicate before starting a run: `canDispatch` (`src/dispatch-gate.ts:24-64`). It is keyed by **issue id, not PR**: every gap-fill run record carries its issue's id, so "a run for this issue is in flight" already means "a run is writing to this issue's PR" (ADR 026).
 
 `canDispatch` checks, in this order, stopping at the first match:
 
@@ -379,7 +379,7 @@ applies to implementation dispatches, never planning.
 
 The poll drain never launches a runner, mints launch tokens, or reserves capacity. `ReviewFixPR` and `ReviewFixAttempt` own feedback loading, delegation, budget checks, admission and launch. Automatic attempts use the resolved backend: GitHub Actions probes workflow capabilities, Fly Machines requires a sessions app and token and a non-Bedrock provider, and Local Docker uses its configured image. See the [runbook](./restate-review-fix-pilot.md).
 
-The Legacy drain and its helpers remain dormant for rollback until C7b removes them. Legacy runs already in flight retain their Legacy monitors. The cutover requires the operator's OK at the final roll-up.
+The old review-fix dispatch path is gone. Legacy runs already in flight retain their Legacy monitors. The cutover requires the operator's OK at the final roll-up.
 
 The synthesized issue title is `Review feedback fix for PR #<n>`, and the phase is reported as `gap-analysis` so the ticket's status does not regress to in-progress for what is a follow-up pass.
 
@@ -437,7 +437,7 @@ See [ADR 028](adr/028-the-fixing-agent-dispositions-each-finding-and-may-defer-o
 
 ## Task-text admission budgets (AII-1006)
 
-`prepareReviewFixTask` (`src/review-fix-queue.ts`) is the one admission contract for both the durable loader (`loadPendingReviewFixFeedback`) and the dormant Legacy drain. Review feedback is never clipped: a set over any budget is rejected whole, with a category.
+`prepareReviewFixTask` (`src/review-fix-queue.ts`) is the one admission contract for the durable loader (`loadPendingReviewFixFeedback`). Review feedback is never clipped: a set over any budget is rejected whole, with a category.
 
 | Budget | Limit | Category |
 |---|---|---|
@@ -446,7 +446,7 @@ See [ADR 028](adr/028-the-fixing-agent-dispositions-each-finding-and-may-defer-o
 | Rendered feedback (headings, metadata, quote prefixes, URLs) | 19,000 chars | `aggregate` |
 | Whole rendered task, including up to 20,000 chars of issue context | 40,000 chars (run-config's description cap) | `envelope` |
 
-On overflow the durable loader throws `ReviewFixFeedbackIncompleteError` before `admit`, so no snapshot, attempt, token or dispatch exists and every finding version stays pending. The dormant Legacy loop logs a bounded warning and leaves the queue item `pending`. An over-limit set needs source reduction or a later batching capability. `GithubReviewFixWorker.launch` also decodes the encoded `run_config` and refuses to dispatch unless `issue.description` and `commentInstruction` equal the admitted task text. `dispatchFindingIds` and the durable snapshot are exactly the rendered findings (AII-758 invariant).
+On overflow the durable loader throws `ReviewFixFeedbackIncompleteError` before `admit`, so no snapshot, attempt, token or dispatch exists and every finding version stays pending. An over-limit set needs source reduction or a later batching capability. `GithubReviewFixWorker.launch` also decodes the encoded `run_config` and refuses to dispatch unless `issue.description` and `commentInstruction` equal the admitted task text. `dispatchFindingIds` and the durable snapshot are exactly the rendered findings (AII-758 invariant).
 
 Non-launch reads of over-budget feedback (`inspectPendingReviewFixFeedback`) report `incomplete` instead of throwing: the admin attempt detail shows `pendingFeedback: true`, and the Restate `load()` resolves with no pending feedback and logs only the bounded category, so nothing is admitted, nothing is retried in a tight loop, and every finding stays pending until the set is reduced.
 

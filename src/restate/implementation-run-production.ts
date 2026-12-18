@@ -441,7 +441,7 @@ export function createProductionImplementationRunServices(input: ImplementationR
         },
       };
       launched = execPath === "fly-machines"
-        ? await input.launchImplementationFlySession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "" }, shadow: false, implementationSandbox: decideImplementationSandbox({ protectedLaunch: ctx.managedDecision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }) })
+        ? await input.launchImplementationFlySession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "" }, implementationSandbox: decideImplementationSandbox({ protectedLaunch: ctx.managedDecision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }) })
         : await input.launchImplementationLocalSession({ ...args, serve: { identityKey: input.restateIdentityKey ?? "" } });
     } catch (err) {
       const outcome = classifyLaunchError(execPath, launchAttempted, err);
