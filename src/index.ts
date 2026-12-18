@@ -1953,7 +1953,7 @@ export async function dispatchSession(
 
 // ---------- Shared post-dispatch logic ----------
 
-async function postDispatch(
+export async function postDispatch(
   config: AppConfig,
   provider: TicketingProvider,
   issue: DispatchableIssue,
