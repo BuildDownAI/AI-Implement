@@ -294,7 +294,8 @@ export interface RunAutonomousResult {
   /**
    * A planning pipeline may return a second function, of the same type as the pipeline itself, that the
    * runner service keeps in memory and runs through its `check` handler (AII-2492). Its result is the
-   * check's own answer; the service never starts the pipeline again for it. No pipeline returns one yet.
+   * check's own answer; the service never starts the pipeline again for it. Planning is the first
+   * pipeline to return one (AII-2478).
    */
   check?: import("./runner-service.js").RunnerPipeline;
 }

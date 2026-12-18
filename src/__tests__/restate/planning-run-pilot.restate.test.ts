@@ -1173,7 +1173,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     expect(queries).toContain("study mechanism");
     expect(orchestratorToolsFake.calls.find((c) => c.args.query === "study mechanism")!.args).toMatchObject({ limit: 30 });
     const { calls } = simRunners.study!;
-    // AII-2478: the check is the second call after the plan, and it posts the same plan when it changes nothing.
+    // AII-2478: the check is the second call after the plan, and it posts the corrected plan when it changes it.
     expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan", "plan-check"]);
     expect(calls[1].prompt).toContain("A past lesson");
     expect(calls[2].prompt).toContain("<study>\nLIST TWO\n</study>");
@@ -1678,6 +1678,10 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
         // after `finish()` finds no token for any reason. The entry must be present before its absence counts.
         const journal = await journalOf(label, w.dispatchId);
         expect(() => journaledRunResult(journal, "dispatch")).not.toThrow();
+        // The frozen marker of the second call: set beside `serve` on the container backends only.
+        const dispatched = journaledRunResult(journal, "dispatch") as { serve?: boolean; planCheck?: boolean };
+        if (backend === "github-actions") expect(dispatched).not.toHaveProperty("planCheck");
+        else expect(dispatched).toMatchObject({ serve: true, planCheck: true });
         const text = journalText(journal);
         for (const token of received[0].tokens) expect(text).not.toContain(token);
         await finish(w, backend);

@@ -98,6 +98,12 @@ export interface PlanningLaunchResult {
   jobId?: string;
   /** Frozen launch-time mode: the runner is a Restate service the workflow calls. Absent in historical dispatch journals. */
   serve?: boolean;
+  /**
+   * Frozen with `serve`: this orchestrator made the dispatch, so it may make the second call when the
+   * runner asks for one. Absent in a historical dispatch journal, whose run keeps its old command
+   * sequence (AII-2534).
+   */
+  planCheck?: true;
 }
 
 export type PlanningFinishOutcome = { kind: "run_ended" } | { kind: "deadline" } | { kind: "cancelled" };
@@ -382,12 +388,12 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
           // A container backend serves its runner; GitHub Actions never does, so its result keeps its shape.
           const serveLaunch = input.backend !== "github-actions";
           const existing = await deps.findExistingRun(input, dispatchedAt);
-          if (existing !== null) return { outcome: "accepted", jobId: existing, ...(serveLaunch ? { serve: true } : {}) };
+          if (existing !== null) return { outcome: "accepted", jobId: existing, ...(serveLaunch ? { serve: true, planCheck: true } : {}) };
           const result = await deps.launch(launchInput);
           return {
             outcome: result.outcome,
             ...(result.jobId === undefined ? {} : { jobId: result.jobId }),
-            ...(serveLaunch && result.outcome !== "rejected" ? { serve: true } : {}),
+            ...(serveLaunch && result.outcome !== "rejected" ? { serve: true, planCheck: true } : {}),
           };
         },
         { maxRetryAttempts: 3 },
@@ -563,13 +569,18 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
         const first = resultBody(body);
         let intakeBody = first;
         let checkStarted = false;
-        // A runner whose pipeline returned a second function says so in the journaled result. Only then does
-        // the workflow know the runner has the `check` handler: a missing handler would make the workflow
-        // itself retry for ever instead of answering an error.
-        if (first?.outcome === "success" && first.planCheck === true) {
+        // Two markers must agree: this orchestrator journaled that it made a served dispatch
+        // (`launched.planCheck`, set with `serve`), and the runner says it kept a second function.
+        // A historical dispatch journal has no such field, so its run keeps its old command sequence;
+        // and a missing `check` handler would make the workflow retry for ever instead of answering an error.
+        if (launched.planCheck === true && first?.outcome === "success" && first.planCheck === true) {
           checkStarted = true;
           const improved = resultBody(await awaitPlanCheck());
-          if (improved?.outcome === "success") intakeBody = improved;
+          if (improved?.outcome === "success") {
+            // A successful check with no plan text must not replace a good first plan.
+            if (Array.isArray(improved.comments) && improved.comments.length > 0) intakeBody = improved;
+            else ctx.console.error(`[planning-run] successful check supplied no plan text dispatch=${dispatchId}; keeping the first plan`);
+          }
         }
         // `runEnded` only after the second call ended: until then the escape path must cancel it and stop the runner.
         runEnded = true;
