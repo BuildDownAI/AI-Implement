@@ -231,6 +231,18 @@ export function tool<I extends z.ZodType>(
           content: [{ type: "text", text: `forbidden: ${name} requires ${requirement}` }],
         };
       }
+      // A machine caller is never admitted to a write by its role alone (AII-2511). A
+      // control-plane token carries `role: "user"`, so a role-only write — the first is
+      // `unpark_issue` — would otherwise be reachable by a read-scoped token. A service
+      // caller may write only when the tool declares a grant it holds; the grant-only
+      // tools above keep their own rule. Every other refusal keeps its existing text.
+      if (operation === "write" && input.caller.kind === "service" && !granted) {
+        audit("forbidden");
+        return {
+          isError: true,
+          content: [{ type: "text", text: `forbidden: ${name} is not available to a machine caller` }],
+        };
+      }
       try {
         const result = await handler(ctx, input);
         audit(result.isError ? "error" : "ok", result);
@@ -2473,7 +2485,10 @@ export const unparkIssueTool = tool(
       identifier: z.string().min(1),
       phase: z.string().optional(),
     }),
-    role: "admin",
+    // The first user-role write (AII-2511, ADR 015 amendment 2026-12-18): a user may
+    // unpark any issue in any project because users already read every project. A
+    // machine caller is still kept out by the wrapper's write rule.
+    role: "user",
     operation: "write",
     auditDetail: (input, response) => {
       const issueId = response && !response.isError ? JSON.parse(response.content[0].text).issueId : "none";
