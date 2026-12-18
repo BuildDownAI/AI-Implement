@@ -961,6 +961,75 @@ describe("getFleetReport", () => {
     expect(report.runaways).toEqual([]);
   });
 
+  describe("byProvider", () => {
+    const row = (over: Record<string, unknown>) => ({
+      provider: "Mistral", status: 200, error: null, recovered: false, calls: 1, generationId: null,
+      tokensIn: null, tokensOut: null, costUsd: null, generationMs: null, ...over,
+    });
+    const seed = (id: string, model: string, usage: Record<string, unknown>) => {
+      dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+        (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+        VALUES (?, 'bp-d', 'implementation', 'p', 1, 'claude', 'openrouter', ?, 'openrouter-api-key', 'succeeded', 1, ?)`)
+        .run(id, model, JSON.stringify(usage));
+    };
+    const seedJob = () => insertDispatch({ issueId: "bp", repo: "org/r", dispatchId: "bp-d" });
+
+    it("compares the providers of one model, counting a refused and recovered try", () => {
+      seedJob();
+      seed("c1", "m1", { tokensIn: 100, tokensOut: 10, providerUse: [
+        row({ status: 429, error: "rate limited", recovered: true }),
+        row({ provider: "Baseten", tokensIn: 100, tokensOut: 10, costUsd: 0.25, generationMs: 400 }),
+      ] });
+      seed("c2", "m1", { tokensIn: 50, tokensOut: 5, providerUse: [
+        row({ tokensIn: 50, tokensOut: 5, costUsd: 0.5, generationMs: 100 }),
+      ] });
+      const { byProvider } = rc.getFleetReport({ days: 365 });
+      expect(byProvider).toEqual([
+        { model: "m1", provider: "Mistral", calls: 2, failedCalls: 1, recoveredCalls: 1, tokensIn: 50, tokensOut: 5, costUsd: 0.5, generationMs: 100 },
+        { model: "m1", provider: "Baseten", calls: 1, failedCalls: 0, recoveredCalls: 0, tokensIn: 100, tokensOut: 10, costUsd: 0.25, generationMs: 400 },
+      ]);
+    });
+
+    it("keeps a sum null without a value, and orders by model, calls, then provider with null last", () => {
+      seedJob();
+      seed("c1", "m2", { providerUse: [row({ provider: null }), row({ provider: "Zed" }), row({ provider: "Abe" })] });
+      seed("c2", "m1", { providerUse: [row({ provider: "Zed", calls: 3, status: 500, error: "boom" })] });
+      const { byProvider } = rc.getFleetReport({ days: 365 });
+      expect(byProvider.map(e => [e.model, e.provider, e.calls])).toEqual([
+        ["m1", "Zed", 3], ["m2", "Abe", 1], ["m2", "Zed", 1], ["m2", null, 1],
+      ]);
+      expect(byProvider[0]).toMatchObject({ failedCalls: 3, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null });
+    });
+
+    it("counts the cost OpenRouter reported for a failed provider row", () => {
+      seedJob();
+      seed("c1", "m1", { providerUse: [
+        row({ provider: "Mistral", status: 500, error: "boom", costUsd: 0.01 }),
+      ] });
+      const { byProvider } = rc.getFleetReport({ days: 365 });
+      expect(byProvider).toEqual([
+        { model: "m1", provider: "Mistral", calls: 1, failedCalls: 1, recoveredCalls: 0, tokensIn: null, tokensOut: null, costUsd: 0.01, generationMs: null },
+      ]);
+    });
+
+    it("gives [] for an empty window", () => {
+      expect(rc.getFleetReport({ days: 30 }).byProvider).toEqual([]);
+    });
+
+    it("ignores a call with no or malformed providerUse and leaves byModel as it is", () => {
+      seedJob();
+      seed("c1", "m1", { tokensIn: 10, providerUse: [row({ tokensIn: 10 })] });
+      const before = rc.getFleetReport({ days: 365 });
+      seed("c2", "m1", { tokensIn: 7 });
+      seed("c3", "m1", { tokensIn: 7, providerUse: [row({ calls: 0 })] });
+      seed("c4", "m1", { tokensIn: 7, providerUse: [{ ...row({}), extra: true }] });
+      const after = rc.getFleetReport({ days: 365 });
+      expect(after.byProvider).toEqual(before.byProvider);
+      expect(after.byProvider).toHaveLength(1);
+      expect(after.byModel[0].calls).toBe(4);
+    });
+  });
+
   it("excludes test-org repos", () => {
     insertDispatch({ issueId: "issue-t", issueIdentifier: "AII-T", repo: "test-org/sandbox", status: "completed" });
     const report = rc.getFleetReport({ days: 365 });

@@ -1,6 +1,7 @@
 // A test sees the environment its allowlist describes, never the machine's.
 // What a runner, a Fly machine, the dev harness or GitHub Actions sets cannot change what a test exercises.
 // Every variable the allowlist does not cover is deleted before the test file is imported.
+// The one deliberate exception is CI: openrouter-meter.test.ts's loopback-only probe must fail on a CI host with no non-internal IPv4 address, not skip the proof.
 // Deleted, not stubbed: vi.unstubAllEnvs() would restore a stubbed value.
 // A test that needs a variable sets it itself, at its top level or in a beforeEach.
 // Names match in any case on every OS, because Windows names variables case-insensitively and lists PATH as Path.
@@ -24,6 +25,9 @@ export const BASE_ENV_ALLOWLIST: EnvAllowlist = {
       "It also turns the real `git config --global` writes some tests reach into harmless failures, instead of replacing the developer's credential helper. " +
       "The test run's file turns off maintenance.auto for every repository (rule 7 in docs/unit-tests.md).",
     PATH: "Tests spawn git, bash and other binaries by name, and cannot start them without it.",
+    CI:
+      "openrouter-meter.test.ts's loopback-only probe must fail on a CI host with no non-internal IPv4 address, not skip the proof. " +
+      "Deleted, the test cannot tell CI from a developer's machine and would silently skip there.",
     DEDUP_DB_PATH:
       "Both vitest configs set it to :memory: through test.env. " +
       "Without it, dedup.ts opens /data/dedup.sqlite or /tmp/ai-implement.sqlite, a real database every test file shares.",

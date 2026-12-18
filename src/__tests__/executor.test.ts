@@ -770,6 +770,73 @@ describe.skipIf(isWindows)("ClaudeCliExecutor", () => {
   });
 });
 
+describe.skipIf(isWindows)("ClaudeCliExecutor router metadata in stdout (AII-2516)", () => {
+  const PROVIDER_BODY = { error: "Provider returned error" };
+
+  // The real Claude Code result text from a smoke run through the meter: a status prefix, the
+  // reply body, and (when the meter forwarded `routerMetadata`) the provider attempts that the
+  // classifier must never read as this call's own failure.
+  function resultLine(statuses: number[], withMetadata: boolean): string {
+    const body = withMetadata
+      ? {
+          ...PROVIDER_BODY,
+          openrouter_metadata: {
+            attempts: statuses.map((status) => ({ provider: "Wafer", model: "m", status })),
+          },
+        }
+      : PROVIDER_BODY;
+    return JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      result: `API Error: 400 ${JSON.stringify(body)}`,
+      num_turns: 1,
+      duration_ms: 1,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+  }
+
+  async function invokeWith(statuses: number[], withMetadata: boolean) {
+    const { spawnImpl } = makeFakeSpawn([{ stdoutLines: [resultLine(statuses, withMetadata)], exitCode: 1 }]);
+    const exec = new ClaudeCliExecutor("/tmp", "summary", false, spawnImpl, makeFakeSleep().sleepImpl);
+    // No retry policy and no `agentStage: "implementation"`: the assertion is on the first
+    // settled attempt, not the request-retry or session-resume rails.
+    return exec.invoke({ prompt: "p", model: "m", stage: "implement", expectsStructuredOutput: false });
+  }
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  it.each([
+    { label: "[429, 400]", statuses: [429, 400] },
+    { label: "[403, 400]", statuses: [403, 400] },
+  ])(
+    "classifies a result with $label attempts the same with or without openrouter_metadata",
+    async ({ statuses }) => {
+      const withMetadata = await invokeWith(statuses, true);
+      const withoutMetadata = await invokeWith(statuses, false);
+
+      expect(withMetadata.stdout).toBe(withoutMetadata.stdout);
+      expect(withMetadata.stdout).not.toContain("openrouter_metadata");
+      expect([
+        withMetadata.failure?.category,
+        withMetadata.failure?.code,
+        withMetadata.failure?.retryable,
+      ]).toEqual(["transient", "PROVIDER_BAD_REQUEST", true]);
+      expect([
+        withMetadata.failure?.category,
+        withMetadata.failure?.code,
+        withMetadata.failure?.retryable,
+      ]).toEqual([
+        withoutMetadata.failure?.category,
+        withoutMetadata.failure?.code,
+        withoutMetadata.failure?.retryable,
+      ]);
+    },
+  );
+});
+
 describe.skipIf(isWindows)("ClaudeCliExecutor request-level retry (BAC-27114)", () => {
   const OVERLOAD_STDERR =
     'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}';

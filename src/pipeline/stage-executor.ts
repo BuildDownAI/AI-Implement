@@ -26,6 +26,7 @@ import {
   type LLMExecutor,
   type LLMResult,
   type LogLevel,
+  type ProviderUseRow,
   type RunTelemetry,
 } from "./types.js";
 import { startOpenRouterMeter, meteredCostUsd, withMeterNoProxy, type OpenRouterMeter, type OpenRouterMeterCall, type StartOpenRouterMeterOptions } from "./openrouter-meter.js";
@@ -297,6 +298,16 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       let meter: OpenRouterMeter | undefined;
       let meterAttempted = false;
       let calls: OpenRouterMeterCall[] | undefined;
+      // The provider rows are this meter's, and only an OpenRouter call surfaces them: the direct
+      // Anthropic/OpenAI proxy is the same meter and its rows are not OpenRouter provider data.
+      const providerRows = (): ProviderUseRow[] | undefined => {
+        if (!meterAttempted) return undefined;
+        try {
+          return meter?.providerUse() ?? [];
+        } catch {
+          return undefined;
+        }
+      };
       try {
         const profileId = selection.accountProfileId;
         const heldBy = heldProfiles.get(profileId);
@@ -315,6 +326,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           try {
             meter = await (options.startMeter ?? startOpenRouterMeter)({
               sessionId: openrouterSessionId,
+              routerMetadata: true,
               ...(addBody ? { addBody: { [selection.model]: addBody } } : {}),
             });
             call.openrouterBaseUrl = meter.baseUrl;
@@ -397,7 +409,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         const telemetry = result.telemetry;
         switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
-        recordInvocationOf(attribution, telemetry, result.attempts, result.failure, options.callDetails, params);
+        recordInvocationOf(attribution, telemetry, result.attempts, result.failure, options.callDetails, params, providerRows());
         recordGenerationsOf(invocationId, calls);
         return withAttribution(stripResultRows(result), attribution);
       } catch (err) {
@@ -439,7 +451,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });
           if (carried) carried.attribution = attribution;
-          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts, (err as { failure?: FailureRecord } | null)?.failure, options.callDetails, params);
+          if (reachedExecutor) recordInvocationOf(attribution, carried, (err as { attempts?: number }).attempts, (err as { failure?: FailureRecord } | null)?.failure, options.callDetails, params, providerRows());
           if (carried) Object.assign(err, { telemetry: stripRows(carried) });
           recordGenerationsOf(invocationId, calls);
         }
@@ -522,7 +534,7 @@ function legacyStage(value: unknown): StageName {
 }
 
 /** Adds one finished (or failed) invocation to the job's accounting list; missing usage stays null, never 0. */
-function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined, failure?: FailureRecord, callDetails?: boolean, params?: InvokeParams): void {
+function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: RunTelemetry | undefined, attempts: number | undefined, failure?: FailureRecord, callDetails?: boolean, params?: InvokeParams, providerUse?: ProviderUseRow[]): void {
   if (failure?.code === "INVOCATION_TIMEOUT") recordTimedOutInvocation(attribution.invocationId);
   const count = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
   recordInvocation({
@@ -532,6 +544,7 @@ function recordInvocationOf(attribution: InvocationAttributionV1, telemetry: Run
       turns: Number.isSafeInteger(telemetry?.numTurns) && telemetry!.numTurns! >= 0 ? telemetry!.numTurns : null,
       durationMs: count(telemetry?.durationMs) === null ? null : Math.round(telemetry!.durationMs!),
       requestUsage: checkedRows(telemetry),
+      ...(providerUse && providerUse.length > 0 ? { providerUse } : {}),
     } } : {}),
     cacheReadTokens: count(telemetry?.cacheReadTokens),
     cacheCreationTokens: count(telemetry?.cacheCreationTokens),

@@ -421,7 +421,29 @@ export function sanitizeAttribution(value: unknown): InvocationAttributionV1 | n
 export const INVOCATION_RECORDS_MAX = 200;
 export const PUSHED_COMMITS_MAX = 1000;
 
-/** Call metadata beside the tokens: kind, turns, duration and per-request token usage. */
+/** One row for each different provider, status, error and recovered value of a model call. */
+export interface ProviderUseRow {
+  /** null: OpenRouter did not name it. */
+  provider: string | null;
+  /** 200 for a good try; null: no status is known. */
+  status: number | null;
+  /** At most 200 characters; null for a good try. */
+  error: string | null;
+  /** true: this try failed, and another provider then answered. */
+  recovered: boolean;
+  /** Tries in this row. */
+  calls: number;
+  /** The last one, only for a failed try. */
+  generationId: string | null;
+  /** Cached tokens included. */
+  tokensIn: number | null;
+  tokensOut: number | null;
+  costUsd: number | null;
+  /** Sum of generation_time. */
+  generationMs: number | null;
+}
+
+/** Call metadata beside the tokens: kind, turns, duration, per-request token usage and provider use. */
 export interface InvocationDetailsV1 {
   /** Call kind, for example "in-loop-review". */
   kind: string | null;
@@ -432,6 +454,8 @@ export interface InvocationDetailsV1 {
   /** One row for each model request, in order: [inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens].
    *  inputTokens includes the cached tokens, as `tokensIn` does. */
   requestUsage: Array<[number, number, number, number]> | null;
+  /** OpenRouter provider-attempt rows, when the invocation had an OpenRouter meter. */
+  providerUse?: ProviderUseRow[];
 }
 
 /**
@@ -455,15 +479,52 @@ const INVOCATION_RECORD_KEYS = ["attribution", "cacheReadTokens", "cacheCreation
 export const INVOCATION_REQUEST_USAGE_MAX = 2000;
 /** Run-wide row budget enforced by the stage executor; see docs/pipeline-architecture.md. */
 export const RUN_REQUEST_USAGE_MAX = 20000;
+/** Upper bound on `details.providerUse` rows; a larger list is dropped whole. */
+export const INVOCATION_PROVIDER_USE_MAX = 50;
+/** A provider name is cut to this many characters before storage. */
+export const PROVIDER_USE_NAME_MAX = 64;
+/** An error text is redacted and capped to this many characters before storage. */
+export const PROVIDER_USE_ERROR_MAX = 200;
 
 function nonNegativeSafeInt(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
+const PROVIDER_USE_KEYS = [
+  "provider", "status", "error", "recovered", "calls", "generationId", "tokensIn", "tokensOut", "costUsd", "generationMs",
+];
+
+/**
+ * Validates `value` as an allowlisted, bounded {@link ProviderUseRow} list and returns a fresh
+ * projection, or `null` when it is absent, malformed or over {@link INVOCATION_PROVIDER_USE_MAX}
+ * rows. Shared by the runner-result sanitizer and AII-2496's report; a caller drops only the
+ * `providerUse` key when this returns null.
+ */
+export function sanitizeProviderUse(value: unknown): ProviderUseRow[] | null {
+  if (!Array.isArray(value) || value.length > INVOCATION_PROVIDER_USE_MAX) return null;
+  const rows: ProviderUseRow[] = [];
+  for (const entry of value) {
+    if (!attrRecord(entry) || !onlyKeys(entry, PROVIDER_USE_KEYS)) return null;
+    const { provider, status, error, recovered, calls, generationId, tokensIn, tokensOut, costUsd, generationMs } = entry;
+    if (provider !== null && (typeof provider !== "string" || provider.length > PROVIDER_USE_NAME_MAX)) return null;
+    if (status !== null && !nonNegativeSafeInt(status)) return null;
+    if (error !== null && (typeof error !== "string" || error.length > PROVIDER_USE_ERROR_MAX)) return null;
+    if (typeof recovered !== "boolean") return null;
+    if (!nonNegativeSafeInt(calls) || calls < 1) return null;
+    if (generationId !== null && (typeof generationId !== "string" || generationId.length > 128)) return null;
+    // Token counts are whole numbers of 0 or more; the cost and duration may be fractional.
+    if (!(tokensIn === null || nonNegativeSafeInt(tokensIn))) return null;
+    if (!(tokensOut === null || nonNegativeSafeInt(tokensOut))) return null;
+    if (!nullableCount(costUsd) || !nullableCount(generationMs)) return null;
+    rows.push({ provider, status, error, recovered, calls, generationId, tokensIn, tokensOut, costUsd, generationMs });
+  }
+  return rows;
+}
+
 /**
  * Projects an untrusted `details` value. A non-object yields `undefined` (the record keeps no key);
- * an object yields exactly the four inner keys, each independently validated, so one bad value
- * never costs the record its tokens and cost.
+ * an object yields the four inner keys, each independently validated, so one bad value never costs
+ * the record its tokens and cost. A malformed `providerUse` drops only that key.
  */
 function sanitizeInvocationDetails(value: unknown): InvocationDetailsV1 | undefined {
   if (!attrRecord(value)) return undefined;
@@ -479,7 +540,8 @@ function sanitizeInvocationDetails(value: unknown): InvocationDetailsV1 | undefi
     }
     if (rows.length === value.requestUsage.length) requestUsage = rows;
   }
-  return { kind, turns, durationMs, requestUsage };
+  const providerUse = value.providerUse === undefined ? undefined : sanitizeProviderUse(value.providerUse) ?? undefined;
+  return { kind, turns, durationMs, requestUsage, ...(providerUse !== undefined ? { providerUse } : {}) };
 }
 
 /**

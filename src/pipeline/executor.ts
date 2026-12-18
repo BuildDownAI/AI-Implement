@@ -31,6 +31,7 @@ import {
   type DerivedToolStart,
   type DerivedToolResult,
 } from "./claude-stream.js";
+import { stripRouterMetadata } from "./codex-stream.js";
 import { classifyLlmResult, classifySpawnError, isLlmResultFailure, type FailureRecord } from "./failure-classification.js";
 import { buildRestrictedToolArgs } from "./steps/read-only-tools.js";
 import { MAX_BAD_REQUEST_RESUMES, BAD_REQUEST_RESUME_PROMPT, computeBackoffMs, type RetryPolicy } from "./retry-backoff.js";
@@ -1100,7 +1101,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
             }
             resolve({
               sessionId: extractSessionId(events),
-              stdout: finalText(events),
+              stdout: stripRouterMetadata(finalText(events)),
               errorMessage,
               stderr,
               exitCode: code ?? 1,
@@ -1124,7 +1125,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
         }
         resolve({
           sessionId: extractSessionId(events),
-          stdout: finalText(events),
+          stdout: stripRouterMetadata(finalText(events)),
           errorMessage,
           stderr,
           exitCode: code ?? 1,

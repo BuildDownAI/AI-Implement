@@ -460,12 +460,32 @@ unavailable and forwarding unchanged.
 Cost rule: when the meter saw at least one call and every call reported a
 non-null cost, the invocation's `RunTelemetry.costUsd` is the exact decimal sum
 of those calls (converted to a number only at that boundary), and the cost
-status is `reported`. Zero calls, or any call without a cost, gives `null` /
-`unavailable`, never `0`. The metered cost replaces any cost the harness's own
-events carried for an OpenRouter invocation, so a Claude Code run stores the
-OpenRouter cost rather than Claude Code's own session cost. A call without a
-generation id contributes no id, but the invocation still reports the ids it
-did see.
+status is `reported`. A request OpenRouter answered with status 400 or more
+leaves the meter's `calls()` list, so a refused call no longer hides the cost of
+the good calls: their sum is reported and only their generation ids are sent. A
+failure inside a reply that began with `200` (an error event or an error object)
+still belongs to a call in `calls()`; it makes the invocation's cost `null` /
+`unavailable` only when OpenRouter reported no cost for that call. A reported
+cost stays, because OpenRouter charged it. Zero calls, or any remaining call
+without a cost, gives `null` / `unavailable`, never `0`. The metered cost
+replaces any cost the harness's own events carried for an OpenRouter invocation,
+so a Claude Code run stores the OpenRouter cost rather than Claude Code's own
+session cost. A call without a generation id contributes no id, but the
+invocation still reports the ids it did see.
+
+For an OpenRouter call the stage executor starts the meter with
+`routerMetadata: true`, so each forwarded request without its own
+`x-openrouter-metadata` header carries `x-openrouter-metadata: enabled`; a
+caller's header is kept. This makes OpenRouter name the provider of each try,
+which the meter aggregates with `providerUse()` into one `ProviderUseRow` per
+different provider, status, error and recovered value. With `callDetails` on,
+a non-empty list is stored in the invocation record as `details.providerUse`;
+an empty list omits the key, and the direct Anthropic/OpenAI proxy (started
+without `routerMetadata`) never reports rows. The reading rules — which reply
+event carries the metadata, how each try's status and error are derived, the
+redaction/limits, and the exclusion of a request the agent program closed before
+the reply's last event — are in
+[pipeline-architecture.md](pipeline-architecture.md#openrouter-usage-meter).
 
 Meter metadata rules that do not depend on the API form: a call's generation id
 comes from the reply body under the existing rules, else from a valid

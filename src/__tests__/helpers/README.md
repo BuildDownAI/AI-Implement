@@ -52,7 +52,7 @@ Two builds of a clock or fresh-id field can differ, so a test that compares buil
 
 **Naming.** A harness is named for what a test gets (`testDir`, `testDb`, `fakeFetch`), and the name says it belongs to a test, since it works only inside one. The `make*` prefix stays with the builders: plain data, buildable anywhere.
 
-**`testDir`.** It returns an empty directory, removed with everything in it when the test finishes. `prefix` goes into the directory's name (`ai-implement-<prefix>-…`), which identifies a leaked one.
+**`testDir`.** It returns an empty directory, removed with everything in it when the test finishes. `prefix` goes into the directory's name (`ai-implement-<prefix>-…`), which identifies a leaked one. It returns the real path, with links resolved, so a path comparison against a canonicalized path works on macOS, where the OS temp directory is under `/var`, a link to `/private/var`.
 
 **`testTempRoot`.** For code that writes under `os.tmpdir()` itself rather than taking a directory, such as a background deploy's scratch directory or a container's secret env file. It creates a `testDir`, then points `TMPDIR`, `TEMP` and `TMP` at it, the variables `os.tmpdir()` reads first on POSIX and on Windows, so whatever the code creates there is removed with it. When the test finishes, each variable goes back to its earlier value, or is unset again, before the directory is removed. A `testDir` called after it lands inside it.
 

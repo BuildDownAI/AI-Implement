@@ -44,7 +44,7 @@ it("projects the job and step metadata with null Restate ownership", async () =>
   vi.spyOn(report, "restateRefForJob").mockReturnValue(null);
   const job = log.getJobById(id)!;
   const expected = { job: Object.fromEntries(["id", "dispatchId", "issueIdentifier", "repo", "phase", "status", "conclusion", "dispatchedAt"].map(k => [k, job[k as keyof typeof job]])),
-    steps: [{ stepId: "clone", stepType: "clone", status: "passed", startedAt: "2026-12-08", endedAt: null, parentStepId: null }], restate: null };
+    steps: [{ stepId: "clone", stepType: "clone", status: "passed", startedAt: "2026-12-08", endedAt: null, parentStepId: null }], restate: null, modelCalls: [] };
   for (const args of [{ jobId: id }, { dispatchId: "dispatch" }]) {
     const answer = await respond(args);
     expect(answer.isError).toBeUndefined();
@@ -120,4 +120,32 @@ it("returns a legacy oversized output string with the per-string marker", async 
   expect((await call({ jobId: id, stepId: "clone" })).step).toMatchObject({
     outputs: { text: "[truncated: 101 characters removed]\n" + "x".repeat(63_900) }, outputsTruncated: false,
   });
+});
+
+const providerRow = { provider: "Mistral", status: 500, error: "upstream failed", recovered: false, calls: 2, generationId: null, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null };
+const attribute = (invocationId: string, stage: string, usage: unknown) =>
+  testDbHandle().prepare(`INSERT INTO model_invocation_attribution
+    (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+    VALUES (?, 'dispatch', ?, 'p', 1, 'claude', 'openrouter', 'm1', 'openrouter-api-key', 'failed', 1, ?)`)
+    .run(invocationId, stage, JSON.stringify(usage));
+function testDbHandle() { return db.getDb(); }
+let db: typeof import("../dedup.js");
+
+it("lists the model calls of a run with the provider failure of a review call", async () => {
+  db = await import("../dedup.js");
+  attribute("a", "implementation", { kind: "implement", durationMs: 5, costUsd: 0.5 });
+  attribute("b", "review", { kind: "in-loop-review", providerUse: [providerRow] });
+  for (const args of [{ jobId: id }, { dispatchId: "dispatch" }]) {
+    expect((await call(args)).modelCalls).toEqual([
+      { kind: "implement", stage: "implementation", model: "m1", status: "failed", durationMs: 5, costUsd: 0.5, providerUse: null },
+      { kind: "in-loop-review", stage: "review", model: "m1", status: "failed", durationMs: null, costUsd: null, providerUse: [providerRow] },
+    ]);
+  }
+});
+it("gives no modelCalls for a step lookup, and [] for a job with no dispatch id", async () => {
+  db = await import("../dedup.js");
+  attribute("a", "review", {});
+  expect(await call({ jobId: id, stepId: "clone" })).not.toHaveProperty("modelCalls");
+  const bare = log.appendLog({ issueId: "no-dispatch" });
+  expect((await call({ jobId: bare })).modelCalls).toEqual([]);
 });
