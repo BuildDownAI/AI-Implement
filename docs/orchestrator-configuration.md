@@ -147,10 +147,12 @@ Two settings keep a row the admin UI writes, and let an environment variable ove
 | | `RUNNER_MODE` (`getRunnerMode`) | `FLY_PROCESS_LEVEL_SECRETS` (`getFlyProcessLevelSecrets`) |
 |---|---|---|
 | Recognized values | `default`, `gha`, `fly`, `local`, matched exactly (case-sensitive, untrimmed) | `true`, `1`, `yes` and `false`, `0`, `no`, case-insensitive, untrimmed |
-| Unset, blank or unrecognized | Falls through to the row, silently (the removed value `shadow` is read as `gha`, with the source it came from, by `readLegacyRunnerMode` in `src/runner-mode.ts`) | Falls through to the row, silently |
+| Unset, blank or unrecognized | Falls through to the row, silently | Falls through to the row, silently |
 | Row | `runner_mode`, used when it holds a recognized value | `fly_process_level_secrets`; `true` is on, anything else is off |
 | No usable row, or the database is unreadable | `default` | On (only when no row exists, since any row is used) |
 | Reported `source` | `env`, `db` or `default` | `env`, `db` or `default` |
+
+A saved or set value `shadow` works as `gha`, with the source it came from (`readLegacyRunnerMode` in `src/runner-mode.ts`).
 
 Both live in `src/runner-mode.ts`, where the precedence is decided by the pure `resolveRunnerMode` and `resolveFlyProcessLevelSecrets`, which the getters and the `settings.env-override` check share. An explicit false value for `FLY_PROCESS_LEVEL_SECRETS` is an override, not a fall-through. The comment on `resolveRunnerMode` names the variable a break-glass override for when the database is unavailable. The `env.runner-mode` check reports an unrecognized `RUNNER_MODE`, which is otherwise ignored silently.
 
