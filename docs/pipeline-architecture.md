@@ -545,7 +545,7 @@ is still kept.
 | Call site | Condition | `callKind` |
 | -- | -- | -- |
 | configured planning | always | `plan` |
-| planning study call (`src/planning-study.ts`, see [runner-context.md](runner-context.md#planning-study)) | the runner service gave `runPlanning` a `callTool`; up to three calls before the planning call | `plan-study` |
+| planning study call (`src/planning-study.ts`, see [runner-context.md](runner-context.md#planning-study)) | the runner service gave `runPlanning` a `callTool` and the project is configured; up to three calls before the planning call | `plan-study` |
 | implement step | always (first pass, fix pass, retry) | `implement` |
 | in-loop review step | always (also a retry) | `in-loop-review` |
 | feedback-loop post-mortem | always | `post-mortem` |
