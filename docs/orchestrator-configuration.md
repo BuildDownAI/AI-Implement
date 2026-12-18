@@ -63,7 +63,7 @@ After `loadConfig()`, `main()` logs these lines in this order, among others:
 | `[main] WARNING: fly-machines mappings exist but FLY_SESSIONS_TOKEN or FLY_SESSIONS_APP is not set` | A mapping uses `fly-machines` and the token or the sessions app is missing |
 | `[main] Fly sessions app: <app>` and `[main] Session image: <image>` | A mapping uses `fly-machines` and both are present |
 
-The Fly rows read only each mapping's own execution mode, so under runner mode `fly` a mapping set to GitHub Actions is sent to Fly without this warning (with no sessions app it is skipped at dispatch instead, by `checkForcedPathEligibility`). Under `shadow` every run goes to GitHub Actions alone, whatever the mapping says. The `runner.fly-sessions` check resolves each mapping's path the way dispatch does (`resolveExecutionBackend`, `src/runner-mode.ts`, which reads `shadow` as GitHub Actions) and reports the `fly` case too.
+The Fly rows read only each mapping's own execution mode, so under runner mode `fly` a mapping set to GitHub Actions is sent to Fly without this warning (with no sessions app it is skipped at dispatch instead, by `checkForcedPathEligibility`). The `runner.fly-sessions` check resolves each mapping's path the way dispatch does (`resolveExecutionBackend`, `src/runner-mode.ts`) and reports the `fly` case too.
 
 The sessions app in the last two rows comes from the cache refreshed by the completed successful registration hook. These Fly logs print after the boot wait.
 
@@ -146,8 +146,8 @@ Two settings keep a row the admin UI writes, and let an environment variable ove
 
 | | `RUNNER_MODE` (`getRunnerMode`) | `FLY_PROCESS_LEVEL_SECRETS` (`getFlyProcessLevelSecrets`) |
 |---|---|---|
-| Recognized values | `default`, `gha`, `fly`, `local`, `shadow`, matched exactly (case-sensitive, untrimmed) | `true`, `1`, `yes` and `false`, `0`, `no`, case-insensitive, untrimmed |
-| Unset, blank or unrecognized | Falls through to the row, silently | Falls through to the row, silently |
+| Recognized values | `default`, `gha`, `fly`, `local`, matched exactly (case-sensitive, untrimmed) | `true`, `1`, `yes` and `false`, `0`, `no`, case-insensitive, untrimmed |
+| Unset, blank or unrecognized | Falls through to the row, silently (the removed value `shadow` is read as `gha`, with the source it came from, by `readLegacyRunnerMode` in `src/runner-mode.ts`) | Falls through to the row, silently |
 | Row | `runner_mode`, used when it holds a recognized value | `fly_process_level_secrets`; `true` is on, anything else is off |
 | No usable row, or the database is unreadable | `default` | On (only when no row exists, since any row is used) |
 | Reported `source` | `env`, `db` or `default` | `env`, `db` or `default` |
