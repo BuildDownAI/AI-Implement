@@ -554,6 +554,7 @@ is still kept.
 | -- | -- | -- |
 | configured planning | always | `plan` |
 | planning study call (`src/planning-study.ts`, see [runner-context.md](runner-context.md#planning-study)) | the runner service gave `runPlanning` a `callTool` and the project is configured; up to three calls before the planning call | `plan-study` |
+| plan check (`src/plan-check.ts`, see [runner-context.md](runner-context.md#plan-check)) | a served configured run's plan succeeded and the runner service gave `runPlanning` both a `resultSink` and a `callTool`; one call after the plan | `plan-check` |
 | implement step | always (first pass, fix pass, retry) | `implement` |
 | in-loop review step | always (also a retry) | `in-loop-review` |
 | feedback-loop post-mortem | always | `post-mortem` |

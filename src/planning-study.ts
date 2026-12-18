@@ -76,14 +76,22 @@ function stripClosing(text: string, tag: string): string {
   return out;
 }
 
-function head(input: PlanningStudyInput): string {
-  const { issue, referenceSection } = input;
+/**
+ * The issue block a planning prompt marks as data: the note that says not to follow it, then `<issue>`, with
+ * any closing tag in the data removed so it cannot end the block early. Shared with the plan check, which
+ * shows the checker the same issue text the study and the planner saw.
+ */
+export function buildIssueContext(issue: PlanningStudyIssue): string {
   const data = stripClosing(
     `**Issue:** ${issue.identifier} — ${issue.title}\n\n**Description:**\n${issue.description}\n\n**Parent:** ${issue.parent}\n**Siblings:** ${issue.siblings}\n**Dependencies:** ${issue.dependencies}`,
     "issue",
   );
-  const parts = [STUDY_INTRO, DATA_NOTE, `<issue>\n${data}\n</issue>`];
-  if (referenceSection) parts.push(referenceSection);
+  return `${DATA_NOTE}\n\n<issue>\n${data}\n</issue>`;
+}
+
+function head(input: PlanningStudyInput): string {
+  const parts = [STUDY_INTRO, buildIssueContext(input.issue)];
+  if (input.referenceSection) parts.push(input.referenceSection);
   parts.push(NO_WIDENING);
   return parts.join("\n\n");
 }

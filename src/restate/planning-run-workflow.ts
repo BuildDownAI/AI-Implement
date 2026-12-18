@@ -523,7 +523,10 @@ export function createPlanningRunWorkflow(deps: PlanningRunDependencies) {
             return undefined;
           }
         }
-        if (event.kind === "call_failed") return undefined;
+        if (event.kind === "call_failed") {
+          ctx.console.error(`[planning-run] plan check call failed dispatch=${dispatchId}: ${event.message}`);
+          return undefined;
+        }
         // The run's total deadline. Cancel the call and stop the runner, then wait for the call to settle,
         // exactly as the first call's deadline does; the first plan is still good.
         ctx.set("step", "stop");

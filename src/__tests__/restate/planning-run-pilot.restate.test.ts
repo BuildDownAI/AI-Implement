@@ -182,7 +182,7 @@ import { EXPECTED, fakeClient, makeGrant, makeSnapshot } from "../helpers/fixtur
 import { encodeTrustedRunConfig } from "../../run-config.js";
 import { recordedKgSearchRow } from "../helpers/fixtures/kg-search.js";
 import type { InvokeParams, LLMResult } from "../../pipeline/types.js";
-import { VARIANTS, journalEntries, journalEntryNames, journalText, journaledRunResult, callWorkflow, cancelInvocation, eventually, queryInvocations, gate, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate } from "./harness.js";
+import { VARIANTS, journalEntries, journalEntryNames, journalText, journaledRunResult, callWorkflow, cancelInvocation, eventually, killInvocation, queryInvocations, gate, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate } from "./harness.js";
 
 const OWNER = "TestOrg";
 const REPO = "test-repo";
@@ -295,7 +295,7 @@ const simRunners = {
   /** The model calls the fake executor served. */
   modelCalls: [] as string[],
   /** A configured run (a Codex planning snapshot, fake model calls) that studies the issue before it plans (AII-2491). */
-  study: undefined as undefined | { answers: string[]; calls: InvokeParams[] },
+  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; holdCheck?: Gate; corrects?: boolean },
   async start(dispatchId: string, backendId: string): Promise<void> {
     const resultGate = gate(`runner ${dispatchId}`);
     this.gates.set(dispatchId, resultGate);
@@ -345,6 +345,14 @@ const simRunners = {
                     if (p.callKind === "plan") {
                       mkdirSync(join(workspaceDir, "ai-output", "comments"), { recursive: true });
                       writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
+                      return { stdout: "", exitCode: 0, tokensUsed: 1 };
+                    }
+                    if (p.callKind === "plan-check") {
+                      // A held check lets the test kill the invocation while it is in flight.
+                      if (study.holdCheck) await study.holdCheck.wait();
+                      if (study.corrects) {
+                        writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The corrected plan for ${dispatchId}`);
+                      }
                       return { stdout: "", exitCode: 0, tokensUsed: 1 };
                     }
                     return { stdout: study.answers[study.calls.length - 1] ?? "", exitCode: 0, tokensUsed: 1 };
@@ -1156,7 +1164,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       content: [{ type: "text", text: "rows" }],
       structuredContent: { results: [{ ...recordedKgSearchRow, iri: "kg:study-1", title: "A past lesson" }] },
     });
-    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [] };
+    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [], corrects: true };
     const w = await dispatch(labels[0], "PLT-STUDY", "fly-machines");
     await waitForStep(w.read, "wait");
     simRunners.finish(w.dispatchId);
@@ -1165,10 +1173,16 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     expect(queries).toContain("study mechanism");
     expect(orchestratorToolsFake.calls.find((c) => c.args.query === "study mechanism")!.args).toMatchObject({ limit: 30 });
     const { calls } = simRunners.study!;
-    expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan"]);
+    // AII-2478: the check is the second call after the plan, and it posts the same plan when it changes nothing.
+    expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan", "plan-check"]);
     expect(calls[1].prompt).toContain("A past lesson");
     expect(calls[2].prompt).toContain("<study>\nLIST TWO\n</study>");
-    expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+    // The Codex executor removes the turn limit, as it does for every Codex call.
+    expect(calls[3]).toMatchObject({ agentStage: "planning", stage: "plan", otherRow: true, effort: "high" });
+    expect(calls[3]).not.toHaveProperty("maxTurns");
+    expect(calls[3].prompt).toContain("You check and correct a plan before the build starts.");
+    // The corrected plan is posted one time, not the planner's.
+    expect(comments).toEqual([`The corrected plan for ${w.dispatchId}`]);
     expect(planningFailedCalls).toEqual([]);
     // The study's record is stored as one step of the job, readable by get_run_details' stepId.
     const stored = getStepRecord(getJobByDispatchId(w.dispatchId)!.id, "planning-study");
@@ -1178,6 +1192,34 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       list: "LIST TWO",
       searches: [{ query: "study mechanism", results: [{ iri: "kg:study-1", title: "A past lesson" }] }],
     });
+  }, 60_000);
+
+  // AII-2478: a runner that dies during the check must not lose the plan. The check invocation is killed while
+  // it is in flight, the workflow's `call_failed` arm falls back to the first plan, and that plan is posted once.
+  it("a runner that dies during the check posts the planner's plan", async () => {
+    orchestratorToolsFake.reset();
+    const hold = gate("plan check held");
+    simRunners.study = { answers: ["LIST"], calls: [], holdCheck: hold };
+    const w = await dispatch(labels[0], "PLT-CHECK-DEATH", "fly-machines");
+    await waitForStep(w.read, "wait");
+    simRunners.finish(w.dispatchId);
+    await waitForStep(w.read, "check");
+    const env = environments.get(labels[0])!;
+    try {
+      const rows = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'Runner_${w.dispatchId}' AND target_handler_name = 'check'`),
+        (found) => found.length === 1,
+        { label: "the check invocation" },
+      );
+      await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    } finally {
+      hold.release();
+    }
+    await untilReleased(w.dispatchId);
+    // The first plan is the one posted, exactly once; the check's death is logged, not a failed run.
+    expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+    expect(planningFailedCalls).toEqual([]);
+    expect(simRunners.study!.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan", "plan-check"]);
   }, 60_000);
 
   describe("the switched dispatchPlanning (AII-1021)", () => {
