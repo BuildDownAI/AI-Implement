@@ -318,7 +318,6 @@ describe("github.target-secrets", () => {
     ["fly-machines", "default", "not-applicable"],
     ["fly-machines", "gha", "cannot-verify"],
     ["github-actions", "local", "not-applicable"],
-    ["fly-machines", "shadow", "cannot-verify"],
   ] as const)("a %s project under runner mode %s reads %s", async (executionMode, mode, state) => {
     const ctx = context({}, { mappings: () => ({ ENG: makeMapping({ owner: "acme", repo: "app", executionMode }) }), runnerMode: () => ({ mode, source: "default" }) });
     expect(await run("github.target-secrets", ctx)).toEqual([expect.objectContaining({ state, project: "ENG" })]);

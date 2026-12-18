@@ -3390,13 +3390,8 @@ describe("kg-refresh execution path selection (resolveExecutionPath with github-
     expect(resolveExecutionPath("local", "github-actions")).toBe("local-docker");
   });
 
-  it("shadow mode returns both, which kg-refresh collapses to github-actions", () => {
-    const resolved = resolveExecutionPath("shadow", "github-actions");
-    expect(resolved).toBe("both");
-    // the KG refresh senders collapses "both" to "github-actions" to prevent two
-    // concurrent ingest runs racing to push the same snapshot commit.
-    const effective = resolved === "both" ? "github-actions" : resolved;
-    expect(effective).toBe("github-actions");
+  it("gha mode resolves to github-actions for a Fly mapping", () => {
+    expect(resolveExecutionPath("gha", "fly-machines")).toBe("github-actions");
   });
 });
 

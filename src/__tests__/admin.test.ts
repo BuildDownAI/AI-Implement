@@ -2080,15 +2080,25 @@ describe("admin runner-mode", () => {
 
   it("POST /api/runner-mode persists a valid mode and returns 200", async () => {
     const token = await login("secret");
-    const res = await request("/api/runner-mode", "POST", "secret", { mode: "shadow" }, token);
+    const res = await request("/api/runner-mode", "POST", "secret", { mode: "local" }, token);
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
-    expect(body.mode).toBe("shadow");
+    expect(body.mode).toBe("local");
     expect(body.source).toBe("db");
 
     // Confirm it survives a fresh GET
     const get = await request("/api/runner-mode", "GET", "secret", undefined, token);
-    expect(JSON.parse(get.body).mode).toBe("shadow");
+    expect(JSON.parse(get.body).mode).toBe("local");
+  });
+
+  it("POST /api/runner-mode refuses the removed shadow mode and leaves the row alone", async () => {
+    const token = await login("secret");
+    await request("/api/runner-mode", "POST", "secret", { mode: "fly" }, token);
+    const res = await request("/api/runner-mode", "POST", "secret", { mode: "shadow" }, token);
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toBe("mode must be one of: default, gha, fly, local");
+    const get = await request("/api/runner-mode", "GET", "secret", undefined, token);
+    expect(JSON.parse(get.body).mode).toBe("fly");
   });
 
   it("GET /api/runner-mode lists ineligible mappings when a force is active (AII-306)", async () => {

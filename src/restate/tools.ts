@@ -357,7 +357,7 @@ export const listOrchestratorWarnings = tool(
 );
 
 export const GET_RUNNER_MODE_DESCRIPTION =
-  "Returns the current global runner mode (default/gha/fly/local/shadow) and whether it came from an env var, database setting, or built-in default.";
+  "Returns the current global runner mode (default/gha/fly/local) and whether it came from an env var, database setting, or built-in default.";
 
 export const getRunnerModeTool = tool(
   { description: GET_RUNNER_MODE_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
@@ -694,7 +694,7 @@ export const getFlySetup = tool(
     const result = {
       usedBy: Object.keys(mappings).filter((key) => {
         const path = resolveExecutionPath(getRunnerMode().mode, mappings[key].executionMode);
-        return path === "fly-machines" || path === "both";
+        return path === "fly-machines";
       }).sort(),
       appSource, configured, app: config.flySessionsApp || null,
       processLevelSecrets: getFlyProcessLevelSecrets(),
@@ -1683,7 +1683,7 @@ export const setRunnerModeTool = tool(
     description: SET_RUNNER_MODE_DESCRIPTION,
     input: z.object({
       mode: z.string().optional().describe(
-        "Global runner mode: default restores per-project modes, gha/fly force that execution path, shadow dispatches to both without acting on either result, local runs dispatches in local Docker (a developer-machine mode the admin UI does not offer). Validated by the same check as POST /api/runner-mode.",
+        "Global runner mode: default restores per-project modes, gha/fly force that execution path, local runs dispatches in local Docker (a developer-machine mode the admin UI does not offer). Validated by the same check as POST /api/runner-mode.",
       ),
     }),
     role: "admin",

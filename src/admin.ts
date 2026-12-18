@@ -4775,7 +4775,7 @@ function overlayStages(
 
 function backendsFor(mapping: { executionMode: "github-actions" | "fly-machines" }): AgentRunRequest["backend"][] {
   const path = resolveExecutionPath(getRunnerMode().mode, mapping.executionMode);
-  return path === "both" ? ["github-actions", "fly-machines"] : [path];
+  return [path];
 }
 
 /** Bedrock credentials are only available on GitHub Actions, for every save mode. */

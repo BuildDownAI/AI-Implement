@@ -100,9 +100,17 @@ describe("env.runner-mode", () => {
     expect(await run("env.runner-mode", { env })).toMatchObject([{ state: "pass" }]);
   });
 
+  it("warns that the removed shadow value works as gha", async () => {
+    expect(await run("env.runner-mode", { env: { RUNNER_MODE: "shadow" } })).toEqual([{
+      state: "warn",
+      detail: "RUNNER_MODE=shadow was removed and works as gha",
+      fix: "Set RUNNER_MODE to one of default, gha, fly, local, or unset it.",
+    }]);
+  });
+
   it.each(["Fly", "github", " fly"])("warns that %j is ignored, naming the valid modes", async (mode) => {
     expect(await run("env.runner-mode", { env: { RUNNER_MODE: mode } })).toMatchObject([
-      { state: "warn", fix: "Set RUNNER_MODE to one of default, gha, fly, local, shadow, or unset it." },
+      { state: "warn", fix: "Set RUNNER_MODE to one of default, gha, fly, local, or unset it." },
     ]);
   });
 });
@@ -476,8 +484,6 @@ describe("runner.fly-sessions", () => {
     ["only GitHub Actions projects", "default", onGha],
     ["a Fly project under runner mode gha", "gha", onFly],
     ["a Fly project under runner mode local", "local", onFly],
-    // Shadow mode runs every run kind on GitHub Actions alone.
-    ["a Fly project under runner mode shadow", "shadow", onFly],
   ] as const)("does not apply with %s", async (_name, mode, mappings) => {
     expect(await run("runner.fly-sessions", { mappings, runnerMode: () => ({ mode, source: "db" }), flySessions: unconfigured })).toMatchObject([
       { state: "not-applicable" },
@@ -546,7 +552,7 @@ describe("runner.project-backend", () => {
     OPT: makeMapping({ extraEnv: OPT_IN, executionMode }),
     ENG: makeMapping({ executionMode }),
   });
-  const under = (mode: "default" | "gha" | "fly" | "local" | "shadow", mappings: SetupCheckContext["mappings"]) =>
+  const under = (mode: "default" | "gha" | "fly" | "local", mappings: SetupCheckContext["mappings"]) =>
     run("runner.project-backend", { mappings, runnerMode: () => ({ mode, source: "db" }) });
 
   it("does not apply with no project saved", async () => {
@@ -557,9 +563,6 @@ describe("runner.project-backend", () => {
     ["projects on GitHub Actions under runner mode default", "default", projects("github-actions")],
     ["projects on GitHub Actions under runner mode gha", "gha", projects("github-actions")],
     ["projects forced to GitHub Actions from Fly Machines", "gha", projects("fly-machines")],
-    // Shadow mode runs every run kind on GitHub Actions alone, so neither setting is refused there.
-    ["projects on GitHub Actions under runner mode shadow", "shadow", projects("github-actions")],
-    ["projects on Fly Machines under runner mode shadow", "shadow", projects("fly-machines")],
   ] as const)("passes with %s", async (_name, mode, mappings) => {
     expect(await under(mode, mappings)).toMatchObject([{ state: "pass" }]);
   });

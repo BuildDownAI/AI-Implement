@@ -557,7 +557,6 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     ["fly", "github-actions", {}, false, "contract_unverified"],
     ["gha", "github-actions", {}, false, "admit", { reviewFixLifecycle: null }],
     ["gha", "github-actions", {}, false, "admit"],
-    ["shadow", "fly-machines", {}, false, "admit"],
   ] as const)("production admission: %s/%s %j managed=%s => %s", async (mode, executionMode, overrides, managed, expected, mappingOverrides: Partial<RepoMapping> = {}) => {
     vi.stubEnv("RUNNER_MODE", mode);
     upsertMapping("admission-test", makeMapping({ owner: "admission-test", repo: "repo", reviewFixLifecycle: "restate", executionMode, ...(mappingOverrides ?? {}) }));
@@ -581,7 +580,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
         runnerTokenSecret: "secret", sessionImage: "runner", runnerImageExplicit: false,
         flySessionsApp: "sessions", flySessionsToken: "fly-token", localRunnerImage: "runner", ...overrides }, store);
       expect(store.admit).toHaveBeenCalledTimes(expected === "admit" ? 1 : 0);
-      expect(probe).toHaveBeenCalledTimes(expected === "admit" && (mode === "gha" || mode === "shadow") ? 1 : 0);
+      expect(probe).toHaveBeenCalledTimes(expected === "admit" && mode === "gha" ? 1 : 0);
       if (expected !== "admit") {
         expect(warning).toHaveBeenCalledTimes(expected === "not_selected" ? 0 : 1);
         if (expected !== "not_selected") expect(warning).toHaveBeenCalledWith(expect.stringContaining(expected));

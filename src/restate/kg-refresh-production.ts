@@ -321,8 +321,7 @@ export function findKgMapping(kgSourceRepo: string) {
 
 /** The backend a kg-refresh run uses, resolved one time by the workflow's `reserve` step (the journaled result is the record).
  *  Rule: runner mode (`local`, `gha`, `fly`) wins, else the KG page's Backend setting (default: Fly when configured, else
- *  GitHub Actions). `shadow` stays on the setting's one backend: two concurrent ingests race to push the same snapshot commit.
- *  Fly without configuration falls back to GitHub Actions (retrying cannot configure Fly). */
+ *  GitHub Actions). Fly without configuration falls back to GitHub Actions (retrying cannot configure Fly). */
 export function resolveKgExecutionMode(fly: Pick<AppConfig, "flySessionsToken" | "flySessionsApp">, baseMode = false): KgBackendResolution {
   const flyConfigured = !!(fly.flySessionsToken && fly.flySessionsApp);
   const resolved = resolveKgBackend(getRunnerMode().mode, getKgExecutionMode(flyConfigured), flyConfigured);

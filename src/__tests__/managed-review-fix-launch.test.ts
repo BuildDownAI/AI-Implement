@@ -506,7 +506,7 @@ describe("production managed GHA review-fix launch", () => {
     const sideEffects = () => ["run_agent_config_snapshots", "model_credential_grants"].map(count);
     const admit = (rt: ModelAuthRuntime | undefined = runtime) => production.canAdmit(SCOPE, CONFIG, rt);
 
-    it.each(["gha", "shadow"])("admits a configured Codex selection read-only in %s, then launches exactly once on the real worker", async (mode) => {
+    it.each(["gha"])("admits a configured Codex selection read-only in %s, then launches exactly once on the real worker", async (mode) => {
       vi.stubEnv("RUNNER_MODE", mode);
       const before = sideEffects();
       expect(await admit()).toBe("admit");

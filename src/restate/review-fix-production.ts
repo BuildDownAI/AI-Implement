@@ -113,7 +113,6 @@ async function decideAdmission(
   if (mapping.ticketingProvider === "filesystem" && getRunnerMode().mode !== "local") {
     return { verdict: "defer", reason: `Filesystem project ${key} requires local runner mode`, skip: true };
   }
-  // Shadow launches its authoritative attempt on GHA, as resolveExecutionBackend does.
   const path = resolveExecutionBackend(getRunnerMode().mode, mapping.executionMode);
   const managed = isManagedProject(key);
   if (path !== "github-actions") {
@@ -365,7 +364,7 @@ export function createProductionReviewFixWorker(
       const [projectKey, mapping] = entry;
       if (!isManagedProject(projectKey, plan.attemptId)) return null;
       // Mapping selection now includes containers; protected GHA preparation still
-      // requires the authoritative GHA path at launch time, including shadow.
+      // requires the authoritative GHA path at launch time.
       if (!selectedEntry(plan.scope)
         || resolveExecutionBackend(getRunnerMode().mode, mapping.executionMode) !== "github-actions") {
         throw new Error("review-fix managed mapping unavailable");
