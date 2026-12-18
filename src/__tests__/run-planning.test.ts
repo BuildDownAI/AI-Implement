@@ -119,6 +119,8 @@ describe("runPlanning", () => {
     const posted = JSON.parse(orchestrator.calls[0].body) as RunnerResultPayload;
     expect(posted).toMatchObject({ phase: "planning", outcome: "success" });
     expect(posted.comments).toHaveLength(1);
+    // A legacy run has no study, so it sends no field at all.
+    expect("planningStudy" in posted).toBe(false);
   });
 
   it("posts outcome=failure with a reason when the executor exits non-zero", async () => {
@@ -745,7 +747,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
   const S_API = "sk-synthetic-planning-key-000000";
   let ws: string;
   let authRoot: string;
-  const posted: Array<{ outcome: string; failureReason?: string; comments?: Array<{ body: string }> }> = [];
+  const posted: Array<{ outcome: string; failureReason?: string; comments?: Array<{ body: string }>; planningStudy?: unknown }> = [];
   const urls: string[] = [];
   /** The orchestrator's result route, at the envelope's callback URL and at the legacy RUNNER_CALLBACK_URL. */
   let orchestrator: FakeFetch;
@@ -1009,6 +1011,41 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(posted[0].outcome).toBe("success");
     });
 
+    it("sends the study record with a successful plan", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run } = claudeRun([{ result: "STUDY-LIST-A\nSEARCH: alpha beta" }, { result: "STUDY-LIST-B" }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(posted[0]).toMatchObject({
+        outcome: "success",
+        planningStudy: {
+          calls: 2,
+          list: "STUDY-LIST-B",
+          searches: [{ query: "alpha beta", results: [{ iri: "kg:1", title: "Lesson one" }] }],
+        },
+      });
+    });
+
+    it("sends the study record when the plan fails after the study", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run } = claudeRun([{ result: "LIST\nSEARCH: alpha" }, { result: "LIST TWO" }, { exitCode: 1 }]);
+      expect((await run()).exitCode).toBe(1);
+      expect(posted[0]).toMatchObject({
+        outcome: "failure",
+        planningStudy: {
+          calls: 2,
+          list: "LIST TWO",
+          searches: [{ query: "alpha", results: [{ iri: "kg:1", title: "Lesson one" }] }],
+        },
+      });
+    });
+
+    it("sends a zero-search study record", async () => {
+      configure("claude", { pastLessons: LESSONS });
+      const { run } = claudeRun([{ result: "LIST" }, { plan: true }]);
+      expect((await run()).exitCode).toBe(0);
+      expect(posted[0]).toMatchObject({ outcome: "success", planningStudy: { calls: 1, list: "LIST", searches: [] } });
+    });
+
     it("gives the Codex planner the same text as the Claude one, with the study fields on every call", async () => {
       configure("claude", { pastLessons: LESSONS });
       const claude = claudeRun([{ result: "STUDY-LIST" }, { plan: true }]);
@@ -1040,6 +1077,8 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(planner).not.toContain("<study>");
       expect(warn).toHaveBeenCalledTimes(1);
       expect(posted[0].outcome).toBe("success");
+      // A study that started and gave no list still sends its record.
+      expect(posted[0].planningStudy).toMatchObject({ calls: expect.any(Number) });
     });
 
     it.each([
@@ -1082,6 +1121,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(spawned.prompts[0].endsWith(`\n\n${LESSONS}`)).toBe(true);
       expect(spawned.prompts[0]).not.toContain("<study>");
       expect(callTool).not.toHaveBeenCalled();
+      expect("planningStudy" in posted[0]).toBe(false);
     });
 
     it("runPlanningLocally invokes once with the plan kind", async () => {
@@ -1094,6 +1134,8 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(r.diagnostics).toBe("");
       expect(r.exitCode).toBe(0);
       expect(codex.calls.map((c) => c.callKind)).toEqual(["plan"]);
+      // runPlanningLocally has no callTool seam, so it runs no study and has no record to send.
+      expect(r).not.toHaveProperty("planningStudy");
     });
 
     it("with the real hosted client: one checkout, the study and planning agent calls, then one finish, the guard on every spawn", async () => {

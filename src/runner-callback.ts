@@ -32,6 +32,7 @@ import type { Step } from "./pipeline/types.js";
 import type { KgRefreshIngressClient } from "./restate/kg-refresh-production.js";
 import { describeReferenceRepoCause, type ReferenceRepoResult } from "./reference-repos.js";
 import type { TicketingProvider } from "./providers/types.js";
+import type { PlanningStudyResult } from "./planning-study.js";
 import { remediateFailedJob, type StuckWatchdogConfig } from "./stuck-watchdog.js";
 import { verifyAndConsumeRunToken, verifyPreparedReviewFixToken, verifyRunToken } from "./runner-tokens.js";
 import { getMappings } from "./config.js";
@@ -193,6 +194,12 @@ export interface RunnerResultBody {
   sources?: SourceResult[];
   /** Reference repository clone outcomes, present only when the run declared entries. */
   referenceRepoResults?: ReferenceRepoResult[];
+  /**
+   * The pre-plan study's record (AII-2524): `calls`, the final `list`, and one entry per search in order,
+   * `{ query, results: [{ iri, title }], failed? }`. Present only when a study ran. Shape-validated on
+   * intake; a malformed record is dropped with one warning and the plan is still accepted.
+   */
+  planningStudy?: PlanningStudyResult;
   /** Internal findings collected across review iterations, validated before storage. */
   reviewOnly?: boolean;
   rollupReview?: import("./runner-result.js").RollupReviewResult;

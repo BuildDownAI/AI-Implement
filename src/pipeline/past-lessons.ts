@@ -235,17 +235,34 @@ export function renderPastLessons(
   }
 }
 
+/** One search of a planning study: the rows that reached the next prompt, in order. */
+export interface SearchEvidence {
+  query: string;
+  results: Array<{ iri: string; title: string }>;
+  /** The search threw or answered with an error, so empty `results` is not "no results". */
+  failed?: true;
+}
+
+export interface SearchResultsRender {
+  /** The guarded block, or undefined when no search put a row in it. */
+  text: string | undefined;
+  /** One entry per search, in query order; only rows that reached the block appear. */
+  searches: SearchEvidence[];
+}
+
 /**
- * Render one guarded block from search answers: for each search, the first
- * eight kept rows of any type, after dropping the run's own rows and rows
- * already shown. A row that does not fit the size limit is left out alone. The planning study calls it.
+ * Render one guarded block from search answers and report the rows it kept: for each search, the first
+ * eight kept rows of any type, after dropping the run's own rows and rows already shown. A row that does
+ * not fit the size limit is left out alone. The planning study calls it, so the record is the prompt's own
+ * acceptance, not a second filter. `failed` marks a search that threw (`answer` absent) or gave an error answer.
  */
-export function renderSearchResults(
-  searches: { query: string; answer: unknown }[],
+export function renderSearchResultsWithEvidence(
+  searches: { query: string; answer: unknown; failed?: boolean }[],
   issue: { issueIdentifier: string },
-): string | undefined {
+): SearchResultsRender {
+  const evidence: SearchEvidence[] = [];
   try {
-    if (!Array.isArray(searches)) return undefined;
+    if (!Array.isArray(searches)) return { text: undefined, searches: [] };
 
     const ownPrefixes = [`${issue.issueIdentifier} `, `${issue.issueIdentifier}:`];
     const seenIris = new Set<string>();
@@ -253,13 +270,22 @@ export function renderSearchResults(
     let joined = "";
 
     for (const search of searches) {
+      if (!search || typeof search !== "object") continue;
+      if (typeof search.query !== "string") continue;
+      const record: SearchEvidence = { query: search.query, results: [] };
+      evidence.push(record);
       try {
-        if (!search || typeof search !== "object") continue;
-        if (typeof search.query !== "string") continue;
+        if (search.failed) {
+          record.failed = true;
+          continue;
+        }
         const answer = search.answer;
         if (!answer || typeof answer !== "object") continue;
         const toolAnswer = answer as RunnerToolAnswer;
-        if (toolAnswer.isError) continue;
+        if (toolAnswer.isError) {
+          record.failed = true;
+          continue;
+        }
         const parsed = readKgSearchAnswer(toolAnswer.structuredContent);
         if (!parsed) continue;
 
@@ -278,6 +304,7 @@ export function renderSearchResults(
           if (candidate.length > MAX_SEARCH_ENTRIES_CHARS) continue;
           current = entry;
           kept++;
+          record.results.push({ iri: result.iri, title: result.title });
         }
         if (!current) continue;
 
@@ -287,10 +314,18 @@ export function renderSearchResults(
         // One bad search is skipped; the other searches still render.
       }
     }
-    if (entries.length === 0) return undefined;
+    if (entries.length === 0) return { text: undefined, searches: evidence };
 
-    return renderBlock(entries, SEARCH_PREAMBLE);
+    return { text: renderBlock(entries, SEARCH_PREAMBLE), searches: evidence };
   } catch {
-    return undefined;
+    return { text: undefined, searches: evidence };
   }
+}
+
+/** The guarded block only; `renderSearchResultsWithEvidence` also returns the rows it kept. */
+export function renderSearchResults(
+  searches: { query: string; answer: unknown; failed?: boolean }[],
+  issue: { issueIdentifier: string },
+): string | undefined {
+  return renderSearchResultsWithEvidence(searches, issue).text;
 }

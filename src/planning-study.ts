@@ -2,7 +2,7 @@ import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { RunnerCallTool } from "./run-autonomous.js";
 import type { InvokeParams, LLMResult } from "./pipeline/types.js";
-import { LESSON_SEARCH_LIMIT, renderSearchResults } from "./pipeline/past-lessons.js";
+import { LESSON_SEARCH_LIMIT, renderSearchResultsWithEvidence, type SearchEvidence } from "./pipeline/past-lessons.js";
 
 /** The study makes at most this many calls: the first, and up to two that continue after searches. */
 export const PLANNING_STUDY_MAX_CALLS = 3;
@@ -30,11 +30,15 @@ export interface PlanningStudyInput {
   workspaceDir: string;
 }
 
+/** One search of the study, in the order the searches ran. */
+export type PlanningStudySearch = SearchEvidence;
+
 export interface PlanningStudyResult {
   /** The last list that was not empty; absent when the study gave none. */
   list?: string;
   calls: number;
-  searches: number;
+  /** One entry per search, in order; `results` holds only the rows that reached the next prompt. */
+  searches: PlanningStudySearch[];
 }
 
 const STUDY_INTRO = "You study an issue before another agent plans and builds it. Use Read, Glob and Grep to look at the code. Change no file.";
@@ -169,6 +173,7 @@ export async function runPlanningStudy(input: PlanningStudyInput): Promise<Plann
   let list: string | undefined;
   let calls = 0;
   let searchCount = 0;
+  const searches: PlanningStudySearch[] = [];
   let warned = false;
   const warn = (reason: string) => {
     if (warned) return;
@@ -198,21 +203,23 @@ export async function runPlanningStudy(input: PlanningStudyInput): Promise<Plann
     if (parsed.list) list = parsed.list;
     if (parsed.searches.length === 0 || calls >= PLANNING_STUDY_MAX_CALLS) break;
 
-    const answers: { query: string; answer: unknown }[] = [];
+    const attempts: { query: string; answer: unknown; failed?: boolean }[] = [];
     for (const query of parsed.searches) {
       searchCount++;
       try {
-        answers.push({ query, answer: await input.callTool("kg_hybrid_search", { query, limit: LESSON_SEARCH_LIMIT }) });
+        attempts.push({ query, answer: await input.callTool("kg_hybrid_search", { query, limit: LESSON_SEARCH_LIMIT }) });
       } catch {
-        // A failed search is an empty result.
+        // A failed search is marked so it does not look like a search with no results.
+        attempts.push({ query, answer: undefined, failed: true });
       }
     }
-    const results = renderSearchResults(answers, { issueIdentifier: input.issue.identifier });
-    if (!results) break;
-    prompt = buildContinuePrompt(input, list ?? "", results, calls + 1 < PLANNING_STUDY_MAX_CALLS);
+    const rendered = renderSearchResultsWithEvidence(attempts, { issueIdentifier: input.issue.identifier });
+    searches.push(...rendered.searches);
+    if (!rendered.text) break;
+    prompt = buildContinuePrompt(input, list ?? "", rendered.text, calls + 1 < PLANNING_STUDY_MAX_CALLS);
   }
 
   if (!list) warn("the study gave no list");
   console.log(`[planning-study] calls=${calls} searches=${searchCount} list=${list ? "used" : "none"}`);
-  return { ...(list ? { list } : {}), calls, searches: searchCount };
+  return { ...(list ? { list } : {}), calls, searches };
 }

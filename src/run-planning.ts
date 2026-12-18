@@ -14,7 +14,7 @@ import { cloneReferenceRepos } from "./pipeline/steps/reference-repos.js";
 import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResult } from "./reference-repos.js";
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
-import { buildStudyBlock, runPlanningStudy, type PlanningStudyIssue } from "./planning-study.js";
+import { buildStudyBlock, runPlanningStudy, type PlanningStudyIssue, type PlanningStudyResult } from "./planning-study.js";
 
 export type PlanningExecutorResult = { status: number | null; stdout: string; stderr: string };
 export type PlanningExecutor = (
@@ -228,8 +228,8 @@ interface ConfiguredPlanningInput {
 }
 
 type ConfiguredPlanningOutcome =
-  | { ok: true; planningContext: string; attribution?: InvocationAttributionV1 }
-  | { ok: false; reason: string; attribution?: InvocationAttributionV1 };
+  | { ok: true; planningContext: string; attribution?: InvocationAttributionV1; planningStudy?: PlanningStudyResult }
+  | { ok: false; reason: string; attribution?: InvocationAttributionV1; planningStudy?: PlanningStudyResult };
 
 /**
  * Configured (opted-in) planning: with a `study`, up to three study calls first, then one planning invocation, all
@@ -241,6 +241,8 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
   let prompt = input.pastLessons ? `${input.prompt}\n\n${input.pastLessons}` : input.prompt;
   const selection = configured.snapshot.stages.planning;
   let completed = false;
+  // The record of the pre-plan study, present as soon as a study starts so a later planner failure still sends it.
+  let studyResult: PlanningStudyResult | undefined;
 
   // Claude keeps the trusted write guard: Read/Glob/Grep plus Write confined to ai-output/comments.
   // Codex uses its own native planning driver and receives no Claude flags.
@@ -283,18 +285,29 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
           referenceSection: input.study.referenceSection,
           workspaceDir,
         });
+        studyResult = study;
         if (study.list) prompt = `${input.prompt}\n\n${buildStudyBlock(study.list)}`;
       }
       result = await executor.invoke({ prompt, ...callFields, callKind: "plan" });
     } catch (err) {
       const attribution = (err as { attribution?: InvocationAttributionV1 } | null)?.attribution;
-      return { ok: false, reason: describeConfiguredFailure(err), ...(attribution ? { attribution } : {}) };
+      return {
+        ok: false,
+        reason: describeConfiguredFailure(err),
+        ...(attribution ? { attribution } : {}),
+        ...(studyResult ? { planningStudy: studyResult } : {}),
+      };
     }
     const attribution = result.attribution ?? result.telemetry?.attribution;
     const attr = attribution ? { attribution } : {};
     if (result.exitCode !== 0 || result.failure) {
       const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
-      return { ok: false, reason: configuredFailureText(category, result), ...attr };
+      return {
+        ok: false,
+        reason: configuredFailureText(category, result),
+        ...attr,
+        ...(studyResult ? { planningStudy: studyResult } : {}),
+      };
     }
     const planningContext = collectLocalPlanningContext(workspaceDir);
     if (!planningContext.trim()) {
@@ -302,10 +315,11 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         ok: false,
         reason: "Planning process exited successfully but produced no readable Markdown plan in ai-output/comments/",
         ...attr,
+        ...(studyResult ? { planningStudy: studyResult } : {}),
       };
     }
     completed = true;
-    return { ok: true, planningContext, ...attr };
+    return { ok: true, planningContext, ...attr, ...(studyResult ? { planningStudy: studyResult } : {}) };
   } finally {
     policy?.cleanup();
     // The executor has returned or thrown, so no child is running here; a possibly-live child holds inside finish().
@@ -525,13 +539,18 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
     if (opts.resultSink) await opts.resultSink(buildRunnerResultBody(params));
     else await postRunnerResult(params);
   };
-  const failConfigured = async (failureReason: string, attribution?: InvocationAttributionV1): Promise<{ exitCode: number; attribution?: InvocationAttributionV1 }> => {
+  const failConfigured = async (
+    failureReason: string,
+    attribution?: InvocationAttributionV1,
+    planningStudy?: PlanningStudyResult,
+  ): Promise<{ exitCode: number; attribution?: InvocationAttributionV1 }> => {
     await report({
       phase: "planning",
       workspaceDir,
       outcome: "failure",
       failureReason,
       ...(attribution ? { attribution } : {}),
+      ...(planningStudy ? { planningStudy } : {}),
       referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
@@ -611,12 +630,13 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       spawnImpl: opts.spawnImpl,
       ownsLifecycle: true,
     });
-    if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution);
+    if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution, outcome.planningStudy);
     await report({
       phase: "planning",
       workspaceDir,
       outcome: "success",
       ...(outcome.attribution ? { attribution: outcome.attribution } : {}),
+      ...(outcome.planningStudy ? { planningStudy: outcome.planningStudy } : {}),
       referenceRepoResults,
       callbackUrl,
       fetchImpl: opts.fetchImpl,
