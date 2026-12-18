@@ -295,7 +295,7 @@ const simRunners = {
   /** The model calls the fake executor served. */
   modelCalls: [] as string[],
   /** A configured run (a Codex planning snapshot, fake model calls) that studies the issue before it plans (AII-2491). */
-  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; holdCheck?: Gate; corrects?: boolean },
+  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; profiles: string[]; holdCheck?: Gate; corrects?: boolean },
   async start(dispatchId: string, backendId: string): Promise<void> {
     const resultGate = gate(`runner ${dispatchId}`);
     this.gates.set(dispatchId, resultGate);
@@ -316,6 +316,16 @@ const simRunners = {
           const snapshot = makeSnapshot();
           snapshot.stages.planning = { agent: "codex", provider: "openai", model: "gpt-plan", accountProfileId: "p-plan", invocationTimeoutMs: 1000 };
           snapshot.profiles.planning = { id: "p-plan", identity: "a", revision: 1, agent: "codex", provider: "openai", authMode: "openai-api-key" };
+          // AII-2525: the planning A/B row's other account is frozen beside the snapshot and bound in the grant.
+          // The study and the plan keep the planner's row; only the check selects this entry, for its one call.
+          const otherRow = {
+            accountProfileId: "p-check", profileRevision: 1, agent: "codex" as const, provider: "openai" as const,
+            authMode: "openai-api-key" as const, model: "gpt-check",
+          };
+          const bindings = [
+            ...makeGrant(snapshot).bindings,
+            { stage: "planning" as const, profileId: "p-check", profileRevision: 1, authMode: "openai-api-key" as const },
+          ];
           const env: Record<string, string> = {
             AI_IMPLEMENT_RUN_CONFIG: encodeTrustedRunConfig({
               v: 1,
@@ -323,7 +333,8 @@ const simRunners = {
               runnerPhase: "planning",
               runnerCallbackUrl: "http://cb.test/cb",
               agentConfig: snapshot,
-              credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 3_600_000 }) },
+              accountFallbacks: { planning: [otherRow] },
+              credentials: { version: 1, modelAuthGrant: makeGrant(snapshot, { expiresAt: Date.now() + 3_600_000, bindings }) },
             }),
             AI_IMPLEMENT_MODEL_AUTH_DISPATCH_ID: EXPECTED.dispatchId,
             AI_IMPLEMENT_MODEL_AUTH_PROJECT_KEY: EXPECTED.projectKey,
@@ -339,9 +350,10 @@ const simRunners = {
               workspaceDir,
               configured: {
                 modelAuthClient: fakeClient(),
-                createCodex: () => ({
+                createCodex: (profileId) => ({
                   invoke: async (p: InvokeParams): Promise<LLMResult> => {
                     study.calls.push(p);
+                    study.profiles.push(profileId);
                     if (p.callKind === "plan") {
                       mkdirSync(join(workspaceDir, "ai-output", "comments"), { recursive: true });
                       writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
@@ -1164,7 +1176,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       content: [{ type: "text", text: "rows" }],
       structuredContent: { results: [{ ...recordedKgSearchRow, iri: "kg:study-1", title: "A past lesson" }] },
     });
-    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [], corrects: true };
+    simRunners.study = { answers: ["LIST ONE\nSEARCH: study mechanism", "LIST TWO"], calls: [], profiles: [], corrects: true };
     const w = await dispatch(labels[0], "PLT-STUDY", "fly-machines");
     await waitForStep(w.read, "wait");
     simRunners.finish(w.dispatchId);
@@ -1172,13 +1184,19 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     const queries = orchestratorToolsFake.calls.map((c) => c.args.query);
     expect(queries).toContain("study mechanism");
     expect(orchestratorToolsFake.calls.find((c) => c.args.query === "study mechanism")!.args).toMatchObject({ limit: 30 });
-    const { calls } = simRunners.study!;
+    const { calls, profiles } = simRunners.study!;
     // AII-2478: the check is the second call after the plan, and it posts the corrected plan when it changes it.
     expect(calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan", "plan-check"]);
     expect(calls[1].prompt).toContain("A past lesson");
     expect(calls[2].prompt).toContain("<study>\nLIST TWO\n</study>");
-    // The Codex executor removes the turn limit, as it does for every Codex call.
-    expect(calls[3]).toMatchObject({ agentStage: "planning", stage: "plan", otherRow: true, effort: "high" });
+    // The study and the plan use the planner's own row, model and account.
+    expect(calls.slice(0, 3).map((c) => c.model)).toEqual(["gpt-plan", "gpt-plan", "gpt-plan"]);
+    expect(profiles).toEqual(["p-plan", "p-plan", "p-plan", "p-check"]);
+    // AII-2525: the check uses the other A/B row's model and account, at high effort. The Codex executor
+    // removes the turn limit, as it does for every Codex call.
+    expect(calls[3]).toMatchObject({
+      agentStage: "planning", stage: "plan", model: "gpt-check", otherRow: true, effort: "high",
+    });
     expect(calls[3]).not.toHaveProperty("maxTurns");
     expect(calls[3].prompt).toContain("You check and correct a plan before the build starts.");
     // The corrected plan is posted one time, not the planner's.
@@ -1199,7 +1217,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
   it("a runner that dies during the check posts the planner's plan", async () => {
     orchestratorToolsFake.reset();
     const hold = gate("plan check held");
-    simRunners.study = { answers: ["LIST"], calls: [], holdCheck: hold };
+    simRunners.study = { answers: ["LIST"], calls: [], profiles: [], holdCheck: hold };
     const w = await dispatch(labels[0], "PLT-CHECK-DEATH", "fly-machines");
     await waitForStep(w.read, "wait");
     simRunners.finish(w.dispatchId);
@@ -1220,6 +1238,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
     expect(planningFailedCalls).toEqual([]);
     expect(simRunners.study!.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan", "plan-check"]);
+    expect(simRunners.study!.profiles).toEqual(["p-plan", "p-plan", "p-check"]);
   }, 60_000);
 
   describe("the switched dispatchPlanning (AII-1021)", () => {
