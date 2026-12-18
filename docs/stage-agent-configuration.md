@@ -133,6 +133,16 @@ fallbacks. Other stages keep their rows. A stored snapshot is never rechecked or
 that fails the capability check remains a configuration error. Operational database failures still
 fail preparation.
 
+For planning, the frozen `accountFallbacks.planning` list holds at most one entry: the other
+A/B row. A run on row 1 stores the entry `resolveProjectSecondRowAccount` returns; a run on
+row 2 stores the planning selection and profile that resolve for row `first`. The entry is
+absent when it does not resolve or when its account is the account the run itself uses (a row 1
+run can have chosen entry 2), and no planning list exists without a planning A/B record (the
+test is off, or the issue names its planning model) or on GitHub Actions, where no check runs.
+The list uses the row in use, not the record's row, so a record that says `second` with reason
+`no-second-row` is treated as row 1. Only a call that passes `InvokeParams.otherRow: true` reads
+the entry, and the call's kind is `plan-check`; the implementation and review lists are unchanged.
+
 The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
 neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
 retaining the row from ModelAbTest, plus `reason: "no-second-row"` when ordinary resolution is used
@@ -144,9 +154,11 @@ the stored records; `loadStoredAbTests` reads them
 with the stage, project key and stored selection for that stage's `chosen` index
 (defaulting to 0 without a stored selection). A run is moved if that index differs
 from its row (0 for first, 1 for second), or a call for the stage under test differs
-from its stored model or provider. Fleet comparisons exclude every run of a moved
-issue from that row’s figures, and a run with more than one record contributes once per
-record under its stage. Planning comparisons use linked implementation and review-fix
+from its stored model or provider. A call of the kind `plan-check` is the exception: it
+deliberately uses the other row, so it does not move the issue, and its cost and tokens
+stay in the row that planned the issue under that kind. Fleet comparisons exclude every
+run of a moved issue from that row’s figures, and a run with more than one record
+contributes once per record under its stage. Planning comparisons use linked implementation and review-fix
 jobs for outcomes, while usage and stage duration come from planning runs. Without an
 explicit row there is no new key. Managed dispatch omits A/B assignment for an
 issue-model override on the stage under test.

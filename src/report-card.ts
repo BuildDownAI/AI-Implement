@@ -1027,9 +1027,15 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   const abTest = Array.from(projects.values(), ({ projectKey, stage, rows: project }) => {
     const stageCalls = (id: string) => (callsByDispatch.get(id) ?? []).filter(call => call.stage === stage);
     const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
-      const moved = new Set(rows.filter(({ job, selection, chosen, reason }) => reason === "no-second-row" || chosen !== expectedChosen || (selection &&
-        stageCalls(job.dispatch_id!).some(call => call.model !== selection.model || call.provider !== selection.provider)))
-        .map(row => row.issueId));
+      const moved = new Set(rows.filter(({ job, selection, chosen, reason }) => {
+        if (reason === "no-second-row" || chosen !== expectedChosen) return true;
+        if (!selection) return false;
+        // A call on another model or provider moves the issue, except the deliberate
+        // other-row plan check. Check the mismatch first, so a matching call is not parsed.
+        return stageCalls(job.dispatch_id!).some(call =>
+          (call.model !== selection.model || call.provider !== selection.provider)
+          && toInvocationWithUsage(call).invocation.kind !== "plan-check");
+      }).map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));
       const stageJobs = eligibleRows.map(row => row.job);
       // A planning result counts only implementation jobs in the same stored

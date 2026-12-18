@@ -450,7 +450,10 @@ authMode, model}`. Preparation returns the stored list unchanged on reuse and
 empty lists mean no fallback accounts; the snapshot schema is unchanged. The
 strict copier rejects unknown stages, missing fields and extra keys with the fixed
 error `invalid run_config.accountFallbacks`, without echoing input values. Older
-runners ignore the new optional field.
+runners ignore the new optional field. For `planning` the list holds at most the other
+A/B row's entry (row 1 carries row 2, row 2 carries row 1); a run without a planning A/B
+record, or on GitHub Actions, carries no planning list. A `plan-check` call reads it
+through `InvokeParams.otherRow`.
 
 The same credential grant binds the chosen profile and every fallback profile for
 each stage, within the 16-binding cap. Preparation trims fallback tails across

@@ -99,7 +99,7 @@ export const JobAccountingInvocationSchema = z.object({
   provider: text,
   model: text,
   status: text,
-  /** The call kind the runner stored (`plan`, `implement`, `post-push-fix`, `in-loop-review`, `post-mortem`, `plan-study`, `post-push:<reviewer id>`, `roll-up:<reviewer id>`); null when absent or malformed. */
+  /** The call kind the runner stored (`plan`, `plan-study`, `plan-check`, `implement`, `post-push-fix`, `in-loop-review`, `post-mortem`, `post-push:<reviewer id>`, `roll-up:<reviewer id>`); null when absent or malformed. */
   kind: nullableString,
   /** Turns the harness reported, or null when it was not stored (Codex reports none). */
   turns: nullableInt,
