@@ -33,8 +33,9 @@ import {
   type PlanningRunStatusResult,
 } from "../../restate/planning-run-workflow.js";
 import {
-  VARIANTS, attachWorkflow, killInvocation, callService, callWorkflow, cancelInvocation, crashAfterFirstCall, eventually, gate, queryInvocations, startVariants, stopAll, waitForStep, type Gate,
+  VARIANTS, attachWorkflow, killInvocation, callService, callWorkflow, cancelInvocation, crashAfterFirstCall, eventually, gate, journalEntries, journaledRunResult, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll, waitForStep, type Gate,
 } from "./harness.js";
+import { createLegacyPlanningRunWorkflow } from "./fixtures/legacy-planning-run.js";
 import { registerOwnedRunContract, type OwnedRunAdapter, type OwnedRunFaults } from "./owned-run-contract.js";
 import {
   registerServedRunnerContract,
@@ -85,6 +86,11 @@ interface Scenario {
   resultIntakeThrows?: boolean;
   /** The intake throws this many times, then works. */
   intakeFailures?: number;
+  /** Parks the intake until the test releases it. */
+  intakeGate?: Gate;
+  /** The same result body is intaken once: a replay after a restart calls the dep again with it. */
+  intakeOnce?: boolean;
+  intakeKeys?: Set<string>;
   /** How many plans the intake accepted. */
   plansPosted?: number;
   /** The bodies the intake was given, in order. */
@@ -149,6 +155,15 @@ function makeDeps(seams: Seams): PlanningRunDependencies {
     ...seams,
     async acceptRunnerResult(input, body) {
       const sc = scenarioOf(input.dispatchId);
+      if (sc.intakeGate) await sc.intakeGate.wait();
+      // A replay after a restart calls this dep again with the same journaled result; the real intake
+      // is idempotent per run, so a scenario that crosses a restart counts the body once.
+      if (sc.intakeOnce) {
+        const key = JSON.stringify(body);
+        const seen = (sc.intakeKeys ??= new Set<string>());
+        if (seen.has(key)) return;
+        seen.add(key);
+      }
       sc.calls.push("accept-result");
       sc.contractLog.push("accept-result");
       (sc.acceptedBodies ??= []).push(body as { phase: string; outcome: string; comments?: Array<{ body: string }> });
@@ -1354,6 +1369,96 @@ describe("PlanningRun durable workflow", () => {
         errorSpy?.mockRestore();
       }
     }, 60_000);
+
+  // A successful check with no plan text must not replace a good first plan (AII-2534). The shared
+  // `planBody` has `comments: []`, so the first body here carries an identifiable plan.
+  const EMPTY_CHECK_CASES = [
+    { kind: "empty-comments", check: (key: string) => ({ phase: "planning", outcome: "success", comments: [], invocations: seedUsage(key, 20, 2, [2]).records }) },
+    { kind: "missing-comments", check: (key: string) => ({ phase: "planning", outcome: "success", invocations: seedUsage(key, 20, 2, [2]).records }) },
+    { kind: "non-array-comments", check: (key: string) => ({ phase: "planning", outcome: "success", comments: "not a list", invocations: seedUsage(key, 20, 2, [2]).records }) },
+  ] as const;
+
+  it.each(labels.flatMap((label) => EMPTY_CHECK_CASES.map((entry) => ({ label, ...entry }))))(
+    "a successful second call with $kind keeps the first plan once ($label)", async ({ label, kind, check }) => {
+      const dispatchId = `planning-check-empty-${kind}-${label}-${counter++}`;
+      const logged: string[] = [];
+      const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(" ")); });
+      try {
+        const runner = await startCheckRunner(dispatchId, {
+          first: { ...planBody(dispatchId), comments: [{ body: "first plan" }], planCheck: true as const },
+          check: check(dispatchId),
+        });
+        const w = beginChecked(label, runner, serveRuns, dispatchId);
+        await waitForStep(w.read, "wait");
+        runner.finishRun();
+        await waitForStep(w.read, "check");
+        runner.finishCheck();
+        expect(await w.done).toEqual({ reason: "finalized" });
+        expect(w.sc.plansPosted).toBe(1);
+        // The first plan, not the check's empty answer.
+        expect(w.sc.acceptedBodies).toEqual([expect.objectContaining({ comments: [{ body: "first plan" }] })]);
+        expect(runner.checkInvocations()).toBe(1);
+        expect(logged.filter((line) => line.includes("successful check supplied no plan text"))).toHaveLength(1);
+        expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
+        expect(releasesOf(dispatchId)).toEqual(["finalized"]);
+        expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
+        expect(w.sc.contractLog).toContain("remove-deployment");
+        // The check started, so the first plan's model-call list is not the whole list.
+        expect(invocationsComplete(dispatchId)).toBe(0);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    }, 60_000);
+
+  // A journal written before the plan check (AII-2534): its `dispatch` result has `serve: true` and no
+  // `planCheck`, and its served ending wrote `accept-runner-result` where the new code would open the
+  // second call. The new code must replay that sequence and keep the first plan, even though the runner
+  // answers `planCheck: true`.
+  it.each(labels)("a pre-planCheck journal makes no second call and intakes the first plan once (%s)", async (label) => {
+    const replaySeams = { ...SERVE, tickMs: 3_600_000, confirmTickMs: 3_600_000, intakeMaxRetryDurationMs: 60_000 };
+    const env = await startRetryEnabled([createLegacyPlanningRunWorkflow(makeDeps(replaySeams))]);
+    let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
+    const hold = gate("legacy intake");
+    try {
+      const dispatchId = `planning-legacy-journal-${label}-${counter++}`;
+      const runner = await startCheckRunner(dispatchId, {
+        first: { ...planBody(dispatchId), comments: [{ body: "first plan" }], planCheck: true as const },
+        check: improvedBody(dispatchId),
+      });
+      const envs = new Map<string, RestateEnvironment>([[label, env]]);
+      const w = beginChecked(label, runner, envs, dispatchId, { intakeGate: hold, intakeOnce: true });
+      await waitForStep(w.read, "wait");
+      runner.finishRun();
+      // The frozen workflow accepts the runner result directly; hold it inside that journaled step.
+      const journalAtIntake = await eventually(async () => {
+        const rows = await queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'PlanningRun' AND target_service_key = '${dispatchId}' AND target_handler_name = 'run'`);
+        if (rows.length !== 1) return undefined;
+        const entries = await journalEntries(env.adminAPIBaseUrl(), String(rows[0]!.id));
+        return entries.some((entry) => {
+          const parsed = JSON.parse(String(entry.entry_json ?? "null")) as { Command?: { Run?: { name?: string } } } | null;
+          return parsed?.Command?.Run?.name === "accept-runner-result";
+        }) ? entries : undefined;
+      }, (entries) => entries !== undefined, { label: "the legacy accept-runner-result command" });
+      // The premise: the journaled dispatch result is the old shape the new code must honour.
+      expect(journaledRunResult(journalAtIntake!, "dispatch")).toMatchObject({ outcome: "accepted", serve: true });
+      expect(journaledRunResult(journalAtIntake!, "dispatch")).not.toHaveProperty("planCheck");
+
+      replacement = await replaceEndpoint(env, [createPlanningRunWorkflow(makeDeps(replaySeams))]);
+      await env.startedRestateServer.restart();
+      hold.release();
+      await eventually(() => releasesOf(dispatchId), (reasons) => reasons.length >= 1, { label: "the release after the replay" });
+      // No second call, one first-plan intake, and a finalized release.
+      expect(runner.checkInvocations()).toBe(0);
+      expect(w.sc.acceptedBodies).toEqual([expect.objectContaining({ comments: [{ body: "first plan" }] })]);
+      expect(w.sc.plansPosted).toBe(1);
+      expect(releasesOf(dispatchId)).toContain("finalized");
+      expect(releasesOf(dispatchId).filter((reason) => reason !== "finalized")).toEqual([]);
+    } finally {
+      hold.release();
+      replacement?.close();
+      await env.stop();
+    }
+  }, 120_000);
 
   it.each(labels)("the total deadline during the check call stops the runner and intakes the first plan as finalized (%s)", async (label) => {
     const dispatchId = `planning-check-deadline-${label}-${counter++}`;
