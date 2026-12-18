@@ -138,6 +138,13 @@ export function planningDispatchBlockReason(config: {
 export interface RunnerResultBody {
   phase: RunnerPhase;
   outcome: "success" | "failure";
+  /**
+   * True on the answer of a planning runner's `run` call when its pipeline returned a second function
+   * the runner keeps and serves through `check` (AII-2492). The workflow then calls `check` and may
+   * replace this body with that call's successful result. Absent from every other result and from
+   * runners that predate the field.
+   */
+  planCheck?: true;
   failureReason?: string;
   /**
    * Machine-readable error code. Set either when a known guardrail trips
