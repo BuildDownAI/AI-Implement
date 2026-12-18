@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
+import os from "node:os";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { spliceAddedKeys, startOpenRouterMeter, type OpenRouterMeter, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
 import { sanitizeProviderUse } from "../pipeline/types.js";
@@ -543,14 +544,28 @@ describe("startOpenRouterMeter", () => {
 
     const recursive = await fetch(`http://127.0.0.1:${port}/responses`, { method: "POST", body: "{}" });
     expect(recursive.status).toBe(200);
-    // A wildcard listener on the same port is refused while the meter holds 127.0.0.1 only.
-    const wildcard = http.createServer();
-    const wildcardResult = await new Promise<string>((resolve) => {
-      wildcard.once("error", (error: NodeJS.ErrnoException) => resolve(error.code ?? "error"));
-      wildcard.listen(Number(port), "0.0.0.0", () => resolve("bound"));
-    });
-    expect(wildcardResult).toBe("EADDRINUSE");
-    await closeServer(wildcard);
+    // Prove loopback-only by behavior: a connection to another address of this host is refused.
+    // A bind probe would test the platform's bind rules instead (macOS allows a wildcard bind
+    // beside a loopback listener), so it would not prove anything about the meter.
+    const outsideAddress = Object.values(os.networkInterfaces())
+      .flatMap((entries) => entries ?? [])
+      .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+    if (outsideAddress) {
+      await new Promise<void>((resolve, reject) => {
+        const socket = net.createConnection({ host: outsideAddress, port: Number(port) });
+        socket.once("error", () => {
+          socket.destroy();
+          resolve();
+        });
+        socket.once("connect", () => {
+          socket.destroy();
+          reject(new Error(`meter accepted a connection on ${outsideAddress}:${port}`));
+        });
+      });
+    }
+    // Some CI containers have no non-internal IPv4 address; only that outside-address probe is
+    // skipped there. The loopback hostname check, the loopback request and the close/rebind
+    // checks below still run.
 
     await meter.close();
     const probe = http.createServer();
