@@ -85,6 +85,8 @@ interface Scenario {
   resultIntakeThrows?: boolean;
   /** The intake throws this many times, then works. */
   intakeFailures?: number;
+  /** Parks the intake attempt, so a cancel arrives while it is still in flight. */
+  intakeGate?: Gate;
   /** How many plans the intake accepted. */
   plansPosted?: number;
   /** A stop ends the run, as a destroyed machine does. */
