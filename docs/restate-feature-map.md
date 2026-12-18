@@ -42,7 +42,7 @@ and handler types that the typed clients use are in `src/restate/kg-refresh-type
 | Run kind | Lifecycle kit use | Contract suite | Result intake |
 |---|---|---|---|
 | `PlanningRun` | reserve, `startServedRunner` (Fly Machines, local Docker), status/bounded read (GitHub Actions), cleanup, outcome | scenarios 1–6 owned-run, and all ten served-runner scenarios, every variant | the runner call's result on Fly Machines and local Docker (`acceptRunnerCallResult`); shared `report` handler for the GitHub Actions callback only |
-| `ImplementationRun` | reserve, status/bounded read, cleanup, outcome | scenarios 1–6, every variant | shared `report` handler |
+| `ImplementationRun` | reserve, `startServedRunner` (Fly Machines, local Docker), status/bounded read, cleanup, outcome | scenarios 1–6, every variant, and the served-runner scenarios (`registerServedRunnerContract`) | the runner call's result on Fly Machines and local Docker (`acceptRunnerCallResult`); shared `report` handler for the other runs |
 | `KgRefresh` | bounded read | [scenarios 1 and 6](../src/__tests__/restate/kg-refresh-workflow.restate.test.ts), every variant | shared `report` handler |
 | `ReviewFixAttempt` | status read | scenario 6, every variant; 1–5 deferred to AII-1627 | shared `result` handler |
 | Test fixture | lifecycle and `acceptOwnedRunReport` (`record-usage`) | scenarios 1–6, every variant | exercised |
