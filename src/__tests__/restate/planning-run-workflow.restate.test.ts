@@ -1307,40 +1307,52 @@ describe("PlanningRun durable workflow", () => {
   it.each(labels.flatMap((label) => CHECK_FALLBACKS.map((kind) => ({ label, kind }))))(
     "a second call that fails as $kind falls back to the first plan once (%s)", async ({ label, kind }) => {
       const dispatchId = `planning-check-fallback-${kind}-${label}-${counter++}`;
-      const runner = await startCheckRunner(dispatchId, {
-        first: { ...planBody(dispatchId), planCheck: true as const },
-        ...(kind === "terminal-failure" ? { checkThrows: "check failed" } : {}),
-        ...(kind === "failure-body"
-          ? { check: { phase: "planning", outcome: "failure", comments: [], failureReason: "check failed" } }
-          : {}),
-        ...(kind === "killed" ? { check: improvedBody(dispatchId) } : {}),
-      });
-      const w = beginChecked(label, runner, serveRuns, dispatchId);
-      await waitForStep(w.read, "wait");
-      runner.finishRun();
-      await waitForStep(w.read, "check");
-      if (kind === "killed") {
-        const env = serveRuns.get(label)!;
-        const rows = await eventually(
-          () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'Runner_${dispatchId}' AND target_handler_name = 'check'`),
-          (found) => found.length === 1,
-          { label: "the check invocation" },
-        );
-        await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
-      } else {
-        runner.finishCheck();
+      // The workflow logs the terminal failure of the check; capture it so the message is pinned.
+      const logged: string[] = [];
+      const errorSpy = kind === "terminal-failure"
+        ? vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(" ")); })
+        : undefined;
+      try {
+        const runner = await startCheckRunner(dispatchId, {
+          first: { ...planBody(dispatchId), planCheck: true as const },
+          ...(kind === "terminal-failure" ? { checkThrows: "check failed" } : {}),
+          ...(kind === "failure-body"
+            ? { check: { phase: "planning", outcome: "failure", comments: [], failureReason: "check failed" } }
+            : {}),
+          ...(kind === "killed" ? { check: improvedBody(dispatchId) } : {}),
+        });
+        const w = beginChecked(label, runner, serveRuns, dispatchId);
+        await waitForStep(w.read, "wait");
+        runner.finishRun();
+        await waitForStep(w.read, "check");
+        if (kind === "killed") {
+          const env = serveRuns.get(label)!;
+          const rows = await eventually(
+            () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'Runner_${dispatchId}' AND target_handler_name = 'check'`),
+            (found) => found.length === 1,
+            { label: "the check invocation" },
+          );
+          await killInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+        } else {
+          runner.finishCheck();
+        }
+        expect(await w.done).toEqual({ reason: "finalized" });
+        expect(w.sc.plansPosted).toBe(1);
+        // The first plan, not the improved one.
+        expect(w.sc.acceptedBodies).toEqual([expect.objectContaining({ comments: [] })]);
+        expect(runner.checkInvocations()).toBe(1);
+        expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
+        expect(releasesOf(dispatchId)).toEqual(["finalized"]);
+        expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
+        expect(w.sc.contractLog).toContain("remove-deployment");
+        // The first plan was made before the check started: its model-call list is not the whole list.
+        expect(invocationsComplete(dispatchId)).toBe(0);
+        if (kind === "terminal-failure") {
+          expect(logged.some((line) => line.includes("plan check call failed") && line.includes("check failed"))).toBe(true);
+        }
+      } finally {
+        errorSpy?.mockRestore();
       }
-      expect(await w.done).toEqual({ reason: "finalized" });
-      expect(w.sc.plansPosted).toBe(1);
-      // The first plan, not the improved one.
-      expect(w.sc.acceptedBodies).toEqual([expect.objectContaining({ comments: [] })]);
-      expect(runner.checkInvocations()).toBe(1);
-      expect(w.sc.finishCalls).toEqual([{ kind: "run_ended" }]);
-      expect(releasesOf(dispatchId)).toEqual(["finalized"]);
-      expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);
-      expect(w.sc.contractLog).toContain("remove-deployment");
-      // The first plan was made before the check started: its model-call list is not the whole list.
-      expect(invocationsComplete(dispatchId)).toBe(0);
     }, 60_000);
 
   it.each(labels)("the total deadline during the check call stops the runner and intakes the first plan as finalized (%s)", async (label) => {

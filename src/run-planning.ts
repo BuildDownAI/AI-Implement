@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { parseWorkflowMd } from "./workflow-md.js";
 import { buildRunnerResultBody, postRunnerResult } from "./runner-result.js";
 import { decodeRunConfig, type ResolvedAgentSnapshotV1 } from "./run-config.js";
-import { ConfiguredRunError, type RunnerCallTool, hasConfiguredIntent, prepareConfiguredRun, validateBorrowedConfiguredRun, type ConfiguredRun, type ConfiguredRunOptions } from "./run-autonomous.js";
+import { ConfiguredRunError, type RunnerCallTool, type RunAutonomousOptions, hasConfiguredIntent, prepareConfiguredRun, validateBorrowedConfiguredRun, type ConfiguredRun, type ConfiguredRunOptions } from "./run-autonomous.js";
 import { CodexRecoveryRequiredError } from "./pipeline/codex-executor.js";
 import { ClaudeCliExecutor } from "./pipeline/executor.js";
-import type { InvocationAttributionV1, InvokeParams, LLMResult } from "./pipeline/types.js";
+import type { InvocationAttributionV1, InvokeParams, LLMExecutor, LLMResult } from "./pipeline/types.js";
 import { DEFAULT_MODEL } from "./pipeline/default-model.js";
 import { installSkills, skillAgentsForSnapshot } from "./pipeline/steps/install-skills.js";
 import { cloneReferenceRepos } from "./pipeline/steps/reference-repos.js";
@@ -15,6 +15,7 @@ import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResul
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
 import { buildStudyBlock, runPlanningStudy, type PlanningStudyIssue, type PlanningStudyResult } from "./planning-study.js";
+import { runPlanCheck, type PlanCheckCallFields } from "./plan-check.js";
 
 export type PlanningExecutorResult = { status: number | null; stdout: string; stderr: string };
 export type PlanningExecutor = (
@@ -225,16 +226,35 @@ interface ConfiguredPlanningInput {
   spawnImpl?: typeof spawn;
   /** True when this call owns the auth lifecycle and must finish it; a caller-owned client is left to the caller. */
   ownsLifecycle: boolean;
+  /** True for a served run (`resultSink` and `callTool`): a successful plan then returns a deferred check. */
+  serve?: boolean;
+}
+
+/**
+ * The check a successful served plan hands to `runPlanning`: the plan call's executor and fields, the issue
+ * the check reads, and the finish that removes the write guard and acknowledges the configured run.
+ */
+export interface DeferredPlanCheck {
+  executor: LLMExecutor;
+  callFields: PlanCheckCallFields;
+  issue: PlanningStudyIssue;
+  referenceSection?: string;
+  turnLimit: number;
+  finish: () => Promise<void>;
 }
 
 type ConfiguredPlanningOutcome =
-  | { ok: true; planningContext: string; attribution?: InvocationAttributionV1; planningStudy?: PlanningStudyResult }
+  | { ok: true; planningContext: string; attribution?: InvocationAttributionV1; planningStudy?: PlanningStudyResult; check?: DeferredPlanCheck }
   | { ok: false; reason: string; attribution?: InvocationAttributionV1; planningStudy?: PlanningStudyResult };
 
 /**
  * Configured (opted-in) planning: with a `study`, up to three study calls first, then one planning invocation, all
  * through the one shared selected stage executor with the frozen planning selection. Model and timeout come from the snapshot; legacy model sources are not consulted. Never falls back to
  * the legacy executor, and never retries on another account. Success requires a readable Markdown plan.
+ *
+ * A served run (AII-2478) also defers its write guard and `finish` when it returns a check: the check call
+ * uses the same executor and guard, and it removes and finishes them at its end. A check that never runs
+ * leaves them undone, which is safe because the machine is removed.
  */
 async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise<ConfiguredPlanningOutcome> {
   const { workspaceDir, configured, skills } = input;
@@ -243,16 +263,27 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
   let completed = false;
   // The record of the pre-plan study, present as soon as a study starts so a later planner failure still sends it.
   let studyResult: PlanningStudyResult | undefined;
+  // Set only when this successful served plan returns a check; the finally below then leaves the guard and finish to it.
+  let deferred: DeferredPlanCheck | undefined;
 
   // Claude keeps the trusted write guard: Read/Glob/Grep plus Write confined to ai-output/comments.
-  // Codex uses its own native planning driver and receives no Claude flags.
+  // Codex uses its own native planning driver and receives no Claude flags, but a Codex planner's check may
+  // select the other row's Claude account, so the same guard is set up for it before the executor is made.
   let policy: PlanningWritePolicy | undefined;
+  let canCheck = true;
   try {
     if (selection.agent === "claude") {
       try {
         policy = setupPlanningWritePolicy(workspaceDir, skills);
       } catch {
         return { ok: false, reason: "Planning write policy could not be set up; planning was not started" };
+      }
+    } else if (selection.agent === "codex" && input.serve) {
+      try {
+        policy = setupPlanningWritePolicy(workspaceDir, skills);
+      } catch {
+        // The plan does not need the guard; without it the check cannot run, so this run returns none.
+        canCheck = false;
       }
     }
     const policyArgs = policy?.args ?? [];
@@ -263,8 +294,9 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
     }) as unknown as typeof spawn;
 
     let result: LLMResult;
+    let executor: LLMExecutor;
     try {
-      const executor = configured.createExecutor({
+      executor = configured.createExecutor({
         workspaceDir,
         legacy: new ClaudeCliExecutor(workspaceDir, "summary", false, guardedSpawn),
         logLevel: "summary",
@@ -289,6 +321,53 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         if (study.list) prompt = `${input.prompt}\n\n${buildStudyBlock(study.list)}`;
       }
       result = await executor.invoke({ prompt, ...callFields, callKind: "plan" });
+
+      const attribution = result.attribution ?? result.telemetry?.attribution;
+      const attr = attribution ? { attribution } : {};
+      if (result.exitCode !== 0 || result.failure) {
+        const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
+        return {
+          ok: false,
+          reason: configuredFailureText(category, result),
+          ...attr,
+          ...(studyResult ? { planningStudy: studyResult } : {}),
+        };
+      }
+      const planningContext = collectLocalPlanningContext(workspaceDir);
+      if (!planningContext.trim()) {
+        return {
+          ok: false,
+          reason: "Planning process exited successfully but produced no readable Markdown plan in ai-output/comments/",
+          ...attr,
+          ...(studyResult ? { planningStudy: studyResult } : {}),
+        };
+      }
+      completed = true;
+      if (input.serve && canCheck && input.study) {
+        deferred = {
+          executor,
+          callFields: {
+            model: selection.model,
+            invocationTimeoutMs: selection.invocationTimeoutMs,
+            agentStage: "planning",
+            stage: "plan",
+          },
+          issue: input.study.issue,
+          referenceSection: input.study.referenceSection,
+          turnLimit: configured.turnLimit("planning") ?? 50,
+          finish: async () => {
+            policy?.cleanup();
+            if (input.ownsLifecycle) await configured.finish("completed");
+          },
+        };
+      }
+      return {
+        ok: true,
+        planningContext,
+        ...attr,
+        ...(studyResult ? { planningStudy: studyResult } : {}),
+        ...(deferred ? { check: deferred } : {}),
+      };
     } catch (err) {
       const attribution = (err as { attribution?: InvocationAttributionV1 } | null)?.attribution;
       return {
@@ -298,32 +377,13 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         ...(studyResult ? { planningStudy: studyResult } : {}),
       };
     }
-    const attribution = result.attribution ?? result.telemetry?.attribution;
-    const attr = attribution ? { attribution } : {};
-    if (result.exitCode !== 0 || result.failure) {
-      const category = safeCategory((result.failure as { code?: unknown } | undefined)?.code) ?? `exit_${result.exitCode}`;
-      return {
-        ok: false,
-        reason: configuredFailureText(category, result),
-        ...attr,
-        ...(studyResult ? { planningStudy: studyResult } : {}),
-      };
-    }
-    const planningContext = collectLocalPlanningContext(workspaceDir);
-    if (!planningContext.trim()) {
-      return {
-        ok: false,
-        reason: "Planning process exited successfully but produced no readable Markdown plan in ai-output/comments/",
-        ...attr,
-        ...(studyResult ? { planningStudy: studyResult } : {}),
-      };
-    }
-    completed = true;
-    return { ok: true, planningContext, ...attr, ...(studyResult ? { planningStudy: studyResult } : {}) };
   } finally {
-    policy?.cleanup();
-    // The executor has returned or thrown, so no child is running here; a possibly-live child holds inside finish().
-    if (input.ownsLifecycle) await configured.finish(completed ? "completed" : "failed");
+    // A returned check owns the guard and the finish; leaving them undone until it runs is deliberate.
+    if (!deferred) {
+      policy?.cleanup();
+      // The executor has returned or thrown, so no child is running here; a possibly-live child holds inside finish().
+      if (input.ownsLifecycle) await configured.finish(completed ? "completed" : "failed");
+    }
   }
 }
 
@@ -497,7 +557,12 @@ function recoverCallbackUrl(encoded: string): string | undefined {
   }
 }
 
-export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exitCode: number; attribution?: InvocationAttributionV1 }> {
+export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{
+  exitCode: number;
+  attribution?: InvocationAttributionV1;
+  /** A served configured run's second call (AII-2478); absent for every other run and for a failed plan. */
+  check?: import("./runner-service.js").RunnerPipeline;
+}> {
   // A runner process reports one job; drop any invocations or SHAs a previous run in this process collected.
   resetJobAccounting();
   const workspaceDir = opts.workspaceDir ?? process.env.WORKSPACE_DIR ?? "/workspace";
@@ -629,6 +694,7 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       skills,
       spawnImpl: opts.spawnImpl,
       ownsLifecycle: true,
+      serve: Boolean(opts.resultSink && opts.callTool),
     });
     if (!outcome.ok) return failConfigured(outcome.reason, outcome.attribution, outcome.planningStudy);
     await report({
@@ -641,7 +707,32 @@ export async function runPlanning(opts: RunPlanningOptions = {}): Promise<{ exit
       callbackUrl,
       fetchImpl: opts.fetchImpl,
     });
-    return { exitCode: 0, ...(outcome.attribution ? { attribution: outcome.attribution } : {}) };
+    const check = outcome.check;
+    return {
+      exitCode: 0,
+      ...(outcome.attribution ? { attribution: outcome.attribution } : {}),
+      ...(check && opts.resultSink
+        ? {
+            check: async (checkOptions: Pick<RunAutonomousOptions, "reporter" | "resultSink" | "callTool">) =>
+              runPlanCheck({
+                workspaceDir,
+                executor: check.executor,
+                callFields: check.callFields,
+                issue: check.issue,
+                referenceSection: check.referenceSection,
+                designRule: PLANNING_DESIGN_RULE,
+                turnLimit: check.turnLimit,
+                ...(outcome.attribution ? { attribution: outcome.attribution } : {}),
+                ...(outcome.planningStudy ? { planningStudy: outcome.planningStudy } : {}),
+                resultSink: checkOptions.resultSink,
+                callbackUrl,
+                fetchImpl: opts.fetchImpl,
+                referenceRepoResults,
+                finish: check.finish,
+              }),
+          }
+        : {}),
+    };
   }
   let policy: PlanningWritePolicy;
   try {

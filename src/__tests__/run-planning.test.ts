@@ -1162,6 +1162,251 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
     });
   });
 
+  // ---- AII-2478: the plan check after a successful served plan ----
+
+  describe("plan check", () => {
+    const callTool = vi.fn(async () => ({ content: [], structuredContent: { results: [], degraded: false } }));
+    let warn: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+      callTool.mockClear();
+      warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(console, "log").mockImplementation(() => {});
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    const planFile = () => join(ws, "ai-output", "comments", "01-plan.md");
+    /** A Claude planner's study call, plan call and check call; the third spawn may correct the plan. */
+    const servedSpawn = (check?: { corrected?: string; exitCode?: number }) => {
+      let spawns = 0;
+      return fakeSpawn({
+        script: [{ result: "STUDY-LIST" }, { plan: true }, { result: "ok", exitCode: check?.exitCode }],
+        onSpawn: () => {
+          spawns++;
+          if (spawns === 3 && check?.corrected !== undefined) writeFileSync(planFile(), check.corrected);
+        },
+      });
+    };
+    const servedRun = (spawned: ReturnType<typeof fakeSpawn>, extra: Record<string, unknown> = {}) => {
+      const sink = vi.fn();
+      const client = fakeClient();
+      return {
+        sink,
+        client,
+        result: runPlanning({
+          workspaceDir: ws,
+          executor: legacy,
+          spawnImpl: spawned.impl,
+          fetchImpl: orchestrator.fetch,
+          callTool,
+          resultSink: sink,
+          configured: { modelAuthClient: client },
+          ...extra,
+        }),
+      };
+    };
+
+    it("a served, configured run with a successful plan returns a check", async () => {
+      configure("claude");
+      const { result, sink } = servedRun(servedSpawn());
+      const r = await result;
+      expect(r.exitCode).toBe(0);
+      expect(typeof r.check).toBe("function");
+      // The plan itself is still the first result, sent before the check runs.
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(sink.mock.calls[0][0]).toMatchObject({ outcome: "success", comments: [{ body: "# Plan\n" }] });
+      // Run it, so the deferred guard and finish are released before the test ends.
+      await r.check!({ resultSink: vi.fn() });
+    });
+
+    it("the check makes one plan-check call and posts the corrected plan to its own sink", async () => {
+      configure("claude");
+      const spawned = servedSpawn({ corrected: "# Corrected\n" });
+      const { result, sink } = servedRun(spawned);
+      const r = await result;
+      const checkSink = vi.fn();
+      await r.check!({ resultSink: checkSink });
+      expect(spawned.argv).toHaveLength(3);
+      expect(spawned.argv[2]).toContain("--tools");
+      expect(spawned.argv[2][spawned.argv[2].indexOf("--model") + 1]).toBe("claude-plan");
+      expect(spawned.argv[2][spawned.argv[2].indexOf("--max-turns") + 1]).toBe("50");
+      expect(checkSink).toHaveBeenCalledTimes(1);
+      expect(checkSink.mock.calls[0][0]).toMatchObject({
+        phase: "planning",
+        outcome: "success",
+        comments: [{ body: "# Corrected\n" }],
+        // The plan's study record stays the check's record.
+        planningStudy: { calls: 1, list: "STUDY-LIST", searches: [] },
+      });
+      expect(sink).toHaveBeenCalledTimes(1);
+    });
+
+    it("a check that writes nothing leaves the planner's plan", async () => {
+      configure("claude");
+      const { result } = servedRun(servedSpawn());
+      const r = await result;
+      const checkSink = vi.fn();
+      await r.check!({ resultSink: checkSink });
+      expect(checkSink.mock.calls[0][0].comments).toEqual([{ body: "# Plan\n" }]);
+    });
+
+    it("a check that fails still posts the planner's plan as a successful result", async () => {
+      configure("claude");
+      const { result } = servedRun(servedSpawn({ corrected: "# Broken\nno machine block", exitCode: 1 }));
+      const r = await result;
+      const checkSink = vi.fn();
+      await r.check!({ resultSink: checkSink });
+      expect(checkSink.mock.calls[0][0]).toMatchObject({ outcome: "success", comments: [{ body: "# Plan\n" }] });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(vi.mocked(console.warn).mock.calls[0][0])).toContain("[plan-check]");
+    });
+
+    it("keeps the guard and the configured finish until the check ends, then runs finish once", async () => {
+      configure("claude");
+      const spawned = servedSpawn();
+      const { result, client } = servedRun(spawned);
+      const r = await result;
+      const policyDir = policyDirOf(spawned.argv[0]);
+      // The check has not run: neither the guard nor the configured run is finished.
+      expect(existsSync(policyDir)).toBe(true);
+      expect(client.finish).not.toHaveBeenCalled();
+      expect(client.dispose).not.toHaveBeenCalled();
+      await r.check!({ resultSink: vi.fn() });
+      expect(existsSync(policyDir)).toBe(false);
+      expect(client.finish).toHaveBeenCalledTimes(1);
+      expect(client.finish).toHaveBeenCalledWith("p-plan", "completed");
+      expect(client.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it("a Codex planner's Claude check runs under the same write guard, and finish follows the check", async () => {
+      configure("codex");
+      const client = fakeClient();
+      const codex = fakeCodex(true);
+      const spawned = fakeSpawn({ script: [{ result: "ok" }], onSpawn: () => writeFileSync(planFile(), "# Corrected\n") });
+      const accountFallbacks = {
+        planning: [{ accountProfileId: "p-other", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other" }],
+      };
+      const sink = vi.fn();
+      const r = await runPlanning({
+        workspaceDir: ws,
+        executor: legacy,
+        spawnImpl: spawned.impl,
+        fetchImpl: orchestrator.fetch,
+        callTool,
+        resultSink: sink,
+        configured: { modelAuthClient: client, createCodex: codex.createCodex, accountFallbacks },
+      });
+      expect(r.exitCode).toBe(0);
+      expect(typeof r.check).toBe("function");
+      expect(client.dispose).not.toHaveBeenCalled();
+      const checkSink = vi.fn();
+      await r.check!({ resultSink: checkSink });
+      // The check selected the other row's Claude account and ran through the guarded child.
+      expect(spawned.argv).toHaveLength(1);
+      expect(spawned.argv[0][spawned.argv[0].indexOf("--model") + 1]).toBe("claude-other");
+      expect(spawned.argv[0][spawned.argv[0].indexOf("--tools") + 1]).toBe("Read,Glob,Grep,Write");
+      expect(spawned.argv[0]).toContain("--settings");
+      expect(checkSink.mock.calls[0][0].comments).toEqual([{ body: "# Corrected\n" }]);
+      expect(client.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it("a Codex planner whose guard cannot be set up returns no check and still posts its plan", async () => {
+      configure("codex");
+      const codex = fakeCodex(true);
+      const client = fakeClient();
+      const sink = vi.fn();
+      // Make the policy directory land inside the workspace, which the guard refuses.
+      const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+      process.env.TMPDIR = ws;
+      process.env.TEMP = ws;
+      process.env.TMP = ws;
+      try {
+        const r = await runPlanning({
+          workspaceDir: ws,
+          executor: legacy,
+          fetchImpl: orchestrator.fetch,
+          callTool,
+          resultSink: sink,
+          configured: { modelAuthClient: client, createCodex: codex.createCodex },
+        });
+        expect(r.exitCode).toBe(0);
+        expect("check" in r).toBe(false);
+        expect(sink.mock.calls[0][0]).toMatchObject({ outcome: "success", comments: [{ body: "# Plan\n" }] });
+        expect(client.dispose).toHaveBeenCalledTimes(1);
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    });
+
+    it.each([
+      // With a callTool the study runs first, so the plan is the second spawn; without one it is the first.
+      ["without a resultSink", { resultSink: undefined }, [{ result: "LIST" }, { plan: true }]],
+      ["without a callTool", { callTool: undefined }, [{ plan: true }]],
+    ])("a configured run %s returns no check", async (_label, over, script) => {
+      configure("claude");
+      const spawned = fakeSpawn({ script });
+      const r = await runPlanning({
+        workspaceDir: ws,
+        executor: legacy,
+        spawnImpl: spawned.impl,
+        fetchImpl: orchestrator.fetch,
+        callTool,
+        resultSink: vi.fn(),
+        configured: { modelAuthClient: fakeClient() },
+        ...over,
+      });
+      expect(r.exitCode).toBe(0);
+      expect("check" in r).toBe(false);
+    });
+
+    it("a failed plan returns no check and cleans up the guard", async () => {
+      configure("claude");
+      const spawned = fakeSpawn({ script: [{ result: "LIST" }, { exitCode: 1 }] });
+      const { result } = servedRun(spawned);
+      const r = await result;
+      expect(r.exitCode).toBe(1);
+      expect("check" in r).toBe(false);
+      expect(existsSync(policyDirOf(spawned.argv[0]))).toBe(false);
+    });
+
+    it("a legacy run returns no check", async () => {
+      vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", undefined);
+      setEnv();
+      const spawned = fakeSpawn({ plan: true });
+      const sink = vi.fn();
+      const r = await runPlanning({
+        workspaceDir: ws,
+        executor: legacy,
+        spawnImpl: spawned.impl,
+        fetchImpl: orchestrator.fetch,
+        callTool,
+        resultSink: sink,
+      });
+      expect(r.exitCode).toBe(0);
+      expect("check" in r).toBe(false);
+      expect(sink).toHaveBeenCalledTimes(1);
+    });
+
+    it("a local run returns no check", async () => {
+      const codex = fakeCodex(true);
+      const r = await runPlanningLocally({
+        workspaceDir: ws,
+        issueIdentifier: "L-1",
+        issueTitle: "T",
+        issueDescription: "D",
+        agentConfig: snapshotFor("codex"),
+        executor: legacy,
+        configured: { localCredentialPort: apiPort() as never, modelAuthClient: fakeClient(), createCodex: codex.createCodex },
+      });
+      expect(r.exitCode).toBe(0);
+      expect("check" in r).toBe(false);
+      // The local call is not served: it finishes the configured run itself.
+      expect(codex.calls.map((c) => c.callKind)).toEqual(["plan"]);
+    });
+  });
+
   // ---- AII-1427: the trusted launch context arrives from the real GHA bootstrap, never from the test ----
 
   /** Loopback model-auth service: answers checkout/finish locally; records every route hit. */

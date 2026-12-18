@@ -168,6 +168,12 @@ export async function postRunnerResult(params: {
   failure?: FailureRecord;
   /** True when a grouping-parent run produced no changes; skips prUrl requirement on the callback. */
   noWork?: boolean;
+  /**
+   * Explicit comment bodies. When present, the body uses them instead of reading `workspaceDir`. The plan
+   * check passes its in-memory snapshot after a failed check, when a planner file cannot be restored to disk
+   * (for example, a checker replaced it with a directory), so the original plan still reaches the ticket.
+   */
+  comments?: Array<{ body: string }>;
   /** Reference repository clone outcomes, present only when the run declared entries. */
   referenceRepoResults?: ReferenceRepoResult[];
   /**
@@ -324,10 +330,14 @@ export async function postRunnerResult(params: {
 /** Builds the same sanitized terminal body for HTTP and serve-mode delivery. */
 export function buildRunnerResultBody(params: Parameters<typeof postRunnerResult>[0]): import("./runner-callback.js").RunnerResultBody {
   let comments: Array<{ body: string }> = [];
-  try {
-    comments = collectRunnerComments(params.workspaceDir);
-  } catch (err) {
-    console.warn("[runner-callback] comment collection failed:", err);
+  if (params.comments) {
+    comments = params.comments;
+  } else {
+    try {
+      comments = collectRunnerComments(params.workspaceDir);
+    } catch (err) {
+      console.warn("[runner-callback] comment collection failed:", err);
+    }
   }
   const body: Record<string, unknown> = { phase: params.phase, outcome: params.outcome, comments };
   if (params.prUrl) body.prUrl = params.prUrl;
