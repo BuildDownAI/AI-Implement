@@ -29,6 +29,7 @@ import { getJobByDispatchId, initLogTable } from "../../log.js";
 import { recordInvocation } from "../../pipeline/job-accounting.js";
 import type { InvocationRecordV1 } from "../../pipeline/types.js";
 import { createImplementationRunWorkflow, type ImplementationRunDependencies } from "../../restate/implementation-run-workflow.js";
+import { createReviewFixAttempt } from "../../restate/review-fix-attempt.js";
 import { removeDeployment } from "../../restate/endpoint.js";
 import { initSettingsTable } from "../../runner-mode.js";
 import {
@@ -520,6 +521,37 @@ function implementationWorkflow(seams: Partial<ImplementationRunDependencies> = 
     release: () => undefined,
     ...seams,
   });
+}
+
+/** The real ReviewFixAttempt workflow, with every run-side dependency parked or inert. */
+function reviewFixAttemptWorkflow(): ReturnType<typeof createReviewFixAttempt> {
+  const parked = (): Promise<never> => new Promise(() => {});
+  return createReviewFixAttempt({
+    store: {
+      admit: parked,
+      getPreparedAttempt: async () => null,
+      recordLaunchIntent: parked,
+      hasCurrentAuthority: async () => false,
+      bindExecution: parked,
+      revokeAuthority: async () => undefined,
+      recordResult: async () => ({ status: "stale", attemptId: "unused", reason: "not under test" }),
+      releaseOwner: async () => ({ status: "released" }),
+    },
+    worker: {
+      prepare: parked,
+      launch: parked,
+      reconcile: async () => ({ status: "unknown" }),
+      cancel: async () => ({ status: "cancelled" }),
+      inspectTerminal: async () => ({ reached: false }),
+    },
+    finalizer: {
+      recordOutcome: async (_outcome: unknown, now: number) => ({ status: "recorded", completedAt: now }),
+      applyApproval: async (input: { attemptId: string }) => ({ status: "applied", effectId: input.attemptId }),
+    },
+    loadApprovalEvidence: async () => ({
+      currentPrHeadSha: "", findingDispositions: [], policyAllows: false, dispositionsComplete: false,
+    }),
+  } as never);
 }
 
 describe("runner deployment registration", () => {
@@ -1308,6 +1340,39 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: target, key: "wf-key" }]);
   });
 
+  it("a served review fix persists its steps and model calls through the real ReviewFixAttempt workflow", async () => {
+    const env = envs.get("strict")!;
+    // The attempt id is both the workflow key and the dispatch id its launch recorded.
+    const attemptId = randomUUID();
+    getDb().prepare(`INSERT INTO dispatch_log (issue_id, issue_identifier, dispatched_at, status, dispatch_id, phase)
+      VALUES (?, ?, ?, 'dispatched', ?, 'gap-analysis')`)
+      .run(`issue-${attemptId}`, `ENG-${attemptId.slice(0, 8)}`, Date.now(), attemptId);
+    const snapshotId = seedImplementationSnapshot(attemptId);
+    const record = invocationRecord(attemptId, snapshotId, 1);
+    const endpoint = await registerRunner(env, [
+      kindService("review-fix", {
+        runId: attemptId,
+        pipeline: async (options) => {
+          await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
+            ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
+          recordInvocation(record);
+          return { exitCode: 0 };
+        },
+      }),
+      reviewFixAttemptWorkflow(),
+    ]);
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), runnerServiceName(attemptId), "run", { workflowKey: attemptId }))
+      .toEqual({ exitCode: 0 });
+    const job = getJobByDispatchId(attemptId);
+    expect(job).not.toBeNull();
+    const steps = await eventually(() => getStepsByJobId(job!.id), found => found.length === 1, { label: "the served review-fix step row" });
+    expect(steps[0]).toEqual(expect.objectContaining({ stepId: "custom", status: "passed" }));
+    const rows = await eventually(() => storedInvocations(attemptId), found => found.length === 1, { label: "the served review-fix invocation row" });
+    expect(rows[0].invocation_id).toBe(`${attemptId}-call-1`);
+    expect(JSON.parse(rows[0].usage_json)).toEqual(expect.objectContaining({ tokensIn: 11, tokensOut: 2 }));
+  }, 60_000);
+
   it("reads the review-fix run config when the call starts, not when the service is built", async () => {
     const env = envs.get("strict")!;
     const runId = randomUUID();
@@ -1341,6 +1406,37 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     endpoints.push(endpoint);
     await expect(callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" }))
       .rejects.toThrow(/run_config is not valid base64 JSON/);
+    await settle(100);
+    expect(state.starts).toBe(0);
+  });
+
+  it("redacts and bounds a malformed run config's decoder message before it reaches the journal", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const state = fakeState();
+    // The decoder echoes the unsupported version. Make it carry both a configured secret
+    // value and a token-shaped string, and make it longer than the journal bound.
+    const secret = "configured-secret-value";
+    const token = "ghp_abcdefghijklmnopqrst";
+    const version = `${token}-${secret}-${"x".repeat(3_000)}`;
+    const envelope = Buffer.from(JSON.stringify({ v: version }), "utf-8").toString("base64");
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { AI_IMPLEMENT_RUN_CONFIG: envelope, AI_IMPLEMENT_SECRET: secret },
+      runAutonomous: fakePipeline(state),
+    }));
+    endpoints.push(endpoint);
+    const error = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" })
+      .then(() => null, (err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("unsupported run_config version");
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain(token);
+    expect(message).toContain("[redacted]");
+    // The 2000-character journal bound plus the ellipsis and the harness's status prefix.
+    expect(message).toContain("…");
+    expect(message.length).toBeLessThan(2_200);
     await settle(100);
     expect(state.starts).toBe(0);
   });

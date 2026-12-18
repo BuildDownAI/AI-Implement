@@ -418,8 +418,10 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
       config = decodeRunConfig(raw);
     } catch (err) {
       // The pipeline reads the same envelope and throws the same message; this call must fail
-      // before it starts, and a terminal error is not retried.
-      throw new restate.TerminalError(err instanceof Error ? err.message : String(err));
+      // before it starts, and a terminal error is not retried. The decoder echoes supplied
+      // envelope values in some errors, so it crosses the same sanitizer as a pipeline failure:
+      // a malformed envelope must never put a secret or token-shaped value in the journal.
+      throw new restate.TerminalError(sanitizeRunnerFailure(err, env));
     }
     return {
       ...baseRoute,

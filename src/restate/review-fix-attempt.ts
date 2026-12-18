@@ -27,7 +27,10 @@ import {
   type ReviewFixWorkerPort,
 } from "../review-fix-ports.js";
 import { awaitOwnedRun } from "./owned-run-wait.js";
-import { recordUsage, type RecordedUsage } from "../agent-usage.js";
+import { recordUsage, toRecordedUsage, type RecordedUsage } from "../agent-usage.js";
+import { getJobByDispatchId } from "../log.js";
+import { upsertStepRecord } from "../step-log.js";
+import type { Step, InvocationRecordV1 } from "../pipeline/types.js";
 import { acceptedReviewFixDispatchId } from "../review-fix-attempt-store.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
 import { acceptOwnedRunReport, readOwnedRunStatus } from "./owned-run-lifecycle.js";
@@ -472,6 +475,29 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
     if (await wake.peek() === undefined) await wake.resolve({ kind: "cancel" });
   }
 
+  /**
+   * One step report from a served runner (AII-2497). The workflow key is the attempt id, which
+   * is also the dispatch id its launch recorded in `dispatch_log`; writing the same row the
+   * implementation workflow writes keeps the live step view identical.
+   */
+  async function step(ctx: WorkflowSharedContext, value: Step): Promise<void> {
+    await ctx.run("write-step", () => {
+      const job = getJobByDispatchId(ctx.key);
+      if (!job) throw new restate.TerminalError("job_not_found", { errorCode: 404 });
+      upsertStepRecord(job.id, value);
+    });
+  }
+
+  /**
+   * One finished model call, sent while the run is live. A singleton list is not the whole
+   * list, so this never marks usage complete; the accepted result does that.
+   */
+  async function recordInvocation(ctx: WorkflowSharedContext, record: InvocationRecordV1): Promise<void> {
+    await ctx.run("record-invocation", () => {
+      recordUsage(ctx.key, { ...toRecordedUsage({ invocations: [record] }), listWhole: false });
+    });
+  }
+
   return restate.workflow({
     name: "ReviewFixAttempt",
     handlers: {
@@ -489,6 +515,10 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         journalRetention: retentionMs,
         idempotencyRetention: retentionMs,
       }, cancel),
+      // Served runners report live progress and finished model calls to these (AII-2497), the
+      // same handler names `ImplementationRun` exposes.
+      step: restate.handlers.workflow.shared<void, Step>({ journalRetention: retentionMs }, step),
+      recordInvocation: restate.handlers.workflow.shared<void, InvocationRecordV1>({ journalRetention: retentionMs }, recordInvocation),
     },
     options: { workflowRetention: retentionMs },
   });
