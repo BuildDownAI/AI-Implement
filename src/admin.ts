@@ -5,6 +5,7 @@ import { readKeyBinding } from "./key-bindings.js";
 import type { KeyBindOutcome } from "./restate/key-binding.js";
 import { MODEL_AUTH_ENV, hasEphemeralFullAccessOptIn, EPHEMERAL_FULL_ACCESS_ASSERTION, EPHEMERAL_FULL_ACCESS_EXTRA_ENV, EXECUTION_POLICY_ENV, isEphemeralPolicyEnvName } from "./model-auth-contract.js";
 import http from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import type { InvocationAttributionV1 } from "./pipeline/types.js";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -99,7 +100,7 @@ import { getDeployStartedAt, isDeployHeld } from "./deploy-hold.js";
 import { getInFlightWork } from "./in-flight-work.js";
 import { notifyText } from "./notify.js";
 import { getLastSweepAt, REAPER_RULES } from "./reaper.js";
-import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, getIssueEnrichment } from "./log.js";
+import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, listParkedIssues } from "./log.js";
 import { getStepsByJobId } from "./step-log.js";
 import { destroyMachineRecorded } from "./backend-run.js";
 import { classifyFlySecretNames, listMachines, listAppSecrets, setAppSecrets, unsetAppSecret, fetchMachineLogs } from "./fly-machines.js";
@@ -1327,23 +1328,21 @@ export function handleAdminRequest(
     }
 
     if (url === "/api/parked" && method === "GET") {
-      const parkedRows = listParked();
+      // The legacy admin shape, read from the same list as list_parked_issues. It deliberately
+      // omits teamKey and lastFailureAt: this page's answer must not change.
       json(
         res,
         200,
-        parkedRows.map((r) => {
-          const enrichment = getIssueEnrichment(r.issueId, r.phase);
-          return {
-            issueId: r.issueId,
-            phase: r.phase,
-            failures: r.failures,
-            lastConclusion: r.lastConclusion,
-            parkedAt: r.parkedAt,
-            issueIdentifier: r.identifier ?? enrichment.issueIdentifier,
-            issueTitle: enrichment.issueTitle,
-            repo: enrichment.repo,
-          };
-        }),
+        listParkedIssues().map((r) => ({
+          issueId: r.issueId,
+          phase: r.phase,
+          failures: r.failures,
+          lastConclusion: r.lastConclusion,
+          parkedAt: r.parkedAt,
+          issueIdentifier: r.identifier,
+          issueTitle: r.title,
+          repo: r.repo,
+        })),
       );
       return true;
     }
@@ -2364,6 +2363,151 @@ export function setProjectExecutionModeAction(
     return { ok: false, code: "mapping-not-found" };
   }
   return { ok: true, teamKey, executionMode: mode };
+}
+
+/** The settings a partial update may name: every mapping setting except the identity and the admin-page-only fields. */
+export type UpdateProjectSettingsPatch = Omit<
+  UpsertMappingBody,
+  "teamKey" | "owner" | "repo" | "extraEnv" | "ticketingProvider" | "ticketingConfig"
+>;
+
+export type UpdateProjectSettingsResult =
+  | {
+      ok: true;
+      teamKey: string;
+      dryRun: boolean;
+      changed: Record<string, { from: unknown; to: unknown }>;
+      syncJobId?: number;
+    }
+  | { ok: false; code: "no-settings" | "mapping-not-found" }
+  | { ok: false; code: "invalid"; error: string }
+  | { ok: false; code: "fly-not-eligible"; reason: string };
+
+/**
+ * Fields the reply and the diff never expose. The first five always come from the stored mapping;
+ * Extra Env must not leave the server, so it is excluded even though it cannot differ. The last two
+ * are historical/non-setting columns the builder already preserves.
+ */
+const UPDATE_PROJECT_SETTINGS_HIDDEN_FIELDS = new Set<keyof RepoMapping>([
+  "extraEnv",
+  "owner",
+  "repo",
+  "ticketingProvider",
+  "ticketingConfig",
+  "memoryProviderId",
+  "reviewFixLifecycle",
+]);
+
+/**
+ * Changes only the project settings a call names, keeping every other stored value. The body is built
+ * from the stored mapping and passed through `buildMappingFromBody`, so this door refuses exactly what
+ * the admin save refuses rather than carrying a second, drifting set of validation rules.
+ *
+ * Synchronous from the read through the write: an `await` there would let another save land in the gap
+ * and this write would undo it.
+ */
+export function updateProjectSettingsAction(
+  teamKey: string,
+  settings: UpdateProjectSettingsPatch,
+  dryRun: boolean,
+  config: AdminConfig,
+  registry: ProviderRegistry,
+): UpdateProjectSettingsResult {
+  // A call that names no setting is refused before the mapping read: there is nothing to validate or diff.
+  if (!settings || Object.keys(settings).length === 0) return { ok: false, code: "no-settings" };
+
+  const stored = getOwnMapping(teamKey);
+  if (!stored) return { ok: false, code: "mapping-not-found" };
+
+  // A full body from the stored mapping keeps every field `buildMappingFromBody` would otherwise
+  // reset to its default; the sent settings then go on top.
+  const body: UpsertMappingBody = {
+    teamKey,
+    owner: stored.owner,
+    repo: stored.repo,
+    workflowFile: stored.workflowFile,
+    defaultBranch: stored.defaultBranch,
+    maxInProgressAiIssues: stored.maxInProgressAiIssues,
+    executionMode: stored.executionMode,
+    sessionMode: stored.sessionMode,
+    machineCpuKind: stored.machineCpuKind,
+    machineCpus: stored.machineCpus,
+    machineMemoryMb: stored.machineMemoryMb,
+    planningEnabled: stored.planningEnabled,
+    planningWorkflowFile: stored.planningWorkflowFile,
+    autoApprovePlans: stored.autoApprovePlans,
+    autoMerge: stored.autoMerge,
+    extraEnv: stored.extraEnv,
+    provider: stored.provider,
+    awsRegion: stored.awsRegion,
+    ticketingProvider: stored.ticketingProvider,
+    ticketingConfig: stored.ticketingConfig,
+    paused: stored.paused,
+    maxTurns: stored.maxTurns,
+    maxIterations: stored.maxIterations,
+    maxJobMinutes: stored.maxJobMinutes,
+    branchPrefix: stored.branchPrefix,
+    skillsRepo: stored.skillsRepo,
+    referenceRepos: stored.referenceRepos,
+    sensitiveAddPatterns: stored.sensitiveAddPatterns,
+    sensitiveAllowPatterns: stored.sensitiveAllowPatterns,
+    dependencyTokenScope: stored.dependencyTokenScope,
+    reviewers: stored.reviewers,
+    prDispatchBudget: stored.prDispatchBudget,
+    trustedReviewAuthors: stored.trustedReviewAuthors,
+    reviewProcess: stored.reviewProcess,
+  };
+  for (const [name, value] of Object.entries(settings)) {
+    if (value !== undefined) (body as Record<string, unknown>)[name] = value;
+  }
+  // These six come from the stored mapping always, whatever the caller sent: the repository and the
+  // tracker configuration are the admin page's to change, and Extra Env must never reach a caller.
+  body.teamKey = teamKey;
+  body.owner = stored.owner;
+  body.repo = stored.repo;
+  body.extraEnv = stored.extraEnv;
+  body.ticketingProvider = stored.ticketingProvider;
+  body.ticketingConfig = stored.ticketingConfig;
+
+  const built = buildMappingFromBody(body);
+  if ("status" in built) {
+    return { ok: false, code: "invalid", error: String(built.body.error ?? "invalid settings") };
+  }
+
+  // Compare by value: the builder returns fresh arrays and objects, so reference equality would report
+  // every reviewer list, reference repo and glob set as changed.
+  const changed: Record<string, { from: unknown; to: unknown }> = {};
+  for (const field of Object.keys(built.mapping) as (keyof RepoMapping)[]) {
+    if (UPDATE_PROJECT_SETTINGS_HIDDEN_FIELDS.has(field)) continue;
+    if (!isDeepStrictEqual(stored[field], built.mapping[field])) {
+      changed[field] = { from: stored[field], to: built.mapping[field] };
+    }
+  }
+
+  // A change to fly-machines must pass the same check dispatch uses, or the project stores a mode
+  // dispatch then skips. A dry run is checked too, since dryRun validates.
+  if (built.mapping.executionMode === "fly-machines" && stored.executionMode !== "fly-machines") {
+    const eligibility = checkForcedPathEligibility("fly", built.mapping, Boolean(config.flySessionsApp));
+    if (!eligibility.eligible) return { ok: false, code: "fly-not-eligible", reason: eligibility.reason };
+  }
+
+  if (Object.keys(changed).length === 0) return { ok: true, teamKey, dryRun, changed };
+  if (dryRun) return { ok: true, teamKey, dryRun, changed };
+
+  upsertMapping(teamKey, built.mapping);
+  registry.invalidate();
+
+  // A sync reads only the repository, defaultBranch, workflowFile and planningWorkflowFile, so start one
+  // only when one of those changed; a sync on every edit would open needless work on the target repo.
+  // The write already succeeded regardless of how the sync resolves.
+  const syncRelevant = "defaultBranch" in changed || "workflowFile" in changed || "planningWorkflowFile" in changed;
+  if (!syncRelevant) return { ok: true, teamKey, dryRun, changed };
+
+  const { id } = enqueueWorkflowSync(teamKey);
+  void runWorkflowSync(id, config).catch((err) =>
+    console.error(`[admin] workflow sync failed for ${teamKey}:`, err),
+  );
+  return { ok: true, teamKey, dryRun, changed, syncJobId: id };
 }
 
 async function handlePatchMapping(

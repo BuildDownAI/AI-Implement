@@ -257,5 +257,10 @@ export async function callToolAsSystem(
 /** Discovery mirrors the handler wrapper; the handler still enforces admission. */
 export function toolAllowsCaller(tool: DiscoveredTool, caller: Caller): boolean {
   const granted = tool.grant !== undefined && caller.grants.includes(tool.grant);
-  return tool.grantOnly ? granted : granted || caller.role === "admin" || caller.role === tool.role;
+  if (tool.grantOnly) return granted;
+  const admitted = granted || caller.role === "admin" || caller.role === tool.role;
+  if (!admitted) return false;
+  // A machine caller is admitted to a write only by a declared matching grant
+  // (AII-2511); a role alone (the service role is `user`) is not enough.
+  return !(tool.operation === "write" && caller.kind === "service" && !granted);
 }

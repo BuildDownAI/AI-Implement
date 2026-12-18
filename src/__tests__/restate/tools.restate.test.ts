@@ -45,6 +45,7 @@ import { createSetupChecks } from "../../restate/setup-checks.js";
 import type { SetupCheckRun } from "../../setup-checks/index.js";
 import { VARIANTS, attachInvocation, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
 import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
+import { getWorkflowSyncByTeam } from "../../workflow-sync-queue.js";
 
 // Supply valid inputs so registry-wide grant checks reach authorization even for
 // strict schemas, which reject unrelated shared fixture fields at ingress.
@@ -61,6 +62,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     case "set_project_agent_mode": return { teamKey: "BDS", mode: "legacy" };
     case "apply_creation_settings": return { settings: { stageDefaults: "legacy" } };
     case "set_project_execution_mode": return { teamKey: "BDS", mode: "github-actions" };
+    case "update_project_settings": return { teamKey: "BDS", settings: { maxTurns: 10 } };
     case "start_deploy": return { branch: "testing", requestedBy: "test" };
     case "add_model_account": return {
       profileId: "grant-test", identity: "operator", agent: "claude",
@@ -186,6 +188,10 @@ const authorizationTools = restate.service({
     projects: tool({ description: "test projects", input: z.object({}), role: "admin", grant: "projects", operation: "write" }, authorizationHandler),
     secrets: tool({ description: "test secrets", input: z.object({}), role: "admin", grant: "secrets", operation: "write" }, authorizationHandler),
     deploy: tool({ description: "test deploy", input: z.object({}), role: "admin", grant: "deploy", operation: "write" }, authorizationHandler),
+    // AII-2511: the user-role write shapes — one with no declared grant (unpark_issue's
+    // shape) and one that declares a grant, so a machine caller can be admitted by it.
+    userwrite: tool({ description: "test user write", input: z.object({}), role: "user", operation: "write" }, authorizationHandler),
+    usergrant: tool({ description: "test user write with a grant", input: z.object({}), role: "user", grant: "deploy", operation: "write" }, authorizationHandler),
   },
 });
 
@@ -436,20 +442,34 @@ describe("orchestratorTools (Restate)", () => {
 
   it.each(VARIANTS.map(([label]) => label))("enforces every authorization state-table cell (%s)", async (label) => {
     const env = environments.get(label)!;
+    // Column order: read, admin, deploy, projects, secrets, userwrite, usergrant.
     const rows: Array<[string, Caller, boolean[]]> = [
-      ["projects token", serviceCaller({ grants: ["projects"] }), [true, false, false, true, false]],
-      ["projects + deploy token", serviceCaller({ grants: ["deploy", "projects"] }), [true, false, true, true, false]],
-      ["read token", serviceCaller(), [true, false, false, false, false]],
-      ["deploy token", serviceCaller({ grants: ["deploy"] }), [true, false, true, false, false]],
-      ["read + deploy token", serviceCaller({ grants: ["deploy"] }), [true, false, true, false, false]],
-      ["human user", { kind: "human", email: "user@example.com", role: "user", grants: [] }, [true, false, false, false, false]],
-      ["human admin", { kind: "human", email: "admin@example.com", role: "admin", grants: [] }, [true, true, true, true, true]],
-      ["system", systemCaller(), [true, true, true, true, true]],
-      ["secrets token", serviceCaller({ grants: ["secrets"] }), [true, false, false, false, true]],
-      ["all grants token", serviceCaller({ grants: ["deploy", "projects", "secrets"] }), [true, false, true, true, true]],
+      ["projects token", serviceCaller({ grants: ["projects"] }), [true, false, false, true, false, false, false]],
+      ["projects + deploy token", serviceCaller({ grants: ["deploy", "projects"] }), [true, false, true, true, false, false, true]],
+      ["read token", serviceCaller(), [true, false, false, false, false, false, false]],
+      ["deploy token", serviceCaller({ grants: ["deploy"] }), [true, false, true, false, false, false, true]],
+      ["read + deploy token", serviceCaller({ grants: ["deploy"] }), [true, false, true, false, false, false, true]],
+      ["human user", { kind: "human", email: "user@example.com", role: "user", grants: [] }, [true, false, false, false, false, true, true]],
+      ["human admin", { kind: "human", email: "admin@example.com", role: "admin", grants: [] }, [true, true, true, true, true, true, true]],
+      ["system", systemCaller(), [true, true, true, true, true, true, true]],
+      ["secrets token", serviceCaller({ grants: ["secrets"] }), [true, false, false, false, true, false, false]],
+      ["all grants token", serviceCaller({ grants: ["deploy", "projects", "secrets"] }), [true, false, true, true, true, false, true]],
+      ["role null", { kind: "human", email: "user@example.com", role: null, grants: [] }, [false, false, false, false, false, false, false]],
     ];
+    const userWriteNames = new Set(["userwrite", "usergrant"]);
+    const refusalText = (name: string, caller: Caller): string => {
+      if (caller.role === null) {
+        return `forbidden: ${name} requires the ${name === "read" || userWriteNames.has(name) ? "user" : "admin"} role`;
+      }
+      // A service caller admitted by its user role but holding no matching grant is
+      // refused as a machine caller, not with the role text (AII-2511).
+      if (userWriteNames.has(name) && caller.kind === "service") {
+        return `forbidden: ${name} is not available to a machine caller`;
+      }
+      return `forbidden: ${name} requires the admin role`;
+    };
     for (const [row, caller, allowed] of rows) {
-      for (const [index, name] of ["read", "admin", "deploy", "projects", "secrets"].entries()) {
+      for (const [index, name] of ["read", "admin", "deploy", "projects", "secrets", "userwrite", "usergrant"].entries()) {
         const before = authorizationExecutions;
         const result = await callService<ToolCallResult>(env.baseUrl(), "authorizationTools", name, { caller, args: {} });
         if (allowed[index]) {
@@ -458,7 +478,7 @@ describe("orchestratorTools (Restate)", () => {
           expect(authorizationExecutions).toBeGreaterThan(before);
         } else {
           expect(result.isError, `${row}: ${name}`).toBe(true);
-          expect(result.content?.[0]?.text).toBe(`forbidden: ${name} requires the admin role`);
+          expect(result.content?.[0]?.text).toBe(refusalText(name, caller));
           expect(authorizationExecutions).toBe(before);
         }
       }
@@ -469,6 +489,31 @@ describe("orchestratorTools (Restate)", () => {
     expect(JSON.parse(read.content![0]!.text).grants).toEqual([]);
     const denied = await callService<ToolCallResult>(env.baseUrl(), "authorizationTools", "deploy", { caller: legacy, args: {} });
     expect(denied.isError).toBe(true);
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("discovery admits a service caller to a user write only with a matching declared grant (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const discovered = await discoverTools({ adminBaseUrl: env.adminAPIBaseUrl() });
+    const unpark = discovered.find((tool) => tool.name === "unpark_issue");
+    expect(unpark).toMatchObject({ role: "user", operation: "write" });
+    expect(unpark!.grant).toBeUndefined();
+    // A service caller's `user` role is not enough; an unrelated grant does not help.
+    expect(toolAllowsCaller(unpark!, serviceCaller())).toBe(false);
+    expect(toolAllowsCaller(unpark!, serviceCaller({ grants: ["deploy", "projects"] }))).toBe(false);
+    // Human user, human admin and system callers still see it.
+    expect(toolAllowsCaller(unpark!, { kind: "human", email: "user@example.com", role: "user", grants: [] })).toBe(true);
+    expect(toolAllowsCaller(unpark!, { kind: "human", email: "admin@example.com", role: "admin", grants: [] })).toBe(true);
+    expect(toolAllowsCaller(unpark!, systemCaller())).toBe(true);
+    // A read stays visible to a grantless service caller.
+    const read = discovered.find((tool) => tool.name === "get_runner_mode")!;
+    expect(toolAllowsCaller(read, serviceCaller())).toBe(true);
+    // Against the real registry, a human user sees exactly one write and a grantless
+    // service caller sees none.
+    const humanUser = { kind: "human" as const, email: "user@example.com", role: "user" as const, grants: [] };
+    expect(discovered.filter((tool) => tool.operation === "write" && toolAllowsCaller(tool, humanUser)).map((tool) => tool.name))
+      .toEqual(["unpark_issue"]);
+    expect(discovered.filter((tool) => tool.operation === "write" && toolAllowsCaller(tool, serviceCaller())).map((tool) => tool.name))
+      .toEqual([]);
   });
 
   it.each(VARIANTS.map(([label]) => label))("start_deploy: deploy token and human admin start a deploy; read token and human user are forbidden (%s)", async (label) => {
@@ -1533,6 +1578,37 @@ describe("orchestratorTools (Restate)", () => {
       expect(result.status).toBe(202);
       expect(result.body).toMatchObject({ reviewProcess: "codex-code-review", reviewFixLifecycle: null });
       expect(result.body.syncJobId).toBeDefined();
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "add_project refuses an existing project, leaves its row untouched and starts no workflow sync (%s)",
+    async (label) => {
+      const env = environments.get(label)!;
+      const db = dedup.getDb();
+      const teamKey = `EXISTS-${label}`;
+      const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
+      try {
+        upsertMapping(teamKey, makeMapping({
+          owner: "BuildDownAI", repo: "exists-fixture", workflowFile: "claude.yml", defaultBranch: "main",
+          extraEnv: { KEEP_ME: "yes" }, maxTurns: 12, maxIterations: 5,
+        }));
+        const before = row();
+
+        const result = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "add_project", {
+          caller: SYSTEM, args: { teamKey },
+        });
+
+        expect(result).toEqual({
+          isError: true,
+          content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
+        });
+        expect(row()).toEqual(before);
+        expect(getWorkflowSyncByTeam(teamKey)).toBeNull();
+      } finally {
+        db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+        db.prepare("DELETE FROM workflow_sync_queue WHERE team_key = ?").run(teamKey);
+      }
     },
   );
 

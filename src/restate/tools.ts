@@ -35,7 +35,7 @@ import { setBuilddownAccess, type AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, resolveReviewProcessId, type RepoMapping } from "../config.js";
-import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByDispatchId, getJobByMachineId, parseFailureJson, type Job } from "../log.js";
+import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByDispatchId, getJobByMachineId, listParkedIssues, parseFailureJson, type Job } from "../log.js";
 import {
   classifyFlySecretNames, listAppSecrets, FlyApiError, getMachine, listMachines, fetchMachineLogs, readMachineExit,
   type Machine,
@@ -84,6 +84,7 @@ import {
   putProjectAgentConfigAction,
   setProjectAgentModeAction,
   setProjectExecutionModeAction,
+  updateProjectSettingsAction,
   setRunnerModeAction,
   pauseProjectAction,
   setRunLimitAction,
@@ -93,6 +94,7 @@ import {
   type AdminConfig,
   type ReviewFixAttemptsFacade,
   type UpsertMappingBody,
+  type UpdateProjectSettingsPatch,
 } from "../admin.js";
 import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
 import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
@@ -227,6 +229,18 @@ export function tool<I extends z.ZodType>(
         return {
           isError: true,
           content: [{ type: "text", text: `forbidden: ${name} requires ${requirement}` }],
+        };
+      }
+      // A machine caller is never admitted to a write by its role alone (AII-2511). A
+      // control-plane token carries `role: "user"`, so a role-only write — the first is
+      // `unpark_issue` — would otherwise be reachable by a read-scoped token. A service
+      // caller may write only when the tool declares a grant it holds; the grant-only
+      // tools above keep their own rule. Every other refusal keeps its existing text.
+      if (operation === "write" && input.caller.kind === "service" && !granted) {
+        audit("forbidden");
+        return {
+          isError: true,
+          content: [{ type: "text", text: `forbidden: ${name} is not available to a machine caller` }],
         };
       }
       try {
@@ -2012,7 +2026,7 @@ export const setProjectRunLimitTool = tool(
 );
 
 export const ADD_PROJECT_DESCRIPTION =
-  "Create or update a project mapping (admin role). Same as POST /api/mappings, the mapping upsert behind the admin UI's New project stepper.";
+  "Create a project mapping (admin role). Refuses a project that already exists with `project-exists: <teamKey>. Use update_project_settings to change it.`; update_project_settings changes an existing project's settings. Same as POST /api/mappings, the mapping upsert behind the admin UI's New project stepper.";
 
 /**
  * Exported so the unit tier can `safeParse` the documented "pass null to reset" contract
@@ -2060,15 +2074,51 @@ export const addProjectArgsSchema = z.object({
       "Optional per-reviewer turn cap. Omit to inherit the reviewer default or the review model's turn limit.",
     ),
   })).nullable().optional().describe(
-    "Which reviewers run on this project's PRs. Omit to keep the stored value; pass null to reset to the default (gap-analysis and code-review, both gating).",
+    "Which reviewers run on this project's PRs. A new project starts with the default (gap-analysis and code-review, both gating); pass null for the same default.",
   ),
   trustedReviewAuthors: z.array(z.string()).nullable().optional().describe(
-    "Extra GitHub logins trusted as review authors for this project, additive to the built-in trusted authors (ai-implement, ai-implement[bot], and the Claude logins — github-actions[bot] is trusted separately). Omit to keep the stored value; pass null to reset to built-ins only.",
+    "Extra GitHub logins trusted as review authors for this project, additive to the built-in trusted authors (ai-implement, ai-implement[bot], and the Claude logins — github-actions[bot] is trusted separately). A new project starts with built-ins only; pass null for the same default.",
   ),
   reviewProcess: z.enum(["ai-implement", "claude-code-review", "claude-code-review-repository-fix", "codex-code-review"]).nullable().optional().describe(
-    "The project's review process. Restate coordinates AI-Implement fixes for every project. Omit to keep the stored value; pass null or \"ai-implement\" for the default. All review processes apply to every project.",
+    "The project's review process. Restate coordinates AI-Implement fixes for every project. A new project starts with the default; pass null or \"ai-implement\" for the same default. All review processes apply to every project.",
   ),
 });
+
+/**
+ * Derived from `addProjectArgsSchema` so a setting added to `add_project` reaches this tool too.
+ * Strict at both levels: an unknown or excluded name is refused rather than silently stripped, since
+ * silently dropping a mistyped name would tell the agent a change happened when it did not.
+ */
+export const UpdateProjectSettingsArgsSchema = z.object({
+  teamKey: z.string().describe("Team key of the mapping"),
+  settings: addProjectArgsSchema
+    .omit({
+      teamKey: true,
+      owner: true,
+      repo: true,
+      extraEnv: true,
+      ticketingProvider: true,
+      ticketingConfig: true,
+    })
+    .extend({
+      awsRegion: z.string().nullable().optional().describe("Required when provider is 'bedrock'; pass null to clear it"),
+      referenceRepos: z.array(z.unknown()).nullable().optional().describe("Repositories cloned as reference source; pass null to clear them"),
+      // The add schema describes a project that does not exist yet; these three settings keep
+      // their stored-value wording only on the update surface.
+      reviewers: addProjectArgsSchema.shape.reviewers.describe(
+        "Which reviewers run on this project's PRs. Omit to keep the stored value; pass null to reset to the default (gap-analysis and code-review, both gating).",
+      ),
+      trustedReviewAuthors: addProjectArgsSchema.shape.trustedReviewAuthors.describe(
+        "Extra GitHub logins trusted as review authors for this project, additive to the built-in trusted authors (ai-implement, ai-implement[bot], and the Claude logins — github-actions[bot] is trusted separately). Omit to keep the stored value; pass null to reset to built-ins only.",
+      ),
+      reviewProcess: addProjectArgsSchema.shape.reviewProcess.describe(
+        "The project's review process. Restate coordinates AI-Implement fixes for every project. Omit to keep the stored value; pass null or \"ai-implement\" for the default. All review processes apply to every project.",
+      ),
+    })
+    .strict()
+    .describe("Only the settings this call names change; every other stored value is kept"),
+  dryRun: z.boolean().optional().describe("Validate the settings and show the changes without writing"),
+}).strict();
 
 function modelAdminDeps() {
   return { agentConfig: createAgentConfigAdminDeps({
@@ -2251,8 +2301,76 @@ export const addProjectTool = tool(
     const args = input.args as UpsertMappingBody;
     const config = mcpAdminConfig();
     const registry = providerRegistryForTools();
-    const result = await ctx.run("upsert-mapping", () => upsertMappingAction(args, config, registry), { maxRetryAttempts: 1 });
+    // A project this tool already created is refused rather than overwritten: a sparse call
+    // would otherwise reset every setting it leaves out. The check reads the stored row the
+    // way getOwnMapping does, and journals null so a replay restores the same decision. An
+    // absent or empty teamKey stays on upsertMappingAction's own 400 path.
+    const teamKey = args.teamKey;
+    const result = await ctx.run("upsert-mapping", async () => {
+      if (typeof teamKey === "string" && teamKey && Object.hasOwn(getMappings(), teamKey)) return null;
+      return upsertMappingAction(args, config, registry);
+    }, { maxRetryAttempts: 1 });
+    if (result === null) return toolError(`project-exists: ${teamKey}. Use update_project_settings to change it.`);
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+  },
+);
+
+export const UPDATE_PROJECT_SETTINGS_DESCRIPTION =
+  "Change only the named settings of a project mapping (admin role). Every setting the call does not name keeps its stored value; null resets a nullable setting to its default. dryRun: true validates the settings and reports the changes with no write. Extra Env, the repository (owner/repo) and the tracker configuration change only on the admin Projects page; read current values with list_projects. Answers { teamKey, dryRun, changed: { <field>: { from, to } } }, plus syncJobId when the change starts a workflow sync. Refusals: no-settings; mapping-not-found; the save's own message for a value it refuses; fly-not-eligible: <reason> when the change would put a project that cannot use Fly on fly-machines.";
+
+/** The changed field names from a successful reply, for the audit line. Never a value. */
+function updateProjectSettingsChangedNames(response?: ToolResponse): string[] {
+  if (!response || response.isError) return [];
+  try {
+    const parsed = JSON.parse(response.content[0]?.text ?? "") as { changed?: unknown };
+    if (parsed?.changed === null || typeof parsed?.changed !== "object") return [];
+    return Object.keys(parsed.changed as Record<string, unknown>);
+  } catch {
+    return [];
+  }
+}
+
+export const updateProjectSettingsTool = tool(
+  {
+    description: UPDATE_PROJECT_SETTINGS_DESCRIPTION,
+    input: UpdateProjectSettingsArgsSchema,
+    role: "admin",
+    operation: "write",
+    auditDetail: (input, response) => {
+      const names = updateProjectSettingsChangedNames(response);
+      return `teamKey=${input.args.teamKey} changed=${names.length ? names.join(",") : "none"} dryRun=${input.args.dryRun === true}`;
+    },
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const config = mcpAdminConfig();
+    const registry = providerRegistryForTools();
+    const result = await ctx.run("update-project-settings", () =>
+      updateProjectSettingsAction(
+        input.args.teamKey,
+        input.args.settings as UpdateProjectSettingsPatch,
+        input.args.dryRun === true,
+        config,
+        registry,
+      ),
+    { maxRetryAttempts: 1 });
+    if (!result.ok) {
+      switch (result.code) {
+        case "fly-not-eligible": return toolError(`fly-not-eligible: ${result.reason}`);
+        case "invalid": return toolError(result.error);
+        default: return toolError(result.code);
+      }
+    }
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          teamKey: result.teamKey,
+          dryRun: result.dryRun,
+          changed: result.changed,
+          ...(result.syncJobId !== undefined ? { syncJobId: result.syncJobId } : {}),
+        }),
+      }],
+    };
   },
 );
 
@@ -2362,12 +2480,15 @@ export const releaseDispatchReservationTool = tool(
 
 export const unparkIssueTool = tool(
   {
-    description: "Unpark an issue by its tracker identifier, resolved case-insensitively from its newest dispatch across all repositories. Omit phase to clear all phases. Returns { identifier, issueId, unparked }; a nonparked issue is unchanged.",
+    description: "Unpark an issue by its tracker identifier, resolved case-insensitively from its newest dispatch across all repositories, or, when no dispatch exists, from a currently parked issue whose identifier matches case-insensitively (a park that happened before the first dispatch). Omit phase to clear all phases. Returns { identifier, issueId, unparked }; a nonparked issue is unchanged.",
     input: z.object({
       identifier: z.string().min(1),
       phase: z.string().optional(),
     }),
-    role: "admin",
+    // The first user-role write (AII-2511, ADR 015 amendment 2026-12-18): a user may
+    // unpark any issue in any project because users already read every project. A
+    // machine caller is still kept out by the wrapper's write rule.
+    role: "user",
     operation: "write",
     auditDetail: (input, response) => {
       const issueId = response && !response.isError ? JSON.parse(response.content[0].text).issueId : "none";
@@ -2377,16 +2498,38 @@ export const unparkIssueTool = tool(
   async (ctx, input): Promise<ToolResponse> => {
     const { identifier, phase } = input.args;
     const result = await ctx.run("unpark-issue", () => {
-      const issueId = getLatestIssueIdForIdentifier(identifier);
+      // Read the parked rows once: they both resolve an identifier that has no dispatch
+      // row yet (a pre-first-dispatch park) and decide whether a matching phase is parked.
+      const parkedRows = listParked();
+      const wanted = identifier.toLowerCase();
+      const issueId = getLatestIssueIdForIdentifier(identifier)
+        ?? parkedRows.find(row => row.identifier !== null && row.identifier.toLowerCase() === wanted)?.issueId
+        ?? null;
       if (issueId === null) return null;
       // unpark also resets nonparked rows; call it only when a matching phase is parked.
-      const parked = listParked().some(row => row.issueId === issueId && (phase === undefined || row.phase === phase));
+      const parked = parkedRows.some(row => row.issueId === issueId && (phase === undefined || row.phase === phase));
       return { identifier, issueId, unparked: parked ? unpark(issueId, phase) : false };
     }, { maxRetryAttempts: 1 });
     if (result === null) {
       return { isError: true, content: [{ type: "text", text: `no dispatch record for ${identifier}` }] };
     }
     return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  },
+);
+
+export const LIST_PARKED_ISSUES_DESCRIPTION =
+  "Lists every issue the dispatch breaker has parked, newest park first: dispatch has stopped for that phase until someone unparks it. Each entry holds identifier, title, teamKey, repo, phase, failures, lastConclusion, lastFailureAt, parkedAt and issueId; a value the orchestrator does not know is null. Optional teamKey keeps only the parks whose breaker row recorded that project; a park with no recorded project appears only in the unfiltered list, and an unknown teamKey returns an empty array. Clear a park with unpark_issue, but fix its cause first or the issue parks again.";
+
+export const listParkedIssuesTool = tool(
+  {
+    description: LIST_PARKED_ISSUES_DESCRIPTION,
+    input: z.object({ teamKey: z.string().optional() }).strict(),
+    role: "user",
+    operation: "read",
+  },
+  async (_ctx, input): Promise<ToolResponse> => {
+    const result = listParkedIssues(input.args.teamKey);
+    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
   },
 );
 
@@ -2618,6 +2761,7 @@ export const orchestratorTools = restate.service({
     set_project_run_limit: setProjectRunLimitTool,
     start_deploy: startDeployTool,
     add_project: addProjectTool,
+    update_project_settings: updateProjectSettingsTool,
     add_model_account: addModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,
     set_project_stage: setProjectStageTool,
@@ -2629,5 +2773,6 @@ export const orchestratorTools = restate.service({
     list_dispatch_reservations: listDispatchReservationsTool,
     release_dispatch_reservation: releaseDispatchReservationTool,
     unpark_issue: unparkIssueTool,
+    list_parked_issues: listParkedIssuesTool,
   },
 });
