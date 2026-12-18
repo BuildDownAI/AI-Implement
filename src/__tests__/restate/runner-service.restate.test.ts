@@ -80,17 +80,31 @@ const RUNNER_HOST = "127.0.0.1";
 /** The server under test runs with two-second invoker timeouts (startVariants below). */
 const SERVER_INACTIVITY_TIMEOUT_MS = 2_000;
 
-/** The eight shared scenarios run for both run kinds; `RUNNER_PHASE` chooses which pipeline the service starts. */
-const KINDS = ["implementation", "planning"] as const;
+/** The shared scenarios run for every run kind; `RUNNER_PHASE` and the run config choose the pipeline and its event target. */
+const KINDS = ["implementation", "planning", "review-fix"] as const;
 type RunKind = (typeof KINDS)[number];
 const CASES = VARIANTS.flatMap(([label]) => KINDS.map(kind => ({ label, kind })));
+
+/** The phase a shared scenario's fake result body carries for this kind. */
+function resultPhase(kind: RunKind): "implementation" | "planning" | "gap-analysis" {
+  return kind === "review-fix" ? "gap-analysis" : kind;
+}
 
 /** The service for one run kind: the fake pipeline goes to the seam that kind starts. */
 function kindService(kind: RunKind, deps: Omit<RunnerServiceDeps, "runAutonomous" | "runPlanning"> & { pipeline: RunnerPipeline }): ServiceDefinition<string, unknown> {
   const { pipeline, env, ...rest } = deps;
-  return kind === "planning"
-    ? createRunnerService({ ...rest, env: { ...env, RUNNER_PHASE: "planning" }, runPlanning: pipeline })
-    : createRunnerService({ ...rest, ...(env ? { env } : {}), runAutonomous: pipeline });
+  if (kind === "planning") {
+    return createRunnerService({ ...rest, env: { ...env, RUNNER_PHASE: "planning" }, runPlanning: pipeline });
+  }
+  if (kind === "review-fix") {
+    // The run config, read when the call starts, is the only thing that makes a run a review fix.
+    return createRunnerService({
+      ...rest,
+      env: { ...env, AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(makeReviewFixRunConfig({ attemptId: "attempt-1" })) },
+      runAutonomous: pipeline,
+    });
+  }
+  return createRunnerService({ ...rest, ...(env ? { env } : {}), runAutonomous: pipeline });
 }
 
 /** A second endpoint the Restate server under test can reach. */
@@ -398,7 +412,7 @@ function recorders() {
       step: async (ctx: restate.ObjectContext, _step: unknown) => { steps.push({ service: name, key: ctx.key }); },
     },
   });
-  return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun")] };
+  return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun"), make("ReviewFixAttempt")] };
 }
 
 /** The `sys_invocation` row of one service's handler, waiting until the engine created it. */
@@ -592,7 +606,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       },
     }), tools.service]);
     endpoints.push(endpoint);
-    expect(await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toBeNull();
+    expect(await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId }))
+      .toEqual(kind === "review-fix" ? { exitCode: 0 } : null);
     expect(result).toEqual(answer);
     expect(tools.callCount()).toBe(1);
     expect(tools.calls[0]).toEqual({
@@ -722,7 +737,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(await flight.next(1)).toEqual({ kind: "result", result: { ...result,
       failureReason: safeText, comments: [{ body: safeText }], failure: { ...result.failure,
         message: safeText, evidence: { stderrTail: safeText, truncated: false } } } });
-    expect(await flight.next(2)).toEqual({ kind: "settled" });
+    expect(await flight.next(2)).toEqual({ kind: "settled", exitCode: 1 });
     expect({ step, result }).toEqual(original);
     const failure = sanitizeRunnerFailure(new Error(text), env);
     expect(failure).not.toContain(secret);
@@ -739,7 +754,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
     endpoints.push(endpoint);
     const result = await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "workflow-key" });
-    expect(result).toBeNull();
+    // A review fix answers with its exit code alone when the pipeline gives no body.
+    expect(result).toEqual(kind === "review-fix" ? { exitCode: 3 } : null);
     expect(state.starts).toBe(1);
     const invocation = await waitForInvocation(env, runnerServiceName(runId));
     expect(await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).toContain("ev-0");
@@ -749,7 +765,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const finish = gate("result pipeline settlement");
-    const body = { phase: kind, outcome: "failure" as const, comments: [{ body: "summary" }], failureReason: "failed" };
+    const body = { phase: resultPhase(kind), outcome: "failure" as const, comments: [{ body: "summary" }], failureReason: "failed" };
     let starts = 0;
     const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: async options => {
       starts++;
@@ -766,7 +782,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     finish.release();
     const attached = await fetch(`${env.baseUrl()}/restate/invocation/${invocation.id}/attach`);
     expect(attached.ok).toBe(true);
-    expect(await attached.json()).toEqual(body);
+    // A review fix's answer adds the exit code the pipeline returned; every other run keeps the body alone.
+    expect(await attached.json()).toEqual(kind === "review-fix" ? { ...body, exitCode: 1 } : body);
     expect(starts).toBe(1);
     const names = await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id));
     expect(names.filter(name => /^ev-/.test(name))).toEqual(["ev-0", "ev-1", "ev-2"]);
@@ -881,12 +898,16 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
         runner: new PipelineRunner().register("feedback-loop", { run: async () => makeFeedbackLoopOutputs({ approved: false }) }),
       }) }));
       endpoints.push(endpoint);
-      expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toBeNull();
+      const answer = await callService<Record<string, unknown>>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+      // A served review fix with no published commit still answers with its body and exit code,
+      // without the marker, and posts no result callback.
+      expect(answer).toMatchObject({ phase: "gap-analysis", outcome: "failure", exitCode: 0 });
+      expect(answer).not.toHaveProperty("reviewFix");
       expect(ghSpawn).toHaveBeenCalled();
       expect(ghSpawn.mock.calls.some(([args]) => args[0] === "api" && args[1] === "graphql")).toBe(true);
       expect(recording.calls.some(call => call.path === "/runner/result")).toBe(false);
       const invocation = await waitForInvocation(env, runnerServiceName(runId));
-      expect((await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).filter(name => /^ev-/.test(name))).toEqual(["ev-0"]);
+      expect((await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).filter(name => /^ev-/.test(name))).toEqual(["ev-0", "ev-1"]);
     } finally {
       vi.unstubAllEnvs();
       await rm(workspaceDir, { recursive: true, force: true });
@@ -1034,8 +1055,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(firstId), "run", { workflowKey: "one" }),
       callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(secondId), "run", { workflowKey: "two" }),
     ]);
-    expect(firstResult).toBeNull();
-    expect(secondResult).toBeNull();
+    expect(firstResult).toEqual(kind === "review-fix" ? { exitCode: 11 } : null);
+    expect(secondResult).toEqual(kind === "review-fix" ? { exitCode: 22 } : null);
     expect(first.starts).toBe(1);
     expect(second.starts).toBe(1);
     expect(await invocationRows(env, runnerServiceName(firstId))).toHaveLength(1);
@@ -1233,16 +1254,32 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     expect(autonomous).not.toHaveBeenCalled();
   });
 
-  it.each(["implementation", undefined, "gap-analysis", "other"].map(phase => ({ phase })))("RUNNER_PHASE=$phase starts runAutonomous and not runPlanning", async ({ phase }) => {
-    const env = envs.get(VARIANTS[0][0])!;
-    const runId = randomUUID();
-    const planning = vi.fn(async () => ({ exitCode: 0 }));
-    const autonomous = vi.fn(async () => ({ exitCode: 0 }));
-    endpoints.push(await registerRunner(env, createRunnerService({ runId, env: phase ? { RUNNER_PHASE: phase } : {}, runPlanning: planning, runAutonomous: autonomous })));
-    await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
-    expect(autonomous).toHaveBeenCalledTimes(1);
-    expect(planning).not.toHaveBeenCalled();
-  });
+  it.each(["implementation", undefined, "gap-analysis", "other", "toString", "constructor", "__proto__", "hasOwnProperty"].map(phase => ({ phase })))(
+    "RUNNER_PHASE=$phase starts runAutonomous, not runPlanning, and routes its events to ImplementationRun", async ({ phase }) => {
+      const env = envs.get(VARIANTS[0][0])!;
+      const runId = randomUUID();
+      const sent = recorders();
+      const record = invocationRecord(runId, "snapshot", 1);
+      const planning = vi.fn(async () => ({ exitCode: 0 }));
+      const autonomous = vi.fn(async (options: Parameters<RunnerPipeline>[0]) => {
+        await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
+          ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
+        recordInvocation(record);
+        return { exitCode: 0 };
+      });
+      endpoints.push(await registerRunner(env, [
+        createRunnerService({ runId, env: phase ? { RUNNER_PHASE: phase } : {}, runPlanning: planning, runAutonomous: autonomous }),
+        ...sent.services,
+      ]));
+      await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" });
+      expect(autonomous).toHaveBeenCalledTimes(1);
+      expect(planning).not.toHaveBeenCalled();
+      await eventually(() => sent.calls.length, length => length === 1, { label: "the implementation recordInvocation send" });
+      await settle(200);
+      // An inherited property name is not a row: its events go to the implementation workflow.
+      expect(sent.calls).toEqual([{ service: "ImplementationRun", key: "wf-key", record }]);
+      expect(sent.steps).toEqual([{ service: "ImplementationRun", key: "wf-key" }]);
+    });
 
   it.each(CASES)("an invocation event goes to $kind's workflow only ($label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
@@ -1252,7 +1289,7 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     endpoints.push(await registerRunner(env, [
       kindService(kind, { runId, pipeline: async options => {
         // Only an implementation pipeline reports steps; runPlanning never does.
-        if (kind === "implementation") {
+        if (kind !== "planning") {
           await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
             ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
         }
@@ -1264,8 +1301,48 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" });
     await eventually(() => sent.calls.length, length => length === 1, { label: "the recordInvocation send" });
     await settle(200);
-    expect(sent.calls).toEqual([{ service: kind === "planning" ? "PlanningRun" : "ImplementationRun", key: "wf-key", record }]);
-    expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: "ImplementationRun", key: "wf-key" }]);
+    const target = kind === "planning" ? "PlanningRun" : kind === "review-fix" ? "ReviewFixAttempt" : "ImplementationRun";
+    expect(sent.calls).toEqual([{ service: target, key: "wf-key", record }]);
+    // Planning has no `step` handler, so its row receives invocation events only; a review fix's
+    // steps go to ReviewFixAttempt and never to ImplementationRun.
+    expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: target, key: "wf-key" }]);
+  });
+
+  it("reads the review-fix run config when the call starts, not when the service is built", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const sent = recorders();
+    const record = invocationRecord(runId, "snapshot", 1);
+    // Built with no envelope, so construction sees the implementation row.
+    const routeEnv: NodeJS.ProcessEnv = {};
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      env: routeEnv,
+      runAutonomous: async () => { recordInvocation(record); return { exitCode: 0 }; },
+    }), ...sent.services]);
+    endpoints.push(endpoint);
+    // The config arrives with the call: the same service now routes to ReviewFixAttempt.
+    routeEnv.AI_IMPLEMENT_RUN_CONFIG = encodeRunConfig(makeReviewFixRunConfig({ attemptId: "attempt-call-scoped" }));
+    expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" }))
+      .toEqual({ exitCode: 0 });
+    await eventually(() => sent.calls.length, length => length === 1, { label: "the call-scoped recordInvocation send" });
+    expect(sent.calls).toEqual([{ service: "ReviewFixAttempt", key: "wf-key", record }]);
+  });
+
+  it("fails the call before the pipeline starts when the run config is malformed", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const state = fakeState();
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { AI_IMPLEMENT_RUN_CONFIG: "not-a-valid-envelope" },
+      runAutonomous: fakePipeline(state),
+    }));
+    endpoints.push(endpoint);
+    await expect(callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" }))
+      .rejects.toThrow(/run_config is not valid base64 JSON/);
+    await settle(100);
+    expect(state.starts).toBe(0);
   });
 });
 
@@ -1346,7 +1423,7 @@ describe("Runner_<runId>.check: the planning run's second call (AII-2492)", () =
   it.each(CASES)("a $kind pipeline without a check omits planCheck ($label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
-    const body = { phase: kind, outcome: "success" as const, comments: [{ body: "plan" }] };
+    const body = { phase: resultPhase(kind), outcome: "success" as const, comments: [{ body: "plan" }] };
     const endpoint = await registerRunner(env, kindService(kind, {
       runId,
       pipeline: async options => {
@@ -1356,7 +1433,8 @@ describe("Runner_<runId>.check: the planning run's second call (AII-2492)", () =
     }));
     endpoints.push(endpoint);
     const result = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
-    expect(result).toEqual(body);
+    // A review fix answers with the body plus its exit code; every other run keeps the body alone.
+    expect(result).toEqual(kind === "review-fix" ? { ...body, exitCode: 0 } : body);
     expect(result).not.toHaveProperty("planCheck");
   });
 
@@ -1408,7 +1486,8 @@ describe("Runner_<runId>.check: the planning run's second call (AII-2492)", () =
     expect(tools.callCount()).toBe(1);
     await eventually(() => sent.calls.length, length => length === 1, { label: "the check's invocation record" });
     expect(sent.calls).toEqual([{ service: "PlanningRun", key: "check-workflow", record }]);
-    expect(sent.steps).toEqual([{ service: "ImplementationRun", key: "check-workflow" }]);
+    // The planning row receives invocation events only; its check's step is not sent.
+    expect(sent.steps).toEqual([]);
   });
 
   it("cancelling the check invocation ends it as cancelled", async () => {

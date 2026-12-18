@@ -152,6 +152,31 @@ for (const backend of backends) describe(backend, () => {
     const outputs = JSON.stringify([prepared, launch, reconciled]);
     for (const sentinel of ["sentinel-nonce", "sentinel-result", "sentinel-progress", "sentinel-publication", "sentinel-github", "sentinel-bootstrap"]) expect(outputs).not.toContain(sentinel);
   });
+  it("gives the launch the serve variables when the worker is given a serve identity", async () => {
+    const s = await setup(backend);
+    s.deps.serve = { identityKey: "identity-key" };
+    expect(await new s.worker.ContainerReviewFixWorker(s.deps).launch(s.plan)).toEqual({ status: "accepted", execution: s.execution });
+    const env = backend === "fly-machines"
+      ? vi.mocked(s.fly.createMachine).mock.calls[0][2].config.env!
+      : s.docker.buildLocalRunnerEnv(vi.mocked(s.docker.startLocalRunnerContainer).mock.calls[0][0]);
+    expect(env).toMatchObject({
+      AI_IMPLEMENT_RUNNER_SERVE: "1",
+      AI_IMPLEMENT_RUNNER_ID: s.plan.attemptId,
+      RESTATE_IDENTITY_KEY: "identity-key",
+    });
+  });
+
+  it("sets no serve variable when the worker has no serve identity", async () => {
+    const s = await setup(backend);
+    expect(await s.instance.launch(s.plan)).toEqual({ status: "accepted", execution: s.execution });
+    const env = backend === "fly-machines"
+      ? vi.mocked(s.fly.createMachine).mock.calls[0][2].config.env!
+      : s.docker.buildLocalRunnerEnv(vi.mocked(s.docker.startLocalRunnerContainer).mock.calls[0][0]);
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_SERVE");
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_ID");
+    expect(env).not.toHaveProperty("RESTATE_IDENTITY_KEY");
+  });
+
   for (const failure of ["lost acknowledgement", "attachment failure"] as const) it(`recovers after ${failure} and worker restart`, async () => {
     const s = await setup(backend, undefined, 2);
     const assertIntent = () => {
