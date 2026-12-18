@@ -7,9 +7,16 @@ import { encodeRunConfig } from "../run-config.js";
 import { makeContext, makeReviewFixRunConfig } from "./helpers/builders.js";
 import { fakeFetch } from "./helpers/fake-fetch.js";
 
+// The clone step's git calls run through runGit. runner-token.ts still makes its
+// own short `remote set-url` with spawnSync, so that module stays mocked too.
 vi.mock("node:child_process", () => ({
   spawnSync: vi.fn(),
 }));
+
+vi.mock("../pipeline/git-run.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../pipeline/git-run.js")>();
+  return { ...actual, runGit: vi.fn(actual.runGit) };
+});
 
 vi.mock("node:fs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:fs")>()),
@@ -27,19 +34,31 @@ vi.mock("../pipeline/scratch-exclude.js", () => ({
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { prepareScratchExclusion } from "../pipeline/scratch-exclude.js";
+import { runGit } from "../pipeline/git-run.js";
+
+/** Every git invocation the step made, in `["git", args, options]` form. */
+let spawnCalls: Array<[string, string[], Record<string, unknown>]> = [];
 
 function mockSpawn(calls: Array<{ status: number; stdout?: string; stderr?: string }>) {
   let call = 0;
-  vi.mocked(spawnSync).mockImplementation(() => {
+  spawnCalls = [];
+  // runner-token.ts still uses spawnSync for its short `remote set-url`; keep it succeeding.
+  vi.mocked(spawnSync).mockImplementation(() => ({
+    status: 0,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    pid: 0,
+    output: [],
+    signal: null,
+    error: undefined,
+  }));
+  vi.mocked(runGit).mockImplementation(async (args, options) => {
+    spawnCalls.push(["git", args, options as unknown as Record<string, unknown>]);
     const c = calls[call++] ?? { status: 0, stdout: "", stderr: "" };
     return {
       status: c.status,
       stdout: Buffer.from(c.stdout ?? ""),
       stderr: Buffer.from(c.stderr ?? ""),
-      pid: 0,
-      output: [],
-      signal: null,
-      error: undefined,
     };
   });
 }
@@ -314,7 +333,7 @@ describe("cloneStep", () => {
 
       expect(outputs.cloneMethod).toBe("fresh");
       expect(outputs.clonedRef).toBe("abc123");
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[1][1]).toEqual(["fetch", "--depth", "1", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
       expect(calls[2][1]).toEqual(["merge-base", "origin/main", "HEAD"]);
     });
@@ -335,7 +354,7 @@ describe("cloneStep", () => {
       const outputs = await cloneStep.run(makeContext(), PR_INPUTS, new NoopStepReporter());
 
       expect(outputs.cloneMethod).toBe("incremental");
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[2][1]).toEqual(["fetch", "--depth", "1", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
       expect(calls[3][1]).toEqual(["merge-base", "origin/main", "HEAD"]);
     });
@@ -356,7 +375,7 @@ describe("cloneStep", () => {
       const outputs = await cloneStep.run(makeContext(), PR_INPUTS, new NoopStepReporter());
 
       expect(outputs.clonedRef).toBe("abc123");
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[3][1]).toEqual(["fetch", "--unshallow", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
     });
 
@@ -375,7 +394,7 @@ describe("cloneStep", () => {
       const outputs = await cloneStep.run(makeContext(), PR_INPUTS, new NoopStepReporter());
 
       expect(outputs.clonedRef).toBe("abc123");
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       // 5 calls: clone, fetch-base, config×2, rev-parse (no merge-base or unshallow)
       expect(calls.length).toBe(5);
     });
@@ -410,7 +429,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), { ...BASE_INPUTS, baseBranch: "main" }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls.length).toBe(4);
       expect(calls[3][1]).toEqual(["rev-parse", "HEAD"]);
     });
@@ -427,7 +446,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), { ...BASE_INPUTS, prNumber: "42" }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls.length).toBe(4);
     });
 
@@ -458,7 +477,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[1][1]).toEqual(["config", "user.name", "ai-implement[bot]"]);
       expect(calls[1][2]).toEqual(expect.objectContaining({ cwd: "/tmp/workspace" }));
       expect(calls[2][1]).toEqual(["config", "user.email", "ai-implement[bot]@users.noreply.github.com"]);
@@ -482,7 +501,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), PR_INPUTS, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       // After clone(0), fetch-base(1), merge-base(2), identity calls are at indices 3 and 4
       expect(calls[3][1]).toEqual(["config", "user.name", "ai-implement[bot]"]);
       expect(calls[4][1]).toEqual(["config", "user.email", "ai-implement[bot]@users.noreply.github.com"]);
@@ -532,7 +551,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), { ...SECONDARY_INPUTS, branch: "testing" }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin", "refs/heads/testing"]);
       expect(calls[1][1]).toEqual(["reset", "--hard", "FETCH_HEAD"]);
     });
@@ -547,7 +566,7 @@ describe("cloneStep", () => {
         new NoopStepReporter(),
       );
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin", "refs/heads/--upload-pack=x"]);
       expect(calls[0][1]).not.toContain("--upload-pack=x");
     });
@@ -587,7 +606,7 @@ describe("cloneStep", () => {
         expect(outputs.cloneMethod).toBe("mounted");
         expect(outputs.clonedRef).toBe("unknown");
         expect(outputs.workspaceDir).toBe("/tmp/workspace/code-repo");
-        expect(spawnSync).not.toHaveBeenCalled();
+        expect(runGit).not.toHaveBeenCalled();
       } finally {
         vi.unstubAllEnvs();
       }
@@ -599,7 +618,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), { ...SECONDARY_INPUTS, depth: "full" }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       const cloneArgs = calls[0][1] as string[];
       expect(cloneArgs[0]).toBe("clone");
       expect(cloneArgs).not.toContain("--depth");
@@ -611,7 +630,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), { ...SECONDARY_INPUTS, depth: 1 }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       const cloneArgs = calls[0][1] as string[];
       expect(cloneArgs[0]).toBe("clone");
       const depthIdx = cloneArgs.indexOf("--depth");
@@ -631,7 +650,7 @@ describe("cloneStep", () => {
 
       const outputs = await cloneStep.run(makeContext(), { ...SECONDARY_INPUTS, depth: "full" }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["rev-parse", "--is-shallow-repository"]);
       const fetchArgs = calls[1][1] as string[];
       expect(fetchArgs[0]).toBe("fetch");
@@ -652,7 +671,7 @@ describe("cloneStep", () => {
 
       const outputs = await cloneStep.run(makeContext(), { ...SECONDARY_INPUTS, depth: "full" }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["rev-parse", "--is-shallow-repository"]);
       expect(calls[1][1]).toEqual(["fetch", "--unshallow", "origin"]);
       const fetchArgs = calls[2][1] as string[];
@@ -682,7 +701,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), { ...BASE_INPUTS, depth: "full" as const }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       const cloneArgs = calls[0][1] as string[];
       expect(cloneArgs[0]).toBe("clone");
       expect(cloneArgs).not.toContain("--depth");
@@ -694,7 +713,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       const cloneArgs = calls[0][1] as string[];
       expect(cloneArgs[0]).toBe("clone");
       const depthIdx = cloneArgs.indexOf("--depth");
@@ -717,7 +736,7 @@ describe("cloneStep", () => {
 
       const outputs = await cloneStep.run(makeContext(), { ...BASE_INPUTS, depth: "full" as const }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["rev-parse", "--is-shallow-repository"]);
       expect(calls[1][1]).toEqual(["fetch", "--unshallow", "origin"]);
       expect(calls[2][1]).toEqual(["fetch", "origin", "main"]);
@@ -739,7 +758,7 @@ describe("cloneStep", () => {
 
       const outputs = await cloneStep.run(makeContext(), { ...BASE_INPUTS, depth: "full" as const }, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["rev-parse", "--is-shallow-repository"]);
       expect(calls[1][1]).toEqual(["fetch", "origin", "main"]);
       expect(calls[2][1]).toEqual(["reset", "--hard", "origin/main"]);
@@ -759,7 +778,7 @@ describe("cloneStep", () => {
 
       await cloneStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
 
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin", "main"]);
     });
 
@@ -800,7 +819,7 @@ describe("cloneStep", () => {
       }, new NoopStepReporter());
 
       expect(outputs.clonedCount).toBe(0);
-      expect(spawnSync).not.toHaveBeenCalled();
+      expect(runGit).not.toHaveBeenCalled();
     });
 
     it("clones all three targets via git clone and returns clonedCount 3", async () => {
@@ -815,7 +834,7 @@ describe("cloneStep", () => {
       const outputs = await cloneStep.run(makeContext(), TARGETS_INPUTS, new NoopStepReporter());
 
       expect(outputs.clonedCount).toBe(3);
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls).toHaveLength(3);
       // Each call is a git clone with the bare remote and effectiveDir
       expect(calls[0][1]).toContain("clone");
@@ -827,17 +846,9 @@ describe("cloneStep", () => {
     it("logs warning and continues when one target clone fails, returns clonedCount 2", async () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
       let callIndex = 0;
-      vi.mocked(spawnSync).mockImplementation(() => {
+      vi.mocked(runGit).mockImplementation(async () => {
         const status = callIndex++ === 1 ? 128 : 0;
-        return {
-          status,
-          stdout: Buffer.from(""),
-          stderr: Buffer.from("not found"),
-          pid: 0,
-          output: [],
-          signal: null,
-          error: undefined,
-        };
+        return { status, stdout: Buffer.from(""), stderr: Buffer.from("not found") };
       });
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -868,7 +879,7 @@ describe("cloneStep", () => {
         const outputs = await cloneStep.run(makeContext(), TARGETS_INPUTS, new NoopStepReporter());
 
         expect(outputs.clonedCount).toBe(0);
-        expect(spawnSync).not.toHaveBeenCalled();
+        expect(runGit).not.toHaveBeenCalled();
         expect(warnSpy).toHaveBeenCalledWith("[clone] mounted mode: skipping secondary clones");
       } finally {
         vi.unstubAllEnvs();
@@ -888,7 +899,7 @@ describe("cloneStep", () => {
       const outputs = await cloneStep.run(makeContext(), TARGETS_INPUTS, new NoopStepReporter());
 
       expect(outputs.clonedCount).toBe(3);
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls).toHaveLength(6);
       // Each even call is a fetch, each odd call is a reset
       expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin"]);
@@ -908,7 +919,7 @@ describe("cloneStep", () => {
       }, new NoopStepReporter());
 
       expect(outputs.clonedCount).toBe(1);
-      expect(spawnSync).toHaveBeenCalledTimes(1);
+      expect(runGit).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining("targetDir basename '..' is unsafe"),
       );
@@ -918,18 +929,10 @@ describe("cloneStep", () => {
     it("continues past a failed incremental fetch and counts only successful repos", async () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
       let callIndex = 0;
-      vi.mocked(spawnSync).mockImplementation(() => {
+      vi.mocked(runGit).mockImplementation(async () => {
         // Fail fetch on the second target (call index 2)
         const status = callIndex++ === 2 ? 128 : 0;
-        return {
-          status,
-          stdout: Buffer.from(""),
-          stderr: Buffer.from("auth error"),
-          pid: 0,
-          output: [],
-          signal: null,
-          error: undefined,
-        };
+        return { status, stdout: Buffer.from(""), stderr: Buffer.from("auth error") };
       });
       const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -953,7 +956,7 @@ describe("cloneStep", () => {
           depth: "full" as const,
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual([
           "clone", "--branch", "testing", "--single-branch",
           "https://github.com/BuildDownAI/skills.git",
@@ -971,7 +974,7 @@ describe("cloneStep", () => {
           depth: 2,
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual([
           "clone", "--depth", "2", "--branch", "testing", "--single-branch",
           "https://github.com/BuildDownAI/skills.git",
@@ -988,7 +991,7 @@ describe("cloneStep", () => {
           targets: [{ repoOwner: "BuildDownAI", repoRepo: "skills", targetDir: "repos/skills" }],
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual([
           "clone", "--depth", "1",
           "https://github.com/BuildDownAI/skills.git",
@@ -1012,7 +1015,7 @@ describe("cloneStep", () => {
           depth: "full" as const,
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual(["rev-parse", "--is-shallow-repository"]);
         expect(calls[1][1]).toEqual(["fetch", "--unshallow", "origin"]);
         expect(calls[2][1]).toEqual(["fetch", "origin", "refs/heads/testing"]);
@@ -1035,7 +1038,7 @@ describe("cloneStep", () => {
           depth: "full" as const,
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual(["rev-parse", "--is-shallow-repository"]);
         expect(calls[1][1]).toEqual(["fetch", "origin", "refs/heads/testing"]);
         expect(calls[2][1]).toEqual(["reset", "--hard", "FETCH_HEAD"]);
@@ -1052,7 +1055,7 @@ describe("cloneStep", () => {
           targets: [{ repoOwner: "BuildDownAI", repoRepo: "skills", targetDir: "repos/skills", branch: "testing" }],
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin", "refs/heads/testing"]);
         expect(calls[1][1]).toEqual(["reset", "--hard", "FETCH_HEAD"]);
       });
@@ -1066,7 +1069,7 @@ describe("cloneStep", () => {
           targets: [{ repoOwner: "BuildDownAI", repoRepo: "skills", targetDir: "repos/skills", branch: "--upload-pack=x" }],
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin", "refs/heads/--upload-pack=x"]);
         expect(calls[0][1]).not.toContain("--upload-pack=x");
         expect(calls[1][1]).toEqual(["reset", "--hard", "FETCH_HEAD"]);
@@ -1082,7 +1085,7 @@ describe("cloneStep", () => {
           targets: [{ repoOwner: "BuildDownAI", repoRepo: "skills", targetDir: "repos/skills" }],
         }, new NoopStepReporter());
 
-        const calls = vi.mocked(spawnSync).mock.calls;
+        const calls = spawnCalls;
         expect(calls[0][1]).toEqual(["fetch", "--depth", "1", "origin"]);
         expect(calls[1][1]).toEqual(["reset", "--hard", "FETCH_HEAD"]);
       });
@@ -1135,11 +1138,9 @@ describe("cloneStep", () => {
       await cloneStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
 
       expect(fs.existsSync).not.toHaveBeenCalled();
-      // Only one spawnSync call (rev-parse HEAD), not the two/three from a real clone.
-      const { spawnSync: spy } = await import("node:child_process");
-      const calls = vi.mocked(spy).mock.calls;
-      expect(calls.length).toBe(1);
-      expect(calls[0][1]).toEqual(["rev-parse", "HEAD"]);
+      // Only one git call (rev-parse HEAD), not the two/three from a real clone.
+      expect(spawnCalls.length).toBe(1);
+      expect(spawnCalls[0][1]).toEqual(["rev-parse", "HEAD"]);
     });
 
     it("still calls prepareScratchExclusion in mounted mode", async () => {
@@ -1172,11 +1173,11 @@ describe("cloneStep", () => {
     });
   });
 
-  // Every other test in this file asserts spawnSync *argv* against a mock — it can't see
+  // Every other test in this file asserts runGit *argv* against a mock — it can't see
   // whether git actually does what the argv implies. This describe instead points the
-  // already-mocked spawnSync/fs.existsSync/fs.mkdirSync at their real implementations
-  // (via vi.importActual, never vi.unmock/resetModules) and runs cloneStep against a
-  // throwaway bare repo served over file://, then asserts on git's real resulting state.
+  // mocked runGit at a real spawnSync and fs.existsSync/fs.mkdirSync at their real
+  // implementations (via vi.importActual, never vi.unmock/resetModules) and runs cloneStep
+  // against a throwaway bare repo served over file://, then asserts on git's real state.
   // A bare local path (no scheme) would make git silently ignore --depth, so the fixture
   // is served over file:// to keep the shallow-clone assertions meaningful.
   describe("real git (throwaway repo, file:// remote)", () => {
@@ -1255,14 +1256,25 @@ describe("cloneStep", () => {
       vi.stubEnv("GIT_CONFIG_VALUE_0", primaryAlias);
       vi.stubEnv("GIT_CONFIG_KEY_1", `url.${fileUrl}.insteadOf`);
       vi.stubEnv("GIT_CONFIG_VALUE_1", secondaryAlias);
-      vi.mocked(spawnSync).mockImplementation(realSpawnSync);
+      vi.mocked(runGit).mockImplementation(async (args, options) => {
+        const r = realSpawnSync("git", args, {
+          cwd: options?.cwd,
+          env: options?.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return {
+          status: r.status,
+          stdout: r.stdout ?? Buffer.alloc(0),
+          stderr: r.stderr ?? Buffer.alloc(0),
+        };
+      });
       vi.mocked(fs.existsSync).mockImplementation(realFs.existsSync);
       vi.mocked(fs.mkdirSync).mockImplementation(realFs.mkdirSync);
     });
 
     afterEach(() => {
       vi.unstubAllEnvs();
-      vi.mocked(spawnSync).mockReset();
+      vi.mocked(runGit).mockReset();
       vi.mocked(fs.existsSync).mockReset();
       vi.mocked(fs.mkdirSync).mockReset();
     });
@@ -1422,7 +1434,7 @@ describe("cloneStep git subprocess environment", () => {
   // Secondary (bare-URL) network ops intentionally restore the progress bearer for the
   // dependency credential helper; every other call must stay fully sanitized.
   function expectAllCallsSanitized(opts: { dependencyOptIn?: boolean } = {}): void {
-    const calls = vi.mocked(spawnSync).mock.calls;
+    const calls = spawnCalls;
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) {
       const env = (call[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env;
@@ -1452,7 +1464,7 @@ describe("cloneStep git subprocess environment", () => {
     mockSpawn([{ status: 0, stdout: "true\n" }]);
     await cloneStep.run(makeContext(), { ...BASE_INPUTS, depth: "full" }, new NoopStepReporter());
     expectAllCallsSanitized();
-    const fetchCall = vi.mocked(spawnSync).mock.calls.find((c) => c[1]?.[0] === "fetch");
+    const fetchCall = spawnCalls.find((c) => c[1]?.[0] === "fetch");
     expect((fetchCall![2] as { env: NodeJS.ProcessEnv }).env.GIT_PASSWORD).toBe("secret-token");
   });
 
@@ -1548,7 +1560,7 @@ describe("cloneStep git subprocess environment", () => {
         { repoOwner: "acme", repoRepo: "code", branch: "", githubToken: "", workspaceDir: "/tmp/workspace", targetDir: "code" },
         new NoopStepReporter(),
       );
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls[0][1]).toContain("clone");
       expectDependencyOptIn(envOf(calls[0]));
       expect(calls[1][1]).toContain("rev-parse");
@@ -1569,7 +1581,7 @@ describe("cloneStep git subprocess environment", () => {
         { repoOwner: "acme", repoRepo: "code", branch: "main", githubToken: "", workspaceDir: "/tmp/workspace", targetDir: "code", depth: "full" },
         new NoopStepReporter(),
       );
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls).toHaveLength(5);
       const byKind = (c: unknown[]) => (c[1] as string[]).slice(0, 2).join(" ");
       for (const c of calls) {
@@ -1600,7 +1612,7 @@ describe("cloneStep git subprocess environment", () => {
         },
         new NoopStepReporter(),
       );
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls.map((c) => (c[1] as string[])[0])).toEqual(["clone", "fetch", "reset"]);
       expectDependencyOptIn(envOf(calls[0]));
       expectDependencyOptIn(envOf(calls[1]));
@@ -1611,7 +1623,7 @@ describe("cloneStep git subprocess environment", () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
       mockSpawn([]);
       await cloneStep.run(makeContext(), BASE_INPUTS, new NoopStepReporter());
-      const calls = vi.mocked(spawnSync).mock.calls;
+      const calls = spawnCalls;
       expect(calls.length).toBeGreaterThan(0);
       for (const c of calls) {
         const env = envOf(c);
@@ -1626,10 +1638,10 @@ describe("kg-base workspace", () => {
   afterEach(() => vi.unstubAllEnvs());
   it("primary clone returns the baked workspace without git", async () => {
     vi.stubEnv("AI_IMPLEMENT_WORKSPACE_MODE", "kg-base");
-    vi.mocked(spawnSync).mockClear();
+    vi.mocked(runGit).mockClear();
     const result = await cloneStep.run(makeContext(), { ...BASE_INPUTS, workspaceDir: "/opt/kg-base" }, new NoopStepReporter());
     expect(result).toMatchObject({ workspaceDir: "/opt/kg-base", repoOwner: "acme", repoRepo: "app", githubToken: "secret-token" });
-    expect(spawnSync).not.toHaveBeenCalled();
+    expect(runGit).not.toHaveBeenCalled();
   });
 });
 
@@ -1638,7 +1650,7 @@ describe("kg-base data repository clones", () => {
   afterEach(() => vi.unstubAllEnvs());
   it.each([false, true])("still clones secondary repositories (multi=%s)", async multi => {
     vi.stubEnv("AI_IMPLEMENT_WORKSPACE_MODE", "kg-base");
-    vi.mocked(spawnSync).mockClear();
+    vi.mocked(runGit).mockClear();
     vi.mocked(fs.existsSync).mockReturnValue(false);
     mockSpawn([{ status: 0 }, { status: 0, stdout: "abc123" }]);
     await cloneStep.run(makeContext(), {
@@ -1646,6 +1658,6 @@ describe("kg-base data repository clones", () => {
       workspaceDir: "/opt/kg-base",
       ...(multi ? { targets: [{ repoOwner: "acme", repoRepo: "sibling", targetDir: "repos/sibling" }] } : { targetDir: "code-repo" }),
     }, new NoopStepReporter());
-    expect(vi.mocked(spawnSync).mock.calls.some(([cmd, args]) => cmd === "git" && Array.isArray(args) && args[0] === "clone")).toBe(true);
+    expect(spawnCalls.some(([cmd, args]) => cmd === "git" && Array.isArray(args) && args[0] === "clone")).toBe(true);
   });
 });
