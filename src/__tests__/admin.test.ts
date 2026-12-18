@@ -4703,6 +4703,29 @@ describe("POST /api/tools/<name>", () => {
     expect(JSON.parse(res.body)).toEqual({ content: [{ type: "text", text: "health" }], isError: undefined });
   });
 
+  it("passes a tool's structuredContent through to the 200 body", async () => {
+    const structuredContent = { backend: "fly", models: [{ id: "gpt-5", stage: "implement" }] };
+    const token = await login("secret");
+    const res = await toolRequest(token, { args: {} }, {
+      callTool: async () => ({ status: "ok", content: [{ type: "text", text: "settings" }], structuredContent }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({
+      content: [{ type: "text", text: "settings" }],
+      structuredContent,
+    });
+  });
+
+  it("keeps today's body byte-for-byte when the tool has no structuredContent", async () => {
+    const token = await login("secret");
+    const res = await toolRequest(token, { args: {} }, {
+      callTool: async () => ({ status: "ok", content: [{ type: "text", text: "health" }] }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).not.toHaveProperty("structuredContent");
+    expect(res.body).toBe('{"content":[{"type":"text","text":"health"}]}');
+  });
+
   it("maps an access-code admin session to a system-less human Caller, passing the tool name and args through", async () => {
     const token = await login("secret");
     let captured: { name: string; args: Record<string, unknown>; caller: unknown } | undefined;

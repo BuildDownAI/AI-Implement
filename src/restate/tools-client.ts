@@ -158,8 +158,18 @@ export async function toolOperation(
 }
 
 export type CallToolResult =
-  | { status: "ok"; content: Array<{ type: string; text: string }>; isError?: boolean }
+  | {
+      status: "ok";
+      content: Array<{ type: string; text: string }>;
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+    }
   | { status: "unavailable" };
+
+/** A non-null, non-array object: the shape `ToolResponse.structuredContent` admits. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 /** For testing: override the ingress base URL and the fetch implementation. */
 export interface CallToolDeps {
@@ -233,8 +243,19 @@ export async function callTool(
   }
 
   try {
-    const body = (await response.json()) as { content: Array<{ type: string; text: string }>; isError?: boolean };
-    return { status: "ok", content: body.content, isError: body.isError };
+    const body = (await response.json()) as {
+      content: Array<{ type: string; text: string }>;
+      isError?: boolean;
+      structuredContent?: unknown;
+    };
+    return {
+      status: "ok",
+      content: body.content,
+      isError: body.isError,
+      // Only a plain object passes: an absent, null, array, or scalar value leaves the key
+      // off entirely, so a code caller's whole-body contract sees today's answer unchanged.
+      ...(isPlainObject(body.structuredContent) ? { structuredContent: body.structuredContent } : {}),
+    };
   } catch {
     return { status: "unavailable" };
   }

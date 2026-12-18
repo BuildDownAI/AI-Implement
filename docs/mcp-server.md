@@ -475,7 +475,7 @@ A model caller reads `content`. A code caller reads only `structuredContent`; co
 - The schema names only the fields that a caller uses.
 - One bad row is skipped; it does not reject the other rows.
 - The test fixture is a recorded real answer, with the date of the recording. A fixture written by a person from a field list is not sufficient.
-- `/mcp` and `POST /api/tools/<name>` do not pass `structuredContent` today (`callTool` in `src/restate/tools-client.ts`). When a door caller needs it, that is a separate change with its own contract files.
+- `POST /api/tools/<name>` passes `structuredContent` through when the handler gives one (`callTool` in `src/restate/tools-client.ts`); an answer without it keeps today's body. `/mcp` does not pass it: that door projects only `content` and `isError` (`src/mcp.ts`), because no model caller needs the field.
 
 The first case is `kg_hybrid_search`: `src/kg-search-answer.ts` supplies the shared schema and sidecar adapter, used by `src/pipeline/past-lessons.ts`. Its fixture was recorded on 2026-12-04.
 
