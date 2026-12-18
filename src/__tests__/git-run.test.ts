@@ -1,7 +1,18 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
 import { testDir } from "./helpers/test-dir.js";
+
+// Only the spawn boundary is faked, and only for the error-then-close test;
+// every other test still starts a real `git` through the delegate below.
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  return { ...real, spawn: vi.fn(real.spawn) };
+});
+
+import { spawn } from "node:child_process";
 import { runGit } from "../pipeline/git-run.js";
 
 /** A directory holding an executable `git` shell script. */
@@ -46,6 +57,34 @@ describe("runGit", () => {
     } finally {
       clearInterval(poll);
     }
+  });
+
+  it("waits for close after an error and keeps the output written before it", async () => {
+    const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    vi.mocked(spawn).mockImplementationOnce(() => child as unknown as ChildProcess);
+
+    let settled = false;
+    const pending = runGit(["version"]).then((result) => {
+      settled = true;
+      return result;
+    });
+
+    // The child reports a failure while still holding its stdio streams open.
+    child.stdout.emit("data", Buffer.from("partial-out"));
+    child.stderr.emit("data", Buffer.from("partial-err"));
+    child.emit("error", new Error("late spawn failure"));
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    child.emit("close", -2, null);
+    const result = await pending;
+
+    expect(result.status).toBeNull();
+    expect(result.stdout.toString()).toBe("partial-out");
+    expect(result.stderr.toString()).toContain("partial-err");
+    expect(result.stderr.toString()).toContain("late spawn failure");
   });
 
   it("resolves status null with the error text in stderr when git cannot start", async () => {

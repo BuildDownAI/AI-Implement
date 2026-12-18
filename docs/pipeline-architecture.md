@@ -29,7 +29,9 @@ Both type parameters must extend `Record<string, unknown>`. This is a real const
 
 The `context` argument carries `PipelineContextData` — the issue fields, workspace path, resolved model, caps, and the parsed `hooks` paths — plus `getOutputs`/`setOutputs` and the `llmExecutor`. The `reporter` receives a `Step` record as each step starts and finishes; that is what surfaces progress to the orchestrator.
 
-**A step never blocks the process for longer than a few seconds.** Restate calls a served runner in that process and closes the call of a runner that does not answer, so a synchronous child (`spawnSync`) that runs for longer ends the run. Git calls that can be slow go through `runGit` (`src/pipeline/git-run.ts`), which starts git asynchronously, resolves on `close`, and returns the same `{ status, stdout, stderr }` shape with both outputs as `Buffer`. The known exception is `src/pipeline/steps/reference-repos.ts`, which still clones with `spawnSync`.
+**A new step never blocks the process for longer than a few seconds.** Restate calls a served runner in that process and closes the call of a runner that does not answer, so a synchronous child (`spawnSync`) that runs for longer ends the run. New git calls that can be slow go through `runGit` (`src/pipeline/git-run.ts`), which starts git asynchronously, resolves on `close`, and returns the same `{ status, stdout, stderr }` shape with both outputs as `Buffer`. `clone` and `kg-snapshot-push` — the git steps of a knowledge graph refresh — use it.
+
+This is not yet a codebase-wide guarantee. The known exception is `src/pipeline/steps/reference-repos.ts`, which still clones with `spawnSync`; the network `git push` in `src/pipeline/steps/push.ts` and the skills clone in `src/pipeline/steps/install-skills.ts` (bounded by a 60-second timeout) are also synchronous, while the remaining `spawnSync` call sites are short local git commands. None of those steps runs in the `kg-refresh` pipeline, which this change makes fully asynchronous.
 
 ## The built-in pipeline
 

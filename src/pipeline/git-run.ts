@@ -42,11 +42,19 @@ export function runGit(args: string[], options: GitRunOptions = {}): Promise<Git
       finish({ status: null, stdout: Buffer.alloc(0), stderr: Buffer.from(err instanceof Error ? err.message : String(err)) });
       return;
     }
+    let spawnError: Error | undefined;
     child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
-    child.on("error", (err) =>
-      finish({ status: null, stdout: Buffer.concat(stdout), stderr: Buffer.from(err.message) }));
+    // `error` does not guarantee the stdio streams have closed, so record it and
+    // settle on `close`, keeping whatever output the child wrote before it.
+    child.on("error", (err) => {
+      spawnError = err;
+    });
     child.on("close", (status) =>
-      finish({ status, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }));
+      finish({
+        status: spawnError ? null : status,
+        stdout: Buffer.concat(stdout),
+        stderr: Buffer.concat(spawnError ? [...stderr, Buffer.from(spawnError.message)] : stderr),
+      }));
   });
 }
