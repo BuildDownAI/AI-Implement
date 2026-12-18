@@ -485,7 +485,7 @@ describe("acquireDispatch — transactional final authority (AII-783)", () => {
 // has terminated. A callback or timeout status alone leaves the reservation held.
 // These tests exercise that hook the way a real dispatch +
 // monitor cycle would: acquire the reservation, record the matching dispatch_log row
-// (appendLog, exactly as dispatchGitHubActions/dispatchSession do immediately after a
+// (appendLog, exactly as dispatchSession does immediately after a
 // successful launch), then drive the row through the status transitions a monitor would.
 describe("updateJobStatus — releases the admission reservation on verified termination", () => {
   it("a successful run reaching a terminal status frees the slot for a subsequent acquire", () => {

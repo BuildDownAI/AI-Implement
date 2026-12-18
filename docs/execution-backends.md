@@ -10,14 +10,13 @@ Every cell is a real entry point. The test drives it with fakes at the outermost
 
 | Run kind | github-actions | fly-machines | local-docker |
 |---|---|---|---|
-| implementation | `dispatchGitHubActions` (`src/index.ts`) then `prepareImplementationLaunch` and `launchImplementationRun` (`src/implementation-launch.ts`) | `dispatchFlyMachine` (`src/index.ts`) then `launchImplementationFlySession` (`src/implementation-launch.ts`) | `dispatchLocalDocker` (`src/index.ts`) then `launchImplementationLocalSession` (`src/implementation-launch.ts`) |
+| implementation | `ImplementationRun` (`src/restate/implementation-run-production.ts`) invokes `prepareImplementationLaunch` and `launchImplementationRun` (`src/implementation-launch.ts`) | `ImplementationRun` invokes `launchImplementationFlySession` (`src/implementation-launch.ts`) | `ImplementationRun` invokes `launchImplementationLocalSession` (`src/implementation-launch.ts`) |
 | gap-fill (`/ai-implement` comment) | `prepareGhaGapfillLaunch` → `dispatchGhaGapfill` (`src/gapfill-launch.ts`) | `dispatchFlyGapfill` (`src/gapfill-launch.ts`) | same function, local branch, through `dispatchLocalGapfill` (`src/local-gapfill.ts`) |
 | planning | `dispatchPlanning` (`src/index.ts`) submits `PlanningRun` regardless of lifecycle; `src/restate/planning-run-production.ts` invokes `preparePlanningLaunch` and `launchPlanningRun` (`src/planning-launch.ts`) under the workflow-owned reservation | `dispatchPlanning` then `launchPlanningSession` (`src/planning-launch.ts`) | same as Fly |
-| review-fix attempt (Restate pilot) | `GithubReviewFixWorker.launch` (`src/review-fix-worker.ts`); callback tokens from `callbackInputs` (`src/restate/review-fix-production.ts`) | `ContainerReviewFixWorker.launch` through `dispatchFlyGapfill` | `ContainerReviewFixWorker.launch` through `dispatchLocalGapfill` |
-| legacy review-fix queue | `processReviewFixQueue` (`src/index.ts`), runner mode `gha` | none: the queue has no Fly branch | `processReviewFixQueue`, runner mode `local`, through `dispatchLocalGapfill` |
+| review-fix attempt (Restate pilot) | `ReviewFixAttempt` (`src/restate/review-fix-attempt.ts`) dispatches through `GithubReviewFixWorker.launch` (`src/review-fix-worker.ts`); callback tokens from `callbackInputs` (`src/restate/review-fix-production.ts`) | `ReviewFixAttempt` through `ContainerReviewFixWorker.launch` via `dispatchFlyGapfill` | `ReviewFixAttempt` through `ContainerReviewFixWorker.launch` via `dispatchLocalGapfill` |
 | kg-refresh | `createKgRefreshSenders(...)["github-actions"]` (`src/restate/kg-refresh-senders.ts`) | `["fly-machines"]`, through `launchKeptMachine` (`src/restate/kg-refresh-production.ts`) | `["local-docker"]` |
 
-Fly and local implementation and planning launches share `dispatchSession` (`src/index.ts`), which owns admission and mints the run tokens with `mintLaunchTokens`.
+Fly and local planning launches share `dispatchSession` (`src/index.ts`), which owns admission and mints the run tokens with `mintLaunchTokens`. Implementation launches are composed by `ImplementationRun`, whose workflow owns admission.
 
 ## What a launch carries
 
@@ -32,7 +31,7 @@ A run carries up to three tokens: result (`run_token` / `RUN_TOKEN`), progress (
 - Implementation: every backend gets result, progress and publication, minted by `mintLaunchTokens` (`src/runner-tokens.ts`). On GitHub Actions the publication token is sent only when the target workflow supports `run_publication_token`.
 - Gap-fill: every backend gets all three, minted once by `mintLaunchTokens` (phase `gap-analysis`). Fly and local send them through the carriers; GitHub Actions sends the publication token only when the target workflow supports `run_publication_token`.
 - Planning gets result and progress on every backend, minted by `mintLaunchTokens`. It never pushes, and the vending route refuses a planning publication token (`src/publication-token-vending.ts`).
-- Review-fix attempt (all backends) gets all three from its own attempt-scoped mint (`mintPreparedReviewFixToken`, claims carry an `attemptId`). The legacy queue mints with `mintLaunchTokens` and gets all three on GitHub Actions and local.
+- Review-fix attempt (all backends) gets all three from its own attempt-scoped mint (`mintPreparedReviewFixToken`, claims carry an `attemptId`).
 - kg-refresh: every backend gets all three from `mintLaunchTokens`, minted inside the `dispatch-N` step and kept in a closure, so no token enters the journal.
 - On Fly and local runs the runner prefers the machine nonce for its GitHub token (`src/runner-token.ts`), so the publication token on a Fly or local run is carried but unused until AII-1365. Fly and local runs push with the nonce.
 
@@ -52,7 +51,7 @@ Every cell runs three checks:
 
 | Check | Passes when |
 |---|---|
-| `envelope:<key>` | The decoded envelope has the same value for `<key>` as the GitHub Actions cell of the same run kind. The review-fix GitHub Actions cell is compared with the legacy queue except `issue`, `commentInstruction` and `reviewFix`; its Fly/local peers compare against that attempt cell except `issue` and `reviewFix`. |
+| `envelope:<key>` | The decoded envelope has the same value for `<key>` as the GitHub Actions cell of the same run kind. The review-fix GitHub Actions cell is compared with the gap-fill cell except `issue`, `commentInstruction` and `reviewFix`; its Fly/local peers compare against that attempt cell except `issue` and `reviewFix`. |
 | `token:<audience>` | The set of tokens that reach the carrier as non-empty strings equals the set the run kind expects. |
 | `image` | With `.ai-implement/image.yml` naming an image that is not allowed, the path makes no launch call. Local Docker cells are out of scope. |
 
@@ -62,7 +61,7 @@ Today's gaps are data. `KNOWN_GAPS` in the test lists one row for each check tha
 
 A change that closes a gap deletes its rows in the same pull request. Do not add a row to make a new failure pass: the failure is the bug.
 
-Cells that are not run (the legacy queue on Fly) are listed in the test as data, each with its reason, and a test checks that every run kind and backend pair is a cell or is listed.
+Cells that are not run are listed in the test as data, each with its reason, and a test checks that every run kind and backend pair is a cell or is listed.
 
 ## Ephemeral full access for Codex implementation (AII-1437)
 

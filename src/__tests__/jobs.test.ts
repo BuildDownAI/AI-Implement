@@ -378,28 +378,6 @@ describe("jobs table", () => {
     expect(jobs[0].runnerMode).toBe("fly");
   });
 
-  it("appendLog records distinct runnerMode for each side of a shadow dispatch", () => {
-    // In shadow mode the poller calls appendLog twice for the same issue:
-    // once for the GHA primary and once for the Fly comparison run.
-    log.appendLog({
-      issueId: "shadow-issue",
-      executionMode: "github-actions",
-      runnerMode: "shadow",
-    });
-    log.appendLog({
-      issueId: "shadow-issue",
-      executionMode: "fly-machines",
-      machineId: "machine-1",
-      runnerMode: "shadow",
-    });
-
-    const jobs = log.listLog();
-    expect(jobs).toHaveLength(2);
-    expect(jobs.every((j) => j.runnerMode === "shadow")).toBe(true);
-    const execModes = jobs.map((j) => j.executionMode).sort();
-    expect(execModes).toEqual(["fly-machines", "github-actions"]);
-  });
-
   it("appendLog defaults runnerMode to null when not provided (back-compat)", () => {
     log.appendLog({ issueId: "legacy-issue" });
 

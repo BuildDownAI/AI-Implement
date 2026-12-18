@@ -1567,7 +1567,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
         // The real dispatchSession mints for the container backends; only the launch call is simulated.
         launchPlanningSession: (async (args: { issue: { id: string; identifier: string; title: string; scopeKey: string; nativeStatus: string }; execPath: "fly-machines" | "local-docker"; mapping: never; reservation: { dispatchId: string } }) => {
           const session = await dispatchSession(config, provider as never, args.issue as never, args.mapping, { count: 0, lastDispatchedAt: null }, "default", {
-            phase: "planning", tokenTtlSeconds: 1800, doMarkDispatched: false, shadow: false, backendKind: args.execPath,
+            phase: "planning", tokenTtlSeconds: 1800, doMarkDispatched: false, backendKind: args.execPath,
             onPostDispatch: async () => {},
             backend: async ({ runToken, runProgressToken, runPublicationToken, markLaunchAttempted }) => {
               seen({ result: runToken, progress: runProgressToken, publication: runPublicationToken });
