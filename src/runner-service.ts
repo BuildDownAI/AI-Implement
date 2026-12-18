@@ -338,6 +338,11 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
     return flight;
   };
 
+  /** A terminal rejection, checked before a flight exists so invalid input never starts a pipeline. */
+  const requireWorkflowKey = (input: RunnerRunInput | undefined): void => {
+    if (!input?.workflowKey?.trim()) throw new restate.TerminalError("workflowKey is required");
+  };
+
   /**
    * The one event loop both handlers run: steps, model calls, tool calls, cancellation and the result.
    * `run` and `check` differ only in which pipeline's flight they drive (AII-2492).
@@ -347,7 +352,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
     input: RunnerRunInput,
     flight: RunnerFlight,
   ): Promise<import("./runner-callback.js").RunnerResultBody | null> {
-    if (!input?.workflowKey?.trim()) throw new restate.TerminalError("workflowKey is required");
+    requireWorkflowKey(input);
     // `explicitCancellation` keeps an attempt abort (a kill or a retry) from
     // reaching the pipeline. Only the cancellation arm below aborts a flight.
     const cancellation = (): restate.RestatePromise<never> =>
@@ -416,6 +421,8 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   }
 
   async function run(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+    // Validate before `flightFor` starts the pipeline: a rejection must not leave a run behind (AII-2492).
+    requireWorkflowKey(input);
     return drive(ctx, input, flightFor(ctx.request().id));
   }
 
@@ -425,7 +432,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
    * fresh call after the process restarted has nothing to take and ends with a `TerminalError`.
    */
   async function check(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
-    if (!input?.workflowKey?.trim()) throw new restate.TerminalError("workflowKey is required");
+    requireWorkflowKey(input);
     const invocationId = ctx.request().id;
     let flight = checkFlights.get(invocationId);
     if (!flight) {

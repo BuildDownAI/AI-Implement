@@ -911,6 +911,20 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(state.starts).toBe(0);
   });
 
+  it.each(CASES)("a whitespace-only workflow key is rejected before the pipeline starts ($kind, $label)", async ({ label, kind }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const state = fakeState();
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
+    endpoints.push(endpoint);
+    // The schema accepts " " (it only checks the length), so the handler's own check must
+    // run before `flightFor` creates and starts the flight (AII-2492 review).
+    await expect(callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "   " }))
+      .rejects.toThrow(/workflowKey is required/);
+    await settle(100);
+    expect(state.starts).toBe(0);
+  });
+
   it.each(VARIANTS)("a signed discover lists the runner service (%s)", async (label) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
