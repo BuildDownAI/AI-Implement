@@ -597,11 +597,12 @@ describe("Restate managed Codex review-fix on GHA: production composition", () =
         expect(launch.backend).toBe(backend);
         profiles.setProjectConfigured("AII", false);
         profiles.setOrchestratorDefaults({ version: 1, mode: "configured", stages: { planning: stage("cdx"), implementation: stage("cdx"), review: stage("cdx") } });
+        // Read the journals before the restart: the admin query can answer HTTP 500 while the server is coming back up.
+        const text = await journalsOf(attemptId, pr);
         await env.startedRestateServer.restart();
         expect(loadStoredSnapshot(attemptId)).toEqual(frozen);
         expect(state.containers).toHaveLength(before + 1);
         expect(grants(attemptId)).toBe(1);
-        const text = await journalsOf(attemptId, pr);
         for (const secret of [launch.bearer, ACCESS, SECRET, "SYNTHETIC-container-api-key", "executionPolicy", "ephemeral-full-access"]) expect(JSON.stringify([text, logs.mock.calls, errors.mock.calls])).not.toContain(secret);
         await store.releaseOwner(attemptId, "cancelled");
         pr++;
