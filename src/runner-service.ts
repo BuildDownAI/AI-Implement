@@ -75,8 +75,12 @@ export type RunnerEvent =
   | { kind: "invocation"; record: InvocationRecordV1 }
   | { kind: "tool"; name: string; args: Record<string, unknown> }
   | { kind: "result"; result: import("./runner-callback.js").RunnerResultBody }
-  | { kind: "settled" }
+  /** `planCheck` is journaled, so a replay answers the same as the process that ran the pipeline (AII-2492). */
+  | { kind: "settled"; planCheck?: true }
   | { kind: "failed"; message: string };
+
+/** The `check` handler's answer when this process no longer holds the function the pipeline returned. */
+export const PLAN_CHECK_UNAVAILABLE_MESSAGE = "the runner has no kept plan check";
 
 /** The seam shared by both run kinds: the flight supplies the sink and the tool call. */
 export type RunnerPipeline = (
@@ -170,6 +174,9 @@ export class RunnerFlight {
   private started = false;
   private terminal = false;
   private cancelled: Error | undefined;
+  private sawResult = false;
+  /** The second function a planning pipeline returned, kept for the service's `check` handler (AII-2492). */
+  private check: RunnerPipeline | undefined;
 
   constructor(
     private readonly run: RunnerPipeline,
@@ -196,12 +203,14 @@ export class RunnerFlight {
 
   private async execute(): Promise<void> {
     try {
-      await this.run({
+      const result = await this.run({
         reporter: new RestateStepReporter((event) => this.push(event)),
         resultSink: (result) => { this.push({ kind: "result", result }); },
         callTool: (name, args) => this.callTool(name, args),
       });
-      this.push({ kind: "settled" });
+      if (result.check) this.check = result.check;
+      // The journaled fact, not the process memory: a replay of this event answers `planCheck` the same way.
+      this.push(this.check && this.sawResult ? { kind: "settled", planCheck: true } : { kind: "settled" });
     } catch (err) {
       this.push({ kind: "failed", message: sanitizeRunnerFailure(err, this.env) });
     } finally {
@@ -210,11 +219,19 @@ export class RunnerFlight {
     }
   }
 
+  /** Hands the kept function to the service's `check` handler once; a later call gets nothing. */
+  takeCheck(): RunnerPipeline | undefined {
+    const check = this.check;
+    this.check = undefined;
+    return check;
+  }
+
   private push(event: RunnerEvent): number {
     if (this.terminal) return -1;
     if (event.kind === "step") {
       event = { kind: "step", step: redactRunnerPayload(event.step, this.env) };
     } else if (event.kind === "result") {
+      this.sawResult = true;
       event = { kind: "result", result: redactRunnerPayload(event.result, this.env) };
     }
     const index = this.events.length;
@@ -303,21 +320,39 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   const toolTimeoutMs = deps.toolTimeoutMs ?? RUNNER_TOOL_TIMEOUT_MS;
   const toolLocalGraceMs = deps.toolLocalGraceMs ?? RUNNER_TOOL_LOCAL_GRACE_MS;
   const flights = new Map<string, RunnerFlight>();
+  /** The check handler's flights, one per invocation id, so a retry reuses the flight it started. */
+  const checkFlights = new Map<string, RunnerFlight>();
+  /** The function the last `run` pipeline returned. One service serves one run, so one slot is enough. */
+  let keptCheck: RunnerPipeline | undefined;
+
+  const newFlight = (pipeline: RunnerPipeline): RunnerFlight =>
+    new RunnerFlight(pipeline, env, deps.onPipelineActivity, { toolTimeoutMs, toolLocalGraceMs });
 
   const flightFor = (invocationId: string): RunnerFlight => {
     let flight = flights.get(invocationId);
     if (!flight) {
-      flight = new RunnerFlight(runPipeline, env, deps.onPipelineActivity, { toolTimeoutMs, toolLocalGraceMs });
+      flight = newFlight(runPipeline);
       flights.set(invocationId, flight);
     }
     flight.start();
     return flight;
   };
 
-  async function run(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+  /** A terminal rejection, checked before a flight exists so invalid input never starts a pipeline. */
+  const requireWorkflowKey = (input: RunnerRunInput | undefined): void => {
     if (!input?.workflowKey?.trim()) throw new restate.TerminalError("workflowKey is required");
-    const invocationId = ctx.request().id;
-    const flight = flightFor(invocationId);
+  };
+
+  /**
+   * The one event loop both handlers run: steps, model calls, tool calls, cancellation and the result.
+   * `run` and `check` differ only in which pipeline's flight they drive (AII-2492).
+   */
+  async function drive(
+    ctx: restate.Context,
+    input: RunnerRunInput,
+    flight: RunnerFlight,
+  ): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+    requireWorkflowKey(input);
     // `explicitCancellation` keeps an attempt abort (a kill or a retry) from
     // reaching the pipeline. Only the cancellation arm below aborts a flight.
     const cancellation = (): restate.RestatePromise<never> =>
@@ -336,7 +371,17 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
         cancellation(),
       ]);
       if (event.kind === "result") result = event.result;
-      if (event.kind === "settled") return result;
+      if (event.kind === "settled") {
+        if (event.planCheck === true) {
+          // Journaled, so a replay takes the same branch; the kept function is process memory and may be gone.
+          // Only a function still held is stored: a replay after the `check` call took it must not clear the
+          // slot the check invocation is already running from.
+          const kept = flight.takeCheck();
+          if (kept) keptCheck = kept;
+          return result ? { ...result, planCheck: true } : result;
+        }
+        return result;
+      }
       if (event.kind === "failed") throw new restate.TerminalError(event.message);
       if (event.kind === "step") {
         ctx.genericSend({
@@ -375,10 +420,38 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
     }
   }
 
+  async function run(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+    // Validate before `flightFor` starts the pipeline: a rejection must not leave a run behind (AII-2492).
+    requireWorkflowKey(input);
+    return drive(ctx, input, flightFor(ctx.request().id));
+  }
+
+  /**
+   * The planning run's second call (AII-2492). It drives the function the `run` pipeline returned,
+   * through the same loop. The function is taken once: an invocation retry reuses its flight, and a
+   * fresh call after the process restarted has nothing to take and ends with a `TerminalError`.
+   */
+  async function check(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+    requireWorkflowKey(input);
+    const invocationId = ctx.request().id;
+    let flight = checkFlights.get(invocationId);
+    if (!flight) {
+      const kept = keptCheck;
+      keptCheck = undefined;
+      if (!kept) throw new restate.TerminalError(PLAN_CHECK_UNAVAILABLE_MESSAGE);
+      flight = newFlight(kept);
+      checkFlights.set(invocationId, flight);
+    }
+    flight.start();
+    return drive(ctx, input, flight);
+  }
+
   return restate.service({
     name: runnerServiceName(runId),
     handlers: {
       run: restate.handlers.handler({ input: serde.zod(runnerRunInputSchema) }, run),
+      // Only a planning service has the second call: an implementation pipeline never returns a check.
+      ...(planning ? { check: restate.handlers.handler({ input: serde.zod(runnerRunInputSchema) }, check) } : {}),
     },
     options: {
       retryPolicy: {

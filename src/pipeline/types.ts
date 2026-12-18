@@ -722,6 +722,19 @@ export interface InvokeParams {
   agentStage?: StageName;
   callKind?: string;
   /**
+   * Use `accountFallbacks[stage][0]` — the other A/B row — for this one call's agent,
+   * provider, model and profile (AII-2525). Without an entry the stage's own selection is
+   * used. The call never changes the stage's account or model for a later call, including
+   * when it fails.
+   */
+  otherRow?: true;
+  /**
+   * Replace the model's saved reasoning effort for this one call (AII-2525): Claude Code
+   * gets `CLAUDE_CODE_EFFORT_LEVEL`, Codex `codexConfig.model_reasoning_effort`. The model's
+   * other saved settings stay.
+   */
+  effort?: "high";
+  /**
    * Elapsed-time limit for this one invocation, from the resolved snapshot (AII-944).
    * Separate from native Claude `maxTurns`; turns are never translated into time.
    */

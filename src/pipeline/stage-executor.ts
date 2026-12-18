@@ -253,8 +253,15 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = requireStage(params.agentStage);
-      const account = effectiveAccounts.get(stage);
-      const selection = { ...snapshot.stages[stage], ...account, model: effectiveModels.get(stage) ?? account?.model ?? snapshot.stages[stage].model };
+      // A transient other-row call uses the first frozen fallback entry for this call only.
+      // It never enters `effectiveAccounts`/`effectiveModels`, so a later call keeps the
+      // stage's own selection even when this one fails (AII-2525).
+      const otherRowAccount = params.otherRow ? options.accountFallbacks?.[stage]?.[0] : undefined;
+      const account = otherRowAccount ?? effectiveAccounts.get(stage);
+      const selection = {
+        ...snapshot.stages[stage], ...account,
+        model: otherRowAccount?.model ?? effectiveModels.get(stage) ?? account?.model ?? snapshot.stages[stage].model,
+      };
       const profile = account ? { ...snapshot.profiles[stage], ...account, id: account.accountProfileId, revision: account.profileRevision } : snapshot.profiles[stage];
       let implementationFullAccess: true | undefined;
       if (stage === "implementation") {
@@ -288,7 +295,12 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
       const settings = options.modelSettings && Object.hasOwn(options.modelSettings, selection.model)
         ? options.modelSettings[selection.model]
         : undefined;
-      if (selection.agent === "codex" && settings?.codexConfig) call.codexConfig = settings.codexConfig;
+      if (selection.agent === "codex") {
+        const codexConfig = settings?.codexConfig;
+        // A per-call effort replaces the saved effort and keeps the model's other settings.
+        if (params.effort) call.codexConfig = { ...codexConfig, model_reasoning_effort: params.effort };
+        else if (codexConfig) call.codexConfig = codexConfig;
+      }
       // An empty body asks for nothing, so it behaves like no body.
       const addBody = settings?.body && Object.keys(settings.body).length > 0 ? settings.body : undefined;
       const contextTokens = settings?.contextTokens;
@@ -371,6 +383,8 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
               const env = {
                 ...baseEnv,
                 ...settings?.env,
+                // A per-call effort replaces the saved effort after the model's own env.
+                ...(params.effort ? { CLAUDE_CODE_EFFORT_LEVEL: params.effort } : {}),
                 ...(contextTokens === undefined ? {} : { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextTokens) }),
                 // A review call never loads CLAUDE.md (managed, user or project memory): Claude Code
                 // otherwise adds this repository's ~49 KB file to every request, and the reviewer
@@ -408,7 +422,9 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
         const settingsProblem = addBody ? meter?.settingsProblem() : null;
         if ((result.failure || result.exitCode !== 0) && settingsProblem) result = { ...result, settingsProblem };
         const telemetry = result.telemetry;
-        switchOnFailure(stage, result.failure);
+        // An other-row call is deliberately transient: it must not move the stage's own
+        // account or model for a later call, so it never rotates or switches model.
+        if (!params.otherRow) switchOnFailure(stage, result.failure);
         const attribution = attribute(result.failure ? "error" : "success", telemetry);
         recordInvocationOf(attribution, telemetry, result.attempts, result.failure, options.callDetails, params, providerRows());
         recordGenerationsOf(invocationId, calls);
@@ -447,7 +463,7 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
               costUsd: meter ? meteredCostUsd(calls!) : null,
             } });
           }
-          if (reachedExecutor) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
+          if (reachedExecutor && !params.otherRow) switchOnFailure(stage, (err as { failure?: FailureRecord }).failure);
           const carried = (err as { telemetry?: RunTelemetry }).telemetry;
           const attribution = attribute("error", carried);
           Object.assign(err, { attribution });

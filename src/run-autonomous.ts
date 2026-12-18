@@ -291,6 +291,13 @@ export interface RunAutonomousResult {
   exitCode: number;
   /** Optional diagnostic attribution (AII-946/954): the last implementation invocation; absent on legacy runs. */
   attribution?: InvocationAttributionV1;
+  /**
+   * A planning pipeline may return a second function, of the same type as the pipeline itself, that the
+   * runner service keeps in memory and runs through its `check` handler (AII-2492). Its result is the
+   * check's own answer; the service never starts the pipeline again for it. Planning is the first
+   * pipeline to return one (AII-2478).
+   */
+  check?: import("./runner-service.js").RunnerPipeline;
 }
 
 function optionalEnv(n: string): string | null {

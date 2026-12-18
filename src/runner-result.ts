@@ -19,6 +19,7 @@ import type { CycleSummary } from "./pipeline/cycle-summary.js";
 import type { ReferenceRepoResult } from "./reference-repos.js";
 import type { ReviewFixResultMetadataV1 } from "./review-fix-contract.js";
 import { computeBackoffMs, DEFAULT_RETRY_POLICY, type RetryPolicy } from "./pipeline/retry-backoff.js";
+import type { PlanningStudyResult } from "./planning-study.js";
 
 /**
  * Mirrors runner-tokens.ts's PILOT_DELIVERY_GRACE_MS (orchestrator-only module — it imports
@@ -167,8 +168,19 @@ export async function postRunnerResult(params: {
   failure?: FailureRecord;
   /** True when a grouping-parent run produced no changes; skips prUrl requirement on the callback. */
   noWork?: boolean;
+  /**
+   * Explicit comment bodies. When present, the body uses them instead of reading `workspaceDir`. The plan
+   * check passes its in-memory snapshot after a failed check, when a planner file cannot be restored to disk
+   * (for example, a checker replaced it with a directory), so the original plan still reaches the ticket.
+   */
+  comments?: Array<{ body: string }>;
   /** Reference repository clone outcomes, present only when the run declared entries. */
   referenceRepoResults?: ReferenceRepoResult[];
+  /**
+   * The pre-plan study's record (AII-2524), present only when a study ran — including one whose plan then
+   * failed. Absent when no study started, so an older orchestrator sees no new key.
+   */
+  planningStudy?: PlanningStudyResult;
   /** Per-finding disposition from the fixing agent (fixed/follow-up/invalid), present only when non-empty. */
   reviewOnly?: boolean;
   rollupReview?: RollupReviewResult;
@@ -318,10 +330,14 @@ export async function postRunnerResult(params: {
 /** Builds the same sanitized terminal body for HTTP and serve-mode delivery. */
 export function buildRunnerResultBody(params: Parameters<typeof postRunnerResult>[0]): import("./runner-callback.js").RunnerResultBody {
   let comments: Array<{ body: string }> = [];
-  try {
-    comments = collectRunnerComments(params.workspaceDir);
-  } catch (err) {
-    console.warn("[runner-callback] comment collection failed:", err);
+  if (params.comments) {
+    comments = params.comments;
+  } else {
+    try {
+      comments = collectRunnerComments(params.workspaceDir);
+    } catch (err) {
+      console.warn("[runner-callback] comment collection failed:", err);
+    }
   }
   const body: Record<string, unknown> = { phase: params.phase, outcome: params.outcome, comments };
   if (params.prUrl) body.prUrl = params.prUrl;
@@ -332,6 +348,8 @@ export function buildRunnerResultBody(params: Parameters<typeof postRunnerResult
   if (params.referenceRepoResults && params.referenceRepoResults.length > 0) {
     body.referenceRepoResults = params.referenceRepoResults;
   }
+  // A study that started always sends its record, even when the plan then failed.
+  if (params.planningStudy !== undefined) body.planningStudy = params.planningStudy;
   if (params.reviewOnly) body.reviewOnly = true;
   if (params.rollupReview) body.rollupReview = params.rollupReview;
   if (params.internalFindings) body.internalFindings = params.internalFindings;

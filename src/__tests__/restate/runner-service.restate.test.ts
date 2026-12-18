@@ -35,6 +35,7 @@ import {
   RunnerFlight,
   sanitizeRunnerFailure,
   FLY_PRIVATE_IP_ENV,
+  PLAN_CHECK_UNAVAILABLE_MESSAGE,
   RUNNER_IDENTITY_KEY_ENV,
   RUNNER_ID_ENV,
   RUNNER_SERVICE_PORT,
@@ -385,6 +386,30 @@ const placeholder = restate.service({
   name: "runnerServicePlaceholder",
   handlers: { ping: async () => "pong" },
 });
+
+/** Stand-ins for the two workflows' `recordInvocation`, keyed like the real ones. */
+function recorders() {
+  const calls: Array<{ service: string; key: string; record: InvocationRecordV1 }> = [];
+  const steps: Array<{ service: string; key: string }> = [];
+  const make = (name: string) => restate.object({
+    name,
+    handlers: {
+      recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); },
+      step: async (ctx: restate.ObjectContext, _step: unknown) => { steps.push({ service: name, key: ctx.key }); },
+    },
+  });
+  return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun")] };
+}
+
+/** The `sys_invocation` row of one service's handler, waiting until the engine created it. */
+async function waitForHandlerInvocation(env: RestateEnvironment, service: string, handler: string): Promise<Record<string, unknown>> {
+  const rows = await eventually(
+    () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = '${service}' AND target_handler_name = '${handler}'`),
+    (found) => found.length === 1,
+    { label: `one ${service}.${handler} invocation` },
+  );
+  return rows[0];
+}
 
 let envs: Map<string, RestateEnvironment>;
 const endpoints: RunnerEndpoint[] = [];
@@ -886,6 +911,20 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(state.starts).toBe(0);
   });
 
+  it.each(CASES)("a whitespace-only workflow key is rejected before the pipeline starts ($kind, $label)", async ({ label, kind }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const state = fakeState();
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
+    endpoints.push(endpoint);
+    // The schema accepts " " (it only checks the length), so the handler's own check must
+    // run before `flightFor` creates and starts the flight (AII-2492 review).
+    await expect(callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "   " }))
+      .rejects.toThrow(/workflowKey is required/);
+    await settle(100);
+    expect(state.starts).toBe(0);
+  });
+
   it.each(VARIANTS)("a signed discover lists the runner service (%s)", async (label) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
@@ -1178,20 +1217,6 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
 });
 
 describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
-  /** Stand-ins for the two workflows' `recordInvocation`, keyed like the real ones. */
-  function recorders() {
-    const calls: Array<{ service: string; key: string; record: InvocationRecordV1 }> = [];
-    const steps: Array<{ service: string; key: string }> = [];
-    const make = (name: string) => restate.object({
-      name,
-      handlers: {
-        recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); },
-        step: async (ctx: restate.ObjectContext, _step: unknown) => { steps.push({ service: name, key: ctx.key }); },
-      },
-    });
-    return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun")] };
-  }
-
   it.each(CASES.filter(({ kind }) => kind === "planning"))("a planning run goes to runPlanning and its last result returns ($label)", async ({ label }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
@@ -1242,6 +1267,189 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     expect(sent.calls).toEqual([{ service: kind === "planning" ? "PlanningRun" : "ImplementationRun", key: "wf-key", record }]);
     expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: "ImplementationRun", key: "wf-key" }]);
   });
+});
+
+describe("Runner_<runId>.check: the planning run's second call (AII-2492)", () => {
+  const firstBody = { phase: "planning" as const, outcome: "success" as const, comments: [{ body: "first plan" }] };
+  const improvedBody = { phase: "planning" as const, outcome: "success" as const, comments: [{ body: "improved plan" }] };
+
+  it("a planning pipeline that returns a check marks the run answer and runs the function one time", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    let checkStarts = 0;
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async checkOptions => {
+            checkStarts++;
+            await checkOptions.resultSink!(improvedBody);
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }));
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), service, "run", { workflowKey: runId }))
+      .toEqual({ ...firstBody, planCheck: true });
+    expect(await callService(env.baseUrl(), service, "check", { workflowKey: runId })).toEqual(improvedBody);
+    expect(checkStarts).toBe(1);
+    // The function is taken once: a fresh invocation has nothing left to run.
+    await expect(callService(env.baseUrl(), service, "check", { workflowKey: runId }))
+      .rejects.toThrow(PLAN_CHECK_UNAVAILABLE_MESSAGE);
+    expect(checkStarts).toBe(1);
+  }, 60_000);
+
+  it("the kept check survives a Restate server restart and still runs its pipeline once", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    const hold = gate("check pipeline");
+    let checkStarts = 0;
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async checkOptions => {
+            checkStarts++;
+            await hold.wait();
+            await checkOptions.resultSink!(improvedBody);
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }));
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), service, "run", { workflowKey: runId }))
+      .toEqual({ ...firstBody, planCheck: true });
+    const pending = callService(env.baseUrl(), service, "check", { workflowKey: runId }).catch(() => undefined);
+    await eventually(() => checkStarts, starts => starts === 1, { label: "the check pipeline to start" });
+    const invocation = await waitForHandlerInvocation(env, service, "check");
+    await env.startedRestateServer.restart();
+    hold.release();
+    await pending;
+    const terminal = await waitForTerminal(env, String(invocation.id));
+    expect(terminal.completion_result).toBe("success");
+    const attached = await fetch(`${env.baseUrl()}/restate/invocation/${invocation.id}/attach`);
+    expect(attached.ok).toBe(true);
+    expect(await attached.json()).toEqual(improvedBody);
+    expect(checkStarts).toBe(1);
+  }, 60_000);
+
+  it.each(CASES)("a $kind pipeline without a check omits planCheck ($label)", async ({ label, kind }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const body = { phase: kind, outcome: "success" as const, comments: [{ body: "plan" }] };
+    const endpoint = await registerRunner(env, kindService(kind, {
+      runId,
+      pipeline: async options => {
+        await options.resultSink!(body);
+        return { exitCode: 0 };
+      },
+    }));
+    endpoints.push(endpoint);
+    const result = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+    expect(result).toEqual(body);
+    expect(result).not.toHaveProperty("planCheck");
+  });
+
+  it("an implementation service has no check handler", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const state = fakeState();
+    state.gate.release();
+    const endpoint = await registerRunner(env, createRunnerService({ runId, runAutonomous: fakePipeline(state) }));
+    endpoints.push(endpoint);
+    const rejection = await callService(env.baseUrl(), runnerServiceName(runId), "check", { workflowKey: runId })
+      .then(() => null, (error: Error) => error);
+    expect(rejection).toBeInstanceOf(Error);
+    expect(rejection!.message).toMatch(/404/);
+  });
+
+  it("a check pipeline's step, tool call and model call take the run's loop", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const sent = recorders();
+    const tools = createFakeOrchestratorTools();
+    const answer = { structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ lessons: ["check"] }) }], isError: false };
+    tools.setAnswer(answer);
+    const record = invocationRecord(runId, "snapshot", 1);
+    const step = { id: "check", type: "custom" as const, status: "passed" as const,
+      started_at: "2026-11-01T00:00:00Z", ended_at: "2026-11-01T00:01:00Z", parent_step_id: null,
+      logs_url: null, inputs: {}, outputs: {} };
+    let toolAnswer: unknown;
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async checkOptions => {
+            await checkOptions.reporter!.report(step);
+            toolAnswer = await checkOptions.callTool!("kg_hybrid_search", { query: "check" });
+            recordInvocation(record);
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }), tools.service, ...sent.services]);
+    endpoints.push(endpoint);
+    await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "check-workflow" });
+    await callService(env.baseUrl(), runnerServiceName(runId), "check", { workflowKey: "check-workflow" });
+    expect(toolAnswer).toEqual(answer);
+    expect(tools.callCount()).toBe(1);
+    await eventually(() => sent.calls.length, length => length === 1, { label: "the check's invocation record" });
+    expect(sent.calls).toEqual([{ service: "PlanningRun", key: "check-workflow", record }]);
+    expect(sent.steps).toEqual([{ service: "ImplementationRun", key: "check-workflow" }]);
+  });
+
+  it("cancelling the check invocation ends it as cancelled", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    const hold = gate("check pipeline");
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async () => {
+            await hold.wait();
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }));
+    endpoints.push(endpoint);
+    try {
+      await callService(env.baseUrl(), service, "run", { workflowKey: runId });
+      const pending = callService(env.baseUrl(), service, "check", { workflowKey: runId })
+        .then(() => null, (error: Error) => error);
+      const invocation = await waitForHandlerInvocation(env, service, "check");
+      await cancelInvocation(env.adminAPIBaseUrl(), String(invocation.id));
+      const rejection = await pending;
+      expect(rejection).toBeInstanceOf(Error);
+      expect(rejection!.message).toMatch(/409.*Cancelled/);
+      const terminal = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocation.id}'`),
+        rows => rows.length === 1 && rows[0].completion_result === "failure" && String(rows[0].completion_failure).includes("[409]"),
+        { label: "the check invocation to end with the cancel code" },
+      );
+      expect(terminal[0].completion_failure).toBe("[409] Cancelled");
+    } finally {
+      hold.release();
+    }
+  }, 60_000);
 });
 
 describe("runner-service listen host (AII-2272)", () => {
