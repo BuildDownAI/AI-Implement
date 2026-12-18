@@ -162,6 +162,14 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
       return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
     }
 
+    // The run is registered with `explicitCancellation`: Restate never throws at a pending await, so a
+    // cancel is seen only where this arm is raced. Called fresh for each race, because the SDK hands out
+    // a new promise after one resolves.
+    const cancelArm = (): restate.RestatePromise<never> =>
+      (ctx as unknown as restate.internal.ContextInternal).cancellation().map((): never => {
+        throw new restate.TerminalError("Cancelled", { errorCode: 409 });
+      });
+
     const plan = await worker.prepare(attempt); // pure, deterministic adapter obligation
     if (plan.attemptId !== attemptId || plan.scope.installationId !== attempt.scope.installationId
       || plan.scope.repository !== attempt.scope.repository || plan.scope.prNumber !== attempt.scope.prNumber
@@ -209,9 +217,10 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
       let revoked = false;
       let warned = false;
       let lookupIndex = 0;
+      let restateCancelled = false;
       for (;;) {
         const checkedAt = await ctx.date.now();
-        if (await ctx.promise<boolean>("cancel").peek() || checkedAt >= unresolvedUntil) {
+        if (restateCancelled || await ctx.promise<boolean>("cancel").peek() || checkedAt >= unresolvedUntil) {
           await ctx.run("revoke-terminal-unresolved-launch", () => store.revokeAuthority(attemptId, checkedAt));
           await ctx.run("record-unresolved-launch", () => finalizer.recordOutcome({
             attemptId, scope: attempt.scope, terminal: { status: "launch_unresolved" },
@@ -236,12 +245,21 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           await ctx.run("revoke-unresolved-launch", () => store.revokeAuthority(attemptId, now));
           revoked = true;
         }
-        await restate.RestatePromise.race([
-          ctx.promise<boolean>("cancel").get(),
-          ctx.sleep(reviewFixAttemptWaitDelay(
-            now, attempt.deadlineAt, unresolvedUntil, RECONCILE_INTERVAL_MS, postDeadlineReconcileIntervalMs,
-          )),
-        ]);
+        try {
+          await restate.RestatePromise.race([
+            ctx.promise<boolean>("cancel").get(),
+            ctx.sleep(reviewFixAttemptWaitDelay(
+              now, attempt.deadlineAt, unresolvedUntil, RECONCILE_INTERVAL_MS, postDeadlineReconcileIntervalMs,
+            )),
+            cancelArm(),
+          ]);
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err)) throw err;
+          if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+          // A Restate cancel takes the same path as the `cancel` handler: the loop's next check records
+          // `launch_unresolved` and keeps the reservation, because no execution identity was found.
+          restateCancelled = true;
+        }
       }
     }
 
@@ -257,26 +275,36 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
 
     let wake: Wake;
     let readIndex = 0;
-    const event = await awaitOwnedRun(ctx, {
-      signals: ["wake"],
-      resultSignal: "wake",
-      totalDeadlineAt: attempt.deadlineAt,
-      tickMs: deps.runStatusTickMs ?? RUN_STATUS_TICK_MS,
-      readStatus: () => readOwnedRunStatus(ctx, `read-run-status-${readIndex++}`, async () => {
-        const inspection = await worker.inspectTerminal(execution);
-        return inspection.reached ? "ended" : "unknown";
-      }),
-    });
-    if (event.kind === "signal" && event.name === "wake") {
-      wake = event.value as Wake;
-    } else if (event.kind === "status" && event.status === "ended") {
-      // The run ended: a result that already arrived wins; otherwise take the stop-and-confirm path.
-      const peeked = await ctx.promise<Wake>("wake").peek();
-      wake = peeked ?? { kind: "cancel" };
-    } else if (event.kind === "total_timeout") {
-      wake = { kind: "cancel" }; // deadline follows the same stop-and-confirm path
-    } else {
-      throw new restate.TerminalError(`review-fix wait returned unexpected event: ${event.kind}`);
+    try {
+      const event = await awaitOwnedRun(ctx, {
+        signals: ["wake"],
+        resultSignal: "wake",
+        totalDeadlineAt: attempt.deadlineAt,
+        tickMs: deps.runStatusTickMs ?? RUN_STATUS_TICK_MS,
+        readStatus: () => readOwnedRunStatus(ctx, `read-run-status-${readIndex++}`, async () => {
+          const inspection = await worker.inspectTerminal(execution);
+          return inspection.reached ? "ended" : "unknown";
+        }),
+        cancelArm,
+      });
+      if (event.kind === "signal" && event.name === "wake") {
+        wake = event.value as Wake;
+      } else if (event.kind === "status" && event.status === "ended") {
+        // The run ended: a result that already arrived wins; otherwise take the stop-and-confirm path.
+        const peeked = await ctx.promise<Wake>("wake").peek();
+        wake = peeked ?? { kind: "cancel" };
+      } else if (event.kind === "total_timeout") {
+        wake = { kind: "cancel" }; // deadline follows the same stop-and-confirm path
+      } else {
+        throw new restate.TerminalError(`review-fix wait returned unexpected event: ${event.kind}`);
+      }
+    } catch (err) {
+      if (restate.internal.isSuspendedError(err)) throw err;
+      if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+      // A Restate cancel takes the same path as the `cancel` handler: revoke, stop the runner, confirm,
+      // record and release as `cancelled`. `run` never resolves the `cancel` and `wake` promises itself,
+      // because the handler may resolve them at the same moment and the second resolution fails.
+      wake = { kind: "cancel" };
     }
 
     let validResult: ReviewFixResultMetadataV1 | null = null;
@@ -316,7 +344,22 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         await alert(ctx, attemptId, "backend termination unconfirmed; occupancy retained", "alert-unconfirmed-stop");
         warnedStop = true;
       }
-      await ctx.sleep(INSPECTION_INTERVAL_MS);
+      try {
+        // Once cancelled there is nothing more to see, so the pause never depends on how the SDK
+        // repeats a cancel; only an uncancelled wait races the arm.
+        await (cancelled
+          ? ctx.sleep(INSPECTION_INTERVAL_MS)
+          : restate.RestatePromise.race([ctx.sleep(INSPECTION_INTERVAL_MS), cancelArm()]));
+      } catch (err) {
+        if (restate.internal.isSuspendedError(err)) throw err;
+        if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+        // A Restate cancel after a valid result still stops the runner and withholds approval. The
+        // handler's revoke step is not journaled on this path, so revoke here once. After the loop's
+        // last wait, a Restate cancel has no effect; the `cancel` handler remains the way to stop then.
+        const revokedAt = await ctx.date.now();
+        await ctx.run("revoke-restate-cancel", () => store.revokeAuthority(attemptId, revokedAt));
+        cancelled = true;
+      }
     }
 
     let approval: Extract<ReviewFixAttemptCompletion, { status: "finalized" }>["approval"] = "not_applicable";
@@ -434,6 +477,9 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
     handlers: {
       run: restate.handlers.workflow.workflow({
         journalRetention: retentionMs,
+        // A cancel is seen only through `cancelArm`, so it never interrupts a step. The workflow then
+        // stops and confirms the runner itself instead of leaving the reservation held.
+        explicitCancellation: true,
       }, run),
       result: restate.handlers.workflow.shared({
         journalRetention: retentionMs,
