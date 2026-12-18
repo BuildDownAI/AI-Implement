@@ -11,7 +11,9 @@ import { redactionSecrets } from "./redaction.js";
 /**
  * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body byte
  * for byte to the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the
- * caller sent none. When a model map is configured, a POST to a messages, chat-completions or
+ * caller sent none. Two options change a body: with `dropToolResultErrors`, a POST to a messages
+ * endpoint is buffered and loses the `is_error` key of its tool-result blocks; the body is
+ * re-serialized only when a key was removed. When a model map is configured, a POST to a messages, chat-completions or
  * responses endpoint whose JSON object body names a listed model gets each missing top-level key of
  * that entry spliced in before the body's final brace, every other byte unchanged. It reads cost and
  * the generation id from a transient copy of the reply, using rules that do not depend on the API
@@ -45,6 +47,14 @@ export interface StartOpenRouterMeterOptions {
    * header, so OpenRouter names the provider that served each attempt. No other byte changes.
    */
   routerMetadata?: boolean;
+  /**
+   * Remove the own key `is_error`, with any value, from each `tool_result` block that sits directly
+   * in the `content` array of an entry of `messages`, in a POST whose path ends in `/messages`.
+   * Some providers behind OpenRouter refuse the field. The body is re-serialized only when a key was
+   * removed. Without saved body settings a request that cannot be read (encoded, over the buffer
+   * cap, not a JSON object) is forwarded as it arrived, never refused.
+   */
+  dropToolResultErrors?: boolean;
 }
 
 export interface OpenRouterMeter {
@@ -266,6 +276,27 @@ function modelKind(pathname: string): ModelKind | null {
   if (pathname.endsWith("/chat/completions")) return "chat";
   if (pathname.endsWith("/responses")) return "responses";
   return null;
+}
+
+/**
+ * Deletes the own key `is_error` from each `tool_result` block directly in a `content` array of an
+ * entry of `messages`. Nothing deeper is touched. Returns whether a key was deleted.
+ */
+function deleteToolResultErrors(body: JsonRecord): boolean {
+  if (!Array.isArray(body.messages)) return false;
+  let deleted = false;
+  for (const message of body.messages) {
+    const content = asRecord(message)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      const record = asRecord(block);
+      if (record !== null && record.type === "tool_result" && hasOwn(record, "is_error")) {
+        delete record.is_error;
+        deleted = true;
+      }
+    }
+  }
+  return deleted;
 }
 
 /** The four whitespace bytes JSON permits between tokens. */
@@ -1002,9 +1033,11 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   }
   // Validate once before Node constructs upstream headers: a rejected value is simply not forwarded.
   const sessionId = options.sessionId !== undefined && validSessionId(options.sessionId) ? options.sessionId : null;
-  // A missing map, or one whose only names are inherited, rewrites and buffers nothing.
+  // A missing map, or one whose only names are inherited, adds no saved settings. A request is then
+  // buffered only for `dropToolResultErrors`.
   const addBody = options.addBody !== undefined && Object.keys(options.addBody).length > 0 ? options.addBody : null;
   const routerMetadata = options.routerMetadata === true;
+  const dropToolResultErrors = options.dropToolResultErrors === true;
   const transport = upstream.protocol === "https:" ? https : http;
   // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
   // This is separate from the model child's loopback NO_PROXY exemption.
@@ -1184,9 +1217,19 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       };
 
       const method = req.method ?? "GET";
-      // addBody applies only to a POST whose pathname, without its query, is a model path.
-      // Everything else streams through untouched, exactly as it arrived.
-      if (addBody === null || method !== "POST" || !isModelPath(requestPathname(req.url))) {
+      // addBody applies only to a POST whose pathname, without its query, is a model path; the
+      // tool-result removal applies only to one that ends in /messages. Everything else streams
+      // through untouched, exactly as it arrived. Without saved settings a body that cannot be read
+      // (encoded) also streams, because it is never refused.
+      const pathname = requestPathname(req.url);
+      const buffersBody =
+        method === "POST" &&
+        (addBody !== null
+          ? isModelPath(pathname)
+          : dropToolResultErrors &&
+            pathname.endsWith("/messages") &&
+            !Object.prototype.hasOwnProperty.call(req.headers, "content-encoding"));
+      if (!buffersBody) {
         const proxyReq = startUpstream(headers);
         const clientGone = (): void => {
           if (!call.answered) call.clientClosed = true;
@@ -1252,10 +1295,30 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         return;
       }
 
+      // Sends the buffered bytes, then the rest of the body, with the headers as they arrived.
+      const startPassing = (chunk: Buffer): void => {
+        buffering = false;
+        const upstreamRequest = startUpstream(headers);
+        proxyReq = upstreamRequest;
+        for (const held of chunks) upstreamRequest.write(held);
+        upstreamRequest.write(chunk);
+        chunks.length = 0;
+        buffered = 0;
+        req.on("error", () => upstreamRequest.destroy());
+        req.on("aborted", () => upstreamRequest.destroy());
+        req.pipe(upstreamRequest);
+      };
+
       req.on("data", (chunk: Buffer) => {
         if (!buffering) return;
         try {
           if (buffered + chunk.length > MAX_JSON_COPY_BYTES) {
+            if (addBody === null) {
+              req.pause();
+              req.removeAllListeners("data");
+              startPassing(chunk);
+              return;
+            }
             refuse("too_large");
             return;
           }
@@ -1279,20 +1342,32 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
             parsed = null;
           }
           const record = asRecord(parsed);
-          if (!record) {
+          if (!record && addBody !== null) {
             refuse("not_json_object");
             return;
           }
+          // The removal never decides the outcome: a failure sends the original bytes.
+          let source = original;
+          if (record && dropToolResultErrors && pathname.endsWith("/messages")) {
+            try {
+              if (deleteToolResultErrors(record)) source = Buffer.from(JSON.stringify(record), "utf8");
+            } catch {
+              source = original;
+            }
+          }
           // An own key only: a name inherited from the map's prototype is not a listed model.
-          const model = record.model;
-          const entry = typeof model === "string" && hasOwn(addBody, model) ? asRecord(addBody[model]) : null;
+          const model = record?.model;
+          const entry =
+            record && addBody !== null && typeof model === "string" && hasOwn(addBody, model)
+              ? asRecord(addBody[model])
+              : null;
           hasSavedBody = entry !== null;
-          const rewritten = entry !== null ? spliceAddedKeys(original, record, entry) : null;
+          const rewritten = record && entry !== null ? spliceAddedKeys(source, record, entry) : null;
           // Every buffered forward carries the exact length of the bytes it sends, changed or not,
           // because the meter dropped any transfer-encoding.
           const outgoing: OutgoingHttpHeaders = {
             ...headers,
-            "content-length": String((rewritten ?? original).length),
+            "content-length": String((rewritten ?? source).length),
           };
           buffering = false;
           const upstreamRequest = startUpstream(outgoing);
@@ -1305,7 +1380,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
             if (!call.answered) call.clientClosed = true;
             upstreamRequest.destroy();
           });
-          upstreamRequest.end(rewritten ?? original);
+          upstreamRequest.end(rewritten ?? source);
         } catch {
           failBuffered();
         }
