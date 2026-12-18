@@ -345,18 +345,20 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         warnedStop = true;
       }
       try {
-        await restate.RestatePromise.race([ctx.sleep(INSPECTION_INTERVAL_MS), cancelArm()]);
+        // Once cancelled there is nothing more to see, so the pause never depends on how the SDK
+        // repeats a cancel; only an uncancelled wait races the arm.
+        await (cancelled
+          ? ctx.sleep(INSPECTION_INTERVAL_MS)
+          : restate.RestatePromise.race([ctx.sleep(INSPECTION_INTERVAL_MS), cancelArm()]));
       } catch (err) {
         if (restate.internal.isSuspendedError(err)) throw err;
         if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
         // A Restate cancel after a valid result still stops the runner and withholds approval. The
         // handler's revoke step is not journaled on this path, so revoke here once. After the loop's
         // last wait, a Restate cancel has no effect; the `cancel` handler remains the way to stop then.
-        if (!cancelled) {
-          const revokedAt = await ctx.date.now();
-          await ctx.run("revoke-restate-cancel", () => store.revokeAuthority(attemptId, revokedAt));
-          cancelled = true;
-        }
+        const revokedAt = await ctx.date.now();
+        await ctx.run("revoke-restate-cancel", () => store.revokeAuthority(attemptId, revokedAt));
+        cancelled = true;
       }
     }
 
