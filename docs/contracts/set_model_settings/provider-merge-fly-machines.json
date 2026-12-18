@@ -1,0 +1,76 @@
+{
+  "request": {
+    "args": {
+      "backend": "fly-machines",
+      "model": "test/merge-model",
+      "entry": {
+        "contextTokens": 1000000,
+        "env": {
+          "CLAUDE_CODE_EFFORT_LEVEL": "low"
+        },
+        "body": {
+          "provider": {
+            "only": [
+              "cohere/fp8"
+            ],
+            "allow_fallbacks": true
+          }
+        }
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"test/merge-model\": {\n    \"contextTokens\": 1000000,\n    \"env\": {\n      \"CLAUDE_CODE_EFFORT_LEVEL\": \"low\"\n    },\n    \"body\": {\n      \"provider\": {\n        \"only\": [\n          \"cohere/fp8\"\n        ],\n        \"allow_fallbacks\": true\n      }\n    }\n  },\n  \"test/current-model\": {\n    \"contextTokens\": 1000000,\n    \"body\": {\n      \"provider\": {\n        \"only\": [\n          \"cohere/fp8\"\n        ],\n        \"allow_fallbacks\": true\n      }\n    }\n  }\n}"
+      },
+      {
+        "type": "text",
+        "text": "{\n  \"results\": {\n    \"contextTokens\": {\n      \"status\": \"applied\"\n    },\n    \"env\": {\n      \"status\": \"applied\"\n    },\n    \"body\": {\n      \"status\": \"applied\"\n    }\n  }\n}"
+      }
+    ],
+    "structuredContent": {
+      "backend": "fly-machines",
+      "settings": {
+        "test/merge-model": {
+          "contextTokens": 1000000,
+          "env": {
+            "CLAUDE_CODE_EFFORT_LEVEL": "low"
+          },
+          "body": {
+            "provider": {
+              "only": [
+                "cohere/fp8"
+              ],
+              "allow_fallbacks": true
+            }
+          }
+        },
+        "test/current-model": {
+          "contextTokens": 1000000,
+          "body": {
+            "provider": {
+              "only": [
+                "cohere/fp8"
+              ],
+              "allow_fallbacks": true
+            }
+          }
+        }
+      },
+      "results": {
+        "contextTokens": {
+          "status": "applied"
+        },
+        "env": {
+          "status": "applied"
+        },
+        "body": {
+          "status": "applied"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "STAGEREAD"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"teamKey\":\"STAGEREAD\",\"agentMode\":\"legacy\",\"revision\":1,\"stages\":{\"implementation\":{\"model\":\"claude-sonnet-4-6\",\"abTest\":true}},\"accounts\":[{\"profileId\":\"stage-primary\",\"agent\":\"claude\",\"provider\":\"anthropic\",\"authMode\":\"anthropic-api-key\",\"status\":\"active\"},{\"profileId\":\"stage-read\",\"agent\":\"claude\",\"provider\":\"anthropic\",\"authMode\":\"anthropic-api-key\",\"status\":\"active\"}]}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "STAGEREAD",
+      "agentMode": "legacy",
+      "revision": 1,
+      "stages": {
+        "implementation": {
+          "model": "claude-sonnet-4-6",
+          "abTest": true
+        }
+      },
+      "accounts": [
+        {
+          "profileId": "stage-primary",
+          "agent": "claude",
+          "provider": "anthropic",
+          "authMode": "anthropic-api-key",
+          "status": "active"
+        },
+        {
+          "profileId": "stage-read",
+          "agent": "claude",
+          "provider": "anthropic",
+          "authMode": "anthropic-api-key",
+          "status": "active"
+        }
+      ]
+    }
+  }
+}

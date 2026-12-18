@@ -15,7 +15,11 @@ export interface Exchange {
   request: { method: string; path: string; body: { args: Record<string, unknown> } };
   response: {
     status: number;
-    body: { content: Array<{ type: string; text: string }>; isError?: boolean };
+    body: {
+      content: Array<{ type: string; text: string }>;
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+    };
   };
 }
 
@@ -149,6 +153,12 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   list_job_accounting: "src/__tests__/job-accounting-contract.test.ts",
   start_deploy: "src/__tests__/deploy-tools-contract.test.ts",
   get_deploy_posture: "src/__tests__/deploy-tools-contract.test.ts",
+  get_project_stage_settings: "src/__tests__/model-setup-contract.test.ts",
+  set_project_stage: "src/__tests__/model-setup-contract.test.ts",
+  get_ab_test_share: "src/__tests__/model-setup-contract.test.ts",
+  set_ab_test_share: "src/__tests__/model-setup-contract.test.ts",
+  get_model_settings: "src/__tests__/model-setup-contract.test.ts",
+  set_model_settings: "src/__tests__/model-setup-contract.test.ts",
 };
 
 export function checkExchange(tool: string, scenario: string, recorded: Exchange): void {

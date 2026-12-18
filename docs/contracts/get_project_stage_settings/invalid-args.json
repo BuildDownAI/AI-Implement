@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "STAGEREAD",
+      "extra": true
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "400 {\"code\":400,\"message\":\"Failed to deserialize input: [\\n  {\\n    \\\"code\\\": \\\"unrecognized_keys\\\",\\n    \\\"keys\\\": [\\n      \\\"extra\\\"\\n    ],\\n    \\\"path\\\": [\\n      \\\"args\\\"\\n    ],\\n    \\\"message\\\": \\\"Unrecognized key: \\\\\\\"extra\\\\\\\"\\\"\\n  }\\n]\",\"source\":\"invocation\"}"
+      }
+    ],
+    "isError": true
+  }
+}

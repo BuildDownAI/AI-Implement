@@ -1,0 +1,25 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "STAGEWRITE",
+      "stage": "implementation",
+      "model": ""
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"status\":400,\"body\":{\"error\":\"stages.implementation.model is malformed\"}}"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "stages.implementation.model is malformed"
+      }
+    }
+  }
+}

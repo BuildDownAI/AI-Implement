@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "teamKey": {
+      "type": "string"
+    },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "planning",
+        "implementation",
+        "review"
+      ]
+    },
+    "agent": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "provider": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fallbackModel": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fallbackAccountProfileId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "accountProfileId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "invocationTimeoutMs": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "abTest": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "teamKey",
+    "stage"
+  ],
+  "additionalProperties": false
+}

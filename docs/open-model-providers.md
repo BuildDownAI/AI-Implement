@@ -60,7 +60,7 @@ The limit is the `provider` object in a model's `body`, in the [model settings](
 
 Four things leave a request without a limit:
 
-1. **A new orchestrator.** The built-in entries (`DEFAULT_MODEL_SETTINGS` in `src/model-settings.ts`) hold only `contextTokens`. Save the lists before its first run with an open model.
+1. **A new orchestrator.** The built-in entries (`DEFAULT_MODEL_SETTINGS` in `src/model-settings.ts`) hold only `contextTokens`. Save the lists before its first run with an open model. On an orchestrator that the BuildDown control plane runs, once the control plane's provider lists ship ([CON-282](https://linear.app/eudoxus/issue/CON-282/read-and-change-an-orchestrators-model-setup-and-send-the-open-model)), change the lists on the control plane's Platform settings page. Its Apply replaces `body.provider` of each listed model, so a list saved here by hand is replaced.
 2. **Another backend.** Each backend has its own map. Save the entry on `fly-machines`, `github-actions` and `local-docker`. The runner mode can move a project from one to another.
 3. **Another model id.** The key is the exact id. `z-ai/glm-5.3:floor` does not use the entry of `z-ai/glm-5.3`, and the runner gives no warning.
 4. **A local run, the dev harness, or a runner that an older orchestrator started.** They carry no settings map, so the runner uses the built-in entries.
@@ -74,7 +74,7 @@ A failed read is safe: when the orchestrator cannot read the map, it does not la
 3. Keep providers that OpenRouter shows as [zero retention, no training](https://openrouter.ai/docs/guides/privacy/provider-logging).
 4. Compare the price of a typical run. For builds, compare the cached input price first, because most build input is cached.
 5. Prefer `fp8` to `fp4`. Choose two providers or more, so that one that is down does not stop a run.
-6. Save the entry on each backend. Follow [Saving the map safely](stage-agent-configuration.md#saving-the-map-safely).
+6. Save the entry on each backend. Follow [Saving the map safely](stage-agent-configuration.md#saving-the-map-safely). On an orchestrator that the BuildDown control plane runs, once the control plane's provider lists ship ([CON-282](https://linear.app/eudoxus/issue/CON-282/read-and-change-an-orchestrators-model-setup-and-send-the-open-model)), change the lists on the control plane's Platform settings page. Its Apply replaces `body.provider` of each listed model, so a list saved here by hand is replaced. An orchestrator that no control plane runs keeps this hand step, because forks use this page.
 7. Read each map back and compare.
 8. After the first run, open OpenRouter's Activity page, group by provider, and confirm that only listed providers appear.
 

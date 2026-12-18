@@ -1,0 +1,24 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "UNKNOWN-AB",
+      "every": 3
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "mapping-not-found"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 404,
+        "error": "mapping-not-found"
+      }
+    }
+  }
+}

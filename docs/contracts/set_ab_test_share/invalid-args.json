@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ABWRITE",
+      "every": 1
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "400 {\"code\":400,\"message\":\"Failed to deserialize input: [\\n  {\\n    \\\"origin\\\": \\\"number\\\",\\n    \\\"code\\\": \\\"too_small\\\",\\n    \\\"minimum\\\": 2,\\n    \\\"inclusive\\\": true,\\n    \\\"path\\\": [\\n      \\\"args\\\",\\n      \\\"every\\\"\\n    ],\\n    \\\"message\\\": \\\"Too small: expected number to be >=2\\\"\\n  }\\n]\",\"source\":\"invocation\"}"
+      }
+    ],
+    "isError": true
+  }
+}
