@@ -2434,6 +2434,37 @@ describe("fleet A/B comparison", () => {
       approvedJobs: 0, oneShotPct: null, avgPasses: null, avgDurationMs: null, costUsd: null, tokensIn: null });
     expect(project!.first).toMatchObject({ issues: 0, jobs: 0, provider: null, model: null });
   });
+
+  it("keeps an issue whose other-row call is plan-check and charges it under that kind", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "plan-check", phase: "planning", issueId: "issue" });
+    storeSnapshot("plan-check", "planner", false, { row: "second", issueId: "issue", stage: "planning" });
+    dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('check', 'plan-check', 'planning', 'other', 1, 'claude', 'anthropic', 'other-model', 'anthropic-api-key', 'succeeded', 1, ?)`)
+      .run(JSON.stringify({ kind: "plan-check", tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" }));
+    const group = rc.getFleetReport().abTest[0]!.second;
+    // The deliberate other-row check is not movement, so the issue stays in the group.
+    expect(group).toMatchObject({ issues: 1, movedIssues: 0, stageJobs: 1, costUsd: 5, tokensIn: 10, tokensOut: 2 });
+    expect(group.byKind).toMatchObject([{
+      kind: "plan-check", jobs: 1, calls: 1, costUsd: 5, tokensIn: 10, tokensOut: 2,
+    }]);
+  });
+
+  it.each([
+    ["implement", JSON.stringify({ kind: "implement", tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" })],
+    ["a missing kind", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" })],
+    ["a malformed kind", JSON.stringify({ kind: 7, tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" })],
+  ])("still moves an issue with %s call on another model", (_name, usage) => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "moved", phase: "planning", issueId: "issue" });
+    storeSnapshot("moved", "planner", false, { row: "second", issueId: "issue", stage: "planning" });
+    dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('call', 'moved', 'planning', 'other', 1, 'claude', 'anthropic', 'other-model', 'anthropic-api-key', 'succeeded', 1, ?)`)
+      .run(usage);
+    const group = rc.getFleetReport().abTest[0]!.second;
+    expect(group).toMatchObject({ issues: 1, movedIssues: 1, stageJobs: 0, costUsd: null, tokensIn: null, tokensOut: null });
+    expect(group.byKind).toEqual([]);
+  });
 });
 
 describe("fleet A/B bySize", () => {

@@ -272,7 +272,7 @@ After adoption, gap-fill runs read the snapshot, not config.yml at the PR head. 
 
 ### Stage fallback accounts
 
-On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, preserving workspace changes and reporting the account that actually ran. Planning does not switch accounts, even when planning is the stage under test: its optional row 2 picks a different account for the run, but a run never rotates to another account. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
+On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, preserving workspace changes and reporting the account that actually ran. Planning does not switch accounts, even when planning is the stage under test: its optional row 2 picks a different account for the run, but a run never rotates to another account. Its frozen `accountFallbacks.planning` list instead holds at most the other A/B row (row 1 carries row 2, row 2 carries row 1) for a deliberate `plan-check` call; the list is absent without a planning A/B record or on GitHub Actions. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
 
 On a project's Agents tab, **Fallback account profile** on the implementation, planning or review stage
 names a second account paired with **Fallback model**. It becomes entry 2 of that
@@ -292,7 +292,7 @@ PATCH the profile, then store the key for its new destination. See [Stored key s
 
 Each A/B group includes cached input counts (`cacheReadTokens` and
 `cacheCreationTokens`) and `byKind`, sorted by kind with `null` last.
-Kinds are `plan`, `plan-study`, `implement`, `post-push-fix`, `in-loop-review`,
+Kinds are `plan`, `plan-study`, `plan-check`, `implement`, `post-push-fix`, `in-loop-review`,
 `post-mortem`, `post-push:<reviewer id>` and `roll-up:<reviewer id>`.
 A null kind means no valid string kind was stored. Each entry reports distinct
 dispatch `jobs`, `calls`, `failedCalls`, `timedOutCalls`, input/cache/output

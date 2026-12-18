@@ -2371,3 +2371,177 @@ describe("per-call codexConfig", () => {
     expect(codex.invoke.mock.calls[0][0]).not.toHaveProperty("codexConfig");
   });
 });
+
+describe("other-row call and per-call effort (AII-2525)", () => {
+  const OTHER = {
+    accountProfileId: "p-other", profileRevision: 3, agent: "claude" as const,
+    provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other",
+  };
+  const B = {
+    accountProfileId: "B", profileRevision: 2, agent: "claude" as const,
+    provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-next",
+  };
+  const overload = (stage: string) => ({
+    category: "transient" as const, code: "PROVIDER_OVERLOADED", stage, attempt: 1, retryable: false,
+    message: "overloaded", evidence: { truncated: false },
+  });
+
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it("runs the call with entry 0's agent, provider, model and profile and records plan-check", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), callDetails: true,
+      accountFallbacks: { planning: [OTHER] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-other", invocationTimeoutMs: 1000 });
+    expect(codex.invoke).not.toHaveBeenCalled();
+    expect(result.attribution).toMatchObject({
+      stage: "planning", agent: "claude", provider: "anthropic", model: "claude-other", profileId: "p-other",
+    });
+    expect(collectedInvocations()[0]!.details?.kind).toBe("plan-check");
+    // After a successful other-row call, the next ordinary call uses the stage selection.
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+  });
+
+  it("uses the stage's own selection when no entry exists", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+    expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it.each(["settled", "thrown"] as const)("keeps the stage model after a %s overloaded other-row call", async (kind) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const claude = fakeExec();
+    if (kind === "settled") claude.invoke.mockResolvedValueOnce({ ...ok, failure: overload("planning") });
+    else claude.invoke.mockRejectedValueOnce(Object.assign(new Error("overloaded"), { failure: overload("planning") }));
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, fallbackModels: { planning: "gpt-fallback" },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const params = { ...base, agentStage: "planning" as const, otherRow: true as const };
+    if (kind === "settled") {
+      const result = await ex.invoke(params);
+      expect(result.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+      expect(result.failure?.modelFallback).toBeUndefined();
+    } else {
+      const err = await ex.invoke(params).catch((e) => e);
+      expect(err.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+      expect(err.failure?.modelFallback).toBeUndefined();
+    }
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("keeps the stage account after a usage-limited other-row call", async () => {
+    const failure = { ...overload("implementation"), code: "ACCOUNT_USAGE_LIMIT", category: "auth" as const };
+    const claude = fakeExec();
+    claude.invoke.mockResolvedValueOnce({ ...ok, failure });
+    const auth = fakeAuth();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth,
+      accountFallbacks: { implementation: [B] }, createClaude: () => claude as never,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "implementation", otherRow: true });
+    expect(result.attribution).toMatchObject({ profileId: "B", model: "claude-next" });
+    expect(result.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(next.attribution).toMatchObject({ profileId: "p-impl", model: "claude-impl" });
+    expect(auth.invoke.mock.calls.map(call => call[0])).toEqual(["B", "p-impl"]);
+  });
+
+  it("replaces a saved Claude effort for one call and keeps the other saved settings", async () => {
+    const settings: ModelSettings = {
+      "claude-impl": { contextTokens: 123456, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },
+    };
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createClaude: () => claude as never, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "implementation", effort: "high" });
+    expect(claude.invoke.mock.calls[0][1]).toMatchObject({
+      env: { CLAUDE_CODE_EFFORT_LEVEL: "high", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "123456" },
+    });
+    expect(settings["claude-impl"]!.env!.CLAUDE_CODE_EFFORT_LEVEL).toBe("low");
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(claude.invoke.mock.calls[1][1]).toMatchObject({
+      env: { CLAUDE_CODE_EFFORT_LEVEL: "low", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "123456" },
+    });
+  });
+
+  it("replaces a saved Codex effort for one call and keeps the other saved settings", async () => {
+    const settings: ModelSettings = {
+      "gpt-plan": { codexConfig: { model_reasoning_effort: "low", model_reasoning_summary: "detailed" } },
+    };
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createCodex: () => codex, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "planning", effort: "high" });
+    expect(codex.invoke.mock.calls[0][0].codexConfig).toEqual({
+      model_reasoning_effort: "high", model_reasoning_summary: "detailed",
+    });
+    expect(settings["gpt-plan"]!.codexConfig).toEqual({ model_reasoning_effort: "low", model_reasoning_summary: "detailed" });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    expect(codex.invoke.mock.calls[1][0].codexConfig).toEqual({
+      model_reasoning_effort: "low", model_reasoning_summary: "detailed",
+    });
+  });
+
+  it("applies the effort to the other row's own Claude model settings", async () => {
+    const settings: ModelSettings = {
+      "claude-other": { contextTokens: 654321, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },
+    };
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "planning", otherRow: true, effort: "high" });
+    expect(claude.invoke.mock.calls[0][1]).toMatchObject({
+      env: { CLAUDE_CODE_EFFORT_LEVEL: "high", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "654321" },
+    });
+    expect(settings["claude-other"]!.env!.CLAUDE_CODE_EFFORT_LEVEL).toBe("low");
+  });
+
+  it("applies the effort to the other row's own Codex model settings", async () => {
+    const otherCodex = {
+      accountProfileId: "p-other-codex", profileRevision: 4, agent: "codex" as const,
+      provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-other",
+    };
+    const settings: ModelSettings = {
+      "gpt-other": { codexConfig: { model_reasoning_effort: "low", model_reasoning_summary: "concise" } },
+    };
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [otherCodex] }, createCodex: () => codex, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "planning", otherRow: true, effort: "high" });
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({
+      model: "gpt-other",
+      codexConfig: { model_reasoning_effort: "high", model_reasoning_summary: "concise" },
+    });
+    expect(settings["gpt-other"]!.codexConfig).toEqual({ model_reasoning_effort: "low", model_reasoning_summary: "concise" });
+  });
+});
