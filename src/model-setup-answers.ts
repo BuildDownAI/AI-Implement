@@ -63,3 +63,10 @@ export const ModelSetupRefusalSchema = z.object({
     code: z.string().optional(),
   }),
 });
+
+export type GetModelSettingsAnswer = z.infer<typeof GetModelSettingsAnswerSchema>;
+export type SetModelSettingsAnswer = z.infer<typeof SetModelSettingsAnswerSchema>;
+export type AbTestShareAnswer = z.infer<typeof AbTestShareAnswerSchema>;
+export type GetProjectStageSettingsAnswer = z.infer<typeof GetProjectStageSettingsAnswerSchema>;
+export type SetProjectStageAnswer = z.infer<typeof SetProjectStageAnswerSchema>;
+export type ModelSetupRefusal = z.infer<typeof ModelSetupRefusalSchema>;

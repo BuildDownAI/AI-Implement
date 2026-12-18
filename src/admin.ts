@@ -5,6 +5,7 @@ import { readKeyBinding } from "./key-bindings.js";
 import type { KeyBindOutcome } from "./restate/key-binding.js";
 import { MODEL_AUTH_ENV, hasEphemeralFullAccessOptIn, EPHEMERAL_FULL_ACCESS_ASSERTION, EPHEMERAL_FULL_ACCESS_EXTRA_ENV, EXECUTION_POLICY_ENV, isEphemeralPolicyEnvName } from "./model-auth-contract.js";
 import http from "node:http";
+import type { SetProjectStageAnswer } from "./model-setup-answers.js";
 import type { InvocationAttributionV1 } from "./pipeline/types.js";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -4672,12 +4673,12 @@ function saveAccountWriteAction(
   }
 }
 
-function storedConfigView(stored: { configRevisionId: string; revision: number; config: StageAgentConfigurationV1; createdAt: number }): Record<string, unknown> {
+function storedConfigView(stored: { configRevisionId: string; revision: number; config: StageAgentConfigurationV1; createdAt: number }): Omit<SetProjectStageAnswer, "projectKey"> {
   return {
     enabled: stored.config.mode === "configured",
     mode: stored.config.mode,
     stages: stored.config.stages ?? {},
-    abTestStages: AB_TEST_STAGE_NAMES,
+    abTestStages: [...AB_TEST_STAGE_NAMES],
     revision: stored.revision,
     configRevisionId: stored.configRevisionId,
     updatedAt: stored.createdAt,
@@ -4925,7 +4926,7 @@ async function putProjectAgentConfigLocked(
     }
     return { status: 400, body: { error: err instanceof Error ? err.message : "invalid stage configuration" } };
   }
-  return { status: 200, body: { projectKey, ...storedConfigView(stored) } };
+  return { status: 200, body: { projectKey, ...storedConfigView(stored) } satisfies SetProjectStageAnswer };
 }
 
 /**
