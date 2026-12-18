@@ -1512,6 +1512,143 @@ describe("startOpenRouterMeter", () => {
     expect(meter.calls()).toEqual([]);
   });
 
+  describe("dropToolResultErrors", () => {
+    const MSG = "/api/v1/messages?beta=true";
+    const toolResult = (extra: Record<string, unknown>) => ({ type: "tool_result", tool_use_id: "t", content: "failed ✓", ...extra });
+    const sample = (): Record<string, unknown> => ({
+      model: "m/x",
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Edit", input: { is_error: true, note: "is_error" } }] },
+        {
+          role: "user",
+          content: [
+            toolResult({ is_error: true }),
+            toolResult({ is_error: false }),
+            toolResult({ is_error: "yes" }),
+            toolResult({}),
+            { type: "text", text: 'the word "is_error" stays', is_error: true },
+            { type: "tool_result", tool_use_id: "n", content: [toolResult({ is_error: true })] },
+          ],
+        },
+      ],
+    });
+    const echo = async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      return upstream;
+    };
+
+    it("removes only the own key of direct tool-result blocks and sends the exact length", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const reply = await rawCall(meter, JSON.stringify(sample()), {}, MSG);
+      expect(reply.status).toBe(200);
+      const received = upstream.hits[0].body;
+      expect(upstream.hits[0].headers["content-length"]).toBe(String(received.length));
+      const expected = sample() as { messages: { content: Record<string, unknown>[] }[] };
+      for (const block of expected.messages[1].content.slice(0, 3)) delete block.is_error;
+      expect(JSON.parse(received.toString("utf8"))).toEqual(expected);
+      expect(received.toString("utf8")).toContain('"input":{"is_error":true,"note":"is_error"}');
+      expect(meter.refused()).toBe(false);
+    });
+
+    it.each([
+      ["no key in a tool result", JSON.stringify({ model: "m", messages: [{ role: "user", content: [toolResult({})] }] }, null, 2)],
+      ["a nested-only key", ` {"model":"m","messages":[{"content":[{"type":"text","is_error":true,"t":"é"}]}]} `],
+    ])("sends the original bytes for %s", async (_name, body) => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      await rawCall(meter, body, {}, MSG);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+    });
+
+    it("sends the original bytes when the option is off", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url);
+      const body = JSON.stringify(sample());
+      await rawCall(meter, body, {}, MSG);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+    });
+
+    it("keeps the original bytes of an unlisted model when nothing is removed", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+      const body = `{ "model": "${OTHER_MODEL}",  "messages": [] }`;
+      await rawCall(meter, body, {}, MSG);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+    });
+
+    it("removes the key and adds the saved settings in one request", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+      const body = { model: ADDED_MODEL, messages: [{ role: "user", content: [toolResult({ is_error: true })] }] };
+      await rawCall(meter, JSON.stringify(body), {}, MSG);
+      const received = upstream.hits[0].body;
+      expect(JSON.parse(received.toString("utf8"))).toEqual({
+        model: ADDED_MODEL,
+        messages: [{ role: "user", content: [toolResult({})] }],
+        provider: { only: ["deepinfra/turbo", "fireworks"] },
+        temperature: 0,
+      });
+      expect(upstream.hits[0].headers["content-length"]).toBe(String(received.length));
+    });
+
+    it.each([
+      ["a Content-Encoding header", "{}", { "content-encoding": "identity" }],
+      ["a body that is not JSON", "not json", {}],
+      ["an array body", "[ 1 ]", {}],
+      ["a scalar body", "7", {}],
+    ])("forwards %s as it arrived when no settings are saved", async (_name, body, headers) => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const reply = await rawCall(meter, body, headers, MSG);
+      expect(reply.status).toBe(200);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it("forwards an over-cap chunked body complete, once, with no settings saved", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const parts: Buffer[] = [];
+      for (let i = 0; i < 18; i++) parts.push(Buffer.alloc(1024 * 1024, 97 + i));
+      parts.push(Buffer.from("tail"));
+      const reply = await rawChunkedCall(meter, parts, MSG);
+      expect(reply.status).toBe(200);
+      expect(upstream.hits[0].body.equals(Buffer.concat(parts))).toBe(true);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it.each([
+      ["/api/v1/responses", "POST"],
+      ["/api/v1/chat/completions", "POST"],
+      ["/api/v1/messages/count_tokens", "POST"],
+      ["/api/v1/messages", "GET"],
+    ])("streams %s (%s) unchanged", async (path, method) => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const body = method === "GET" ? "" : JSON.stringify(sample());
+      await rawCall(meter, body, { "content-encoding": "identity" }, path, method);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it("sends the original bytes, not a 502, when the removal fails, and still adds saved settings", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+      const body = JSON.stringify({ model: ADDED_MODEL, messages: [{ content: [toolResult({ is_error: true })] }] });
+      const stringify = vi.spyOn(JSON, "stringify").mockImplementationOnce(() => {
+        throw new Error("boom");
+      });
+      const reply = await rawCall(meter, body, {}, MSG);
+      stringify.mockRestore();
+      expect(reply.status).toBe(200);
+      const received = JSON.parse(upstream.hits[0].body.toString("utf8"));
+      expect(received.messages[0].content[0].is_error).toBe(true);
+      expect(received.temperature).toBe(0);
+    });
+  });
+
   describe("provider use", () => {
     const MESSAGES = "/api/v1/messages";
     const RESPONSES = "/api/v1/responses";
