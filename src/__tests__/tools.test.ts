@@ -3014,7 +3014,21 @@ describe("model tools shared action dispatch", () => {
           caller: HUMAN_USER, args: { backend: "fly-machines", model, entry: { contextTokens: 1 } },
         });
       }
+      for (const teamKey of ["AII forged", "AII\nforged", "x".repeat(201)]) {
+        await setProjectAgentModeTool(fakeContext("set_project_agent_mode"), {
+          caller: HUMAN_USER, args: { teamKey, mode: "configured" },
+        });
+        await setProjectExecutionModeTool(fakeContext("set_project_execution_mode"), {
+          caller: HUMAN_USER, args: { teamKey, mode: "fly-machines" },
+        });
+      }
       const lines = log.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[mcp] write"));
+      const agentModeLines = lines.filter((line) => line.includes("tool=set_project_agent_mode"));
+      expect(agentModeLines).toHaveLength(3);
+      for (const line of agentModeLines) expect(line).toContain("teamKey=invalid mode=configured");
+      const executionModeLines = lines.filter((line) => line.includes("tool=set_project_execution_mode"));
+      expect(executionModeLines).toHaveLength(3);
+      for (const line of executionModeLines) expect(line).toContain("teamKey=invalid mode=fly-machines");
       expect(lines.filter((line) => line.includes("tool=set_project_stage")))
         .toHaveLength(3);
       for (const line of lines.filter((line) => line.includes("tool=set_project_stage"))) {

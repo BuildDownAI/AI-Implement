@@ -542,7 +542,7 @@ Review the fixture diff and coordinate changed contracts with Control-Plane as a
 
 A model caller reads `content`. A code caller reads only `structuredContent`; code never parses the `content` text of a tool answer.
 
-- The handler fills `structuredContent` from a zod schema in a shared module with no Restate import. The code caller checks the value with the same schema.
+- The handler fills `structuredContent` from a zod schema in a shared module with no Restate import. The code caller checks the value with the same schema. A handler that builds the object itself checks it at compile time with the schema's inferred type (`satisfies` or a return type, imported with `import type`), and does not `parse` it after a write: a failed parse after a completed write would answer `isError: true` and audit `result=error` although the write is saved.
 - The schema names only the fields that a caller uses.
 - One bad row is skipped; it does not reject the other rows.
 - The test fixture is a recorded real answer, with the date of the recording. A fixture written by a person from a field list is not sufficient.

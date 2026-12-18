@@ -6,6 +6,7 @@
 // regenerate with UPDATE_CONTRACT_FIXTURES=1 npx vitest run src/__tests__/model-setup-contract.test.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TerminalError } from "@restatedev/restate-sdk";
 import { z } from "zod";
 import {
   GetAbTestShareArgsSchema,
@@ -276,6 +277,26 @@ describe("set_ab_test_share", () => {
     expectRefusal(recorded, 404, "mapping-not-found");
     expect(recorded.response.body.content[0].text).toBe("mapping-not-found");
     checkExchange("set_ab_test_share", "mapping-not-found", recorded);
+  });
+
+  it("answers an embedded 400 without isError when the object refuses the share", async () => {
+    const teamKey = "ABREFUSE";
+    const error = "Expected a whole number from 2 to 10.";
+    config.upsertMapping(teamKey, makeMapping());
+    const refusingClient = (definition: unknown): unknown => {
+      if ((definition as { name?: string }).name !== "ModelAbTest") return objectClient(definition);
+      return {
+        getEvery: async () => 2,
+        setEvery: async () => { throw new TerminalError(error, { errorCode: 400 }); },
+      };
+    };
+    const recorded = await recordExchange("set_ab_test_share", { args: { teamKey, every: 4 } }, {
+      scope: "orchestrator:projects", objectClient: refusingClient,
+    });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body).not.toHaveProperty("isError");
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({ status: 400, body: { error } }, null, 2));
+    expect(expectAnswer(recorded, ModelSetupRefusalSchema)).toEqual({ refused: { status: 400, error } });
   });
 
   it("records an argument the strict schema refuses", async () => {

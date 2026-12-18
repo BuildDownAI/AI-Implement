@@ -70,7 +70,14 @@ import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
 import { ModelAbTestObject } from "./model-ab-test.js";
-import { MODEL_SETTING_KEYS, checkModelSettings } from "../model-settings.js";
+import { MODEL_SETTING_KEYS, checkModelSettings, type StoredModelSettings } from "../model-settings.js";
+import type {
+  AbTestShareAnswer,
+  GetModelSettingsAnswer,
+  GetProjectStageSettingsAnswer,
+  ModelSetupRefusal,
+  SetModelSettingsAnswer,
+} from "../model-setup-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -524,7 +531,7 @@ function toolError(text: string): ToolResponse {
 }
 
 /** The `structuredContent` of a model setup refusal; `error` and `code` are copied when present. */
-function refusalDetail(status: number, body?: { error?: unknown; code?: unknown }): Record<string, unknown> {
+function refusalDetail(status: number, body?: { error?: unknown; code?: unknown }): ModelSetupRefusal {
   return {
     refused: {
       status,
@@ -1767,7 +1774,7 @@ export const getModelSettingsTool = tool(
   async (ctx, input): Promise<ToolResponse> => {
     const settings = await ctx.objectClient(ModelSettingsObject, input.args.backend).get();
     return {
-      structuredContent: { backend: input.args.backend, settings },
+      structuredContent: { backend: input.args.backend, settings } satisfies GetModelSettingsAnswer,
       content: [
         { type: "text", text: JSON.stringify(settings, null, 2) },
         { type: "text", text: JSON.stringify({ allowedKeys: MODEL_SETTING_KEYS }, null, 2) },
@@ -1812,14 +1819,14 @@ export const setModelSettingsTool = tool(
       }
       entry = checked.data;
     }
-    let saved: unknown;
+    let saved: StoredModelSettings;
     try {
       saved = await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry });
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) return refusal(400, { error: err.message });
       throw err;
     }
-    const mapAnswer = { backend: input.args.backend, settings: saved };
+    const mapAnswer = { backend: input.args.backend, settings: saved } satisfies SetModelSettingsAnswer;
     const mapReply = (): ToolResponse => ({
       structuredContent: mapAnswer,
       content: [{ type: "text", text: JSON.stringify(saved, null, 2) }],
@@ -1831,7 +1838,7 @@ export const setModelSettingsTool = tool(
     if (!checkedEntry.ok) return mapReply();
     const results = checkedEntry.results[input.args.model];
     return {
-      structuredContent: { ...mapAnswer, results },
+      structuredContent: { ...mapAnswer, results } satisfies SetModelSettingsAnswer,
       content: [
         ...mapReply().content,
         { type: "text", text: JSON.stringify({ results }, null, 2) },
@@ -1864,7 +1871,7 @@ export const getAbTestShareTool = tool(
     }
     const every = await ctx.objectClient(ModelAbTestObject, teamKey).getEvery();
     return {
-      structuredContent: { teamKey, every },
+      structuredContent: { teamKey, every } satisfies AbTestShareAnswer,
       content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }],
     };
   },
@@ -1910,7 +1917,7 @@ export const setAbTestShareTool = tool(
       throw err;
     }
     return {
-      structuredContent: { teamKey, every: saved },
+      structuredContent: { teamKey, every: saved } satisfies AbTestShareAnswer,
       content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }],
     };
   },
@@ -2207,7 +2214,7 @@ export const getProjectStageSettingsTool = tool(
         ...(stored?.config.stages === undefined ? {} : { stages: stored.config.stages }),
         accounts: listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) =>
           ({ profileId, agent, provider, authMode, status })),
-      };
+      } satisfies GetProjectStageSettingsAnswer;
     })();
     if (!result) {
       return {
@@ -2266,7 +2273,7 @@ export const setProjectAgentModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("set-project-agent-mode", () =>
@@ -2323,7 +2330,7 @@ export const setProjectExecutionModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("set-project-execution-mode", () =>
