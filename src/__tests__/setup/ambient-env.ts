@@ -1,6 +1,7 @@
 // A test sees the environment its allowlist describes, never the machine's.
 // What a runner, a Fly machine, the dev harness or GitHub Actions sets cannot change what a test exercises.
 // Every variable the allowlist does not cover is deleted before the test file is imported.
+// The one deliberate exception is CI: openrouter-meter.test.ts's loopback-only probe must fail on a CI host with no non-internal IPv4 address, not skip the proof.
 // Deleted, not stubbed: vi.unstubAllEnvs() would restore a stubbed value.
 // A test that needs a variable sets it itself, at its top level or in a beforeEach.
 // Names match in any case on every OS, because Windows names variables case-insensitively and lists PATH as Path.
