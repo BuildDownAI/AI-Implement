@@ -1,13 +1,14 @@
 // Real Restate 1.7.10 coordination tests for AII-796. The fake business state is
 // outside the SDK endpoint, as the later SQLite adapters will be in production.
 import { createHash, randomUUID } from "node:crypto";
+import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as contract from "../../review-fix-contract.js";
 import type { ReviewFixResultMetadataV1, WorkerTerminalOutcome } from "../../review-fix-contract.js";
 import type { PreparedReviewFixAttempt } from "../../review-fix-ports.js";
 import { createReviewFixAttempt, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
-import { VARIANTS, eventually, gate, type Gate, attachWorkflow, callWorkflow, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { VARIANTS, cancelInvocation, eventually, gate, journalEntryNames, queryInvocations, type Gate, attachWorkflow, callWorkflow, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
 import { getDb } from "../../dedup.js";
 import { toRecordedUsage } from "../../agent-usage.js";
 import { registerOwnedRunContract, type OwnedRunAdapter } from "./owned-run-contract.js";
@@ -34,6 +35,7 @@ interface FakeAttempt {
   outcomeCalls: number;
   releaseEffects: number;
   cancelCalls: number;
+  inspectCalls: number;
   holdBinding: Gate | null;
   loadFailures: number;
   loadCalls: number;
@@ -54,7 +56,7 @@ function newFake(mode: LaunchMode, deadlineMs = 4_000): FakeAttempt {
     },
     mode, authority: true, occupied: true, intent: false, bound: false,
     launchEffects: 0, result: null, terminal: null, outcome: null,
-    approvalEffects: 0, approvalCalls: 0, evidenceCalls: 0, outcomeCalls: 0, releaseEffects: 0, cancelCalls: 0,
+    approvalEffects: 0, approvalCalls: 0, evidenceCalls: 0, outcomeCalls: 0, releaseEffects: 0, cancelCalls: 0, inspectCalls: 0,
     holdBinding: null, loadFailures: 0, loadCalls: 0,
   };
 }
@@ -89,6 +91,29 @@ const storedRows = (dispatchId: string) => getDb().prepare(
   "SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY invocation_id",
 ).all(dispatchId);
 
+// The workflow sends `ReviewFixPR.completed` after it finalizes. Record every send so a test can prove
+// the Restate-cancel path reaches the same end as the `cancel` handler.
+const prCompletions: Array<{ key: string; attemptId: string }> = [];
+const reviewFixPR = restate.object({
+  name: "ReviewFixPR",
+  handlers: {
+    completed: async (ctx: restate.ObjectContext, input: { attemptId: string }) => {
+      prCompletions.push({ key: ctx.key, attemptId: input.attemptId });
+      return true;
+    },
+  },
+});
+
+async function runInvocationId(env: RestateEnvironment, key: string): Promise<string> {
+  const rows = await eventually(
+    () => queryInvocations(env.adminAPIBaseUrl(),
+      `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${key}' AND target_handler_name = 'run'`),
+    (found) => found.length === 1,
+    { label: `ReviewFixAttempt run invocation for ${key}` },
+  );
+  return String(rows[0].id);
+}
+
 describe("ReviewFixAttempt durable workflow", () => {
   const attempts = new Map<string, FakeAttempt>();
   const get = (id: string): FakeAttempt => {
@@ -100,6 +125,7 @@ describe("ReviewFixAttempt durable workflow", () => {
   const alerts: Array<{ attemptId: string; reason: string }> = [];
   const workflow = createReviewFixAttempt({
     alert: async (attemptId, reason) => { alerts.push({ attemptId, reason }); },
+    notifyPrOnCompletion: true,
     store: {
       admit: async () => { throw new Error("admission belongs to the PR coordinator"); },
       getPreparedAttempt: async (id) => {
@@ -168,6 +194,7 @@ describe("ReviewFixAttempt durable workflow", () => {
         // Each test starts one live attempt at a time, so exactly one occupied
         // bound attempt owns the fake execution while this call is in flight.
         const active = [...attempts.values()].find((item) => item.bound && item.occupied);
+        if (active) active.inspectCalls++;
         if (!active?.terminal) return { reached: false } as const;
         return { reached: true, outcome: active.terminal } as const;
       },
@@ -204,7 +231,7 @@ describe("ReviewFixAttempt durable workflow", () => {
   });
 
   let environments: Map<string, RestateEnvironment>;
-  beforeAll(async () => { environments = await startVariants([workflow]); }, 60_000);
+  beforeAll(async () => { environments = await startVariants([workflow, reviewFixPR]); }, 60_000);
   afterAll(async () => { if (environments) await stopAll(environments); });
 
   function envFor(label: string): RestateEnvironment {
@@ -443,6 +470,60 @@ describe("ReviewFixAttempt durable workflow", () => {
     expect([fake.releaseEffects, fake.occupied]).toEqual([1, false]);
   }, 20_000);
 
+  it.each(VARIANTS.map(([label]) => label))("a Restate cancel while the runner works ends like the cancel handler (%s)", async (label) => {
+    const fake = newFake("accepted", 60_000);
+    attempts.set(fake.prepared.attemptId, fake);
+    const env = envFor(label);
+    const done = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", fake.prepared.attemptId,
+      "run", { attemptId: fake.prepared.attemptId });
+    await eventually(() => fake.bound, Boolean, { label: "fake.bound" });
+    await cancelInvocation(env.adminAPIBaseUrl(), await runInvocationId(env, fake.prepared.attemptId));
+    await eventually(() => fake.cancelCalls > 0, Boolean, { label: "fake.cancelCalls > 0" });
+    // Authority is gone and the stop was requested, but capacity stays until the backend confirms.
+    expect([fake.authority, fake.occupied, fake.releaseEffects, fake.approvalEffects]).toEqual([false, true, 0, 0]);
+    fake.terminal = { status: "cancelled" };
+    expect(await done).toEqual({ status: "finalized", terminal: fake.terminal, approval: "not_applicable" });
+    expect([fake.releaseEffects, fake.occupied, fake.outcome]).toEqual([1, false, fake.terminal]);
+    await eventually(() => prCompletions.some((entry) => entry.attemptId === fake.prepared.attemptId), Boolean,
+      { label: "ReviewFixPR.completed" });
+  }, 20_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a Restate cancel of an uncertain launch records launch_unresolved and keeps occupancy (%s)", async (label) => {
+    const fake = newFake("unresolved", 60_000);
+    attempts.set(fake.prepared.attemptId, fake);
+    const env = envFor(label);
+    const done = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", fake.prepared.attemptId,
+      "run", { attemptId: fake.prepared.attemptId });
+    await eventually(() => fake.launchEffects === 1, Boolean, { label: "unknown launch dispatched" });
+    await cancelInvocation(env.adminAPIBaseUrl(), await runInvocationId(env, fake.prepared.attemptId));
+    expect(await done).toEqual({ status: "launch_unresolved" });
+    expect([fake.authority, fake.occupied, fake.releaseEffects]).toEqual([false, true, 0]);
+    expect(fake.outcome).toEqual({ status: "launch_unresolved" });
+  }, 20_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a Restate cancel after a valid result withholds approval until the stop is confirmed (%s)", async (label) => {
+    const fake = newFake("accepted", 60_000);
+    attempts.set(fake.prepared.attemptId, fake);
+    const env = envFor(label);
+    const done = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", fake.prepared.attemptId,
+      "run", { attemptId: fake.prepared.attemptId });
+    await eventually(() => fake.bound, Boolean, { label: "fake.bound" });
+    expect(await callWorkflow(env.baseUrl(), "ReviewFixAttempt", fake.prepared.attemptId, "result", resultOf(fake)))
+      .toMatchObject({ status: "stored" });
+    // The first inspection is the wait's status read; the second one belongs to the stop loop.
+    await eventually(() => fake.inspectCalls >= 2, Boolean, { label: "stop loop inspecting" });
+    await cancelInvocation(env.adminAPIBaseUrl(), await runInvocationId(env, fake.prepared.attemptId));
+    await eventually(() => fake.cancelCalls > 0, Boolean, { label: "fake.cancelCalls > 0" });
+    expect([fake.authority, fake.occupied, fake.releaseEffects]).toEqual([false, true, 0]);
+    expect([fake.evidenceCalls, fake.approvalCalls, fake.approvalEffects]).toEqual([0, 0, 0]);
+    const names = await journalEntryNames(env.adminAPIBaseUrl(), await runInvocationId(env, fake.prepared.attemptId));
+    expect(names).toContain("revoke-restate-cancel");
+    expect(names).not.toContain("apply-approval-once");
+    fake.terminal = { status: "cancelled" };
+    expect(await done).toEqual({ status: "finalized", terminal: fake.terminal, approval: "not_applicable" });
+    expect([fake.releaseEffects, fake.occupied]).toEqual([1, false]);
+  }, 20_000);
+
   it.each(VARIANTS.map(([label]) => label))("an unresolved launch remains occupied past its deadline (%s)", async (label) => {
     const fake = newFake("unresolved", 1_500);
     attempts.set(fake.prepared.attemptId, fake);
@@ -522,7 +603,7 @@ describe("ReviewFixAttempt durable workflow", () => {
   it("engine retries a transient store read, then an endpoint and retained sidecar restart resume the same attempt", async () => {
     // This is intentionally outside the disableRetries variant: the failed
     // ctx.run must be retried by the engine before the attempt can launch.
-    const env = await startRetryEnabled([workflow]);
+    const env = await startRetryEnabled([workflow, reviewFixPR]);
     let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
     try {
       const retry = newFake("accepted", 60_000);
