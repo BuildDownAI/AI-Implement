@@ -83,4 +83,4 @@ An add-on that hangs, such as one whose top-level `await` never resolves, fails 
 - A file in one add-on's folder never imports from another add-on's folder, because removing one add-on would then break the other. Add-ons reach each other only through the orchestrator.
 - An add-on may import host code, packages and its own files.
 
-The test reads each file's module specifiers with TypeScript's own scanner (`ts.preProcessFile`), so it sees every form: imports with bindings, bare and type-only imports, re-exports, `import()` calls and `import()` types. It cannot see an `import()` whose path is computed, such as the loader's own, which reaches an add-on only at runtime and only through the loader.
+The test reads each file's module specifiers from TypeScript's syntax tree, so it sees every form: imports with bindings, bare and type-only imports, re-exports, namespace re-exports included, `import()` calls and types, and `require` calls. It cannot see a path that is computed, such as the loader's own `import()`, which reaches an add-on only at runtime and only through the loader.

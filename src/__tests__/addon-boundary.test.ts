@@ -8,9 +8,30 @@ import { describe, expect, it } from "vitest";
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ADDONS = join(SRC, "addons");
 
-/** Every module specifier TypeScript reads in `source`: type-only imports, re-exports, `import()` calls and `import()` types included. */
+/**
+ * Every literal module specifier in `source`, read from its syntax tree: imports and re-exports of every kind, type-only ones included, `import()` calls and types, and `require` calls.
+ * The tree rather than `ts.preProcessFile`, which reports no `export * as ns from` in TypeScript 5.9.
+ */
 function moduleSpecifiers(source: string): string[] {
-  return ts.preProcessFile(source, true, true).importedFiles.map((file) => file.fileName);
+  const specifiers: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
+      specifiers.push(node.moduleReference.expression.text);
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+      specifiers.push(node.argument.literal.text);
+    } else if (ts.isCallExpression(node) && isImportOrRequire(node.expression) && node.arguments.length > 0 && ts.isStringLiteralLike(node.arguments[0])) {
+      specifiers.push(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true));
+  return specifiers;
+}
+
+function isImportOrRequire(callee: ts.Expression): boolean {
+  return callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require");
 }
 
 /** The path a specifier names, or null for a package, which cannot name a file under src: package.json declares no `exports`, `imports` or paths. */
@@ -57,7 +78,11 @@ describe("the add-on import rule", () => {
       ["an import for its side effects", 'import "../addons/release/addon.js";'],
       ["a re-export", 'export { releaseDecisionGate } from "../addons/release/restate/gate.js";'],
       ["a type-only re-export", 'export type { ReleaseSettings } from "../addons/release/settings.js";'],
+      ["a namespace re-export", 'export * as release from "../addons/release/id.js";'],
+      ["a type-only namespace re-export", 'export type * as release from "../addons/release/id.js";'],
       ["an import() call with a written path", 'const addon = await import("../addons/release/addon.js");'],
+      ["an import() call with a template literal", "const addon = await import(`../addons/release/addon.js`);"],
+      ["a require call", 'const addon = require("../addons/release/addon.js");'],
       ["an import() type", 'type Gate = typeof import("../addons/release/restate/gate.js");'],
       ["an absolute path", `import "${join(ADDONS, "release", "addon.js").replaceAll("\\", "/")}";`],
       ["a file URL", `import "${pathToFileURL(join(ADDONS, "release", "addon.js")).href}";`],
