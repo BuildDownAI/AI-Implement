@@ -120,6 +120,8 @@ export interface RunScenario {
   jobIdUnknown?: boolean;
   /** AII-1246: a Fly create, as the sender reports it; `app` is the app the machine was created in. */
   flyCreate?: { machineId: string; app?: string; reused?: boolean };
+  /** AII-2546: the Fly guest the sender reports, so a scenario can prove it reaches `recordDispatchDetails`. */
+  machineSize?: { cpuKind: string; cpus: number; memoryMb: number };
   runStatusSequence: Array<{ status: string; conclusion: string | null }>;
   findByTitleResult: { runId: number } | null;
   /** Title lookups that throw, by 1-based call number. */
@@ -581,6 +583,7 @@ export function createKgRefreshFixture() {
       jobId: scenario.jobIdUnknown ? null : `job-${triggerId}`, executionMode: scenario.executionMode,
       ...(scenario.runId !== undefined ? { runUrl: `https://example.test/runs/${scenario.runId}` } : {}),
       ...(scenario.flyCreate ? { machineId: scenario.flyCreate.machineId, created: scenario.flyCreate.reused !== true, ...(scenario.flyCreate.app !== undefined && { app: scenario.flyCreate.app }) } : {}),
+      ...(scenario.machineSize !== undefined && { machineSize: scenario.machineSize }),
       ...(scenario.serve === true && { serve: true as const }),
     };
     dispatchResults.push(result);

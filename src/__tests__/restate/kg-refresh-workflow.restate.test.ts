@@ -1236,6 +1236,21 @@ describe("KgRefresh durable workflow", () => {
         { dispatchId: triggerId, details: { logsUrl: `https://example.test/runs/${runId}`, workflowRunId: runId } },
       ]);
     }, 30_000);
+
+    it.each(VARIANTS.map(([label]) => label))("AII-2546: a Fly run passes the sender's machine size to recordDispatchDetails (%s)", async (label) => {
+      const env = envFor(label);
+      const triggerId = newTriggerId();
+      const runId = state.runIdCounter++;
+      const machineSize = { cpuKind: "performance", cpus: 7, memoryMb: 14336 };
+      makeScenario(triggerId, { dispatchOutcome: "accepted", runId, executionMode: "fly-machines", machineSize });
+      const done = runWorkflow(env.baseUrl(), triggerId);
+      await eventually(() => scenarios.get(triggerId)!.dispatchCalls >= 1, (ok) => ok, { label: "dispatch" });
+      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", SUCCESS_REPORT);
+      await done;
+      expect(recordedDetails.filter((d) => d.dispatchId === triggerId)).toEqual([
+        { dispatchId: triggerId, details: { machineId: `job-${triggerId}`, logsUrl: `https://example.test/runs/${runId}`, workflowRunId: runId, machineSize } },
+      ]);
+    }, 30_000);
   });
 
   // ---- AII-1066: bounded reads (watch-N, reconcile-N, watch-cancel-N, reconcile-cancel-N) ----
