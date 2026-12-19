@@ -68,8 +68,9 @@ describe("loadAddons", () => {
 
   it("fails a missing default export, or one that fails the schema, as invalid-manifest naming the field at fault", async () => {
     const root = testDir("addons");
-    addAddon(root, "badid", exportManifest(manifest("badid", { id: randomUUID().toUpperCase() })));
+    addAddon(root, "badid", exportManifest(manifest("badid", { id: "2F1C9A3E-8B7D-4E21-9C0A-5D6E7F8A9B0C" })));
     addAddon(root, "badname", exportManifest(manifest("badname", { name: "bad-name" })));
+    addAddon(root, "badunderscore", exportManifest(manifest("badunderscore", { name: "bad_name" })));
     addAddon(root, "nodefault", "export const manifest = {};\n");
     addAddon(root, "notitle", exportManifest(manifest("notitle", { title: "" })));
     addAddon(root, "typo", exportManifest(manifest("typo", { orchestrator_major: 2 })));
@@ -82,7 +83,13 @@ describe("loadAddons", () => {
         code: "invalid-manifest",
         error: "name: must start with a lowercase letter and hold only lowercase letters and digits, at most 32",
       },
-      { name: "nodefault", state: "failed", code: "invalid-manifest", error: "addon.ts has no default export" },
+      {
+        name: "badunderscore",
+        state: "failed",
+        code: "invalid-manifest",
+        error: "name: must start with a lowercase letter and hold only lowercase letters and digits, at most 32",
+      },
+      { name: "nodefault", state: "failed", code: "invalid-manifest", error: "its entry, addon.ts (addon.js once built), has no default export" },
       { name: "notitle", state: "failed", code: "invalid-manifest", error: expect.stringMatching(/^title: /) },
       { name: "typo", state: "failed", code: "invalid-manifest", error: 'manifest: Unrecognized key: "orchestrator_major"' },
     ]);
@@ -127,6 +134,14 @@ describe("loadAddons", () => {
     expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{ name: "demo", state: "loaded", manifest: demo }]);
   });
 
+  it("loads a valid manifest from an addon.js entry alone, as the image holds", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo), "addon.js");
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{ name: "demo", state: "loaded", manifest: demo }]);
+  });
+
   it("loads a valid add-on beside a failing one in the same call", async () => {
     const root = testDir("addons");
     addAddon(root, "broken", 'import "./missing.js";\nexport default {};\n');
@@ -160,6 +175,19 @@ describe("loadAddons", () => {
     ]);
   });
 
+  it("fails an add-on that throws a value with no text form, and still loads the others", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo));
+    const { title: _title, ...rest } = manifest("textless");
+    addAddon(root, "textless", `export default { ...${JSON.stringify(rest)}, get title(): string { throw Object.create(null); } };\n`);
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "demo", state: "loaded", manifest: demo },
+      { name: "textless", state: "failed", code: "import-failed", error: "it threw a value with no text form" },
+    ]);
+  });
+
   describe("an import that never finishes", () => {
     /** A root with a valid add-on and one whose import never settles, imported through an importFn that touches no timer of its own. */
     function hangingRoot(): { root: string; demo: Record<string, unknown>; importFn: (url: string) => Promise<unknown> } {
@@ -171,7 +199,10 @@ describe("loadAddons", () => {
       return { root, demo, importFn };
     }
 
-    /** Settles `load` by fake time alone: unsettled one millisecond before `limitMs`, settled at it. */
+    /**
+     * Settles `load` by fake time alone: unsettled one millisecond before `limitMs`, settled at it.
+     * The limit is counted in 30 ticks, so each limit here is a multiple of 30 milliseconds and its last tick lands on it exactly.
+     */
     async function settleAtLimit(load: Promise<AddonLoadResult[]>, limitMs: number): Promise<AddonLoadResult[]> {
       let results: AddonLoadResult[] | undefined;
       void load.then((value) => {
@@ -188,9 +219,50 @@ describe("loadAddons", () => {
       vi.useFakeTimers();
       const { root, demo, importFn } = hangingRoot();
 
-      expect(await settleAtLimit(loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 5_000 }), 5_000)).toEqual([
+      expect(await settleAtLimit(loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 6_000 }), 6_000)).toEqual([
         { name: "demo", state: "loaded", manifest: demo },
-        { name: "hangs", state: "failed", code: "import-failed", error: "did not finish importing within 5000 ms" },
+        { name: "hangs", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
+      ]);
+    });
+
+    it("fails two hung add-ons at the same limit, since they load side by side", async () => {
+      vi.useFakeTimers();
+      const root = testDir("addons");
+      addAddon(root, "first", "");
+      addAddon(root, "second", "");
+      const importFn = (): Promise<unknown> => new Promise(() => {});
+
+      expect(await settleAtLimit(loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 6_000 }), 6_000)).toEqual([
+        { name: "first", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
+        { name: "second", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
+      ]);
+    });
+
+    it("does not fail an add-on for the time another one held the thread", async () => {
+      const root = testDir("addons");
+      const blocker = manifest("blocker");
+      const waiter = manifest("waiter");
+      addAddon(root, "blocker", "");
+      addAddon(root, "waiter", "");
+      // Each evaluates in a later turn of the event loop, as a real import does: the blocker holds the thread for over three limits, and only then does the waiter start its short wait.
+      const importFn = (url: string): Promise<unknown> =>
+        new Promise((resolve) =>
+          setImmediate(() => {
+            if (folderOf(url) === "waiter") {
+              setTimeout(() => resolve({ default: waiter }), 1);
+              return;
+            }
+            const end = Date.now() + 100;
+            while (Date.now() < end) {
+              // Holds the thread, as a module's busy top-level code does.
+            }
+            resolve({ default: blocker });
+          }),
+        );
+
+      expect(await loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 30 })).toEqual([
+        { name: "blocker", state: "loaded", manifest: blocker },
+        { name: "waiter", state: "loaded", manifest: waiter },
       ]);
     });
 
@@ -207,6 +279,10 @@ describe("loadAddons", () => {
         error: `did not finish importing within ${ADDON_IMPORT_TIME_LIMIT_MS} ms`,
       });
     });
+  });
+
+  it("keeps the 30-second import limit the design settled", () => {
+    expect(ADDON_IMPORT_TIME_LIMIT_MS).toBe(30_000);
   });
 
   it("checks the major against the package's own version when none is given", async () => {

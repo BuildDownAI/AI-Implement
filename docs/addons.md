@@ -14,7 +14,7 @@ The loader imports each entry as `addon.js` through a file URL, whichever of the
 | `npm test` (vitest) | The folder's `addon.ts`, as under tsx |
 | The image | `dist/addons/<name>/addon.js`, which `npm run build` compiles from `addon.ts` |
 
-The loader looks in `addons/` beside its own module: `src/addons/` under tsx and vitest, and `dist/addons/` in the image. A build with every add-on deleted has no such folder, and the loader finds no add-ons.
+The loader looks in `addons/` beside its own module: `src/addons/` under tsx and vitest, and `dist/addons/` in the image. A build with every add-on deleted has no such folder, and the loader finds no add-ons. `tsc` never removes what an earlier build wrote, so a local build into a `dist/` that already held a deleted add-on still has its `addon.js`, and the loader still finds it there. Build into an empty `dist/` after deleting an add-on. The image's build always starts empty (`Dockerfile`).
 
 An add-on's tests live in its own `__tests__/` folder, never under `src/__tests__/`, so the host's tests still pass when the add-on is deleted. `tsconfig.json` excludes `src/addons/*/__tests__`, so they stay out of `dist/` and the image. `tsconfig.tests.json` keeps its empty `exclude`, so `npm run typecheck` still checks them.
 
@@ -71,9 +71,13 @@ Each option of `loadAddons` defaults to the real value, and a test passes its ow
 
 ## One add-on never holds up another
 
-The add-ons load side by side (`Promise.allSettled`), so a failure or a hang in one leaves every other add-on its own result. Each import is bounded by `ADDON_IMPORT_TIME_LIMIT_MS`, 30 seconds, the bound `BOOT_PROBE_TIMEOUT_MS` (`src/kg-provider.ts`) puts on the knowledge graph sidecar's boot probe: long enough for any real import, and short enough that a hung add-on fails instead of stalling the start. Loading side by side buys isolation, not speed, since Node evaluates one module at a time.
+The add-ons load side by side (`Promise.allSettled`), so a failure or a wait in one leaves every other add-on its own result. Each import is bounded by `ADDON_IMPORT_TIME_LIMIT_MS`, 30 seconds of time the thread is free, the bound `BOOT_PROBE_TIMEOUT_MS` (`src/kg-provider.ts`) puts on the knowledge graph sidecar's boot probe: long enough for any real import, and short enough that a hung add-on fails instead of stalling the start. Loading side by side buys isolation, not speed, since Node evaluates one module at a time.
 
-An add-on that hangs, such as one whose top-level `await` never resolves, fails as `import-failed` once the limit passes. Node cannot stop a module's evaluation, so its import keeps running unseen, and nothing reads its result. The loader keeps nothing about a failure, so the next start loads every add-on again. Acting on a broken add-on is the operator's, never automatic.
+The limit counts free time because every module evaluates on one thread. While one add-on's top-level code runs, no other add-on's import and no timer can run, so a limit counting wall time would fail an add-on that was only waiting beside a slow one. The loader counts the limit as 30 firings of an interval instead. Node fires an overdue repeating timer once, however long it waited, so time one add-on holds the thread costs an add-on beside it at most one tick, a second of the 30.
+
+An add-on that hangs waiting, such as one whose top-level `await` never resolves, fails as `import-failed` once the limit passes. Node cannot stop a module's evaluation, so its import keeps running unseen, and nothing reads its result. The loader keeps nothing about a failure, so the next start loads every add-on again. Acting on a broken add-on is the operator's, never automatic.
+
+An add-on whose top-level code never gives the thread back is bounded by nothing in the process: it holds up the start, as the orchestrator's own code would. Add-ons run in the orchestrator's process, as its own modules and `custom/` overrides do, so what bounds them is what bounds that code: review, and the image check that pull requests into `testing` and `main` run (`.github/workflows/orchestrator-image.yml`), which fails when the orchestrator does not report itself healthy within 120 seconds of starting.
 
 ## The import rule
 
