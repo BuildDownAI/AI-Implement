@@ -25,6 +25,7 @@ import { RestateStepReporter } from "./pipeline/reporter.js";
 import type { Step, InvocationRecordV1 } from "./pipeline/types.js";
 import { serviceCaller } from "./mcp-identity.js";
 import { runPlanning } from "./run-planning.js";
+import { runKgRefresh } from "./pipeline/kg-refresh-run.js";
 import { runAutonomous, type RunAutonomousResult, type RunnerToolAnswer } from "./run-autonomous.js";
 import { decodeRunConfig, type RunConfigV1 } from "./run-config.js";
 
@@ -112,6 +113,12 @@ export interface RunnerPipelineRow {
   readonly serviceForConfig?: (config: RunConfigV1) => string;
   /** `step` and `recordInvocation` are the handler names on each workflow. */
   readonly events: RunnerEventSelection;
+  /**
+   * How a `step` event is delivered. A send (the default) has no order; a call waits for the
+   * workflow's answer, so a step cannot arrive after the result that follows it. `KgRefresh`
+   * builds its table of steps when the result arrives, so its row uses a call.
+   */
+  readonly stepDelivery?: "send" | "call";
 }
 
 /**
@@ -120,7 +127,8 @@ export interface RunnerPipelineRow {
  * A phase with no row uses the implementation row. Planning has no `step` handler, so it receives
  * `invocation` events only (AII-2492). A review fix has no phase of its own: when the call's run
  * config carries `reviewFix`, the implementation row's own resolver redirects its events to
- * `ReviewFixAttempt`.
+ * `ReviewFixAttempt`. A refresh row delivers its `step` events with a call (AII-2531), because
+ * `KgRefresh` builds its table of steps when the result arrives and a send has no order.
  */
 export const RUNNER_PIPELINES: Readonly<Record<string, RunnerPipelineRow>> = {
   implementation: {
@@ -130,6 +138,7 @@ export const RUNNER_PIPELINES: Readonly<Record<string, RunnerPipelineRow>> = {
     events: "both",
   },
   planning: { pipeline: runPlanning, service: "PlanningRun", events: "invocation" },
+  "kg-refresh": { pipeline: runKgRefresh, service: "KgRefresh", events: "step", stepDelivery: "call" },
 };
 
 /**
@@ -147,6 +156,8 @@ interface RunnerCallRoute {
   readonly pipeline: RunnerPipeline;
   readonly service: string;
   readonly events: RunnerEventSelection;
+  /** Whether a `step` event is sent or delivered with a call the handler waits for. */
+  readonly stepDelivery: "send" | "call";
   /** True when the call's run config carries `reviewFix`; its answer then carries the exit code. */
   readonly reviewFix: boolean;
 }
@@ -158,6 +169,8 @@ export interface RunnerServiceDeps {
   runAutonomous?: RunnerPipeline;
   /** The planning pipeline, chosen when `RUNNER_PHASE` is `planning` (AII-2476). Tests pass a fake. */
   runPlanning?: RunnerPipeline;
+  /** The KG refresh pipeline, chosen when `RUNNER_PHASE` is `kg-refresh`. Tests pass a fake. */
+  runKgRefresh?: RunnerPipeline;
   /**
    * Observes each execution of an `ev-i` step's callback. The engine does not run a
    * callback whose completion is already journaled, so a count above one proves the
@@ -386,7 +399,9 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   const planning = row === RUNNER_PIPELINES.planning;
   const runPipeline: RunnerPipeline = planning
     ? (deps.runPlanning ?? row.pipeline)
-    : (deps.runAutonomous ?? row.pipeline);
+    : row === RUNNER_PIPELINES["kg-refresh"]
+      ? (deps.runKgRefresh ?? row.pipeline)
+      : (deps.runAutonomous ?? row.pipeline);
   const toolTimeoutMs = deps.toolTimeoutMs ?? RUNNER_TOOL_TIMEOUT_MS;
   const toolLocalGraceMs = deps.toolLocalGraceMs ?? RUNNER_TOOL_LOCAL_GRACE_MS;
   const flights = new Map<string, RunnerFlight>();
@@ -400,6 +415,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
     pipeline: runPipeline,
     service: row.service,
     events: row.events,
+    stepDelivery: row.stepDelivery ?? "send",
     reviewFix: false,
   };
 
@@ -495,13 +511,30 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
       if (event.kind === "failed") throw new restate.TerminalError(event.message);
       // The row says which events this pipeline reports; a planning run sends no step event.
       if (event.kind === "step" && route.events !== "invocation") {
-        ctx.genericSend({
-          service: route.service,
-          method: "step",
-          key: input.workflowKey,
-          parameter: event.step,
-          inputSerde: restate.serde.json,
-        });
+        if (route.stepDelivery === "call") {
+          // A call is ordered before the result that follows it. The step is not allowed to end
+          // the run: a failed or unanswered call is one warning line, and the pipeline continues.
+          const delivered = await restate.RestatePromise.race([
+            ctx.genericCall({
+              service: route.service,
+              method: "step",
+              key: input.workflowKey,
+              parameter: event.step,
+              inputSerde: restate.serde.json,
+              outputSerde: restate.serde.json,
+            }).orTimeout(toolTimeoutMs).map((_value, failure) => failure === undefined),
+            cancellation(),
+          ]);
+          if (!delivered) console.warn(`[runner-service] step ${event.step.id} was not delivered to ${route.service}; the run continues`);
+        } else {
+          ctx.genericSend({
+            service: route.service,
+            method: "step",
+            key: input.workflowKey,
+            parameter: event.step,
+            inputSerde: restate.serde.json,
+          });
+        }
       }
       if (event.kind === "invocation" && route.events !== "step") {
         ctx.genericSend({
