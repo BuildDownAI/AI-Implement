@@ -1,0 +1,335 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult, type AddonManifest } from "../addon-loader.js";
+import { testDir } from "./helpers/test-dir.js";
+
+const VERSION = "2.0.1";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** A manifest as an add-on's author writes it, with a fresh id unless the test gives one. Overrides may make it invalid, so they are not typed. */
+function manifest(name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const valid: AddonManifest = { id: randomUUID(), name, title: `The ${name} add-on`, description: "Does one thing.", orchestratorMajor: 2 };
+  return { ...valid, ...overrides };
+}
+
+function addAddon(root: string, folder: string, source: string, file = "addon.ts"): void {
+  mkdirSync(join(root, folder), { recursive: true });
+  writeFileSync(join(root, folder, file), source);
+}
+
+function exportManifest(value: Record<string, unknown>): string {
+  return `export default ${JSON.stringify(value)};\n`;
+}
+
+/** The add-on's folder name, from the `addon.js` URL the loader imports. */
+function folderOf(url: string): string {
+  return new URL(url).pathname.split("/").at(-2) ?? "";
+}
+
+describe("loadAddons", () => {
+  it("returns an empty list when the root folder does not exist", async () => {
+    expect(await loadAddons({ root: join(testDir("addons"), "missing"), orchestratorVersion: VERSION })).toEqual([]);
+  });
+
+  it("ignores a file in the root", async () => {
+    const root = testDir("addons");
+    writeFileSync(join(root, "README.md"), "a file, not a folder\n");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{ name: "demo", state: "loaded", manifest: demo }]);
+  });
+
+  it("fails a folder with no addon.ts or addon.js as no-entry", async () => {
+    const root = testDir("addons");
+    addAddon(root, "empty", "no entry here\n", "notes.md");
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "empty", state: "failed", code: "no-entry", error: `${join(root, "empty")} has no addon.ts or addon.js` },
+    ]);
+  });
+
+  it("fails an entry that throws when it is imported as import-failed, a missing module inside it included", async () => {
+    const root = testDir("addons");
+    addAddon(root, "broken", 'import "./missing.js";\nexport default {};\n');
+    addAddon(root, "thrower", 'throw new Error("the add-on could not start");\n');
+
+    const [broken, thrower] = await loadAddons({ root, orchestratorVersion: VERSION });
+
+    expect(broken).toMatchObject({ name: "broken", state: "failed", code: "import-failed" });
+    expect(broken.state === "failed" && broken.error).toContain("missing.js");
+    expect(thrower).toEqual({ name: "thrower", state: "failed", code: "import-failed", error: "the add-on could not start" });
+  });
+
+  it("fails a missing default export, or one that fails the schema, as invalid-manifest naming the field at fault", async () => {
+    const root = testDir("addons");
+    addAddon(root, "badid", exportManifest(manifest("badid", { id: "2F1C9A3E-8B7D-4E21-9C0A-5D6E7F8A9B0C" })));
+    addAddon(root, "badname", exportManifest(manifest("badname", { name: "bad-name" })));
+    addAddon(root, "badunderscore", exportManifest(manifest("badunderscore", { name: "bad_name" })));
+    addAddon(root, "nodefault", "export const manifest = {};\n");
+    addAddon(root, "notitle", exportManifest(manifest("notitle", { title: "" })));
+    addAddon(root, "typo", exportManifest(manifest("typo", { orchestrator_major: 2 })));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "badid", state: "failed", code: "invalid-manifest", error: "id: must be a lowercase UUID" },
+      {
+        name: "badname",
+        state: "failed",
+        code: "invalid-manifest",
+        error: "name: must start with a lowercase letter and hold only lowercase letters and digits, at most 32",
+      },
+      {
+        name: "badunderscore",
+        state: "failed",
+        code: "invalid-manifest",
+        error: "name: must start with a lowercase letter and hold only lowercase letters and digits, at most 32",
+      },
+      { name: "nodefault", state: "failed", code: "invalid-manifest", error: "its entry, addon.ts (addon.js once built), has no default export" },
+      { name: "notitle", state: "failed", code: "invalid-manifest", error: expect.stringMatching(/^title: /) },
+      { name: "typo", state: "failed", code: "invalid-manifest", error: 'manifest: Unrecognized key: "orchestrator_major"' },
+    ]);
+  });
+
+  it("fails a manifest whose name differs from its folder as name-mismatch, naming both", async () => {
+    const root = testDir("addons");
+    addAddon(root, "demo", exportManifest(manifest("other")));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "demo", state: "failed", code: "name-mismatch", error: 'the manifest\'s name is "other" and its folder is "demo"' },
+    ]);
+  });
+
+  it("fails a manifest built for another major as wrong-major, naming both majors", async () => {
+    const root = testDir("addons");
+    addAddon(root, "oldmajor", exportManifest(manifest("oldmajor", { orchestratorMajor: 1 })));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "oldmajor", state: "failed", code: "wrong-major", error: "built for orchestrator major 1, and this orchestrator is major 2" },
+    ]);
+  });
+
+  it("fails both of two folders whose manifests give one id as duplicate-id, each naming the other", async () => {
+    const root = testDir("addons");
+    const id = randomUUID();
+    addAddon(root, "copy", exportManifest(manifest("copy", { id })));
+    addAddon(root, "demo", exportManifest(manifest("demo", { id })));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "copy", state: "failed", code: "duplicate-id", error: `its id ${id} is also the id of demo` },
+      { name: "demo", state: "failed", code: "duplicate-id", error: `its id ${id} is also the id of copy` },
+    ]);
+  });
+
+  it("loads a valid manifest written in TypeScript", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    const { orchestratorMajor, ...rest } = demo;
+    addAddon(root, "demo", `const major: number = ${String(orchestratorMajor)};\nexport default { ...${JSON.stringify(rest)}, orchestratorMajor: major };\n`);
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{ name: "demo", state: "loaded", manifest: demo }]);
+  });
+
+  it("loads a valid manifest from an addon.js entry alone, as the image holds", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo), "addon.js");
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{ name: "demo", state: "loaded", manifest: demo }]);
+  });
+
+  it("loads a valid add-on beside a failing one in the same call", async () => {
+    const root = testDir("addons");
+    addAddon(root, "broken", 'import "./missing.js";\nexport default {};\n');
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo));
+
+    const [broken, loaded] = await loadAddons({ root, orchestratorVersion: VERSION });
+
+    expect(broken).toMatchObject({ name: "broken", state: "failed", code: "import-failed" });
+    expect(loaded).toEqual({ name: "demo", state: "loaded", manifest: demo });
+  });
+
+  it("returns the results sorted by folder name, whatever order the folders were made in", async () => {
+    const root = testDir("addons");
+    const made = ["delta", "alpha", "golf", "bravo", "hotel", "charlie", "foxtrot", "echo"];
+    for (const name of made) addAddon(root, name, exportManifest(manifest(name)));
+
+    expect((await loadAddons({ root, orchestratorVersion: VERSION })).map((result) => result.name)).toEqual([...made].sort());
+  });
+
+  it("fails an add-on whose manifest throws while it is checked, and still loads the others", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo));
+    const { title: _title, ...rest } = manifest("getter");
+    addAddon(root, "getter", `export default { ...${JSON.stringify(rest)}, get title(): string { throw new Error("the title could not be computed"); } };\n`);
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "demo", state: "loaded", manifest: demo },
+      { name: "getter", state: "failed", code: "import-failed", error: "the title could not be computed" },
+    ]);
+  });
+
+  it("fails an add-on that throws a value with no text form, and still loads the others", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo));
+    const { title: _title, ...rest } = manifest("textless");
+    addAddon(root, "textless", `export default { ...${JSON.stringify(rest)}, get title(): string { throw Object.create(null); } };\n`);
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
+      { name: "demo", state: "loaded", manifest: demo },
+      { name: "textless", state: "failed", code: "import-failed", error: "it threw a value with no text form" },
+    ]);
+  });
+
+  it.each([
+    ["an object with no prototype", Object.create(null) as unknown, "it threw a value with no text form"],
+    ["a string", "the add-on threw a string", "the add-on threw a string"],
+    ["an error whose message is not text", Object.assign(new Error(), { message: 1n }) as unknown, "1"],
+  ])("reports an import that rejects with %s by its text", async (_label, thrown, error) => {
+    const root = testDir("addons");
+    addAddon(root, "thrower", "");
+    const importFn = (): Promise<unknown> => Promise.reject(thrown);
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, importFn })).toEqual([{ name: "thrower", state: "failed", code: "import-failed", error }]);
+  });
+
+  describe("an import that never finishes", () => {
+    /** A root with a valid add-on and one whose import never settles, imported through an importFn that touches no timer of its own. */
+    function hangingRoot(): { root: string; demo: Record<string, unknown>; importFn: (url: string) => Promise<unknown> } {
+      const root = testDir("addons");
+      const demo = manifest("demo");
+      addAddon(root, "demo", "");
+      addAddon(root, "hangs", "");
+      const importFn = (url: string): Promise<unknown> => (folderOf(url) === "hangs" ? new Promise(() => {}) : Promise.resolve({ default: demo }));
+      return { root, demo, importFn };
+    }
+
+    /**
+     * Settles `load` by fake time alone: unsettled one millisecond before `limitMs`, settled at it.
+     * The limit is counted in 30 ticks, so each limit here is a multiple of 30 milliseconds and its last tick lands on it exactly.
+     */
+    async function settleAtLimit(load: Promise<AddonLoadResult[]>, limitMs: number): Promise<AddonLoadResult[]> {
+      let results: AddonLoadResult[] | undefined;
+      void load.then((value) => {
+        results = value;
+      });
+      await vi.advanceTimersByTimeAsync(limitMs - 1);
+      expect(results).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(results).toBeDefined();
+      return results ?? [];
+    }
+
+    it("fails the hung add-on as import-failed at the time limit given, and loads the others", async () => {
+      vi.useFakeTimers();
+      const { root, demo, importFn } = hangingRoot();
+
+      expect(await settleAtLimit(loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 6_000 }), 6_000)).toEqual([
+        { name: "demo", state: "loaded", manifest: demo },
+        { name: "hangs", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
+      ]);
+    });
+
+    it("counts the limit in 30 firings, and leaves no timer behind", async () => {
+      vi.useFakeTimers();
+      const { root, importFn } = hangingRoot();
+      let results: AddonLoadResult[] | undefined;
+      void loadAddons({ root, orchestratorVersion: VERSION, importFn }).then((value) => {
+        results = value;
+      });
+
+      for (let firing = 1; firing < 30; firing += 1) await vi.advanceTimersToNextTimerAsync();
+      expect(results).toBeUndefined();
+      await vi.advanceTimersToNextTimerAsync();
+
+      expect(results?.find((result) => result.name === "hangs")).toMatchObject({ state: "failed", code: "import-failed" });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("fails two hung add-ons at the same limit, since they load side by side", async () => {
+      vi.useFakeTimers();
+      const root = testDir("addons");
+      addAddon(root, "first", "");
+      addAddon(root, "second", "");
+      const importFn = (): Promise<unknown> => new Promise(() => {});
+
+      expect(await settleAtLimit(loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 6_000 }), 6_000)).toEqual([
+        { name: "first", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
+        { name: "second", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
+      ]);
+    });
+
+    it("does not fail an add-on for the time another one held the thread", async () => {
+      const root = testDir("addons");
+      const blocker = manifest("blocker");
+      const waiter = manifest("waiter");
+      addAddon(root, "blocker", "");
+      addAddon(root, "waiter", "");
+      // Each evaluates in a later turn of the event loop, as a real import does: the blocker holds the thread for over three limits, and only then does the waiter start its short wait.
+      const importFn = (url: string): Promise<unknown> =>
+        new Promise((resolve) =>
+          setImmediate(() => {
+            if (folderOf(url) === "waiter") {
+              setTimeout(() => resolve({ default: waiter }), 1);
+              return;
+            }
+            const end = Date.now() + 100;
+            while (Date.now() < end) {
+              // Holds the thread, as a module's busy top-level code does.
+            }
+            resolve({ default: blocker });
+          }),
+        );
+
+      expect(await loadAddons({ root, orchestratorVersion: VERSION, importFn, importTimeLimitMs: 30 })).toEqual([
+        { name: "blocker", state: "loaded", manifest: blocker },
+        { name: "waiter", state: "loaded", manifest: waiter },
+      ]);
+    });
+
+    it("waits ADDON_IMPORT_TIME_LIMIT_MS when no time limit is given", async () => {
+      vi.useFakeTimers();
+      const { root, importFn } = hangingRoot();
+
+      const results = await settleAtLimit(loadAddons({ root, orchestratorVersion: VERSION, importFn }), ADDON_IMPORT_TIME_LIMIT_MS);
+
+      expect(results.find((result) => result.name === "hangs")).toEqual({
+        name: "hangs",
+        state: "failed",
+        code: "import-failed",
+        error: `did not finish importing within ${ADDON_IMPORT_TIME_LIMIT_MS} ms`,
+      });
+    });
+  });
+
+  it("keeps the 30-second import limit the design settled", () => {
+    expect(ADDON_IMPORT_TIME_LIMIT_MS).toBe(30_000);
+  });
+
+  it("checks the major against the package's own version when none is given", async () => {
+    const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+    const major = Number.parseInt(version, 10);
+    const root = testDir("addons");
+    const current = manifest("current", { orchestratorMajor: major });
+    addAddon(root, "current", exportManifest(current));
+    addAddon(root, "next", exportManifest(manifest("next", { orchestratorMajor: major + 1 })));
+
+    expect(await loadAddons({ root })).toEqual([
+      { name: "current", state: "loaded", manifest: current },
+      { name: "next", state: "failed", code: "wrong-major", error: `built for orchestrator major ${major + 1}, and this orchestrator is major ${major}` },
+    ]);
+  });
+
+  it("loads every add-on in the repository's own tree", async () => {
+    const failed = (await loadAddons()).filter((result) => result.state === "failed");
+
+    expect(failed).toEqual([]);
+  });
+});
