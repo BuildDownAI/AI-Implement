@@ -45,6 +45,7 @@ Two tiers, distinguished by what a file *is* rather than what it covers.
 | [ticketing-providers.md](ticketing-providers.md) | The `TicketingProvider` interface, the built-in and custom providers, per-mapping provider choice, how each provider finds work, mapping-key rules, and the limits of a mixed Linear/Jira deployment |
 | [unit-tests.md](unit-tests.md) | The default test suite: where tests live, what `npm test` runs, isolation from the machine (the environment scrub and its allowlist), how test files are type-checked, fakes, fixture builders and harnesses, and the CI jobs |
 | [bug-fix-tests.md](bug-fix-tests.md) | The bug-fix pattern: reproduce with a failing test before the fix, ship both in one pull request, which tier of test to write, and two worked examples |
+| [addons.md](addons.md) | Add-ons: where an add-on lives, its manifest and each field's rule, what the loader gives for each folder, how one add-on is kept from holding up another, and the import rule that keeps an add-on removable |
 
 Three references live outside this directory because they are consumed where the work happens rather than read on demand: `.env.example` is the canonical list of orchestrator environment variables, `CLAUDE.md` is the index that points at everything here, and `src/__tests__/helpers/README.md` lists the shared test helpers and where a new one goes, beside the code a test author is changing.
 

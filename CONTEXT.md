@@ -223,3 +223,21 @@ The deploy hold is the flag that stops new work while a self-deploy drains. The 
 The pull request link is the stored record that a pull request belongs to one issue. It holds the pull request's role (implementation or roll-up) and its outcome (open, merged, or closed without a merge). The orchestrator writes it when the pull request opens, and never prunes it.
 
 **Not to be confused with:** The run record, which is the row for one dispatched run. Run records are pruned; a pull request link is not.
+
+## Add-on
+
+An add-on is a feature that runs inside the orchestrator from its own folder, `src/addons/<name>/`. The add-on loader finds it by its folder, and deleting the folder removes it.
+
+**Not to be confused with:** A `custom/` file, which a fork uses to override a built-in or add to one.
+
+## Add-on manifest
+
+The add-on manifest is the default export of an add-on's `addon.ts`. It describes the add-on to the orchestrator: its id, its name, the title and description an operator sees, and the orchestrator major version it was built for.
+
+**Not to be confused with:** An image manifest, which describes a container image.
+
+## Add-on id
+
+The add-on id is the UUID in an add-on's manifest, written once when the add-on is created, which identifies the add-on for good.
+
+**Not to be confused with:** The add-on's name, the name of its folder and the prefix of the names it adds, which a later add-on can use again.
