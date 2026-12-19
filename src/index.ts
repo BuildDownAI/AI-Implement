@@ -4819,6 +4819,9 @@ async function main(): Promise<void> {
       source: source?.mode !== "unavailable" ? source : undefined,
       kgSourceRepo,
       config,
+      // A Fly or local Docker refresh serves its runner through Restate (AII-2532). A missing
+      // key keeps every launch on the callback path rather than failing the composition.
+      ...(restateSidecar.identityKey ? { restateIdentityKey: restateSidecar.identityKey } : {}),
       mintToken: getScopedInstallationToken,
       fetchTarball: fetchRepoTarball,
       fetchDefaultBranch: defaultFetchDefaultBranch,

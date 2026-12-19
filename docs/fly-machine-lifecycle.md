@@ -82,18 +82,20 @@ sequenceDiagram
     else started for this dispatch (a retry)
       Note over W: return it, no update or start
     else destroyed or 404
-      W->>F: create
+      W->>F: create (stamp durable_until)
     end
   end
   opt a machine was created
     W-)O: attach {dispatchId, machineId, app, attempt}
   end
-  Note over W: wait for report, cancel, or timeout
-  W->>F: stop (keep) on timeout or cancel
+  Note over W: served: register and call the runner, then wait for the call, cancel, or timeout<br/>callback: wait for report, cancel, or timeout
+  W->>F: stop (keep) on every exit with a runner
   W-)O: release {dispatchId}
   O->>F: clear env, stamp durable_until
   O-)O: expire {releasedAt} after idleTimeoutMs
 ```
+
+Both `create` paths — a first create and the create after `destroyed` or 404 — stamp `durable_until` at launch, so a served runner whose launch answer was lost is still reaped. The **workflow** stops the kept machine on every exit that had a runner (a report, a timeout, a cancel, a rejected registration, an unexpected error) through `endServedRunner`'s stop, which passes `keep`; it never destroys a Fly machine. The **object** then scrubs the stopped machine and stamps `durable_until` at release, and `expire` destroys it at the idle timeout. Only the object's `expire` / `destroy-unscrubbed` and the reaper's `durable-expired` destroy a kept machine.
 
 ### The dispatch step's decision table
 
