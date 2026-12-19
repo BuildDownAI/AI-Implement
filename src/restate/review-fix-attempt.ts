@@ -453,6 +453,13 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         if (!checked.ok) {
           return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
         }
+        // The web callback compares the marker with the authenticated attempt before it stores the
+        // result. Apply the same binding here: a valid marker naming another attempt (or another
+        // execution) must never reach the intake, because `recordResult` would store it under the
+        // attempt the marker names.
+        if (!sameScope(attempt, checked.value) || !resultMatchesExecution(checked.value, execution)) {
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
+        }
         validResult = checked.value;
 
         // 3. The AII-2497 intake. Its journaled step throws only for the 503 answer, so it retries

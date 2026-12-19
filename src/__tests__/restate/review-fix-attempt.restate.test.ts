@@ -1048,6 +1048,34 @@ describe("ReviewFixAttempt served runner contract", () => {
     }
   }, 30_000);
 
+  it.each(VARIANTS.map(([label]) => label))("a served answer marked for another attempt is not stored and cleans up once (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-foreign-marker-${label}-${randomUUID()}`;
+    // The marker is otherwise valid but names a different attempt. The web callback refuses that
+    // before it stores anything; the served path must refuse it before the intake too, or
+    // `recordResult` would store the result under the attempt the marker names.
+    const base = servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as {
+      reviewFix: Record<string, unknown>;
+    };
+    const body = { ...base, exitCode: 0, reviewFix: { ...base.reviewFix, attemptId: `${key}-other` } };
+    const runner = await startRawRunner(key, body);
+    const sc = seedFocusedScenario(key, env, runner.uri);
+    try {
+      const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      expect(sc.contractLog.filter((call) => call === "accept-result")).toHaveLength(0);
+      expect(sc.contractLog.filter((call) => call === "stop").length).toBeGreaterThanOrEqual(1);
+      expect(sc.contractLog.filter((call) => call === "finish")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "release:finalized")).toHaveLength(1);
+      const names = await runCommandNames(env, key);
+      expect(names).not.toContain("accept-served-runner-result");
+      expect(names).not.toContain("apply-approval-once");
+    } finally {
+      await runner.close();
+    }
+  }, 30_000);
+
   it.each(VARIANTS.map(([label]) => label))("a first stop that fails is requested again in the next round (%s)", async (label) => {
     const env = environments.get(label)!;
     const key = `served-stop-retry-${label}-${randomUUID()}`;
