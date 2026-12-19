@@ -97,6 +97,7 @@ Entry points for areas that are easy to miss. Each names the module to start fro
 |---|---|---|
 | Pipeline, steps, custom overrides | `src/pipeline/` | [docs/pipeline-architecture.md](docs/pipeline-architecture.md) |
 | Stored issue and pull request links | `src/pr-links.ts` | [docs/pull-request-links.md](docs/pull-request-links.md) |
+| GitHub reads for a project's unreleased changes (request budget, paged stops, conditional ETags) | `src/github.ts` | [docs/github-reads.md](docs/github-reads.md) |
 | Spotter PR and issue status read tools | `src/open-pulls.ts`, `src/issue-statuses.ts` | [docs/spotter-status-tools.md](docs/spotter-status-tools.md) |
 | Review findings → fix dispatches | `src/review-fix-queue.ts` | [docs/review-fix-rail.md](docs/review-fix-rail.md) |
 | Restate review-fix pilot setup, recovery, drain, rollback | `src/restate/review-fix-attempt.ts`, `src/restate/review-fix-pr.ts` | [docs/restate-review-fix-pilot.md](docs/restate-review-fix-pilot.md) |
