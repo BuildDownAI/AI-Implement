@@ -49,11 +49,14 @@ import { FlyMachineProfile, type FlyMachineProfileConfig } from "./fly-machine-p
 import { GhaRunProfile } from "./gha-run-profile.js";
 import type { BackendRunRead } from "../backend-run.js";
 import type { MachineExit } from "../fly-machines.js";
+import type { LocalRunnerServeInput } from "../local-docker.js";
 import { parseKgSourceRepo } from "../deploy.js";
 import type { Step } from "../pipeline/types.js";
 import type { RunConfigV1 } from "../run-config.js";
+import type { RunnerResultBody } from "../runner-callback.js";
 import { KG_REFRESH_RUNNER_STEPS, type KgRepoDefinition } from "./kg-refresh-types.js";
-import { acceptOwnedRunReport, readBoundedOwnedRun } from "./owned-run-lifecycle.js";
+import { acceptOwnedRunReport, endServedRunner, readBoundedOwnedRun, startServedRunner } from "./owned-run-lifecycle.js";
+import type { RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
 import { restateRetentionMs } from "./retention.js";
 
@@ -79,6 +82,13 @@ const GHA_EXECUTION_MODE = "github-actions";
 
 /** First wait between dispatch-step attempts; doubles. Fly's replace window after an `update` lasts seconds (AII-1192). */
 export const DISPATCH_RETRY_INITIAL_INTERVAL = { seconds: 3 };
+
+/**
+ * The served runner's registration retry interval (AII-2532). A runner's port is nearly always
+ * unreachable on the first attempt; the 60-second watch tick would start each refresh a minute
+ * late, so the shared registration helper retries every five seconds, as `PlanningRun` does.
+ */
+export const SERVED_RUNNER_REGISTRATION_TICK_MS = 5_000;
 
 /** The PR a dry-run reports back to — the wire shape of `KgDryRunReportTarget` (`src/kg-refresh.ts`). */
 export const kgDryRunReportSchema = z.object({
@@ -195,6 +205,8 @@ export interface KgDispatchInput {
   executionMode: string;
   /** The machine nonce derived for this attempt; null for GitHub Actions. A credential: it reaches the dispatcher and never a step result. */
   machineNonce: string | null;
+  /** Serve the runner as a Restate service (AII-2531/2532); absent keeps the callback path. */
+  serve?: LocalRunnerServeInput;
 }
 
 /** Explicit caller category covers admin sessions without email; older inputs use actorEmail. */
@@ -367,6 +379,29 @@ export interface KgRefreshWorkflowDependencies {
   readMachineRun(executionMode: string, jobId: string): Promise<BackendRunRead>;
   /** Stops a non-GitHub-Actions run (a Fly machine or a local container) by its backend id. `keep` stops a kept Fly machine instead of destroying it. */
   stopMachineRun(executionMode: string, jobId: string, keep?: boolean): Promise<boolean>;
+  /**
+   * The serve input the dispatch carries (AII-2532). Production supplies the Restate sidecar's
+   * identity key for Fly and local Docker; absent keeps every launch on the callback path.
+   */
+  serve?: LocalRunnerServeInput;
+  /**
+   * The serve readers for a marked run (AII-2532), bound by production to `servedRunnerReaders`.
+   * Required by a marked run: a marked run without them fails loudly rather than polling.
+   */
+  runnerRegistration?(executionMode: string, jobId: string): Pick<RunnerDeploymentRegistrationOptions, "readUri" | "readContainerState" | "register">;
+  /** Removes the runner's deployment after a served run. Required by a marked run. */
+  removeRunnerDeployment?(deploymentId: string): Promise<void> | void;
+  /** The one result conversion (`kgRefreshReportFrom`); required by a marked run. */
+  kgRefreshReportFrom?(body: RunnerResultBody): ReturnType<typeof import("../runner-callback.js").kgRefreshReportFrom>;
+  /** Moves the job row from `dispatched` to `running` after the runner registered. Required by a marked run. */
+  markStarted?(dispatchId: string): void | Promise<void>;
+  /**
+   * Test seam for the served intake's usage write. Production leaves it unset and uses
+   * `recordUsage`; the contract's intake-failure scenario makes the write fail through it.
+   */
+  recordUsage?(dispatchId: string, usage: RecordedUsage): void;
+  /** Test seam for the runner registration retry interval; production uses five seconds. */
+  servedRegistrationTickMs?: number;
   persistLastRefresh(outcome: RefreshOutcome): void;
   /** The kind is decided by the workflow, never inferred from `outcome.detail`. `meta.dispatchId` is the workflow key. */
   onOutcome(kind: KgOutcomeKind, outcome: RefreshOutcome, meta: KgOutcomeMeta): void | Promise<void>;
@@ -439,6 +474,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
   const totalDeadlineMs = deps.totalDeadlineMs ?? KG_REFRESH_TOTAL_DEADLINE_MS;
   const watchIntervalMs = deps.watchIntervalMs ?? KG_REFRESH_WATCH_INTERVAL_MS;
   const decisionTimeoutMs = deps.decisionTimeoutMs ?? KG_REFRESH_DECISION_TIMEOUT_MS;
+  const servedRegistrationTickMs = deps.servedRegistrationTickMs ?? SERVED_RUNNER_REGISTRATION_TICK_MS;
 
   async function runGate(
     ctx: WorkflowContext,
@@ -578,6 +614,14 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
     let heldPr: { number: number; branch: string | undefined } | undefined;
     // Set when the runner's report arrives: the machine is finished and may already belong to another run.
     let reported = false;
+    // The served runner (AII-2532): the mark is journaled in the dispatch result, so a run whose
+    // dispatch predates it keeps the callback path. These hold what the one end must release.
+    let serve = false;
+    let servedCall: restate.InvocationPromise<unknown> | undefined;
+    let servedCallEnded = false;
+    let servedDeploymentId: string | undefined;
+    let servedEnding = false;
+    let servedEnded = false;
     let recordReconcile: (n: number | string, found: { runId: number; logsUrl?: string }) => Promise<void> = async () => {};
 
     // Stops a Fly machine or local container. The run's result is already decided, so a
@@ -599,6 +643,31 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
         if (!(err instanceof restate.TerminalError)) throw err;
         ctx.console.error(`[KgRefresh] stop after ${reason} failed: dispatch ${dispatchId} backend ${executionMode}: ${err.message}`);
       }
+    }
+
+    /**
+     * The one end of a served runner (AII-2532). It runs on every exit that had a runner, and only
+     * once: the stop is the kept machine's stop, and the deployment is removed after it. A reported
+     * refresh is never stopped a second time, because by then the machine may belong to the next run.
+     * A stop failure is logged and never escapes, so the release still runs.
+     */
+    async function endServed(): Promise<void> {
+      if (servedEnding || servedEnded) return;
+      servedEnding = true;
+      try {
+        await endServedRunner(ctx, {
+          ...(servedCall ? { call: servedCall } : {}),
+          callEnded: servedCallEnded,
+          stop: () => stopMachine("served"),
+          removeDeployment: deps.removeRunnerDeployment!,
+          ...(servedDeploymentId !== undefined ? { deploymentId: servedDeploymentId } : {}),
+          label: "kg-refresh",
+        });
+      } catch (err) {
+        if (restate.internal.isSuspendedError(err)) throw err;
+        ctx.console.error(`[KgRefresh] ending the served runner failed for ${triggerId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      servedEnded = true;
     }
 
     /**
@@ -646,11 +715,16 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
       // A finished run's machine may already belong to another run; only a run still working is stopped.
       if (dispatched && !reported) {
         const isGha = dispatched.executionMode === GHA_EXECUTION_MODE;
-        if (runId !== undefined) {
-          await attempt("cancel-run", () => ctx.run("cancel-run", () => deps.cancelWorkflowRun(runId!)));
+        if (serve) {
+          // The served end cancels the open call, stops the machine and removes the deployment.
+          await attempt("end-served", () => endServed());
+        } else {
+          if (runId !== undefined) {
+            await attempt("cancel-run", () => ctx.run("cancel-run", () => deps.cancelWorkflowRun(runId!)));
+          }
+          await attempt("stop-machine", () => stopMachine("cancel"));
         }
-        await attempt("stop-machine", () => stopMachine("cancel"));
-        if (isGha && !bestEffort) {
+        if (isGha && !serve && !bestEffort) {
           let watchIndex = 0;
           let reconcileIndex = 0;
           const cancelAt = await ctx.date.now();
@@ -754,7 +828,10 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           }
           minted ??= deps.mintRunTokens({ dispatchId, ttlSeconds });
           const machineNonce = executionMode === GHA_EXECUTION_MODE ? null : deps.deriveMachineNonce(dispatchId, attempt);
-          const result = await deps.dispatch({ envelope, tokens: minted, dispatchId, machine, jobTimeoutMinutes, machineId: claim.machineId, executionMode, machineNonce });
+          const result = await deps.dispatch({
+            envelope, tokens: minted, dispatchId, machine, jobTimeoutMinutes, machineId: claim.machineId, executionMode, machineNonce,
+            ...(deps.serve !== undefined && { serve: deps.serve }),
+          });
           return {
             outcome: result.outcome, runId: result.runId, runUrl: result.runUrl,
             ...(result.reason !== undefined && { reason: result.reason }),
@@ -762,6 +839,9 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
             machineId: result.machineId ?? null, created: result.created === true,
             ...(result.app !== undefined && { app: result.app }),
             ...(result.replaced !== undefined && { replaced: result.replaced }),
+            // The sender's serve mark is the one the journal keeps (AII-2532): a run whose
+            // dispatch was journaled before this deploy has none and keeps the callback path.
+            ...(result.serve === true && { serve: true as const }),
           };
         },
         // Spaced so the retries can outlast a Fly replace window (AII-1192): 3 s, then 6 s.
@@ -775,6 +855,8 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
       );
 
       dispatched = dispatchResult;
+      // The journaled mark decides the path: a dispatch recorded before this deploy has none.
+      serve = dispatchResult.serve === true;
 
       // One-way and idempotent in the object; a replay after a crash here sends it again.
       // A reuse that carries the app also sends it, so a machine recorded without an app gets one.
@@ -1180,8 +1262,206 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
         return finish(outcome);
       }
 
+      /**
+       * The served path (AII-2532): the runner is a Restate service this workflow calls, so its
+       * steps are journaled as they happen and its death is seen at once. Every exit ends through
+       * `endServed`; a usable answer is converted and taken in exactly as the callback does.
+       */
+      async function runServed(
+        result: KgDispatchResult,
+      ): Promise<{ kind: "report"; value: KgRefreshReportBody } | { kind: "finished"; outcome: RefreshOutcome }> {
+        // A marked run without these is a composition fault, not a reason to fall back to polling.
+        const runnerRegistration = deps.runnerRegistration;
+        const removeRunnerDeployment = deps.removeRunnerDeployment;
+        const kgRefreshReportFrom = deps.kgRefreshReportFrom;
+        const markStarted = deps.markStarted;
+        if (!runnerRegistration || !removeRunnerDeployment || !kgRefreshReportFrom || !markStarted) {
+          throw new restate.TerminalError("served kg-refresh run requires the served dependencies");
+        }
+        const executionMode = result.executionMode;
+        const machineJobId = result.jobId;
+        const dispatchedAt = await ctx.date.now();
+        const bootstrapDeadlineAt = dispatchedAt + bootstrapDeadlineMs;
+        totalDeadlineAt = dispatchedAt + totalDeadlineMs;
+
+        async function finishFailure(code: string, detail: string, timedOut = false): Promise<{ kind: "finished"; outcome: RefreshOutcome }> {
+          ctx.set("step", "failed");
+          const at = await ctx.date.now();
+          const outcome = await failurePath(buildFailureOutcome(at, detail), code, timedOut ? { timedOut: true } : {});
+          return { kind: "finished", outcome: await finish(outcome) };
+        }
+
+        /**
+         * A served exit with no usable result: one terminal machine read, the stop, then
+         * `dispatch_lost`. The text keeps the machine's exit (including an OOM); with no exit it is
+         * the failed call's message, or the helper's no-exit text.
+         */
+        async function lost(callMessage?: string): Promise<{ kind: "finished"; outcome: RefreshOutcome }> {
+          const read = machineJobId
+            ? await readBoundedOwnedRun(ctx, "read-terminal-machine", () => deps.readMachineRun(executionMode, machineJobId), NO_MACHINE_EVIDENCE)
+            : NO_MACHINE_EVIDENCE;
+          await endServed();
+          const detail = read.exit ? describeMachineExit(read.exit) : (callMessage ?? describeMachineExit(null));
+          return finishFailure("dispatch_lost", detail);
+        }
+
+        try {
+          let started: Awaited<ReturnType<typeof startServedRunner>> | undefined;
+          try {
+            started = await startServedRunner(ctx, {
+              ...runnerRegistration(executionMode, machineJobId ?? dispatchId),
+              expectedServiceName: `Runner_${dispatchId}`,
+              bootstrapDeadlineAt,
+              sleepMs: servedRegistrationTickMs,
+              onAccepted: (accepted) => { servedDeploymentId = accepted; },
+            });
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err)) throw err;
+            started = undefined;
+          }
+
+          // A Stop or a Restate cancel during registration is seen when the registration ends.
+          // Both end in the present cancel cleanup, with whatever the registration returned.
+          const stopSignal = await ctx.promise<string>("cancel").peek();
+          let restateCancelled = false;
+          try {
+            await restate.RestatePromise.race([cancelArm(), ctx.sleep(1)]);
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err)) throw err;
+            if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+            restateCancelled = true;
+          }
+          if (stopSignal !== undefined || restateCancelled) {
+            if (started?.ok) {
+              servedDeploymentId = started.deploymentId;
+              servedCall = started.call;
+            }
+            return { kind: "finished", outcome: await cleanupCancelled(stopSignal !== undefined ? "signal" : "restate") };
+          }
+
+          if (!started) {
+            // A registration error that is not a suspension: end the runner, then let the outer
+            // catch classify it as a workflow error.
+            await endServed();
+            throw new restate.TerminalError("served kg-refresh registration failed");
+          }
+          if (!started.ok) {
+            // A runner that exited before it registered has no result: read the machine, stop it.
+            if (started.reason === "exited") return await lost();
+            await endServed();
+            if (started.reason === "bootstrap timeout") {
+              return finishFailure("bootstrap_timeout", "no progress signal within the bootstrap deadline", true);
+            }
+            return finishFailure("dispatch_rejected", "dispatch was rejected: runner registration was rejected");
+          }
+
+          // Store both before the journaled step: a cancel inside it must still find the open call.
+          servedDeploymentId = started.deploymentId;
+          servedCall = started.call;
+          await ctx.run("runner-started", async () => { await markStarted(dispatchId); });
+          ctx.set("step", "wait");
+
+          let event: Awaited<ReturnType<typeof awaitOwnedRun>>;
+          try {
+            event = await awaitOwnedRun(ctx, {
+              signals: ["cancel"],
+              resultSignal: "runner-ended",
+              totalDeadlineAt,
+              tickMs: watchIntervalMs,
+              startedSeen: true,
+              callArm: servedCall,
+              cancelArm,
+            });
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err)) throw err;
+            if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+            // A Restate cancel. A killed call is reported as `call_failed`, never as this throw.
+            return { kind: "finished", outcome: await cleanupCancelled("restate") };
+          }
+
+          if (event.kind === "signal" && event.name === "cancel") {
+            return { kind: "finished", outcome: await cleanupCancelled("signal") };
+          }
+          if (event.kind === "total_timeout" || event.kind === "bootstrap_timeout") {
+            await endServed();
+            return finishFailure(
+              event.kind === "bootstrap_timeout" ? "bootstrap_timeout" : "timed_out",
+              event.kind === "bootstrap_timeout" ? "no progress signal within the bootstrap deadline" : "no report within the total deadline",
+              true,
+            );
+          }
+          if (event.kind === "call_failed") {
+            servedCallEnded = true;
+            return await lost(event.message);
+          }
+          if (event.kind !== "call_ended") {
+            // This wait has no status read, so no other event can occur.
+            servedCallEnded = true;
+            return await lost();
+          }
+
+          servedCallEnded = true;
+          let body: unknown;
+          try {
+            body = await servedCall;
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err)) throw err;
+            return await lost(err instanceof Error ? err.message : undefined);
+          }
+
+          // The callback path's checks on a refresh result, in its order: object, phase, outcome,
+          // comments, a `reviewFix` marker (which the callback routes before kg-refresh), then the
+          // conversion. Ownership is by construction: this is `Runner_<dispatchId>`.
+          const record = body !== null && typeof body === "object" && !Array.isArray(body) ? body as RunnerResultBody : undefined;
+          if (!record || record.phase !== "kg-refresh") return await lost();
+          if (record.outcome !== "success" && record.outcome !== "failure") return await lost();
+          if (!Array.isArray(record.comments)) return await lost();
+          for (const comment of record.comments) {
+            if (!comment || typeof comment !== "object" || typeof (comment as { body?: unknown }).body !== "string") return await lost();
+          }
+          if ((record as { reviewFix?: unknown }).reviewFix !== undefined) return await lost();
+          const converted = kgRefreshReportFrom(record);
+          if (!converted.ok) return await lost();
+
+          // The runner is finished: end it before the report is taken in, so the machine is free
+          // for the next refresh. `reported` then keeps every later path from stopping it again.
+          await endServed();
+          reported = true;
+          try {
+            await acceptOwnedRunReport(ctx, "report", converted.report, (value) => {
+              if (value.usage) (deps.recordUsage ?? recordUsage)(dispatchId, value.usage);
+            });
+          } catch (err) {
+            // A conflicting report is a failed intake, never a Restate cancel: the outer catch
+            // classifies every other error, and a 409 here would be read as a cancel.
+            if (restate.internal.isSuspendedError(err)) throw err;
+            if (err instanceof restate.TerminalError && err.code === 409) {
+              throw new restate.TerminalError(`kg-refresh report intake failed: ${err.message}`);
+            }
+            throw err;
+          }
+          return { kind: "report", value: converted.report };
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err)) throw err;
+          if (err instanceof restate.TerminalError && err.code === 409 && !lockLost) {
+            // A Restate cancel that surfaced outside the wait: still a cancel, never a failure.
+            return { kind: "finished", outcome: await cleanupCancelled("restate") };
+          }
+          // Every other error still ends the runner; the outer catch writes the workflow error.
+          await endServed();
+          throw err;
+        }
+      }
+
       ctx.set("step", "await-progress");
-      const waitResult = await waitForOutcome();
+      let waitResult: WaitOutcome;
+      if (serve) {
+        const served = await runServed(dispatchResult);
+        if (served.kind === "finished") return served.outcome;
+        waitResult = served;
+      } else {
+        waitResult = await waitForOutcome();
+      }
 
       if (waitResult.kind === "bootstrap_timeout" || waitResult.kind === "total_timeout") {
         if (isGha && runId !== undefined) {
@@ -1362,6 +1642,8 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
         ctx.console.log(`[KgRefresh] cancelled by Restate at step ${(await ctx.get<string>("step")) ?? "unknown"}: dispatch ${dispatchId}`);
         return cleanupCancelled("restate");
       }
+      // A served runner is ended before the failure path, so no error leaves a working runner behind.
+      if (serve) await endServed();
       // A held PR is closed before the failure path, so the run never ends leaving it open with no owner.
       if (heldPr) {
         ctx.set("step", "closing");
@@ -1396,7 +1678,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
     // Only original runs dispatch a runner; resumed runs consume the held report instead.
     const dispatchId = (await ctx.get<string>("triggerId"))!;
     try {
-      const result = await acceptOwnedRunReport(ctx, "report", body, (value) => value.usage && recordUsage(dispatchId, value.usage));
+      const result = await acceptOwnedRunReport(ctx, "report", body, (value) => value.usage && (deps.recordUsage ?? recordUsage)(dispatchId, value.usage));
       return { ...result, fingerprint: ownedRunReportFingerprint(body) };
     } catch (err) {
       // Preserve the KG callback's existing conflict diagnostic; intake owns the decision.
@@ -1411,22 +1693,33 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
     }
   }
 
+  /**
+   * The one step recorder shared by the HTTP callback's `progress` and the served runner's `step`
+   * (AII-2532). Step promises are evidence for `status`, never wait signals (ADR 034), and a shared
+   * handler cannot write state. Promise names stay bounded (ids x 2): an id outside the pipeline is
+   * accepted and ignored. A late report from a machine that is shutting down is not an error.
+   */
+  async function recordRunnerStep(ctx: WorkflowSharedContext, step: Step | undefined): Promise<void> {
+    if (!step || typeof step.id !== "string") return;
+    if (!(KG_REFRESH_RUNNER_STEPS as readonly string[]).includes(step.id)) return;
+    if (await ctx.get<boolean>("completed")) return;
+    const stepPromise = ctx.promise<Step>(`step:${step.id}:${step.status === "running" ? "running" : "ended"}`);
+    if (await stepPromise.peek() === undefined) await stepPromise.resolve(step);
+  }
+
   async function progress(ctx: WorkflowSharedContext, raw: { step?: Step }): Promise<void> {
     await requireStarted(ctx);
     // Producers: handleRunnerProgress in src/runner-callback.ts, and the `watch` read in waitForOutcome (this file).
     const promise = ctx.promise<boolean>("progress");
     if (await promise.peek() === undefined) await promise.resolve(true);
-
-    // Step promises are evidence for `status`, never wait signals (ADR 034). A shared handler cannot write state.
-    const step = raw?.step;
-    if (!step || typeof step.id !== "string") return;
-    // Promise names stay bounded (ids x 2): an id outside the pipeline is accepted and ignored.
-    if (!(KG_REFRESH_RUNNER_STEPS as readonly string[]).includes(step.id)) return;
-    // A late report from a machine that is shutting down is not an error.
-    if (await ctx.get<boolean>("completed")) return;
     // Producer: handleRunnerProgress in src/runner-callback.ts (the step body arrives redacted).
-    const stepPromise = ctx.promise<Step>(`step:${step.id}:${step.status === "running" ? "running" : "ended"}`);
-    if (await stepPromise.peek() === undefined) await stepPromise.resolve(step);
+    await recordRunnerStep(ctx, raw?.step);
+  }
+
+  /** A served runner's step (AII-2532). The runner sends a bare `Step`, unlike the callback's `{ step }`. */
+  async function step(ctx: WorkflowSharedContext, value: Step): Promise<void> {
+    await requireStarted(ctx);
+    await recordRunnerStep(ctx, value);
   }
 
   const pastMerge = () => new restate.TerminalError(KG_REFRESH_PAST_MERGE_MESSAGE, { errorCode: 409 });
@@ -1520,6 +1813,9 @@ function toStepRecord(step: Step): KgRefreshStepRecord {
         idempotencyRetention: retentionMs,
       }, report),
       progress: restate.handlers.workflow.shared(progress),
+      // A served runner reports each step with a call (AII-2531/2532), because the report builds
+      // its table from these promises and a send has no order.
+      step: restate.handlers.workflow.shared<void, Step>({ journalRetention: retentionMs }, step),
       cancel: restate.handlers.workflow.shared({
         journalRetention: retentionMs,
         idempotencyRetention: retentionMs,

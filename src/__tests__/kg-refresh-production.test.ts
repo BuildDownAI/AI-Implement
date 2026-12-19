@@ -186,6 +186,26 @@ describe("createProductionKgRefreshServices", () => {
     expect(deps.dispatchRetryInitialIntervalMs).toBeUndefined();
   });
 
+  it("passes the identity-key serve input and every dependency a marked run needs (AII-2532)", () => {
+    createProductionKgRefreshServices(makeInput({ restateIdentityKey: "publickeyv1_test" }));
+    const deps = capturedWorkflowDeps.current!;
+    expect(deps.serve).toEqual({ identityKey: "publickeyv1_test" });
+    expect(deps.runnerRegistration).toBeTypeOf("function");
+    expect(deps.removeRunnerDeployment).toBeTypeOf("function");
+    expect(deps.kgRefreshReportFrom).toBeTypeOf("function");
+    expect(deps.markStarted).toBeTypeOf("function");
+    // The conversion is the callback's own, with its `partCounts` rule.
+    expect(deps.kgRefreshReportFrom!({ phase: "kg-refresh", outcome: "success", comments: [], partCounts: { a: 1 } } as never))
+      .toMatchObject({ ok: true, report: { ok: true, partCounts: { a: 1 } } });
+    expect(deps.kgRefreshReportFrom!({ phase: "kg-refresh", outcome: "success", comments: [], partCounts: { a: -1 } } as never))
+      .toEqual({ ok: false, error: "invalid_part_counts" });
+  });
+
+  it("omits the serve input without an identity key", () => {
+    createProductionKgRefreshServices(makeInput());
+    expect(capturedWorkflowDeps.current!.serve).toBeUndefined();
+  });
+
   it("persists a failed preflight as a preflight-gate outcome", () => {
     const persistLastRefresh = vi.fn();
     const { toolDeps } = createProductionKgRefreshServices(makeInput({ persistLastRefresh }));
@@ -524,6 +544,16 @@ describe("row projections (real log.ts, scratch database)", () => {
       prod.recordKgDispatchRow(record);
       expect(db.prepare("SELECT trigger FROM dispatch_log").all()).toEqual([{ trigger: expected }]);
       expect(log.listLog()[0].trigger).toBe(expected);
+    });
+  });
+
+  it("markStarted moves a dispatched row to running (AII-2532)", async () => {
+    await withScratchDb(async (log, prod) => {
+      prod.createProductionKgRefreshServices(makeInput({ restateIdentityKey: "publickeyv1_test" }));
+      const id = log.appendLogIfAbsent({ issueId: "kg-refresh", phase: "kg-refresh", dispatchId: "d-served", executionMode: "fly-machines", repo: "acme/kg" });
+      expect(log.getJobById(id)?.status).toBe("dispatched");
+      await capturedWorkflowDeps.current!.markStarted!("d-served");
+      expect(log.getJobById(id)?.status).toBe("running");
     });
   });
 

@@ -844,9 +844,16 @@ runner-callback endpoints that give this run kind its privileged access without 
 long-lived credential to the runner. AII-495 wires `POST /api/kg/refresh` to dispatch the runner
 when the source repo has no newer snapshot: the orchestrator mints a run token, encodes a
 `RunConfigV1` with `runnerPhase: "kg-refresh"`, and dispatches via Fly Machines or local Docker. A KG refresh goes to Fly Machines in every runner mode except `local` (local Docker); with no Fly sessions app configured the dispatch step fails and the run ends `dispatch_rejected` (the GitHub Actions fallback is AII-1110). The machine size comes from the `FlyMachineProfile` object under key `kg-refresh`, which the `KgRefresh` workflow reads once, journaled, before its `dispatch` step, so a replay reuses the same size. The default is 2 performance CPUs / 8192 MB; an admin changes it with `set_fly_machine_profile` or from the KG Pipelines page (the same `kg-refresh` profile), and `get_kg_status` reports it as `flyMachine` (`{ ...config, source }`, `source` `profile` or `default`). The mapping's `machineCpus` / `machineMemoryMb` size issue runs only, not a KG run.
-When the runner completes, it calls `POST /api/runner/result` which routes to `onRunnerComplete` in
-`src/kg-refresh.ts`. If a `snapshotCommit` SHA is included, the orchestrator verifies the commit is
-visible via the GitHub API (one retry for git-cache lag) before starting the local staging rail.
+On Fly Machines and local Docker the runner is now **served** (AII-2532): the launch carries the
+Restate sidecar's identity key, the dispatch result keeps `serve: true`, and `KgRefresh` calls
+`Runner_<dispatchId>.run`. The call's return body is the report; its steps arrive at the workflow's
+`step` handler. `endServedRunner` stops the kept machine on every exit that had a runner (a Fly
+machine is stopped, never destroyed) and removes the deployment before
+`FlyMachineProfile.release`, which scrubs the stopped machine and stamps `durable_until`. A GitHub
+Actions refresh, and a knowledge graph repository that pins its own runner image, still call
+`POST /api/runner/result`; that path routes to `onRunnerComplete` in `src/kg-refresh.ts`. If a
+`snapshotCommit` SHA is included, the orchestrator verifies the commit is visible via the GitHub API
+(one retry for git-cache lag) before starting the local staging rail.
 
 The tracker-data callback endpoint requires a `kg-refresh`-phase progress token (multi-use, `consume: false`);
 any other phase or a missing/invalid token receives `403 Unauthorized` with no distinguishing body.
