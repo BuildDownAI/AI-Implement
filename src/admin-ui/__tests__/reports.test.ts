@@ -44,8 +44,9 @@ describe("reports page", () => {
     expect(reportsScript).toContain("window.loadReports = loadReports");
   });
 
-  it("calls /api/report", () => {
-    expect(reportsScript).toContain("/api/report");
+  it("reads the fleet report through the get_fleet_report tool", () => {
+    expect(reportsScript).toContain("/api/tools/get_fleet_report");
+    expect(reportsScript).not.toContain("/api/report");
   });
 
   it("runaways link to the runners page", () => {
@@ -81,7 +82,7 @@ const baseReport: FleetReport = {
   byProvider: [],
   abTest: [],
   byRepo: [
-    { repo: "org/repo-a", jobs: 10, issues: 8, completed: 7, failed: 2, merged: 5, avgPasses: 1.5, costUsd: 12.34 },
+    { repo: "org/repo-a", jobs: 10, issues: 8, completed: 7, failed: 2, merged: 5, avgPasses: 1.5, costUsd: 12.34, estimatedCostUsd: null },
   ],
   oneShotPct: 0.6,
   eventualPct: 0.8,
@@ -97,7 +98,13 @@ function mountPage(report: FleetReport, jobs: unknown[] = []): { win: Record<str
   const dom = new JSDOM(`<!DOCTYPE html><body>${reportsHtml}</body>`, { runScripts: "dangerously" });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const win = dom.window as any as Record<string, unknown> & { loadReports: () => Promise<void> };
-  win["api"] = async (url: string) => ({ ok: true, status: 200, json: async () => (url.startsWith("/api/log") ? jobs : report) });
+  // The tool route answers the MCP envelope; build it at call time so a test that
+  // changes `report` after mounting still sees its own data.
+  win["api"] = async (url: string) => ({
+    ok: true,
+    status: 200,
+    json: async () => (url.startsWith("/api/log") ? jobs : { content: [{ type: "text", text: JSON.stringify(report) }], isError: false }),
+  });
   win["escAttr"] = (s: string) => (win["esc"] as (value: string) => string)(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   win["esc"] = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   win["registerPage"] = () => {};
@@ -275,8 +282,7 @@ describe("reports page render", () => {
     expect(Array.from(row.querySelectorAll("td")).slice(11, 15).map(cell => cell.textContent)).toEqual(["100.0%", "1", "50.0%", "1.0"]);
     expect(row.textContent).toContain("<provider>model<x>");
     expect(row.querySelector("provider")).toBeNull();
-    expect(row.textContent).toContain("—$0.00");
-    expect(row.textContent).not.toContain("99");
+    expect(row.textContent).toContain("$99.00 estimate");
     const nullableReport: FleetReport = { ...report, byModel: [{ ...report.byModel[0]!, approvedJobs: null, approvedPct: null }] };
     const nullable = mountPage(nullableReport);
     await nullable.win.loadReports();
@@ -284,6 +290,59 @@ describe("reports page render", () => {
     delete (report as Partial<FleetReport>).byModel;
     await win.loadReports();
     expect(doc.querySelectorAll("#reports-model-body tr").length).toBe(0);
+  });
+
+  const model = (over: Partial<FleetReport["byModel"][number]>): FleetReport["byModel"][number] => ({
+    stage: "implementation", agent: "codex", provider: "openai", model: "m", calls: 1,
+    failedCalls: 0, timedOutCalls: 0, tokensIn: null, tokensOut: null, costUsd: null,
+    estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0,
+    jobs: 0, oneShotPct: null, approvedJobs: null, approvedPct: null, avgPasses: null,
+    avgDurationMs: null, stoppedJobs: null, ...over,
+  });
+
+  it("shows one total cost and formats each cost with its estimate", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      byModel: [
+        model({ costUsd: null, estimatedCostUsd: null }),
+        model({ costUsd: 12.34, estimatedCostUsd: null }),
+        model({ costUsd: 0, estimatedCostUsd: null }),
+        model({ costUsd: null, estimatedCostUsd: 4.5 }),
+        model({ costUsd: 12.34, estimatedCostUsd: 4.5 }),
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const cells = Array.from(
+      doc.querySelectorAll("#reports-model-body tr"),
+      (row) => row.querySelectorAll("td")[9]!.textContent,
+    );
+    expect(cells).toEqual(["—", "$12.34", "$0.00", "$4.50 estimate", "$16.84 ($4.50 estimate)"]);
+    expect(doc.getElementById("reports-total-cost")!.textContent).toBe("Total cost, last 30 days: $33.68 (includes $9.00 estimate)");
+  });
+
+  it("starts and stays at the em dash when the read fails or the report has no cost", async () => {
+    const fresh = mountPage(baseReport);
+    expect(fresh.doc.getElementById("reports-total-cost")!.textContent).toBe("—");
+
+    const noData = mountPage({ ...baseReport, byModel: [] });
+    await noData.win.loadReports();
+    expect(noData.doc.getElementById("reports-total-cost")!.textContent).toBe("Total cost, last 30 days: —");
+
+    const withCost: FleetReport = { ...baseReport, byModel: [model({ costUsd: 1 })] };
+    const answers = [
+      { ok: false, status: 503, json: async () => ({}) },
+      { ok: true, status: 200, json: async () => ({ isError: true, content: [] }) },
+      { ok: true, status: 200, json: async () => ({ isError: false, content: [{ type: "text", text: "not json" }] }) },
+    ];
+    for (const answer of answers) {
+      const { win, doc } = mountPage(withCost);
+      await win.loadReports();
+      expect(doc.getElementById("reports-total-cost")!.textContent).toBe("Total cost, last 30 days: $1.00");
+      win["api"] = async (url: string) => (url.startsWith("/api/log") ? { ok: true, status: 200, json: async () => [] } : answer);
+      await win.loadReports();
+      expect(doc.getElementById("reports-total-cost")!.textContent).toBe("—");
+    }
   });
 });
 

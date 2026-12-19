@@ -130,7 +130,7 @@ import { getInstallationToken, mintSourceTokenOrJwt, getScopedInstallationToken 
 import { GitHubApiError } from "./github-errors.js";
 import { listRepoBranchesAndTags, getRepoDefaultBranch, fetchRepoTarball } from "./github.js";
 import { listCustomizations } from "./customizations.js";
-import { getFleetReport, restateRefForJob } from "./report-card.js";
+import { restateRefForJob } from "./report-card.js";
 import { inspectPipelinesAndSteps } from "./inspect-pipeline-graph.js";
 import { TicketingConfigError, validateTicketingConfig, type TicketingMappingConfig } from "./providers/ticketing-config.js";
 import { FilesystemProvider } from "./providers/filesystem.js";
@@ -1506,18 +1506,6 @@ export function handleAdminRequest(
         ),
         jiraSiteUrl: process.env.JIRA_SITE_URL ?? null,
       });
-      return true;
-    }
-
-    if ((url === "/api/report" || url.startsWith("/api/report?")) && method === "GET") {
-      const qs = url.includes("?") ? url.slice(url.indexOf("?") + 1) : "";
-      const p = new URLSearchParams(qs);
-      const daysRaw = p.get("days");
-      const projectParam = p.get("project") || undefined;
-      const daysNum = daysRaw ? parseInt(daysRaw, 10) : NaN;
-      const days = Number.isFinite(daysNum) && daysNum > 0 ? daysNum : undefined;
-      const report = getFleetReport({ days, repo: projectParam });
-      json(res, 200, report);
       return true;
     }
 

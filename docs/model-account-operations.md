@@ -330,9 +330,9 @@ The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`) and `byKind` breakdown are served only through the
 `get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
 (with `byKind` in fleet A/B groups). The Reports page at `/admin#reports`
-does not render the list-price estimate: the Control Plane orchestrator page owns
-that display. The Reports page's cost columns use reported `costUsd` (and the
-planning cohort's `avgCostUsd`).
+does not render the list-price fields: the Control Plane orchestrator page owns
+that display. The Reports page's cost columns show the reported `costUsd` plus
+`estimatedCostUsd` (and the planning cohort's `avgCostUsd` does not change).
 
 Every stage is measured with the same run-outcome columns: `issues`, `movedIssues`, `jobs`,
 `oneShotPct`, `approvedJobs`, `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`,
