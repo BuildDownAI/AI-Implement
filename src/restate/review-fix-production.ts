@@ -63,6 +63,23 @@ export interface ReviewFixProductionConfig {
   restateIdentityKey?: string | null;
 }
 
+/**
+ * Supplies the Restate request-identity key to the review-fix composition without spreading the
+ * configuration. A spread reads `flySessionsToken`/`flySessionsApp`/`flySessionsRegion` once and
+ * replaces their getters with frozen values; the RunnerBackend cache loads after composition, so a
+ * captured null app would refuse every Fly attempt as unconfigured and later backend edits would
+ * never reach the services (AII-2540). `Object.create` keeps the source object (and its live
+ * getters) as the prototype and adds only the key.
+ */
+export function withReviewFixRestateIdentityKey(
+  config: ReviewFixProductionConfig,
+  restateIdentityKey: string | null | undefined,
+): ReviewFixProductionConfig {
+  return Object.create(config, {
+    restateIdentityKey: { value: restateIdentityKey, enumerable: true },
+  }) as ReviewFixProductionConfig;
+}
+
 /** Mapping identity stays available to already-admitted legacy GHA attempts across runner-mode changes. */
 function mappedEntry(scope: ScopedPrIdentity): [string, RepoMapping] | null {
   return Object.entries(getMappings()).find(([, candidate]) =>

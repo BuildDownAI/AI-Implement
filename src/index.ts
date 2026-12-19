@@ -170,7 +170,7 @@ import {
   setVolumeSnapshotRetentionDays,
 } from "./restate/retention.js";
 import { applyVolumeSnapshotRetention, applyVolumeSnapshotRetentionAtBoot } from "./fly-volumes.js";
-import { createProductionReviewFixServices } from "./restate/review-fix-production.js";
+import { createProductionReviewFixServices, withReviewFixRestateIdentityKey } from "./restate/review-fix-production.js";
 import { sweepOnRegistered } from "./webhook-redelivery.js";
 import { findKgMapping, createKgFindRunByTitle, createProductionKgRefreshServices, bindKeptMachineFly } from "./restate/kg-refresh-production.js";
 import { createKgRepo } from "./restate/kg-repo.js";
@@ -4802,7 +4802,9 @@ async function main(): Promise<void> {
   console.log(`[restate] retention ${getRestateRetentionDays()} days`);
   // Fire-and-forget: the helper never throws, and boot must not wait on Fly.
   void applyVolumeSnapshotRetentionAtBoot(config.flyDeployToken, process.env.FLY_APP_NAME, getVolumeSnapshotRetentionDays);
-  const reviewFixServices = createProductionReviewFixServices({ ...config, restateIdentityKey: restateSidecar.identityKey },
+  // Keep the live configuration getters: a spread would freeze the Fly app/region read at boot,
+  // before the RunnerBackend cache loads (AII-2540).
+  const reviewFixServices = createProductionReviewFixServices(withReviewFixRestateIdentityKey(config, restateSidecar.identityKey),
     registry, reviewFixAttemptStore, submitLateExternalReview, getModelAuthRuntime(config),
     (mapping, issueId, subject, repo, prNumber, budget) => parkRestatePrBudget(config, registry, mapping, issueId, subject, repo, prNumber, budget),
     undefined,

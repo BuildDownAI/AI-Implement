@@ -21,7 +21,8 @@ import { initSettingsTable } from "../../runner-mode.js";
 import { initLogTable } from "../../log.js";
 import * as profiles from "../../agent-config-store.js";
 import { createModelAuthRuntime, type ModelAuthRuntime } from "../../model-auth-runtime.js";
-import { createProductionReviewFixServices } from "../../restate/review-fix-production.js";
+import { createProductionReviewFixServices, withReviewFixRestateIdentityKey } from "../../restate/review-fix-production.js";
+import { getFlySessionsConfig, refreshRunnerBackendCache, resetRunnerBackendCache } from "../../orchestrator-settings.js";
 import { SqliteReviewFixAttemptStore } from "../../review-fix-attempt-store.js";
 import { decodeTrustedRunConfig } from "../../run-config.js";
 import { upsertReviewFinding } from "../../review-ledger-store.js";
@@ -48,7 +49,8 @@ const CONFIG = {
 };
 
 const state = vi.hoisted(() => ({
-  containers: [] as Array<{ snapshot: unknown; bearer: string; backend: string; name: string }>,
+  containers: [] as Array<{ snapshot: unknown; bearer: string; backend: string; name: string;
+    flySessionsApp: string; flySessionsRegion: string | null }>,
   fault: null as null | "lost acknowledgement" | "attachment failure",
   recovering: false,
   dispatched: [] as Array<Record<string, unknown>>,
@@ -77,7 +79,8 @@ vi.mock("../../gapfill-launch.js", async original => ({ ...await original<typeof
   dispatchFlyGapfill: async (input: import("../../gapfill-launch.js").DispatchFlyGapfillInput) => {
     expect(input.implementationSandbox).toEqual({ sandbox: "runner-isolated" });
     if (input.decision.kind !== "launch") throw new Error("expected managed Fly launch");
-    state.containers.push({ snapshot: input.decision.snapshot, bearer: input.decision.takeBootstrap()!.bearer, backend: "fly-machines", name: input.runName! });
+    state.containers.push({ snapshot: input.decision.snapshot, bearer: input.decision.takeBootstrap()!.bearer, backend: "fly-machines", name: input.runName!,
+      flySessionsApp: input.flySessionsApp, flySessionsRegion: input.flySessionsRegion });
     input.onBeforeLaunch?.({ cpus: 2, memoryMb: 4096, cpuKind: "shared" }, "synthetic-container-nonce", "runner");
     if (state.fault === "lost acknowledgement") throw new Error("lost acknowledgement");
     return { machine: { id: `managed-fly-${state.containers.length}` } };
@@ -86,7 +89,8 @@ vi.mock("../../gapfill-launch.js", async original => ({ ...await original<typeof
 vi.mock("../../local-gapfill.js", () => ({
   dispatchLocalGapfill: async (input: import("../../local-gapfill.js").DispatchLocalGapfillInput) => {
     const decision = input.managed!.decision;
-    state.containers.push({ snapshot: decision.snapshot, bearer: decision.takeBootstrap()!.bearer, backend: "local-docker", name: input.runName! });
+    state.containers.push({ snapshot: decision.snapshot, bearer: decision.takeBootstrap()!.bearer, backend: "local-docker", name: input.runName!,
+      flySessionsApp: "", flySessionsRegion: null });
     input.onBeforeLaunch?.("synthetic-container-nonce");
     if (state.fault === "lost acknowledgement") throw new Error("lost acknowledgement");
     return { containerId: `managed-local-${state.containers.length}` };
@@ -690,5 +694,98 @@ describe("Restate managed Codex review-fix on GHA: production composition", () =
       }, 90_000);
     }
   }
+
+  // AII-2540: the production composition must keep the live configuration getters. A spread
+  // (`{ ...config, restateIdentityKey }`) reads `flySessionsApp`/`flySessionsRegion` once, before
+  // the RunnerBackend cache loads, and freezes the null values for every consumer.
+  describe("Restate managed Fly review-fix: live RunnerBackend configuration", () => {
+    let liveConfig: ReturnType<typeof makeAppConfig>;
+    let decorated: ReturnType<typeof withReviewFixRestateIdentityKey>;
+    let composed: RestateEnvironment;
+    const savedEnv: Record<string, string | undefined> = {};
+
+    beforeAll(async () => {
+      savedEnv.FLY_SESSIONS_TOKEN = process.env.FLY_SESSIONS_TOKEN;
+      savedEnv.RUNNER_MODE = process.env.RUNNER_MODE;
+      process.env.FLY_SESSIONS_TOKEN = "synthetic-fly";
+      process.env.RUNNER_MODE = "default";
+      resetRunnerBackendCache();
+      liveConfig = makeAppConfig({ runnerTokenSecret: SECRET, runnerCallbackBaseUrl: "https://orchestrator.example", localRunnerImage: "runner" });
+      Object.defineProperties(liveConfig, {
+        flySessionsToken: { enumerable: true, get: () => getFlySessionsConfig().token },
+        flySessionsApp: { enumerable: true, get: () => getFlySessionsConfig().app },
+        flySessionsRegion: { enumerable: true, get: () => getFlySessionsConfig().region },
+      });
+      // The cache has not loaded: composition must not capture this null.
+      expect(liveConfig.flySessionsApp).toBeNull();
+      expect(Object.prototype.hasOwnProperty.call(liveConfig, "restateIdentityKey")).toBe(false);
+      decorated = withReviewFixRestateIdentityKey(liveConfig, "synthetic-identity-key");
+      // Decoration adds only the key: the source is untouched and inherited reads stay live.
+      expect(Object.prototype.hasOwnProperty.call(liveConfig, "restateIdentityKey")).toBe(false);
+      expect(decorated.restateIdentityKey).toBe("synthetic-identity-key");
+      expect(decorated.flySessionsApp).toBeNull();
+
+      const { createModelProtectedSecrets } = await import("../../model-protected-secrets.js");
+      profiles.saveAccountProfileRevision({ profileId: "live-api", identity: "live-api", revision: 1, agent: "codex",
+        provider: "openai", authMode: "openai-api-key", metadata: { credentialRef: "model-account:live-api" } });
+      expect(createModelProtectedSecrets({ env: { RUNNER_TOKEN_SECRET: SECRET } }).write("model-account:live-api", "SYNTHETIC-live-key").ok).toBe(true);
+      const stage = { agent: "codex" as const, provider: "openai" as const, model: "gpt-6-luna", accountProfileId: "live-api", invocationTimeoutMs: 60_000 };
+      profiles.setOrchestratorDefaults({ version: 1, mode: "configured", stages: { planning: stage, implementation: stage, review: stage } });
+      profiles.setProjectConfigured("AII", true);
+      upsertMapping("AII", makeMapping({ owner: "acme", repo: "app", executionMode: "fly-machines", reviewFixLifecycle: "restate" }));
+
+      const services = createProductionReviewFixServices(decorated, makeRegistry(), store, undefined, runtime, undefined,
+        { collectionWindowMs: 200, runStatusTickMs: 1_000 },
+        async () => ({ status: 503, body: { error: "reviewfix_result_intake_unavailable" } }));
+      composed = await startRetryEnabled(services);
+    }, 60_000);
+
+    afterAll(async () => {
+      await composed?.stop();
+      resetRunnerBackendCache();
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+
+    /** Delivers feedback through the composed environment's ingress and waits for the store reservation. */
+    async function admitFly(prNumber: number): Promise<string> {
+      heads.set(prNumber, sha(`head-${prNumber}`));
+      const findingId = upsertReviewFinding({ repo: "acme/app", prNumber, source: "review-contract", severity: "medium", body: `finding for ${prNumber}` });
+      enqueueReviewFix({ issueId: `acme/app#${prNumber}`, issueIdentifier: null, repo: "acme/app", prNumber, reason: "changes_requested",
+        findingIds: [findingId], sourceEventId: `live-${prNumber}` });
+      const out = await createReviewFixIngressClient(composed.baseUrl()).feedback(scope(prNumber), undefined, { idempotencyKey: `live-feedback-${prNumber}` });
+      expect(out.status).toBe("accepted");
+      const attemptId = await eventually(
+        () => (getDb().prepare("SELECT attempt_id AS id FROM review_fix_attempts WHERE repository = ? AND pr_number = ?")
+          .get("acme/app", prNumber) as { id: string } | undefined)?.id,
+        (id) => id !== undefined, { timeoutMs: 20_000, label: "live-config attempt admitted" }) as string;
+      expect(getDb().prepare("SELECT count(*) AS n FROM dispatch_admissions WHERE dispatch_id = ?").get(attemptId)).toEqual({ n: 1 });
+      return attemptId;
+    }
+
+    async function launchAt(index: number): Promise<(typeof state.containers)[number]> {
+      await eventually(() => state.containers.length, (n) => n > index, { timeoutMs: 20_000, label: "fly launch" });
+      return state.containers[index];
+    }
+
+    it("uses the Fly app and region that load into the backend cache after composition", async () => {
+      const before = state.containers.length;
+      // Load the cache only after the services were composed.
+      await refreshRunnerBackendCache({ readFlyMachines: async () => ({ app: "late-app", region: "iad" }) });
+      expect(getFlySessionsConfig()).toMatchObject({ app: "late-app", region: "iad" });
+      await admitFly(61);
+      expect(await launchAt(before)).toMatchObject({ backend: "fly-machines", flySessionsApp: "late-app", flySessionsRegion: "iad" });
+    }, 60_000);
+
+    it("uses replacement app and region values loaded after the first launch", async () => {
+      const before = state.containers.length;
+      await refreshRunnerBackendCache({ readFlyMachines: async () => ({ app: "replacement-app", region: "lhr" }) });
+      expect(getFlySessionsConfig()).toMatchObject({ app: "replacement-app", region: "lhr" });
+      await admitFly(62);
+      expect(await launchAt(before)).toMatchObject({ backend: "fly-machines", flySessionsApp: "replacement-app", flySessionsRegion: "lhr" });
+    }, 60_000);
+  });
 
 });
