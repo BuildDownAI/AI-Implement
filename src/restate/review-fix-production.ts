@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { ContainerReviewFixWorker } from "../review-fix-container-worker.js";
 import { read as readAdmission } from "../dispatch-admission.js";
 import type { BreakerSubject } from "../dispatch-breaker.js";
-import { destroyMachineRecorded } from "../backend-run.js";
+import { destroyMachineRecorded, servedRunnerReaders } from "../backend-run.js";
 import { removeLocalContainer } from "../local-docker.js";
 import { getJobByDispatchId, updateJobStatus, invalidateNonce } from "../log.js";
 import { getDb } from "../dedup.js";
@@ -32,7 +32,7 @@ import { getRunnerMode, resolveExecutionBackend } from "../runner-mode.js";
 import { inspectAgentReadiness } from "../agent-run-preparation.js";
 import { resolveWorkflowCapabilities, type WorkflowCapabilities } from "../workflow-probe.js";
 import type { ProviderRegistry } from "../providers/registry.js";
-import { createReviewFixAttempt } from "./review-fix-attempt.js";
+import { createReviewFixAttempt, type ReviewFixAttemptDependencies } from "./review-fix-attempt.js";
 import { createReviewFixPR } from "./review-fix-pr.js";
 import type { RestateService } from "./endpoint.js";
 import { getRetryPolicy } from "../orchestrator-settings.js";
@@ -55,6 +55,10 @@ export interface ReviewFixProductionConfig {
   claudeOAuthToken?: string | null;
   localRunnerImage?: string;
   localRunnerOrchestratorUrl?: string | null;
+  /** The Restate request-identity public key (`restateSidecar.identityKey`). A container attempt
+   *  whose composition has it runs its runner as a Restate service (AII-2498); without it the
+   *  composition supplies no serve adapters and the attempt keeps the polling path. */
+  restateIdentityKey?: string | null;
 }
 
 /** Mapping identity stays available to already-admitted legacy GHA attempts across runner-mode changes. */
@@ -424,6 +428,7 @@ export function createProductionReviewFixWorker(
     local: { image: config.localRunnerImage ?? config.sessionImage,
       orchestratorUrl: config.localRunnerOrchestratorUrl ?? config.runnerCallbackBaseUrl ?? "",
       anthropicApiKey: config.anthropicApiKey, claudeOAuthToken: config.claudeOAuthToken },
+    ...(config.restateIdentityKey ? { serve: { identityKey: config.restateIdentityKey } } : {}),
   });
   return new ReviewFixWorker({ "github-actions": gha, "fly-machines": container, "local-docker": container }, store);
 }
@@ -479,6 +484,9 @@ export function createProductionReviewFixServices(
   onBudgetExhausted?: OnBudgetExhausted,
   /** Test seam: production keeps the default collection window and run-status tick. */
   timing: { collectionWindowMs?: number; runStatusTickMs?: number } = {},
+  /** The AII-2497 intake with `onReviewFixResult` bound by the composition. Supplied only when
+   *  the composition can serve a runner (AII-2498). */
+  acceptServedResult?: ReviewFixAttemptDependencies["acceptReviewFixResult"],
 ): RestateService[] {
   const credentials = createGithubAppCredentialResolver(config.githubAppId, config.githubAppPrivateKey);
   const github = createReviewFixGithubAdapter({ credentials });
@@ -521,7 +529,31 @@ export function createProductionReviewFixServices(
         jobTimeoutMinutes: mapping.maxJobMinutes ?? DEFAULT_REVIEW_FIX_JOB_TIMEOUT_MINUTES };
     },
   });
-  const attempt = createReviewFixAttempt({ store, worker, finalizer, notifyPrOnCompletion: true, runStatusTickMs,
+  // The serve adapters exist only when the composition can actually call a runner through
+  // Restate. A container attempt without them stays on the present polling path; with them its
+  // `load-prepared-attempt` step marks it served (AII-2498).
+  const serveDeps: Partial<ReviewFixAttemptDependencies> = config.restateIdentityKey && acceptServedResult ? {
+    runnerRegistration: (prepared, runRef) => servedRunnerReaders(
+      (prepared.executionBackend ?? "github-actions") as "fly-machines" | "local-docker",
+      runRef,
+      () => ({ flySessionsToken: config.flySessionsToken ?? null, flySessionsApp: config.flySessionsApp ?? null }),
+    ),
+    // Loaded inside the step, not at module load: `endpoint.ts` pulls in the setup-check
+    // graph, and this module's tests mock `runner-mode.ts` without that graph (AII-2498).
+    removeRunnerDeployment: async (deploymentId) => {
+      const { removeDeployment } = await import("./endpoint.js");
+      await removeDeployment(deploymentId);
+    },
+    acceptReviewFixResult: acceptServedResult,
+    closeJobRow: (attemptId, terminal) => {
+      const row = getJobByDispatchId(attemptId);
+      if (!row) return;
+      updateJobStatus(row.id, terminal.status === "succeeded" ? "completed" : "failed",
+        terminal.status === "succeeded" ? "success" : "failure", undefined, { skipAdmissionRelease: true });
+    },
+    readPrHeadSha: (scope) => github.getPrHeadSha(scope),
+  } : {};
+  const attempt = createReviewFixAttempt({ store, worker, finalizer, notifyPrOnCompletion: true, runStatusTickMs, ...serveDeps,
     loadApprovalEvidence: async (prepared, result) => {
       const findingDispositions = dispositionsFor(prepared, result);
       const required = new Set(prepared.findings.map((finding) => finding.findingKey));

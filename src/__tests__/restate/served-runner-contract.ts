@@ -110,6 +110,12 @@ export interface ServedRunnerAdapter {
   /** What an intake failure that exhausts its attempts does: keep the reservation for recovery, or close and release. */
   intakePolicy: "retain" | "release";
   /**
+   * True when a Restate cancel ends the run with an outcome instead of failing the invocation. The
+   * contract's scenario 7 expects a failed run by default; a run kind whose cancel is a handled
+   * value (ReviewFixAttempt) sets this so the scenario awaits its completion instead.
+   */
+  cancelResolves?: boolean;
+  /**
    * How often an intake that fails on every attempt is tried before the run kind gives up: a count
    * (three by default, the attempt cap of the `retain` kinds) or `"until-duration"` for a kind whose
    * retry is bounded by time (PlanningRun, 15 minutes in production), which is tried at least twice.
@@ -451,7 +457,8 @@ export function registerServedRunnerContract(
       await withScenario(7, backend, label, async ({ ctx, handle, runner, key }) => {
         await eventually(() => runner.isStarted(), Boolean, { label: "the runner to start" });
         await cancelRun(ctx.env, adapter.service, key);
-        await expect(handle.done).rejects.toThrow();
+        if (adapter.cancelResolves) await handle.done;
+        else await expect(handle.done).rejects.toThrow();
         await eventually(() => releaseReasons(adapter.calls(key)), (reasons) => reasons.includes("release:cancelled"), { label: "the release after the cancel" });
         await eventually(() => runner.aborted(), Boolean, { label: "the runner to observe its cancellation" });
         const calls = adapter.calls(key);

@@ -117,6 +117,20 @@ count as done; other errors retry the outcome step. A retry skips already comple
 row writes and still retries removal. Admission releases in the existing release
 step. GHA outcome recording is unchanged; no journal step or live-GHA drain is added.
 
+A container review-fix attempt is served (AII-2498): it ends through
+`endServedRunner`. Its stop holds the same steps — `worker.cancel`, the
+`inspectTerminal` confirmation and `recordOutcome` — so the machine or container is
+removed before the runner's deployment. The reservation is released only after
+that, and only when the backend confirmed the end. A run that gave a result closes
+its dispatch row with the answer's exit code first (0 is `completed`/`success`;
+anything else is `failed`), then stops and confirms without revoking authority. A
+run without a usable answer takes the cancelled-attempt path and records `failed`
+with a fixed reason; a runner that exited before it registered is only confirmed,
+with no stop call. The attempt is marked served from its backend alone by the
+journaled `load-prepared-attempt` step; a composition that lacks a serve dependency
+fails a marked attempt rather than falling back to polling, while an attempt whose
+journal predates the mark keeps the polling path.
+
 An unbound `launch_unresolved` outcome records the unresolved launch without
 cleanup, even if the dispatch row already has a machine or container ID. There is
 no terminal confirmation: the resource, nonce and occupancy remain for operator
