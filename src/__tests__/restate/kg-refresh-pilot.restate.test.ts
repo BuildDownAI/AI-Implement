@@ -38,6 +38,8 @@ const sim = vi.hoisted(() => ({
     uris: new Map<string, string>(),
     gates: new Map<string, { wait: Promise<void>; release: () => void }>(),
     closers: [] as Array<() => Promise<void>>,
+    /** Deployment ids the served path removed, in order; the whole-path scenario counts them. */
+    removals: [] as string[],
   },
   flyMock: {
     enabled: false,
@@ -101,6 +103,7 @@ vi.mock("../../restate/kg-refresh-workflow.js", async (importOriginal) => {
           },
         }),
         removeRunnerDeployment: async (deploymentId: string) => {
+          sim.served.removals.push(deploymentId);
           const { removeDeployment } = await import("../../restate/endpoint.js");
           await removeDeployment(deploymentId, { adminBaseUrl: sim.served.adminUrl });
         },
@@ -970,7 +973,19 @@ describe("Restate kg-refresh pilot: the served whole path and kept-machine reuse
   let environments: Map<string, RestateEnvironment>;
   const machines = new Map<string, "started" | "stopped">();
   let creates = 0;
+  let containerCreates = 0;
+  let backend: "fly-machines" | "local-docker" = "fly-machines";
+  const stops: string[] = [];
   const savedEnv: Record<string, string | undefined> = {};
+
+  /** Reports every KG step, then answers the served call with the success report. */
+  const reportAllSteps = async (
+    options: Parameters<NonNullable<Parameters<typeof createRunnerService>[0]["runKgRefresh"]>>[0],
+  ): Promise<{ exitCode: number }> => {
+    for (const stepId of KG_REFRESH_RUNNER_STEPS) await options.reporter?.report(completedStep(stepId));
+    await options.resultSink?.({ phase: "kg-refresh", outcome: "success", comments: [], ...SUCCESS_REPORT } as RunnerResultBody);
+    return { exitCode: 0 };
+  };
 
   beforeAll(async () => {
     ensureCompose();
@@ -993,22 +1008,12 @@ describe("Restate kg-refresh pilot: the served whole path and kept-machine reuse
       createMachine: async (opts: { config: { env: Record<string, string> } }) => {
         const id = `m-path-${++creates}`;
         machines.set(id, "started");
-        const runId = opts.config.env.AI_IMPLEMENT_RUNNER_ID!;
-        await startSimRunner(runId, id, async (options) => {
-          for (const stepId of KG_REFRESH_RUNNER_STEPS) await options.reporter?.report(completedStep(stepId));
-          await options.resultSink?.({ phase: "kg-refresh", outcome: "success", comments: [], ...SUCCESS_REPORT } as RunnerResultBody);
-          return { exitCode: 0 };
-        });
+        await startSimRunner(opts.config.env.AI_IMPLEMENT_RUNNER_ID!, id, reportAllSteps);
         return { id, state: "started" };
       },
       // A reused machine gets a fresh runner service for the new dispatch id.
       updateMachine: async (id: string, config: { env: Record<string, string> }) => {
-        const runId = config.env.AI_IMPLEMENT_RUNNER_ID!;
-        await startSimRunner(runId, id, async (options) => {
-          for (const stepId of KG_REFRESH_RUNNER_STEPS) await options.reporter?.report(completedStep(stepId));
-          await options.resultSink?.({ phase: "kg-refresh", outcome: "success", comments: [], ...SUCCESS_REPORT } as RunnerResultBody);
-          return { exitCode: 0 };
-        });
+        await startSimRunner(config.env.AI_IMPLEMENT_RUNNER_ID!, id, reportAllSteps);
         return {};
       },
       startMachine: async (id: string) => { machines.set(id, "started"); },
@@ -1027,7 +1032,14 @@ describe("Restate kg-refresh pilot: the served whole path and kept-machine reuse
         localRunnerImage: "local:img", localRunnerOrchestratorUrl: null, healthPort: 8080,
       },
       keptMachineFly: (() => fakeFly) as never,
-      resolveExecutionMode: () => "fly-machines",
+      // Local Docker keeps no container between runs: the first refresh runs there, and only Fly
+      // runs the second one that reuses the kept machine.
+      startLocalRunnerContainer: (async (opts: { dispatchId: string }) => {
+        const containerId = `c-path-${++containerCreates}`;
+        await startSimRunner(opts.dispatchId, containerId, reportAllSteps);
+        return { containerId };
+      }) as never,
+      resolveExecutionMode: () => backend,
     });
     setKgRefreshToolDeps(composed.toolDeps);
     environments = await startVariants([...composed.services, orchestratorTools]);
@@ -1047,9 +1059,13 @@ describe("Restate kg-refresh pilot: the served whole path and kept-machine reuse
   beforeEach(() => {
     gh = freshGithub();
     servedStamp = OLD_STAMP;
+    backend = "fly-machines";
     machines.clear();
     creates = 0;
-    sim.flyMock.onStop = (id) => machines.set(id, "stopped");
+    containerCreates = 0;
+    stops.length = 0;
+    sim.served.removals.length = 0;
+    sim.flyMock.onStop = (id) => { stops.push(id); machines.set(id, "stopped"); };
     sim.served.enabled = true;
     sim.flyMock.enabled = true;
     sim.served.uris.clear();
@@ -1067,45 +1083,57 @@ describe("Restate kg-refresh pilot: the served whole path and kept-machine reuse
     sim.served.gates.clear();
   });
 
-  it.each(VARIANTS.map(([label]) => label))(
-    "P12: a served refresh reports every step and a second refresh reuses the kept machine (%s)",
-    async (label) => {
-      const env = environments.get(label);
-      if (!env) throw new Error(`missing Restate variant ${label}`);
-      sim.served.adminUrl = env.adminAPIBaseUrl();
-      const client = createKgRefreshIngressClient(env.baseUrl());
+  describe.each(["fly-machines", "local-docker"] as const)("served backend %s", (sender) => {
+    it.each(VARIANTS.map(([label]) => label))(
+      "P12: a served refresh reports every step; on Fly a second refresh reuses the kept machine (%s)",
+      async (label) => {
+        backend = sender;
+        const env = environments.get(label);
+        if (!env) throw new Error(`missing Restate variant ${label}`);
+        sim.served.adminUrl = env.adminAPIBaseUrl();
+        const client = createKgRefreshIngressClient(env.baseUrl());
 
-      const triggerOnce = async (): Promise<string> => {
-        const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
-        if (answer.status !== "ok") throw new Error("trigger_kg_refresh unavailable");
-        const body = JSON.parse(answer.content[0].text) as { status: number; body: { triggerId?: string } };
-        if (body.status !== 202 || !body.body.triggerId) throw new Error(`trigger answered ${body.status}`);
-        await eventually(async () => {
-          const marker = await client.repoStatus(KG_SOURCE_REPO);
-          return marker.status === "accepted" ? (marker.value ?? null) : undefined;
-        }, (marker) => marker === null, { label: "KgRepo marker cleared", timeoutMs: 30_000 });
-        return body.body.triggerId;
-      };
+        const triggerOnce = async (): Promise<string> => {
+          const answer = await callToolAsSystem("trigger_kg_refresh", {}, { ingressBaseUrl: env.baseUrl(), restateReady: () => true });
+          if (answer.status !== "ok") throw new Error("trigger_kg_refresh unavailable");
+          const body = JSON.parse(answer.content[0].text) as { status: number; body: { triggerId?: string } };
+          if (body.status !== 202 || !body.body.triggerId) throw new Error(`trigger answered ${body.status}`);
+          await eventually(async () => {
+            const marker = await client.repoStatus(KG_SOURCE_REPO);
+            return marker.status === "accepted" ? (marker.value ?? null) : undefined;
+          }, (marker) => marker === null, { label: "KgRepo marker cleared", timeoutMs: 30_000 });
+          return body.body.triggerId;
+        };
 
-      const firstId = await triggerOnce();
-      const first = defaultLoadLastRefresh();
-      expect(first?.ok).toBe(true);
-      const firstSteps = first?.steps ?? [];
-      expect(firstSteps.map((step) => step.id)).toEqual([...KG_REFRESH_RUNNER_STEPS]);
-      expect(firstSteps.every((step) => step.status === "completed")).toBe(true);
-      expect(creates).toBe(1);
+        const firstId = await triggerOnce();
+        const first = defaultLoadLastRefresh();
+        expect(first?.ok).toBe(true);
+        const firstSteps = first?.steps ?? [];
+        expect(firstSteps.map((step) => step.id)).toEqual([...KG_REFRESH_RUNNER_STEPS]);
+        expect(firstSteps.every((step) => step.status === "completed")).toBe(true);
 
-      const firstRow = getDb().prepare("SELECT machine_id FROM dispatch_log WHERE dispatch_id = ?").get(firstId) as { machine_id: string } | undefined;
-      expect(firstRow?.machine_id).toBe("m-path-1");
+        if (sender === "local-docker") {
+          // Local Docker keeps no container, so only the first refresh runs: the container is
+          // stopped and its deployment removed once, and there is no kept machine to reuse.
+          expect(containerCreates).toBe(1);
+          expect(stops).toEqual(["c-path-1"]);
+          expect(sim.served.removals).toHaveLength(1);
+          return;
+        }
 
-      const secondId = await triggerOnce();
-      expect(creates).toBe(1); // the kept machine was reused, not recreated
-      const secondRow = getDb().prepare("SELECT machine_id FROM dispatch_log WHERE dispatch_id = ?").get(secondId) as { machine_id: string } | undefined;
-      expect(secondRow?.machine_id).toBe(firstRow?.machine_id);
-      const second = defaultLoadLastRefresh();
-      expect(second?.ok).toBe(true);
-      expect((second?.steps ?? []).every((step) => step.status === "completed")).toBe(true);
-    }, 60_000);
+        expect(creates).toBe(1);
+        const firstRow = getDb().prepare("SELECT machine_id FROM dispatch_log WHERE dispatch_id = ?").get(firstId) as { machine_id: string } | undefined;
+        expect(firstRow?.machine_id).toBe("m-path-1");
+
+        const secondId = await triggerOnce();
+        expect(creates).toBe(1); // the kept machine was reused, not recreated
+        const secondRow = getDb().prepare("SELECT machine_id FROM dispatch_log WHERE dispatch_id = ?").get(secondId) as { machine_id: string } | undefined;
+        expect(secondRow?.machine_id).toBe(firstRow?.machine_id);
+        const second = defaultLoadLastRefresh();
+        expect(second?.ok).toBe(true);
+        expect((second?.steps ?? []).every((step) => step.status === "completed")).toBe(true);
+      }, 60_000);
+  });
 });
 
 describe("Restate kg-refresh pilot: the runner image check (AII-1323)", () => {
