@@ -839,6 +839,9 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
             machineId: result.machineId ?? null, created: result.created === true,
             ...(result.app !== undefined && { app: result.app }),
             ...(result.replaced !== undefined && { replaced: result.replaced }),
+            // The sender's guest is what the job row needs for compute cost (AII-2546): a dispatch
+            // journaled before this deploy has none, and the recorder keeps the row as it was.
+            ...(result.machineSize !== undefined && { machineSize: result.machineSize }),
             // The sender's serve mark is the one the journal keeps (AII-2532): a run whose
             // dispatch was journaled before this deploy has none and keeps the callback path.
             ...(result.serve === true && { serve: true as const }),
