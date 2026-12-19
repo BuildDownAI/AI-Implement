@@ -313,14 +313,16 @@ export const accessScript = `
   }
 
   /**
-   * Why editing is unavailable, or null. An empty list denies everyone, so the only session that
-   * can be looking at one is an access-code session — it is seeded from the environment, not here.
+   * Why editing is unavailable, or null. canEdit is the server's rule, not something inferred
+   * from the session kind here: it is false for both an access-code session and a one-time
+   * sign-in-link session, because neither can attribute a change to a person. An empty list
+   * denies everyone, so the seed banner is the environment-sourced case.
    */
   function blockedBecause() {
     if (!state.source) return 'unreadable';
     // Server-supplied rather than inferred: whether a change can be attributed to someone is the
     // server's rule, and re-deriving it here would let the two drift.
-    if (!state.canEdit) return 'access-code';
+    if (!state.canEdit) return 'read-only';
     if (!state.saved.length && !state.draft.length) return 'seed';
     return null;
   }
@@ -332,10 +334,10 @@ export const accessScript = `
     renderChanges();
     var dirty = isDirty();
     document.getElementById('access-unreadable').classList.toggle('hidden', blocked !== 'unreadable');
-    document.getElementById('access-readonly').classList.toggle('hidden', blocked !== 'access-code');
+    document.getElementById('access-readonly').classList.toggle('hidden', blocked !== 'read-only');
     document.getElementById('access-seed').classList.toggle('hidden', blocked !== 'seed');
     document.getElementById('access-editor').classList.toggle('hidden', blocked !== null);
-    // Same gate as the allowlist editor: an access-code session has no actor to attribute a grant to.
+    // Same gate as the allowlist editor: a session with no attributable person cannot edit grants.
     document.getElementById('grants-section').classList.toggle('hidden', blocked !== null);
     document.getElementById('access-save').disabled = blocked !== null || !dirty;
     document.getElementById('access-dirty').classList.toggle('hidden', blocked !== null || !dirty);
