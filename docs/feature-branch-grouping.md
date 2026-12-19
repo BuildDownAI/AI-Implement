@@ -331,8 +331,11 @@ An incomplete roll-up review with a nonempty list of failed reviewers, all class
 `ROLLUP_REVIEW_RETRY_LIMIT = 1` caps retries per repository/PR/head across every queue
 state. Non-transient or unclassified failures and a second incomplete result get no
 retry. The initial queue key is unchanged; attempt 1 has a distinct hashed negative
-ID and retains `ROLLUP_REVIEW_COMMENTER`. The retry uses the normal drain and budget
-checks with `humanRequested=false`. The verdict follow-up says “one retry is queued”
+ID and retains `ROLLUP_REVIEW_COMMENTER`. Both the initial review and its retry pass
+the PR dispatch budget and a `gap-analysis` park, because the review is read-only and
+has its own bound: one row per head plus the single retry, and at most two
+`[roll-up-review]` children per PR. In-flight work on the issue, PR occupancy and team
+capacity still hold the run. The verdict follow-up says “one retry is queued”
 or “no retry is left; a person decides”. Partial findings remain advisory.
 
 A separate poll sweep finds marked children even when an active child excludes its
