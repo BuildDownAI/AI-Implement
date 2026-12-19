@@ -76,6 +76,7 @@ import { getInstallationToken, getInstallationId, getAppSlug, getScopedInstallat
 import { configureLinearAuthFromEnv } from "./linear-app-auth.js";
 import { configureOAuthProviders, isOAuthConfigured, resolveProviders } from "./oauth/providers.js";
 import { handleOAuthCallback, handleOAuthLogout, handleOAuthProviders, handleOAuthStart } from "./oauth/routes.js";
+import { handleSignInLinkRedeem } from "./sign-in-link.js";
 import { clearAccessBindingsViaObject } from "./restate/access-binding.js";
 import { createProductionBootSetupChecks, createSetupChecksHydration, createSetupChecksIngressClient, productionSetupCheckContext } from "./restate/setup-checks.js";
 import { allowlistHasNoAdmin, initAccessEntriesTable } from "./access-entries.js";
@@ -5016,6 +5017,20 @@ export function startServer(
       }
       if (pathname === "/api/auth/logout" && req.method === "POST") {
         handleOAuthLogout(req, res, secure);
+        return;
+      }
+      // One-time admin sign-in link (AII-2536). Public, like the rest of /api/auth/, and inert
+      // (404) unless the boot switch is on. A malformed escape is left as-is: the hash lookup
+      // simply misses, which is the same 404 as an unknown code.
+      const linkMatch = pathname.match(/^\/api\/auth\/link\/([^/]+)$/);
+      if (linkMatch && req.method === "GET") {
+        let code = linkMatch[1];
+        try {
+          code = decodeURIComponent(code);
+        } catch {
+          /* unknown code */
+        }
+        handleSignInLinkRedeem(req, res, code, secure);
         return;
       }
       const m = pathname.match(/^\/api\/auth\/([^/]+)\/(start|callback)$/);

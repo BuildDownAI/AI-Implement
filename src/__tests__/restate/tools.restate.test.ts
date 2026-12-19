@@ -69,6 +69,8 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     case "set_project_stage": return { teamKey: "BDS", stage: "implementation" };
     case "set_kg_graph_source": return { source: "sidecar" };
     case "deliver_github_webhook": return { event: "pull_request", deliveryId: "grant-test-delivery", payload: {} };
+    // Strict empty args: the shared permissive fields would be an ingress 400, not a role refusal.
+    case "create_admin_sign_in_link": return {};
     default: return fallback;
   }
 }

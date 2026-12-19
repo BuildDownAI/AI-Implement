@@ -234,6 +234,18 @@ On a BuildDown-managed orchestrator, `ADMIN_ACCESS_CODE` is a break-glass code t
 
 Apart from that role, it holds no architectural responsibility, which is what keeps the deprecated path deletable.
 
+## Sign-in link sessions
+
+A one-time link lets an agent session open a normal admin browser session for its own identity, so it can read the deployed admin pages after a deploy with no person present. The feature is **off on every orchestrator unless `ADMIN_SIGN_IN_LINK_ENABLED` is exactly `true` at boot**. There is deliberately no settings row, admin UI control or tool that changes it: only a person with deploy rights can turn it on, and `.env.example` marks it for a test orchestrator only. Do not set it in `fly.toml` or a `clients/*.toml`, because a deploy applies those files.
+
+With the switch on, an allowlisted `admin` on `/mcp` calls `create_admin_sign_in_link` (`docs/mcp-server.md`). It returns `<OAUTH_REDIRECT_BASE_URL>/api/auth/link/<code>` and an expiry 60 seconds away. Only the code's SHA-256 hash is stored, with the caller's identity; the plaintext is returned once and never logged. A `user`, `system`, `service`, control-plane or access-code caller is refused, and so is any caller whose identity lacks an email, provider or subject.
+
+`GET /api/auth/link/<code>` redeems it. The row is deleted in the same statement that reads it, so a code works once; unknown, spent, expired and refused links all answer the same **404**, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The stored identity is re-checked against the allowlist **at redemption**, and the link is refused unless it is still `admin` at that moment — a role is never carried with the code. If the allowlist cannot be read at that moment, the link is refused (and spent) rather than admitting from the last cached list; SSO and access-code sessions keep their existing behavior. A good code mints an ordinary 24-hour session (`createSession`) and redirects to `/admin`; the per-request re-check in `authenticateAdminRequest` applies as usual.
+
+A link session is **read-only on the Access page**, enforced by the server: it cannot save the allowlist, clear bindings, or read or write page grants. It is marked on its `admin_sessions` row (`sign_in_link`), so SSO and access-code sessions keep their existing behavior. `GET /api/session-identity` reports `authMethod: "sign-in-link"`, and `GET /api/access` reports `canEdit: false`.
+
+One audit line is written when a link is created (the tool wrapper's write line) and one when it is redeemed, naming the email, provider and subject. No line contains the code or the link.
+
 ## Not yet built
 
 **A general audit trail.** `access_audit` covers the sign-in allowlist and nothing else. Every other mutating admin route — runner mode, mappings, secrets, deploy policy, dedup clearing, and page grants themselves — changes behavior with no record of who did it. The Audit log page's subtitle promises this and currently shows the dispatch dedup ledger.

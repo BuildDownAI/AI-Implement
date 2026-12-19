@@ -819,7 +819,7 @@ describe("callToolAsSystem", () => {
 
     expect(result).toEqual({ status: "ok", content: [{ type: "text", text: "health" }], isError: undefined });
     expect(JSON.parse(fake.calls[0].body)).toEqual({
-      caller: { kind: "system", email: null, role: "admin", grants: [] },
+      caller: { kind: "system", email: null, sub: null, provider: null, role: "admin", grants: [] },
       args: {},
     });
   });
@@ -3329,8 +3329,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(27);
-    expect(docs).toContain("twenty-seven declared write handlers");
+    expect(writes).toBe(28);
+    expect(docs).toContain("twenty-eight declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
