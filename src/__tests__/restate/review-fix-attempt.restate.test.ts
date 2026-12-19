@@ -10,7 +10,7 @@ import * as contract from "../../review-fix-contract.js";
 import type { ReviewFixResultMetadataV1, WorkerTerminalOutcome } from "../../review-fix-contract.js";
 import type { PreparedReviewFixAttempt } from "../../review-fix-ports.js";
 import { createReviewFixAttempt, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
-import { VARIANTS, cancelInvocation, eventually, gate, journalEntryNames, queryInvocations, type Gate, attachWorkflow, callWorkflow, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
+import { VARIANTS, cancelInvocation, cancelInvocationIfLive, eventually, gate, journalEntries, journalEntryNames, queryInvocations, type Gate, attachWorkflow, callWorkflow, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
 import { getDb } from "../../dedup.js";
 import { toRecordedUsage } from "../../agent-usage.js";
 import { registerOwnedRunContract, type OwnedRunAdapter } from "./owned-run-contract.js";
@@ -687,14 +687,27 @@ interface ServedReviewFixScenario {
   status: "started" | "ended";
   rejected: boolean;
   intakeFails: boolean;
+  /** The attempt's application authority; `revokeAuthority` clears it and `hasCurrentAuthority` reads it. */
+  authority: boolean;
   /** The intake throws a persistence error on every attempt, rather than answering 503. */
   intakeThrows?: boolean;
   /** The first stop answers `unknown` and the backend only confirms after a second round. */
   firstStopFails?: boolean;
+  /** The binding answers `not_owner`, as when an operator released the reservation during the launch. */
+  bindNotOwner?: boolean;
+  /** The stop throws, so a bounded stop step exhausts its one attempt. */
+  stopThrows?: boolean;
+  /** The first N stop inspections answer not reached, holding the workflow in the stop loop. */
+  unconfirmedStopRounds?: number;
   stopCalls?: number;
+  inspectCalls?: number;
   deploymentId?: string;
   credentials?: ServedRunnerCredentialHandoff;
   contractLog: string[];
+  /** Terminal outcomes handed to the job-row closer and the outcome recorder, in call order. */
+  closeJobRowTerms?: WorkerTerminalOutcome[];
+  outcomeTerms?: WorkerTerminalOutcome[];
+  approvalCalls?: number;
   startedGate?: Gate;
   startedGateReachedAt?: number;
 }
@@ -727,9 +740,10 @@ const servedWorkflow = createReviewFixAttempt({
       };
     },
     recordLaunchIntent: async () => ({ status: "recorded" }),
-    bindExecution: async () => ({ status: "bound" }),
-    revokeAuthority: async () => undefined,
-    hasCurrentAuthority: async () => true,
+    bindExecution: async (id) => servedOf(id).bindNotOwner
+      ? { status: "not_owner" } as const : { status: "bound" } as const,
+    revokeAuthority: async (id) => { servedOf(id).authority = false; },
+    hasCurrentAuthority: async (id) => servedOf(id).authority,
     recordResult: async (_id, result) => ({ status: "stored", result }),
     releaseOwner: async (owner, reason) => {
       servedOf(owner).contractLog.push(`release:${reason}`);
@@ -753,6 +767,7 @@ const servedWorkflow = createReviewFixAttempt({
       const sc = servedOf(attemptId);
       sc.contractLog.push("stop");
       sc.stopCalls = (sc.stopCalls ?? 0) + 1;
+      if (sc.stopThrows) throw new Error("injected stop failure");
       // A failed stop answers `unknown`; the workflow must request it again next round.
       return sc.firstStopFails && sc.stopCalls === 1 ? { status: "unknown" } : { status: "cancelled" };
     },
@@ -760,18 +775,29 @@ const servedWorkflow = createReviewFixAttempt({
       const runRef = "runRef" in execution ? execution.runRef : "";
       const key = typeof runRef === "string" ? runRef.replace(/^run-/, "") : "";
       const sc = servedScenarios.get(key);
+      if (sc) sc.inspectCalls = (sc.inspectCalls ?? 0) + 1;
       // A first failed stop is only confirmed after a second stop round.
       if (sc?.firstStopFails && (sc.stopCalls ?? 0) < 2) return { reached: false };
+      // A configured number of unconfirmed rounds holds the workflow in its stop loop.
+      if (sc?.unconfirmedStopRounds !== undefined && (sc.inspectCalls ?? 0) <= sc.unconfirmedStopRounds) {
+        return { reached: false };
+      }
       return { reached: true, outcome: { status: "succeeded", outputCommit: SHA } };
     },
   },
   finalizer: {
     recordOutcome: async (outcome, now) => {
-      const log = servedOf(outcome.attemptId).contractLog;
-      log.push(`cleanup:run-${outcome.attemptId}`, "outcome");
+      const sc = servedOf(outcome.attemptId);
+      sc.contractLog.push(`cleanup:run-${outcome.attemptId}`, "outcome");
+      sc.outcomeTerms?.push(outcome.terminal);
       return { status: "recorded", completedAt: now };
     },
-    applyApproval: async (input) => ({ status: "applied", effectId: input.attemptId }),
+    applyApproval: async (input) => {
+      const sc = servedOf(input.attemptId);
+      sc.approvalCalls = (sc.approvalCalls ?? 0) + 1;
+      if (!input.currentAuthority || !sc.authority) return { status: "withheld", reason: "authority revoked" } as const;
+      return { status: "applied", effectId: input.attemptId } as const;
+    },
   },
   loadApprovalEvidence: async () => ({
     currentPrHeadSha: SHA,
@@ -815,8 +841,10 @@ const servedWorkflow = createReviewFixAttempt({
       ? { status: 503, body: { error: "reviewfix_result_intake_unavailable" } }
       : { status: 200, body: { acknowledged: true, outcome: "stored", retryable: false } };
   },
-  closeJobRow: async (attemptId) => {
-    servedOf(attemptId).contractLog.push("finish");
+  closeJobRow: async (attemptId, terminal) => {
+    const sc = servedOf(attemptId);
+    sc.contractLog.push("finish");
+    sc.closeJobRowTerms?.push(terminal);
     if (closeJobRowGate) await closeJobRowGate.wait();
   },
   readPrHeadSha: async () => {
@@ -856,7 +884,7 @@ describe("ReviewFixAttempt served runner contract", () => {
         backend, adminUrl: env.adminAPIBaseUrl(),
         deadlineAt: Date.now() + (scenario === "deadline" ? 5_000 : 240_000),
         runnerUri: null, status: scenario === "exited" ? "ended" : "started",
-        rejected: false, intakeFails: false, contractLog: [], startedGate, credentials: ctx.credentials,
+        rejected: false, intakeFails: false, authority: true, contractLog: [], startedGate, credentials: ctx.credentials,
       };
       if (scenario === "intake-failure") sc.intakeFails = true;
       if (scenario === "rejected") { sc.runnerUri = "http://127.0.0.1:1"; sc.rejected = true; }
@@ -941,7 +969,8 @@ describe("ReviewFixAttempt served runner contract", () => {
   ): ServedReviewFixScenario {
     const sc: ServedReviewFixScenario = {
       backend: "local-docker", adminUrl: env.adminAPIBaseUrl(), deadlineAt: Date.now() + 240_000,
-      runnerUri, status: "started", rejected: false, intakeFails: false, contractLog: [], ...overrides,
+      runnerUri, status: "started", rejected: false, intakeFails: false, authority: true, contractLog: [],
+      closeJobRowTerms: [], outcomeTerms: [], approvalCalls: 0, ...overrides,
     };
     servedScenarios.set(key, sc);
     return sc;
@@ -952,6 +981,26 @@ describe("ReviewFixAttempt served runner contract", () => {
       `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${key}' AND target_handler_name = 'run'`);
     if (rows.length !== 1) return [];
     return journalEntryNames(env.adminAPIBaseUrl(), String(rows[0].id));
+  }
+
+  /** The wake-up times of the run invocation's journaled sleeps, from one clock (the SDK's). */
+  async function sleepWakeTimes(env: RestateEnvironment, key: string): Promise<number[]> {
+    const rows = await queryInvocations(env.adminAPIBaseUrl(),
+      `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${key}' AND target_handler_name = 'run'`);
+    if (rows.length !== 1) return [];
+    return (await journalEntries(env.adminAPIBaseUrl(), String(rows[0].id)))
+      .filter((entry) => entry.entry_type === "Command: Sleep")
+      .map((entry) => (JSON.parse(String(entry.entry_json)) as { Command: { Sleep: { wake_up_time: number } } })
+        .Command.Sleep.wake_up_time);
+  }
+
+  /** The largest gap between two journaled sleep wake-ups; a loop that races an already-resolved
+   *  cancel creates its sleeps in one burst, so its largest gap is tiny. */
+  function largestSleepGap(wakes: number[]): number {
+    const sorted = [...wakes].sort((a, b) => a - b);
+    let largest = 0;
+    for (let index = 1; index < sorted.length; index++) largest = Math.max(largest, sorted[index] - sorted[index - 1]);
+    return largest;
   }
 
   it.each(VARIANTS.map(([label]) => label))("a PR-head read that exhausts its attempts fails the served run without approving (%s)", async (label) => {
@@ -1115,5 +1164,102 @@ describe("ReviewFixAttempt served runner contract", () => {
     } finally {
       await runner.close();
     }
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a Restate cancel before a served result's stop is confirmed withholds approval and releases as cancelled (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-result-restate-cancel-${label}-${randomUUID()}`;
+    const body = { ...(servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as object), exitCode: 0 };
+    const runner = await startRawRunner(key, body);
+    // Four unconfirmed rounds keep the workflow in its stop loop long enough to cancel and to
+    // repeat the cancel during later rounds.
+    const sc = seedFocusedScenario(key, env, runner.uri, { unconfirmedStopRounds: 4 });
+    try {
+      const running = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      running.catch(() => undefined);
+      await eventually(() => sc.inspectCalls ?? 0, (calls) => calls >= 1,
+        { timeoutMs: 20_000, label: "the first unconfirmed stop round" });
+      await cancelInvocation(env.adminAPIBaseUrl(), await runInvocationId(env, key));
+      // Repeat the cancel while later stop rounds stay unconfirmed. Once the first cancel is seen,
+      // each round must pause on a plain sleep instead of racing the resolved cancellation.
+      await eventually(() => sc.inspectCalls ?? 0, (calls) => calls >= 2,
+        { timeoutMs: 20_000, label: "the second stop round" });
+      await cancelInvocationIfLive(env.adminAPIBaseUrl(), await runInvocationId(env, key));
+      await eventually(() => sc.inspectCalls ?? 0, (calls) => calls >= 3,
+        { timeoutMs: 20_000, label: "the third stop round" });
+      await cancelInvocationIfLive(env.adminAPIBaseUrl(), await runInvocationId(env, key));
+
+      const done = await running;
+      // The original successful terminal stays recorded; only the approval and release change.
+      expect(done).toEqual({
+        status: "finalized", terminal: { status: "succeeded", outputCommit: SHA }, approval: "not_applicable",
+      });
+      expect(sc.inspectCalls).toBe(5);
+      expect(sc.approvalCalls ?? 0).toBe(0);
+      expect(sc.outcomeTerms).toEqual([{ status: "succeeded", outputCommit: SHA }]);
+      expect(sc.closeJobRowTerms).toEqual([{ status: "succeeded", outputCommit: SHA }]);
+      expect(sc.contractLog.filter((call) => call.startsWith("release:"))).toEqual(["release:cancelled"]);
+      const names = await runCommandNames(env, key);
+      expect(names.filter((name) => name === "revoke-served-restate-cancel")).toHaveLength(1);
+      expect(names).not.toContain("apply-approval-once");
+      expect(names).not.toContain("check-final-authority");
+      // No fast loop: the sleeps after the first cancel are spaced by the inspection interval,
+      // so their journaled wake-up times span whole seconds rather than one burst.
+      expect(largestSleepGap(await sleepWakeTimes(env, key))).toBeGreaterThanOrEqual(500);
+    } finally {
+      await runner.close();
+    }
+  }, 60_000);
+
+  it.each(VARIANTS.map(([label]) => label))("the cancel handler before a served result's stop is confirmed withholds approval and releases as cancelled (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-result-handler-cancel-${label}-${randomUUID()}`;
+    const body = { ...(servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as object), exitCode: 0 };
+    const runner = await startRawRunner(key, body);
+    const sc = seedFocusedScenario(key, env, runner.uri, { unconfirmedStopRounds: 3 });
+    try {
+      const running = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      running.catch(() => undefined);
+      await eventually(() => sc.inspectCalls ?? 0, (calls) => calls >= 1,
+        { timeoutMs: 20_000, label: "the first unconfirmed stop round" });
+      await callWorkflow(env.baseUrl(), "ReviewFixAttempt", key, "cancel", { attemptId: key });
+
+      const done = await running;
+      // The handler revoked authority, so the present code withholds approval but releases as
+      // `finalized`; the stop loop must also release as `cancelled`.
+      expect(done).toEqual({
+        status: "finalized", terminal: { status: "succeeded", outputCommit: SHA }, approval: "not_applicable",
+      });
+      expect(sc.approvalCalls ?? 0).toBe(0);
+      expect(sc.outcomeTerms).toEqual([{ status: "succeeded", outputCommit: SHA }]);
+      expect(sc.closeJobRowTerms).toEqual([{ status: "succeeded", outputCommit: SHA }]);
+      expect(sc.contractLog.filter((call) => call.startsWith("release:"))).toEqual(["release:cancelled"]);
+      const names = await runCommandNames(env, key);
+      // The handler already revoked authority, so the main workflow adds no revoke step.
+      expect(names).not.toContain("revoke-served-restate-cancel");
+      expect(names).not.toContain("apply-approval-once");
+    } finally {
+      await runner.close();
+    }
+  }, 60_000);
+
+  it.each([false, true])("a served fix that lost its reservation stops its runner and closes its job row (stop throws: %s)", async (stopThrows) => {
+    const env = environments.get("strict")!;
+    const key = `served-not-owner-${stopThrows ? "throwing" : "normal"}-${randomUUID()}`;
+    // No runner endpoint is needed: the launch is accepted, then the guarded binding answers
+    // `not_owner`, as when an operator released the reservation during the launch.
+    const sc = seedFocusedScenario(key, env, "http://127.0.0.1:1", { bindNotOwner: true, stopThrows });
+    const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+    expect(done).toEqual({ status: "not_owner" });
+    // The stop is requested once even when it fails; the row still closes, and the released
+    // reservation plus the failed row let the machine reaper remove the machine.
+    expect(sc.stopCalls).toBe(1);
+    expect(sc.closeJobRowTerms).toEqual([{ status: "failed", reason: "review-fix runner ended without a usable result" }]);
+    expect(sc.outcomeTerms ?? []).toEqual([]);
+    expect(sc.contractLog.filter((call) => call.startsWith("release:"))).toEqual([]);
+    expect(sc.approvalCalls ?? 0).toBe(0);
+    const names = await runCommandNames(env, key);
+    expect(names).toContain("cancel-unowned-served-worker");
+    expect(names).toContain("close-unowned-served-job-row");
   }, 30_000);
 });

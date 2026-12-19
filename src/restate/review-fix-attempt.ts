@@ -132,6 +132,10 @@ type Wake =
   | { kind: "cancel" }
   | { kind: "conflict" };
 
+/** Whether a served stop observed a cancel: the `cancel` handler (or a conflicting result) resolved
+ *  the `cancel` promise, or a Restate cancel was raced into the pause. */
+type ServedStopCancel = "none" | "restate" | "handler";
+
 export type ReviewFixAttemptCompletion =
   | { status: "finalized"; terminal: WorkerTerminalOutcome; approval: "applied" | "withheld" | "not_applicable"; approvalReason?: "terminal_result_head_mismatch" }
   | { status: "launch_unresolved" }
@@ -279,10 +283,19 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         await ctx.run("close-served-job-row", () => deps.closeJobRow!(attempt.attemptId, outcome));
       }
 
-      /** Requests the stop in each round until the backend confirms the end, and alerts once at the deadline. */
-      async function stopAndConfirm(): Promise<void> {
+      /** Requests the stop in each round until the backend confirms the end, and alerts once at the deadline.
+       *  With `watchCancel`, a run that produced a result is watched for a cancel until the stop is
+       *  confirmed: the `cancel` handler (and a conflicting result) resolves the `cancel` promise,
+       *  and a Restate cancel is raced into the pause. A Restate cancel revokes authority once here;
+       *  the `cancel` handler already revoked it. After the first cancel the pause is a plain sleep,
+       *  so a repeated cancel cannot make a fast loop. */
+      async function stopAndConfirm(watchCancel = false): Promise<ServedStopCancel> {
         let warnedStop = false;
+        let cancelled: ServedStopCancel = "none";
         for (let index = 0; ; index++) {
+          if (watchCancel && cancelled === "none" && await ctx.promise<boolean>("cancel").peek()) {
+            cancelled = "handler";
+          }
           // The stop is about the machine, not the call: a registration that never opened one still
           // has a launched machine to stop. Only a runner that exited before registering skips it.
           // `worker.cancel` answers `unknown` when the stop fails, so each round requests it again.
@@ -290,12 +303,27 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
             await ctx.run(`cancel-served-worker-${index}`, () => worker.cancel(attempt.attemptId, execution));
           }
           const inspection = await ctx.run(`inspect-served-terminal-${index}`, () => worker.inspectTerminal(execution));
-          if (inspection.reached) return;
+          if (inspection.reached) return cancelled;
           if (!warnedStop && await ctx.date.now() >= attempt.deadlineAt) {
             await alert(ctx, attempt.attemptId, "backend termination unconfirmed; occupancy retained", "alert-unconfirmed-stop");
             warnedStop = true;
           }
-          await ctx.sleep(INSPECTION_INTERVAL_MS);
+          if (watchCancel && cancelled === "none") {
+            try {
+              await restate.RestatePromise.race([ctx.sleep(INSPECTION_INTERVAL_MS), cancelArm()]);
+            } catch (err) {
+              if (restate.internal.isSuspendedError(err)) throw err;
+              if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+              // A Restate cancel after a result still stops the runner and withholds approval. The
+              // handler's revoke step is not journaled on this path, so revoke here once. After the
+              // loop's last wait a Restate cancel has no effect; the `cancel` handler remains the
+              // way to stop then, as it does on the path without the mark.
+              await revoke("revoke-served-restate-cancel");
+              cancelled = "restate";
+            }
+          } else {
+            await ctx.sleep(INSPECTION_INTERVAL_MS);
+          }
         }
       }
 
@@ -316,11 +344,14 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         await recordOutcome(outcome);
       }
 
-      /** A run that gave a result: close the row, stop and confirm without revoking, then record. */
-      async function stopResult(outcome: WorkerTerminalOutcome): Promise<void> {
+      /** A run that gave a result: close the row, stop and confirm without revoking, then record.
+       *  A cancel seen during the stop is returned so the caller withholds approval and releases
+       *  as `cancelled`, while the recorded outcome stays the one the run produced. */
+      async function stopResult(outcome: WorkerTerminalOutcome): Promise<ServedStopCancel> {
         await closeRow(outcome);
-        await stopAndConfirm();
+        const cancel = await stopAndConfirm(true);
         await recordOutcome(outcome);
+        return cancel;
       }
 
       async function endServed(stop: () => Promise<void>): Promise<void> {
@@ -504,10 +535,13 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           validResult = null;
         }
 
-        await endServed(() => stopResult(terminal!));
+        let stopCancel: ServedStopCancel = "none";
+        await endServed(async () => { stopCancel = await stopResult(terminal!); });
 
-        // 5. The present approval rules, with the outcome already recorded by the stop.
-        if (terminal.status === "succeeded" && validResult && terminal.outputCommit === validResult.outputCommit) {
+        // 5. The present approval rules, with the outcome already recorded by the stop. A cancel
+        // seen before the stop was confirmed withholds approval and releases as `cancelled`, as the
+        // path without the mark does; the recorded outcome stays the one the run produced.
+        if (stopCancel === "none" && terminal.status === "succeeded" && validResult && terminal.outputCommit === validResult.outputCommit) {
           const currentAuthority = await ctx.run("check-final-authority", () => store.hasCurrentAuthority(attempt.attemptId));
           if (currentAuthority) {
             const evidence = await ctx.run("load-approval-evidence", () => deps.loadApprovalEvidence(attempt, validResult!));
@@ -523,11 +557,11 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           } else {
             approval = "withheld";
           }
-        } else if (terminal.status === "succeeded" && validResult && terminal.outputCommit !== validResult.outputCommit) {
+        } else if (stopCancel === "none" && terminal.status === "succeeded" && validResult && terminal.outputCommit !== validResult.outputCommit) {
           approval = "withheld";
           approvalReason = "terminal_result_head_mismatch";
         }
-        await release("finalized");
+        await release(stopCancel === "none" ? "finalized" : "cancelled");
         return completion();
       }
 
@@ -636,9 +670,35 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
       }
     }
 
+    /**
+     * A served runner whose reservation was lost during the launch is still live, and a served
+     * runner does not exit by itself. Stop it once and close its job row as failed: the release
+     * that made the binding answer `not_owner` and the failed row let the machine reaper remove
+     * the machine. The stop is not retried, because nothing is left to release; a failed stop
+     * still closes the row. Nothing is recorded or released for the attempt here.
+     */
+    async function stopUnownedServedRunner(boundExecution: WorkerExecutionIdentity): Promise<void> {
+      if (boundExecution.backend !== "fly-machines" && boundExecution.backend !== "local-docker") {
+        throw new restate.TerminalError("served review-fix run requires a container execution");
+      }
+      try {
+        await ctx.run("cancel-unowned-served-worker", () => worker.cancel(attemptId, boundExecution), { maxRetryAttempts: 1 });
+      } catch (err) {
+        if (restate.internal.isSuspendedError(err)) throw err;
+        if (!(err instanceof restate.TerminalError) || err.code === 409) throw err;
+        console.error(`[review-fix] stopping the unowned served runner failed for ${attemptId}`);
+      }
+      await ctx.run("close-unowned-served-job-row", () => deps.closeJobRow!(attemptId, {
+        status: "failed", reason: SERVED_FAILURE_REASON,
+      }));
+    }
+
     const boundAt = await ctx.date.now();
     const bound = await ctx.run("bind-exact-execution", () => store.bindExecution(attemptId, execution, boundAt));
-    if (bound.status === "not_owner") return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
+    if (bound.status === "not_owner") {
+      if (serve) await stopUnownedServedRunner(execution);
+      return { completion: { status: "not_owner" }, scope: attempt.scope, endAlertDue: false };
+    }
     if (bound.status === "already_bound" && !sameExecution(normalizeExecutionIdentity(bound.execution), execution)) {
       const revokedAt = await ctx.date.now();
       await ctx.run("revoke-conflicting-execution", () => store.revokeAuthority(attemptId, revokedAt));
