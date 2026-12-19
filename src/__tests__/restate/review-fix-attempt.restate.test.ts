@@ -699,6 +699,8 @@ interface ServedReviewFixScenario {
   stopThrows?: boolean;
   /** The first N stop inspections answer not reached, holding the workflow in the stop loop. */
   unconfirmedStopRounds?: number;
+  /** Holds the first registration URI read, so a cancel can land while the runner is still unreached. */
+  registrationGate?: Gate;
   stopCalls?: number;
   inspectCalls?: number;
   deploymentId?: string;
@@ -807,7 +809,12 @@ const servedWorkflow = createReviewFixAttempt({
   runnerRegistration: (attempt) => {
     const sc = servedOf(attempt.attemptId);
     return {
-      readUri: () => sc.runnerUri,
+      readUri: async () => {
+        // A focused registration-cancel scenario holds the first attempt here so the cancel
+        // arrives while the runner's port is still being reached.
+        if (sc.registrationGate) await sc.registrationGate.wait();
+        return sc.runnerUri;
+      },
       readContainerState: () => sc.status,
       register: async (uri, name) => {
         sc.contractLog.push("register");
@@ -853,6 +860,7 @@ const servedWorkflow = createReviewFixAttempt({
     return SHA;
   },
   servedBootstrapMs: 1_000,
+  servedRegistrationTickMs: 50,
   runStatusTickMs: 50,
 });
 
@@ -964,7 +972,7 @@ describe("ReviewFixAttempt served runner contract", () => {
   function seedFocusedScenario(
     key: string,
     env: RestateEnvironment,
-    runnerUri: string,
+    runnerUri: string | null,
     overrides: Partial<ServedReviewFixScenario> = {},
   ): ServedReviewFixScenario {
     const sc: ServedReviewFixScenario = {
@@ -1242,6 +1250,101 @@ describe("ReviewFixAttempt served runner contract", () => {
       await runner.close();
     }
   }, 60_000);
+
+  /**
+   * A served fix cancelled while its runner registration still runs. The registration gate
+   * holds the first URI read, so the cancel arrives before the registration reaches its
+   * runner. Each outcome the registration can produce — the bootstrap timeout, a rejection,
+   * and a success — must end as `cancelled`, not as the failure that outcome would otherwise
+   * produce. The success case is the one a later change can regress silently: without the
+   * post-registration check it still ends `cancelled`, but only after it marks the runner
+   * started and enters the wait.
+   */
+  const registrationCancelCases = VARIANTS.flatMap(([label]) =>
+    (["timeout", "rejected", "success"] as const).flatMap((outcome) =>
+      (["handler", "restate"] as const).map((cancel) => ({ label, outcome, cancel })),
+    ),
+  );
+
+  it.each(registrationCancelCases)(
+    "a served fix cancelled during registration ends cancelled ($label, $outcome, $cancel)",
+    async ({ label, outcome, cancel }) => {
+      const env = environments.get(label)!;
+      const key = `served-registration-cancel-${outcome}-${cancel}-${randomUUID()}`;
+      // Only a successful registration opens a call; the runner is held so that call stays
+      // live until the workflow cancels it. A rejected registration never reaches the network.
+      const runner = outcome === "success" ? await startRawRunner(key, null, true) : undefined;
+      const runnerUri = outcome === "timeout" ? null : runner?.uri ?? "http://127.0.0.1:1";
+      const registrationGate = gate(`served registration of ${key}`);
+      const sc = seedFocusedScenario(key, env, runnerUri, {
+        registrationGate,
+        ...(outcome === "rejected" ? { rejected: true } : {}),
+      });
+      const running = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      running.catch(() => undefined);
+      try {
+        // Parked inside the first journaled registration attempt: the runner's port is still
+        // being reached, and nothing has been registered or called yet.
+        await registrationGate.reached({ timeoutMs: 20_000 });
+        if (cancel === "handler") {
+          await callWorkflow(env.baseUrl(), "ReviewFixAttempt", key, "cancel", { attemptId: key });
+        } else {
+          await cancelInvocation(env.adminAPIBaseUrl(), await runInvocationId(env, key));
+        }
+        registrationGate.release();
+
+        const done = await running;
+        expect(done).toEqual({ status: "finalized", terminal: { status: "cancelled" }, approval: "not_applicable" });
+        expect(sc.closeJobRowTerms).toEqual([{ status: "cancelled" }]);
+        expect(sc.outcomeTerms).toEqual([{ status: "cancelled" }]);
+        expect(sc.contractLog.filter((call) => call.startsWith("release:"))).toEqual(["release:cancelled"]);
+        expect(sc.contractLog.filter((call) => call === "stop").length).toBeGreaterThanOrEqual(1);
+        expect(sc.contractLog.filter((call) => call === "accept-result")).toHaveLength(0);
+        expect(sc.contractLog).not.toContain("mark-started");
+        expect(sc.approvalCalls ?? 0).toBe(0);
+
+        // The cancel wins over how the registration ended, so the run never reaches the wait.
+        const names = await runCommandNames(env, key);
+        expect(names).not.toContain("runner-started");
+        expect(names).not.toContain("accept-served-runner-result");
+        expect(names).not.toContain("apply-approval-once");
+
+        if (outcome === "success") {
+          // The registered deployment is removed and the open call is cancelled. A cancelled
+          // service call ends `completed` with the 409 as its failure, not as `cancelled`.
+          expect(sc.deploymentId).toBeDefined();
+          expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+          const runId = await runInvocationId(env, key);
+          await eventually(
+            () => queryInvocations(env.adminAPIBaseUrl(),
+              `target_service_name = 'Runner_${key}' AND target_handler_name = 'run' AND invoked_by_id = '${runId}'`),
+            (rows) => rows.length === 1 && rows[0].completion_result === "failure"
+              && String(rows[0].completion_failure ?? "").includes("Cancelled"),
+            { label: `the cancelled runner call of ${key}` },
+          );
+        } else {
+          expect(sc.deploymentId).toBeUndefined();
+          expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(0);
+        }
+
+        // No registration outcome leaves a deployment behind.
+        await eventually(
+          async () => {
+            const body = await (await fetch(`${env.adminAPIBaseUrl()}/deployments`)).json() as {
+              deployments: Array<{ services: Array<{ name: string }> }>;
+            };
+            return body.deployments.flatMap((deployment) => deployment.services.map((service) => service.name));
+          },
+          (names) => !names.includes(`Runner_${key}`),
+          { label: `no deployment for ${key}` },
+        );
+      } finally {
+        registrationGate.release();
+        await runner?.close();
+      }
+    },
+    60_000,
+  );
 
   it.each([false, true])("a served fix that lost its reservation stops its runner and closes its job row (stop throws: %s)", async (stopThrows) => {
     const env = environments.get("strict")!;
