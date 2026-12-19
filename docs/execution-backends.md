@@ -102,11 +102,27 @@ a PR URL. Reconciliation prefers that row's execution ID, otherwise requiring on
 exact name match. Local inspection requires Docker status `exited` and
 `running: false` before interpreting an exit code; other observed states retain
 attempt occupancy. A missing container reports failure. Successful exits read the
-current PR head. Managed projects are
-explicitly rejected on these backends pending AII-1770.
+current PR head.
+
+Managed projects are admitted on these backends too; the old GitHub Actions-only
+rejection is gone. `decideAdmission` resolves the backend from the runner mode and
+the mapping, then for a Fly or local path defers while a backend prerequisite is
+missing: an ephemeral execution-policy variable in Extra Env, `provider=bedrock`,
+the Fly sessions app or token, `LOCAL_RUNNER_IMAGE`, the callback URL and secret,
+a mismatched installation, or a PR that is not open. With those satisfied an
+unmanaged project is admitted, and a managed one goes to the read-only
+`managedReadiness` check: `ready` admits; the uncertain codes
+(`delivery_unreadable`, `credential_unavailable`, `session_unavailable`,
+`resolution_unavailable`) defer with the queue still pending; every other
+not-ready code, and a `legacy` stage configuration, is a `configuration_error`
+that fails the queue row.
 
 `ReviewFixWorker` routes plans and execution identities by backend and reads the
-persisted attempt backend for reconciliation. Production composes all three workers; `selectedEntry` still admits only GitHub Actions until the separate backend admission rollout.
+persisted attempt backend for reconciliation. Production composes all three
+workers; `selectedEntry` only selects the active (unpaused) mapping. Backend
+selection and managed admission belong to `decideAdmission` and
+`managedReadiness`, so a managed Fly or local attempt is no longer refused for
+its backend alone: it is admitted when its own prerequisites and readiness hold.
 
 Review-fix container cleanup runs inside the existing attempt `recordOutcome` step,
 after terminal confirmation on bound paths. It checks the persisted execution and
