@@ -152,6 +152,25 @@ worker, and admits a new container attempt once its prerequisites hold (`decideA
 or one exact attempt-name match and retains occupancy until terminal inspection
 confirms stop, including after a lost cancellation acknowledgement.
 
+A review-fix attempt on Fly or local Docker is **served** (AII-2498): the launch
+gives the runner `AI_IMPLEMENT_RUNNER_SERVE`, its attempt id and
+`RESTATE_IDENTITY_KEY`, and the workflow registers `Runner_<attemptId>` and calls
+its `run` handler through Restate. Registration retries every 5 seconds, and the
+`runner-started` step moves the job row from `dispatched` to `running`. The
+workflow then waits on the call instead of reading the machine status, and the stop
+runs through `endServedRunner`: cancel the call, stop the machine, confirm it is
+gone, then remove the runner's deployment. `worker.cancel` answers `unknown` when
+the stop fails, so each round requests it again until `inspectTerminal` confirms
+the end; at the deadline one `backend termination unconfirmed; occupancy retained`
+alert is sent and the reservation is kept. The machine removal stays inside
+`recordOutcome`, so it happens before the deployment is removed. A run without a
+usable answer records `failed` with a fixed reason; a cancel (a Restate cancel, the
+`cancel` handler, or a conflicting result) records `cancelled`. The
+`load-prepared-attempt` step marks the attempt from its backend alone. An attempt
+whose step was recorded before the deploy carries no mark and keeps the polling
+path below; a marked attempt whose composition lacks a serve dependency fails
+terminally rather than polling.
+
 The existing `recordOutcome` step validates execution ownership and admission
 generation, closes the dispatch row with admission release suppressed, invalidates
 the nonce, then calls `destroyMachineRecorded` (`backend-stop`) or removes the local

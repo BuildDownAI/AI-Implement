@@ -1,7 +1,9 @@
 // Real Restate 1.7.10 coordination tests for AII-796. The fake business state is
 // outside the SDK endpoint, as the later SQLite adapters will be in production.
 import { createHash, randomUUID } from "node:crypto";
+import * as http2 from "node:http2";
 import * as restate from "@restatedev/restate-sdk";
+import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import type { RestateEnvironment } from "./harness.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as contract from "../../review-fix-contract.js";
@@ -12,6 +14,10 @@ import { VARIANTS, cancelInvocation, eventually, gate, journalEntryNames, queryI
 import { getDb } from "../../dedup.js";
 import { toRecordedUsage } from "../../agent-usage.js";
 import { registerOwnedRunContract, type OwnedRunAdapter } from "./owned-run-contract.js";
+import { registerServedRunnerContract, type ServedRunnerAdapter, type ServedRunnerContext, type ServedRunnerCredentialHandoff, type ServedRunnerHandle } from "./served-runner-contract.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { RUNNER_SERVICE_RETRY_POLICY } from "../../runner-service.js";
+import type { HandleRunnerResultOutput } from "../../runner-callback.js";
 import { makeReviewFixResult } from "../helpers/builders.js";
 
 const SHA = "a".repeat(40);
@@ -590,6 +596,17 @@ describe("ReviewFixAttempt durable workflow", () => {
     expect(metadata).toContain("idempotency_retention");
   }, 20_000);
 
+  it.each(VARIANTS.map(([label]) => label))("a marked container attempt without the serve dependencies fails instead of polling (%s)", async (label) => {
+    const fake = newFake("accepted");
+    // A newly loaded Fly attempt is marked served from its backend alone. This workflow
+    // supplies no serve adapters, so the mark must fail it rather than silently poll.
+    fake.prepared = { ...fake.prepared, executionBackend: "fly-machines" };
+    attempts.set(fake.prepared.attemptId, fake);
+    await expect(callWorkflow(envFor(label).baseUrl(), "ReviewFixAttempt", fake.prepared.attemptId,
+      "run", { attemptId: fake.prepared.attemptId })).rejects.toThrow();
+    expect([fake.launchEffects, fake.releaseEffects, fake.bound]).toEqual([0, 0, false]);
+  }, 20_000);
+
   it("rejects a launch plan that changes the frozen backend", async () => {
     const fake = newFake("accepted");
     fake.prepared = { ...fake.prepared, executionBackend: "fly-machines" };
@@ -654,4 +671,449 @@ describe("ReviewFixAttempt durable workflow", () => {
       await env.stop();
     }
   }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// The served-runner contract (AII-2480, ADR 036) for ReviewFixAttempt (AII-2498).
+// The runner endpoint, its gates and its result live in the contract; this adapter supplies the
+// workflow's serve deps and per-scenario faults. The fake intake keeps the contract focused on
+// the wait, stop and cleanup; the real intake is proved in review-fix-pilot.restate.test.ts.
+// ---------------------------------------------------------------------------
+interface ServedReviewFixScenario {
+  backend: "fly-machines" | "local-docker";
+  adminUrl: string;
+  deadlineAt: number;
+  runnerUri: string | null;
+  status: "started" | "ended";
+  rejected: boolean;
+  intakeFails: boolean;
+  /** The intake throws a persistence error on every attempt, rather than answering 503. */
+  intakeThrows?: boolean;
+  /** The first stop answers `unknown` and the backend only confirms after a second round. */
+  firstStopFails?: boolean;
+  stopCalls?: number;
+  deploymentId?: string;
+  credentials?: ServedRunnerCredentialHandoff;
+  contractLog: string[];
+  startedGate?: Gate;
+  startedGateReachedAt?: number;
+}
+
+const servedScenarios = new Map<string, ServedReviewFixScenario>();
+const servedOf = (key: string): ServedReviewFixScenario => {
+  const sc = servedScenarios.get(key);
+  if (!sc) throw new Error(`no served scenario for ${key}`);
+  return sc;
+};
+/** Focused head-read faults. The served tests below run one at a time. */
+let headReadFault: "throw" | undefined;
+let headReadCalls = 0;
+let closeJobRowGate: Gate | undefined;
+const servedReleaseReason = (key: string): string => {
+  const released = servedOf(key).contractLog.filter((call) => call.startsWith("release:")).at(-1);
+  return released?.slice("release:".length) ?? "finalized";
+};
+
+const servedWorkflow = createReviewFixAttempt({
+  store: {
+    admit: async () => { throw new Error("admission belongs to the PR coordinator"); },
+    getPreparedAttempt: async (id) => {
+      const sc = servedOf(id);
+      return {
+        attemptId: id, owner: id,
+        scope: { installationId: 7, repository: "BuildDownAI/AI-Implement", prNumber: 42 },
+        taskText: "Fix the reported findings", findings: [{ findingKey: "finding-1", version: 1 }],
+        executionBackend: sc.backend, deadlineAt: sc.deadlineAt,
+      };
+    },
+    recordLaunchIntent: async () => ({ status: "recorded" }),
+    bindExecution: async () => ({ status: "bound" }),
+    revokeAuthority: async () => undefined,
+    hasCurrentAuthority: async () => true,
+    recordResult: async (_id, result) => ({ status: "stored", result }),
+    releaseOwner: async (owner, reason) => {
+      servedOf(owner).contractLog.push(`release:${reason}`);
+      return { status: "released" };
+    },
+  },
+  worker: {
+    prepare: async (attempt) => ({
+      executionBackend: attempt.executionBackend, ...(attempt.serve === true ? { serve: true } : {}),
+      attemptId: attempt.attemptId, scope: attempt.scope, taskText: attempt.taskText, deadlineAt: attempt.deadlineAt,
+    }),
+    launch: async (plan) => {
+      const sc = servedOf(plan.attemptId);
+      sc.contractLog.push("launch");
+      // The credential crosses the launch → runner boundary out of band, never in a journal.
+      sc.credentials?.handOff();
+      return { status: "accepted", execution: { backend: plan.executionBackend as "fly-machines" | "local-docker", runRef: `run-${plan.attemptId}` } };
+    },
+    reconcile: async () => ({ status: "unknown" }),
+    cancel: async (attemptId) => {
+      const sc = servedOf(attemptId);
+      sc.contractLog.push("stop");
+      sc.stopCalls = (sc.stopCalls ?? 0) + 1;
+      // A failed stop answers `unknown`; the workflow must request it again next round.
+      return sc.firstStopFails && sc.stopCalls === 1 ? { status: "unknown" } : { status: "cancelled" };
+    },
+    inspectTerminal: async (execution) => {
+      const runRef = "runRef" in execution ? execution.runRef : "";
+      const key = typeof runRef === "string" ? runRef.replace(/^run-/, "") : "";
+      const sc = servedScenarios.get(key);
+      // A first failed stop is only confirmed after a second stop round.
+      if (sc?.firstStopFails && (sc.stopCalls ?? 0) < 2) return { reached: false };
+      return { reached: true, outcome: { status: "succeeded", outputCommit: SHA } };
+    },
+  },
+  finalizer: {
+    recordOutcome: async (outcome, now) => {
+      const log = servedOf(outcome.attemptId).contractLog;
+      log.push(`cleanup:run-${outcome.attemptId}`, "outcome");
+      return { status: "recorded", completedAt: now };
+    },
+    applyApproval: async (input) => ({ status: "applied", effectId: input.attemptId }),
+  },
+  loadApprovalEvidence: async () => ({
+    currentPrHeadSha: SHA,
+    findingDispositions: [{ findingKey: "finding-1", disposition: "addressed" as const }],
+    policyAllows: true, dispositionsComplete: true,
+  }),
+  runnerRegistration: (attempt) => {
+    const sc = servedOf(attempt.attemptId);
+    return {
+      readUri: () => sc.runnerUri,
+      readContainerState: () => sc.status,
+      register: async (uri, name) => {
+        sc.contractLog.push("register");
+        if (sc.rejected) return { ok: false, reason: "rejected", status: 400 };
+        const result = await registerRunnerDeployment(uri, name, { adminBaseUrl: sc.adminUrl });
+        if (result.ok) sc.deploymentId = result.deploymentId;
+        return result;
+      },
+    };
+  },
+  removeRunnerDeployment: async (deploymentId) => {
+    const sc = [...servedScenarios.values()].find((candidate) => candidate.deploymentId === deploymentId);
+    if (!sc) throw new Error("missing registered served runner");
+    sc.contractLog.push("remove-deployment");
+    await removeDeployment(deploymentId, { adminBaseUrl: sc.adminUrl });
+  },
+  markStarted: async (attempt) => {
+    const sc = servedOf(attempt.attemptId);
+    sc.contractLog.push("mark-started");
+    if (!sc.startedGate) return;
+    sc.startedGateReachedAt = Date.now();
+    await sc.startedGate.wait();
+  },
+  acceptReviewFixResult: async ({ dispatchId }): Promise<HandleRunnerResultOutput> => {
+    const sc = servedOf(dispatchId);
+    sc.contractLog.push("accept-result");
+    // A persistence failure is not the 503 answer: the step uses its three attempts and then the
+    // workflow's cleanup path, never a retry loop that holds the reservation.
+    if (sc.intakeThrows) throw new Error("injected intake persistence failure");
+    return sc.intakeFails
+      ? { status: 503, body: { error: "reviewfix_result_intake_unavailable" } }
+      : { status: 200, body: { acknowledged: true, outcome: "stored", retryable: false } };
+  },
+  closeJobRow: async (attemptId) => {
+    servedOf(attemptId).contractLog.push("finish");
+    if (closeJobRowGate) await closeJobRowGate.wait();
+  },
+  readPrHeadSha: async () => {
+    headReadCalls++;
+    if (headReadFault) throw new Error("PR head unavailable");
+    return SHA;
+  },
+  servedBootstrapMs: 1_000,
+  runStatusTickMs: 50,
+});
+
+describe("ReviewFixAttempt served runner contract", () => {
+  let environments: Map<string, RestateEnvironment>;
+  beforeAll(async () => { environments = await startVariants([servedWorkflow]); }, 120_000);
+  afterAll(async () => { if (environments) await stopAll(environments); });
+
+  const servedAdapter: ServedRunnerAdapter = {
+    name: "ReviewFixAttempt",
+    service: "ReviewFixAttempt",
+    intakePolicy: "release",
+    cancelResolves: true,
+    tokenSentinels: ["ghs_servedreviewfix0123456789"],
+    resultBody: (ctx) => ({
+      phase: "implementation", outcome: "success", comments: [], exitCode: 0,
+      reviewFix: {
+        version: 1, attemptId: ctx.key, installationId: 7,
+        repository: "BuildDownAI/AI-Implement", prNumber: 42,
+        deadlineAt: Date.now() + 240_000,
+        executionBackend: ctx.backend, outputCommit: SHA,
+      },
+      invocations: seedUsage(ctx.key, 12, 1, [1]).records,
+    }),
+    start(ctx: ServedRunnerContext): ServedRunnerHandle {
+      const { key, backend, scenario, env } = ctx;
+      const startedGate = scenario === "deadline" ? gate("served review-fix started") : undefined;
+      const sc: ServedReviewFixScenario = {
+        backend, adminUrl: env.adminAPIBaseUrl(),
+        deadlineAt: Date.now() + (scenario === "deadline" ? 5_000 : 240_000),
+        runnerUri: null, status: scenario === "exited" ? "ended" : "started",
+        rejected: false, intakeFails: false, contractLog: [], startedGate, credentials: ctx.credentials,
+      };
+      if (scenario === "intake-failure") sc.intakeFails = true;
+      if (scenario === "rejected") { sc.runnerUri = "http://127.0.0.1:1"; sc.rejected = true; }
+      else if (scenario !== "exited" && scenario !== "bootstrap-timeout") sc.runnerUri = ctx.runnerUri;
+      servedScenarios.set(key, sc);
+      seedUsage(key, 12, 1, [1]);
+      const raw = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      raw.catch(() => undefined);
+      // The contract reads `reason`; the workflow's completion carries its terminal verdict and
+      // approval instead, so the adapter derives the reason from the journaled release call.
+      const done = raw.then(() => ({ reason: servedReleaseReason(key) }));
+      return {
+        runId: `run-${key}`,
+        done,
+        attach: () => attachWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key),
+        read: async () => {
+          const rows = await queryInvocations(env.adminAPIBaseUrl(),
+            `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${key}' AND target_handler_name = 'run'`);
+          if (rows.length !== 1) return { step: null };
+          const names = await journalEntryNames(env.adminAPIBaseUrl(), String(rows[0].id));
+          return { step: names.includes("runner-started") ? "wait" : null };
+        },
+        totalDeadlineMs: scenario === "deadline" ? 5_000 : 0,
+        startedStepReachedAt: () => sc.startedGateReachedAt ?? 0,
+        awaitStartedStep: async () => { await startedGate!.reached(); },
+        releaseStartedStep: () => { startedGate!.release(); },
+        tickMs: 50,
+        longWaitThresholdMs: 300,
+        seedModelCall: async () => {
+          const record = seedUsage(key, 12, 1, [1]).records[0];
+          await callWorkflow(env.baseUrl(), "ReviewFixAttempt", key, "recordInvocation", record);
+        },
+        storedModelCalls: () => storedRows(key).length,
+        storedResult: () => false,
+      } satisfies ServedRunnerHandle;
+    },
+    calls: (key) => [...servedOf(key).contractLog],
+  };
+
+  registerServedRunnerContract(servedAdapter, (label) => {
+    const env = environments.get(label);
+    if (!env) throw new Error(`missing Restate variant ${label}`);
+    return env;
+  });
+
+  /** A raw `Runner_<key>` endpoint that answers one fixed body (or never settles), for the focused tests. */
+  async function startRawRunner(key: string, body: unknown, hold = false): Promise<{ uri: string; close: () => Promise<void> }> {
+    const service = restate.service({
+      name: `Runner_${key}`,
+      options: { retryPolicy: RUNNER_SERVICE_RETRY_POLICY, explicitCancellation: true, inactivityTimeout: 60_000, abortTimeout: 120_000 },
+      handlers: {
+        run: async (ctx: restate.Context) => {
+          if (hold) {
+            // A held call must observe cancellation, or the workflow's `endServedRunner` settle
+            // wait would run to its ten-minute margin instead of ending the test.
+            const cancellation = (): restate.RestatePromise<never> =>
+              (ctx as unknown as restate.internal.ContextInternal).cancellation().map((): never => {
+                throw new restate.TerminalError("Cancelled", { errorCode: 409 });
+              });
+            await restate.RestatePromise.race([ctx.sleep(3_600_000), cancellation()]);
+          }
+          return body;
+        },
+      },
+    });
+    const sessions = new Set<http2.ServerHttp2Session>();
+    const server = http2.createServer(createEndpointHandler({ services: [service] }));
+    server.on("session", (session) => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    const port = (server.address() as { port: number }).port;
+    return {
+      uri: `http://127.0.0.1:${port}`,
+      close: async () => { await new Promise<void>((resolve) => { server.close(() => resolve()); for (const session of sessions) session.destroy(); }); },
+    };
+  }
+
+  function seedFocusedScenario(
+    key: string,
+    env: RestateEnvironment,
+    runnerUri: string,
+    overrides: Partial<ServedReviewFixScenario> = {},
+  ): ServedReviewFixScenario {
+    const sc: ServedReviewFixScenario = {
+      backend: "local-docker", adminUrl: env.adminAPIBaseUrl(), deadlineAt: Date.now() + 240_000,
+      runnerUri, status: "started", rejected: false, intakeFails: false, contractLog: [], ...overrides,
+    };
+    servedScenarios.set(key, sc);
+    return sc;
+  }
+
+  async function runCommandNames(env: RestateEnvironment, key: string): Promise<string[]> {
+    const rows = await queryInvocations(env.adminAPIBaseUrl(),
+      `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${key}' AND target_handler_name = 'run'`);
+    if (rows.length !== 1) return [];
+    return journalEntryNames(env.adminAPIBaseUrl(), String(rows[0].id));
+  }
+
+  it.each(VARIANTS.map(([label]) => label))("a PR-head read that exhausts its attempts fails the served run without approving (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-head-failure-${label}-${randomUUID()}`;
+    const body = { ...(servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as object), exitCode: 0 };
+    const runner = await startRawRunner(key, body);
+    const sc = seedFocusedScenario(key, env, runner.uri);
+    headReadFault = "throw";
+    headReadCalls = 0;
+    try {
+      const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      expect(headReadCalls).toBe(3);
+      expect(sc.contractLog.filter((call) => call === "release:finalized")).toHaveLength(1);
+      expect(sc.contractLog).toContain("finish");
+      const names = await runCommandNames(env, key);
+      expect(names).toContain("read-pr-head");
+      expect(names).not.toContain("apply-approval-once");
+    } finally {
+      headReadFault = undefined;
+      await runner.close();
+    }
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("replays a journaled PR-head read without a second request (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-head-replay-${label}-${randomUUID()}`;
+    const body = { ...(servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as object), exitCode: 0 };
+    const runner = await startRawRunner(key, body);
+    seedFocusedScenario(key, env, runner.uri);
+    const closeGate = gate("served job row held after the head read");
+    closeJobRowGate = closeGate;
+    headReadCalls = 0;
+    const running = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+    running.catch(() => undefined);
+    try {
+      // The head read is journaled before the row-close step blocks, so a restart now replays
+      // the recorded value rather than asking GitHub again.
+      await eventually(() => headReadCalls === 1 && servedOf(key).contractLog.includes("finish"), Boolean,
+        { timeoutMs: 20_000, label: "head read journaled and row close gated" });
+      await env.startedRestateServer.restart();
+      closeGate.release();
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key);
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "succeeded", outputCommit: SHA }, approval: "applied" });
+      expect(headReadCalls).toBe(1);
+      const names = await runCommandNames(env, key);
+      expect(names.filter((name) => name === "read-pr-head")).toHaveLength(1);
+    } finally {
+      closeJobRowGate = undefined;
+      closeGate.release();
+      await runner.close();
+    }
+  }, 60_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a served intake persistence failure stops the runner, removes the deployment and releases once (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-intake-error-${label}-${randomUUID()}`;
+    const body = { ...(servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as object), exitCode: 0 };
+    const runner = await startRawRunner(key, body);
+    const sc = seedFocusedScenario(key, env, runner.uri, { intakeThrows: true });
+    try {
+      const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      // A persistence error is not the 503 answer: the step uses its three attempts, then the run
+      // takes the unusable-answer path instead of leaving the reservation held.
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      expect(sc.contractLog.filter((call) => call === "accept-result")).toHaveLength(3);
+      expect(sc.contractLog.filter((call) => call === "stop").length).toBeGreaterThanOrEqual(1);
+      expect(sc.contractLog.filter((call) => call === "finish")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "release:finalized")).toHaveLength(1);
+    } finally {
+      await runner.close();
+    }
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a malformed served answer stops the runner, removes the deployment and releases once (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-malformed-${label}-${randomUUID()}`;
+    // A null body has no `reviewFix` marker and makes `toRecordedUsage` throw; the served run must
+    // still take the unusable-answer path rather than escaping with no cleanup.
+    const runner = await startRawRunner(key, null);
+    const sc = seedFocusedScenario(key, env, runner.uri);
+    try {
+      const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      expect(sc.contractLog.filter((call) => call === "accept-result")).toHaveLength(0);
+      expect(sc.contractLog.filter((call) => call === "stop").length).toBeGreaterThanOrEqual(1);
+      expect(sc.contractLog.filter((call) => call === "finish")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "release:finalized")).toHaveLength(1);
+    } finally {
+      await runner.close();
+    }
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a served answer marked for another attempt is not stored and cleans up once (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-foreign-marker-${label}-${randomUUID()}`;
+    // The marker is otherwise valid but names a different attempt. The web callback refuses that
+    // before it stores anything; the served path must refuse it before the intake too, or
+    // `recordResult` would store the result under the attempt the marker names.
+    const base = servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as {
+      reviewFix: Record<string, unknown>;
+    };
+    const body = { ...base, exitCode: 0, reviewFix: { ...base.reviewFix, attemptId: `${key}-other` } };
+    const runner = await startRawRunner(key, body);
+    const sc = seedFocusedScenario(key, env, runner.uri);
+    try {
+      const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      expect(sc.contractLog.filter((call) => call === "accept-result")).toHaveLength(0);
+      expect(sc.contractLog.filter((call) => call === "stop").length).toBeGreaterThanOrEqual(1);
+      expect(sc.contractLog.filter((call) => call === "finish")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "release:finalized")).toHaveLength(1);
+      const names = await runCommandNames(env, key);
+      expect(names).not.toContain("accept-served-runner-result");
+      expect(names).not.toContain("apply-approval-once");
+    } finally {
+      await runner.close();
+    }
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a first stop that fails is requested again in the next round (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-stop-retry-${label}-${randomUUID()}`;
+    const body = { ...(servedAdapter.resultBody({ backend: "local-docker", scenario: "normal", key, env, runnerUri: "" }) as object), exitCode: 0 };
+    const runner = await startRawRunner(key, body);
+    const sc = seedFocusedScenario(key, env, runner.uri, { firstStopFails: true });
+    try {
+      const done = await callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "succeeded", outputCommit: SHA }, approval: "applied" });
+      // The first stop answers `unknown`; the second round's stop is what the backend confirms.
+      expect(sc.contractLog.filter((call) => call === "stop")).toHaveLength(2);
+      expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "release:finalized")).toHaveLength(1);
+      const names = await runCommandNames(env, key);
+      expect(names).toContain("cancel-served-worker-0");
+      expect(names).toContain("cancel-served-worker-1");
+    } finally {
+      await runner.close();
+    }
+  }, 30_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a Restate cancel of a served attempt records cancelled (%s)", async (label) => {
+    const env = environments.get(label)!;
+    const key = `served-restate-cancel-${label}-${randomUUID()}`;
+    const runner = await startRawRunner(key, null, true);
+    const sc = seedFocusedScenario(key, env, runner.uri);
+    try {
+      const running = callWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key, "run", { attemptId: key });
+      running.catch(() => undefined);
+      await eventually(() => runCommandNames(env, key), (names) => names.includes("runner-started"),
+        { timeoutMs: 20_000, label: "the served runner started" });
+      await cancelInvocation(env.adminAPIBaseUrl(), await runInvocationId(env, key));
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(env.baseUrl(), "ReviewFixAttempt", key);
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "cancelled" }, approval: "not_applicable" });
+      expect(sc.contractLog.filter((call) => call === "release:cancelled")).toHaveLength(1);
+      expect(sc.contractLog.filter((call) => call === "remove-deployment")).toHaveLength(1);
+    } finally {
+      await runner.close();
+    }
+  }, 30_000);
 });

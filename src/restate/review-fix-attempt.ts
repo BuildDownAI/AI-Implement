@@ -14,6 +14,7 @@ import {
   type AttemptId,
   type ReviewFixResultMetadataV1,
   type ResultIntakeOutcome,
+  type ScopedPrIdentity,
   type WorkerExecutionIdentity,
   type WorkerLaunchOutcome,
   type WorkerTerminalOutcome,
@@ -24,16 +25,21 @@ import {
   type ReviewFixAttemptStorePort,
   type ReviewFixFinalizerPort,
   type ReviewFixFindingDisposition,
+  type ReviewFixReleaseReason,
   type ReviewFixWorkerPort,
+  type WorkerLaunchPlan,
 } from "../review-fix-ports.js";
 import { awaitOwnedRun } from "./owned-run-wait.js";
+import { endServedRunner, startServedRunner } from "./owned-run-lifecycle.js";
+import type { RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
+import type { HandleRunnerResultOutput, RunnerResultBody } from "../runner-callback.js";
 import { recordUsage, toRecordedUsage, type RecordedUsage } from "../agent-usage.js";
 import { getJobByDispatchId } from "../log.js";
 import { upsertStepRecord } from "../step-log.js";
 import type { Step, InvocationRecordV1 } from "../pipeline/types.js";
 import { acceptedReviewFixDispatchId } from "../review-fix-attempt-store.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
-import { acceptOwnedRunReport, readOwnedRunStatus } from "./owned-run-lifecycle.js";
+import { acceptOwnedRunReport, readBoundedOwnedRun, readOwnedRunStatus } from "./owned-run-lifecycle.js";
 import { reviewFixPRKey } from "./review-fix-pr.js";
 import { restateRetentionMs } from "./retention.js";
 
@@ -42,6 +48,16 @@ const RECONCILE_INTERVAL_MS = 1_000;
 const UNKNOWN_LAUNCH_GRACE_MS = 30 * 60_000;
 const POST_DEADLINE_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const RUN_STATUS_TICK_MS = 60_000;
+/** The `ImplementationRun` bootstrap budget, shared by a served runner's registration (AII-2498). */
+const SERVED_RUNNER_BOOTSTRAP_MS = 10 * 60_000;
+/** The registration retry interval, the same 5 seconds `PlanningRun` waits: a runner's port is
+ *  nearly always unreachable on the first attempt, so a 60-second tick starts each fix up to a
+ *  minute late (AII-2498). */
+const SERVED_RUNNER_REGISTRATION_TICK_MS = 5_000;
+/** A fixed, non-secret reason for a served run that ended without a usable answer. */
+const SERVED_FAILURE_REASON = "review-fix runner ended without a usable result";
+/** The intake answer that alone makes the journaled step retry (AII-2497). */
+const SERVED_INTAKE_UNAVAILABLE = "review-fix result intake unavailable";
 
 /** Delay for one unresolved-launch wait, clipped to the current phase boundary. */
 export function reviewFixAttemptWaitDelay(
@@ -73,6 +89,24 @@ export interface ReviewFixAttemptDependencies {
   worker: ReviewFixWorkerPort;
   finalizer: ReviewFixFinalizerPort;
   loadApprovalEvidence(attempt: PreparedReviewFixAttempt, result: ReviewFixResultMetadataV1): Promise<ReviewFixApprovalEvidence>;
+  /** Serve readers; the shared helper owns registration retries. Read only by an attempt whose
+   *  `load-prepared-attempt` result carries `serve: true` (AII-2498). */
+  runnerRegistration?(attempt: PreparedReviewFixAttempt, runRef: string): Pick<RunnerDeploymentRegistrationOptions, "readUri" | "readContainerState" | "register">;
+  /** Removes the runner's deployment after a served run. Required by a marked attempt. */
+  removeRunnerDeployment?(deploymentId: string): Promise<void> | void;
+  /** Marks the job row running after the runner registered, in the `runner-started` step. Required
+   *  by a marked attempt, so the row does not stay `dispatched` for the whole served run. */
+  markStarted?(attempt: PreparedReviewFixAttempt): void | Promise<void>;
+  /** The AII-2497 result intake, with its own `onReviewFixResult` bound by the composition. */
+  acceptReviewFixResult?(input: { body: RunnerResultBody; result: ReviewFixResultMetadataV1; dispatchId: string }): Promise<HandleRunnerResultOutput>;
+  /** Closes the job row of a served run with its outcome, without releasing admission. */
+  closeJobRow?(attemptId: AttemptId, terminal: WorkerTerminalOutcome): void | Promise<void>;
+  /** The PR's current head, for a served answer that exited 0. */
+  readPrHeadSha?(scope: ScopedPrIdentity): Promise<string | null>;
+  /** Test seam; production uses the `ImplementationRun` bootstrap budget (10 minutes). */
+  servedBootstrapMs?: number;
+  /** Test seam for the runner registration retry interval; production uses 5 seconds. */
+  servedRegistrationTickMs?: number;
   alert?(attemptId: AttemptId, reason: string): Promise<void>;
   /** Production composition registers ReviewFixPR beside this workflow. Keep
    * disabled for isolated workflow tests that register only ReviewFixAttempt. */
@@ -138,9 +172,30 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
 
   async function runAttempt(ctx: WorkflowContext, input: { attemptId: string }): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"]; endAlertDue: boolean }> {
     const attemptId = validKey(ctx.key, input?.attemptId);
-    const attempt = await ctx.run("load-prepared-attempt", () => store.getPreparedAttempt(attemptId));
+    // The first journaled step also freezes whether the runner is a Restate service this
+    // workflow calls. The mark comes from the backend alone: Fly Machines and local Docker are
+    // served; GitHub Actions never is. An attempt whose step was recorded before this deploy has
+    // no mark and keeps the polling path. Stored nowhere else: the launch plan and the wait both
+    // read it from this journaled result. The composition's dependencies decide only whether a
+    // *marked* attempt can run; they never change the mark, so a missing dependency fails loudly
+    // instead of silently leaving a container attempt on the polling path.
+    const attempt = await ctx.run("load-prepared-attempt", async () => {
+      const found = await store.getPreparedAttempt(attemptId);
+      if (!found) return null;
+      const backend = found.executionBackend ?? "github-actions";
+      return backend === "github-actions" ? found : { ...found, serve: true as const };
+    });
     if (!attempt || attempt.attemptId !== attemptId || attempt.owner !== attemptId) {
       throw new restate.TerminalError("review-fix attempt is not prepared under this workflow key");
+    }
+    const serve = attempt.serve === true;
+    // Every dependency a marked attempt needs. A pre-change journal result carries no mark, so it
+    // never reaches this check; a marked attempt without them is a composition fault, not a reason
+    // to fall back to polling (which would lose the runner's live model calls and its death).
+    if (serve && (deps.runnerRegistration === undefined || deps.removeRunnerDeployment === undefined
+      || deps.acceptReviewFixResult === undefined || deps.closeJobRow === undefined
+      || deps.readPrHeadSha === undefined || deps.markStarted === undefined)) {
+      throw new restate.TerminalError("served review-fix run requires the served dependencies");
     }
 
     const startedAt = await ctx.date.now();
@@ -173,10 +228,325 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
         throw new restate.TerminalError("Cancelled", { errorCode: 409 });
       });
 
-    const plan = await worker.prepare(attempt); // pure, deterministic adapter obligation
+    /**
+     * The served path (AII-2498): the runner is a Restate service this workflow calls, so a fix's
+     * model calls are journaled at once and its death is seen at once. It shares the launch,
+     * binding, intake, approval and release rules with the polling path; only the wait and the
+     * terminal read differ. Every exit ends through `endServedRunner`, so the machine is removed
+     * inside `recordOutcome` before the deployment is removed.
+     */
+    async function runServed(
+      ctx: WorkflowContext,
+      attempt: PreparedReviewFixAttempt,
+      execution: Extract<WorkerExecutionIdentity, { backend: "fly-machines" | "local-docker" }>,
+      boundAt: number,
+    ): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"]; endAlertDue: boolean }> {
+      const scope = attempt.scope;
+      const tickMs = deps.runStatusTickMs ?? RUN_STATUS_TICK_MS;
+      const registrationTickMs = deps.servedRegistrationTickMs ?? SERVED_RUNNER_REGISTRATION_TICK_MS;
+      const bootstrapDeadlineAt = Math.min(boundAt + (deps.servedBootstrapMs ?? SERVED_RUNNER_BOOTSTRAP_MS), attempt.deadlineAt);
+
+      let deploymentId: string | undefined;
+      let call: restate.InvocationPromise<unknown> | undefined;
+      let callEnded = false;
+      let stopBackend = true;
+      let rowClosed = false;
+      let outcomeRecorded = false;
+      let validResult: ReviewFixResultMetadataV1 | null = null;
+      let terminal: WorkerTerminalOutcome | null = null;
+      let approval: Extract<ReviewFixAttemptCompletion, { status: "finalized" }>["approval"] = "not_applicable";
+      let approvalReason: Extract<ReviewFixAttemptCompletion, { status: "finalized" }>["approvalReason"];
+      // `endServedRunner` is the only failure that must escape: its stop error tells the caller the
+      // backend may still be running, so the reservation stays. Every other error in the served path
+      // ends the run through `finishUnusable`, so no stop, outcome, deployment removal or release is
+      // skipped. `ending` is set before the helper is called; `ended` only once it returned.
+      let ending = false;
+      let ended = false;
+
+      if (!deps.runnerRegistration || !deps.removeRunnerDeployment) {
+        throw new restate.TerminalError("served review-fix run requires registration and deployment removal");
+      }
+
+      async function revoke(step: string): Promise<void> {
+        const revokedAt = await ctx.date.now();
+        await ctx.run(step, () => store.revokeAuthority(attempt.attemptId, revokedAt));
+      }
+
+      async function closeRow(outcome: WorkerTerminalOutcome): Promise<void> {
+        if (rowClosed) return;
+        rowClosed = true;
+        if (!deps.closeJobRow) throw new restate.TerminalError("served review-fix run requires a job-row closer");
+        await ctx.run("close-served-job-row", () => deps.closeJobRow!(attempt.attemptId, outcome));
+      }
+
+      /** Requests the stop in each round until the backend confirms the end, and alerts once at the deadline. */
+      async function stopAndConfirm(): Promise<void> {
+        let warnedStop = false;
+        for (let index = 0; ; index++) {
+          // The stop is about the machine, not the call: a registration that never opened one still
+          // has a launched machine to stop. Only a runner that exited before registering skips it.
+          // `worker.cancel` answers `unknown` when the stop fails, so each round requests it again.
+          if (stopBackend) {
+            await ctx.run(`cancel-served-worker-${index}`, () => worker.cancel(attempt.attemptId, execution));
+          }
+          const inspection = await ctx.run(`inspect-served-terminal-${index}`, () => worker.inspectTerminal(execution));
+          if (inspection.reached) return;
+          if (!warnedStop && await ctx.date.now() >= attempt.deadlineAt) {
+            await alert(ctx, attempt.attemptId, "backend termination unconfirmed; occupancy retained", "alert-unconfirmed-stop");
+            warnedStop = true;
+          }
+          await ctx.sleep(INSPECTION_INTERVAL_MS);
+        }
+      }
+
+      async function recordOutcome(outcome: WorkerTerminalOutcome): Promise<void> {
+        if (outcomeRecorded) return;
+        outcomeRecorded = true;
+        const recordedAt = await ctx.date.now();
+        await ctx.run("record-served-outcome", () => finalizer.recordOutcome({
+          attemptId: attempt.attemptId, scope, terminal: outcome,
+        }, recordedAt));
+      }
+
+      /** A run without a usable answer: revoke, stop, confirm, record the given outcome. */
+      async function stopUnusable(outcome: WorkerTerminalOutcome): Promise<void> {
+        await revoke("revoke-served-unusable");
+        await closeRow(outcome);
+        await stopAndConfirm();
+        await recordOutcome(outcome);
+      }
+
+      /** A run that gave a result: close the row, stop and confirm without revoking, then record. */
+      async function stopResult(outcome: WorkerTerminalOutcome): Promise<void> {
+        await closeRow(outcome);
+        await stopAndConfirm();
+        await recordOutcome(outcome);
+      }
+
+      async function endServed(stop: () => Promise<void>): Promise<void> {
+        ending = true;
+        await endServedRunner(ctx, {
+          ...(call ? { call } : {}),
+          callEnded,
+          stop,
+          removeDeployment: deps.removeRunnerDeployment!,
+          ...(deploymentId === undefined ? {} : { deploymentId }),
+          label: "review-fix",
+        });
+        ended = true;
+      }
+
+      async function release(reason: ReviewFixReleaseReason): Promise<void> {
+        await ctx.run("release-served-run", () => store.releaseOwner(attempt.owner, reason));
+      }
+
+      function completion(): { completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"]; endAlertDue: boolean } {
+        return {
+          completion: { status: "finalized", terminal: terminal!, approval, ...(approvalReason ? { approvalReason } : {}) },
+          scope, endAlertDue: false,
+        };
+      }
+
+      async function finishUnusable(outcome: WorkerTerminalOutcome, reason: ReviewFixReleaseReason): Promise<ReturnType<typeof completion>> {
+        terminal = outcome;
+        await endServed(() => stopUnusable(outcome));
+        await release(reason);
+        return completion();
+      }
+
+      /** The served path's work. Every failure it raises that is not a suspension is handled by
+       *  `runServed`'s catch, which ends the run through `finishUnusable` unless `endServedRunner`
+       *  itself failed. */
+      async function body(): Promise<{ completion: ReviewFixAttemptCompletion; scope: PreparedReviewFixAttempt["scope"]; endAlertDue: boolean }> {
+        // 1. Register the deployment and open the call. A cancel during registration is seen when
+        // the registration ends: the wait's cancel arm fires at once, at the latest at its deadline.
+        let started: Awaited<ReturnType<typeof startServedRunner>> | undefined;
+        try {
+          started = await startServedRunner(ctx, {
+            ...deps.runnerRegistration!(attempt, execution.runRef),
+            expectedServiceName: `Runner_${attempt.attemptId}`,
+            bootstrapDeadlineAt,
+            sleepMs: registrationTickMs,
+            onAccepted: (accepted) => { deploymentId = accepted; },
+          });
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err)) throw err;
+          started = undefined;
+        }
+
+        if (!started || !started.ok) {
+          // A runner that exited before it registered is only confirmed; the stop is skipped.
+          stopBackend = !(started?.ok === false && started.reason === "exited");
+          const reason: ReviewFixReleaseReason = started?.ok === false && started.reason === "bootstrap timeout"
+            ? "deadline_exceeded"
+            : started?.ok === false && started.reason === "rejected" ? "launch_rejected" : "finalized";
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, reason);
+        }
+
+        deploymentId = started.deploymentId;
+        call = started.call;
+        await ctx.run("runner-started", async () => { await deps.markStarted!(attempt); });
+        ctx.set("step", "wait");
+
+        // 2. Wait on the call. A result arriving before the call ends is not an event: the exit code
+        // is not known until the call settles, so only the call, a cancel, or the deadline ends it.
+        let event: Awaited<ReturnType<typeof awaitOwnedRun>> | undefined;
+        let cancelled = false;
+        try {
+          event = await awaitOwnedRun(ctx, {
+            signals: ["cancel"],
+            resultSignal: "runner-ended",
+            totalDeadlineAt: attempt.deadlineAt,
+            tickMs,
+            startedSeen: true,
+            callArm: call,
+            cancelArm,
+          });
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err)) throw err;
+          if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+          cancelled = true;
+        }
+
+        if (cancelled || (event?.kind === "signal" && event.name === "cancel")) {
+          // A Restate cancel and the `cancel` handler (and a conflicting result, which resolves the
+          // same signal) end the attempt as cancelled, as the polling path does.
+          return await finishUnusable({ status: "cancelled" }, "cancelled");
+        }
+        if (!event) throw new restate.TerminalError("served review-fix wait produced no event");
+        if (event.kind === "total_timeout") {
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "deadline_exceeded");
+        }
+        if (event.kind === "call_failed") {
+          callEnded = true;
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
+        }
+        if (event.kind !== "call_ended") {
+          throw new restate.TerminalError(`served review-fix wait returned unexpected event: ${event.kind}`);
+        }
+
+        callEnded = true;
+        let body: unknown;
+        try { body = await call; } catch { body = undefined; }
+        const record = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
+        const exitCode = typeof record?.exitCode === "number" ? record.exitCode : undefined;
+        const rawMarker = record?.reviewFix;
+
+        if (rawMarker === undefined) {
+          // No marker: the fix pushed no commit. Its usage and reason are the whole answer; it can
+          // never approve, and the row closes as failed even when the exit code is 0. Lost usage
+          // must not hold the reservation, so an exhausted usage step is logged and the cleanup
+          // continues; a malformed body that makes `toRecordedUsage` throw is handled by the
+          // outer catch, which takes the same cleanup path.
+          const usage = toRecordedUsage(body as Parameters<typeof toRecordedUsage>[0]);
+          try {
+            await ctx.run("record-served-usage", () => { recordUsage(attempt.attemptId, usage); }, { maxRetryAttempts: 3 });
+          } catch (err) {
+            if (restate.internal.isSuspendedError(err)) throw err;
+            console.error(`[review-fix] recording served usage failed for ${attempt.attemptId}`);
+          }
+          const reason = typeof record?.failureReason === "string" ? record.failureReason : SERVED_FAILURE_REASON;
+          return await finishUnusable({ status: "failed", reason }, "finalized");
+        }
+
+        const checked = validateReviewFixResultMetadata(rawMarker);
+        if (!checked.ok) {
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
+        }
+        // The web callback compares the marker with the authenticated attempt before it stores the
+        // result. Apply the same binding here: a valid marker naming another attempt (or another
+        // execution) must never reach the intake, because `recordResult` would store it under the
+        // attempt the marker names.
+        if (!sameScope(attempt, checked.value) || !resultMatchesExecution(checked.value, execution)) {
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
+        }
+        validResult = checked.value;
+
+        // 3. The AII-2497 intake. Its journaled step throws only for the 503 answer, so it retries
+        // only then; stored, duplicate, conflict and stale are durable answers. A persistence
+        // failure uses the step's three attempts and then reaches the outer catch.
+        if (!deps.acceptReviewFixResult) throw new restate.TerminalError("served review-fix run requires result intake");
+        let intake: HandleRunnerResultOutput | undefined;
+        try {
+          intake = await ctx.run("accept-served-runner-result", async () => {
+            const answer = await deps.acceptReviewFixResult!({
+              body: body as RunnerResultBody, result: checked.value, dispatchId: attempt.attemptId,
+            });
+            // A plain Error is retried by the engine; only the 503 answer takes this path, so the
+            // intake tries again only then. A terminal error would not be retried at all.
+            if (answer.status === 503) throw new Error(SERVED_INTAKE_UNAVAILABLE);
+            return answer;
+          }, { maxRetryAttempts: 3 });
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err)) throw err;
+          // The exhausted step surfaces as a TerminalError wrapping the last message. Anything
+          // else (a persistence failure, a cancel) is not the intake's own 503 answer.
+          if (!(err instanceof Error) || !err.message.includes(SERVED_INTAKE_UNAVAILABLE)) throw err;
+          intake = undefined;
+        }
+        if (!intake) {
+          return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
+        }
+
+        // 4. The answer's exit code decides the terminal outcome, because the stop gives no exit
+        // code 0. A conflict or a stale answer keeps the existing rules: never approve.
+        if (exitCode === 0) {
+          // The head is read inside a named, bounded step: a replay reuses the recorded value
+          // instead of issuing a second GitHub request that could pick a different terminal outcome,
+          // and an exhausted read becomes `failed` (never an approval) while cleanup still runs.
+          const head = await readBoundedOwnedRun<string | null>(ctx, "read-pr-head",
+            () => deps.readPrHeadSha!(scope), null);
+          terminal = head ? { status: "succeeded", outputCommit: head } : { status: "failed", reason: SERVED_FAILURE_REASON };
+        } else {
+          terminal = { status: "failed", reason: SERVED_FAILURE_REASON };
+        }
+        if (!(intake.status === 200 && (intake.body.outcome === "stored" || intake.body.outcome === "duplicate"))) {
+          validResult = null;
+        }
+
+        await endServed(() => stopResult(terminal!));
+
+        // 5. The present approval rules, with the outcome already recorded by the stop.
+        if (terminal.status === "succeeded" && validResult && terminal.outputCommit === validResult.outputCommit) {
+          const currentAuthority = await ctx.run("check-final-authority", () => store.hasCurrentAuthority(attempt.attemptId));
+          if (currentAuthority) {
+            const evidence = await ctx.run("load-approval-evidence", () => deps.loadApprovalEvidence(attempt, validResult!));
+            const effect = await ctx.run("apply-approval-once", () => finalizer.applyApproval({
+              attemptId: attempt.attemptId, scope, result: validResult!,
+              currentAuthority,
+              currentPrHeadSha: evidence.currentPrHeadSha,
+              findingDispositions: evidence.findingDispositions,
+              policyAllows: evidence.policyAllows,
+              dispositionsComplete: evidence.dispositionsComplete,
+            }));
+            approval = effect.status === "applied" || effect.status === "already_applied" ? "applied" : "withheld";
+          } else {
+            approval = "withheld";
+          }
+        } else if (terminal.status === "succeeded" && validResult && terminal.outputCommit !== validResult.outputCommit) {
+          approval = "withheld";
+          approvalReason = "terminal_result_head_mismatch";
+        }
+        await release("finalized");
+        return completion();
+      }
+
+      try {
+        return await body();
+      } catch (err) {
+        if (restate.internal.isSuspendedError(err)) throw err;
+        // `endServedRunner` failed (its stop error) or the run already ended: keep the present
+        // behavior and let the reservation stay, because the backend may still be running.
+        if (ending || ended) throw err;
+        return await finishUnusable({ status: "failed", reason: SERVED_FAILURE_REASON }, "finalized");
+      }
+    }
+
+    const plan: WorkerLaunchPlan = await worker.prepare(attempt); // pure, deterministic adapter obligation
     if (plan.attemptId !== attemptId || plan.scope.installationId !== attempt.scope.installationId
       || plan.scope.repository !== attempt.scope.repository || plan.scope.prNumber !== attempt.scope.prNumber
       || (plan.executionBackend ?? "github-actions") !== (attempt.executionBackend ?? "github-actions")
+      || (plan.serve === true) !== serve
       || plan.deadlineAt !== attempt.deadlineAt || plan.taskText !== attempt.taskText) {
       throw new restate.TerminalError("worker launch plan differs from immutable prepared attempt");
     }
@@ -274,6 +644,13 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
       await ctx.run("revoke-conflicting-execution", () => store.revokeAuthority(attemptId, revokedAt));
       await alert(ctx, attemptId, "different execution already bound; occupancy retained", "alert-conflicting-execution");
       throw new restate.TerminalError("attempt was already bound to a different execution");
+    }
+
+    if (serve) {
+      if (execution.backend !== "fly-machines" && execution.backend !== "local-docker") {
+        throw new restate.TerminalError("served review-fix run requires a container execution");
+      }
+      return await runServed(ctx, attempt, execution, boundAt);
     }
 
     let wake: Wake;

@@ -40,7 +40,12 @@ import { attachWorkflow, callWorkflow, eventually, journalEntries, journalText, 
 
 const SECRET = "SYNTHETIC-managed-token-secret";
 const ACCESS = "SYNTHETIC-managed-model-access";
-const CONFIG = makeAppConfig({ runnerTokenSecret: SECRET, runnerCallbackBaseUrl: "https://orchestrator.example", flySessionsToken: "synthetic-fly", flySessionsApp: "sessions", localRunnerImage: "runner" });
+const CONFIG = {
+  ...makeAppConfig({ runnerTokenSecret: SECRET, runnerCallbackBaseUrl: "https://orchestrator.example", flySessionsToken: "synthetic-fly", flySessionsApp: "sessions", localRunnerImage: "runner" }),
+  // Container attempts are served whenever the backend is a container. This composition
+  // stubs the runner's registration readers above, so each attempt ends at its launch phase.
+  restateIdentityKey: "synthetic-identity-key",
+};
 
 const state = vi.hoisted(() => ({
   containers: [] as Array<{ snapshot: unknown; bearer: string; backend: string; name: string }>,
@@ -96,6 +101,15 @@ vi.mock("../../local-docker.js", async original => ({ ...await original<typeof i
     const i = state.containers.findIndex(c => c.name === name);
     return state.recovering && i >= 0 ? `managed-local-${i + 1}` : null;
   },
+  // These scenarios cover launch preparation and recovery, not the served run itself. The
+  // fake container reports that it ended before registering, so the workflow takes the
+  // exited-before-registration path at once instead of waiting out a bootstrap window.
+  inspectLocalContainer: async () => ({ running: false, status: "exited", exitCode: 1 }),
+}));
+vi.mock("../../backend-run.js", async original => ({ ...await original<typeof import("../../backend-run.js")>(),
+  servedRunnerReaders: () => ({ readUri: async () => null, readContainerState: async () => "ended" }),
+  readBackendRun: async () => ({ state: "ended", exit: { exitCode: 1 } }),
+  destroyMachineRecorded: async () => undefined,
 }));
 
 const realFetch = globalThis.fetch;
@@ -191,7 +205,9 @@ describe("Restate managed Codex review-fix on GHA: production composition", () =
     store = new SqliteReviewFixAttemptStore();
     const services = createProductionReviewFixServices(CONFIG, makeRegistry(), store, undefined, runtime, undefined,
       // Production waits 5 s to collect feedback and reads the run's status every 60 s; neither wait is under test here.
-      { collectionWindowMs: 200, runStatusTickMs: 1_000 });
+      { collectionWindowMs: 200, runStatusTickMs: 1_000 },
+      // These scenarios never reach a result intake; the served attempts end at registration.
+      async () => ({ status: 503, body: { error: "reviewfix_result_intake_unavailable" } }));
     env = await startRetryEnabled(services);
   }, 60_000);
 

@@ -13,6 +13,8 @@
 // engine evidence, not live-pilot evidence.
 import { randomUUID, createHash, createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
+import * as http2 from "node:http2";
+import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import type { RestateEnvironment } from "./harness.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getDb } from "../../dedup.js";
@@ -58,12 +60,17 @@ import {
 import { queueReviewFixCancellationForClosedPr } from "../../review-fix-close.js";
 import { createReviewFixAdminFacade } from "../../review-fix-admin-facade.js";
 import { appendReviewFixActivityBatch, getReviewFixActivityGaps, getReviewFixCycleSummary, listReviewFixActivity, recordReviewFixCycleSummary } from "../../review-fix-evidence.js";
-import { handleRunnerActivity, handleRunnerResult, ReviewFixIntakeUnavailableError, type RunnerActivityBody } from "../../runner-callback.js";
+import { acceptReviewFixResult, handleRunnerActivity, handleRunnerResult, ReviewFixIntakeUnavailableError, type RunnerActivityBody } from "../../runner-callback.js";
+import { createRunnerService } from "../../runner-service.js";
+import { encodeRunConfig } from "../../run-config.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { makeReviewFixRunConfig } from "../helpers/builders.js";
 import { mintPreparedReviewFixToken } from "../../runner-tokens.js";
+import { toRecordedUsage } from "../../agent-usage.js";
 import type { ReviewFixActivityEvent } from "../../review-fix-contract.js";
 import { acquire as acquireDispatchAdmission, release as releaseDispatchAdmission } from "../../dispatch-admission.js";
 import { handleGitHubWebhook } from "../../webhook.js";
-import { appendLog, initLogTable, updateJobStatus } from "../../log.js";
+import { appendLog, getJobByDispatchId, initLogTable, updateJobStatus } from "../../log.js";
 import { createReviewFixIngressClient, reviewFixResultIntakeFromForward } from "../../restate/review-fix-client.js";
 import { createReviewFixAttempt, reviewFixAttemptWaitDelay, type ReviewFixAttemptCompletion } from "../../restate/review-fix-attempt.js";
 import { createReviewFixPR, reviewFixPRKey } from "../../restate/review-fix-pr.js";
@@ -74,7 +81,9 @@ import {
   callWorkflow,
   crashAfterFirstCall,
   eventually,
+  gate,
   journalEntries,
+  journalEntryNames,
   journaledRunResult,
   journalText,
   queryInvocations,
@@ -510,6 +519,145 @@ const attemptWorkflow = createReviewFixAttempt({
 });
 
 // ---------------------------------------------------------------------------
+// The served composition (AII-2498): the same store, finalizer and worker, plus the
+// serve adapters. Its `load-prepared-attempt` step marks a container attempt served, so the
+// workflow registers the runner below, calls it through Restate, intakes the answer through the
+// real AII-2497 intake, and removes the deployment. Kept apart from `attemptWorkflow` so the
+// polling-path scenarios above stay unserved.
+// ---------------------------------------------------------------------------
+let servedEnv: RestateEnvironment;
+let servedBaseUrl = "";
+interface ServedRunnerSlot { uri: string | null; ready: Promise<void>; release: () => void }
+const servedRunnerSlots = new Map<string, ServedRunnerSlot>();
+function servedRunnerSlot(attemptId: string): ServedRunnerSlot {
+  let slot = servedRunnerSlots.get(attemptId);
+  if (!slot) {
+    let release!: () => void;
+    slot = { uri: null, ready: new Promise<void>((resolve) => { release = resolve; }), release: () => release() };
+    servedRunnerSlots.set(attemptId, slot);
+  }
+  return slot;
+}
+const servedStoredCalls = (dispatchId: string) => getDb().prepare(
+  "SELECT * FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY invocation_id",
+).all(dispatchId);
+/** A managed attempt's frozen snapshot, so reported model calls are verified and stored. */
+function servedSeedSnapshot(attemptId: string): void {
+  const selection = { agent: "claude", provider: "anthropic", model: "claude-model", accountProfileId: "served-profile", invocationTimeoutMs: 60_000 };
+  const profile = { id: "served-profile", identity: "account", revision: 1, agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" };
+  getDb().prepare(`INSERT OR IGNORE INTO run_agent_config_snapshots
+    (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+    VALUES (?, ?, 'ENG', ?, ?, ?, 1)`).run(
+    `snapshot-${attemptId}`, attemptId,
+    JSON.stringify({ stages: { planning: selection, implementation: selection, review: selection }, profiles: { planning: profile, implementation: profile, review: profile } }),
+    JSON.stringify(Object.fromEntries(["planning", "implementation", "review"].map((stage) => [stage, Object.fromEntries(Object.keys(selection).map((field) => [field, "project"]))]))),
+    JSON.stringify({ orchestratorDefault: { configRevisionId: "r1", revision: 1 }, project: { configRevisionId: "r2", revision: 1 } }));
+}
+/** One finished model call as a served runner reports it (the `recordInvocation`/`invocations` shape). */
+function servedInvocation(attemptId: string, n: number) {
+  return {
+    attribution: {
+      version: 1 as const, invocationId: `${attemptId}-inv-${n}`, stage: "implementation" as const,
+      snapshotId: `snapshot-${attemptId}`, agent: "claude" as const, provider: "anthropic" as const,
+      model: "claude-model", profileId: "served-profile", authMode: "anthropic-api-key" as const, limit: null,
+      outcome: "success" as const,
+      usage: { availability: "complete" as const, tokensIn: 10, tokensOut: 2, costUsd: 0.01, costStatus: "reported" as const },
+    },
+    cacheReadTokens: null, cacheCreationTokens: null, attempts: 1,
+  };
+}
+
+const servedContainerWorker = new ContainerReviewFixWorker({
+  modelAuthRuntime: {} as never, credentials: fakeCredentials,
+  scopeStore: reviewFixAttemptStoreScopeStore(sqliteStore),
+  callbackInputs: async () => ({ runner_callback_url: "https://orchestrator.test", run_token: "result" }),
+  fly: { flySessionsToken: "fly", flySessionsApp: "sessions", flySessionsRegion: null, flyOrchestratorApp: null,
+    sessionImage: "runner", runnerCallbackBaseUrl: "https://orchestrator.test", tenantId: null, anthropicApiKey: null, claudeOAuthToken: null },
+  local: { image: "runner", orchestratorUrl: "https://orchestrator.test" },
+  localCandidates: async (name) => containerEdges.list().filter(r => r.name === name).map(r => r.id),
+  getPullRequestHeadSha: async ({ owner, repo }) => findFixture(`${owner}/${repo}`).headSha,
+  serve: { identityKey: "served-identity-key" },
+});
+const servedWorker = new ReviewFixWorker({ "github-actions": ghaWorker, "fly-machines": servedContainerWorker, "local-docker": servedContainerWorker }, sqliteStore);
+
+/** The served workflow, bound to whichever environment it is registered in. The URLs are lazy
+ *  because the environment is started after the workflow is built. */
+function makeServedAttemptWorkflow(opts: {
+  adminUrl: () => string;
+  ingressUrl: () => string;
+  bootstrapMs?: number;
+  timing?: boolean;
+}) {
+  return createReviewFixAttempt({
+    store: attemptStore, worker: servedWorker, finalizer, notifyPrOnCompletion: true,
+    ...(opts.timing ? {
+      unknownLaunchAlertMs: (scope: ScopedPrIdentity) => findFixture(scope.repository).unknownLaunchAlertMs ?? SHORT_UNKNOWN_LAUNCH_ALERT_MS,
+      unknownLaunchGraceMs: (scope: ScopedPrIdentity) => findFixture(scope.repository).unknownLaunchGraceMs,
+      postDeadlineReconcileIntervalMs: (scope: ScopedPrIdentity) => findFixture(scope.repository).postDeadlineReconcileIntervalMs,
+    } : {}),
+    alert: async (attemptId, reason) => { alerts.push({ attemptId, reason }); },
+    loadApprovalEvidence: async (attempt, _result) => {
+      const currentPrHeadSha = (await github.getPrHeadSha(attempt.scope)) ?? "";
+      const findingDispositions = attempt.findings.map((finding) => ({ findingKey: finding.findingKey, disposition: "addressed" as const }));
+      const policyAllows = await github.evaluateMergePolicy(attempt.scope, findingDispositions);
+      return { currentPrHeadSha, findingDispositions, policyAllows, dispositionsComplete: true };
+    },
+    runnerRegistration: (attempt) => ({
+      // The runner service starts after admission, once the test knows the attempt id.
+      readUri: async () => { const slot = servedRunnerSlot(attempt.attemptId); await slot.ready; return slot.uri; },
+      readContainerState: () => "started",
+      register: async (uri, name) => registerRunnerDeployment(uri, name, { adminBaseUrl: opts.adminUrl() }),
+    }),
+    removeRunnerDeployment: async (deploymentId) => removeDeployment(deploymentId, { adminBaseUrl: opts.adminUrl() }),
+    markStarted: async () => undefined,
+    acceptReviewFixResult: async ({ body, result, dispatchId }) => acceptReviewFixResult({
+      body, result, dispatchId,
+      onReviewFixResult: async (validated, o) => {
+        const out = await createReviewFixIngressClient(opts.ingressUrl()).result(validated.attemptId, validated, o);
+        const outcome = reviewFixResultIntakeFromForward(validated.attemptId, out);
+        if (!outcome) throw new ReviewFixIntakeUnavailableError();
+        return outcome;
+      },
+    }),
+    closeJobRow: (attemptId, terminal) => {
+      const row = getJobByDispatchId(attemptId);
+      if (!row) return;
+      updateJobStatus(row.id, terminal.status === "succeeded" ? "completed" : "failed",
+        terminal.status === "succeeded" ? "success" : "failure", undefined, { skipAdmissionRelease: true });
+    },
+    readPrHeadSha: (scope) => github.getPrHeadSha(scope),
+    servedBootstrapMs: opts.bootstrapMs ?? 30_000,
+  });
+}
+
+/** The served-path suite's own environment. */
+const servedAttemptWorkflow = makeServedAttemptWorkflow({
+  adminUrl: () => servedEnv.adminAPIBaseUrl(),
+  ingressUrl: () => servedBaseUrl,
+});
+/** The VARIANTS environment: GitHub Actions attempts poll exactly as before; its container
+ *  attempts (the Fly sandbox case) are served, so the URLs follow that environment. */
+let variantAdminUrl = "";
+let variantIngressUrl = "";
+const variantServedWorkflow = makeServedAttemptWorkflow({
+  adminUrl: () => variantAdminUrl,
+  ingressUrl: () => variantIngressUrl,
+  timing: true,
+});
+
+/** One per-test environment for a container scenario. The URLs are filled once the server is up;
+ *  the workflow only runs after an attempt is admitted, which is later. */
+async function startServedTestEnv(): Promise<{ env: RestateEnvironment; workflow: ReturnType<typeof makeServedAttemptWorkflow> }> {
+  let adminUrl = "";
+  let ingressUrl = "";
+  const workflow = makeServedAttemptWorkflow({ adminUrl: () => adminUrl, ingressUrl: () => ingressUrl });
+  const env = await startRetryEnabled([pr, workflow]);
+  adminUrl = env.adminAPIBaseUrl();
+  ingressUrl = env.baseUrl();
+  return { env, workflow };
+}
+
+// ---------------------------------------------------------------------------
 // Delivery helper: forwards an external event through the real ingress client, the
 // same path the webhook route uses, rather than calling a Restate handler directly.
 // ---------------------------------------------------------------------------
@@ -521,12 +669,17 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     initMappingsTable();
     initDispatchBreakerTable();
     initLogTable();
-    [environments, retryEnv] = await Promise.all([
-      startVariants([pr, attemptWorkflow]),
+    [environments, retryEnv, servedEnv] = await Promise.all([
+      startVariants([pr, variantServedWorkflow]),
       startRetryEnabled([pr, attemptWorkflow], { variant: "alwaysReplay", storage: "memory" }),
+      startRetryEnabled([pr, servedAttemptWorkflow]),
     ]);
+    const variantEnv = environments.get("strict")!;
+    variantAdminUrl = variantEnv.adminAPIBaseUrl();
+    variantIngressUrl = variantEnv.baseUrl();
+    servedBaseUrl = servedEnv.baseUrl();
   }, 60_000);
-  afterAll(async () => { await Promise.all([stopAll(environments), retryEnv?.stop()]); });
+  afterAll(async () => { await Promise.all([stopAll(environments), retryEnv?.stop(), servedEnv?.stop()]); });
 
   it.each([
     ["default", "fly-machines", {}, false, "admit"],
@@ -610,6 +763,9 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     const attemptId = latestAttemptRow(fixture.scope)!.attemptId;
     fixture.attemptId = attemptId;
     fixtureByAttempt.set(attemptId, fixture);
+    // The admission consumed this batch. Leaving it pending would let `ReviewFixPR.completed`
+    // admit a successor for the same feedback, which changes the fixture's run id mid-assertion.
+    fixture.pending = null;
   }
 
   /** Seeds one real, open `review_findings` row for `fixture`'s scope — a distinct
@@ -700,7 +856,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
         await launchPending;
         throw new Error("lost launch response");
       };
-      const env = await startRetryEnabled([pr, attemptWorkflow]);
+      const { env } = await startServedTestEnv();
       try {
         await admitOne(env, fixture, [{ findingKey: "f1", version: 1 }]);
         await eventually(() => fixture.dispatchCalls, calls => calls === 1,
@@ -726,14 +882,36 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       const fixture = freshScenario("backend-matrix");
       getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
         .run(backend, fixture.scope.repository.split("/")[0]);
-      const env = await startRetryEnabled([pr, attemptWorkflow]);
+      const { env, workflow } = await startServedTestEnv();
       let replacement: Awaited<ReturnType<typeof replaceEndpoint>> | undefined;
+      let closeRunner: (() => Promise<void>) | undefined;
+      // The restart case holds the runner's answer until the server is back, so the call is
+      // genuinely open across the restart instead of racing an already-finished intake.
+      const restartGate = scenario === "restart" ? gate("served call held across restart") : undefined;
       try {
         if (scenario === "unknown-reconciled") fixture.dispatchImpl = crashAfterFirstCall(fixture.dispatchImpl);
         if (scenario === "lost-cancel-ack") fixture.cancelImpl = async () => { throw new Error("lost cancel acknowledgement"); };
         await admitOne(env, fixture, [{ findingKey: "f1", version: 1 }]);
-        await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8000, label: "backend launch" });
         const attemptId = fixture.attemptId!;
+        if (backend !== "github-actions") {
+          // The container attempt is served: a real Runner_<attemptId> answers the workflow's call.
+          const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+          vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+            attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+            prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: backend,
+          })));
+          const reviewFix = {
+            version: 1 as const, attemptId, ...prepared.scope, deadlineAt: prepared.deadlineAt,
+            executionBackend: backend, outputCommit: fixture.headSha,
+          };
+          closeRunner = await startServedRunnerFor(attemptId, async ({ resultSink }) => {
+            if (scenario === "lost-cancel-ack") { await new Promise<void>(() => undefined); return { exitCode: 0 }; }
+            if (restartGate) await restartGate.wait();
+            resultSink?.({ phase: "implementation", outcome: "success", comments: [], reviewFix });
+            return { exitCode: 0 };
+          });
+        }
+        await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8000, label: "backend launch" });
         if (backend !== "github-actions") await eventually(() =>
           (getDb().prepare("SELECT execution_ref FROM review_fix_attempts WHERE attempt_id = ?").get(attemptId) as { execution_ref: string | null }).execution_ref,
           ref => ref !== null, { timeoutMs: 8000, label: "container execution binding" });
@@ -744,17 +922,28 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
           expect(await sqliteStore.getRecordedOutcome(attemptId)).toBeNull();
         }
         if (scenario === "restart") {
-          replacement = await replaceEndpoint(env, [pr, attemptWorkflow]);
+          if (backend !== "github-actions") {
+            // Restart only once the runner is registered and its call is open; the gate above
+            // then keeps the answer on the far side of the restart.
+            await eventually(async () => {
+              const rows = await queryInvocations(env.adminAPIBaseUrl(),
+                `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}' AND target_handler_name = 'run'`);
+              if (rows.length !== 1) return false;
+              return (await journalEntryNames(env.adminAPIBaseUrl(), String(rows[0].id))).includes("runner-started");
+            }, Boolean, { timeoutMs: 10_000, label: "served runner registered before restart" });
+          }
+          replacement = await replaceEndpoint(env, [pr, workflow]);
           await env.startedRestateServer.restart();
           expect(activeAdmissionCount(fixture.scope.repository.split("/")[0])).toBe(1);
+          restartGate?.release();
         }
         if (scenario !== "lost-cancel-ack") {
-          const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
-          const result = backend === "github-actions" ? resultOf(fixture, prepared) : {
-            version: 1 as const, attemptId, ...prepared.scope, deadlineAt: prepared.deadlineAt,
-            executionBackend: backend, outputCommit: fixture.headSha,
-          };
-          expect(await callWorkflow(env.baseUrl(), "ReviewFixAttempt", attemptId, "result", result)).toMatchObject({ status: "stored" });
+          // A served container's result comes from the call above; GitHub Actions still reports
+          // through the callback, which is the path this matrix has always covered for it.
+          if (backend === "github-actions") {
+            const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+            expect(await callWorkflow(env.baseUrl(), "ReviewFixAttempt", attemptId, "result", resultOf(fixture, prepared))).toMatchObject({ status: "stored" });
+          }
         }
         fixture.runDetail = { status: "completed", conclusion: scenario === "lost-cancel-ack" ? "cancelled" : "success", runAttempt: 1 };
         expect(await attachWorkflow(env.baseUrl(), "ReviewFixAttempt", attemptId)).toMatchObject({
@@ -768,7 +957,13 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
           expect(row.completed_at).not.toBeNull();
           expect(row.machine_nonce).toBeNull();
         }
-      } finally { replacement?.close(); await env.stop(); }
+      } finally {
+        restartGate?.release();
+        replacement?.close();
+        await closeRunner?.();
+        vi.unstubAllEnvs();
+        await env.stop();
+      }
     }, 60000);
 
   it.each(VARIANTS.flatMap(([label]) => [true, false].flatMap(protectedLaunch => [true, false].map(secrets => ({ label, protectedLaunch, secrets })))))("Fly sandbox $label protected=$protectedLaunch secrets=$secrets stays inside launch-once", async ({ label, protectedLaunch, secrets }) => {
@@ -779,10 +974,21 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     const managed = vi.spyOn(managedAuth, "isManagedProject").mockReturnValue(protectedLaunch);
     const prepare = vi.spyOn(managedAuth, "prepareManagedDispatch").mockResolvedValue({ kind: "launch", dispatchId: "private", projectKey: "sandbox", backend: "fly-machines", snapshot: makeSnapshot(), fallbackModels: {}, grant: {} as never, takeBootstrap: () => undefined });
     const settleLaunch = vi.spyOn(managedAuth, "settleLaunch").mockImplementation(() => ({ revoked: false }));
+    let closeRunner: (() => Promise<void>) | undefined;
     try {
       await admitOne(env, fixture, [{ findingKey: "f1", version: 1 }]);
+      const attemptId = fixture.attemptId!;
+      // The Fly attempt is served: a real runner answers (and is then cancelled by the test).
+      const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+      vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+        attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+        prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "fly-machines",
+      })));
+      closeRunner = await startServedRunnerFor(attemptId, async () => {
+        await new Promise<void>(() => undefined);
+        return { exitCode: 0 };
+      });
       await eventually(() => fixture.runId !== null, Boolean, { label: "sandbox launch" });
-      const attemptId = latestAttemptRow(fixture.scope)!.attemptId;
       await callWorkflow(env.baseUrl(), "ReviewFixAttempt", attemptId, "cancel", { attemptId });
       fixture.runDetail = { status: "completed", conclusion: "cancelled", runAttempt: 1 };
       await attachWorkflow(env.baseUrl(), "ReviewFixAttempt", attemptId);
@@ -791,6 +997,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       const text = journalText(await journalEntries(env.adminAPIBaseUrl(), String(rows[0]!.id)));
       for (const secret of ["container-nonce", "executionPolicy", "ephemeral-full-access"]) expect(text).not.toContain(secret);
     } finally {
+      await closeRunner?.();
       managed.mockRestore(); prepare.mockRestore(); settleLaunch.mockRestore(); vi.unstubAllEnvs();
     }
   }, 60_000);
@@ -1873,4 +2080,420 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
     });
     expect(counts()).toEqual({ findings: 2, queue: 1 });
   }, 20_000);
+
+  /** Starts a real `Runner_<attemptId>` service and releases the workflow's registration wait. */
+  async function startServedRunnerFor(
+    attemptId: string,
+    pipeline: NonNullable<Parameters<typeof createRunnerService>[0]["runAutonomous"]>,
+  ): Promise<() => Promise<void>> {
+    const service = createRunnerService({ runId: attemptId, runAutonomous: pipeline });
+    const sessions = new Set<http2.ServerHttp2Session>();
+    const server = http2.createServer(createEndpointHandler({ services: [service] }));
+    server.on("session", (session) => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const slot = servedRunnerSlot(attemptId);
+    slot.uri = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    slot.release();
+    let closed = false;
+    return async () => {
+      if (closed) return;
+      closed = true;
+      // Destroy the open sessions so a never-settling pipeline's call fails at once.
+      await new Promise<void>((resolve) => { server.close(() => resolve()); for (const session of sessions) session.destroy(); });
+    };
+  }
+
+  /** The workflow run's journaled command names, for the served-path effect counts. */
+  async function servedCommandNames(attemptId: string): Promise<string[]> {
+    const rows = await queryInvocations(servedEnv.adminAPIBaseUrl(),
+      `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}' AND target_handler_name = 'run'`);
+    if (rows.length !== 1) return [];
+    return (await journalEntries(servedEnv.adminAPIBaseUrl(), String(rows[0].id)))
+      .filter((entry) => String(entry.entry_type).startsWith("Command: "))
+      .map((entry) => String(entry.name ?? ""));
+  }
+
+  // AII-2498: the whole served path on both container backends, with the real runner service
+  // (a fake model call) and the real AII-2497 intake. The fix commit is the PR head, exactly one
+  // approval effect runs, one `finalized` release happens, no status poll is read, and both the
+  // machine and the runner's deployment are gone.
+  it.each(["fly-machines", "local-docker"] as const)("serves a review fix end to end on %s: the pushed head approves once, with one finalized release and no status poll", async (backend) => {
+    const fixture = freshScenario(`served-whole-${backend}`);
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run(backend, fixture.scope.repository.split("/")[0]);
+    // The container has finished by the time the workflow stops it; the stop still runs.
+    fixture.runDetail = { status: "completed", conclusion: "success", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    // The launch is the workflow's first external effect; once it has happened the `run`
+    // invocation exists, so the attach below cannot race its creation.
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: backend,
+    })));
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async ({ resultSink }) => {
+        // The fake model call: one successful fix that pushed the PR head.
+        resultSink?.({
+          phase: "implementation", outcome: "success", comments: [],
+          reviewFix: {
+            version: 1, attemptId, installationId: prepared.scope.installationId,
+            repository: prepared.scope.repository, prNumber: prepared.scope.prNumber,
+            deadlineAt: prepared.deadlineAt, executionBackend: backend, outputCommit: fixture.headSha,
+          },
+        });
+        return { exitCode: 0 };
+      });
+
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "succeeded", outputCommit: fixture.headSha }, approval: "applied" });
+      // One approval effect (its PR comment) and one journaled application.
+      expect(fixture.commentPosts).toBe(1);
+      const names = await servedCommandNames(attemptId);
+      expect(names.filter((name) => name === "apply-approval-once")).toHaveLength(1);
+      expect(names.filter((name) => name === "release-served-run")).toHaveLength(1);
+      expect(names.some((name) => name.startsWith("read-run-status-"))).toBe(false);
+      expect(resources.has(String(fixture.runId))).toBe(false);
+      expect(getDb().prepare("SELECT status, conclusion FROM dispatch_log WHERE dispatch_id = ?").get(attemptId))
+        .toMatchObject({ status: "completed", conclusion: "success" });
+      const released = getDb().prepare("SELECT released_at, release_reason FROM dispatch_admissions WHERE dispatch_id = ?")
+        .get(attemptId) as { released_at: number | null; release_reason: string | null };
+      expect(released).toMatchObject({ released_at: expect.any(Number), release_reason: "finalized" });
+      const deployments = await fetch(`${servedEnv.adminAPIBaseUrl()}/deployments`).then((response) => response.json());
+      expect(JSON.stringify(deployments)).not.toContain(`Runner_${attemptId}`);
+      // The released reservation lets ReviewFixPR admit the next fix: a content-distinct
+      // feedback batch on the same PR produces a second attempt.
+      fixture.pending = { taskText: "Fix 1 finding version (successor)", findings: [{ findingKey: "f2", version: 1 }] };
+      await triggerFeedback(servedEnv, fixture.scope, 2);
+      const attemptCount = () => (getDb().prepare(
+        "SELECT COUNT(*) AS n FROM review_fix_attempts WHERE repository = ? AND pr_number = ?",
+      ).get(fixture.scope.repository, fixture.scope.prNumber) as { n: number }).n;
+      await eventually(attemptCount, (n) => n === 2, { timeoutMs: 10_000, label: "ReviewFixPR admits the next fix" });
+      expect(activeAdmissionCount(fixture.scope.repository.split("/")[0])).toBe(1);
+    } finally {
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: a result delivered while the call is still open is stored but does not end the
+  // wait (the exit code is not known) and cannot approve. Only the call settles the run.
+  it("an early result neither finishes nor approves a served run while the call is open", async () => {
+    const fixture = freshScenario("served-early");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "success", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    const reviewFix = {
+      version: 1 as const, attemptId, installationId: prepared.scope.installationId,
+      repository: prepared.scope.repository, prNumber: prepared.scope.prNumber,
+      deadlineAt: prepared.deadlineAt, executionBackend: "local-docker" as const, outputCommit: fixture.headSha,
+    };
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    const runnerBody = { phase: "implementation" as const, outcome: "success" as const, comments: [], reviewFix };
+    const callGate = gate("served call held open");
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async ({ resultSink }) => {
+        await callGate.wait();
+        resultSink?.(runnerBody);
+        return { exitCode: 0 };
+      });
+      // A container result is accepted only after the execution is bound.
+      await eventually(() =>
+        (getDb().prepare("SELECT execution_ref FROM review_fix_attempts WHERE attempt_id = ?").get(attemptId) as { execution_ref: string | null }).execution_ref,
+        (ref) => ref !== null, { timeoutMs: 8_000, label: "container execution binding" });
+      // The callback path stores the identical result (and the same usage fingerprint) while
+      // the call is still open.
+      expect(await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "result",
+        { ...reviewFix, usage: toRecordedUsage(runnerBody as Parameters<typeof toRecordedUsage>[0]) })).toMatchObject({ status: "stored" });
+      expect((await sqliteStore.getAcceptedResult(attemptId))?.result).toEqual(reviewFix);
+      // Nothing terminal happened: no outcome, no approval, no release.
+      expect(await sqliteStore.getRecordedOutcome(attemptId)).toBeNull();
+      expect(fixture.commentPosts).toBe(0);
+      expect(getDb().prepare("SELECT released_at FROM dispatch_admissions WHERE dispatch_id = ?").get(attemptId))
+        .toMatchObject({ released_at: null });
+      // Only settling the call ends the run, and then it approves once.
+      callGate.release();
+      expect(await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId))
+        .toMatchObject({ status: "finalized", terminal: { status: "succeeded", outputCommit: fixture.headSha }, approval: "applied" });
+      expect(fixture.commentPosts).toBe(1);
+    } finally {
+      callGate.release();
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: the answer's exit code, not a post-stop status read, decides the outcome. A
+  // nonzero exit fails the attempt even though its result was stored, and never approves.
+  it("a served fix that exits nonzero fails without approving", async () => {
+    const fixture = freshScenario("served-nonzero");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "failure", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async ({ resultSink }) => {
+        resultSink?.({
+          phase: "implementation", outcome: "failure", comments: [], failureReason: "the fix pipeline failed",
+          reviewFix: {
+            version: 1, attemptId, installationId: prepared.scope.installationId,
+            repository: prepared.scope.repository, prNumber: prepared.scope.prNumber,
+            deadlineAt: prepared.deadlineAt, executionBackend: "local-docker", outputCommit: fixture.headSha,
+          },
+        });
+        return { exitCode: 1 };
+      });
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      expect(fixture.commentPosts).toBe(0);
+      expect(getDb().prepare("SELECT status, conclusion FROM dispatch_log WHERE dispatch_id = ?").get(attemptId))
+        .toMatchObject({ status: "failed", conclusion: "failure" });
+      expect(getDb().prepare("SELECT released_at, release_reason FROM dispatch_admissions WHERE dispatch_id = ?").get(attemptId))
+        .toMatchObject({ released_at: expect.any(Number), release_reason: "finalized" });
+      expect(resources.has(String(fixture.runId))).toBe(false);
+    } finally {
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: the served path keeps the existing result rules. An identical second result is a
+  // duplicate and changes nothing; a different one is a conflict that revokes authority.
+  it("a duplicate served result changes nothing and a different one revokes authority", async () => {
+    const fixture = freshScenario("served-conflict");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "success", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    const reviewFix = {
+      version: 1 as const, attemptId, installationId: prepared.scope.installationId,
+      repository: prepared.scope.repository, prNumber: prepared.scope.prNumber,
+      deadlineAt: prepared.deadlineAt, executionBackend: "local-docker" as const, outputCommit: fixture.headSha,
+    };
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    const callGate = gate("served conflict call held open");
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async () => {
+        await callGate.wait();
+        return { exitCode: 0 };
+      });
+      await eventually(() =>
+        (getDb().prepare("SELECT execution_ref FROM review_fix_attempts WHERE attempt_id = ?").get(attemptId) as { execution_ref: string | null }).execution_ref,
+        (ref) => ref !== null, { timeoutMs: 8_000, label: "container execution binding" });
+      expect(await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "result", reviewFix))
+        .toMatchObject({ status: "stored" });
+      expect(await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "result", reviewFix))
+        .toMatchObject({ status: "duplicate" });
+      expect(await sqliteStore.hasCurrentAuthority(attemptId)).toBe(true);
+      expect((await sqliteStore.getAcceptedResult(attemptId))?.result).toEqual(reviewFix);
+      // A different result is a conflict: authority is revoked and the served wait ends cancelled.
+      expect(await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "result",
+        { ...reviewFix, outputCommit: "b".repeat(40) })).toMatchObject({ status: "conflict" });
+      expect(await sqliteStore.hasCurrentAuthority(attemptId)).toBe(false);
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      // A conflicting result resolves the same cancel signal as the `cancel` handler, so the
+      // served attempt ends as cancelled, exactly as a Restate cancel does.
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "cancelled" }, approval: "not_applicable" });
+      expect(fixture.commentPosts).toBe(0);
+      expect(getDb().prepare("SELECT released_at, release_reason FROM dispatch_admissions WHERE dispatch_id = ?").get(attemptId))
+        .toMatchObject({ released_at: expect.any(Number), release_reason: "cancelled" });
+      expect(resources.has(String(fixture.runId))).toBe(false);
+    } finally {
+      callGate.release();
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: an answer without the `reviewFix` marker pushed no commit. Its usage and reason
+  // survive, it never approves, and the reservation is released once.
+  it("stores an unmarked served answer's model calls, cost and reason, approves nothing, and releases once", async () => {
+    const fixture = freshScenario("served-unmarked");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "success", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    servedSeedSnapshot(attemptId);
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async ({ resultSink }) => {
+        resultSink?.({
+          phase: "implementation", outcome: "failure", failureReason: "the fix produced no commit",
+          comments: [], invocations: [servedInvocation(attemptId, 1)],
+        });
+        return { exitCode: 0 };
+      });
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      expect(done).toEqual({
+        status: "finalized",
+        terminal: { status: "failed", reason: "the fix produced no commit" },
+        approval: "not_applicable",
+      });
+      expect(fixture.commentPosts).toBe(0);
+      expect(servedStoredCalls(attemptId)).toHaveLength(1);
+      expect(getDb().prepare("SELECT status FROM dispatch_log WHERE dispatch_id = ?").get(attemptId))
+        .toMatchObject({ status: "failed" });
+      const released = getDb().prepare("SELECT released_at FROM dispatch_admissions WHERE dispatch_id = ?")
+        .get(attemptId) as { released_at: number | null };
+      expect(released.released_at).not.toBeNull();
+      expect(resources.has(String(fixture.runId))).toBe(false);
+    } finally {
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: a served fix that pushed its commit but waits for the external review submits
+  // exactly one late review and posts no approval while the checks run.
+  it("a served fix that waits for the external review submits one late review and approves nothing", async () => {
+    const fixture = freshScenario("served-late");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "success", runAttempt: 1 };
+    fixture.checks = [{ status: "in_progress", conclusion: null }];
+    const jobId = appendLog({ issueId: "served-late", repo: fixture.scope.repository, dispatchId: "d-served-late" });
+    updateJobStatus(jobId, "completed", "success", `https://github.com/${fixture.scope.repository}/pull/1`);
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    servedSeedSnapshot(attemptId);
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async ({ resultSink }) => {
+        resultSink?.({
+          phase: "implementation", outcome: "failure", comments: [],
+          externalReviewPending: { headSha: fixture.headSha },
+          reviewFix: {
+            version: 1, attemptId, installationId: prepared.scope.installationId,
+            repository: prepared.scope.repository, prNumber: prepared.scope.prNumber,
+            deadlineAt: prepared.deadlineAt, executionBackend: "local-docker", outputCommit: fixture.headSha,
+          },
+          invocations: [servedInvocation(attemptId, 1)],
+        });
+        return { exitCode: 0 };
+      });
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      expect(done).toMatchObject({ status: "finalized", approval: "withheld" });
+      const mine = () => lateReviews.filter((review) => review.attemptId === attemptId);
+      expect(mine()).toEqual([expect.objectContaining({ dispatchId: "d-served-late", gapFill: true, attemptId })]);
+      expect(fixture.commentPosts).toBe(0);
+    } finally {
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: the model calls a served fix already reported stay stored when the runner dies.
+  it("a served runner that dies after two finished model calls keeps both calls and approves nothing", async () => {
+    const fixture = freshScenario("served-death");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "failure", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    servedSeedSnapshot(attemptId);
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async () => {
+        // Never settles: the test closes the endpoint to model the runner's death.
+        await new Promise<void>(() => undefined);
+        return { exitCode: 0 };
+      });
+      await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "recordInvocation", servedInvocation(attemptId, 1));
+      await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "recordInvocation", servedInvocation(attemptId, 2));
+      expect(servedStoredCalls(attemptId)).toHaveLength(2);
+      await close();
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      expect(done).toMatchObject({ status: "finalized", approval: "not_applicable" });
+      expect(servedStoredCalls(attemptId)).toHaveLength(2);
+      expect(fixture.commentPosts).toBe(0);
+    } finally {
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+
+  // AII-2498: the `cancel` handler takes the same end on a served attempt: the runner and its
+  // deployment are gone, and the reservation is released once.
+  it("the cancel handler removes a served runner and its deployment and releases once", async () => {
+    const fixture = freshScenario("served-cancel");
+    getDb().prepare("UPDATE mappings SET execution_mode = ? WHERE owner = ?")
+      .run("local-docker", fixture.scope.repository.split("/")[0]);
+    fixture.runDetail = { status: "completed", conclusion: "cancelled", runAttempt: 1 };
+    await admitOne(servedEnv, fixture, [{ findingKey: "f1", version: 1 }]);
+    const attemptId = fixture.attemptId!;
+    await eventually(() => fixture.runId !== null, Boolean, { timeoutMs: 8_000, label: "served container launch" });
+    const prepared = (await sqliteStore.getPreparedAttempt(attemptId))!;
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig(makeReviewFixRunConfig({
+      attemptId, installationId: prepared.scope.installationId, repository: prepared.scope.repository,
+      prNumber: prepared.scope.prNumber, deadlineAt: prepared.deadlineAt, executionBackend: "local-docker",
+    })));
+    let close: (() => Promise<void>) | undefined;
+    try {
+      close = await startServedRunnerFor(attemptId, async () => {
+        await new Promise<void>(() => undefined);
+        return { exitCode: 0 };
+      });
+      await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "cancel", { attemptId });
+      const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "cancelled" }, approval: "not_applicable" });
+      expect(fixture.cancelCalls).toBeGreaterThan(0);
+      expect(resources.has(String(fixture.runId))).toBe(false);
+      const released = getDb().prepare("SELECT released_at FROM dispatch_admissions WHERE dispatch_id = ?")
+        .get(attemptId) as { released_at: number | null };
+      expect(released.released_at).not.toBeNull();
+      const deployments = await fetch(`${servedEnv.adminAPIBaseUrl()}/deployments`).then((response) => response.json());
+      expect(JSON.stringify(deployments)).not.toContain(`Runner_${attemptId}`);
+    } finally {
+      await close?.();
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
 });

@@ -29,7 +29,8 @@ export interface ContainerReviewFixWorkerDeps {
   fly: FlySettings;
   local: Pick<DispatchLocalGapfillInput, "image" | "orchestratorUrl" | "anthropicApiKey" | "claudeOAuthToken">;
   /**
-   * Opt-in Restate service mode for the launched review fix. No caller sets it yet; when set,
+   * Opt-in Restate service mode for the launched review fix. Production sets it with the
+   * Restate sidecar's identity key, so the runner serves `Runner_<attemptId>.run`; when set,
    * the launch gives the runner its service name and the server's identity key.
    */
   serve?: LocalRunnerServeInput;
@@ -73,11 +74,15 @@ export class ContainerReviewFixWorker implements ReviewFixWorkerPort {
   }
   prepare: ReviewFixWorkerPort["prepare"] = async (attempt) => {
     await this.scopes.rememberAttempt(attempt.attemptId, attempt.scope);
-    return { executionBackend: attempt.executionBackend, attemptId: attempt.attemptId, scope: attempt.scope, taskText: attempt.taskText, deadlineAt: attempt.deadlineAt };
+    return { executionBackend: attempt.executionBackend, ...(attempt.serve === true ? { serve: true } : {}),
+      attemptId: attempt.attemptId, scope: attempt.scope, taskText: attempt.taskText, deadlineAt: attempt.deadlineAt };
   };
   launch: ReviewFixWorkerPort["launch"] = async (plan) => {
     const backend = plan.executionBackend;
     if (backend !== "fly-machines" && backend !== "local-docker") return { status: "rejected", reason: "Container worker requires a container backend" };
+    // A plan the workflow marked served must reach a runner that serves the Restate call. Without
+    // the identity key there is no such runner, so fail closed rather than launch a polling one.
+    if (plan.serve === true && !this.deps.serve) return { status: "unknown" };
     let decision: ManagedDispatchDecision = { kind: "legacy" };
     const runtime = this.deps.modelAuthRuntime;
     let started = false;
@@ -114,13 +119,17 @@ export class ContainerReviewFixWorker implements ReviewFixWorkerPort {
         staged = { id: jobId, nonce, generation: admission.generation };
         started = true;
       };
+      // The serve variables follow the *plan*, not the composition: a plan replayed from a
+      // pre-change journal (or prepared for GitHub Actions) carries no mark, so its runner must
+      // keep the polling/callback path even when this deployment can serve.
+      const serve = plan.serve === true ? this.deps.serve : undefined;
       let id: string;
       if (backend === "fly-machines") {
-        const result = await dispatchFlyGapfill({ implementationSandbox: decideImplementationSandbox({ protectedLaunch: decision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }), ...this.deps.fly, ...common, ...(this.deps.serve ? { serve: this.deps.serve } : {}), issue: { issueId: issue.id, issueIdentifier: issue.identifier, issueTitle: issue.title }, owner: mapping.owner, repo: mapping.repo, issueIdentifier: issue.identifier, scopeKey: teamKey, allTeamKeys: Object.keys(getMappings()), decision,
+        const result = await dispatchFlyGapfill({ implementationSandbox: decideImplementationSandbox({ protectedLaunch: decision.kind === "launch", processLevelSecrets: getFlyProcessLevelSecrets().enabled }), ...this.deps.fly, ...common, ...(serve ? { serve } : {}), issue: { issueId: issue.id, issueIdentifier: issue.identifier, issueTitle: issue.title }, owner: mapping.owner, repo: mapping.repo, issueIdentifier: issue.identifier, scopeKey: teamKey, allTeamKeys: Object.keys(getMappings()), decision,
           runnerCallbackUrl: tokens.runner_callback_url ?? "", runToken: tokens.run_token ?? "", runProgressToken: tokens.run_progress_token ?? "", onBeforeLaunch: (size, n) => beforeLaunch(n, size) });
         id = result.machine.id;
       } else {
-        const result = await dispatchLocalGapfill({ ...this.deps.local, ...common, ...(this.deps.serve ? { serve: this.deps.serve } : {}), issue, retryPolicy: getRetryPolicy(), ...(decision.kind === "launch" ? { managed: { decision, modelAuthUrl: tokens.runner_callback_url! } } : {}), onBeforeLaunch: beforeLaunch });
+        const result = await dispatchLocalGapfill({ ...this.deps.local, ...common, ...(serve ? { serve } : {}), issue, retryPolicy: getRetryPolicy(), ...(decision.kind === "launch" ? { managed: { decision, modelAuthUrl: tokens.runner_callback_url! } } : {}), onBeforeLaunch: beforeLaunch });
         id = result.containerId;
       }
       created = true;
