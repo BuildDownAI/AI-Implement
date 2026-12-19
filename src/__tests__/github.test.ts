@@ -1,5 +1,5 @@
 import { describe, it, expect, onTestFinished, vi } from "vitest";
-import { getClaudeReviewPullRequest, listAllOpenPullRequests, dispatchWorkflow, postWorkflowDispatch, providerDispatchFields, getBranchSha, fetchRepoTarball, ensureBranchExists, capDispatchFields, capRunnerEnv, branchPrefixDispatchFields, branchPrefixRunnerEnv, skillsRepoDispatchFields, skillsRepoRunnerEnv, profilesDispatchFields, profilesRunnerEnv, assigneeRunnerEnv, buildEnvelopeDispatchInputs, cancelWorkflowRun, getPullRequestState, deleteBranch, findPullRequestByBranches, mergePullRequest, getCombinedChecksState, getPrReadiness, classifyPullReadiness, parseLinkNext, listRepoBranchesAndTags, listPullRequestFiles, listPullRequestCommits, getCommitTime, getDefaultBranchFileText, listPrComments, getFailedRunStepJob, CONTAINER_INIT_STEP, APP_TOKEN_STEP, readPublicRepository, readRepositoryFacts, listWorkflowDispatchRuns } from "../github.js";
+import { getClaudeReviewPullRequest, listAllOpenPullRequests, dispatchWorkflow, postWorkflowDispatch, providerDispatchFields, getBranchSha, fetchRepoTarball, ensureBranchExists, capDispatchFields, capRunnerEnv, branchPrefixDispatchFields, branchPrefixRunnerEnv, skillsRepoDispatchFields, skillsRepoRunnerEnv, profilesDispatchFields, profilesRunnerEnv, assigneeRunnerEnv, buildEnvelopeDispatchInputs, cancelWorkflowRun, getPullRequestState, deleteBranch, findPullRequestByBranches, mergePullRequest, getCombinedChecksState, getPrReadiness, classifyPullReadiness, parseLinkNext, listRepoBranchesAndTags, listPullRequestFiles, listPullRequestCommits, getCommitTime, getDefaultBranchFileText, listPrComments, getFailedRunStepJob, CONTAINER_INIT_STEP, APP_TOKEN_STEP, readPublicRepository, readRepositoryFacts, listWorkflowDispatchRuns, listCommitsBetween, listMergedPullRequests, listTags, getLatestRelease, getBranchHead } from "../github.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeRunConfig } from "../run-config.js";
@@ -7,7 +7,7 @@ import { buildIssueBranchName } from "../pipeline/branch-name.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { makeMapping } from "./helpers/builders.js";
 import { fakeFetch, type ReplyInit } from "./helpers/fake-fetch.js";
-import { githubError, githubFile } from "./helpers/replies/github.js";
+import { githubBranchHead, githubCompare, githubError, githubFile, githubLatestRelease, githubPulls, githubTags } from "./helpers/replies/github.js";
 
 const mockMapping = makeMapping();
 
@@ -1562,5 +1562,571 @@ describe("getClaudeReviewPullRequest", () => {
   it.each([{ status: 404 }, { json: {} }, () => { throw new Error("network"); }])("returns null for unreadable PRs %#", async reply => {
     fakeFetch({ "GET /repos/o/r/pulls/7": reply }).install();
     expect(await getClaudeReviewPullRequest("token", "o", "r", 7)).toBeNull();
+  });
+});
+
+// ---------- A project's unreleased changes: the five GitHub reads (AII-2459) ----------
+
+const READ_BUDGET = { maxPages: 5, minRemainingShare: 0.25 };
+
+describe("listCommitsBetween", () => {
+  const COMPARE = "GET /repos/o/r/compare/main...feature/x";
+  const NEXT = "https://api.github.com/repos/o/r/compare/main...feature/x?per_page=100&page=2";
+
+  it("maps a complete page in GitHub's order, with a null author and the committer date", async () => {
+    const fake = fakeFetch({
+      [COMPARE]: githubCompare([
+        { sha: "c1", message: "first", authorLogin: "alice", committedAt: "2026-12-01T00:00:00Z" },
+        { sha: "c2", message: "second", authorLogin: null, committedAt: "2026-12-02T00:00:00Z" },
+      ], { totalCommits: 2, rateLimit: { remaining: 4999, limit: 5000, reset: 1_800_000_000 } }),
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", { maxPages: 1, minRemainingShare: 0.25 });
+
+    expect(result.stop).toBe("complete");
+    expect(result.items).toEqual([
+      { sha: "c1", message: "first", authorLogin: "alice", committedAt: "2026-12-01T00:00:00Z" },
+      { sha: "c2", message: "second", authorLogin: null, committedAt: "2026-12-02T00:00:00Z" },
+    ]);
+    expect(result.totalCommits).toBe(2);
+    expect(result.rateLimit).toEqual({ remaining: 4999, limit: 5000, resetAt: 1_800_000_000_000 });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].url.pathname).toBe("/repos/o/r/compare/main...feature/x");
+    expect(fake.calls[0].url.searchParams.get("per_page")).toBe("100");
+  });
+
+  it("encodes each ref segment while keeping the slash between segments", async () => {
+    const fake = fakeFetch({
+      "GET /repos/o/r/compare/main...feature/x%20y": githubCompare([]),
+    }).install();
+
+    await listCommitsBetween("tok", "o", "r", "main", "feature/x y", READ_BUDGET);
+    expect(fake.calls[0].url.pathname).toBe("/repos/o/r/compare/main...feature/x%20y");
+  });
+
+  it("follows the Link next page and keeps the last page's rate limit", async () => {
+    const fake = fakeFetch({
+      [COMPARE]: [
+        githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], {
+          next: NEXT,
+          rateLimit: { remaining: 4000, limit: 5000, reset: 1_800_000_000 },
+        }),
+        githubCompare([{ sha: "c2", message: "two", committedAt: "2026-12-02T00:00:00Z" }], {
+          rateLimit: { remaining: 3999, limit: 5000, reset: 1_800_000_100 },
+        }),
+      ],
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET);
+
+    expect(result.stop).toBe("complete");
+    expect(result.items.map((commit) => commit.sha)).toEqual(["c1", "c2"]);
+    expect(result.rateLimit).toEqual({ remaining: 3999, limit: 5000, resetAt: 1_800_000_100_000 });
+    expect(fake.calls).toHaveLength(2);
+    expect(fake.calls[1].url.href).toBe(NEXT);
+  });
+
+  it("stops at the page cap when more pages remain", async () => {
+    const fake = fakeFetch({
+      [COMPARE]: githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], { next: NEXT }),
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", { maxPages: 1, minRemainingShare: 0.25 });
+
+    expect(result.stop).toBe("page-cap");
+    expect(result.items.map((commit) => commit.sha)).toEqual(["c1"]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("stops before the first request when the page cap is below one, without claiming a complete read", async () => {
+    const fake = fakeFetch({}).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", { maxPages: 0, minRemainingShare: 0.25 });
+
+    expect(result.stop).toBe("page-cap");
+    expect(result.items).toEqual([]);
+    expect(result.rateLimit).toBeNull();
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("stops below the budget floor before the next request", async () => {
+    const fake = fakeFetch({
+      [COMPARE]: githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], {
+        next: NEXT,
+        rateLimit: { remaining: 100, limit: 5000, reset: 1_800_000_000 },
+      }),
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", { maxPages: 5, minRemainingShare: 0.25 });
+
+    expect(result.stop).toBe("budget");
+    expect(result.items.map((commit) => commit.sha)).toEqual(["c1"]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("proceeds when the remaining budget equals the floor, and when no rate headers are sent", async () => {
+    const fake = fakeFetch({
+      [COMPARE]: [
+        githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], {
+          next: NEXT,
+          rateLimit: { remaining: 1250, limit: 5000, reset: 1_800_000_000 },
+        }),
+        githubCompare([{ sha: "c2", message: "two", committedAt: "2026-12-02T00:00:00Z" }]),
+      ],
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", { maxPages: 5, minRemainingShare: 0.25 });
+
+    expect(result.stop).toBe("complete");
+    expect(result.items.map((commit) => commit.sha)).toEqual(["c1", "c2"]);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("keeps the items read when GitHub refuses a later page for its rate limit", async () => {
+    const reset = 1_800_000_000;
+    const fake = fakeFetch({
+      [COMPARE]: [
+        githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], { next: NEXT }),
+        { status: 403, json: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(reset) } },
+      ],
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET);
+
+    expect(result.stop).toBe("rate-limited");
+    expect(result.items.map((commit) => commit.sha)).toEqual(["c1"]);
+    expect(result.rateLimit).toEqual({ remaining: 0, limit: 5000, resetAt: reset * 1000 });
+    expect(result.rateLimitedUntil).toBe(reset * 1000);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("follows the next page when the response carries no rate-limit headers", async () => {
+    const fake = fakeFetch({
+      [COMPARE]: [
+        githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], { next: NEXT }),
+        githubCompare([{ sha: "c2", message: "two", committedAt: "2026-12-02T00:00:00Z" }]),
+      ],
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET);
+    expect(result.stop).toBe("complete");
+    expect(result.rateLimit).toBeNull();
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("throws GitHubApiError on any other non-2xx response", async () => {
+    fakeFetch({ [COMPARE]: githubError(500, "boom") }).install();
+    await expect(listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET))
+      .rejects.toMatchObject({ name: "GitHubApiError", status: 500 });
+  });
+
+  it("rejects when the request itself fails", async () => {
+    fakeFetch({ [COMPARE]: () => { throw new Error("network down"); } }).install();
+    await expect(listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET)).rejects.toThrow("network down");
+  });
+
+  it("answers a null totalCommits when the payload omits total_commits", async () => {
+    fakeFetch({ [COMPARE]: githubCompare([{ sha: "c1", message: "one", committedAt: "2026-12-01T00:00:00Z" }], { totalCommits: null }) }).install();
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET);
+    expect(result.totalCommits).toBeNull();
+  });
+
+  it("skips a malformed commit and throws on a payload without a commits array", async () => {
+    fakeFetch({
+      [COMPARE]: [
+        { json: { total_commits: 2, commits: [
+          { sha: "ok", commit: { message: "kept", committer: { date: "2026-12-01T00:00:00Z" } }, author: null },
+          { commit: { message: "no sha", committer: { date: "2026-12-01T00:00:00Z" } } },
+        ] } },
+        { json: { total_commits: 0, commits: "nope" } },
+      ],
+    }).install();
+
+    const result = await listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET);
+    expect(result.items).toEqual([{ sha: "ok", message: "kept", authorLogin: null, committedAt: "2026-12-01T00:00:00Z" }]);
+    await expect(listCommitsBetween("tok", "o", "r", "main", "feature/x", READ_BUDGET)).rejects.toThrow(/commits array/);
+  });
+});
+
+describe("listMergedPullRequests", () => {
+  const PULLS = "GET /repos/o/r/pulls";
+  const NEXT = "https://api.github.com/repos/o/r/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=2";
+  const MERGED_AFTER = "2026-12-01T00:00:00Z";
+
+  it("sends the closed, base, updated-desc query and maps the merge commit and labels", async () => {
+    const fake = fakeFetch({
+      [PULLS]: githubPulls([
+        { number: 1, title: "one", mergeCommitSha: "m1", mergedAt: "2026-12-02T00:00:00Z", authorLogin: "alice", labels: ["release", "docs"], updatedAt: "2026-12-02T01:00:00Z" },
+        { number: 2, title: "two", mergeCommitSha: "m2", mergedAt: "2026-12-03T00:00:00Z", authorLogin: null, labels: [], updatedAt: "2026-12-03T01:00:00Z" },
+      ], { rateLimit: { remaining: 4998, limit: 5000, reset: 1_800_000_000 } }),
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "release/1.0", MERGED_AFTER, READ_BUDGET);
+
+    expect(result.stop).toBe("complete");
+    expect(result.items).toEqual([
+      { number: 1, title: "one", mergeCommitSha: "m1", mergedAt: "2026-12-02T00:00:00Z", authorLogin: "alice", labels: ["release", "docs"] },
+      { number: 2, title: "two", mergeCommitSha: "m2", mergedAt: "2026-12-03T00:00:00Z", authorLogin: null, labels: [] },
+    ]);
+    expect(result.rateLimit).toEqual({ remaining: 4998, limit: 5000, resetAt: 1_800_000_000_000 });
+    const url = fake.calls[0].url;
+    expect(url.searchParams.get("state")).toBe("closed");
+    expect(url.searchParams.get("base")).toBe("release/1.0");
+    expect(url.searchParams.get("sort")).toBe("updated");
+    expect(url.searchParams.get("direction")).toBe("desc");
+    expect(url.searchParams.get("per_page")).toBe("100");
+  });
+
+  it("drops a closed pull request with no merged_at, and one not later than mergedAfter", async () => {
+    fakeFetch({
+      [PULLS]: githubPulls([
+        { number: 1, title: "unmerged", mergedAt: null, updatedAt: "2026-12-05T00:00:00Z" },
+        { number: 2, title: "equal", mergedAt: MERGED_AFTER, updatedAt: "2026-12-05T00:00:00Z" },
+        { number: 3, title: "older", mergedAt: "2026-11-30T23:59:59Z", updatedAt: "2026-12-05T00:00:00Z" },
+        { number: 4, title: "later", mergedAt: "2026-12-01T00:00:01Z", updatedAt: "2026-12-05T00:00:00Z" },
+      ]),
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", MERGED_AFTER, READ_BUDGET);
+    expect(result.items.map((pull) => pull.number)).toEqual([4]);
+  });
+
+  it("stops without another request when the last raw pull request was updated before mergedAfter", async () => {
+    const fake = fakeFetch({
+      [PULLS]: githubPulls([
+        { number: 1, title: "old", mergedAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z" },
+      ], { next: NEXT }),
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", "2026-12-10T00:00:00Z", READ_BUDGET);
+
+    expect(result.stop).toBe("complete");
+    expect(result.items).toEqual([]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("continues when the last raw pull request was updated exactly at mergedAfter", async () => {
+    const fake = fakeFetch({
+      [PULLS]: [
+        githubPulls([{ number: 1, title: "edge", mergedAt: null, updatedAt: "2026-12-10T00:00:00Z" }], { next: NEXT }),
+        githubPulls([{ number: 2, title: "later", mergedAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z" }]),
+      ],
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", "2026-12-10T00:00:00Z", READ_BUDGET);
+
+    expect(result.stop).toBe("complete");
+    expect(result.items.map((pull) => pull.number)).toEqual([2]);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("stops at the page cap when more pages remain", async () => {
+    const fake = fakeFetch({
+      [PULLS]: githubPulls([{ number: 1, title: "one", mergedAt: "2026-12-02T00:00:00Z" }], { next: NEXT }),
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", null, { maxPages: 1, minRemainingShare: 0.25 });
+    expect(result.stop).toBe("page-cap");
+    expect(result.items.map((pull) => pull.number)).toEqual([1]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("stops below the budget floor before the next request", async () => {
+    const fake = fakeFetch({
+      [PULLS]: githubPulls([{ number: 1, title: "one", mergedAt: "2026-12-02T00:00:00Z" }], {
+        next: NEXT,
+        rateLimit: { remaining: 100, limit: 5000, reset: 1_800_000_000 },
+      }),
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", null, { maxPages: 5, minRemainingShare: 0.25 });
+    expect(result.stop).toBe("budget");
+    expect(result.items.map((pull) => pull.number)).toEqual([1]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("keeps the items read when GitHub refuses a later page for its rate limit", async () => {
+    const fake = fakeFetch({
+      [PULLS]: [
+        githubPulls([{ number: 1, title: "one", mergedAt: "2026-12-02T00:00:00Z" }], { next: NEXT }),
+        { status: 429, json: { message: "secondary rate limit" }, headers: { "retry-after": "30" } },
+      ],
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", null, READ_BUDGET);
+    expect(result.stop).toBe("rate-limited");
+    expect(result.items.map((pull) => pull.number)).toEqual([1]);
+    expect(result.rateLimitedUntil).toBeGreaterThan(Date.now());
+    expect(result.rateLimit).toBeNull();
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("throws GitHubApiError on any other non-2xx response", async () => {
+    fakeFetch({ [PULLS]: githubError(502, "bad gateway") }).install();
+    await expect(listMergedPullRequests("tok", "o", "r", "main", null, READ_BUDGET))
+      .rejects.toMatchObject({ name: "GitHubApiError", status: 502 });
+  });
+
+  it("throws on a payload that is not a pull request array", async () => {
+    fakeFetch({ [PULLS]: { json: { nope: true } } }).install();
+    await expect(listMergedPullRequests("tok", "o", "r", "main", null, READ_BUDGET)).rejects.toThrow(/pull request array/);
+  });
+
+  it("skips a malformed pull request item and keeps a valid one with a null user", async () => {
+    fakeFetch({
+      [PULLS]: { json: [
+        { number: 1, title: "kept", merge_commit_sha: "m1", merged_at: "2026-12-02T00:00:00Z", user: null, labels: [{ name: "release" }] },
+        { number: "two", title: "bad number", merge_commit_sha: "m2", merged_at: "2026-12-02T00:00:00Z", user: null, labels: [] },
+        { number: 3, title: "no merge sha", merged_at: "2026-12-02T00:00:00Z", user: null, labels: [] },
+      ] },
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", null, READ_BUDGET);
+
+    expect(result.items).toEqual([
+      { number: 1, title: "kept", mergeCommitSha: "m1", mergedAt: "2026-12-02T00:00:00Z", authorLogin: null, labels: ["release"] },
+    ]);
+  });
+});
+
+describe("listTags", () => {
+  const TAGS = "GET /repos/o/r/tags";
+  const NEXT = "https://api.github.com/repos/o/r/tags?per_page=100&page=2";
+
+  it("keeps GitHub's order and maps each name and commit SHA across pages", async () => {
+    const fake = fakeFetch({
+      [TAGS]: [
+        githubTags([
+          { name: "v2.0.0", commitSha: "sha200" },
+          { name: "v1.0.0", commitSha: "sha100" },
+        ], { next: NEXT, rateLimit: { remaining: 4000, limit: 5000, reset: 1_800_000_000 } }),
+        githubTags([{ name: "v0.9.0", commitSha: "sha090" }], { rateLimit: { remaining: 3999, limit: 5000, reset: 1_800_000_100 } }),
+      ],
+    }).install();
+
+    const result = await listTags("tok", "o", "r", READ_BUDGET);
+
+    expect(result.stop).toBe("complete");
+    expect(result.items).toEqual([
+      { name: "v2.0.0", commitSha: "sha200" },
+      { name: "v1.0.0", commitSha: "sha100" },
+      { name: "v0.9.0", commitSha: "sha090" },
+    ]);
+    expect(result.rateLimit).toEqual({ remaining: 3999, limit: 5000, resetAt: 1_800_000_100_000 });
+    expect(fake.calls).toHaveLength(2);
+    expect(fake.calls[0].url.searchParams.get("per_page")).toBe("100");
+  });
+
+  it("stops at the page cap when more pages remain", async () => {
+    const fake = fakeFetch({
+      [TAGS]: githubTags([{ name: "v1", commitSha: "s1" }], { next: NEXT }),
+    }).install();
+
+    const result = await listTags("tok", "o", "r", { maxPages: 1, minRemainingShare: 0.25 });
+    expect(result.stop).toBe("page-cap");
+    expect(result.items).toEqual([{ name: "v1", commitSha: "s1" }]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("stops below the budget floor before the next request", async () => {
+    const fake = fakeFetch({
+      [TAGS]: githubTags([{ name: "v1", commitSha: "s1" }], {
+        next: NEXT,
+        rateLimit: { remaining: 100, limit: 5000, reset: 1_800_000_000 },
+      }),
+    }).install();
+
+    const result = await listTags("tok", "o", "r", { maxPages: 5, minRemainingShare: 0.25 });
+    expect(result.stop).toBe("budget");
+    expect(result.items).toEqual([{ name: "v1", commitSha: "s1" }]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("keeps the items read when GitHub refuses a later page for its rate limit", async () => {
+    const reset = 1_800_000_000;
+    const fake = fakeFetch({
+      [TAGS]: [
+        githubTags([{ name: "v1", commitSha: "s1" }], { next: NEXT }),
+        { status: 403, json: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(reset) } },
+      ],
+    }).install();
+
+    const result = await listTags("tok", "o", "r", READ_BUDGET);
+    expect(result.stop).toBe("rate-limited");
+    expect(result.items).toEqual([{ name: "v1", commitSha: "s1" }]);
+    expect(result.rateLimit).toEqual({ remaining: 0, limit: 5000, resetAt: reset * 1000 });
+    expect(result.rateLimitedUntil).toBe(reset * 1000);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("throws GitHubApiError on any other non-2xx response", async () => {
+    fakeFetch({ [TAGS]: githubError(500, "boom") }).install();
+    await expect(listTags("tok", "o", "r", READ_BUDGET)).rejects.toMatchObject({ name: "GitHubApiError", status: 500 });
+  });
+
+  it("skips a malformed tag and throws on a payload without a tag array", async () => {
+    fakeFetch({
+      [TAGS]: [
+        { json: [{ name: "v1", commit: { sha: "s1" } }, { name: "v2" }] },
+        { json: "nope" },
+      ],
+    }).install();
+
+    const result = await listTags("tok", "o", "r", READ_BUDGET);
+    expect(result.items).toEqual([{ name: "v1", commitSha: "s1" }]);
+    await expect(listTags("tok", "o", "r", READ_BUDGET)).rejects.toThrow(/tag array/);
+  });
+});
+
+describe("getLatestRelease", () => {
+  const RELEASE = "GET /repos/o/r/releases/latest";
+
+  it("reads the latest Release and its ETag without sending If-None-Match", async () => {
+    const fake = fakeFetch({
+      [RELEASE]: githubLatestRelease({ tagName: "v2.0.0", createdAt: "2026-12-01T00:00:00Z" }, {
+        etag: 'W/"abc"',
+        rateLimit: { remaining: 4999, limit: 5000, reset: 1_800_000_000 },
+      }),
+    }).install();
+
+    const result = await getLatestRelease("tok", "o", "r", null);
+
+    expect(result).toEqual({
+      value: { tagName: "v2.0.0", createdAt: "2026-12-01T00:00:00Z" },
+      notModified: false,
+      etag: 'W/"abc"',
+      rateLimit: { remaining: 4999, limit: 5000, resetAt: 1_800_000_000_000 },
+    });
+    expect(fake.calls[0].headers.has("if-none-match")).toBe(false);
+  });
+
+  it("sends If-None-Match when given an ETag, and answers a 304 as not modified", async () => {
+    const fake = fakeFetch({
+      [RELEASE]: githubLatestRelease(null, {
+        status: 304,
+        etag: 'W/"new"',
+        rateLimit: { remaining: 4998, limit: 5000, reset: 1_800_000_000 },
+      }),
+    }).install();
+
+    const result = await getLatestRelease("tok", "o", "r", 'W/"old"');
+
+    expect(result).toEqual({
+      value: null,
+      notModified: true,
+      etag: 'W/"new"',
+      rateLimit: { remaining: 4998, limit: 5000, resetAt: 1_800_000_000_000 },
+    });
+    expect(fake.calls[0].headers.get("if-none-match")).toBe('W/"old"');
+  });
+
+  it("answers 404 as no Release", async () => {
+    fakeFetch({ [RELEASE]: githubLatestRelease(null) }).install();
+    expect(await getLatestRelease("tok", "o", "r", null)).toEqual({
+      value: null, notModified: false, etag: null, rateLimit: null,
+    });
+  });
+
+  it("answers a rate-limit refusal with the time a read may start again", async () => {
+    const reset = 1_800_000_000;
+    fakeFetch({
+      [RELEASE]: githubLatestRelease(null, { status: 403, rateLimit: { remaining: 0, limit: 5000, reset } }),
+    }).install();
+
+    const result = await getLatestRelease("tok", "o", "r", null);
+    expect(result.value).toBeNull();
+    expect(result.notModified).toBe(false);
+    expect(result.rateLimit).toEqual({ remaining: 0, limit: 5000, resetAt: reset * 1000 });
+    expect(result.rateLimitedUntil).toBe(reset * 1000);
+  });
+
+  it.each([500, 422])("throws GitHubApiError on HTTP %i", async (status) => {
+    fakeFetch({ [RELEASE]: githubLatestRelease(null, { status }) }).install();
+    await expect(getLatestRelease("tok", "o", "r", null)).rejects.toMatchObject({ name: "GitHubApiError", status });
+  });
+
+  it("throws on a 304 to a read that sent no ETag", async () => {
+    fakeFetch({ [RELEASE]: githubLatestRelease(null, { status: 304, etag: 'W/"new"' }) }).install();
+    await expect(getLatestRelease("tok", "o", "r", null)).rejects.toMatchObject({ name: "GitHubApiError", status: 304 });
+  });
+
+  it("throws on a malformed successful payload", async () => {
+    fakeFetch({ [RELEASE]: { json: { tag_name: 5, created_at: null } } }).install();
+    await expect(getLatestRelease("tok", "o", "r", null)).rejects.toThrow(/tag_name/);
+  });
+});
+
+describe("getBranchHead", () => {
+  const COMMITS = "GET /repos/o/r/commits";
+
+  it("reads the first commit's SHA and sends no If-None-Match without an ETag", async () => {
+    const fake = fakeFetch({
+      [COMMITS]: githubBranchHead("head123", {
+        etag: 'W/"head"',
+        rateLimit: { remaining: 4999, limit: 5000, reset: 1_800_000_000 },
+      }),
+    }).install();
+
+    const result = await getBranchHead("tok", "o", "r", "feature/x", null);
+
+    expect(result).toEqual({
+      value: "head123",
+      notModified: false,
+      etag: 'W/"head"',
+      rateLimit: { remaining: 4999, limit: 5000, resetAt: 1_800_000_000_000 },
+    });
+    expect(fake.calls[0].url.searchParams.get("sha")).toBe("feature/x");
+    expect(fake.calls[0].url.searchParams.get("per_page")).toBe("1");
+    expect(fake.calls[0].headers.has("if-none-match")).toBe(false);
+  });
+
+  it("sends If-None-Match when given an ETag, and answers a 304 as not modified", async () => {
+    const fake = fakeFetch({
+      [COMMITS]: githubBranchHead(null, { status: 304, etag: 'W/"new"' }),
+    }).install();
+
+    const result = await getBranchHead("tok", "o", "r", "main", 'W/"old"');
+
+    expect(result).toEqual({ value: null, notModified: true, etag: 'W/"new"', rateLimit: null });
+    expect(fake.calls[0].headers.get("if-none-match")).toBe('W/"old"');
+  });
+
+  it("answers 404 as no such branch", async () => {
+    fakeFetch({ [COMMITS]: githubBranchHead(null) }).install();
+    expect(await getBranchHead("tok", "o", "r", "missing", null)).toEqual({
+      value: null, notModified: false, etag: null, rateLimit: null,
+    });
+  });
+
+  it("answers a rate-limit refusal with the time a read may start again", async () => {
+    const reset = 1_800_000_000;
+    fakeFetch({
+      [COMMITS]: githubBranchHead(null, { status: 429, rateLimit: { remaining: 0, limit: 5000, reset } }),
+    }).install();
+
+    const result = await getBranchHead("tok", "o", "r", "main", null);
+    expect(result.value).toBeNull();
+    expect(result.rateLimit).toEqual({ remaining: 0, limit: 5000, resetAt: reset * 1000 });
+    expect(result.rateLimitedUntil).toBe(reset * 1000);
+  });
+
+  it.each([500, 422])("throws GitHubApiError on HTTP %i", async (status) => {
+    fakeFetch({ [COMMITS]: githubBranchHead(null, { status }) }).install();
+    await expect(getBranchHead("tok", "o", "r", "main", null)).rejects.toMatchObject({ name: "GitHubApiError", status });
+  });
+
+  it("throws on a 304 to a read that sent no ETag", async () => {
+    fakeFetch({ [COMMITS]: githubBranchHead(null, { status: 304, etag: 'W/"new"' }) }).install();
+    await expect(getBranchHead("tok", "o", "r", "main", null)).rejects.toMatchObject({ name: "GitHubApiError", status: 304 });
+  });
+
+  it("throws on a malformed successful payload", async () => {
+    fakeFetch({ [COMMITS]: { json: [] } }).install();
+    await expect(getBranchHead("tok", "o", "r", "main", null)).rejects.toThrow(/commit sha/);
+  });
+
+  it("rejects when the response body is not JSON", async () => {
+    fakeFetch({ [COMMITS]: { text: "not json" } }).install();
+    await expect(getBranchHead("tok", "o", "r", "main", null)).rejects.toThrow();
   });
 });
