@@ -643,7 +643,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(result).toEqual(answer);
     expect(tools.callCount()).toBe(1);
     expect(tools.calls[0]).toEqual({
-      caller: { kind: "service", email: null, role: "user", grants: [] },
+      caller: { kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] },
       args,
     });
   });

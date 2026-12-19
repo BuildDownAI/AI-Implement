@@ -13,6 +13,7 @@ import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
 import { applyCreationSettings } from "../creation-settings.js";
+import { createSignInLink, SIGN_IN_LINK_CONFIG, type SignInLinkAnswer } from "../sign-in-link.js";
 import { modelPrices } from "./model-prices.js";
 // The tools service skeleton (AII-710): a tool() wrapper that attaches a zod input
 // schema, the fixed ToolResponse output shape, and the "mcp.type"/"mcp.role"/"mcp.operation" metadata
@@ -107,6 +108,9 @@ import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js
 const CallerSchema = z.object({
   kind: z.enum(["human", "system", "service"]),
   email: z.string().nullable(),
+  // Optional on the wire so a caller journaled before AII-2536 still parses; new callers send both.
+  sub: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
   role: z.enum(["user", "admin"]).nullable(),
   grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks", "access"])).readonly().default([]),
 });
@@ -167,6 +171,14 @@ export function auditActor(caller: { email: string | null; kind: string }, fallb
 /** A caller-supplied audit value is written only when it cannot forge a second line. */
 const AUDIT_VALUE = /^[A-Za-z0-9._:/-]{1,200}$/;
 const auditValue = (value: string): string => (AUDIT_VALUE.test(value) ? value : "invalid");
+
+/**
+ * A caller identity field for a write-audit line. Unlike `auditValue`, which drops anything
+ * outside a narrow set (a BuildDown subject such as `bd|1` would read as `invalid`), this
+ * percent-encodes the value: no whitespace or control character can split the line or forge a
+ * second one, and the subject stays recoverable. Capped so a hostile value cannot bloat the log.
+ */
+const auditIdentity = (value: string): string => encodeURIComponent(value).slice(0, 200);
 
 /** The one retry policy every tool handler gets; ToolOptions has no way to change it. */
 const TOOL_RETRY_POLICY: restate.RetryPolicy = { maxAttempts: 1, onMaxAttempts: "kill" };
@@ -2669,6 +2681,46 @@ export const getKgGraphCountsTool = tool(
   },
 );
 
+export const CREATE_ADMIN_SIGN_IN_LINK_DESCRIPTION =
+  "Mint a one-time link that opens an ordinary 24-hour admin browser session for the caller's own identity (AII-2536). Refused unless ADMIN_SIGN_IN_LINK_ENABLED was exactly `true` at boot, and only a human `admin` caller with a verified email, provider and subject may use it. Returns `{ link, expiresAt }`; the code is shown once, only its hash is stored, and it expires after 60 seconds.";
+
+export const CreateAdminSignInLinkArgsSchema = z.object({}).strict();
+
+export const createAdminSignInLinkTool = tool(
+  {
+    description: CREATE_ADMIN_SIGN_IN_LINK_DESCRIPTION,
+    input: CreateAdminSignInLinkArgsSchema,
+    role: "admin",
+    operation: "write",
+    // Names the caller's provider and subject on the wrapper's one write line; the actor already
+    // carries the email. Reads only `caller`, never the response, so no link or code is logged.
+    auditDetail: (input) =>
+      `provider=${auditIdentity(input.caller.provider ?? "")} sub=${auditIdentity(input.caller.sub ?? "")}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    // Read the boot snapshot, never process.env: no tool, settings row or UI control can turn this on.
+    if (!SIGN_IN_LINK_CONFIG.enabled) return toolError("sign-in-link-disabled");
+    // Role alone is not the human boundary: a system caller carries admin, and a service or
+    // control-plane caller carries no identity. Identity fields arrive only in `caller`.
+    const { kind, email, sub, provider, role } = input.caller;
+    if (kind !== "human" || role !== "admin" || !email || !sub || !provider) {
+      return toolError("sign-in-link-human-admin-required");
+    }
+    // One journaled step: generation, expiry, insertion and the sweep replay from the journal,
+    // so a keyed retry returns the original answer and writes no second row.
+    const created = await ctx.run(
+      "create-sign-in-link",
+      () => createSignInLink({ email, sub, provider, name: null }, Date.now(), SIGN_IN_LINK_CONFIG),
+      { maxRetryAttempts: 1 },
+    );
+    if (!created.ok) return toolError(created.error);
+    // The shared schema's inferred type, checked at compile time: never parsed after the write,
+    // where a failure would report an error for a link that was already stored.
+    const answer: SignInLinkAnswer = created.answer;
+    return { structuredContent: answer, content: [{ type: "text", text: JSON.stringify(answer) }] };
+  },
+);
+
 export const orchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
@@ -2735,5 +2787,6 @@ export const orchestratorTools = restate.service({
     list_dispatch_reservations: listDispatchReservationsTool,
     release_dispatch_reservation: releaseDispatchReservationTool,
     unpark_issue: unparkIssueTool,
+    create_admin_sign_in_link: createAdminSignInLinkTool,
   },
 });

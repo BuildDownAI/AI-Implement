@@ -2348,7 +2348,7 @@ describe("admin kg refresh options removed (AII-1263)", () => {
     const res = await kgRequest("/api/kg/refresh", "POST", token);
     expect(res.statusCode).toBe(202);
     expect(kgRefreshDeps.trigger).toHaveBeenCalledTimes(1);
-    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, role: "admin", grants: [] });
+    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] });
     expect(JSON.parse(res.body)).toMatchObject({ refreshing: true });
   });
 
@@ -2356,7 +2356,7 @@ describe("admin kg refresh options removed (AII-1263)", () => {
     const token = await login("secret");
     const res = await kgRequest("/api/kg/refresh", "POST", token, { dryRun: false });
     expect(res.statusCode).toBe(202);
-    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, role: "admin", grants: [] });
+    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] });
     expect(JSON.parse(res.body)).toEqual({ refreshing: true, triggerId: "t-0" });
   });
 
@@ -4748,7 +4748,7 @@ describe("POST /api/tools/<name>", () => {
     expect(captured).toEqual({
       name: "get_tenant_health",
       args: { foo: "bar" },
-      caller: { kind: "human", email: null, role: "admin", grants: [] },
+      caller: { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] },
     });
   });
 
@@ -4774,7 +4774,7 @@ describe("POST /api/tools/<name>", () => {
       },
     }, "some_write_tool");
     expect(res.statusCode).toBe(200);
-    expect(capturedCaller).toEqual({ kind: "human", email: "reader@eudoxus.ai", role: "user", grants: [] });
+    expect(capturedCaller).toEqual({ kind: "human", email: "reader@eudoxus.ai", sub: "google|reader", provider: "google", role: "user", grants: [] });
     expect(JSON.parse(res.body)).toEqual({
       content: [{ type: "text", text: "forbidden: some_write_tool requires the admin role" }],
       isError: true,
@@ -5010,13 +5010,13 @@ describe("control-plane token on /api (AII-1514)", () => {
     const callTool = vi.fn<NonNullable<AdminModule.AdminDeps["callTool"]>>(async () => ({ status: "ok" as const, content: [] }));
     const res = await call("/api/tools/get_tenant_health", "POST", await cpToken(), { callTool });
     expect(res.statusCode).toBe(200);
-    expect(callTool).toHaveBeenCalledWith("get_tenant_health", {}, { kind: "service", email: null, role: "user", grants: [] }, undefined);
+    expect(callTool).toHaveBeenCalledWith("get_tenant_health", {}, { kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] }, undefined);
   });
 
   it("hands a write tool the user-role service caller, which the tool() wrapper refuses", async () => {
     const callTool = vi.fn<NonNullable<AdminModule.AdminDeps["callTool"]>>(async () => ({ status: "ok" as const, content: [] }));
     await call("/api/tools/set_runner_mode", "POST", await cpToken(), { callTool });
-    expect(callTool.mock.calls[0]?.[2]).toEqual({ kind: "service", email: null, role: "user", grants: [] });
+    expect(callTool.mock.calls[0]?.[2]).toEqual({ kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] });
   });
 
   it("answers 401 for a token for another orchestrator, without running the tool", async () => {

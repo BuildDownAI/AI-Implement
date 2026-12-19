@@ -823,7 +823,7 @@ function authorizeApiRequest(
       email: gate.identity?.email ?? null,
       name: gate.identity?.name ?? null,
       provider: gate.identity?.provider ?? null,
-      authMethod: gate.identity ? "sso" : "access-code",
+      authMethod: gate.signInLink ? "sign-in-link" : gate.identity ? "sso" : "access-code",
       role: gate.role,
       grantedPages: listGrantedPages(),
     });
@@ -896,7 +896,7 @@ export function handleAdminRequest(
         if (caller) return handleToolCall(req, res, caller, "control-plane", toolName, deps);
         const gate = authorizeApiRequest(req, res, url, method);
         if (!gate) return;
-        return handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", toolName, deps);
+        return handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", toolName, deps);
       })
       .catch((err) => {
         console.error("[admin] tool call failed:", err);
@@ -937,7 +937,7 @@ export function handleAdminRequest(
 
     const toolCallMatch = TOOL_CALL_ROUTE.exec(url);
     if (toolCallMatch && method === "POST") {
-      handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", decodeURIComponent(toolCallMatch[1]), deps);
+      handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", decodeURIComponent(toolCallMatch[1]), deps);
       return true;
     }
 
@@ -967,7 +967,7 @@ export function handleAdminRequest(
               }
             }
           }
-          return kgRefresh.trigger(undefined, { kind: "human", email: gate.identity?.email ?? null, role: gate.role, grants: [] }).then(
+          return kgRefresh.trigger(undefined, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }).then(
             (r) => json(res, r.status, r.body),
             (err) => json(res, 500, { error: String(err) }),
           );
@@ -1428,27 +1428,27 @@ export function handleAdminRequest(
     }
 
     if (url === "/api/access" && method === "GET") {
-      handleGetAccess(res, gate.identity);
+      handleGetAccess(res, gate.identity, gate.signInLink);
       return true;
     }
 
     if (url === "/api/access" && method === "POST") {
-      handlePostAccess(req, res, gate.identity);
+      handlePostAccess(req, res, gate.identity, gate.signInLink);
       return true;
     }
 
     if (url === "/api/access/clear-bindings" && method === "POST") {
-      handleClearAccessBindings(req, res, gate.identity, deps);
+      handleClearAccessBindings(req, res, gate.identity, gate.signInLink, deps);
       return true;
     }
 
     if (url === "/api/access-grants" && method === "GET") {
-      handleGetAccessGrants(res, gate.identity);
+      handleGetAccessGrants(res, gate.identity, gate.signInLink);
       return true;
     }
 
     if (url === "/api/access-grants" && method === "POST") {
-      handlePostAccessGrants(req, res, gate.identity);
+      handlePostAccessGrants(req, res, gate.identity, gate.signInLink);
       return true;
     }
 
@@ -3320,7 +3320,7 @@ async function handlePostSettings(
       json(res, 503, { error: "restate-unavailable" });
       return;
     }
-    const caller: Caller = { kind: "human", email: gate.identity?.email ?? null, role: gate.role, grants: [] };
+    const caller: Caller = { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] };
     let result: Awaited<ReturnType<NonNullable<AdminDeps["callTool"]>>>;
     try {
       result = await deps.callTool("set_runner_backend", { backend: "fly-machines", patch: flyPatch }, caller);
@@ -3442,7 +3442,7 @@ async function handlePostStardogToken(req: http.IncomingMessage, res: http.Serve
   json(res, 200, { tokenSet: getStardogValues().tokenSet });
 }
 
-function handleGetAccess(res: http.ServerResponse, identity: SessionIdentity | null): void {
+function handleGetAccess(res: http.ServerResponse, identity: SessionIdentity | null, signInLink = false): void {
   const effective = getEffectiveAllowlist();
   // getEffectiveAllowlist() is guarded; these two are not, and an access-code session is exempt
   // from the re-check, so it reaches this route even when the tables are unreadable.
@@ -3461,8 +3461,10 @@ function handleGetAccess(res: http.ServerResponse, identity: SessionIdentity | n
     stored,
     env: getEnvAllowlist(),
     changes,
-    // The same rule the POST enforces, so the page never has to infer it.
-    canEdit: identity !== null,
+    // The same rule the POST enforces, so the page never has to infer it. A link session is an
+    // ordinary signed-in identity, but it was minted without a person, so it cannot attribute a
+    // change to anyone either (AII-2536).
+    canEdit: identity !== null && !signInLink,
     you: identity?.email ?? null,
   });
 }
@@ -3471,7 +3473,13 @@ async function handlePostAccess(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   identity: SessionIdentity | null,
+  signInLink = false,
 ): Promise<void> {
+  // A link session carries an identity but no person behind it, so it is read-only here too.
+  if (signInLink) {
+    json(res, 403, { error: "A sign-in-link session cannot edit the access list" });
+    return;
+  }
   // An anonymous session cannot make an attributable change to who gets in.
   if (!identity) {
     json(res, 403, { error: "Editing the access list requires a signed-in identity" });
@@ -3506,8 +3514,13 @@ async function handleClearAccessBindings(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   identity: SessionIdentity | null,
+  signInLink: boolean,
   deps: AdminDeps,
 ): Promise<void> {
+  if (signInLink) {
+    json(res, 403, { error: "A sign-in-link session cannot clear bindings" });
+    return;
+  }
   if (!identity) {
     json(res, 403, { error: "Clearing bindings requires a signed-in identity" });
     return;
@@ -3533,9 +3546,13 @@ async function handleClearAccessBindings(
   handleGetAccess(res, identity);
 }
 
-function handleGetAccessGrants(res: http.ServerResponse, identity: SessionIdentity | null): void {
-  // Closed to access-code sessions in both directions, not just writes: the deprecated path must
-  // not gain a capability, and a change here needs an actor once grants reach the audit trail.
+function handleGetAccessGrants(res: http.ServerResponse, identity: SessionIdentity | null, signInLink = false): void {
+  // Closed to access-code and sign-in-link sessions in both directions, not just writes: neither
+  // may gain a capability, and a change here needs an actor once grants reach the audit trail.
+  if (signInLink) {
+    json(res, 403, { error: "A sign-in-link session cannot manage grants" });
+    return;
+  }
   if (!identity) {
     json(res, 403, { error: "Managing grants requires a signed-in identity" });
     return;
@@ -3549,8 +3566,13 @@ async function handlePostAccessGrants(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   identity: SessionIdentity | null,
+  signInLink = false,
 ): Promise<void> {
   // Same rule as the allowlist: widening what non-admins see must be attributable to someone.
+  if (signInLink) {
+    json(res, 403, { error: "A sign-in-link session cannot edit grants" });
+    return;
+  }
   if (!identity) {
     json(res, 403, { error: "Editing grants requires a signed-in identity" });
     return;

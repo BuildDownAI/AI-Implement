@@ -178,6 +178,7 @@ The orchestrator's own environment and settings (`ORCHESTRATOR_CONFIG_CHECKS`, `
 | [`admin.providers`](orchestrator-configuration.md#what-boot-warns-about) | A sign-in provider that boot drops, with the reason |
 | [`admin.redirect-url`](orchestrator-configuration.md#what-boot-warns-about) | A sign-in provider without `OAUTH_REDIRECT_BASE_URL` |
 | [`admin.allowlist`](orchestrator-configuration.md#the-sign-in-allowlist) | SSO as the only admin path with no admin address in the list; with BuildDown configured it passes, naming the organization role claim |
+| [`admin.sign-in-link`](access-model.md#sign-in-link-sessions) | `ADMIN_SIGN_IN_LINK_ENABLED` is exactly `true`: an advisory warning that the one-time admin sign-in link is on and is for a test orchestrator only, with unset-and-restart as the fix. Not applicable for every other value |
 
 ### tracker
 

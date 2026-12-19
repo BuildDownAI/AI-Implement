@@ -55,6 +55,7 @@ import {
   clearDispatchDedupTool,
   listDispatchReservationsTool,
   releaseDispatchReservationTool,
+  createAdminSignInLinkTool,
   type ToolResponse,
 } from "../restate/tools.js";
 import {
@@ -140,6 +141,7 @@ const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   clear_dispatch_dedup: clearDispatchDedupTool,
   list_dispatch_reservations: listDispatchReservationsTool,
   release_dispatch_reservation: releaseDispatchReservationTool,
+  create_admin_sign_in_link: createAdminSignInLinkTool,
 };
 
 /** The seven writes plus two privileged review-fix reads declare role: "admin"; every other discoverable tool is "user". */
@@ -157,6 +159,7 @@ const WRITE_TOOL_NAMES = new Set([
   "set_project_execution_mode",
   "set_kg_base_settings",
   "release_dispatch_reservation",
+  "create_admin_sign_in_link",
 ]);
 const ADMIN_READ_TOOL_NAMES = new Set(["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup"]);
 
@@ -426,7 +429,12 @@ beforeEach(async () => {
       const handler = TOOL_HANDLERS[name];
       if (!handler) return { status: "unavailable" };
       const result = await handler(fakeRestateContext(name), { caller, args });
-      return { status: "ok", content: result.content, isError: result.isError };
+      return {
+        status: "ok",
+        content: result.content,
+        isError: result.isError,
+        ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
+      };
     },
   );
   setKgMemoryProvider(null);
@@ -1024,6 +1032,59 @@ describe("handleMcpRequest", () => {
       );
       expect(result.statusCode).toBe(503);
       expect(JSON.parse(result.body)).toEqual({ error: "restate-unavailable" });
+    });
+
+    it("carries the verified provider and subject into the caller", async () => {
+      mockRole("user");
+      const result = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 19, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
+      );
+      expect(result.statusCode).toBe(200);
+      expect(toolsClientMock.callTool).toHaveBeenCalledWith(
+        "get_tenant_health",
+        {},
+        expect.objectContaining({ kind: "human", email: "user@example.com", sub: "sub1", provider: "google", role: "user" }),
+        undefined,
+      );
+    });
+
+    it("passes structuredContent through when present and omits it when absent", async () => {
+      (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        status: "ok",
+        content: [{ type: "text", text: "created" }],
+        structuredContent: { link: "https://o.example/api/auth/link/code", expiresAt: 61_000 },
+      });
+      const withContent = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
+      );
+      expect(JSON.parse(withContent.body).result.structuredContent).toEqual({
+        link: "https://o.example/api/auth/link/code",
+        expiresAt: 61_000,
+      });
+
+      (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        status: "ok",
+        content: [{ type: "text", text: "plain" }],
+      });
+      const without = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
+      );
+      expect(JSON.parse(without.body).result).not.toHaveProperty("structuredContent");
     });
 
     it.each([
@@ -1817,7 +1878,7 @@ describe("handleMcpRequest", () => {
       expect(toolsClientMock.callTool).toHaveBeenLastCalledWith(
         "get_review_fix_attempt",
         { attemptId: "attempt-1" },
-        { kind: "human", email: "user@example.com", role: "admin", grants: [] },
+        { kind: "human", email: "user@example.com", sub: "sub1", provider: "google", role: "admin", grants: [] },
         undefined,
       );
     });
@@ -2875,7 +2936,7 @@ describe("handleMcpRequest", () => {
     expect(parsed.result).toEqual({ content });
     expect(toolsClientMock.callTool).toHaveBeenCalledExactlyOnceWith(
       "get_project_stage_settings", args,
-      { kind: "human", email: "user@example.com", role: "admin", grants: [] }, undefined,
+      { kind: "human", email: "user@example.com", sub: "sub1", provider: "google", role: "admin", grants: [] }, undefined,
     );
     // The key is supplied, so the door asks for the operation; a "read" answer leaves the key off.
     expect(toolsClientMock.toolOperation).toHaveBeenCalledWith("get_project_stage_settings");

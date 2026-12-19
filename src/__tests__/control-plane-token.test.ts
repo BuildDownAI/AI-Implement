@@ -83,7 +83,7 @@ describe("verifyControlPlaneToken", () => {
     ["orchestrator:read orchestrator:deploy", ["deploy"]],
   ])("maps %s to service/user with only its explicit grants", async (scope, grants) => {
     expect(await cp.verifyControlPlaneToken(bearer(await token({ scope })))).toEqual({
-      kind: "service", email: null, role: "user", grants,
+      kind: "service", email: null, sub: null, provider: null, role: "user", grants,
     });
   });
 

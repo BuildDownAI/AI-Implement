@@ -12,6 +12,10 @@ The group's checks are listed in [setup-checks.md § orchestrator](setup-checks.
 
 `main()` (`src/index.ts`) runs in this order: create the database tables, seeding the seed-once settings (below) right after the `settings` table, start the knowledge-graph sidecar and the Restate sidecar, then call `loadConfig()`. Both sidecars start before `loadConfig()` and only KG failure is non-fatal (see [restate.md](restate.md) and [kg-sidecar.md](kg-sidecar.md)). After `loadConfig()`, `main()` logs a summary, starts the HTTP server, waits for Restate readiness, registration and its completed hook, refreshes the runner-backend cache, runs startup reconciliation, posts the boot notice, runs the first poll cycle immediately, and only then schedules the poll interval.
 
+### Boot-only switches
+
+`ADMIN_SIGN_IN_LINK_ENABLED` is read once, when `src/sign-in-link.ts` loads, and only the exact value `true` turns the one-time admin sign-in link on (AII-2536). There is no settings row, admin UI control or tool that changes it, and a change to `process.env` after boot changes neither the tool nor the route. `OAUTH_REDIRECT_BASE_URL` is snapshotted in the same module for building the link; without it, creation is refused. The `admin.sign-in-link` setup check is advisory and reports the switch only when it is on.
+
 ### What `loadConfig` requires
 
 In own-App mode (`GITHUB_TOKEN_SOURCE` unset or any value other than `builddown`), `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are the only values `loadConfig()` requires. In builddown mode the orchestrator holds no App of its own, so it requires `BUILDDOWN_OIDC_ISSUER`, `BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` instead, and does not require the App pair. Either mode also requires an operator refresh-token key: `OPERATOR_REFRESH_TOKEN_KEY`, falling back to `GITHUB_APP_PRIVATE_KEY`, so builddown mode requires one of the two (see [GitHub installation token source](#github-installation-token-source)).

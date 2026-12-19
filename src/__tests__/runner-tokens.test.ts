@@ -401,9 +401,12 @@ function resignPilotClaims(token: string, changes: Record<string, unknown>): str
 
 describe("prepared review-fix credentials", () => {
   describe.each(["github-actions", "fly-machines", "local-docker"])("publication scope for %s", (backend) => {
-    function prepare() {
+    // A deadline one second out is only for the test that mocks the clock at the deadline. Every
+    // other case seeds a minute out: a busy CI shard can lose a second between this call and the
+    // first mint, which made the release/revocation case flake with "deadline has passed".
+    function prepare(deadlineMs = 60_000) {
       const now = Date.now();
-      seedPreparedPilotAttempt(now + 1000);
+      seedPreparedPilotAttempt(now + deadlineMs);
       dedup.getDb().prepare(`UPDATE review_fix_attempts SET state = 'launch_intent',
         execution_backend = ?, execution_ref = 'machine-1', github_run_id = 123,
         github_run_attempt = 2 WHERE attempt_id = ?`).run(backend, PILOT_ATTEMPT);
@@ -477,7 +480,7 @@ describe("prepared review-fix credentials", () => {
     });
 
     it.each([1000, 1001])("refuses publication at deadline + %i ms from preparation", (elapsed) => {
-      const { now, token } = prepare();
+      const { now, token } = prepare(1000);
       vi.spyOn(Date, "now").mockReturnValue(now + elapsed);
       expect(runnerTokens.verifyPreparedReviewFixToken(token, SECRET, "result", {
         publicationExecution: { repository: "acme/app", githubRunId: 123, githubRunAttempt: 2 },

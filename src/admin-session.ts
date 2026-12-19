@@ -24,14 +24,19 @@ export interface SessionIdentity {
 /** A live session. `identity` is null for the access-code path, which mints one without a user. */
 export interface ResolvedSession {
   identity: SessionIdentity | null;
+  /** True for a session minted from a one-time sign-in link (AII-2536); read-only on the Access page. */
+  signInLink: boolean;
 }
 
-/** Mint a session token. SSO passes the verified identity; the access-code path passes nothing (identity columns stay NULL). */
-export function createSession(identity?: SessionIdentity): string {
+/**
+ * Mint a session token. SSO passes the verified identity; the access-code path passes nothing (identity columns stay NULL).
+ * `signInLink` marks a session created by redeeming a one-time link, which the Access page treats as read-only.
+ */
+export function createSession(identity?: SessionIdentity, opts: { signInLink?: boolean } = {}): string {
   const token = crypto.randomBytes(32).toString("hex");
   getDb()
     .prepare(
-      "INSERT INTO admin_sessions (token, expires_at, email, sub, provider, name) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO admin_sessions (token, expires_at, email, sub, provider, name, sign_in_link) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .run(
       token,
@@ -40,6 +45,7 @@ export function createSession(identity?: SessionIdentity): string {
       identity?.sub ?? null,
       identity?.provider ?? null,
       identity?.name ?? null,
+      opts.signInLink ? 1 : 0,
     );
   return token;
 }
@@ -48,7 +54,7 @@ export function createSession(identity?: SessionIdentity): string {
 export function resolveSession(token: string | undefined): ResolvedSession | null {
   if (!token) return null;
   const row = getDb()
-    .prepare("SELECT expires_at, email, sub, provider, name FROM admin_sessions WHERE token = ?")
+    .prepare("SELECT expires_at, email, sub, provider, name, sign_in_link FROM admin_sessions WHERE token = ?")
     .get(token) as
       | {
           expires_at: number;
@@ -56,6 +62,7 @@ export function resolveSession(token: string | undefined): ResolvedSession | nul
           sub: string | null;
           provider: string | null;
           name: string | null;
+          sign_in_link: number | null;
         }
       | undefined;
   if (!row) return null;
@@ -75,7 +82,7 @@ export function resolveSession(token: string | undefined): ResolvedSession | nul
     row.email && row.sub && row.provider
       ? { email: row.email, sub: row.sub, provider: row.provider, name: row.name }
       : null;
-  return { identity };
+  return { identity, signInLink: row.sign_in_link === 1 };
 }
 
 /** Server-side logout: drop the row so a replayed cookie or bearer token no longer validates. */
@@ -112,7 +119,7 @@ export function accessCodeMatches(submitted: string, configured: string): boolea
 }
 
 export type AdminGate =
-  | { ok: true; identity: SessionIdentity | null; entry: AccessEntry | null; role: AccessRole }
+  | { ok: true; identity: SessionIdentity | null; entry: AccessEntry | null; role: AccessRole; signInLink: boolean }
   | { ok: false; status: number; error: string };
 
 /** Authenticate a request and confirm the identity is still admitted. */
@@ -122,7 +129,7 @@ export function authenticateAdminRequest(req: http.IncomingMessage): AdminGate {
   if (!session) return { ok: false, status: 401, error: "Unauthorized" };
 
   // No address to re-check against, and deliberately Admin: the access-code path is local development, and it still cannot edit the allowlist.
-  if (!session.identity) return { ok: true, identity: null, entry: null, role: "admin" };
+  if (!session.identity) return { ok: true, identity: null, entry: null, role: "admin", signInLink: session.signInLink };
 
   const recheck = recheckIdentity(session.identity);
   if (recheck.status === "unavailable") {
@@ -133,5 +140,5 @@ export function authenticateAdminRequest(req: http.IncomingMessage): AdminGate {
     if (token) revokeSession(token);
     return { ok: false, status: 401, error: "Unauthorized" };
   }
-  return { ok: true, identity: session.identity, entry: recheck.entry, role: recheck.entry.role };
+  return { ok: true, identity: session.identity, entry: recheck.entry, role: recheck.entry.role, signInLink: session.signInLink };
 }
