@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { PipelineContext, StepModule, StepReporter } from "../types.js";
+import { runGit } from "../git-run.js";
 import { prepareScratchExclusion } from "../scratch-exclude.js";
 import { refreshRunnerGithubCredentials } from "../../runner-token.js";
 import { gitProcessEnv, gitDependencyProcessEnv } from "../process-env.js";
@@ -85,16 +85,12 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
 
         if (fs.existsSync(path.join(effectiveDir, ".git"))) {
           if (depth === "full") {
-            const isShallowResult = spawnSync(
-              "git",
-              ["rev-parse", "--is-shallow-repository"],
-              { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+            const isShallowResult = await runGit(["rev-parse", "--is-shallow-repository"],
+              { cwd: effectiveDir, env: gitProcessEnv() },
             );
             if (isShallowResult.stdout?.toString().trim() === "true") {
-              const unshallowResult = spawnSync(
-                "git",
-                ["fetch", "--unshallow", "origin"],
-                { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+              const unshallowResult = await runGit(["fetch", "--unshallow", "origin"],
+                { cwd: effectiveDir, env: gitDependencyProcessEnv() },
               );
               if (unshallowResult.status !== 0) {
                 const stderr = (unshallowResult.stderr?.toString() ?? "").trim();
@@ -107,10 +103,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
             // A bare branch name would be parsed as a flag if it starts with "-"; an explicit
             // refspec is unambiguously a ref regardless of its leading character.
             const branchArgs = target.branch ? [`refs/heads/${target.branch}`] : [];
-            const fetchResult = spawnSync(
-              "git",
-              ["fetch", "origin", ...branchArgs],
-              { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+            const fetchResult = await runGit(["fetch", "origin", ...branchArgs],
+              { cwd: effectiveDir, env: gitDependencyProcessEnv() },
             );
             if (fetchResult.status !== 0) {
               const stderr = (fetchResult.stderr?.toString() ?? "").trim();
@@ -121,10 +115,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
             }
           } else {
             const branchArgs = target.branch ? [`refs/heads/${target.branch}`] : [];
-            const fetchResult = spawnSync(
-              "git",
-              ["fetch", "--depth", String(depth ?? 1), "origin", ...branchArgs],
-              { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+            const fetchResult = await runGit(["fetch", "--depth", String(depth ?? 1), "origin", ...branchArgs],
+              { cwd: effectiveDir, env: gitDependencyProcessEnv() },
             );
             if (fetchResult.status !== 0) {
               const stderr = (fetchResult.stderr?.toString() ?? "").trim();
@@ -137,10 +129,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
           // fetch origin <branch> lands in FETCH_HEAD under a single-branch refspec
           // (does not create refs/remotes/origin/<branch>), so always reset to FETCH_HEAD.
           const resetTarget = "FETCH_HEAD";
-          const resetResult = spawnSync(
-            "git",
-            ["reset", "--hard", resetTarget],
-            { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+          const resetResult = await runGit(["reset", "--hard", resetTarget],
+            { cwd: effectiveDir, env: gitProcessEnv() },
           );
           if (resetResult.status !== 0) {
             const stderr = (resetResult.stderr?.toString() ?? "").trim();
@@ -152,10 +142,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
         } else {
           const branchArgs = target.branch ? ["--branch", target.branch, "--single-branch"] : [];
           const depthArgs = depth === "full" ? [] : ["--depth", String(depth ?? 1)];
-          const cloneResult = spawnSync(
-            "git",
-            ["clone", ...depthArgs, ...branchArgs, bareRemote, effectiveDir],
-            { stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+          const cloneResult = await runGit(["clone", ...depthArgs, ...branchArgs, bareRemote, effectiveDir],
+            { env: gitDependencyProcessEnv() },
           );
           if (cloneResult.status !== 0) {
             const stderr = (cloneResult.stderr?.toString() ?? "").trim();
@@ -192,16 +180,12 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
 
         if (depth === "full") {
           // Unshallow a pre-existing shallow clone before fetching full history.
-          const isShallowResult = spawnSync(
-            "git",
-            ["rev-parse", "--is-shallow-repository"],
-            { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+          const isShallowResult = await runGit(["rev-parse", "--is-shallow-repository"],
+            { cwd: effectiveDir, env: gitProcessEnv() },
           );
           if (isShallowResult.stdout?.toString().trim() === "true") {
-            const unshallowResult = spawnSync(
-              "git",
-              ["fetch", "--unshallow", "origin"],
-              { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+            const unshallowResult = await runGit(["fetch", "--unshallow", "origin"],
+              { cwd: effectiveDir, env: gitDependencyProcessEnv() },
             );
             if (unshallowResult.status !== 0) {
               const stderr = unshallowResult.stderr?.toString() ?? "";
@@ -212,10 +196,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
               );
             }
           }
-          const fetchResult = spawnSync(
-            "git",
-            ["fetch", "origin", ...branchArgs],
-            { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+          const fetchResult = await runGit(["fetch", "origin", ...branchArgs],
+            { cwd: effectiveDir, env: gitDependencyProcessEnv() },
           );
           if (fetchResult.status !== 0) {
             const stderr = fetchResult.stderr?.toString() ?? "";
@@ -227,10 +209,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
           }
         } else {
           const depthVal = depth !== undefined ? String(depth) : "1";
-          const fetchResult = spawnSync(
-            "git",
-            ["fetch", "--depth", depthVal, "origin", ...branchArgs],
-            { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+          const fetchResult = await runGit(["fetch", "--depth", depthVal, "origin", ...branchArgs],
+            { cwd: effectiveDir, env: gitDependencyProcessEnv() },
           );
           if (fetchResult.status !== 0) {
             const stderr = fetchResult.stderr?.toString() ?? "";
@@ -244,10 +224,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
 
         // fetch origin refs/heads/<branch> lands in FETCH_HEAD under a single-ref refspec
         // (does not update refs/remotes/origin/<branch>), so always reset to FETCH_HEAD.
-        const resetResult = spawnSync(
-          "git",
-          ["reset", "--hard", "FETCH_HEAD"],
-          { cwd: effectiveDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+        const resetResult = await runGit(["reset", "--hard", "FETCH_HEAD"],
+          { cwd: effectiveDir, env: gitProcessEnv() },
         );
         if (resetResult.status !== 0) {
           const stderr = resetResult.stderr?.toString() ?? "";
@@ -261,10 +239,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
       } else {
         const branchArgs = branch ? ["--branch", branch] : [];
         const depthArgs = depth === "full" ? [] : ["--depth", depth !== undefined ? String(depth) : "1"];
-        const cloneResult = spawnSync(
-          "git",
-          ["clone", ...depthArgs, ...branchArgs, bareRemote, effectiveDir],
-          { stdio: ["ignore", "pipe", "pipe"], env: gitDependencyProcessEnv() },
+        const cloneResult = await runGit(["clone", ...depthArgs, ...branchArgs, bareRemote, effectiveDir],
+          { env: gitDependencyProcessEnv() },
         );
         if (cloneResult.status !== 0) {
           const stderr = cloneResult.stderr?.toString() ?? "";
@@ -277,9 +253,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
         cloneMethod = "fresh";
       }
 
-      const revResult = spawnSync("git", ["rev-parse", "HEAD"], {
+      const revResult = await runGit(["rev-parse", "HEAD"], {
         cwd: effectiveDir,
-        stdio: ["ignore", "pipe", "pipe"],
         env: gitProcessEnv(),
       });
       if (revResult.status !== 0) {
@@ -303,9 +278,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
       // Still seed scratch exclusions and resolve the current HEAD so downstream
       // steps get a consistent clonedRef.
       prepareScratchExclusion(workspaceDir);
-      const headResult = spawnSync("git", ["rev-parse", "HEAD"], {
+      const headResult = await runGit(["rev-parse", "HEAD"], {
         cwd: workspaceDir,
-        stdio: ["ignore", "pipe", "pipe"],
         env: gitProcessEnv(),
       });
       const clonedRef = headResult.status === 0 ? headResult.stdout.toString().trim() : "unknown";
@@ -320,16 +294,12 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
       // Incremental: fetch the branch and reset to it
       const gitAuthEnv = gitProcessEnv({ GIT_ASKPASS: "echo", GIT_USERNAME: "x-access-token", GIT_PASSWORD: githubToken });
       if (depth === "full") {
-        const isShallowResult = spawnSync(
-          "git",
-          ["rev-parse", "--is-shallow-repository"],
-          { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+        const isShallowResult = await runGit(["rev-parse", "--is-shallow-repository"],
+          { cwd: workspaceDir, env: gitProcessEnv() },
         );
         if (isShallowResult.stdout?.toString().trim() === "true") {
-          const unshallowResult = spawnSync(
-            "git",
-            ["fetch", "--unshallow", "origin"],
-            { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitAuthEnv },
+          const unshallowResult = await runGit(["fetch", "--unshallow", "origin"],
+            { cwd: workspaceDir, env: gitAuthEnv },
           );
           if (unshallowResult.status !== 0) {
             const stderr = (unshallowResult.stderr?.toString() ?? "").replace(githubToken, "***");
@@ -340,10 +310,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
             );
           }
         }
-        const fetchResult = spawnSync(
-          "git",
-          ["fetch", "origin", branch],
-          { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitAuthEnv },
+        const fetchResult = await runGit(["fetch", "origin", branch],
+          { cwd: workspaceDir, env: gitAuthEnv },
         );
         if (fetchResult.status !== 0) {
           const stderr = (fetchResult.stderr?.toString() ?? "").replace(githubToken, "***");
@@ -354,10 +322,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
           );
         }
       } else {
-        const fetchResult = spawnSync(
-          "git",
-          ["fetch", "--depth", "1", "origin", branch],
-          { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitAuthEnv },
+        const fetchResult = await runGit(["fetch", "--depth", "1", "origin", branch],
+          { cwd: workspaceDir, env: gitAuthEnv },
         );
         if (fetchResult.status !== 0) {
           const stderr = (fetchResult.stderr?.toString() ?? "").replace(githubToken, "***");
@@ -369,10 +335,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
         }
       }
 
-      const resetResult = spawnSync(
-        "git",
-        ["reset", "--hard", `origin/${branch}`],
-        { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+      const resetResult = await runGit(["reset", "--hard", `origin/${branch}`],
+        { cwd: workspaceDir, env: gitProcessEnv() },
       );
       if (resetResult.status !== 0) {
         const stderr = resetResult.stderr?.toString() ?? "";
@@ -387,10 +351,8 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
     } else {
       // Fresh clone — embed token in URL but pipe stdio so token never prints
       const depthArgs = depth === "full" ? [] : ["--depth", "1"];
-      const cloneResult = spawnSync(
-        "git",
-        ["clone", ...depthArgs, "--branch", branch, remote, workspaceDir],
-        { stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+      const cloneResult = await runGit(["clone", ...depthArgs, "--branch", branch, remote, workspaceDir],
+        { env: gitProcessEnv() },
       );
       if (cloneResult.status !== 0) {
         const stderr = (cloneResult.stderr?.toString() ?? "").replace(githubToken, "***");
@@ -414,26 +376,20 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
         GIT_PASSWORD: githubToken,
       });
       const baseBranchRefspec = `+refs/heads/${inputs.baseBranch}:refs/remotes/origin/${inputs.baseBranch}`;
-      const fetchBase = spawnSync(
-        "git",
-        ["fetch", "--depth", "1", "origin", baseBranchRefspec],
-        { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitAuthEnv },
+      const fetchBase = await runGit(["fetch", "--depth", "1", "origin", baseBranchRefspec],
+        { cwd: workspaceDir, env: gitAuthEnv },
       );
       if (fetchBase.status !== 0) {
         const stderr = (fetchBase.stderr?.toString() ?? "").replace(githubToken, "***");
         console.error(`[clone] base-branch fetch failed (non-fatal): ${stderr}`);
       } else {
         // Verify a common ancestor exists; if not, deepen to establish one.
-        const mergeBase = spawnSync(
-          "git",
-          ["merge-base", `origin/${inputs.baseBranch}`, "HEAD"],
-          { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitProcessEnv() },
+        const mergeBase = await runGit(["merge-base", `origin/${inputs.baseBranch}`, "HEAD"],
+          { cwd: workspaceDir, env: gitProcessEnv() },
         );
         if (mergeBase.status !== 0) {
-          const unshallow = spawnSync(
-            "git",
-            ["fetch", "--unshallow", "origin", baseBranchRefspec],
-            { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], env: gitAuthEnv },
+          const unshallow = await runGit(["fetch", "--unshallow", "origin", baseBranchRefspec],
+            { cwd: workspaceDir, env: gitAuthEnv },
           );
           if (unshallow.status !== 0) {
             const stderr = (unshallow.stderr?.toString() ?? "").replace(githubToken, "***");
@@ -452,20 +408,17 @@ export const cloneStep: StepModule<CloneInputs, CloneOutputs> = {
     // than a platform fallback. Scoped to .git/config (no --global) so HOME
     // lookup cannot override it. Push.ts sets the same identity again before
     // its own commit as a second line of defence; these calls are fail-soft.
-    spawnSync("git", ["config", "user.name", "ai-implement[bot]"], {
+    await runGit(["config", "user.name", "ai-implement[bot]"], {
       cwd: workspaceDir,
-      stdio: ["ignore", "pipe", "pipe"],
       env: gitProcessEnv(),
     });
-    spawnSync("git", ["config", "user.email", "ai-implement[bot]@users.noreply.github.com"], {
+    await runGit(["config", "user.email", "ai-implement[bot]@users.noreply.github.com"], {
       cwd: workspaceDir,
-      stdio: ["ignore", "pipe", "pipe"],
       env: gitProcessEnv(),
     });
 
-    const revResult = spawnSync("git", ["rev-parse", "HEAD"], {
+    const revResult = await runGit(["rev-parse", "HEAD"], {
       cwd: workspaceDir,
-      stdio: ["ignore", "pipe", "pipe"],
       env: gitProcessEnv(),
     });
     if (revResult.status !== 0) {

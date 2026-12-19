@@ -1,6 +1,5 @@
-/** The implementation launch, split out of `dispatchGitHubActions`, `dispatchFlyMachine` and
- * `dispatchLocalDocker` (AII-1551) so a workflow step can call it. The legacy callers own admission:
- * they reserve capacity before `prepareImplementationLaunch` and release it from what the launch
+/** The implementation launch (AII-1551), callable by a workflow step. The caller owns admission:
+ * it reserves capacity before `prepareImplementationLaunch` and releases it from what the launch
  * returns. Nothing in this file acquires or releases a reservation, and no launch result carries a token. */
 import { managedRunConfigFields } from "./managed-dispatch-auth.js";
 import type { AppConfig } from "./index.js";
@@ -300,7 +299,7 @@ export async function launchImplementationRun(args: LaunchImplementationRunArgs)
   return { outcome: "accepted", runId: result.runId, runUrl: result.runUrl };
 }
 
-/** The per-launch values `dispatchSession` mints and hands to a session backend. In-process only. */
+/** The per-launch values the caller mints and hands to a session backend. In-process only. */
 export interface ImplementationSessionInput {
   containerName?: string;
   sessionToken: string;
@@ -335,8 +334,6 @@ export interface LaunchLocalImplementationSessionArgs extends LaunchImplementati
 export interface FlyImplementationSessionArgs extends LaunchImplementationSessionArgs {
   serve?: LocalRunnerServeInput;
   implementationSandbox?: ImplementationSandbox;
-  /** The shadow Fly run of "both" mode: tags the log line and posts no status comment. */
-  shadow: boolean;
 }
 
 /** Never carries the machine nonce, session token, run token or GitHub token. */
@@ -351,9 +348,9 @@ export interface ImplementationSessionResult {
   computeStartedAt: number;
 }
 
-/** The Fly Machines implementation launch, moved out of `dispatchFlyMachine`. */
+/** The Fly Machines implementation launch. */
 export async function launchImplementationFlySession(args: FlyImplementationSessionArgs): Promise<ImplementationSessionResult> {
-  const { config, issue, mapping, baseBranch, shadow, input } = args;
+  const { config, issue, mapping, baseBranch, input } = args;
   const { sessionToken, machineNonce, runnerCallbackUrl, runToken, runProgressToken, runPublicationToken, managedAuth, markLaunchAttempted } = input;
   const flyToken = config.flySessionsToken;
   const flyApp = config.flySessionsApp;
@@ -472,8 +469,7 @@ export async function launchImplementationFlySession(args: FlyImplementationSess
   markLaunchAttempted({ sessionImage: resolvedImage, machineSize: guestSize(machineConfig), computeStartedAt: Date.now() });
   const machine = await createMachine(flyToken, flyApp, machineConfig);
 
-  const tag = shadow ? "shadow fly-machines" : "fly-machines";
-  console.log(`[poll] Dispatched ${issue.identifier} -> ${mapping.owner}/${mapping.repo} (${tag}, machine: ${machine.id}, image: ${resolvedImage} [${imageSource}], implementation_sandbox: ${machineConfig.config.metadata?.implementation_sandbox})`);
+  console.log(`[poll] Dispatched ${issue.identifier} -> ${mapping.owner}/${mapping.repo} (fly-machines, machine: ${machine.id}, image: ${resolvedImage} [${imageSource}], implementation_sandbox: ${machineConfig.config.metadata?.implementation_sandbox})`);
 
   const machineLogsUrl = `https://fly.io/apps/${flyApp}/machines/${machine.id}`;
   return {
@@ -482,11 +478,11 @@ export async function launchImplementationFlySession(args: FlyImplementationSess
     executionMode: "fly-machines",
     machineSize: guestSize(machineConfig),
     computeStartedAt: Date.now(),
-    statusComment: shadow ? null : { machineName: machine.name, logsUrl: machineLogsUrl },
+    statusComment: { machineName: machine.name, logsUrl: machineLogsUrl },
   };
 }
 
-/** The local Docker implementation launch, moved out of `dispatchLocalDocker`. */
+/** The local Docker implementation launch. */
 export async function launchImplementationLocalSession(args: LaunchLocalImplementationSessionArgs): Promise<ImplementationSessionResult> {
   const { config, issue, mapping, baseBranch, input } = args;
   const { sessionToken, machineNonce, runnerCallbackUrl, runToken, runProgressToken, runPublicationToken, managedAuth, markLaunchAttempted } = input;

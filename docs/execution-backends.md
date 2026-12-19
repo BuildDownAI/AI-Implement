@@ -10,14 +10,13 @@ Every cell is a real entry point. The test drives it with fakes at the outermost
 
 | Run kind | github-actions | fly-machines | local-docker |
 |---|---|---|---|
-| implementation | `dispatchGitHubActions` (`src/index.ts`) then `prepareImplementationLaunch` and `launchImplementationRun` (`src/implementation-launch.ts`) | `dispatchFlyMachine` (`src/index.ts`) then `launchImplementationFlySession` (`src/implementation-launch.ts`) | `dispatchLocalDocker` (`src/index.ts`) then `launchImplementationLocalSession` (`src/implementation-launch.ts`) |
+| implementation | `ImplementationRun` (`src/restate/implementation-run-production.ts`) invokes `prepareImplementationLaunch` and `launchImplementationRun` (`src/implementation-launch.ts`) | `ImplementationRun` invokes `launchImplementationFlySession` (`src/implementation-launch.ts`) | `ImplementationRun` invokes `launchImplementationLocalSession` (`src/implementation-launch.ts`) |
 | gap-fill (`/ai-implement` comment) | `prepareGhaGapfillLaunch` → `dispatchGhaGapfill` (`src/gapfill-launch.ts`) | `dispatchFlyGapfill` (`src/gapfill-launch.ts`) | same function, local branch, through `dispatchLocalGapfill` (`src/local-gapfill.ts`) |
 | planning | `dispatchPlanning` (`src/index.ts`) submits `PlanningRun` regardless of lifecycle; `src/restate/planning-run-production.ts` invokes `preparePlanningLaunch` and `launchPlanningRun` (`src/planning-launch.ts`) under the workflow-owned reservation | `dispatchPlanning` then `launchPlanningSession` (`src/planning-launch.ts`) | same as Fly |
-| review-fix attempt (Restate pilot) | `GithubReviewFixWorker.launch` (`src/review-fix-worker.ts`); callback tokens from `callbackInputs` (`src/restate/review-fix-production.ts`) | `ContainerReviewFixWorker.launch` through `dispatchFlyGapfill` | `ContainerReviewFixWorker.launch` through `dispatchLocalGapfill` |
-| legacy review-fix queue | `processReviewFixQueue` (`src/index.ts`), runner mode `gha` | none: the queue has no Fly branch | `processReviewFixQueue`, runner mode `local`, through `dispatchLocalGapfill` |
+| review-fix attempt (Restate pilot) | `ReviewFixAttempt` (`src/restate/review-fix-attempt.ts`) dispatches through `GithubReviewFixWorker.launch` (`src/review-fix-worker.ts`); callback tokens from `callbackInputs` (`src/restate/review-fix-production.ts`) | `ReviewFixAttempt` through `ContainerReviewFixWorker.launch` via `dispatchFlyGapfill` | `ReviewFixAttempt` through `ContainerReviewFixWorker.launch` via `dispatchLocalGapfill` |
 | kg-refresh | `createKgRefreshSenders(...)["github-actions"]` (`src/restate/kg-refresh-senders.ts`) | `["fly-machines"]`, through `launchKeptMachine` (`src/restate/kg-refresh-production.ts`) | `["local-docker"]` |
 
-Fly and local implementation and planning launches share `dispatchSession` (`src/index.ts`), which owns admission and mints the run tokens with `mintLaunchTokens`.
+Fly and local planning launches share `dispatchSession` (`src/index.ts`), which owns admission and mints the run tokens with `mintLaunchTokens`. Implementation launches are composed by `ImplementationRun`, whose workflow owns admission.
 
 ## What a launch carries
 
@@ -32,7 +31,7 @@ A run carries up to three tokens: result (`run_token` / `RUN_TOKEN`), progress (
 - Implementation: every backend gets result, progress and publication, minted by `mintLaunchTokens` (`src/runner-tokens.ts`). On GitHub Actions the publication token is sent only when the target workflow supports `run_publication_token`.
 - Gap-fill: every backend gets all three, minted once by `mintLaunchTokens` (phase `gap-analysis`). Fly and local send them through the carriers; GitHub Actions sends the publication token only when the target workflow supports `run_publication_token`.
 - Planning gets result and progress on every backend, minted by `mintLaunchTokens`. It never pushes, and the vending route refuses a planning publication token (`src/publication-token-vending.ts`).
-- Review-fix attempt (all backends) gets all three from its own attempt-scoped mint (`mintPreparedReviewFixToken`, claims carry an `attemptId`). The legacy queue mints with `mintLaunchTokens` and gets all three on GitHub Actions and local.
+- Review-fix attempt (all backends) gets all three from its own attempt-scoped mint (`mintPreparedReviewFixToken`, claims carry an `attemptId`).
 - kg-refresh: every backend gets all three from `mintLaunchTokens`, minted inside the `dispatch-N` step and kept in a closure, so no token enters the journal.
 - On Fly and local runs the runner prefers the machine nonce for its GitHub token (`src/runner-token.ts`), so the publication token on a Fly or local run is carried but unused until AII-1365. Fly and local runs push with the nonce.
 
@@ -52,7 +51,7 @@ Every cell runs three checks:
 
 | Check | Passes when |
 |---|---|
-| `envelope:<key>` | The decoded envelope has the same value for `<key>` as the GitHub Actions cell of the same run kind. The review-fix GitHub Actions cell is compared with the legacy queue except `issue`, `commentInstruction` and `reviewFix`; its Fly/local peers compare against that attempt cell except `issue` and `reviewFix`. |
+| `envelope:<key>` | The decoded envelope has the same value for `<key>` as the GitHub Actions cell of the same run kind. The review-fix GitHub Actions cell is compared with the gap-fill cell except `issue`, `commentInstruction` and `reviewFix`; its Fly/local peers compare against that attempt cell except `issue` and `reviewFix`. |
 | `token:<audience>` | The set of tokens that reach the carrier as non-empty strings equals the set the run kind expects. |
 | `image` | With `.ai-implement/image.yml` naming an image that is not allowed, the path makes no launch call. Local Docker cells are out of scope. |
 
@@ -62,7 +61,7 @@ Today's gaps are data. `KNOWN_GAPS` in the test lists one row for each check tha
 
 A change that closes a gap deletes its rows in the same pull request. Do not add a row to make a new failure pass: the failure is the bug.
 
-Cells that are not run (the legacy queue on Fly) are listed in the test as data, each with its reason, and a test checks that every run kind and backend pair is a cell or is listed.
+Cells that are not run are listed in the test as data, each with its reason, and a test checks that every run kind and backend pair is a cell or is listed.
 
 ## Ephemeral full access for Codex implementation (AII-1437)
 
@@ -103,11 +102,27 @@ a PR URL. Reconciliation prefers that row's execution ID, otherwise requiring on
 exact name match. Local inspection requires Docker status `exited` and
 `running: false` before interpreting an exit code; other observed states retain
 attempt occupancy. A missing container reports failure. Successful exits read the
-current PR head. Managed projects are
-explicitly rejected on these backends pending AII-1770.
+current PR head.
+
+Managed projects are admitted on these backends too; the old GitHub Actions-only
+rejection is gone. `decideAdmission` resolves the backend from the runner mode and
+the mapping, then for a Fly or local path defers while a backend prerequisite is
+missing: an ephemeral execution-policy variable in Extra Env, `provider=bedrock`,
+the Fly sessions app or token, `LOCAL_RUNNER_IMAGE`, the callback URL and secret,
+a mismatched installation, or a PR that is not open. With those satisfied an
+unmanaged project is admitted, and a managed one goes to the read-only
+`managedReadiness` check: `ready` admits; the uncertain codes
+(`delivery_unreadable`, `credential_unavailable`, `session_unavailable`,
+`resolution_unavailable`) defer with the queue still pending; every other
+not-ready code, and a `legacy` stage configuration, is a `configuration_error`
+that fails the queue row.
 
 `ReviewFixWorker` routes plans and execution identities by backend and reads the
-persisted attempt backend for reconciliation. Production composes all three workers; `selectedEntry` still admits only GitHub Actions until the separate backend admission rollout.
+persisted attempt backend for reconciliation. Production composes all three
+workers; `selectedEntry` only selects the active (unpaused) mapping. Backend
+selection and managed admission belong to `decideAdmission` and
+`managedReadiness`, so a managed Fly or local attempt is no longer refused for
+its backend alone: it is admitted when its own prerequisites and readiness hold.
 
 Review-fix container cleanup runs inside the existing attempt `recordOutcome` step,
 after terminal confirmation on bound paths. It checks the persisted execution and
@@ -117,6 +132,27 @@ container. Callback statuses are preserved. Fly 404 and Docker “No such contai
 count as done; other errors retry the outcome step. A retry skips already completed
 row writes and still retries removal. Admission releases in the existing release
 step. GHA outcome recording is unchanged; no journal step or live-GHA drain is added.
+
+A container review-fix attempt is served (AII-2498): it ends through
+`endServedRunner`. Its stop holds the same steps — `worker.cancel`, the
+`inspectTerminal` confirmation and `recordOutcome` — so the machine or container is
+removed before the runner's deployment. `worker.cancel` answers `unknown` when the
+stop fails, so it is requested again in each round until `inspectTerminal` confirms
+the end; at the deadline the attempt sends one `backend termination unconfirmed;
+occupancy retained` alert and keeps the reservation. The reservation is released
+only after that, and only when the backend confirmed the end. A run that gave a
+result closes its dispatch row with the answer's exit code first (0 is
+`completed`/`success`; anything else is `failed`), then stops and confirms without
+revoking authority. A run without a usable answer — including an intake that fails
+on every attempt and a malformed answer whose usage cannot be read — records
+`failed` with a fixed reason; a cancel (a Restate cancel, the `cancel` handler, or a
+conflicting result) records `cancelled`; a runner that exited before it registered
+is only confirmed, with no stop call. Registration retries every 5 seconds, and the
+`runner-started` step moves the job row from `dispatched` to `running`. The attempt
+is marked served from its backend alone by the journaled `load-prepared-attempt`
+step; a composition that lacks a serve dependency fails a marked attempt rather
+than falling back to polling, while an attempt whose journal predates the mark
+keeps the polling path.
 
 An unbound `launch_unresolved` outcome records the unresolved launch without
 cleanup, even if the dispatch row already has a machine or container ID. There is

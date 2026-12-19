@@ -54,12 +54,14 @@ The Fly write stays in the workflow's step, not in the object, because a handler
 
 `buildSessionMachineConfig` stamps `purpose`, defaulting to `session`, and every machine's `dispatch_id`. A kept machine also carries `pipeline`. The keys are constants in `src/durable-runner.ts`, re-exported by `src/restate/fly-machine-profile.ts`, which defines `durable_until`.
 
+A Fly launch writes `durable_until` too, at create or update and before the run starts: the present time plus 28 hours (the 4 hours of a refresh and one day), so a served runner that does not exit by itself, and whose launch answer was lost, is still destroyed by the reaper. `release` replaces the stamp after each run.
+
 | Key | Value | Set by |
 |---|---|---|
 | `purpose` | `session` (default) or `durable-runner` | the dispatch step |
 | `pipeline` | `kg-refresh` | the dispatch step, only for a durable runner |
 | `dispatch_id` | the launch's dispatch id; the reaper keeps a machine while that dispatch's admission is unreleased | every launch |
-| `durable_until` | epoch seconds: release time + idle timeout + 1 day | the object's `release` scrub |
+| `durable_until` | epoch seconds: launch time + 28 h; release time + idle timeout + 1 day | every Fly launch, and the object's `release` scrub |
 
 ## A run's life
 
@@ -72,26 +74,28 @@ sequenceDiagram
   O-->>W: machineId or null
   Note over W,F: step dispatch-1 mints tokens, then:
   alt no kept machine (null)
-    W->>F: create
+    W->>F: create (stamp durable_until)
   else kept machine
     W->>F: getMachine
     alt stopped
-      W->>F: update, then start
+      W->>F: update (stamp durable_until), then start
     else started for this dispatch (a retry)
       Note over W: return it, no update or start
     else destroyed or 404
-      W->>F: create
+      W->>F: create (stamp durable_until)
     end
   end
   opt a machine was created
     W-)O: attach {dispatchId, machineId, app, attempt}
   end
-  Note over W: wait for report, cancel, or timeout
-  W->>F: stop (keep) on timeout or cancel
+  Note over W: served: register and call the runner, then wait for the call, cancel, or timeout<br/>callback: wait for report, cancel, or timeout
+  W->>F: stop (keep) on every exit with a runner
   W-)O: release {dispatchId}
   O->>F: clear env, stamp durable_until
   O-)O: expire {releasedAt} after idleTimeoutMs
 ```
+
+Both `create` paths — a first create and the create after `destroyed` or 404 — stamp `durable_until` at launch, so a served runner whose launch answer was lost is still reaped. The **workflow** stops the kept machine on every exit that had a runner (a report, a timeout, a cancel, a rejected registration, an unexpected error) through `endServedRunner`'s stop, which passes `keep`; it never destroys a Fly machine. The **object** then scrubs the stopped machine and stamps `durable_until` at release, and `expire` destroys it at the idle timeout. Only the object's `expire` / `destroy-unscrubbed` and the reaper's `durable-expired` destroy a kept machine.
 
 ### The dispatch step's decision table
 
@@ -151,6 +155,25 @@ worker, and admits a new container attempt once its prerequisites hold (`decideA
 `src/restate/review-fix-production.ts`). The worker reconciles uncertain launches by persisted identity
 or one exact attempt-name match and retains occupancy until terminal inspection
 confirms stop, including after a lost cancellation acknowledgement.
+
+A review-fix attempt on Fly or local Docker is **served** (AII-2498): the launch
+gives the runner `AI_IMPLEMENT_RUNNER_SERVE`, its attempt id and
+`RESTATE_IDENTITY_KEY`, and the workflow registers `Runner_<attemptId>` and calls
+its `run` handler through Restate. Registration retries every 5 seconds, and the
+`runner-started` step moves the job row from `dispatched` to `running`. The
+workflow then waits on the call instead of reading the machine status, and the stop
+runs through `endServedRunner`: cancel the call, stop the machine, confirm it is
+gone, then remove the runner's deployment. `worker.cancel` answers `unknown` when
+the stop fails, so each round requests it again until `inspectTerminal` confirms
+the end; at the deadline one `backend termination unconfirmed; occupancy retained`
+alert is sent and the reservation is kept. The machine removal stays inside
+`recordOutcome`, so it happens before the deployment is removed. A run without a
+usable answer records `failed` with a fixed reason; a cancel (a Restate cancel, the
+`cancel` handler, or a conflicting result) records `cancelled`. The
+`load-prepared-attempt` step marks the attempt from its backend alone. An attempt
+whose step was recorded before the deploy carries no mark and keeps the polling
+path below; a marked attempt whose composition lacks a serve dependency fails
+terminally rather than polling.
 
 The existing `recordOutcome` step validates execution ownership and admission
 generation, closes the dispatch row with admission release suppressed, invalidates

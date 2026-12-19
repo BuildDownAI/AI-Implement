@@ -122,6 +122,8 @@ An unknown launch or unconfirmed termination can hold capacity and delay incompa
 
 Admission stays one atomic SQLite step. Legacy and Restate owners share `dispatch_admissions` (`acquireGapfillAdmission` in `src/index.ts`), so only an atomic SQLite reservation can arbitrate between them; `store.admit` computes the attempt id, `deadlineAt`, the task snapshot and the reservation inside one transaction. Every other review-fix write is a projection of a journaled value: the workflow reads `ctx.date.now()` and passes it through the step's input, and the store writes the value it receives (`completed_at`, `result_conflict_at`, `authority_revoked_at`). The step-by-step table is in `docs/restate-feature-map.md` § 2.1.
 
+**Note (2026-12-19).** `acquireGapfillAdmission` in `src/index.ts` is gone. The reservation is now taken by `SqliteReviewFixAttemptStore.admit()` (`src/review-fix-attempt-store.ts`), which calls `acquireDispatchAdmission` in the same SQLite transaction. `admitReviewFix` calls `store.admit` (`src/restate/review-fix-production.ts`) and `ReviewFixPR.check` calls `deps.attempts.admit` (`src/restate/review-fix-pr.ts`).
+
 ## Amendment (2026-10-10): the delivery mechanism is Restate ingress with the sender's event id
 
 The SQLite delivery record (`review_fix_inbox`, AII-781) and its pump (AII-802) are retired (AII-1187). Feedback, runner results and cancellations now go straight to Restate ingress, each keyed by the sender's event id: the GitHub delivery id, the attempt result key, and the cancel keys. The drain's periodic nudge uses the same client with a `<queue id>.<event id>.<30 s bucket>` key. The operating-contract rows for a duplicate event and for Restate being unavailable read accordingly.

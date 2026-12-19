@@ -7,6 +7,10 @@ describe("runners page", () => {
       expect(runnersHtml).toContain(`id="${id}"`);
     }
   });
+  it("has no Shadow button or script branch", () => {
+    expect(runnersHtml).not.toMatch(/shadow/i);
+    expect(runnersScript).not.toMatch(/shadow/i);
+  });
   it("declares fly-process-level-secrets ids", () => {
     expect(runnersHtml).toContain('id="fly-process-level-secrets-toggle"');
     expect(runnersHtml).toContain('id="fly-process-level-secrets-env-warning"');

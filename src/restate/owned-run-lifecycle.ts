@@ -12,9 +12,14 @@
 // The kit only fixes the step names and the bound. The function the caller passes must be safe to
 // run twice: a reservation keyed by dispatch id, a cleanup that accepts a machine already gone.
 // Pattern anchor: `notifyOutcome` and `stopMachine` in kg-refresh-workflow.ts.
+//
+// `endServedRunner` is the one exception to that error rule. It is for a workflow registered with
+// `explicitCancellation`, where a Restate cancel is a value the caller handles rather than an error
+// that unwinds the handler. Every part must still run when a cancel or another failure arrives, so it
+// lets only a suspension through: a 409 or a `CancelledError` is logged like any other failure.
 import * as restate from "@restatedev/restate-sdk";
 import type { WorkflowContext, WorkflowSharedContext } from "@restatedev/restate-sdk";
-import type { OwnedRunStatus } from "./owned-run-wait.js";
+import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
 import type {
   RunnerDeploymentRegistrationOptions,
   RunnerDeploymentRegistrationResult,
@@ -101,6 +106,108 @@ export async function startServedRunner(
     outputSerde: restate.serde.json,
   });
   return { ok: true, deploymentId: registered.deploymentId, call };
+}
+
+/** Default time to wait for a cancelled call to settle; the same margin `PlanningRun` uses. */
+export const END_SERVED_RUNNER_STOP_MARGIN_MS = 10 * 60 * 1000;
+/** Default interval of the settle wait; the same tick `PlanningRun` uses. */
+export const END_SERVED_RUNNER_TICK_MS = 5 * 1000;
+
+/** What `endServedRunner` needs. */
+export interface EndServedRunnerOptions {
+  /** The open call the runner answers. Absent when the run never opened one: the cancel and the wait are skipped. */
+  call?: restate.InvocationPromise<unknown>;
+  /**
+   * True when the caller already knows the call ended. The cancel is skipped, as `PlanningRun` skips it
+   * for a run it saw end; the stop, the settle wait and the removal still run. Absent means the call may
+   * still be open, so it is cancelled.
+   */
+  callEnded?: boolean;
+  /** Stops the machine or container. It must be safe to run twice. */
+  stop: () => Promise<void> | void;
+  /** Removes the runner's deployment. The caller supplies it because this file must not load `endpoint.ts`. */
+  removeDeployment: (deploymentId: string) => Promise<void> | void;
+  /** The deployment to remove. Absent skips the removal step. */
+  deploymentId?: string;
+  /** How long the call may take to settle. Defaults to `END_SERVED_RUNNER_STOP_MARGIN_MS`. */
+  stopMarginMs?: number;
+  /** The settle wait's tick. Defaults to `END_SERVED_RUNNER_TICK_MS`. */
+  tickMs?: number;
+  /** A name for the log lines, for example the workflow name. */
+  label?: string;
+}
+
+/**
+ * Ends a runner that Restate calls, for a workflow registered with `explicitCancellation`. Unlike the
+ * best-effort steps above, it does not let a cancel through: a Restate cancel is what the caller may be
+ * handling, and every part must run. Only a suspension propagates.
+ *
+ * The parts, in order, each one still run when an earlier one failed:
+ * 1. cancel the open call, when one was opened and the caller did not report it ended;
+ * 2. run the caller's stop;
+ * 3. wait for the call to settle, for at most the stop margin;
+ * 4. remove the deployment in the `remove-runner-deployment` step.
+ *
+ * A failure of `stop` is kept and thrown after the last part. Every other failure, including a 409 and a
+ * `CancelledError`, is logged and swallowed. The caller passes `removeDeployment` because this file must
+ * not load `endpoint.ts`.
+ */
+export async function endServedRunner(ctx: WorkflowContext, opts: EndServedRunnerOptions): Promise<void> {
+  const label = opts.label ?? "owned-run";
+  let stopError: unknown;
+  let stopFailed = false;
+
+  // 1. Cancel the open call, unless the caller already saw it end. A call that ended fails this
+  // too; that is logged, not thrown.
+  if (opts.call && !opts.callEnded) {
+    try {
+      ctx.cancel(await opts.call.invocationId);
+    } catch (err) {
+      if (restate.internal.isSuspendedError(err)) throw err;
+      ctx.console.error(`[${label}] cancelling the runner call failed: ${describeError(err)}`);
+    }
+  }
+
+  // 2. Stop the machine or container. Its error is the only one the caller sees, after every part.
+  try {
+    await opts.stop();
+  } catch (err) {
+    if (restate.internal.isSuspendedError(err)) throw err;
+    stopFailed = true;
+    stopError = err;
+    ctx.console.error(`[${label}] stop failed: ${describeError(err)}`);
+  }
+
+  // 3. Let the cancelled call settle, at most for the margin.
+  if (opts.call) {
+    try {
+      await awaitOwnedRun(ctx, {
+        signals: [],
+        resultSignal: "runner-stop",
+        totalDeadlineAt: (await ctx.date.now()) + (opts.stopMarginMs ?? END_SERVED_RUNNER_STOP_MARGIN_MS),
+        tickMs: opts.tickMs ?? END_SERVED_RUNNER_TICK_MS,
+        startedSeen: true,
+        callArm: opts.call,
+      });
+    } catch (err) {
+      if (restate.internal.isSuspendedError(err)) throw err;
+      ctx.console.error(`[${label}] waiting for the runner call to settle failed: ${describeError(err)}`);
+    }
+  }
+
+  // 4. Remove the deployment, even when the machine or container removal failed.
+  if (opts.deploymentId !== undefined) {
+    const deploymentId = opts.deploymentId;
+    try {
+      await ctx.run("remove-runner-deployment", async () => { await opts.removeDeployment(deploymentId); },
+        { maxRetryAttempts: STEP_ATTEMPTS });
+    } catch (err) {
+      if (restate.internal.isSuspendedError(err)) throw err;
+      ctx.console.error(`[${label}] removing runner deployment ${deploymentId} failed: ${describeError(err)}`);
+    }
+  }
+
+  if (stopFailed) throw stopError;
 }
 
 /**

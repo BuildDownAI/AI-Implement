@@ -3,8 +3,8 @@
  * `Runner_<runId>`, serving the one `run` handler a workflow calls. The
  * pipeline itself is unchanged: `runAutonomous()` reads the same RunConfig
  * environment it reads from `run-autonomous.js` today. This module owns only
- * the bridge from that pipeline to Restate. `RUNNER_PHASE` chooses the pipeline: `runPlanning` for
- * `planning`, `runAutonomous` for every other value.
+ * the bridge from that pipeline to Restate. `RUNNER_PIPELINES` maps `RUNNER_PHASE`
+ * to the pipeline and the workflow that receives its events.
  *
  * The bridge is a flight per invocation id plus a queue of events. The handler
  * takes one event at a time through a journaled `ctx.run("ev-i")`, so every
@@ -12,7 +12,7 @@
  * instead of starting the pipeline again. Events carry step progress, model
  * invocations, results, settlement, or a sanitized failure message.
  *
- * `ImplementationRun` and `PlanningRun` call `run` for a local Docker run and for a Fly run.
+ * `ImplementationRun`, `PlanningRun` and a review-fix attempt call `run` for a local Docker run and for a Fly run.
  */
 import * as http2 from "node:http2";
 import * as restate from "@restatedev/restate-sdk";
@@ -25,7 +25,9 @@ import { RestateStepReporter } from "./pipeline/reporter.js";
 import type { Step, InvocationRecordV1 } from "./pipeline/types.js";
 import { serviceCaller } from "./mcp-identity.js";
 import { runPlanning } from "./run-planning.js";
+import { runKgRefresh } from "./pipeline/kg-refresh-run.js";
 import { runAutonomous, type RunAutonomousResult, type RunnerToolAnswer } from "./run-autonomous.js";
+import { decodeRunConfig, type RunConfigV1 } from "./run-config.js";
 
 /** The run id is the dispatch id, set by the launch (AII-2048). */
 export const RUNNER_ID_ENV = "AI_IMPLEMENT_RUNNER_ID";
@@ -75,8 +77,13 @@ export type RunnerEvent =
   | { kind: "invocation"; record: InvocationRecordV1 }
   | { kind: "tool"; name: string; args: Record<string, unknown> }
   | { kind: "result"; result: import("./runner-callback.js").RunnerResultBody }
-  /** `planCheck` is journaled, so a replay answers the same as the process that ran the pipeline (AII-2492). */
-  | { kind: "settled"; planCheck?: true }
+  /**
+   * `exitCode` is journaled with settlement because a review fix's answer carries it: the result
+   * body alone cannot distinguish a failure that waited for an external review (exit 0) from a
+   * pipeline that failed. `planCheck` is journaled too, so a replay answers the same as the
+   * process that ran the pipeline (AII-2492).
+   */
+  | { kind: "settled"; exitCode: number; planCheck?: true }
   | { kind: "failed"; message: string };
 
 /** The `check` handler's answer when this process no longer holds the function the pipeline returned. */
@@ -87,6 +94,74 @@ export type RunnerPipeline = (
   options: Pick<import("./run-autonomous.js").RunAutonomousOptions, "reporter" | "resultSink" | "callTool">,
 ) => Promise<RunAutonomousResult>;
 
+/** Which of a pipeline's events a served runner forwards to its workflow. */
+export type RunnerEventSelection = "step" | "invocation" | "both";
+
+/** The workflow a review fix's events go to; it is the implementation row with another target. */
+export const REVIEW_FIX_SERVICE = "ReviewFixAttempt";
+
+/** One pipeline a served runner can run: the function, the workflow, and the events it gets. */
+export interface RunnerPipelineRow {
+  readonly pipeline: RunnerPipeline;
+  /** The Restate service that receives this pipeline's events when the run config does not redirect them. */
+  readonly service: string;
+  /**
+   * A row whose event target depends on the call's decoded run config resolves it here. The
+   * implementation row uses it to send a review fix's events to `ReviewFixAttempt`; every other
+   * row has one fixed target. Read when the call starts, never when the service is built.
+   */
+  readonly serviceForConfig?: (config: RunConfigV1) => string;
+  /** `step` and `recordInvocation` are the handler names on each workflow. */
+  readonly events: RunnerEventSelection;
+  /**
+   * How a `step` event is delivered. A send (the default) has no order; a call waits for the
+   * workflow's answer, so a step cannot arrive after the result that follows it. `KgRefresh`
+   * builds its table of steps when the result arrives, so its row uses a call.
+   */
+  readonly stepDelivery?: "send" | "call";
+}
+
+/**
+ * The one table of pipelines a served runner can run, keyed by `RUNNER_PHASE`. A later pipeline
+ * adds one row; `createRunnerService` reads the pipeline and its event target from here alone.
+ * A phase with no row uses the implementation row. Planning has no `step` handler, so it receives
+ * `invocation` events only (AII-2492). A review fix has no phase of its own: when the call's run
+ * config carries `reviewFix`, the implementation row's own resolver redirects its events to
+ * `ReviewFixAttempt`. A refresh row delivers its `step` events with a call (AII-2531), because
+ * `KgRefresh` builds its table of steps when the result arrives and a send has no order.
+ */
+export const RUNNER_PIPELINES: Readonly<Record<string, RunnerPipelineRow>> = {
+  implementation: {
+    pipeline: runAutonomous,
+    service: "ImplementationRun",
+    serviceForConfig: (config) => config.reviewFix !== undefined ? REVIEW_FIX_SERVICE : "ImplementationRun",
+    events: "both",
+  },
+  planning: { pipeline: runPlanning, service: "PlanningRun", events: "invocation" },
+  "kg-refresh": { pipeline: runKgRefresh, service: "KgRefresh", events: "step", stepDelivery: "call" },
+};
+
+/**
+ * The row for one phase. Only the table's own keys count: an inherited property name such as
+ * `toString`, `constructor` or `__proto__` is an unknown phase, not a row, and uses implementation.
+ */
+export function runnerPipelineRow(phase: string | undefined): RunnerPipelineRow {
+  return phase !== undefined && Object.hasOwn(RUNNER_PIPELINES, phase)
+    ? RUNNER_PIPELINES[phase]
+    : RUNNER_PIPELINES.implementation;
+}
+
+/** One call's resolved pipeline and event target; a review fix is the implementation row redirected. */
+interface RunnerCallRoute {
+  readonly pipeline: RunnerPipeline;
+  readonly service: string;
+  readonly events: RunnerEventSelection;
+  /** Whether a `step` event is sent or delivered with a call the handler waits for. */
+  readonly stepDelivery: "send" | "call";
+  /** True when the call's run config carries `reviewFix`; its answer then carries the exit code. */
+  readonly reviewFix: boolean;
+}
+
 export interface RunnerServiceDeps {
   /** The dispatch id this service is named for. */
   runId: string;
@@ -94,6 +169,8 @@ export interface RunnerServiceDeps {
   runAutonomous?: RunnerPipeline;
   /** The planning pipeline, chosen when `RUNNER_PHASE` is `planning` (AII-2476). Tests pass a fake. */
   runPlanning?: RunnerPipeline;
+  /** The KG refresh pipeline, chosen when `RUNNER_PHASE` is `kg-refresh`. Tests pass a fake. */
+  runKgRefresh?: RunnerPipeline;
   /**
    * Observes each execution of an `ev-i` step's callback. The engine does not run a
    * callback whose completion is already journaled, so a count above one proves the
@@ -210,7 +287,9 @@ export class RunnerFlight {
       });
       if (result.check) this.check = result.check;
       // The journaled fact, not the process memory: a replay of this event answers `planCheck` the same way.
-      this.push(this.check && this.sawResult ? { kind: "settled", planCheck: true } : { kind: "settled" });
+      this.push(this.check && this.sawResult
+        ? { kind: "settled", exitCode: result.exitCode, planCheck: true }
+        : { kind: "settled", exitCode: result.exitCode });
     } catch (err) {
       this.push({ kind: "failed", message: sanitizeRunnerFailure(err, this.env) });
     } finally {
@@ -314,9 +393,15 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   const runId = deps.runId.trim();
   if (!runId) throw new Error(`${RUNNER_ID_ENV} is required to name a runner service`);
   const env = deps.env ?? process.env;
-  const planning = env.RUNNER_PHASE?.trim() === "planning";
-  const runPipeline: RunnerPipeline = planning ? (deps.runPlanning ?? runPlanning) : (deps.runAutonomous ?? runAutonomous);
-  const recordTarget = planning ? { service: "PlanningRun", method: "recordInvocation" } : { service: "ImplementationRun", method: "recordInvocation" };
+  const phase = env.RUNNER_PHASE?.trim();
+  // The table is the only source: an unknown phase, and no phase, both use the implementation row.
+  const row = runnerPipelineRow(phase);
+  const planning = row === RUNNER_PIPELINES.planning;
+  const runPipeline: RunnerPipeline = planning
+    ? (deps.runPlanning ?? row.pipeline)
+    : row === RUNNER_PIPELINES["kg-refresh"]
+      ? (deps.runKgRefresh ?? row.pipeline)
+      : (deps.runAutonomous ?? row.pipeline);
   const toolTimeoutMs = deps.toolTimeoutMs ?? RUNNER_TOOL_TIMEOUT_MS;
   const toolLocalGraceMs = deps.toolLocalGraceMs ?? RUNNER_TOOL_LOCAL_GRACE_MS;
   const flights = new Map<string, RunnerFlight>();
@@ -325,13 +410,49 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
   /** The function the last `run` pipeline returned. One service serves one run, so one slot is enough. */
   let keptCheck: RunnerPipeline | undefined;
 
+  /** The route for this service's phase, before any run config redirects it. */
+  const baseRoute: RunnerCallRoute = {
+    pipeline: runPipeline,
+    service: row.service,
+    events: row.events,
+    stepDelivery: row.stepDelivery ?? "send",
+    reviewFix: false,
+  };
+
+  /**
+   * The route for one `run` call. Only a row whose target depends on the run config reads it,
+   * and it does so when the call starts, never when the service is built: a malformed envelope
+   * fails this call as the pipeline would have. A planning row keeps its fixed target and never
+   * decodes an envelope, as today. The selected row supplies the destination.
+   */
+  const routeForCall = (): RunnerCallRoute => {
+    if (!row.serviceForConfig) return baseRoute;
+    const raw = env.AI_IMPLEMENT_RUN_CONFIG;
+    if (!raw) return baseRoute;
+    let config: RunConfigV1;
+    try {
+      config = decodeRunConfig(raw);
+    } catch (err) {
+      // The pipeline reads the same envelope and throws the same message; this call must fail
+      // before it starts, and a terminal error is not retried. The decoder echoes supplied
+      // envelope values in some errors, so it crosses the same sanitizer as a pipeline failure:
+      // a malformed envelope must never put a secret or token-shaped value in the journal.
+      throw new restate.TerminalError(sanitizeRunnerFailure(err, env));
+    }
+    return {
+      ...baseRoute,
+      service: row.serviceForConfig(config),
+      reviewFix: config.reviewFix !== undefined,
+    };
+  };
+
   const newFlight = (pipeline: RunnerPipeline): RunnerFlight =>
     new RunnerFlight(pipeline, env, deps.onPipelineActivity, { toolTimeoutMs, toolLocalGraceMs });
 
-  const flightFor = (invocationId: string): RunnerFlight => {
+  const flightFor = (invocationId: string, route: RunnerCallRoute): RunnerFlight => {
     let flight = flights.get(invocationId);
     if (!flight) {
-      flight = newFlight(runPipeline);
+      flight = newFlight(route.pipeline);
       flights.set(invocationId, flight);
     }
     flight.start();
@@ -351,7 +472,8 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
     ctx: restate.Context,
     input: RunnerRunInput,
     flight: RunnerFlight,
-  ): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+    route: RunnerCallRoute,
+  ): Promise<import("./runner-callback.js").RunnerResultBody | { exitCode: number } | null> {
     requireWorkflowKey(input);
     // `explicitCancellation` keeps an attempt abort (a kill or a retry) from
     // reaching the pipeline. Only the cancellation arm below aborts a flight.
@@ -380,21 +502,44 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
           if (kept) keptCheck = kept;
           return result ? { ...result, planCheck: true } : result;
         }
-        return result;
+        // A review fix answers with its exit code: a failure that waited for an external review
+        // has exit 0, which the result body alone cannot show. Other runs answer as before.
+        return route.reviewFix
+          ? (result ? { ...result, exitCode: event.exitCode } : { exitCode: event.exitCode })
+          : result;
       }
       if (event.kind === "failed") throw new restate.TerminalError(event.message);
-      if (event.kind === "step") {
-        ctx.genericSend({
-          service: "ImplementationRun",
-          method: "step",
-          key: input.workflowKey,
-          parameter: event.step,
-          inputSerde: restate.serde.json,
-        });
+      // The row says which events this pipeline reports; a planning run sends no step event.
+      if (event.kind === "step" && route.events !== "invocation") {
+        if (route.stepDelivery === "call") {
+          // A call is ordered before the result that follows it. The step is not allowed to end
+          // the run: a failed or unanswered call is one warning line, and the pipeline continues.
+          const delivered = await restate.RestatePromise.race([
+            ctx.genericCall({
+              service: route.service,
+              method: "step",
+              key: input.workflowKey,
+              parameter: event.step,
+              inputSerde: restate.serde.json,
+              outputSerde: restate.serde.json,
+            }).orTimeout(toolTimeoutMs).map((_value, failure) => failure === undefined),
+            cancellation(),
+          ]);
+          if (!delivered) console.warn(`[runner-service] step ${event.step.id} was not delivered to ${route.service}; the run continues`);
+        } else {
+          ctx.genericSend({
+            service: route.service,
+            method: "step",
+            key: input.workflowKey,
+            parameter: event.step,
+            inputSerde: restate.serde.json,
+          });
+        }
       }
-      if (event.kind === "invocation") {
+      if (event.kind === "invocation" && route.events !== "step") {
         ctx.genericSend({
-          ...recordTarget,
+          service: route.service,
+          method: "recordInvocation",
           key: input.workflowKey,
           parameter: event.record,
           inputSerde: restate.serde.json,
@@ -420,10 +565,11 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
     }
   }
 
-  async function run(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+  async function run(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | { exitCode: number } | null> {
     // Validate before `flightFor` starts the pipeline: a rejection must not leave a run behind (AII-2492).
     requireWorkflowKey(input);
-    return drive(ctx, input, flightFor(ctx.request().id));
+    const route = routeForCall();
+    return drive(ctx, input, flightFor(ctx.request().id, route), route);
   }
 
   /**
@@ -431,7 +577,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
    * through the same loop. The function is taken once: an invocation retry reuses its flight, and a
    * fresh call after the process restarted has nothing to take and ends with a `TerminalError`.
    */
-  async function check(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | null> {
+  async function check(ctx: restate.Context, input: RunnerRunInput): Promise<import("./runner-callback.js").RunnerResultBody | { exitCode: number } | null> {
     requireWorkflowKey(input);
     const invocationId = ctx.request().id;
     let flight = checkFlights.get(invocationId);
@@ -443,7 +589,7 @@ export function createRunnerService(deps: RunnerServiceDeps): ServiceDefinition<
       checkFlights.set(invocationId, flight);
     }
     flight.start();
-    return drive(ctx, input, flight);
+    return drive(ctx, input, flight, baseRoute);
   }
 
   return restate.service({
