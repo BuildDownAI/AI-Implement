@@ -188,6 +188,18 @@ describe("loadAddons", () => {
     ]);
   });
 
+  it.each([
+    ["an object with no prototype", Object.create(null) as unknown, "it threw a value with no text form"],
+    ["a string", "the add-on threw a string", "the add-on threw a string"],
+    ["an error whose message is not text", Object.assign(new Error(), { message: 1n }) as unknown, "1"],
+  ])("reports an import that rejects with %s by its text", async (_label, thrown, error) => {
+    const root = testDir("addons");
+    addAddon(root, "thrower", "");
+    const importFn = (): Promise<unknown> => Promise.reject(thrown);
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, importFn })).toEqual([{ name: "thrower", state: "failed", code: "import-failed", error }]);
+  });
+
   describe("an import that never finishes", () => {
     /** A root with a valid add-on and one whose import never settles, imported through an importFn that touches no timer of its own. */
     function hangingRoot(): { root: string; demo: Record<string, unknown>; importFn: (url: string) => Promise<unknown> } {
@@ -223,6 +235,22 @@ describe("loadAddons", () => {
         { name: "demo", state: "loaded", manifest: demo },
         { name: "hangs", state: "failed", code: "import-failed", error: "did not finish importing within 6000 ms" },
       ]);
+    });
+
+    it("counts the limit in 30 firings, and leaves no timer behind", async () => {
+      vi.useFakeTimers();
+      const { root, importFn } = hangingRoot();
+      let results: AddonLoadResult[] | undefined;
+      void loadAddons({ root, orchestratorVersion: VERSION, importFn }).then((value) => {
+        results = value;
+      });
+
+      for (let firing = 1; firing < 30; firing += 1) await vi.advanceTimersToNextTimerAsync();
+      expect(results).toBeUndefined();
+      await vi.advanceTimersToNextTimerAsync();
+
+      expect(results?.find((result) => result.name === "hangs")).toMatchObject({ state: "failed", code: "import-failed" });
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     it("fails two hung add-ons at the same limit, since they load side by side", async () => {

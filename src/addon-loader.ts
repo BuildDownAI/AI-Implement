@@ -68,7 +68,7 @@ function failed(name: string, code: AddonLoadFailure, error: string): AddonLoadR
 /** The text of a thrown value, whatever was thrown: `String()` itself throws on an object with no prototype. */
 function errorText(err: unknown): string {
   try {
-    return err instanceof Error ? err.message : String(err);
+    return String(err instanceof Error ? err.message : err);
   } catch {
     return "it threw a value with no text form";
   }
@@ -76,7 +76,7 @@ function errorText(err: unknown): string {
 
 /**
  * Rejects once `work` has waited `ms` of time the thread was free, and stops counting when `work` settles.
- * The limit is counted as 30 firings of an interval.
+ * The limit is counted in firings of an interval a thirtieth of it long, rounded up to a whole millisecond, so a limit that is not a multiple of 30 ms ends within one tick after it.
  * Node fires an overdue repeating timer once, however many periods it missed, so time another module's evaluation held the thread costs an add-on waiting beside it at most one tick.
  * The timer is left referenced: a hung import holds nothing open itself, so an unreferenced timer would let Node exit before the limit fired.
  * Node cannot stop a module's evaluation, so an import given up on keeps running, and nothing reads its result.
