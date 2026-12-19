@@ -4218,6 +4218,103 @@ describe("runKgRefresh — KgIngestError maps to KG_INGEST_FAILED", () => {
   });
 });
 
+// ── runKgRefresh — result sink (AII-2531) ────────────────────────────────────
+
+describe("runKgRefresh — result sink", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = testDir("kgrun-sink");
+    vi.stubEnv("GITHUB_OWNER", "org");
+    vi.stubEnv("GITHUB_REPO", "kg-repo");
+    vi.stubEnv("GITHUB_TOKEN", "tok");
+    vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+    vi.stubEnv("RUN_TOKEN", "run-tok");
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", "");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function steps(kgSnapshotPush = makeStepModule({ snapshotPushed: true, commitSha: "sha123" })) {
+    return {
+      clone: makeStepModule({ workspaceDir: tmpDir, repoOwner: "org", repoRepo: "kg-repo", githubToken: "tok", clonedRef: "abc" }),
+      kgIngest: makeStepModule({ statsFile: null }),
+      kgSnapshotPush,
+    };
+  }
+
+  it("a successful refresh gives the sink one body and posts no callback", async () => {
+    const orchestrator = runnerApi();
+    const bodies: Array<Record<string, unknown>> = [];
+    const result = await runKgRefresh({
+      workspaceDir: tmpDir,
+      stepsOverride: steps(),
+      reporter: { report: async () => undefined },
+      fetchImpl: orchestrator.fetch,
+      resultSink: (body) => { bodies.push(body as unknown as Record<string, unknown>); },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ phase: "kg-refresh", outcome: "success", snapshotCommit: "sha123" });
+    expect(resultBodies(orchestrator)).toEqual([]);
+  });
+
+  it("an ordinary failure gives the sink one body and posts no callback", async () => {
+    const orchestrator = runnerApi();
+    const bodies: Array<Record<string, unknown>> = [];
+    const result = await runKgRefresh({
+      workspaceDir: tmpDir,
+      stepsOverride: steps(makeStepModule({}, new KgSnapshotMissingError("no parts"))),
+      reporter: { report: async () => undefined },
+      fetchImpl: orchestrator.fetch,
+      resultSink: (body) => { bodies.push(body as unknown as Record<string, unknown>); },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ phase: "kg-refresh", outcome: "failure", failureCode: "KG_SNAPSHOT_MISSING" });
+    expect(resultBodies(orchestrator)).toEqual([]);
+  });
+
+  it("a held refresh gives the sink one body with the held fields and posts no callback", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const orchestrator = runnerApi();
+    const bodies: Array<Record<string, unknown>> = [];
+    try {
+      const result = await runKgRefresh({
+        workspaceDir: tmpDir,
+        stepsOverride: steps(makeStepModule({}, new KgSnapshotHeldError(
+          "content regression detected — comment.nt: shrank",
+          [{ part: "comment.nt", prev: "9995", new: "3793" }],
+          21,
+          "deadbeef",
+          "kg-refresh/20260912T100000Z",
+        ))),
+        reporter: { report: async () => undefined },
+        fetchImpl: orchestrator.fetch,
+        resultSink: (body) => { bodies.push(body as unknown as Record<string, unknown>); },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toMatchObject({
+        phase: "kg-refresh",
+        outcome: "failure",
+        failureCode: "KG_SNAPSHOT_HELD",
+        guardVerdict: "held",
+        snapshotPr: 21,
+        snapshotCommit: "deadbeef",
+        snapshotBranch: "kg-refresh/20260912T100000Z",
+        partTable: [{ part: "comment.nt", prev: "9995", new: "3793" }],
+      });
+      expect(resultBodies(orchestrator)).toEqual([]);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+});
+
 // ── GHA kg-refresh dispatch — runner_image resolution ────────────────────────
 // Verifies that the KG refresh senders's GHA branch forwards runner_image using
 // the same channel-policy helper as the implement dispatch path.

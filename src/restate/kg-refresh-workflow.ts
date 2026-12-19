@@ -295,6 +295,12 @@ export interface KgDispatchResult {
   replaced?: string;
   /** The Fly guest the dispatch requested, for the job row. */
   machineSize?: { cpuKind: string; cpus: number; memoryMb: number };
+  /**
+   * True when the launch served the runner as a Restate service (AII-2531): the machine or
+   * container got the serve variables. Absent for GitHub Actions and for a Fly launch whose
+   * repository image is not the paired runner image.
+   */
+  serve?: true;
 }
 
 /** What a status read that failed every attempt reports: not completed, not started — no new evidence. */

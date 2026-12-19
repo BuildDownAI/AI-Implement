@@ -54,12 +54,14 @@ The Fly write stays in the workflow's step, not in the object, because a handler
 
 `buildSessionMachineConfig` stamps `purpose`, defaulting to `session`, and every machine's `dispatch_id`. A kept machine also carries `pipeline`. The keys are constants in `src/durable-runner.ts`, re-exported by `src/restate/fly-machine-profile.ts`, which defines `durable_until`.
 
+A Fly launch writes `durable_until` too, at create or update and before the run starts: the present time plus 28 hours (the 4 hours of a refresh and one day), so a served runner that does not exit by itself, and whose launch answer was lost, is still destroyed by the reaper. `release` replaces the stamp after each run.
+
 | Key | Value | Set by |
 |---|---|---|
 | `purpose` | `session` (default) or `durable-runner` | the dispatch step |
 | `pipeline` | `kg-refresh` | the dispatch step, only for a durable runner |
 | `dispatch_id` | the launch's dispatch id; the reaper keeps a machine while that dispatch's admission is unreleased | every launch |
-| `durable_until` | epoch seconds: release time + idle timeout + 1 day | the object's `release` scrub |
+| `durable_until` | epoch seconds: launch time + 28 h; release time + idle timeout + 1 day | every Fly launch, and the object's `release` scrub |
 
 ## A run's life
 
@@ -72,11 +74,11 @@ sequenceDiagram
   O-->>W: machineId or null
   Note over W,F: step dispatch-1 mints tokens, then:
   alt no kept machine (null)
-    W->>F: create
+    W->>F: create (stamp durable_until)
   else kept machine
     W->>F: getMachine
     alt stopped
-      W->>F: update, then start
+      W->>F: update (stamp durable_until), then start
     else started for this dispatch (a retry)
       Note over W: return it, no update or start
     else destroyed or 404

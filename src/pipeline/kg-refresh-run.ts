@@ -3,7 +3,7 @@ import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { type RunConfigV1, decodeRunConfig } from "../run-config.js";
-import { postRunnerResult } from "../runner-result.js";
+import { buildRunnerResultBody, postRunnerResult } from "../runner-result.js";
 import { DefaultPipelineContext } from "./context.js";
 import { PipelineRunner } from "./runner.js";
 import { loadPipelineDefinition } from "./pipeline-loader.js";
@@ -139,6 +139,8 @@ export function makeDevHarnessDependencyAuthStep(
 export interface RunKgRefreshOptions {
   workspaceDir?: string;
   reporter?: StepReporter;
+  /** Serve-mode terminal delivery (AII-2531); absent callers keep the HTTP callback. */
+  resultSink?: (body: import("../runner-callback.js").RunnerResultBody) => void | Promise<void>;
   llmExecutor?: LLMExecutor;
   /** Seams for an opted-in (snapshot-carrying) run. Ignored for legacy runs. */
   configured?: ConfiguredRunOptions;
@@ -351,6 +353,13 @@ export async function runKgRefresh(opts: RunKgRefreshOptions = {}): Promise<RunK
 
   const untilStep = process.env.AI_IMPLEMENT_UNTIL_STEP?.trim() || undefined;
 
+  // Serve mode (AII-2531): the result goes to the sink the runner service supplied, with the same
+  // body the callback would have posted. Without a sink, the HTTP callback is unchanged.
+  const report = async (params: Parameters<typeof postRunnerResult>[0]): Promise<void> => {
+    if (opts.resultSink) await opts.resultSink(buildRunnerResultBody(params));
+    else await postRunnerResult(params);
+  };
+
   try {
     await runner.run(pipeline, context, reporter, { stopAfterStep: untilStep });
   } catch (err) {
@@ -388,7 +397,7 @@ export async function runKgRefresh(opts: RunKgRefreshOptions = {}): Promise<RunK
       : isHeld
         ? held.partTable
         : undefined;
-    await postRunnerResult({
+    await report({
       phase: "kg-refresh",
       workspaceDir,
       outcome: "failure",
@@ -420,7 +429,7 @@ export async function runKgRefresh(opts: RunKgRefreshOptions = {}): Promise<RunK
   const warnings = Array.isArray(snapshotPushOutputs.warnings)
     ? snapshotPushOutputs.warnings.filter((w): w is string => typeof w === "string")
     : [];
-  await postRunnerResult({
+  await report({
     phase: "kg-refresh",
     workspaceDir,
     outcome: "success",

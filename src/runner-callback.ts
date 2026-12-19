@@ -30,6 +30,7 @@ import {
 import { redactStepCredentials } from "./pipeline/step-redaction.js";
 import type { Step } from "./pipeline/types.js";
 import type { KgRefreshIngressClient } from "./restate/kg-refresh-production.js";
+import type { KgRefreshReportBody } from "./restate/kg-refresh-workflow.js";
 import { describeReferenceRepoCause, type ReferenceRepoResult } from "./reference-repos.js";
 import type { TicketingProvider } from "./providers/types.js";
 import type { PlanningStudyResult } from "./planning-study.js";
@@ -956,6 +957,43 @@ async function acceptOwnedRunnerResultLifecycle(
   });
 }
 
+/**
+ * The one conversion of a kg-refresh result body to the workflow's report (AII-2531). The HTTP
+ * callback calls it after the token and phase checks; a served runner's signed call uses it too.
+ * A malformed `partCounts` is the one shape the report refuses.
+ */
+export function kgRefreshReportFrom(
+  body: RunnerResultBody,
+): { ok: true; report: KgRefreshReportBody } | { ok: false; error: "invalid_part_counts" } {
+  const partCounts = body.partCounts;
+  if (partCounts !== undefined && (
+    partCounts === null || typeof partCounts !== "object" || Array.isArray(partCounts) ||
+    !Object.values(partCounts).every(count =>
+      typeof count === "number" && Number.isFinite(count) && Number.isInteger(count) && count >= 0)
+  )) return { ok: false, error: "invalid_part_counts" };
+  return {
+    ok: true,
+    report: {
+      ok: body.outcome === "success",
+      failureCode: body.failureCode,
+      failureReason: body.failureReason,
+      snapshotPr: body.snapshotPr,
+      snapshotCommit: body.snapshotCommit,
+      snapshotBranch: body.snapshotBranch,
+      partCounts: body.partCounts,
+      partTable: body.partTable,
+      cause: body.cause,
+      failedTeams: body.failedTeams,
+      sources: body.sources,
+      acceptBlocked: body.acceptBlocked,
+      lostTeams: body.lostTeams,
+      warnings: body.warnings,
+      guardVerdict: body.guardVerdict,
+      usage: toRecordedUsage(body),
+    },
+  };
+}
+
 async function handleRunnerResultInternal(
   input: HandleRunnerResultInput,
   trusted?: Extract<ReturnType<typeof verifyRunToken>, { ok: true }>,
@@ -1055,12 +1093,8 @@ async function handleRunnerResultInternal(
       return bad(401, kgVerified.reason);
     }
     if (kgVerified.claims.phase !== "kg-refresh") return bad(400, "phase_mismatch");
-    const partCounts: unknown = input.body.partCounts;
-    if (partCounts !== undefined && (
-      partCounts === null || typeof partCounts !== "object" || Array.isArray(partCounts) ||
-      !Object.values(partCounts).every(count =>
-        typeof count === "number" && Number.isFinite(count) && Number.isInteger(count) && count >= 0)
-    )) return bad(400, "invalid_part_counts");
+    const converted = kgRefreshReportFrom(input.body);
+    if (!converted.ok) return bad(400, converted.error);
     const dispatchId = kgVerified.claims.dispatchId;
     if (!input.kgRefreshClient) {
       console.warn(`[runner-callback] forward failed kind=kg-refresh dispatch=${dispatchId}`);
@@ -1068,24 +1102,7 @@ async function handleRunnerResultInternal(
     }
     const reported = await input.kgRefreshClient.report(
       dispatchId,
-      {
-        ok: input.body.outcome === "success",
-        failureCode: input.body.failureCode,
-        failureReason: input.body.failureReason,
-        snapshotPr: input.body.snapshotPr,
-        snapshotCommit: input.body.snapshotCommit,
-        snapshotBranch: input.body.snapshotBranch,
-        partCounts: input.body.partCounts,
-        partTable: input.body.partTable,
-        cause: input.body.cause,
-        failedTeams: input.body.failedTeams,
-        sources: input.body.sources,
-        acceptBlocked: input.body.acceptBlocked,
-        lostTeams: input.body.lostTeams,
-        warnings: input.body.warnings,
-        guardVerdict: input.body.guardVerdict,
-        usage: toRecordedUsage(body),
-      },
+      converted.report,
       { idempotencyKey: dispatchId },
     );
     if (reported.status === "unavailable") {

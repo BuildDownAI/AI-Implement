@@ -7,13 +7,13 @@ import type { AppConfig } from "../index.js";
 import { parseKgSourceRepo } from "../deploy.js";
 import { buildKgRefreshGhaDispatchBody, buildPrivateKgRefreshGhaDispatchBody, postWorkflowDispatch } from "../github.js";
 import { buildSessionMachineConfig, generateSessionToken, guestSize } from "../fly-machines.js";
-import type { startLocalRunnerContainer } from "../local-docker.js";
+import type { LocalRunnerServeInput, startLocalRunnerContainer } from "../local-docker.js";
 import type { getInstallationToken, getScopedInstallationToken } from "../github-app-auth.js";
 import { RunnerImageNotAllowedError, flyRunnerImage, type resolveRunnerImageForDispatch } from "../repo-image.js";
 import { encodeRunConfig, type RunConfigV1 } from "../run-config.js";
 import type { resolveWorkflowCapabilities } from "../workflow-probe.js";
 import type { KgRailDeps } from "../kg-refresh-rail.js";
-import type { FlyMachineProfileConfig } from "./fly-machine-profile.js";
+import { DURABLE_UNTIL_KEY, type FlyMachineProfileConfig } from "./fly-machine-profile.js";
 import { KG_REFRESH_WORKFLOW_FILE, launchKeptMachine, syncRowToMachineNonce, type KeptMachineFly } from "./kg-refresh-production.js";
 import type { KgDispatchResult } from "./kg-refresh-workflow.js";
 
@@ -28,7 +28,15 @@ export interface KgRefreshSendInput {
   machineId: string | null;
   /** The derived machine nonce the workflow already armed on the row; null for GitHub Actions. */
   machineNonce: string | null;
+  /** Serve the runner as a Restate service (AII-2531); absent keeps the callback path. */
+  serve?: LocalRunnerServeInput;
 }
+
+/**
+ * A served refresh does not exit by itself. This backstop is the 4 hours of a refresh plus one
+ * day, stamped on every Fly launch so the reaper can destroy a machine whose launch answer was lost.
+ */
+export const KG_REFRESH_SERVE_BACKSTOP_MS = (4 + 24) * 60 * 60 * 1000;
 
 export type KgRefreshSender = (input: KgRefreshSendInput) => Promise<KgDispatchResult>;
 export type KgExecutionMode = "fly-machines" | "local-docker" | "github-actions";
@@ -111,8 +119,12 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       if (err instanceof RunnerImageNotAllowedError) return { outcome: "rejected", jobId: null, executionMode, reason: "runner image not allowed" };
       throw err;
     }
+    // Serve only on the paired runner image: a KG repository can pin an older image with no
+    // `kg-refresh` row, which would start a build pipeline. That launch keeps the callback path.
+    const serveForLaunch = input.serve !== undefined && flySessionImage === flyDefaultImage ? input.serve : undefined;
     const machineConfig = buildSessionMachineConfig({
       image: flySessionImage,
+      serve: serveForLaunch,
       issueId: "kg-refresh",
       issueIdentifier: input.envelope.issue.identifier,
       issueTitle: "KG ingest",
@@ -144,6 +156,12 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       pipeline: "kg-refresh",
       dispatchId: input.dispatchId,
     });
+    // A served runner does not exit by itself. The launch stamps the same backstop `release`
+    // replaces after each run, so a machine whose launch answer was lost is not kept for ever.
+    machineConfig.config.metadata = {
+      ...machineConfig.config.metadata,
+      [DURABLE_UNTIL_KEY]: String(Math.floor((Date.now() + KG_REFRESH_SERVE_BACKSTOP_MS) / 1000)),
+    };
     // Read once, inside the step: this is the app the machine lives in, whatever the accessor says later.
     const app = config.flySessionsApp;
     const launched = await launchKeptMachine(deps.keptMachineFly(), {
@@ -163,6 +181,7 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       machineSize: guestSize(machineConfig),
       app,
       ...(launched.created && launched.replaced !== undefined && { replaced: launched.replaced }),
+      ...(serveForLaunch ? { serve: true as const } : {}),
     };
   };
 
@@ -213,9 +232,13 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       runProgressToken: input.tokens.progressToken,
       runPublicationToken: input.tokens.publicationToken,
       extraEnv,
+      serve: input.serve,
     });
     console.log(`[kg-refresh] dispatched via local Docker (dispatchId=${input.dispatchId})`);
-    return { outcome: "accepted", jobId: containerId, executionMode, machineId: null, created: false };
+    return {
+      outcome: "accepted", jobId: containerId, executionMode, machineId: null, created: false,
+      ...(input.serve ? { serve: true as const } : {}),
+    };
   };
 
   const githubActions: KgRefreshSender = async (input) => {
