@@ -9,9 +9,12 @@ The blast-radius section exists because of AII-567: a test suite inside a dispat
 Fly and local Docker serve-mode runs deliver the last `result` event body through the Restate runner call,
 rather than posting `/runner/result`. The workflow applies the shared callback lifecycle
 intake and owned-run accounting before finalizing. Pipeline settlement also ends the call
-when the pilot emits no result. Fly and local Docker serve-mode implementation runs also send step
+when the pipeline emits no result. Fly and local Docker serve-mode implementation runs also send step
 progress through the runner's journaled event loop to `ImplementationRun.step`,
-rather than posting `/runner/progress`. Runs outside serve mode (GitHub Actions and Fly or local Docker runs whose journaled launch result lacks `serve: true`) retain result and progress callbacks.
+rather than posting `/runner/progress`. A served review fix routes the same step and model-call events to
+`ReviewFixAttempt`, and its answer is the result body plus the pipeline's `exitCode`; a review fix that
+pushed no commit still answers, with the body and no `reviewFix` marker, so the workflow gets its usage and
+failure reason. Runs outside serve mode (GitHub Actions and Fly or local Docker runs whose journaled launch result lacks `serve: true`) retain result and progress callbacks.
 
 ## The path
 
@@ -34,7 +37,7 @@ sequenceDiagram
     R->>O: POST /runner/result (result token, consumed on first use)
 ```
 
-**Token lifetime.** Implementation and gap-analysis launch tokens (`RUN_TOKEN`, `RUN_PROGRESS_TOKEN`, `RUN_PUBLICATION_TOKEN`) expire after `implementationTtlSeconds(mapping.maxJobMinutes)` (`src/runner-tokens.ts`): the larger of 2 hours and the normalized job timeout plus the 15-minute grace (`JOB_TTL_GRACE_MINUTES`). The default 90-minute timeout therefore still gives 2 hours, and `maxJobMinutes` 240 gives 4 h 15 min, so a long run can still report. An invalid timeout falls back to the 90-minute default. Planning tokens keep `PLANNING_TTL_SECONDS`. The mint sites are `src/implementation-launch.ts`, `dispatchFlyMachine` and `dispatchLocalDocker` (through `tokenTtlSeconds`) and `processReviewFixQueue` in `src/index.ts`, and `src/comment-gapfill-drain.ts`.
+**Token lifetime.** Implementation and gap-analysis launch tokens (`RUN_TOKEN`, `RUN_PROGRESS_TOKEN`, `RUN_PUBLICATION_TOKEN`) expire after `implementationTtlSeconds(mapping.maxJobMinutes)` (`src/runner-tokens.ts`): the larger of 2 hours and the normalized job timeout plus the 15-minute grace (`JOB_TTL_GRACE_MINUTES`). The default 90-minute timeout therefore still gives 2 hours, and `maxJobMinutes` 240 gives 4 h 15 min, so a long run can still report. An invalid timeout falls back to the 90-minute default. Planning tokens keep `PLANNING_TTL_SECONDS`. The mint sites are `src/implementation-launch.ts` (GitHub Actions, Fly and local implementation), `ReviewFixAttempt` (`src/restate/review-fix-attempt.ts`, through its attempt-scoped mint) and `src/comment-gapfill-drain.ts`.
 
 **A 2xx from `/runner/result` means the callback was recorded.** A result that cannot be recorded answers a coded 4xx, which the runner logs as `POST failed`: `409 mapping_not_found` (the token's mapping key resolves to no mapping; the body names the key) and, for planning, `404 job_not_found` (no job row for the dispatch; checked before any comment is posted). Either answer follows token consumption, so a retry gets `already_consumed`. A duplicate callback for an already closed row stays 200. `mintRunToken` refuses an empty mapping key, so no token is minted that could hit this.
 
@@ -115,6 +118,8 @@ What one stray use of each credential destroys, and where the symptom appears.
 
 ## kg-refresh report retried after the run finished (AII-896)
 
+**This route is no longer the normal refresh path.** On Fly Machines and local Docker the refresh serves its runner as a Restate service (AII-2532): the workflow calls `Runner_<dispatchId>.run`, takes that call's return body as the report, and receives each step at the workflow's `step` handler (delivered with a call). No result token is consumed and no callback is read. The route below, and the result/progress tokens, stay for GitHub Actions, for a knowledge graph repository that pins its own runner image, and for runs in flight at the deploy.
+
 The workflow key is the dispatch id: the kg-refresh callback addresses `KgRefresh/{dispatchId}` directly, with the dispatch id taken from the verified run-token claims, and never consults the `KgRepo` marker. A key no `run` has started under answers `404` from `report`/`progress`, which the callback maps to **`409 no-refresh-in-flight`**. A report retried after the run finished reaches the completed workflow: an identical body is a duplicate and answers 200, a different body is refused. A late report from an older run can therefore only address its own workflow, never the run that is current. The kg-refresh runner reports each pipeline step with `TokenStepReporter` (see [The step reporter as the run signal](#the-step-reporter-as-the-run-signal)), and the first accepted post is one of the two sources of started evidence (ADR 034).
 
 **Acceptable for a runner retry after a lost 200.** A kg-refresh runner uses the shared bounded result-delivery retry policy described below. If the first report was accepted but its ACK was lost, the workflow has already recorded the outcome when the identical retry arrives.
@@ -140,6 +145,20 @@ database write or missing persistence seam does not acknowledge the callback.
 Explicit pilot metadata cannot fall through to Legacy completion, finding
 resolution, or approval.
 
+The part after the token check is one exported function, `acceptReviewFixResult`
+(`src/runner-callback.ts`). The HTTP callback calls it after authenticating the prepared
+credential and matching the marker's attempt; a served review fix's workflow can call it for the
+result of its signed runner call. It gives the same 200/409/410/503 answers and keeps every marker
+check in its caller.
+
+A served review fix answers through the runner call instead of this callback, and its answer carries
+`exitCode` beside the body. The field is needed because a result that waited for an external review
+has `outcome: "failure"` and exit code 0, which the body alone cannot show. When the attempt pushed
+no commit, `reportRunnerResult` gives the unmarked body — its model calls and failure fields — to
+the call's result sink and posts nothing; without a sink it still sends no callback and keeps the
+`no-result` log line. A result that went through the signed call cannot be mistaken for a Legacy
+result, which is why the marker is not needed there.
+
 `POST /runner/activity` uses the prepared, reusable `progress` credential.
 The handler validates and stores a bounded activity batch under the token's
 attempt identity before ACK. A missing store, forged attempt, or storage failure
@@ -158,6 +177,13 @@ keep their existing reporter selection. Tool activity still uses `/runner/activi
 A run kind that a Restate workflow owns sends its "I started" signal as a step report: the kg-refresh runner uses `TokenStepReporter` (`src/pipeline/reporter.ts`), which posts `{ step }` to `/runner/progress` with the progress token, and the route forwards the validated, redacted step to the workflow's shared handler (`progress(dispatchId, step)`). A body with no `step` (an old runner image) is still a bare heartbeat. The result keeps `postRunnerResult` and `/runner/result` with the result token. The runner never calls the Restate ingress, which binds to loopback (ADR 023). A failed post logs and does not change the outcome of the run. `TokenStepReporter` removes credential keys from `inputs` and `outputs` with `redactStepCredentials` before the body is serialized; the same helper recursively limits each output string to 64,000 UTF-16 code units, preserving its tail with a truncation marker (inputs are not limited).
 
 A Restate review-fix attempt does not post steps to `/runner/progress` (an attempt writes no `dispatch_log` row, so that route answers `404 job_not_found`). It reports each step through `/runner/activity` instead: `ActivityStepReporter` (`src/pipeline/reporter.ts`) records a `pipeline_step` event (`action` is the step id, `cycle` 1, `detail` carries `type`, `status`, `started_at`, `ended_at`, `parent_step_id`) on the `pipeline-steps` producer and flushes it at once. `RunnerActivitySink.shutdown()` finalizes that producer. The steps are readable through `get_review_fix_activity`. An older runner image still posts to `/runner/progress` and gets the 404.
+
+A served review fix sends those same steps to `ReviewFixAttempt.step` and each finished model call to
+`ReviewFixAttempt.recordInvocation`, because the implementation row in `RUNNER_PIPELINES`
+resolves that workflow, through its own call-scoped resolver, when the call's run config carries
+`reviewFix`; the routing code takes the destination from the selected row. When the run has both a supplied
+`opts.reporter` and this activity stream, each step goes to both: neither displaces the other, so the
+attempt's `evidenceComplete` stays true.
 
 ## The Restate planning callback
 
@@ -247,7 +273,7 @@ The optional top-level `timedOutInvocations` result field is an array of invocat
 
 The orchestrator sanitizes both lists, then runs each record through the same snapshot normalization as the single attribution and inserts one `model_invocation_attribution` row per `invocation_id` (a repeated `invocation_id` stores nothing twice, with the one exception described below). Cache tokens and `attempts` land in `usage_json`. An invocation with no usage is stored with availability `unavailable` and a null cost, never dropped and never 0; a record naming another snapshot is dropped by count. List records are inserted before the legacy `attribution`, so the "latest row per dispatch" read (`Job.attribution`, the report card, reports) still resolves to the same row as before. The SHAs and a completeness flag go to `dispatch_job_report`, one row per dispatch: `pushed_shas_json` (null = not reported, `[]` = nothing pushed; the first report wins, read with `getPushedCommits`) and `invocations_complete`. The flag is set to 1 only when the result carried an `invocations` list, none of it was dropped (malformed, or past the `INVOCATION_RECORDS_MAX` = 200 cap) on the orchestrator, the runner reported no drops of its own (the result body's `invocationsDropped` is absent or 0; the runner sets it when `sanitizeInvocationRecords` removed records before sending), and every record was stored (none mismatched the snapshot or lacked an invocation id); a retried callback never clears it. `list_job_accounting` reports `usage: "reported"` only when it is 1 (`partial` for invocation rows without it, `unknown` for none). An insert or change on this table, like a new `model_invocation_attribution` row, moves the job's `changed_at`, so the job is served again. A runner process resets its collected invocations and SHAs at the start of `runAutonomous` and `runPlanning`. Malformed entries log a count-only warning and never fail the callback. The managed review-fix path stores the lists the same way.
 
-Serve mode also reports each call while the run is still live. The stage executor's collector (`recordInvocation` in `src/pipeline/job-accounting.ts`) calls the one listener that `Runner_<runId>` installs. The listener pushes an `invocation` event onto the runner flight, and the `run` handler reads it through the same journaled `ev-i` steps as the final result. For each such event the handler makes a one-way `ctx.genericSend` to the shared `recordInvocation` handler of `PlanningRun` when `RUNNER_PHASE=planning` (a planning run sends no `step` event), and of `ImplementationRun` for every other phase. That handler journals one `record-invocation` step and calls the kit intake with `listWhole: false`, so it stores exactly one record for the call. The final result still follows `report` and stores the collected list as usual.
+Serve mode also reports each call while the run is still live. The stage executor's collector (`recordInvocation` in `src/pipeline/job-accounting.ts`) calls the one listener that `Runner_<runId>` installs. The listener pushes an `invocation` event onto the runner flight, and the `run` handler reads it through the same journaled `ev-i` steps as the final result. For each such event the handler makes a one-way `ctx.genericSend` to the shared `recordInvocation` handler of `PlanningRun` when `RUNNER_PHASE=planning` (a planning run sends no `step` event), of `ReviewFixAttempt` when the call's run config carries `reviewFix`, and of `ImplementationRun` otherwise. `RUNNER_PIPELINES` (`src/runner-service.ts`) is the one table of pipelines a served runner can run and of the workflow that gets each one's events; a later pipeline adds one row. That handler journals one `record-invocation` step and calls the kit intake with `listWhole: false`, so it stores exactly one record for the call. The final result still follows `report` and stores the collected list as usual.
 
 A repeated `invocation_id` stores nothing twice, with one exception. The final report sets `timed_out` for each id in `timedOutInvocations`, and for the legacy `attribution` row when the run’s failure code is `INVOCATION_TIMEOUT`. It can upgrade a previously stored row for the same dispatch. It changes no other column, so the stored usage stays. Only the final result sets `invocations_complete`; a per-call `recordInvocation` never does.
 

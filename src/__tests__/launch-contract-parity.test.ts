@@ -308,10 +308,52 @@ type LaunchPath = (world: World, options: RunOptions) => Promise<void>;
 
 const PRIOR = { count: 0, lastDispatchedAt: null };
 
+const implementationGha: LaunchPath = async (w) => {
+  const prepared = await w.implementationLaunch.prepareImplementationLaunch({
+    config: CONFIG, issue: ISSUE, mapping: MAPPING, dispatchId: "parity-implementation-gha", baseBranch: BASE_BRANCH,
+    managedDecision: { kind: "legacy" }, managedRuntime: {} as never,
+    resolveRunnerImage: (_config, mapping, ghToken) => w.repoImage.resolveRunnerImageForDispatch({
+      owner: mapping.owner, repo: mapping.repo, token: ghToken,
+      defaultImage: CONFIG.sessionImage, runnerImageExplicit: CONFIG.runnerImageExplicit,
+    }),
+    isGroupingParentDispatch: () => false,
+  });
+  await w.implementationLaunch.launchImplementationRun({
+    config: CONFIG, provider: provider(), issue: ISSUE, mapping: MAPPING, launch: prepared,
+    implSentBaseBranch: true, managedDecision: { kind: "legacy" }, managedRuntime: {} as never,
+    fireBreakerTrip: async () => {},
+  });
+};
+
+const implementationSession = (backend: "fly-machines" | "local-docker"): LaunchPath => async (w) => {
+  await w.index.dispatchSession(
+  CONFIG, provider(), ISSUE, MAPPING, PRIOR, "default", {
+    phase: "implementation",
+    tokenTtlSeconds: w.runnerTokens.implementationTtlSeconds(MAPPING.maxJobMinutes),
+    doMarkDispatched: false,
+    backendKind: backend,
+    managedAuth: { runtime: {} as never, workflowFile: MAPPING.workflowFile },
+    isDefinitiveLaunchFailure: () => false,
+    backend: async (input) => {
+      const launch = backend === "fly-machines"
+        ? w.implementationLaunch.launchImplementationFlySession({
+            config: CONFIG, issue: ISSUE, mapping: MAPPING, baseBranch: BASE_BRANCH, input,
+            isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+          })
+        : w.implementationLaunch.launchImplementationLocalSession({
+            config: CONFIG, issue: ISSUE, mapping: MAPPING, baseBranch: BASE_BRANCH, input,
+            isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+          });
+      return { ...(await launch), ghToken: "" };
+    },
+  },
+  );
+};
+
 const implementation: Record<Backend, LaunchPath> = {
-  "github-actions": (w) => w.index.dispatchGitHubActions(CONFIG, provider(), ISSUE, MAPPING, PRIOR, "default", BASE_BRANCH, null),
-  "fly-machines": (w) => w.index.dispatchFlyMachine(CONFIG, provider(), ISSUE, MAPPING, PRIOR, "default", BASE_BRANCH, null),
-  "local-docker": (w) => w.index.dispatchLocalDocker(CONFIG, provider(), ISSUE, MAPPING, PRIOR, "default", BASE_BRANCH, null),
+  "github-actions": implementationGha,
+  "fly-machines": implementationSession("fly-machines"),
+  "local-docker": implementationSession("local-docker"),
 };
 
 const planning = (execPath: Backend): LaunchPath => async (w) => {

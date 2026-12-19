@@ -2210,9 +2210,9 @@ describe("handleMcpRequest", () => {
       expect(setRunnerModeMock).toHaveBeenCalledWith({ mode: "local" });
     });
 
-    it("set_runner_mode: as admin, an unknown mode reaches setRunnerMode and returns the action's own 400", async () => {
+    it.each(["bogus", "shadow"])("set_runner_mode: as admin, the mode %s reaches setRunnerMode and returns the action's own 400", async (mode) => {
       mockRole("admin");
-      const setRunnerModeMock = vi.fn(() => ({ status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } }));
+      const setRunnerModeMock = vi.fn(() => ({ status: 400, body: { error: "mode must be one of: default, gha, fly, local" } }));
       vi.spyOn(console, "log").mockImplementation(() => {});
 
       const result = await callMcp(
@@ -2221,7 +2221,7 @@ describe("handleMcpRequest", () => {
         null,
         BASE_URL,
         "POST",
-        JSON.stringify({ jsonrpc: "2.0", id: 63, method: "tools/call", params: { name: "set_runner_mode", arguments: { mode: "bogus" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 63, method: "tools/call", params: { name: "set_runner_mode", arguments: { mode } } }),
         undefined,
         undefined,
         undefined,
@@ -2230,8 +2230,8 @@ describe("handleMcpRequest", () => {
       );
 
       const parsed = JSON.parse(result.body);
-      expect(JSON.parse(parsed.result.content[0].text)).toEqual({ status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } });
-      expect(setRunnerModeMock).toHaveBeenCalledWith({ mode: "bogus" });
+      expect(JSON.parse(parsed.result.content[0].text)).toEqual({ status: 400, body: { error: "mode must be one of: default, gha, fly, local" } });
+      expect(setRunnerModeMock).toHaveBeenCalledWith({ mode });
     });
 
     it("set_runner_mode: as user, returns isError forbidden and never calls setRunnerMode", async () => {

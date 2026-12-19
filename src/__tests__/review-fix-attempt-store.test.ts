@@ -82,7 +82,6 @@ describe("execution backend admission", () => {
     ["gha", "fly-machines", "github-actions"],
     ["fly", "github-actions", "fly-machines"],
     ["local", "github-actions", "local-docker"],
-    ["shadow", "fly-machines", "github-actions"],
   ] as const)("resolves %s with mapping %s to %s", async (mode, executionMode, backend) => {
     const previousMode = process.env.RUNNER_MODE;
     onTestFinished(() => {

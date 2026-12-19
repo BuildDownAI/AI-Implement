@@ -80,7 +80,7 @@ it.each([
   expect((await call(caller)).isError ?? false).toBe(!allowed);
 });
 it.each([
-  ["default", ["A", "Z"]], ["fly", ["A", "G", "Z"]], ["shadow", ["A", "G", "Z"]], ["gha", []], ["local", []],
+  ["default", ["A", "Z"]], ["fly", ["A", "G", "Z"]], ["gha", []], ["local", []],
 ])("reports current project usage in %s mode", async (mode, usedBy) => {
   const { upsertMapping } = await import("../config.js");
   const { makeMapping } = await import("./helpers/builders.js");

@@ -5711,6 +5711,27 @@ describe("handleRunnerResult — reviewFix pilot marker (AII-777)", () => {
     });
     expect(pilotRes.status).toBe(200);
   });
+
+  it("gives the intake's answers from the exported seam, which has no token check of its own", async () => {
+    const body = { phase: "implementation" as const, outcome: "success" as const, comments: [] };
+    const conflict: ResultIntakeOutcome = { status: "conflict", attemptId: validReviewFix.attemptId, reason: "already stored" };
+    const conflictAnswer = await runnerCallback.acceptReviewFixResult({
+      body, result: validReviewFix, dispatchId: "dispatch-1", onReviewFixResult: () => conflict,
+    });
+    expect(conflictAnswer.status).toBe(409);
+    expect(conflictAnswer.body).toMatchObject({ outcome: "conflict", retryable: false });
+
+    const staleAnswer = await runnerCallback.acceptReviewFixResult({
+      body, result: validReviewFix, dispatchId: "dispatch-1",
+      onReviewFixResult: () => ({ status: "stale", attemptId: validReviewFix.attemptId, reason: "gone" }),
+    });
+    expect(staleAnswer.status).toBe(410);
+    expect(staleAnswer.body).toMatchObject({ outcome: "stale", retryable: false });
+
+    // No persistence seam: the result cannot be acknowledged.
+    expect(await runnerCallback.acceptReviewFixResult({ body, result: validReviewFix, dispatchId: "dispatch-1" }))
+      .toEqual({ status: 503, body: { error: "reviewfix_result_intake_unavailable" } });
+  });
 });
 
 describe("handleRunnerResult — cycle summary durable evidence (AII-801)", () => {

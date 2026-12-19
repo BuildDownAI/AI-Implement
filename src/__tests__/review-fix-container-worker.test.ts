@@ -152,6 +152,68 @@ for (const backend of backends) describe(backend, () => {
     const outputs = JSON.stringify([prepared, launch, reconciled]);
     for (const sentinel of ["sentinel-nonce", "sentinel-result", "sentinel-progress", "sentinel-publication", "sentinel-github", "sentinel-bootstrap"]) expect(outputs).not.toContain(sentinel);
   });
+  it("gives the launch the serve variables for a marked plan when the worker has a serve identity", async () => {
+    const s = await setup(backend);
+    s.deps.serve = { identityKey: "identity-key" };
+    expect(await new s.worker.ContainerReviewFixWorker(s.deps).launch({ ...s.plan, serve: true })).toEqual({ status: "accepted", execution: s.execution });
+    const env = backend === "fly-machines"
+      ? vi.mocked(s.fly.createMachine).mock.calls[0][2].config.env!
+      : s.docker.buildLocalRunnerEnv(vi.mocked(s.docker.startLocalRunnerContainer).mock.calls[0][0]);
+    expect(env).toMatchObject({
+      AI_IMPLEMENT_RUNNER_SERVE: "1",
+      AI_IMPLEMENT_RUNNER_ID: s.plan.attemptId,
+      RESTATE_IDENTITY_KEY: "identity-key",
+    });
+  });
+
+  it("sets no serve variable when the worker has no serve identity", async () => {
+    const s = await setup(backend);
+    expect(await s.instance.launch(s.plan)).toEqual({ status: "accepted", execution: s.execution });
+    const env = backend === "fly-machines"
+      ? vi.mocked(s.fly.createMachine).mock.calls[0][2].config.env!
+      : s.docker.buildLocalRunnerEnv(vi.mocked(s.docker.startLocalRunnerContainer).mock.calls[0][0]);
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_SERVE");
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_ID");
+    expect(env).not.toHaveProperty("RESTATE_IDENTITY_KEY");
+  });
+
+  it("sets no serve variable for an unmarked plan even when the worker has a serve identity", async () => {
+    const s = await setup(backend);
+    s.deps.serve = { identityKey: "identity-key" };
+    // An unmarked plan is what a pre-change journal replays: the composition can serve, but
+    // this plan was prepared without the mark, so its runner must keep the polling path.
+    expect(s.plan.serve).toBeUndefined();
+    expect(await new s.worker.ContainerReviewFixWorker(s.deps).launch(s.plan)).toEqual({ status: "accepted", execution: s.execution });
+    const env = backend === "fly-machines"
+      ? vi.mocked(s.fly.createMachine).mock.calls[0][2].config.env!
+      : s.docker.buildLocalRunnerEnv(vi.mocked(s.docker.startLocalRunnerContainer).mock.calls[0][0]);
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_SERVE");
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_ID");
+    expect(env).not.toHaveProperty("RESTATE_IDENTITY_KEY");
+  });
+
+  it("prepare keeps a pre-change attempt unmarked, so its plan never launches served", async () => {
+    const s = await setup(backend);
+    s.deps.serve = { identityKey: "identity-key" };
+    // `serve` is journal-only: a prepared attempt loaded from a journal recorded before the
+    // mark has no field. `prepare` must not invent one, and the launch must not serve it.
+    const prepared = await s.instance.prepare({ ...s.plan, findings: [], owner: s.plan.attemptId });
+    expect(prepared.serve).toBeUndefined();
+    expect(await new s.worker.ContainerReviewFixWorker(s.deps).launch(prepared)).toEqual({ status: "accepted", execution: s.execution });
+    const env = backend === "fly-machines"
+      ? vi.mocked(s.fly.createMachine).mock.calls[0][2].config.env!
+      : s.docker.buildLocalRunnerEnv(vi.mocked(s.docker.startLocalRunnerContainer).mock.calls[0][0]);
+    expect(env).not.toHaveProperty("AI_IMPLEMENT_RUNNER_SERVE");
+  });
+
+  it("fails closed when a plan is marked served but the worker has no serve identity", async () => {
+    const s = await setup(backend);
+    expect(await s.instance.launch({ ...s.plan, serve: true })).toEqual({ status: "unknown" });
+    expect(s.fly.createMachine).not.toHaveBeenCalled();
+    expect(s.docker.startLocalRunnerContainer).not.toHaveBeenCalled();
+    expect(s.log.getJobByDispatchId(s.plan.attemptId)).toBeNull();
+  });
+
   for (const failure of ["lost acknowledgement", "attachment failure"] as const) it(`recovers after ${failure} and worker restart`, async () => {
     const s = await setup(backend, undefined, 2);
     const assertIntent = () => {

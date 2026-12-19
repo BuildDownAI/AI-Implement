@@ -110,11 +110,29 @@ export interface ServedRunnerAdapter {
   /** What an intake failure that exhausts its attempts does: keep the reservation for recovery, or close and release. */
   intakePolicy: "retain" | "release";
   /**
+   * True when a Restate cancel ends the run with an outcome instead of failing the invocation. The
+   * contract's scenario 7 expects a failed run by default; a run kind whose cancel is a handled
+   * value (ReviewFixAttempt) sets this so the scenario awaits its completion instead.
+   */
+  cancelResolves?: boolean;
+  /**
    * How often an intake that fails on every attempt is tried before the run kind gives up: a count
    * (three by default, the attempt cap of the `retain` kinds) or `"until-duration"` for a kind whose
    * retry is bounded by time (PlanningRun, 15 minutes in production), which is tried at least twice.
    */
   intakeAttempts?: number | "until-duration";
+  /**
+   * True when the run kind has one stop that is also its cleanup: the suite counts a `stop`
+   * call as the cleanup, expects no separate `cleanup:<runId>`, and expects exactly one stop
+   * after a runner that exited before it registered. `KgRefresh` ends every served exit through
+   * `endServedRunner`, whose stop is the kept machine's stop.
+   */
+  stopIsCleanup?: boolean;
+  /**
+   * False when a cancelled run sends no outcome notice, as `KgRefresh` does: its cancel cleanup
+   * skips the notification, because the run was cancelled by the operator who asked for it.
+   */
+  cancelOutcomeNotice?: boolean;
   /** A runner result body the run kind's intake accepts. */
   resultBody(ctx: ServedRunnerContext): unknown;
   /** Starts the workflow for one scenario, with the registration readers and faults this scenario needs. */
@@ -292,7 +310,10 @@ function createCredentialHandoff(token: string): ServedRunnerCredentialHandoff {
 }
 
 const count = (calls: string[], token: string): number => calls.filter((call) => call === token).length;
-const hasCleanup = (calls: string[], runId: string): boolean => calls.includes(`cleanup:${runId}`);
+/** The cleanup is `cleanup:<runId>`, or for a run kind with one combined stop, that stop. */
+const cleanupAt = (adapter: ServedRunnerAdapter, calls: string[], runId: string): number =>
+  adapter.stopIsCleanup ? calls.indexOf("stop") : calls.indexOf(`cleanup:${runId}`);
+const hasCleanup = (adapter: ServedRunnerAdapter, calls: string[], runId: string): boolean => cleanupAt(adapter, calls, runId) >= 0;
 const releaseReasons = (calls: string[]): string[] => calls.filter((call) => call.startsWith("release:"));
 
 interface ScenarioArgs {
@@ -384,8 +405,8 @@ export function registerServedRunnerContract(
         expect(await runnerInvocations(ctx.env, key)).toHaveLength(1);
         expect(count(calls, "accept-result")).toBe(1);
         expect(count(calls, "status")).toBe(0);
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
-        expect(calls.indexOf(`cleanup:${handle.runId}`)).toBeLessThan(calls.indexOf("remove-deployment"));
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
+        expect(cleanupAt(adapter, calls, handle.runId)).toBeLessThan(calls.indexOf("remove-deployment"));
       });
     }, 30_000);
 
@@ -419,8 +440,9 @@ export function registerServedRunnerContract(
         expect(await handle.done).toMatchObject({ reason: "finalized" });
         const calls = adapter.calls(key);
         expect(count(calls, "finish")).toBe(1);
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
-        expect(count(calls, "stop")).toBe(0);
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
+        // A combined stop still stops the machine after a runner that exited before it registered.
+        expect(count(calls, "stop")).toBe(adapter.stopIsCleanup ? 1 : 0);
         expect(count(calls, "accept-result")).toBe(0);
       });
     }, 30_000);
@@ -430,7 +452,7 @@ export function registerServedRunnerContract(
         expect(await handle.done).toMatchObject({ reason: "launch_rejected" });
         const calls = adapter.calls(key);
         expect(count(calls, "finish")).toBe(1);
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
         expect(count(calls, "stop")).toBe(1);
         expect(releaseReasons(calls)).toEqual(["release:launch_rejected"]);
       });
@@ -441,7 +463,7 @@ export function registerServedRunnerContract(
         expect(await handle.done).toMatchObject({ reason: "deadline_exceeded" });
         const calls = adapter.calls(key);
         expect(count(calls, "finish")).toBe(1);
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
         expect(count(calls, "stop")).toBe(1);
         expect(releaseReasons(calls)).toEqual(["release:deadline_exceeded"]);
       });
@@ -451,12 +473,13 @@ export function registerServedRunnerContract(
       await withScenario(7, backend, label, async ({ ctx, handle, runner, key }) => {
         await eventually(() => runner.isStarted(), Boolean, { label: "the runner to start" });
         await cancelRun(ctx.env, adapter.service, key);
-        await expect(handle.done).rejects.toThrow();
+        if (adapter.cancelResolves) await handle.done;
+        else await expect(handle.done).rejects.toThrow();
         await eventually(() => releaseReasons(adapter.calls(key)), (reasons) => reasons.includes("release:cancelled"), { label: "the release after the cancel" });
         await eventually(() => runner.aborted(), Boolean, { label: "the runner to observe its cancellation" });
         const calls = adapter.calls(key);
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
-        expect(count(calls, "outcome")).toBe(1);
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
+        expect(count(calls, "outcome")).toBe(adapter.cancelOutcomeNotice === false ? 0 : 1);
         expect(count(calls, "remove-deployment")).toBe(1);
       });
     }, 30_000);
@@ -472,7 +495,7 @@ export function registerServedRunnerContract(
         const calls = adapter.calls(key);
         expect(count(calls, "stop")).toBe(1);
         await eventually(() => runner.aborted(), Boolean, { label: "the runner to observe its cancellation" });
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
         expect(count(calls, "remove-deployment")).toBe(1);
       });
     }, 30_000);
@@ -500,7 +523,7 @@ export function registerServedRunnerContract(
         if (adapter.intakeAttempts === "until-duration") expect(count(calls, "accept-result")).toBeGreaterThanOrEqual(2);
         else expect(count(calls, "accept-result")).toBe(adapter.intakeAttempts ?? 3);
         expect(releaseReasons(calls)).toHaveLength(1);
-        expect(hasCleanup(calls, handle.runId)).toBe(true);
+        expect(hasCleanup(adapter, calls, handle.runId)).toBe(true);
         // The run closes through the adapter's finish effect before the reservation is released.
         expect(count(calls, "finish")).toBe(1);
         const finishAt = calls.indexOf("finish");

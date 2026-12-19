@@ -33,11 +33,13 @@ import { parseKgSourceRepo } from "../deploy.js";
 import { RUN_TITLE_PREFIX, listWorkflowDispatchRuns } from "../github.js";
 import { resolveWorkflowCapabilities } from "../workflow-probe.js";
 import { buildKgRefreshRunConfig } from "../run-config.js";
-import { readBackendRun, stopBackendRun } from "../backend-run.js";
+import { readBackendRun, servedRunnerReaders, stopBackendRun } from "../backend-run.js";
+import { kgRefreshReportFrom } from "../runner-callback.js";
+import { removeDeployment } from "./endpoint.js";
 import { getRunnerMode, getKgExecutionMode, resolveKgBackend, type KgBackendResolution } from "../runner-mode.js";
 import { mintLaunchTokens } from "../runner-tokens.js";
 import type { JobStatus } from "../log.js";
-import { appendLogIfAbsent, findLogIdByDispatchId, markJobAwaitingDecision, reopenHeldJob as reopenHeldJobRow, setJobCompute, setJobMachineId, setJobMachineNonce, updateJobPrUrl, updateJobRunId } from "../log.js";
+import { appendLogIfAbsent, findLogIdByDispatchId, getJobByDispatchId, markJobAwaitingDecision, reopenHeldJob as reopenHeldJobRow, setJobCompute, setJobMachineId, setJobMachineNonce, updateJobPrUrl, updateJobRunId, updateJobStatus } from "../log.js";
 import { clearMachineEnv, createMachine, destroyMachine, getMachine, listMachines, startMachine, updateMachine, waitForMachine, waitForMachineSettled, type CreateMachineOpts, type Machine, type MachineConfig, type SettleOptions } from "../fly-machines.js";
 import type { RestateService } from "./endpoint.js";
 import {
@@ -245,6 +247,12 @@ export function recordKgDispatchRow(record: KgDispatchRecord): void {
 }
 
 export interface KgRefreshProductionInput {
+  /**
+   * The Restate request-identity public key (`restateSidecar.identityKey`). A Fly or local Docker
+   * refresh launched with it serves its runner as a Restate service (AII-2531/2532); absent keeps
+   * every launch on the callback path.
+   */
+  restateIdentityKey?: string;
   source?: Exclude<KgRefreshSource, { mode: "unavailable" }>;
   kgSourceRepo: string;
   config: Pick<AppConfig,
@@ -321,8 +329,7 @@ export function findKgMapping(kgSourceRepo: string) {
 
 /** The backend a kg-refresh run uses, resolved one time by the workflow's `reserve` step (the journaled result is the record).
  *  Rule: runner mode (`local`, `gha`, `fly`) wins, else the KG page's Backend setting (default: Fly when configured, else
- *  GitHub Actions). `shadow` stays on the setting's one backend: two concurrent ingests race to push the same snapshot commit.
- *  Fly without configuration falls back to GitHub Actions (retrying cannot configure Fly). */
+ *  GitHub Actions). Fly without configuration falls back to GitHub Actions (retrying cannot configure Fly). */
 export function resolveKgExecutionMode(fly: Pick<AppConfig, "flySessionsToken" | "flySessionsApp">, baseMode = false): KgBackendResolution {
   const flyConfigured = !!(fly.flySessionsToken && fly.flySessionsApp);
   const resolved = resolveKgBackend(getRunnerMode().mode, getKgExecutionMode(flyConfigured), flyConfigured);
@@ -461,6 +468,22 @@ export function createProductionKgRefreshServices(
     cancelWorkflowRun: input.cancelWorkflowRun,
     readMachineRun: (executionMode, jobId) => readBackendRun(config, executionMode, jobId),
     stopMachineRun: (executionMode, jobId, keep) => stopBackendRun(config, executionMode, jobId, { keep }),
+    // A served refresh (AII-2532). The readers are bound to this orchestrator's Fly config; the
+    // serve input carries the sidecar identity key. Absent, a marked dispatch never occurs.
+    ...(input.restateIdentityKey ? { serve: { identityKey: input.restateIdentityKey } } : {}),
+    runnerRegistration: (executionMode, jobId) => servedRunnerReaders(
+      executionMode === "fly-machines" ? "fly-machines" : "local-docker",
+      jobId,
+      () => config,
+    ),
+    removeRunnerDeployment: (deploymentId) => removeDeployment(deploymentId),
+    kgRefreshReportFrom,
+    markStarted: (dispatchId) => {
+      // The row stays `dispatched` until the runner registers; the `runner-started` step corrects
+      // it, so a held refresh can move to `awaiting_decision` (AII-2532).
+      const job = getJobByDispatchId(dispatchId);
+      if (job?.status === "dispatched") updateJobStatus(job.id, "running");
+    },
     persistLastRefresh: input.persistLastRefresh,
     onOutcome: (kind, outcome, meta) => {
       // Returned so the workflow's `outcome` step awaits (and retries) the notification.

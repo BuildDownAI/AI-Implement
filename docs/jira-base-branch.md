@@ -65,9 +65,8 @@ the branch on the ticket, so a plan/implement mismatch is visible.
 
 The comment gates on the **field value**, never on the fully-resolved base. This
 matters: the resolved base also covers the feature-branch-grouping fallback, and a
-grouping run must not produce a comment claiming the user chose that branch. In
-`both` (shadow) mode the Fly dispatch passes no `branchInfo`, so the comment is
-posted exactly once.
+grouping run must not produce a comment claiming the user chose that branch. The
+comment is posted exactly once per dispatch.
 
 ## Scope
 

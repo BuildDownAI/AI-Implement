@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createKgRefreshSenders, type KgRefreshSendInput, type KgRefreshSenderDeps } from "../restate/kg-refresh-senders.js";
 import { syncRowToMachineNonce, type KeptMachineFly } from "../restate/kg-refresh-production.js";
-import { buildLocalRunnerEnv, type LocalRunnerInput } from "../local-docker.js";
+import { buildLocalRunnerEnv, type LocalRunnerInput, type LocalRunnerServeInput } from "../local-docker.js";
 import type { CreateMachineOpts, Machine } from "../fly-machines.js";
 import { buildKgRefreshRunConfig, decodeRunConfig, type RunConfigV1 } from "../run-config.js";
 import { makeAppConfig, makeScopedInstallationToken } from "./helpers/builders.js";
@@ -404,6 +404,101 @@ describe("Fly runner image stamp", () => {
     await createKgRefreshSenders(deps)["fly-machines"](makeInput());
 
     expect(created[0]!.config.image).toBe("ghcr.io/acme/runner:pin");
+  });
+});
+
+describe("serve launches (AII-2531)", () => {
+  const SERVE: LocalRunnerServeInput = { identityKey: "public-key-v1" };
+  const SERVE_ENV = { AI_IMPLEMENT_RUNNER_SERVE: "1", AI_IMPLEMENT_RUNNER_ID: "d-1", RESTATE_IDENTITY_KEY: "public-key-v1" };
+
+  it("a paired-image Fly launch sets the three serve variables and answers serve: true", async () => {
+    const { deps, created } = makeDeps({ resolveRunnerImage: vi.fn(async () => undefined) });
+    const result = await createKgRefreshSenders(deps)["fly-machines"](makeInput({ serve: SERVE }));
+    expect(created[0]!.config.env).toMatchObject(SERVE_ENV);
+    expect(result).toMatchObject({ serve: true });
+  });
+
+  it("a Fly launch without serve omits the variables and the result field", async () => {
+    const { deps, created } = makeDeps({ resolveRunnerImage: vi.fn(async () => undefined) });
+    const result = await createKgRefreshSenders(deps)["fly-machines"](makeInput());
+    for (const name of Object.keys(SERVE_ENV)) expect(created[0]!.config.env).not.toHaveProperty(name);
+    expect(result).not.toHaveProperty("serve");
+  });
+
+  it("a Fly launch on another repository image keeps the callback path even when asked to serve", async () => {
+    const { deps, created } = makeDeps({ resolveRunnerImage: vi.fn(async () => "ghcr.io/acme/older-runner:v1") });
+    const result = await createKgRefreshSenders(deps)["fly-machines"](makeInput({ serve: SERVE }));
+    expect(created[0]!.config.image).toBe("ghcr.io/acme/older-runner:v1");
+    for (const name of Object.keys(SERVE_ENV)) expect(created[0]!.config.env).not.toHaveProperty(name);
+    expect(result).not.toHaveProperty("serve");
+  });
+
+  it("a local Docker launch with serve sets the three variables and answers serve: true", async () => {
+    const { deps } = makeDeps();
+    const result = await createKgRefreshSenders(deps)["local-docker"](makeInput({ serve: SERVE }));
+    const arg = (deps.startLocalRunnerContainer as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Record<string, unknown>;
+    const env = buildLocalRunnerEnv(arg as unknown as LocalRunnerInput & { serve?: LocalRunnerServeInput });
+    expect(env).toMatchObject(SERVE_ENV);
+    expect(result).toMatchObject({ serve: true });
+  });
+
+  it("a local Docker launch without serve omits the variables and the result field", async () => {
+    const { deps } = makeDeps();
+    const result = await createKgRefreshSenders(deps)["local-docker"](makeInput());
+    const arg = (deps.startLocalRunnerContainer as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Record<string, unknown>;
+    const env = buildLocalRunnerEnv(arg as unknown as LocalRunnerInput & { serve?: LocalRunnerServeInput });
+    for (const name of Object.keys(SERVE_ENV)) expect(env).not.toHaveProperty(name);
+    expect(result).not.toHaveProperty("serve");
+  });
+
+  it("the GitHub Actions sender ignores serve and keeps its exact result", async () => {
+    const { deps } = makeDeps();
+    const result = await createKgRefreshSenders(deps)["github-actions"](makeInput({ machineNonce: null, serve: SERVE }));
+    expect(result).toEqual({ outcome: "accepted", runId: 42, runUrl: "https://gh/run/42", jobId: "42", executionMode: "github-actions" });
+  });
+});
+
+describe("Fly durable_until at launch (AII-2531)", () => {
+  const NOW = 1_800_000_000_000;
+  const DURABLE_UNTIL = String(Math.floor((NOW + 28 * 60 * 60 * 1000) / 1000));
+
+  afterEach(() => vi.useRealTimers());
+
+  it.each([undefined, { identityKey: "public-key-v1" }] as const)(
+    "stamps create and stopped-machine update with now + 28h (serve: %s)", async (serve) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      // The paired image, so a `serve` input actually engages the serve path.
+      const paired = { resolveRunnerImage: vi.fn(async () => undefined) };
+      const { deps, created } = makeDeps(paired);
+      await createKgRefreshSenders(deps)["fly-machines"](makeInput({ serve }));
+      expect(created[0]!.config.metadata?.durable_until).toBe(DURABLE_UNTIL);
+
+      const { deps: keptDeps, fly } = makeDeps(paired);
+      await createKgRefreshSenders(keptDeps)["fly-machines"](makeInput({ machineId: "m-kept", serve }));
+      const updateConfig = vi.mocked(fly.updateMachine).mock.calls[0]![1] as { metadata?: Record<string, string> };
+      expect(updateConfig.metadata?.durable_until).toBe(DURABLE_UNTIL);
+    });
+
+  it("adoption and an already-started machine are neither updated nor restarted", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const { deps, fly, created } = makeDeps();
+    (fly.listMachines as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+      { id: "m-orphan", state: "started", config: { metadata: { dispatch_id: "d-1", purpose: "durable-runner" }, env: { MACHINE_NONCE: "orphan-nonce" } } },
+    ]);
+    await createKgRefreshSenders(deps)["fly-machines"](makeInput({ serve: { identityKey: "public-key-v1" } }));
+    expect(created).toHaveLength(0);
+    expect(fly.updateMachine).not.toHaveBeenCalled();
+    expect(fly.startMachine).not.toHaveBeenCalled();
+
+    const { deps: keptDeps, fly: keptFly } = makeDeps();
+    (keptFly.getMachine as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      id: "m-kept", state: "started", config: { metadata: { dispatch_id: "d-1" }, env: { MACHINE_NONCE: "attempt-1-nonce" } },
+    });
+    await createKgRefreshSenders(keptDeps)["fly-machines"](makeInput({ machineId: "m-kept" }));
+    expect(keptFly.updateMachine).not.toHaveBeenCalled();
+    expect(keptFly.startMachine).not.toHaveBeenCalled();
   });
 });
 

@@ -112,7 +112,7 @@ describe("project adoption", () => {
     if (dryRun) expect(write).not.toHaveBeenCalled();
     else expect(write).toHaveBeenCalledWith("A", candidate, "fingerprint");
   });
-  it.each(["fly", "local", "gha", "shadow"] as const)("preserves observable mapping models on %s", async mode => {
+  it.each(["fly", "local", "gha"] as const)("preserves observable mapping models on %s", async mode => {
     const { deps, write } = fixture({
       ".ai-implement/config.yml": "models:\n  review: reviewer\n  implement: implementer",
       "WORKFLOW.md": "---\nmodel: workflow\n---",
@@ -138,18 +138,6 @@ describe("project adoption", () => {
       expect(result.stages[stage]).toEqual({ model: mode === "gha" ? "workflow" : "mapping-model", source: mode === "gha" ? "WORKFLOW.md" : "mapping.extraEnv.CLAUDE_MODEL" });
       expect(write.mock.calls[0][1].stages[stage].model).toBe(result.stages[stage].model);
     }
-  });
-  it.each([false, true])("refuses shadow model conflicts without readiness or writes (dryRun=%s)", async dryRun => {
-    const { deps, write } = fixture({ ".ai-implement/config.yml": "models:\n  review: reviewer" });
-    const mapping = deps.getMappings().A;
-    deps.getMappings = () => ({ A: { ...mapping, extraEnv: { CLAUDE_MODEL: "mapping-model" } } });
-    deps.runnerMode = () => "shadow";
-    const [result] = await run(deps, dryRun);
-    expect(result.outcome).toContain("model_conflict: implementation");
-    expect(result.outcome).toContain("github-actions=");
-    expect(result.outcome).toContain("fly-machines=mapping-model (mapping.extraEnv.CLAUDE_MODEL)");
-    expect(write).not.toHaveBeenCalled();
-    expect(deps.inspectReadiness).not.toHaveBeenCalled();
   });
   it("omits repository overrides that already match configured defaults", async () => {
     const { deps, write } = fixture({ "PLANNING.md": `---\nmodel: ${DEFAULT_MODEL}\n---` });
@@ -195,7 +183,7 @@ describe("project adoption", () => {
         mapping => { mapping.workflowFile = "other.yml"; },
         mapping => { mapping.planningEnabled = true; },
         mapping => { mapping.planningWorkflowFile = "other.yml"; },
-        (_mapping, deps) => { deps.runnerMode = () => "shadow"; },
+        (_mapping, deps) => { deps.runnerMode = () => "fly"; },
         (_mapping, _deps, mappings) => { delete mappings.A; },
         (_mapping, deps) => { deps.fingerprint = () => "changed"; },
       ];
@@ -282,7 +270,6 @@ describe("project adoption", () => {
   it.each([
     ["default", "github-actions", "github-actions"],
     ["default", "fly-machines", "fly-machines"],
-    ["shadow", "fly-machines", "github-actions"],
     ["local", "github-actions", "local-docker"],
   ] as const)("checks planning readiness on %s / %s", async (mode, executionMode, planningBackend) => {
     const { deps, write } = fixture();
@@ -292,14 +279,6 @@ describe("project adoption", () => {
       request.workflowFile === "plan.yml" ? { status: "not-ready", code: "runner_incompatible" } : { status: "ready", profiles: [] });
     expect((await run(deps))[0].outcome).toBe("runner_incompatible");
     expect(deps.inspectReadiness).toHaveBeenLastCalledWith(expect.objectContaining({ backend: planningBackend, workflowFile: "plan.yml" }), expect.anything());
-    expect(write).not.toHaveBeenCalled();
-  });
-  it("checks both shadow backends", async () => {
-    const { deps, write } = fixture();
-    deps.runnerMode = () => "shadow";
-    deps.inspectReadiness = vi.fn<AdoptionDeps["inspectReadiness"]>(async request => request.backend === "fly-machines" ? { status: "not-ready", code: "runner_incompatible" } : { status: "ready", profiles: [] });
-    expect((await run(deps))[0].outcome).toBe("runner_incompatible");
-    expect(deps.inspectReadiness).toHaveBeenCalledTimes(2);
     expect(write).not.toHaveBeenCalled();
   });
   it("dry-run makes zero database writes; adoption changes only project config and is idempotent", async () => {

@@ -581,7 +581,6 @@ describe("ImplementationRun gap-fill ingress", () => {
       ["gha", "fly-machines", "github-actions"],
       ["fly", "github-actions", "fly-machines"],
       ["local", "github-actions", "local-docker"],
-      ["shadow", "fly-machines", "github-actions"],
     ] as const)(`stored lifecycle ${lifecycle}, mode %s, mapping %s submits %s`, async (runnerMode, executionMode, backend) => {
       config.upsertMapping("AII", makeMapping({ owner: "acme", repo: "billing", reviewFixLifecycle: lifecycle,
         executionMode, maxJobMinutes: 123, prDispatchBudget: 7 }));
