@@ -6060,8 +6060,8 @@ describe("per-page grants", () => {
 
     // A grant is matched on the path alone, so a query string must not defeat it.
     it("matches the path with its query string stripped", async () => {
-      accessGrants.savePageGrants(["reports"], "ada@eudoxus.ai");
-      const res = await request("/api/report?days=30", "GET", "secret", undefined, userSession());
+      accessGrants.savePageGrants(["jobs"], "ada@eudoxus.ai");
+      const res = await request("/api/log?since=1", "GET", "secret", undefined, userSession());
       expect(res.statusCode).toBe(200);
     });
 

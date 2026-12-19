@@ -571,7 +571,8 @@ describe("getIssueReportCard", () => {
       // create the synthetic record that would change approvedPct.
       const report = rc.getFleetReport({ days: 365 });
       const r = report.byRepo.find((x) => x.repo === "org/repo");
-      expect(r!.costUsd).toBeNull();
+      expect(r!.costUsd).toBeCloseTo(0.02);
+      expect(r!.estimatedCostUsd).toBeNull();
       expect(r!.avgPasses).toBeNull();
       // The call itself is still a model call; its job gains no approval record.
       expect(report.byModel[0]).toMatchObject({ costUsd: 0.02, approvedJobs: 0, approvedPct: null });
@@ -739,7 +740,9 @@ describe("getIssueReportCard", () => {
 
       const report = rc.getFleetReport({ days: 365 });
       const r = report.byRepo.find((x) => x.repo === "org/rcost2");
-      expect(r!.costUsd).toBeCloseTo(0.30);
+      // The repo cost comes from call rows, so a step-only job adds none.
+      expect(r!.costUsd).toBeNull();
+      expect(report.planning.unplanned.avgCostUsd).toBeCloseTo(0.30);
 
       // Equivalent sub-step rows for the same job shape must compute the same total —
       // the fallback and the primary feedback-loop path must never disagree.
@@ -750,7 +753,10 @@ describe("getIssueReportCard", () => {
       insertSubStep(fallbackJobId, "review.1", "review", { approved: true, telemetry: { costUsd: 0.20 } });
       const fallbackReport = rc.getFleetReport({ days: 365 });
       const fallbackR = fallbackReport.byRepo.find((x) => x.repo === "org/rcost2fb");
-      expect(fallbackR!.costUsd).toBeCloseTo(r!.costUsd!);
+      expect(fallbackR!.costUsd).toBeNull();
+      // The step cost still feeds the planning cohort's average, which is the guard for
+      // the two paths agreeing now that byRepo carries only call cost.
+      expect(fallbackReport.planning.unplanned.avgCostUsd).toBeCloseTo(report.planning.unplanned.avgCostUsd!);
     });
   });
 
@@ -1056,6 +1062,37 @@ describe("getFleetReport", () => {
     expect(r!.failed).toBe(1);
   });
 
+  it("builds the repo cost from the same calls as the model cost, planning included", () => {
+    // One repo with a planning job, an implementation job and a job that has call
+    // rows but no step_log rows, so jobPassStats is null for it.
+    insertDispatch({ issueId: "plan-issue", issueIdentifier: "AII-PLAN", repo: "acme/mixed", phase: "planning", dispatchId: "plan-job" });
+    insertDispatch({ issueId: "impl-issue", issueIdentifier: "AII-IMPL", repo: "acme/mixed", phase: "implementation", dispatchId: "impl-job" });
+    insertDispatch({ issueId: "call-issue", issueIdentifier: "AII-CALL", repo: "acme/mixed", phase: "implementation", dispatchId: "call-job" });
+    const insert = dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, ?, 'test', 1, 'codex', 'openai', ?, 'test', 'succeeded', 1, ?)`);
+    insert.run("plan-call", "plan-job", "planning", "reported-model", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 0.5, costStatus: "reported" }));
+    insert.run("impl-call", "impl-job", "implementation", "reported-model", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 0.25, costStatus: "reported" }));
+    insert.run("call-reported", "call-job", "implementation", "reported-model", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 0.1, costStatus: "reported" }));
+    insert.run("call-estimated", "call-job", "implementation", "priced-model", JSON.stringify({ tokensIn: 100, tokensOut: 10, costStatus: "unavailable" }));
+    const prices = [{ model: "priced-model", inputUsd: "0.01", outputUsd: "0.02", cacheReadUsd: "0", cacheWriteUsd: "0" }];
+
+    const report = rc.getFleetReport({ days: 365 }, prices);
+    const repoCost = report.byRepo.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
+    const repoEstimate = report.byRepo.reduce((sum, r) => sum + (r.estimatedCostUsd ?? 0), 0);
+    const modelCost = report.byModel.reduce((sum, m) => sum + (m.costUsd ?? 0), 0);
+    const modelEstimate = report.byModel.reduce((sum, m) => sum + (m.estimatedCostUsd ?? 0), 0);
+    expect(repoCost).toBeCloseTo(modelCost);
+    expect(repoEstimate).toBeCloseTo(modelEstimate);
+    expect(repoCost).toBeGreaterThan(0);
+    expect(repoEstimate).toBeGreaterThan(0);
+
+    // The call-only job's cost reaches the repo despite having no step_log rows.
+    const repo = report.byRepo.find((r) => r.repo === "acme/mixed")!;
+    expect(repo.costUsd).toBeCloseTo(0.85);
+    expect(repo.estimatedCostUsd).toBeCloseTo(1.2);
+  });
+
   it("sums review sub-step cost alongside implement cost in the per-repo total (sub-step fallback path)", () => {
     const jobId = insertDispatch({
       issueId: "issue-cost", issueIdentifier: "AII-COST", repo: "org/rcost", status: "completed",
@@ -1065,7 +1102,9 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rcost");
-    expect(r!.costUsd).toBeCloseTo(0.30);
+    // A job with step rows but no call rows adds no repo cost.
+    expect(r!.costUsd).toBeNull();
+    expect(r!.estimatedCostUsd).toBeNull();
   });
 
   it("includes post-push-review custom sub-step cost in the fleet total, unaffected pass count (BAC-27201)", () => {
@@ -1078,7 +1117,7 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rppr");
-    expect(r!.costUsd).toBeCloseTo(0.55);
+    expect(r!.costUsd).toBeNull();
     expect(r!.avgPasses).toBeCloseTo(1);
   });
 
@@ -1096,7 +1135,7 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rgenfl");
-    expect(r!.costUsd).toBeCloseTo(0.17);
+    expect(r!.costUsd).toBeCloseTo(0.02);
     expect(r!.avgPasses).toBeCloseTo(1);
     expect(report.byModel.find((m) => m.model === "test-model")).toMatchObject({
       costUsd: 0.02, approvedJobs: 1, approvedPct: 1, avgPasses: 1,
@@ -1115,7 +1154,7 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rgensub");
-    expect(r!.costUsd).toBeCloseTo(0.32);
+    expect(r!.costUsd).toBeCloseTo(0.02);
     expect(r!.avgPasses).toBeCloseTo(1);
     expect(report.byModel.find((m) => m.model === "test-model")).toMatchObject({
       costUsd: 0.02, approvedJobs: 1, approvedPct: 1, avgPasses: 1,
@@ -1133,7 +1172,7 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rgenextra");
-    expect(r!.costUsd).toBeCloseTo(0.42);
+    expect(r!.costUsd).toBeCloseTo(0.02);
     // The synthetic extra-only record keeps its post-push approval and never invents passes.
     expect(r!.avgPasses).toBeNull();
     expect(report.eventualPct).toBeCloseTo(1);
@@ -1149,7 +1188,7 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rpprreviewers");
-    expect(r!.costUsd).toBeCloseTo(0.30);
+    expect(r!.costUsd).toBeNull();
     expect(report.eventualPct).toBeCloseTo(1.0);
   });
 
@@ -1164,7 +1203,7 @@ describe("getFleetReport", () => {
 
     const report = rc.getFleetReport({ days: 365 });
     const r = report.byRepo.find((x) => x.repo === "org/rppronly");
-    expect(r!.costUsd).toBeCloseTo(0.40);
+    expect(r!.costUsd).toBeNull();
     // The synthetic fallback's placeholder `passes: 0` must not count toward avgPasses —
     // with no other job in this repo, the denominator stays at zero (null), not 0 (BAC-27201 round 2).
     expect(r!.avgPasses).toBeNull();
@@ -1815,7 +1854,11 @@ describe("fleet model grouping", () => {
     for (const dispatch of ["orphan", "other", "test", "old"]) call(dispatch, "excluded", {});
     const prices = [{ model: "C", inputUsd: "0.1", outputUsd: "0.2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
     const report = rc.getFleetReport({}, prices);
-    expect({ ...report, byModel: [] }).toEqual(before);
+    // The repo cost now follows the calls, so it changes with the inserted rows too.
+    expect({ ...report, byModel: [], byRepo: [] }).toEqual({ ...before, byRepo: [] });
+    const acme = report.byRepo.find((r) => r.repo === "acme/repo")!;
+    expect(acme.costUsd).toBeCloseTo(4);
+    expect(acme.estimatedCostUsd).toBeCloseTo(1.4);
     const [modelA, modelB, modelC, missing] = report.byModel;
     expect(modelA).toEqual({ stage: "implementation", agent: "codex", provider: "openai", model: "A", calls: 2, failedCalls: 1, timedOutCalls: 0, tokensIn: 10, tokensOut: 2, costUsd: 1, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 2, tierUnknownCalls: 0, jobs: 1, oneShotPct: 1, approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 500, stoppedJobs: 0 });
     expect(modelB).toEqual({ ...modelA, model: "B", calls: 2, failedCalls: 0, timedOutCalls: 1, tokensIn: 30, tokensOut: 6, costUsd: 3, jobs: 2, oneShotPct: 0.5, approvedJobs: 1, approvedPct: 0.5, avgPasses: 2, stoppedJobs: 1 });
@@ -1971,7 +2014,7 @@ describe("fleet A/B comparison", () => {
     expect(group.listPriceCostUsd).toBeNull();
   });
 
-  it("parses each call's stored usage once in the fleet model, size and kind loops", () => {
+  it("parses each call's stored usage once in the fleet model, size, kind and repo loops", () => {
     insertDispatch({ repo: "acme/repo", dispatchId: "parse-fleet" });
     storeSnapshot("parse-fleet", "test-model", false, { row: "first", issueId: "parse-fleet-issue" });
     insertAttribution("parse-fleet-call", "parse-fleet", "openai", {
@@ -1980,8 +2023,8 @@ describe("fleet A/B comparison", () => {
     const parse = vi.spyOn(accounting, "toInvocationWithUsage");
     try {
       rc.getFleetReport({});
-      // One parse for byModel, one for bySize and one for byKind.
-      expect(parse).toHaveBeenCalledTimes(3);
+      // One parse for byModel, one for bySize, one for byKind and one for byRepo.
+      expect(parse).toHaveBeenCalledTimes(4);
     } finally {
       parse.mockRestore();
     }

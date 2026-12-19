@@ -81,6 +81,7 @@ export interface RepoAggregate {
   merged: number;
   avgPasses: number | null;
   costUsd: number | null;
+  estimatedCostUsd: number | null;
 }
 
 export interface PlanningCohort {
@@ -1157,7 +1158,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       failed: number;
       totalPasses: number;
       passCount: number;
-      costUsd: number | null;
+      totals: CallTotals;
     }
   >();
 
@@ -1172,7 +1173,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         failed: 0,
         totalPasses: 0,
         passCount: 0,
-        costUsd: null,
+        totals: { tokensIn: null, tokensOut: null, costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0 },
       });
     }
     const agg = repoMap.get(d.repo)!;
@@ -1194,8 +1195,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         agg.totalPasses += stats.passes;
         agg.passCount++;
       }
-      if (stats.costUsd != null) agg.costUsd = (agg.costUsd ?? 0) + stats.costUsd;
     }
+  }
+
+  // The repo cost uses the same call rows as byModel, so both tables agree. Every
+  // phase counts, planning included; the window above guarantees each call has one repo.
+  const repoByDispatchId = new Map<string, string>();
+  for (const d of dispatches) {
+    if (d.dispatch_id !== null) repoByDispatchId.set(d.dispatch_id, d.repo);
+  }
+  for (const row of calls) {
+    const repo = repoByDispatchId.get(row.dispatch_id);
+    if (repo === undefined) continue;
+    const agg = repoMap.get(repo);
+    if (!agg) continue;
+    addCallTotals(agg.totals, toInvocationWithUsage(row), prices);
   }
 
   // Merged count per repo
@@ -1233,7 +1247,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       failed: agg.failed,
       merged: mergedByRepo.get(repo) ?? 0,
       avgPasses: agg.passCount > 0 ? agg.totalPasses / agg.passCount : null,
-      costUsd: agg.costUsd,
+      costUsd: agg.totals.costUsd,
+      estimatedCostUsd: agg.totals.estimatedCostUsd,
     });
   }
 

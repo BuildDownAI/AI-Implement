@@ -340,7 +340,9 @@ arguments. The fleet window includes dispatches at or after the cutoff and
 excludes `test-org/%` repos. The response has:
 
 * `byRepo`: per-repo `repo`, `jobs`, `issues`, `completed`, `failed`, `merged`,
-  `avgPasses`, and `costUsd` (USD).
+  `avgPasses`, `costUsd` and `estimatedCostUsd` (USD). Both cost fields come from the
+  same calls as `byModel`, planning included: `costUsd` is the reported cost and
+  `estimatedCostUsd` the estimate of the calls that report none.
 * `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
   same calls as `byModel` (the model text is cut the same way). It is read from the
   `providerUse` rows stored in each call's `usage_json`. An entry has `model`, `provider`
@@ -448,9 +450,9 @@ The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`), the `byKind` breakdown and the `bySize` breakdown are exposed
 only through the `get_fleet_report` and `get_issue_report_card` MCP tools for the
 control plane (with `byKind` and `bySize` in fleet A/B groups). The Reports page at
-`/admin#reports` does not render the list-price estimate: the Control Plane
-orchestrator page owns that display. The Reports page's cost columns use reported
-`costUsd` (and the planning cohort's `avgCostUsd`).
+`/admin#reports` does not render the list-price fields: the Control Plane
+orchestrator page owns that display. The Reports page's cost columns show the reported
+`costUsd` plus `estimatedCostUsd` (and the planning cohort's `avgCostUsd` does not change).
 
 `listPriceCostUsd`, `listPriceMissingCalls` and `tierUnknownCalls` cover every call of
 the entry, including calls that already have a reported cost; `estimatedCostUsd` covers
@@ -509,6 +511,9 @@ key, including `docs/contracts/get_fleet_report/default-days.json` and
 Control-Plane issue
 [CON-280](https://linear.app/eudoxus/issue/CON-280/copy-the-get-fleet-report-contract-files-with-the-byprovider-key)
 copies the same recordings once more, with the `byProvider` key.
+Control-Plane issue
+[CON-304](https://linear.app/eudoxus/issue/CON-304/copy-the-get-fleet-report-contract-files-with-the-byrepo)
+copies the regenerated recordings that carry the `byRepo` cost fields.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.
