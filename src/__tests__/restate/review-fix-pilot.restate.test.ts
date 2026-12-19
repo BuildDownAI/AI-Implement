@@ -608,7 +608,6 @@ function makeServedAttemptWorkflow(opts: {
       readContainerState: () => "started",
       register: async (uri, name) => registerRunnerDeployment(uri, name, { adminBaseUrl: opts.adminUrl() }),
     }),
-    recordRunnerDeployment: async () => undefined,
     removeRunnerDeployment: async (deploymentId) => removeDeployment(deploymentId, { adminBaseUrl: opts.adminUrl() }),
     markStarted: async () => undefined,
     acceptReviewFixResult: async ({ body, result, dispatchId }) => acceptReviewFixResult({
@@ -2168,6 +2167,15 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       expect(released).toMatchObject({ released_at: expect.any(Number), release_reason: "finalized" });
       const deployments = await fetch(`${servedEnv.adminAPIBaseUrl()}/deployments`).then((response) => response.json());
       expect(JSON.stringify(deployments)).not.toContain(`Runner_${attemptId}`);
+      // The released reservation lets ReviewFixPR admit the next fix: a content-distinct
+      // feedback batch on the same PR produces a second attempt.
+      fixture.pending = { taskText: "Fix 1 finding version (successor)", findings: [{ findingKey: "f2", version: 1 }] };
+      await triggerFeedback(servedEnv, fixture.scope, 2);
+      const attemptCount = () => (getDb().prepare(
+        "SELECT COUNT(*) AS n FROM review_fix_attempts WHERE repository = ? AND pr_number = ?",
+      ).get(fixture.scope.repository, fixture.scope.prNumber) as { n: number }).n;
+      await eventually(attemptCount, (n) => n === 2, { timeoutMs: 10_000, label: "ReviewFixPR admits the next fix" });
+      expect(activeAdmissionCount(fixture.scope.repository.split("/")[0])).toBe(1);
     } finally {
       await close?.();
       vi.unstubAllEnvs();
@@ -2312,7 +2320,9 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
         { ...reviewFix, outputCommit: "b".repeat(40) })).toMatchObject({ status: "conflict" });
       expect(await sqliteStore.hasCurrentAuthority(attemptId)).toBe(false);
       const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
-      expect(done).toMatchObject({ status: "finalized", terminal: { status: "failed" }, approval: "not_applicable" });
+      // A conflicting result resolves the same cancel signal as the `cancel` handler, so the
+      // served attempt ends as cancelled, exactly as a Restate cancel does.
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "cancelled" }, approval: "not_applicable" });
       expect(fixture.commentPosts).toBe(0);
       expect(getDb().prepare("SELECT released_at, release_reason FROM dispatch_admissions WHERE dispatch_id = ?").get(attemptId))
         .toMatchObject({ released_at: expect.any(Number), release_reason: "cancelled" });
@@ -2473,7 +2483,7 @@ describe("Restate review-fix pilot: production-composition fault matrix", () => 
       });
       await callWorkflow(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId, "cancel", { attemptId });
       const done = await attachWorkflow<ReviewFixAttemptCompletion>(servedEnv.baseUrl(), "ReviewFixAttempt", attemptId);
-      expect(done).toMatchObject({ status: "finalized", approval: "not_applicable" });
+      expect(done).toMatchObject({ status: "finalized", terminal: { status: "cancelled" }, approval: "not_applicable" });
       expect(fixture.cancelCalls).toBeGreaterThan(0);
       expect(resources.has(String(fixture.runId))).toBe(false);
       const released = getDb().prepare("SELECT released_at FROM dispatch_admissions WHERE dispatch_id = ?")

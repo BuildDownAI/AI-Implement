@@ -60,7 +60,7 @@ Every owned-run result uses the authenticated dispatch id as its forwarding idem
 | Restate feature | KG | RF | Tools | Notes |
 |---|---|---|---|---|
 | Workflow `run` handler | yes | yes | — | |
-| Shared workflow handlers | yes: `report`, `progress`, `cancel`, `status` | yes: `result`, `cancel` | — | |
+| Shared workflow handlers | yes: `report`, `progress`, `cancel`, `status` | yes: `result`, `cancel`, `step`, `recordInvocation` | — | `step` and `recordInvocation` are the served runner's live progress and model-call events (AII-2498) |
 | Durable promises (`ctx.promise` get/peek/resolve) | yes (`report`, `cancel`, `progress`) | yes | — | RF uses peek-then-resolve (§ 6 P1) |
 | `ctx.run` named steps | yes | yes (28 sites in `ReviewFixAttempt`, 5 in `ReviewFixPR`; § 2.1) | yes (one per write) | RF kinds are tabulated in § 2.1 |
 | `ctx.run` retry options | `maxRetryAttempts: 3` on the gate, `dispatch`, `outcome`, `merge` and `delete-branch` steps | none | `maxRetryAttempts: 1` | No `initialRetryInterval`, `maxRetryDuration` anywhere |
@@ -133,6 +133,8 @@ Existing step names are preserved; `alert-unknown-launch-at-end` is appended as 
 | `store-result` | projection | `accepted_result_json` from the validated result; `result_conflict_at` = `ctx.date.now()` on a conflict |
 | `revoke-conflicting-result` | projection | `authority_revoked_at` = `ctx.date.now()` |
 | `revoke-cancelled-attempt` | projection | `authority_revoked_at` = `ctx.date.now()` |
+
+The served branch (Fly Machines and local Docker, AII-2498) adds its own steps. `runner-started` projects the job row `dispatched` → `running`; `cancel-served-worker-N` and `inspect-served-terminal-N` are the stop's external rounds, one pair per round until `inspectTerminal` confirms the end; `close-served-job-row`, `record-served-usage`, `record-served-outcome`, `revoke-served-unusable` and `release-served-run` are projections; `accept-served-runner-result` is the AII-2497 intake (external), and `read-pr-head` is a bounded read. `remove-runner-deployment` removes the runner's deployment after the machine or container is gone. A served run that gave a result closes its row before the stop; a cancel records the terminal `cancelled`.
 
 **`ReviewFixPR`**
 

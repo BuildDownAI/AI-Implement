@@ -56,8 +56,10 @@ export interface ReviewFixProductionConfig {
   localRunnerImage?: string;
   localRunnerOrchestratorUrl?: string | null;
   /** The Restate request-identity public key (`restateSidecar.identityKey`). A container attempt
-   *  whose composition has it runs its runner as a Restate service (AII-2498); without it the
-   *  composition supplies no serve adapters and the attempt keeps the polling path. */
+   *  runs its runner as a Restate service (AII-2498); this key is what the runner needs to answer
+   *  the call. The workflow marks every container attempt served from its backend alone, so a
+   *  composition without this key supplies no serve adapters and a marked attempt fails terminally
+   *  rather than falling back to polling. */
   restateIdentityKey?: string | null;
 }
 
@@ -530,8 +532,9 @@ export function createProductionReviewFixServices(
     },
   });
   // The serve adapters exist only when the composition can actually call a runner through
-  // Restate. A container attempt without them stays on the present polling path; with them its
-  // `load-prepared-attempt` step marks it served (AII-2498).
+  // Restate. The workflow marks every container attempt served from its backend alone, so a
+  // marked attempt whose composition lacks these dependencies fails terminally instead of
+  // polling (AII-2498).
   const serveDeps: Partial<ReviewFixAttemptDependencies> = config.restateIdentityKey && acceptServedResult ? {
     runnerRegistration: (prepared, runRef) => servedRunnerReaders(
       (prepared.executionBackend ?? "github-actions") as "fly-machines" | "local-docker",
@@ -550,6 +553,12 @@ export function createProductionReviewFixServices(
       if (!row) return;
       updateJobStatus(row.id, terminal.status === "succeeded" ? "completed" : "failed",
         terminal.status === "succeeded" ? "success" : "failure", undefined, { skipAdmissionRelease: true });
+    },
+    // The container launch writes the row `dispatched`; a served run moves it to `running` once
+    // the runner registered, as the implementation workflow does, so the row is not stuck.
+    markStarted: (prepared) => {
+      const row = getJobByDispatchId(prepared.attemptId);
+      if (row?.status === "dispatched") updateJobStatus(row.id, "running");
     },
     readPrHeadSha: (scope) => github.getPrHeadSha(scope),
   } : {};
