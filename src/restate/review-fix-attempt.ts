@@ -405,6 +405,26 @@ export function createReviewFixAttempt(deps: ReviewFixAttemptDependencies) {
           started = undefined;
         }
 
+        // A `cancel` signal or a Restate cancel that arrived during registration wins over how the
+        // registration ended: the attempt ends as cancelled, with whatever the registration returned.
+        let cancelledDuringStart = (await ctx.promise<boolean>("cancel").peek()) !== undefined;
+        try {
+          await restate.RestatePromise.race([cancelArm(), ctx.sleep(1)]);
+        } catch (err) {
+          if (restate.internal.isSuspendedError(err)) throw err;
+          if (!(err instanceof restate.TerminalError && err.code === 409)) throw err;
+          cancelledDuringStart = true;
+        }
+        if (cancelledDuringStart) {
+          if (started?.ok) {
+            deploymentId = started.deploymentId;
+            call = started.call;
+          } else {
+            stopBackend = !(started?.ok === false && started.reason === "exited");
+          }
+          return await finishUnusable({ status: "cancelled" }, "cancelled");
+        }
+
         if (!started || !started.ok) {
           // A runner that exited before it registered is only confirmed; the stop is skipped.
           stopBackend = !(started?.ok === false && started.reason === "exited");
