@@ -9,29 +9,42 @@ const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ADDONS = join(SRC, "addons");
 
 /**
- * Every literal module specifier in `source`, read from its syntax tree: imports and re-exports of every kind, type-only ones included, `import()` calls and types, and `require` calls.
- * The tree rather than `ts.preProcessFile`, which reports no `export * as ns from` in TypeScript 5.9.
+ * Every literal module specifier in `source`, read from its syntax tree: imports and re-exports of every kind, type-only ones included, `import()` calls and types, `require` calls, module augmentations, and triple-slash path references.
+ * The tree rather than `ts.preProcessFile`, which reports no `export * as ns from` and no parenthesized `import()` path in TypeScript 5.9.
  */
 function moduleSpecifiers(source: string): string[] {
-  const specifiers: string[] = [];
+  const file = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true);
+  const specifiers = file.referencedFiles.map((reference) => reference.fileName);
   const visit = (node: ts.Node): void => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       specifiers.push(node.moduleSpecifier.text);
+    } else if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      specifiers.push(node.name.text);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
       specifiers.push(node.moduleReference.expression.text);
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
       specifiers.push(node.argument.literal.text);
-    } else if (ts.isCallExpression(node) && isImportOrRequire(node.expression) && node.arguments.length > 0 && ts.isStringLiteralLike(node.arguments[0])) {
-      specifiers.push(node.arguments[0].text);
+    } else if (ts.isCallExpression(node) && isImportOrRequire(node.expression) && node.arguments.length > 0) {
+      const argument = unwrapped(node.arguments[0]);
+      if (ts.isStringLiteralLike(argument)) specifiers.push(argument.text);
     }
     ts.forEachChild(node, visit);
   };
-  visit(ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true));
+  visit(file);
   return specifiers;
 }
 
 function isImportOrRequire(callee: ts.Expression): boolean {
   return callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require");
+}
+
+/** An expression without the parentheses, `as`, `satisfies` and type assertions around it, which leave a literal path a literal. */
+function unwrapped(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isSatisfiesExpression(current) || ts.isTypeAssertionExpression(current)) {
+    current = current.expression;
+  }
+  return current;
 }
 
 /** The path a specifier names, or null for a package, which cannot name a file under src: package.json declares no `exports`, `imports` or paths. */
@@ -82,7 +95,12 @@ describe("the add-on import rule", () => {
       ["a type-only namespace re-export", 'export type * as release from "../addons/release/id.js";'],
       ["an import() call with a written path", 'const addon = await import("../addons/release/addon.js");'],
       ["an import() call with a template literal", "const addon = await import(`../addons/release/addon.js`);"],
+      ["an import() call whose path is cast", 'const addon = await import("../addons/release/addon.js" as const);'],
+      ["an import() call whose path is checked with satisfies", 'const addon = await import("../addons/release/addon.js" satisfies string);'],
+      ["an import() call whose path is in parentheses", 'const addon = await import(("../addons/release/addon.js"));'],
       ["a require call", 'const addon = require("../addons/release/addon.js");'],
+      ["a module augmentation", 'export {};\ndeclare module "../addons/release/record.js" {\n  interface ReleaseRecord { extra: boolean }\n}'],
+      ["a triple-slash path reference", '/// <reference path="../addons/release/types.d.ts" />\nexport {};'],
       ["an import() type", 'type Gate = typeof import("../addons/release/restate/gate.js");'],
       ["an absolute path", `import "${join(ADDONS, "release", "addon.js").replaceAll("\\", "/")}";`],
       ["a file URL", `import "${pathToFileURL(join(ADDONS, "release", "addon.js")).href}";`],
