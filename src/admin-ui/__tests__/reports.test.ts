@@ -71,6 +71,7 @@ describe("reports page", () => {
       "Stage",
       "Call",
       "Tokens in",
+      "Tokens out",
       "Estimate",
       "Pass",
       "One-shot",
@@ -92,6 +93,7 @@ describe("reports page", () => {
       "Planning writes the plan. Implementation writes the code. Review checks the code.",
       "One start of the AI agent for one task. One call can contain many model requests.",
       "The tokens sent to the model, cache tokens included.",
+      "The tokens that the model wrote.",
       "A cost calculated from the price list, for calls that reported no cost. A cost cell shows the total, then the estimate part of it.",
       "One cycle of implement and review inside a job.",
       "The share of jobs that the review approved at the first pass. A job with no known first result is not counted.",
@@ -108,6 +110,22 @@ describe("reports page", () => {
     ]);
     const body = dom.window.document.querySelector(".page-body")!;
     expect(body.lastElementChild!.id).toBe("reports-glossary");
+  });
+
+  it("puts each card subtitle below its title in one wrapper", () => {
+    const dom = new JSDOM(`<!DOCTYPE html><body>${reportsHtml}</body>`);
+    const headers = Array.from(dom.window.document.querySelectorAll(".card-header")).filter(h =>
+      h.querySelector(".card-subtitle"),
+    );
+    expect(headers).toHaveLength(7);
+    for (const header of headers) {
+      expect(header.children).toHaveLength(1);
+      const wrapper = header.firstElementChild!;
+      expect(wrapper.tagName).toBe("DIV");
+      expect(wrapper.hasAttribute("class")).toBe(false);
+      expect(wrapper.querySelector(":scope > .card-title")).not.toBeNull();
+      expect(wrapper.querySelector(":scope > .card-subtitle")).not.toBeNull();
+    }
   });
 
   it("has a days selector with 7, 30, and 90 options", () => {
