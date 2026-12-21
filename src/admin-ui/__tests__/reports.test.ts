@@ -348,7 +348,7 @@ describe("reports page render", () => {
 
 
 it("renders adjacent escaped A/B groups and clears the section on refresh", async () => {
-  const group = { provider: "<provider>", model: "<model>", issues: 4, movedIssues: 1,
+  const group = { provider: "<provider>", model: "<model>", selections: [], issues: 4, movedIssues: 1,
     byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null, stageJobs: 7, stageAvgDurationMs: 42, jobs: 3, oneShotPct: 1, approvedJobs: 3, approvedPct: 1, avgPasses: 1,
     avgDurationMs: 100, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: null,
     listPriceCostUsd: 2, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: 10, tokensOut: 2 };
@@ -404,7 +404,7 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
 });
 
 it("names the stage in planning values and shows absent ones as em dashes", async () => {
-  const group = { provider: null, model: null, issues: 0, movedIssues: 0,
+  const group = { provider: null, model: null, selections: [], issues: 0, movedIssues: 0,
     byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null, stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
     avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
     listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
@@ -436,4 +436,66 @@ it("names the stage in planning values and shows absent ones as em dashes", asyn
   expect(columnRows[1]!.querySelectorAll("th")).toHaveLength(16);
   // The implementation heading spans its 16 columns.
   expect(columnRows[1]!.previousElementSibling!.querySelector("th")!.getAttribute("colspan")).toBe("16");
+});
+
+it("names each model of a changed group with its job count and notices it once", async () => {
+  const empty = { provider: null, model: null, selections: [] as Array<{ provider: string; model: string; jobs: number }>,
+    issues: 0, movedIssues: 0, byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null,
+    stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
+    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
+    listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
+  const changed = { ...empty, selections: [
+    { provider: "openai", model: "<model-a>", jobs: 2 },
+    { provider: "anthropic", model: "model-b", jobs: 1 },
+  ], issues: 3, stageJobs: 3, jobs: 3 };
+  const single = { ...empty, selections: [{ provider: "openai", model: "only-model", jobs: 3 }],
+    issues: 3, stageJobs: 3, jobs: 3 };
+  const repeated = { ...empty, selections: [
+    { provider: "openai", model: "a", jobs: 2 },
+    { provider: "anthropic", model: "b", jobs: 1 },
+    { provider: "openai", model: "c", jobs: 1 },
+  ], issues: 4, stageJobs: 4, jobs: 4 };
+  const labelled = { ...empty, provider: "kept-provider", model: "kept-model", selections: [
+    { provider: "openai", model: "x", jobs: 1 },
+    { provider: "anthropic", model: "y", jobs: 1 },
+  ], issues: 2, stageJobs: 2, jobs: 2 };
+  const { selections: _omitted, ...legacy } = single;
+  const legacyGroup = legacy as unknown as FleetReport["abTest"][number]["first"];
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "changed", stage: "planning", first: changed, second: single },
+    { projectKey: "repeated", stage: "implementation", first: repeated, second: labelled },
+    { projectKey: "legacy", stage: "implementation", first: legacyGroup, second: legacyGroup },
+    { projectKey: "only-one", stage: "implementation", first: single, second: empty },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
+  expect(rows).toHaveLength(8);
+  const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
+  // Planning rows put the stage columns first: provider and model are cells 4 and 5.
+  expect(cells(rows[0]!).slice(4, 6)).toEqual(["openai, anthropic", "<model-a> (2 jobs), model-b (1 jobs)"]);
+  expect(rows[0]!.querySelector("model-a")).toBeNull();
+  expect(cells(rows[1]!).slice(4, 6)).toEqual(["openai", "only-model (3 jobs)"]);
+  // Implementation rows: provider and model are cells 2 and 3.
+  expect(cells(rows[2]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 jobs), c (1 jobs)"]);
+  // Non-null labels keep their cells even when selections differ.
+  expect(cells(rows[3]!).slice(2, 4)).toEqual(["kept-provider", "kept-model"]);
+  // An older report without selections renders as before.
+  expect(cells(rows[4]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[5]!).slice(2, 4)).toEqual(["—", "—"]);
+  // One selection shows that entry; an empty group keeps its em dashes.
+  expect(cells(rows[6]!).slice(2, 4)).toEqual(["openai", "only-model (3 jobs)"]);
+  expect(cells(rows[7]!).slice(2, 4)).toEqual(["—", "—"]);
+  const headingCells = doc.querySelectorAll('#reports-ab-test-body th[colspan]');
+  expect(headingCells).toHaveLength(4);
+  const notice = "The model of a group changed in this period. The numbers of that group include all of its models.";
+  // One notice per project and stage, after the stage paragraph.
+  expect(Array.from(headingCells[0]!.querySelectorAll("p"), p => p.textContent)).toEqual([
+    "Result columns are the implementation results of the issues of each group.", notice,
+  ]);
+  // Both groups qualify, yet the notice appears once.
+  expect(Array.from(headingCells[1]!.querySelectorAll("p"), p => p.textContent)).toEqual([notice]);
+  expect(headingCells[2]!.querySelector("p")).toBeNull();
+  // One or zero selections add no notice.
+  expect(headingCells[3]!.querySelector("p")).toBeNull();
 });
