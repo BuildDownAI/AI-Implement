@@ -1,5 +1,5 @@
 import { redactSecrets, stripRouterMetadata } from "./codex-stream.js";
-import type { LLMTerminalStatus, RunTelemetry } from "./types.js";
+import type { LLMResult, LLMTerminalStatus, RunTelemetry } from "./types.js";
 
 export interface StreamEvent {
   type?: string;
@@ -65,6 +65,22 @@ export function extractErrorMessage(events: StreamEvent[]): string | undefined {
   }
   if (typeof result.result !== "string" || !result.result.trim()) return undefined;
   return truncate(redactSecrets(stripRouterMetadata(result.result.trim())), ERROR_MESSAGE_MAX);
+}
+
+/**
+ * The provider fault of a failed Claude Code call, read from the final `result` event only
+ * (AII-2548). `api_error_status` is the HTTP status of the failed request; `api_error:
+ * "usage_limit_reached"` means an account limit was reached (a plan, session or weekly limit).
+ * A short server rate limit carries status 429 but no `api_error`, so it never sets
+ * `limitReached`. A result that is not an error, or one with neither field, yields undefined.
+ */
+export function extractProviderError(events: StreamEvent[]): LLMResult["providerError"] | undefined {
+  const result = lastResult(events);
+  if (!result || result.is_error !== true) return undefined;
+  const httpStatus = typeof result.api_error_status === "number" ? result.api_error_status : undefined;
+  const limitReached = result.api_error === "usage_limit_reached" ? true : undefined;
+  if (httpStatus === undefined && limitReached === undefined) return undefined;
+  return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(limitReached ? { limitReached } : {}) };
 }
 
 export function finalStructuredOutput(events: StreamEvent[]): unknown {

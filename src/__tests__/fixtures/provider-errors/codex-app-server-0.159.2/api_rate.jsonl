@@ -1,0 +1,2 @@
+{"method":"error","params":{"error":{"message":"exceeded retry limit, last status: 429 Too Many Requests","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}},"willRetry":false,"threadId":"THREAD","turnId":"TURN"}}
+{"method":"turn/completed","params":{"threadId":"THREAD","turn":{"id":"TURN","status":"failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}}}}}

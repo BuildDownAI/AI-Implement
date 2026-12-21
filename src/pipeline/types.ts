@@ -683,6 +683,13 @@ export interface LLMResult {
   attempts?: number;
   /** Set on any classified failure of the final attempt (retryable or not) — the last attempt's classified record. */
   failure?: FailureRecord;
+  /**
+   * The provider fault read from the tool's own event stream (AII-2548), for a failed call only.
+   * Claude Code reports `api_error_status` and `api_error`; the Codex app-server reports
+   * `codexErrorInfo`; Codex exec carries the status in its `unexpected status <n>` text.
+   * Classification prefers this record over the text table.
+   */
+  providerError?: { httpStatus?: number; limitReached?: true };
   /** Optional diagnostic attribution (AII-946); mirrors `telemetry.attribution` for results without telemetry. */
   attribution?: InvocationAttributionV1;
 }

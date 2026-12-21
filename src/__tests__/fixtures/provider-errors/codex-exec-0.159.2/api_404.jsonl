@@ -1,0 +1,2 @@
+{"type":"error","message":"unexpected status 404 Not Found: The model `gpt-6.1-sol` does not exist or you do not have access to it., url: http://127.0.0.1:PORT/v1/responses"}
+{"type":"turn.failed","error":{"message":"unexpected status 404 Not Found: The model `gpt-6.1-sol` does not exist or you do not have access to it., url: http://127.0.0.1:PORT/v1/responses"}}

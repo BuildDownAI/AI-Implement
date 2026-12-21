@@ -428,7 +428,7 @@ describe("router metadata in the terminal error text", () => {
         expect([withMeta.category, withMeta.code, withMeta.retryable]).toEqual([
           without.category, without.code, without.retryable,
         ]);
-        expect(withMeta.code).toBe("PROCESS_EXIT_NONZERO");
+        expect(withMeta.code).toBe("PROVIDER_CONFIG");
 
         const result = parseCodexStream(j(withEvents[index])).toResult({ exitCode: 1 });
         expect(result.errorMessage).toContain(prefix);
@@ -504,5 +504,29 @@ describe("token expiry detection", () => {
   it("does not flag other errors or a clean run", () => {
     expect(run([{ type: "error", message: "429 Too Many Requests" }]).tokenExpired).toBe(false);
     expect(run([{ type: "turn.started" }]).tokenExpired).toBe(false);
+  });
+});
+
+describe("provider error record (AII-2548)", () => {
+  const result = (...messages: string[]) => {
+    const p = new CodexStreamParser();
+    for (const message of messages) p.push(`${JSON.stringify({ type: "error", message })}\n`);
+    p.end();
+    return p.toResult({ exitCode: 1 });
+  };
+
+  it("reads the status from the fixed unexpected-status form", () => {
+    expect(result("unexpected status 404 Not Found: The model `x` does not exist., url: http://127.0.0.1:1/v1/responses").providerError)
+      .toEqual({ httpStatus: 404 });
+  });
+
+  it("does not read a status from a reconnect notice that only mentions it", () => {
+    expect(result("Reconnecting… (unexpected status 404 Not Found: Unknown error, url: ws://127.0.0.1:1/v1/responses)").providerError)
+      .toBeUndefined();
+  });
+
+  it("keeps the first matching error", () => {
+    expect(result("unexpected status 401 Unauthorized: x", "unexpected status 404 Not Found: y").providerError)
+      .toEqual({ httpStatus: 401 });
   });
 });
