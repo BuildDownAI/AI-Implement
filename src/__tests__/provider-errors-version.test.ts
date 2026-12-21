@@ -1,0 +1,81 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+const dockerfile = readFileSync("Dockerfile.session", "utf8");
+
+function readArg(name: string): string {
+  const match = dockerfile.match(new RegExp(`^ARG ${name}=([^\\n]+)$`, "m"));
+  if (!match) throw new Error(`${name} must be pinned in Dockerfile.session`);
+  return match[1].trim();
+}
+
+const FIXTURES = new URL("./fixtures/provider-errors/", import.meta.url);
+
+// The recorder is a Node ESM script with pure helper exports.
+// @ts-ignore no declaration file for the repo-local .mjs recorder module
+const recorder = await import("../../scripts/record-provider-errors.mjs");
+const { CASES, checkRecordings, versionFrom } = recorder as {
+  CASES: Array<{ name: string; tool: "claude" | "codex" }>;
+  checkRecordings: (
+    claudeVersion: string,
+    codexVersion: string,
+    folders: Array<{ name: string; files: string[] }>,
+  ) => string[];
+  versionFrom: (text: string) => string;
+};
+
+/** Every folder under the fixture root with its recording files. */
+function readFolders(): Array<{ name: string; files: string[] }> {
+  return readdirSync(FIXTURES, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => ({
+      name: entry.name,
+      files: readdirSync(new URL(`${entry.name}/`, FIXTURES))
+        .filter((file) => file.endsWith(".jsonl"))
+        .sort(),
+    }));
+}
+
+describe("recorded provider answers", () => {
+  const claudeVersion = readArg("CLAUDE_CODE_VERSION");
+  const codexVersion = readArg("CODEX_CLI_VERSION");
+
+  it("has a recording for every case of the pinned versions", () => {
+    expect(checkRecordings(claudeVersion, codexVersion, readFolders())).toEqual([]);
+  });
+
+  it("asks for a new recording when the pinned Claude Code version changes", () => {
+    const problems = checkRecordings("2.1.294", codexVersion, readFolders());
+    expect(problems.length).toBeGreaterThan(0);
+    expect(problems.join("\n")).toContain("npm run record:provider-errors");
+  });
+
+  it("asks for a new recording when the pinned Codex version changes", () => {
+    const problems = checkRecordings(claudeVersion, "0.160.0", readFolders());
+    expect(problems.length).toBeGreaterThan(0);
+    expect(problems.join("\n")).toContain("npm run record:provider-errors");
+  });
+
+  it("keeps one file per case in each folder of its tool, and no file without a case", () => {
+    const folders = readFolders();
+    const expected = [
+      { folder: `claude-${claudeVersion}`, tool: "claude" },
+      { folder: `codex-exec-${codexVersion}`, tool: "codex" },
+      { folder: `codex-app-server-${codexVersion}`, tool: "codex" },
+    ];
+    expect(CASES.filter((entry) => entry.tool === "claude")).toHaveLength(11);
+    expect(CASES.filter((entry) => entry.tool === "codex")).toHaveLength(5);
+    for (const { folder, tool } of expected) {
+      const actual = folders.find((entry) => entry.name === folder)?.files ?? [];
+      const names = CASES.filter((entry) => entry.tool === tool)
+        .map((entry) => `${entry.name}.jsonl`)
+        .sort();
+      expect(actual).toEqual(names);
+    }
+  });
+
+  it("reads the version from a tool's --version output", () => {
+    expect(versionFrom("codex-cli 0.159.2")).toBe("0.159.2");
+    expect(versionFrom("2.1.293 (Claude Code)")).toBe("2.1.293");
+  });
+});

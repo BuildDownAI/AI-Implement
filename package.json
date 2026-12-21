@@ -27,7 +27,8 @@
     "test:docker": "bash scripts/test-docker.sh",
     "test:watch": "vitest",
     "test:restate": "vitest run --config vitest.restate.config.ts",
-    "local:feedback": "npm run check:node && npm run build && node scripts/local-feedback.mjs"
+    "local:feedback": "npm run check:node && npm run build && node scripts/local-feedback.mjs",
+    "record:provider-errors": "docker run --rm --network none --entrypoint node -v \"$PWD:/repo\" -w /repo \"${RUNNER_IMAGE:-ghcr.io/builddownai/ai-implement-runner:next}\" scripts/record-provider-errors.mjs"
   },
   "dependencies": {
     "@restatedev/restate-sdk": "^1.17.1",
