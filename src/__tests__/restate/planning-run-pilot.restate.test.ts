@@ -320,7 +320,7 @@ const simRunners = {
           // The study and the plan keep the planner's row; only the check selects this entry, for its one call.
           const otherRow = {
             accountProfileId: "p-check", profileRevision: 1, agent: "codex" as const, provider: "openai" as const,
-            authMode: "openai-api-key" as const, model: "gpt-check",
+            authMode: "openai-api-key" as const, model: "gpt-check", otherRow: true as const,
           };
           const bindings = [
             ...makeGrant(snapshot).bindings,

@@ -113,12 +113,21 @@ duplicate stages rejected. Issue model overrides drop only the matching stage’
 a value on both the request and the stored record, so the same code serves planning and
 implementation. A record written before the stage became a value is read as `implementation`. Row
 `first` uses ordinary resolution. Row `second` starts the stage under test at entry 2, with blank
-models inherited from entry 1 before selection; entry 1 is excluded from selection and fallbacks,
-and a project account override is not mandatory for this row. With a project fallback account, that
-named entry and its fallback model are row 2. Each stage uses its own requested row; stages with no
-row resolve normally. Named fallback accounts remain active for implementation, project stages with
-`abTest: true`, and stages explicitly named in the row map, including row `first`. A planning run on
-row 2 keeps its planning tool list and read-only policy; the row changes only its account and model.
+models inherited from entry 1 before selection; entry 1 is excluded from selection, and a project
+account override is not mandatory for this row. With a project fallback account, that named entry
+and its fallback model are row 2. Each stage uses its own requested row; stages with no row resolve
+normally. Named fallback accounts remain active for implementation, project stages with `abTest:
+true`, and stages explicitly named in the row map, including row `first`. A planning run on row 2
+keeps its planning tool list and read-only policy; the row changes only its account and model.
+
+Every stage uses one fallback order: its own account (the chosen entry), then the other A/B row,
+then the remaining accounts of its list. A row 1 run therefore has entries 2, 3 and later, while a
+row 2 run has entry 1 first, then entry 3 and later. Entry 1 is the account the operator selected as
+the main one, so the subscription→API filter never removes it, as it never removes a named fallback
+account. It is copied with exactly the six `StageAccount` keys (`accountProfileId`,
+`profileRevision`, `agent`, `provider`, `authMode`, `model`); entry 1 in the resolver also carries
+`invocationTimeoutMs`, which the runner's strict copier refuses, so the copy omits it. An entry that
+fails its check is left out, and entry 1 is dropped when it is the chosen account.
 The second row is usable only when the chosen entry for the stage under test is entry 2 (stored
 chosen index 1). If resolution selects any other entry, fails, chooses the same provider and model
 as entry 1 (including an inherited blank model), or its credential is not ready, or the account
@@ -133,14 +142,22 @@ fallbacks. Other stages keep their rows. A stored snapshot is never rechecked or
 that fails the capability check remains a configuration error. Operational database failures still
 fail preparation.
 
-For planning, the frozen `accountFallbacks.planning` list holds at most one entry: the other
-A/B row. A run on row 1 stores the entry `resolveProjectSecondRowAccount` returns; a run on
-row 2 stores the planning selection and profile that resolve for row `first`. The entry is
-absent when it does not resolve or when its account is the account the run itself uses (a row 1
-run can have chosen entry 2), and no planning list exists without a planning A/B record (the
-test is off, or the issue names its planning model) or on GitHub Actions, where no check runs.
-The list uses the row in use, not the record's row, so a record that says `second` with reason
-`no-second-row` is treated as row 1. An ordinary planning call reads the entry when its account reaches a limit or fails to sign in, and moves to it; a call that passes `InvokeParams.otherRow: true` (kind `plan-check`) uses it as a fixed account and never moves; the implementation and review lists are unchanged.
+For planning, the frozen `accountFallbacks.planning` list follows the same one order: the run's
+own account, then the other A/B row, then the remaining accounts. With a planning A/B row, the
+entry of the other row carries `otherRow: true` — entry 2 on row 1, entry 1 on row 2. It is marked
+only while it is in the list, its account differs from the run's, and its model or provider differs
+from the run's; an entry that cannot supply a different model is not marked. The mark is set only
+for planning, because only the plan check reads it, and it is absent when the other row's entry
+does not resolve or when its credential is dropped later. Without a planning A/B record (the test
+is off) the list still holds the remaining eligible accounts in the one order, with no entry
+marked, so the plan check uses the stage's own account. An issue that names its planning model
+keeps no planning list, and GitHub Actions carries none, where no check runs. The list uses the
+row in use, not the record's row, so a record that says
+`second` with reason `no-second-row` is treated as row 1. An ordinary planning call reads the list
+when its account reaches a limit or fails to sign in, and moves to the next entry; a call that
+passes `InvokeParams.otherRow: true` (kind `plan-check`) uses only the marked entry as a fixed
+account, and uses the stage's own account when no entry is marked. The implementation and review
+lists are unchanged apart from the same one order.
 
 The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
 neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always

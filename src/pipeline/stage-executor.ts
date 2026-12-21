@@ -249,10 +249,13 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = requireStage(params.agentStage);
-      // A transient other-row call uses the first frozen fallback entry for this call only.
-      // It never enters `effectiveAccounts`/`effectiveModels`, so a later call keeps the
-      // stage's own selection even when this one fails (AII-2525).
-      const otherRowAccount = params.otherRow ? options.accountFallbacks?.[stage]?.[0] : undefined;
+      // A transient other-row call uses the frozen entry marked `otherRow` for this call
+      // only; without one it uses the stage's own account. It never enters
+      // `effectiveAccounts`/`effectiveModels`, so a later call keeps the stage's own
+      // selection even when this one fails (AII-2525).
+      const otherRowAccount = params.otherRow
+        ? options.accountFallbacks?.[stage]?.find(entry => entry.otherRow === true)
+        : undefined;
       const account = otherRowAccount ?? effectiveAccounts.get(stage);
       const selection = {
         ...snapshot.stages[stage], ...account,

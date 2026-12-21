@@ -319,47 +319,6 @@ function resolutionFailure(err: unknown): ConfigurationErrorCode {
   return err instanceof StageAccountError ? err.code : isOperationalFault(err) ? "resolution_unavailable" : "resolution_failed";
 }
 
-/**
- * The other A/B row's planning account, frozen as the only planning fallback (AII-2525).
- * Row 1 uses the row-2 resolver; row 2 uses the selection and profile that resolve for
- * row 1. A missing entry, or one whose account is the run's own, is omitted; a database
- * fault still propagates (`isOperationalFault`), while any other resolution failure omits it.
- */
-function otherPlanningRowAccount(
-  request: AgentRunRequest,
-  candidate: StageAgentConfigurationV1 | undefined,
-  row: "first" | "second",
-  currentAccountProfileId: string,
-  checkAccount: (entry: StageAccount) => "unsupported_combination" | null,
-): StageAccount | null {
-  let entry: StageAccount | null;
-  try {
-    if (row === "second") {
-      const projection = candidate
-        ? resolveCandidateProjectStageConfig(request.projectKey, candidate, request.remainingJobMs, checkAccount, { planning: "first" })
-        : resolveProjectStageConfig(request.projectKey, request.remainingJobMs, checkAccount, { planning: "first" });
-      if (projection.resolution.mode !== "configured") return null;
-      const first = projection.resolution.stages.planning;
-      const profile = projection.resolution.profiles.planning;
-      // Exactly the six StageAccount keys: `copyAccountFallbacks` rejects any other.
-      entry = {
-        accountProfileId: first.accountProfileId,
-        profileRevision: profile.revision,
-        agent: first.agent,
-        provider: first.provider,
-        authMode: profile.authMode,
-        model: first.model,
-      };
-    } else {
-      entry = resolveProjectSecondRowAccount(request.projectKey, "planning", request.remainingJobMs, checkAccount);
-    }
-  } catch (err) {
-    if (isOperationalFault(err)) throw err;
-    return null;
-  }
-  return entry && entry.accountProfileId !== currentAccountProfileId ? entry : null;
-}
-
 function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, candidate?: StageAgentConfigurationV1): Resolved {
   // An issue model set for the stage under test means no row, even if a caller passes one.
   const abTests: StoredAbTest[] = (request.abTests ?? [])
@@ -409,18 +368,11 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
     delete resolution.fallbackModels[stage];
     delete resolution.accountFallbacks[stage];
   }
-  // Planning's only fallback entry is the other A/B row, which a plan-check call uses
-  // explicitly. Without a planning A/B record (the test is off, or the issue names its
-  // model), or on GitHub Actions where no check runs, the list is absent. The default
-  // accounts that used to sit here have no reader and must not be taken for the other
-  // row (AII-2525). Use the row in use (`rows.planning`), never the record's row.
-  delete resolution.accountFallbacks.planning;
-  if (request.backend !== "github-actions" && rows.planning !== undefined) {
-    const entry = otherPlanningRowAccount(
-      request, candidate, rows.planning, resolution.stages.planning.accountProfileId, checkAccount,
-    );
-    if (entry) resolution.accountFallbacks.planning = [entry];
-  }
+  // On GitHub Actions the planning list is absent: a planning run there stays as it is,
+  // and a fallback account can need a newer workflow file. Everywhere else the list
+  // follows the one order built by `resolveStageAgentConfig` (own account, then the other
+  // A/B row, then the remaining accounts); the plan check reads only the marked entry.
+  if (request.backend === "github-actions") delete resolution.accountFallbacks.planning;
   try {
     const snapshot = validateResolvedAgentSnapshot({
       version: 1,

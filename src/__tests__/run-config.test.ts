@@ -1359,6 +1359,7 @@ describe("accountFallbacks", () => {
   it.each([
     ["valid", accountFallbacks, accountFallbacks],
     ["OpenRouter", { implementation: [{ ...entry, provider: "openrouter", authMode: "openrouter-api-key" }] }, { implementation: [{ ...entry, provider: "openrouter", authMode: "openrouter-api-key" }] }],
+    ["the other-row mark", { planning: [{ ...entry, otherRow: true }] }, { planning: [{ ...entry, otherRow: true }] }],
     ["absent", undefined, undefined],
     ["empty", { implementation: [] }, undefined],
   ])("copies %s", (_name, input, expected) => {
@@ -1368,6 +1369,10 @@ describe("accountFallbacks", () => {
     ["wrong type", []], ["unknown stage", { unknown: [entry] }],
     ["missing field", { implementation: [{ ...entry, model: undefined }] }],
     ["extra key", { implementation: [{ ...entry, credentialRef: "secret" }] }],
+    ["otherRow false", { planning: [{ ...entry, otherRow: false }] }],
+    ["otherRow string", { planning: [{ ...entry, otherRow: "true" }] }],
+    ["otherRow number", { planning: [{ ...entry, otherRow: 1 }] }],
+    ["unknown seventh key", { planning: [{ ...entry, invocationTimeoutMs: 1000 }] }],
   ])("rejects %s with a fixed error", (_name, input) => {
     expect(() => copyAccountFallbacks(input)).toThrowError(/^invalid run_config.accountFallbacks$/);
   });
