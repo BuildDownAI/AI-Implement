@@ -1784,7 +1784,7 @@ describe("kgTrackerDataStep", () => {
 
   it("writes tracker-data.json as a flat JSON array and returns fetched: true", async () => {
     process.env.RUN_PROGRESS_TOKEN = "test-token";
-    const issues = [{ id: "1", identifier: "AII-1", title: "T", description: "D", state: { name: "S", type: "started" }, comments: [] }];
+    const issues = [{ id: "1", identifier: "AII-1", title: "T", description: "D", createdAt: "2026-12-01T10:00:00.000Z", state: { name: "S", type: "started" }, comments: [] }];
     const written: Array<[string, string]> = [];
     const result = await kgTrackerDataStep.run(
       makeContext(),
@@ -3944,6 +3944,8 @@ describe("kgIngestStep — pull request cache", () => {
 
     expect(captured[0]).toContain("--pr-cache");
     expect(captured[0]).toContain(join(tmpDir, "pr-cache.in.json.gz"));
+    // The flag is passed only after the complete GET body is on disk.
+    expect(readFileSync(join(tmpDir, "pr-cache.in.json.gz"), "utf8")).toBe("cached-bytes");
     expect(calls[0]).toMatchObject({ url: "http://orch/api/runner/kg-pr-cache", method: "GET", authorization: "Bearer tok" });
     expect(calls.some(call => call.method === "PUT")).toBe(true);
   });
@@ -6758,7 +6760,11 @@ describe("kgTrackerDataStep — KG_TRACKER_DATA_FILE preload", () => {
   });
 
   it("returns { fetched: true, issueCount: N } and writes tracker-data.json when KG_TRACKER_DATA_FILE points to a valid file", async () => {
-    const issues = [{ id: "1" }, { id: "2" }, { id: "3" }];
+    const issues = [
+      { id: "1", createdAt: "2026-12-01T10:00:00.000Z" },
+      { id: "2", createdAt: null },
+      { id: "3", createdAt: "2026-12-03T10:00:00.000Z" },
+    ];
     writeFileSync(preloadFile, JSON.stringify(issues));
     process.env.KG_TRACKER_DATA_FILE = preloadFile;
 

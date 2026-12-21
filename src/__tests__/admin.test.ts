@@ -6817,7 +6817,7 @@ describe("GET /api/kg/tracker-data", () => {
   it("returns the flat array of issues for a single-page team — the shape the kg-refresh dev harness's --tracker-data file expects", async () => {
     const token = await login("secret");
     await request("/api/mappings", "POST", "secret", { teamKey: "AII", owner: "org", repo: "aii" }, token);
-    const issues = [{ id: "1", identifier: "AII-1", title: "Test issue" }];
+    const issues = [{ id: "1", identifier: "AII-1", title: "Test issue", createdAt: "2026-12-01T10:00:00.000Z" }];
     page.mockResolvedValueOnce(trackerOk(issues));
 
     const res = await trackerDataRequest("?team=AII", token);
@@ -6905,8 +6905,8 @@ describe("GET /api/kg/tracker-data — no team (default all-teams scope)", () =>
     const token = await login("secret");
     await request("/api/mappings", "POST", "secret", { teamKey: "AII", owner: "org", repo: "aii" }, token);
     await request("/api/mappings", "POST", "secret", { teamKey: "BUI", owner: "org", repo: "bui" }, token);
-    const aiiIssues = [{ id: "1", identifier: "AII-1" }];
-    const buiIssues = [{ id: "2", identifier: "BUI-1" }];
+    const aiiIssues = [{ id: "1", identifier: "AII-1", createdAt: "2026-12-01T10:00:00.000Z" }];
+    const buiIssues = [{ id: "2", identifier: "BUI-1", createdAt: null }];
     page.mockResolvedValueOnce(trackerOk(aiiIssues)).mockResolvedValueOnce(trackerOk(buiIssues));
 
     const res = await trackerDataRequest("", token);
@@ -6938,8 +6938,8 @@ describe("GET /api/kg/tracker-data — no team (default all-teams scope)", () =>
       ticketingProvider: "jira",
       ticketingConfig: { kind: "jira", jql: "project = ACME", repoFieldValue: "org/jira-app" },
     }, token);
-    const aiiIssues = [{ id: "1", identifier: "AII-1" }];
-    const jiraIssues = [{ id: "10001", identifier: "ACME-1" }];
+    const aiiIssues = [{ id: "1", identifier: "AII-1", createdAt: "2026-12-01T10:00:00.000Z" }];
+    const jiraIssues = [{ id: "10001", identifier: "ACME-1", createdAt: "2026-11-15T08:30:00.000Z" }];
     page.mockResolvedValueOnce(trackerOk(aiiIssues)).mockResolvedValueOnce(trackerOk(jiraIssues));
 
     const res = await trackerDataRequest("", token);
