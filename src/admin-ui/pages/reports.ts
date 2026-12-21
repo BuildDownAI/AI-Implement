@@ -35,7 +35,7 @@ export const reportsHtml = `
       <div class="card-header"><h2 class="card-title">Fleet by model</h2></div>
       <div class="card-body tight">
         <table class="tbl">
-          <thead><tr><th>Stage</th><th>Agent</th><th>Provider</th><th>Model</th><th>Calls</th><th>Failed calls</th><th>Timed out calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost (USD)</th><th>Jobs</th><th>One-shot</th><th>Approved jobs</th><th>Approved</th><th>Avg passes</th><th>Avg duration (ms)</th><th>Stopped jobs</th></tr></thead>
+          <thead><tr><th>Stage</th><th>Agent</th><th>Provider</th><th>Model</th><th>Calls</th><th>Failed calls</th><th>Timed out calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost (USD)</th><th>Jobs</th><th>One-shot</th><th>Approved jobs</th><th>Approved</th><th>Avg passes</th><th>Avg duration</th><th>Stopped jobs</th></tr></thead>
           <tbody id="reports-model-body"></tbody>
         </table>
         <div id="reports-model-empty" class="hidden text-tertiary" style="padding:12px">No model data for this period</div>
@@ -125,7 +125,7 @@ export const reportsHtml = `
 export const reportsScript = `
 (function () {
   const AB_COLUMN_LABELS = ['Project', 'Group', 'Provider', 'Model', 'Issues', 'Moved issues', 'Jobs',
-    'One-shot', 'Approved jobs', 'Approved', 'Avg passes', 'Avg duration (ms)', 'Stopped jobs', 'Cost (USD)',
+    'One-shot', 'Approved jobs', 'Approved', 'Avg passes', 'Avg duration', 'Stopped jobs', 'Cost (USD)',
     'Tokens in', 'Tokens out'];
   function pct(v) {
     return v == null ? '\u2014' : (v * 100).toFixed(1) + '%';
@@ -146,10 +146,34 @@ export const reportsScript = `
   function fmtPasses(v) {
     return v == null ? '\u2014' : v.toFixed(1);
   }
+  // A duration as time text, the same way the Deployments page shows one. A value the
+  // report leaves out stays the em dash, since the helper would print NaN.
+  function fmtDur(v) {
+    return v == null ? '\u2014' : window.fmtDuration(v);
+  }
+  // A token count as a short number: 850, 150.3K, 668.8M, 1.2B. A count that rounds up
+  // to 1000.0 of a unit moves to the next one, so 999999 reads 1.0M and not 1000.0K.
+  function fmtTokens(v) {
+    if (v == null) return '\u2014';
+    const n = Number(v);
+    if (n < 1000) return String(Math.round(n));
+    const units = [[1e9, 'B'], [1e6, 'M'], [1e3, 'K']];
+    for (let i = 0; i < units.length; i++) {
+      const div = units[i][0];
+      if (n >= div) {
+        const text = (n / div).toFixed(1);
+        if (text === '1000.0' && i > 0) {
+          return (n / units[i - 1][0]).toFixed(1) + units[i - 1][1];
+        }
+        return text + units[i][1];
+      }
+    }
+    return String(Math.round(n));
+  }
 
   function fmtLimit(l) {
     if (!l) return '\u2014';
-    if (l.kind === 'timeout_ms') return window.esc(l.value + ' ms timeout');
+    if (l.kind === 'timeout_ms') return window.esc(window.fmtDuration(Number(l.value)) + ' timeout');
     if (l.kind === 'max_turns') return window.esc(l.value + ' max turns');
     return window.esc(String(l.kind) + ' ' + String(l.value));
   }
@@ -280,8 +304,8 @@ export const reportsScript = `
       for (const m of models) {
         const tr = document.createElement('tr');
         const values = [m.stage, m.agent, m.provider, m.model, m.calls, m.failedCalls,
-          m.timedOutCalls, m.tokensIn, m.tokensOut, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), m.jobs,
-          pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses), m.avgDurationMs, m.stoppedJobs];
+          m.timedOutCalls, fmtTokens(m.tokensIn), fmtTokens(m.tokensOut), fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), m.jobs,
+          pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses), fmtDur(m.avgDurationMs), m.stoppedJobs];
         tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
         modelBody.appendChild(tr);
       }
@@ -310,7 +334,7 @@ export const reportsScript = `
         abBody.appendChild(columns);
         for (const group of ['first', 'second']) {
           const m = project[group];
-          const stageValues = hasStageColumns ? [m.stageJobs, m.stageAvgDurationMs] : [];
+          const stageValues = hasStageColumns ? [m.stageJobs, fmtDur(m.stageAvgDurationMs)] : [];
           // An older report has no selections field; fall back to the legacy labels.
           const selections = Array.isArray(m.selections) ? m.selections : [];
           // Each cell is replaced only when its own label is null: provider and model
@@ -337,7 +361,7 @@ export const reportsScript = `
           }
           const values = stageValues.concat([project.projectKey, group, providerValue, modelValue, m.issues, m.movedIssues,
             m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
-            m.avgDurationMs, m.stoppedJobs, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), m.tokensIn, m.tokensOut]);
+            fmtDur(m.avgDurationMs), m.stoppedJobs, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), fmtTokens(m.tokensIn), fmtTokens(m.tokensOut)]);
           const tr = document.createElement('tr');
           tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
           abBody.appendChild(tr);

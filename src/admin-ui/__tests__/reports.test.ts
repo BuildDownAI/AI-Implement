@@ -1,5 +1,6 @@
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
+import { helpersJs } from "../helpers.js";
 import { reportsHtml, reportsScript } from "../pages/reports.js";
 import type { FleetReport } from "../../report-card.js";
 import { makeJob } from "../../__tests__/helpers/builders.js";
@@ -105,9 +106,12 @@ function mountPage(report: FleetReport, jobs: unknown[] = []): { win: Record<str
     status: 200,
     json: async () => (url.startsWith("/api/log") ? jobs : { content: [{ type: "text", text: JSON.stringify(report) }], isError: false }),
   });
-  win["escAttr"] = (s: string) => (win["esc"] as (value: string) => string)(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  win["esc"] = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   win["registerPage"] = () => {};
+  // The page formats durations with the shared helper, so mount the real helpers script
+  // ahead of the page, as the admin page does, rather than stubbing esc/escAttr.
+  const helpers = dom.window.document.createElement("script");
+  helpers.textContent = helpersJs;
+  dom.window.document.head.appendChild(helpers);
   const script = dom.window.document.createElement("script");
   script.textContent = reportsScript;
   dom.window.document.head.appendChild(script);
@@ -224,7 +228,7 @@ describe("reports page render", () => {
         job("A-2", attr({ outcome: "max_turns", limit: { kind: "max_turns", value: 7 } })),
       ]);
       expect(body.children[0].textContent).toContain("error");
-      expect(body.children[0].textContent).toContain("5000 ms timeout");
+      expect(body.children[0].textContent).toContain("5s timeout");
       expect(body.children[1].textContent).toContain("7 max turns");
     });
 
@@ -321,6 +325,95 @@ describe("reports page render", () => {
     expect(doc.getElementById("reports-total-cost")!.textContent).toBe("Total cost, last 30 days: $33.68 (includes $9.00 estimate)");
   });
 
+  it("shows model durations as time text and token counts as short numbers", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      byModel: [model({ avgDurationMs: 750000, tokensIn: 668791907, tokensOut: 150288 })],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const cells = Array.from(doc.querySelectorAll("#reports-model-body td"), cell => cell.textContent);
+    expect(cells[7]).toBe("668.8M");
+    expect(cells[8]).toBe("150.3K");
+    expect(cells[15]).toBe("12m 30s");
+    const row = doc.querySelector("#reports-model-body tr")!;
+    expect(row.textContent).not.toContain("750000");
+    expect(row.textContent).not.toContain("668791907");
+  });
+
+  it("shortens token counts and rolls a rounded unit up to the next one", async () => {
+    const counts: Array<number | null> = [null, 850, 10, 999949, 999999, 999999999, 1200000000];
+    const report: FleetReport = { ...baseReport, byModel: counts.map(tokensIn => model({ tokensIn })) };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const cells = Array.from(
+      doc.querySelectorAll("#reports-model-body tr"),
+      row => row.querySelectorAll("td")[7]!.textContent,
+    );
+    expect(cells).toEqual(["—", "850", "10", "999.9K", "1.0M", "1.0B", "1.2B"]);
+  });
+
+  it("shows A/B stage durations as time text and keeps absent ones as the em dash", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [
+        { projectKey: "p", stage: "planning",
+          first: abGroup({ stageAvgDurationMs: 90000 }),
+          second: abGroup({ stageAvgDurationMs: null }) },
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const rows = doc.querySelectorAll("#reports-ab-test-body tr:has(td)");
+    const stageCells = (row: Element) =>
+      Array.from(row.querySelectorAll("td"), cell => cell.textContent).slice(0, 2);
+    expect(stageCells(rows[0]!)).toEqual(["0", "1m 30s"]);
+    expect(stageCells(rows[1]!)).toEqual(["0", "—"]);
+    expect(rows[1]!.textContent).not.toContain("NaN");
+  });
+
+  it("shows A/B result durations as time text and token counts as short numbers", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [
+        { projectKey: "p", stage: "implementation",
+          first: abGroup({ avgDurationMs: 750000, tokensIn: 668791907, tokensOut: 150288 }),
+          second: abGroup({ avgDurationMs: null }) },
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const rows = doc.querySelectorAll("#reports-ab-test-body tr:has(td)");
+    const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
+    expect(cells(rows[0]!)[11]).toBe("12m 30s");
+    expect(cells(rows[0]!)[14]).toBe("668.8M");
+    expect(cells(rows[0]!)[15]).toBe("150.3K");
+    expect(cells(rows[1]!)[11]).toBe("—");
+    expect(rows[0]!.textContent).not.toContain("750000");
+    expect(rows[0]!.textContent).not.toContain("668791907");
+  });
+
+  it("labels the duration columns without a unit", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [{ projectKey: "p", stage: "implementation", first: abGroup(), second: abGroup() }],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const modelHeaders = Array.from(
+      doc.querySelectorAll("#reports-model-body")[0]!.previousElementSibling!.querySelectorAll("th"),
+      cell => cell.textContent,
+    );
+    expect(modelHeaders).toContain("Avg duration");
+    expect(modelHeaders.some(header => header.includes("(ms)"))).toBe(false);
+    const abHeaders = Array.from(
+      doc.querySelectorAll("#reports-ab-test-body th[scope=\"col\"]"),
+      cell => cell.textContent,
+    );
+    expect(abHeaders).toContain("Avg duration");
+    expect(abHeaders.some(header => header.includes("(ms)"))).toBe(false);
+  });
+
   it("starts and stays at the em dash when the read fails or the report has no cost", async () => {
     const fresh = mountPage(baseReport);
     expect(fresh.doc.getElementById("reports-total-cost")!.textContent).toBe("—");
@@ -368,7 +461,7 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   for (const row of rows) {
     const cells = row.querySelectorAll('td');
     expect(cells).toHaveLength(18);
-    expect(Array.from(cells).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '42']);
+    expect(Array.from(cells).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '0s']);
     expect(Array.from(cells).slice(15).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
   }
   expect(rows[0]!.textContent).toContain('<project>first<provider><model>41');
@@ -422,7 +515,7 @@ it("names the stage in planning values and shows absent ones as em dashes", asyn
   expect(oddColumns.slice(0, 2)).toEqual(["Planning jobs", "Planning avg time"]);
   expect(columnRows[0]!.querySelector("plan")).toBeNull();
   const oddRows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
-  expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0"]);
+  expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0s"]);
   expect(Array.from(oddRows[1]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["\u2014", "\u2014"]);
   // The implementation entry keeps its earlier labels, and its rows stay aligned with them.
   const implColumns = Array.from(columnRows[1]!.querySelectorAll("th"), cell => cell.textContent);
