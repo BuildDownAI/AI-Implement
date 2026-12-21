@@ -1070,14 +1070,15 @@ describe("explicit A/B rows", () => {
     }]);
   });
 
-  it("selects and freezes the second entry with only later fallbacks", async () => {
+  it("selects the second entry and freezes entry 1 before the later fallbacks", async () => {
     configure();
     const baseline = ready(await prep.prepareAgentRun(request({ dispatchId: "base" }), deps));
     const result = ready(await prep.prepareAgentRun(request({ abTests: [{ stage: "implementation", row: "second", issueId: "issue" }] }), deps));
     expect(result.snapshot.stages.implementation).toMatchObject({ accountProfileId: "brk", provider: "bedrock", model: "second" });
     expect(result.snapshot.sources.implementation).toMatchObject({ accountProfileId: "orchestrator-default", agent: "orchestrator-default", provider: "orchestrator-default" });
     expect(result.selection.implementation).toEqual({ chosen: 1, skipped: [] });
-    expect(result.accountFallbacks!.implementation!.map(x => x.accountProfileId)).toEqual(["sub"]);
+    // One order: own account (entry 2), then the other A/B row (entry 1), then the rest.
+    expect(result.accountFallbacks!.implementation!.map(x => x.accountProfileId)).toEqual(["api", "sub"]);
     for (const stage of ["planning", "review"] as const) expect(result.snapshot.stages[stage]).toEqual(baseline.snapshot.stages[stage]);
     expect(payload("d1").abTests[0]).toEqual({ stage: "implementation", row: "second", issueId: "issue" });
     const frozen = payload("d1");
@@ -1488,7 +1489,8 @@ describe("A/B stage selection", () => {
     expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
     expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
     expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
-    // Planning carries only the other row, so its row-3 candidate never enters the list.
+    // GitHub Actions carries no planning list, so planning drops nothing here; the other
+    // stages' lists include the remaining accounts and record the uncredentialed row 3.
     if (stage === "planning") expect(payload("d1")).not.toHaveProperty("droppedAccountFallbacks");
     else expect(payload("d1").droppedAccountFallbacks).toEqual([
       { stage, profileId: "router", reason: expect.any(String) },
@@ -1584,38 +1586,43 @@ describe("planning other-row fallback", () => {
 
   const SIX_KEYS = ["accountProfileId", "agent", "authMode", "model", "profileRevision", "provider"];
 
-  it("stores and grants only the other row for a row 1 run", async () => {
+  it("stores the one order and grants every fallback for a row 1 run", async () => {
     configure();
     const result = ready(await prep.prepareAgentRun(request({
       backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
     }), localDeps()));
     expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
     const entry = result.accountFallbacks!.planning!;
-    expect(entry).toHaveLength(1);
+    // Row 1: own account (entry 1), then the other A/B row (entry 2, marked), then entry 3.
+    expect(entry.map(e => e.accountProfileId)).toEqual(["api2", "sub2"]);
     expect(entry[0]).toEqual({
       accountProfileId: "api2", profileRevision: 1, agent: "claude", provider: "anthropic",
-      authMode: "anthropic-api-key", model: "second",
+      authMode: "anthropic-api-key", model: "second", otherRow: true,
     });
-    expect(Object.keys(entry[0]!).sort()).toEqual(SIX_KEYS);
+    expect(Object.keys(entry[0]!).sort()).toEqual([...SIX_KEYS, "otherRow"].sort());
+    expect(Object.keys(entry[1]!).sort()).toEqual(SIX_KEYS);
     const bootstrap = result.takeBootstrap()!;
-    expect(bootstrap.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api", "api2"]);
+    expect(bootstrap.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api", "api2", "sub2"]);
     expect(rows("model_credential_grant_profiles").filter(r => r.stage === "planning").map(r => r.profile_id))
-      .toEqual(["api", "api2"]);
+      .toEqual(["api", "api2", "sub2"]);
   });
 
-  it("stores and grants only the other row for a row 2 run", async () => {
+  it("stores the one order and grants every fallback for a row 2 run", async () => {
     configure();
     const result = ready(await prep.prepareAgentRun(request({
       backend: "local-docker", abTests: [{ stage: "planning", row: "second", issueId: "issue" }],
     }), localDeps()));
     expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api2", model: "second" });
-    expect(result.accountFallbacks!.planning).toEqual([{
+    // Row 2: own account (entry 2), then the other A/B row (entry 1, marked), then entry 3.
+    expect(result.accountFallbacks!.planning!.map(e => e.accountProfileId)).toEqual(["api", "sub2"]);
+    expect(result.accountFallbacks!.planning![0]).toEqual({
       accountProfileId: "api", profileRevision: 1, agent: "claude", provider: "anthropic",
-      authMode: "anthropic-api-key", model: "first",
-    }]);
-    expect(Object.keys(result.accountFallbacks!.planning![0]!).sort()).toEqual(SIX_KEYS);
+      authMode: "anthropic-api-key", model: "first", otherRow: true,
+    });
+    expect(Object.keys(result.accountFallbacks!.planning![0]!).sort()).toEqual([...SIX_KEYS, "otherRow"].sort());
+    expect(Object.keys(result.accountFallbacks!.planning![1]!).sort()).toEqual(SIX_KEYS);
     const bootstrap = result.takeBootstrap()!;
-    expect(bootstrap.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api2", "api"]);
+    expect(bootstrap.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api2", "api", "sub2"]);
   });
 
   it("keeps a valid grant and no other-row entry when row 2 is unusable", async () => {
@@ -1632,7 +1639,7 @@ describe("planning other-row fallback", () => {
     expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api"]);
   });
 
-  it("omits the entry when a row 1 run already chose entry 2", async () => {
+  it("marks nothing when a row 1 run already chose entry 2 and keeps the later accounts", async () => {
     configure([
       { accountProfileId: "brk", model: "first" },
       { accountProfileId: "api2", model: "second" },
@@ -1642,19 +1649,22 @@ describe("planning other-row fallback", () => {
       backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
     }), localDeps()));
     // Bedrock cannot run locally, so entry 2 is chosen even for row 1; the other row is
-    // the same account, so binding it twice would make the grant invalid.
+    // the run's own account, so it is not marked, and only the remaining accounts are left.
     expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api2", model: "second" });
-    expect(result.accountFallbacks?.planning).toBeUndefined();
-    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api2"]);
+    expect(result.accountFallbacks?.planning?.map(e => e.accountProfileId)).toEqual(["sub2"]);
+    expect(result.accountFallbacks?.planning?.some(e => e.otherRow)).toBe(false);
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api2", "sub2"]);
   });
 
-  it("omits an unresolved other row and still fails on a database fault", async () => {
+  it("drops an unresolved other row, keeps the later accounts, and still fails on a database fault", async () => {
     configure();
     store.retireAccountProfile("api2");
     const result = ready(await prep.prepareAgentRun(request({
       backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
     }), localDeps()));
-    expect(result.accountFallbacks?.planning).toBeUndefined();
+    // The retired entry 2 is not a fallback and cannot be marked; entry 3 remains.
+    expect(result.accountFallbacks?.planning?.map(e => e.accountProfileId)).toEqual(["sub2"]);
+    expect(result.accountFallbacks?.planning?.some(e => e.otherRow)).toBe(false);
 
     const db = dedup.getDb();
     db.pragma("journal_mode = DELETE");
@@ -1670,6 +1680,57 @@ describe("planning other-row fallback", () => {
       other.exec("ROLLBACK");
       other.close();
     }
+  });
+
+  it("keeps the marked other-row fallback when the binding budget trims unmarked tails", async () => {
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    // Planning's only fallback is entry 2, the other A/B row, and it carries the mark.
+    configure([{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "second" }]);
+    const extras = Array.from({ length: 8 }, (_, i) => `extra-${i}`);
+    for (const profileId of extras) {
+      store.saveAccountProfileRevision({
+        profileId, identity: profileId, revision: 1, agent: "claude", provider: "anthropic",
+        authMode: "anthropic-api-key", metadata: { credentialRef: `model-account:${profileId}` },
+      });
+      secrets.set(`model-account:${profileId}`, API_SENTINEL);
+    }
+    const config = store.getOrchestratorDefaults()!.config;
+    // Eight implementation and seven review fallbacks put the grant three over the cap.
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "impl" },
+      ...extras.map(accountProfileId => ({ accountProfileId, model: "impl" })),
+    ] };
+    config.stages!.review = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "rev" },
+      ...extras.slice(0, 7).map(accountProfileId => ({ accountProfileId, model: "rev" })),
+    ] };
+    store.setOrchestratorDefaults(config);
+
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+
+    expect(result.grant.bindings).toHaveLength(16);
+    // The marked other-row entry survives with its mark and its grant binding.
+    expect(result.accountFallbacks?.planning).toEqual([
+      expect.objectContaining({ accountProfileId: "api2", model: "second", otherRow: true }),
+    ]);
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api", "api2"]);
+    expect(rows("model_credential_grant_profiles").filter(r => r.stage === "planning").map(r => r.profile_id))
+      .toEqual(["api", "api2"]);
+    expect(prep.loadStoredAccountFallbacks("d1")?.planning).toEqual([
+      expect.objectContaining({ accountProfileId: "api2", otherRow: true }),
+    ]);
+    // Only unmarked tails are trimmed: implementation and review lose their last entries.
+    expect(result.accountFallbacks?.implementation?.map(e => e.accountProfileId)).toEqual(extras.slice(0, 6));
+    expect(result.accountFallbacks?.review?.map(e => e.accountProfileId)).toEqual(extras.slice(0, 6));
+    const dropped = JSON.parse(rows("run_agent_config_snapshots")[0]!.resolved_config_json as string).droppedAccountFallbacks;
+    expect(dropped).toEqual([
+      { stage: "implementation", profileId: "extra-7", reason: "binding_budget_full" },
+      { stage: "review", profileId: "extra-6", reason: "binding_budget_full" },
+      { stage: "implementation", profileId: "extra-6", reason: "binding_budget_full" },
+    ]);
+    log.mockRestore();
   });
 
   it("leaves the implementation and review lists unchanged", async () => {
@@ -1689,10 +1750,13 @@ describe("planning other-row fallback", () => {
     expect(result.accountFallbacks?.review?.map(entry => entry.accountProfileId)).toEqual(["api2"]);
   });
 
-  it("has no planning list without a planning A/B record", async () => {
+  it.each(["fly-machines", "local-docker"] as const)("keeps the one order without a mark without a planning A/B record on %s", async backend => {
     configure();
-    const result = ready(await prep.prepareAgentRun(request({ backend: "local-docker" }), localDeps()));
-    expect(result.accountFallbacks?.planning).toBeUndefined();
+    const result = ready(await prep.prepareAgentRun(request({ backend }), localDeps()));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
+    // No A/B row: the list still holds the remaining accounts, and nothing is marked.
+    expect(result.accountFallbacks?.planning?.map(e => e.accountProfileId)).toEqual(["api2", "sub2"]);
+    expect(result.accountFallbacks?.planning?.some(e => e.otherRow)).toBe(false);
   });
 
   it("has no planning list when the issue names its planning model", async () => {
@@ -1706,13 +1770,86 @@ describe("planning other-row fallback", () => {
     expect(prep.loadStoredAbTests("d1")).toEqual([]);
   });
 
-  it("has no planning list on GitHub Actions", async () => {
+  it("has no planning list on GitHub Actions and keeps the other stages' lists", async () => {
     configure();
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "impl" }, { accountProfileId: "api2", model: "impl-2" },
+    ] };
+    config.stages!.review = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "rev" }, { accountProfileId: "api2", model: "rev-2" },
+    ] };
+    store.setOrchestratorDefaults(config);
     const result = ready(await prep.prepareAgentRun(request({
       abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
     }), deps));
     expect(result.accountFallbacks?.planning).toBeUndefined();
     expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api"]);
+    expect(result.accountFallbacks?.implementation?.map(e => e.accountProfileId)).toEqual(["api2"]);
+    expect(result.accountFallbacks?.review?.map(e => e.accountProfileId)).toEqual(["api2"]);
+  });
+
+  it("drops an unusable other row on row 1 and leaves no mark", async () => {
+    configure();
+    secrets.delete("model-account:api2");
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(result.accountFallbacks?.planning?.map(e => e.accountProfileId)).toEqual(["sub2"]);
+    expect(result.accountFallbacks?.planning?.some(e => e.otherRow)).toBe(false);
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api", "sub2"]);
+  });
+
+  it("keeps row 2 and drops an unusable entry 1 without a mark", async () => {
+    // Entry 1's account must not be a primary of another stage, or its missing credential
+    // would fail that stage's readiness before the planning list is pruned.
+    useStages(["sub", "claude", "anthropic"], ["sub", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({ profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api2" } });
+    secrets.set("model-account:api2", API_SENTINEL);
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.planning = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "api2", model: "second" },
+      { accountProfileId: "sub2", model: "third" },
+    ] };
+    store.setOrchestratorDefaults(config);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { planning: { abTest: true } } });
+    optIn();
+    secrets.delete("model-account:api");
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "second", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api2", model: "second" });
+    expect(result.selection.planning).toEqual({ chosen: 1, skipped: [] });
+    expect(result.accountFallbacks?.planning?.map(e => e.accountProfileId)).toEqual(["sub2"]);
+    expect(result.accountFallbacks?.planning?.some(e => e.otherRow)).toBe(false);
+    expect(prep.loadStoredAbTests("d1")).toEqual([{
+      stage: "planning", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1,
+    }]);
+  });
+
+  it.each(AB_TEST_STAGE_NAMES)("stores a row 2 list that passes the runner copier on %s", async stage => {
+    configure();
+    const accounts = [
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "api2", model: "second" },
+      { accountProfileId: "sub2", model: "third" },
+    ];
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts };
+    config.stages!.review = { invocationTimeoutMs: 60_000, accounts };
+    store.setOrchestratorDefaults(config);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { [stage]: { abTest: true } } });
+    deps.checkRunnerCapability = async () => true;
+    ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage, row: "second", issueId: "issue" }],
+    }), deps));
+    const stored = prep.loadStoredAccountFallbacks("d1")!;
+    expect(stored[stage]?.map(e => e.accountProfileId)).toEqual(["api", "sub2"]);
+    if (stage === "planning") expect(stored[stage]![0]).toMatchObject({ otherRow: true });
+    else expect(stored[stage]!.every(e => e.otherRow === undefined)).toBe(true);
   });
 
   it("drops an other-row entry with an unusable credential and logs it", async () => {

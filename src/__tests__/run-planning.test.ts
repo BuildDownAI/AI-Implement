@@ -1164,6 +1164,110 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
 
   // ---- AII-2478: the plan check after a successful served plan ----
 
+  describe("account move", () => {
+    const callTool = vi.fn(async () => ({ content: [], structuredContent: { results: [], degraded: false } }));
+    const B = { accountProfileId: "p-b", profileRevision: 1, agent: "codex" as const, provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-b" };
+    const CLAUDE_B = { accountProfileId: "p-other", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other" };
+    /** A new failure object for every call: the executor writes `accountFallback` on the object it gets. */
+    const failureOf = (code: string) => ({ category: "auth" as const, code, stage: "planning", attempt: 1, retryable: false, message: `failed ${code}`, evidence: { truncated: false } });
+    type Step = { fail?: string; thrown?: boolean; stray?: boolean; stdout?: string };
+    /** Codex accounts by profile id; the n-th call of a profile follows its n-th step, and a plan call without a failure writes the plan. */
+    const accounts = (script: Record<string, Step[]>) => {
+      const calls: Array<{ profile: string; params: InvokeParams }> = [];
+      const used: Record<string, number> = {};
+      const createCodex = (id: string) => ({
+        invoke: async (params: InvokeParams): Promise<LLMResult> => {
+          calls.push({ profile: id, params });
+          const step = script[id]?.[(used[id] = (used[id] ?? -1) + 1)] ?? {};
+          if (step.stray) {
+            mkdirSync(join(ws, "ai-output", "comments"), { recursive: true });
+            writeFileSync(join(ws, "ai-output", "comments", "99-half.md"), "HALF A PLAN");
+          }
+          if (step.fail && step.thrown) throw Object.assign(new Error(`failed ${step.fail}`), { failure: failureOf(step.fail) });
+          if (step.fail) return { stdout: "", exitCode: 1, tokensUsed: 0, failure: failureOf(step.fail) };
+          if (params.callKind === "plan") writePlan();
+          return { stdout: step.stdout ?? "LIST", exitCode: 0, tokensUsed: 1 };
+        },
+      });
+      return { calls, createCodex };
+    };
+    const run = (a: ReturnType<typeof accounts>, fallbacks = [B], extra: Record<string, unknown> = {}) =>
+      runPlanning({
+        workspaceDir: ws, executor: legacy, fetchImpl: orchestrator.fetch, resultSink: vi.fn(),
+        configured: { modelAuthClient: fakeClient(), createCodex: a.createCodex, accountFallbacks: { planning: fallbacks } },
+        ...extra,
+      });
+    beforeEach(() => {
+      callTool.mockClear();
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each([
+      ["ACCOUNT_USAGE_LIMIT", false], ["ACCOUNT_USAGE_LIMIT", true],
+      ["PROVIDER_AUTH", false], ["PROVIDER_AUTH", true],
+      ["PROVIDER_CONFIG", false], ["PROVIDER_CONFIG", true],
+    ])("repeats a plan call that fails with %s (thrown=%s) on the next account and keeps only its files", async (code, thrown) => {
+      configure("codex");
+      const a = accounts({ "p-plan": [{ fail: code, thrown, stray: true }] });
+      const sink = vi.fn();
+      const r = await run(a, [B], { resultSink: sink });
+      expect(r.exitCode).toBe(0);
+      expect(a.calls.map((c) => [c.profile, c.params.callKind])).toEqual([["p-plan", "plan"], ["p-b", "plan"]]);
+      expect(sink.mock.calls[0][0]).toMatchObject({ outcome: "success", comments: [{ body: "# Plan\n" }] });
+      expect(existsSync(join(ws, "ai-output", "comments", "99-half.md"))).toBe(false);
+    });
+
+    it("repeats a first study call that fails with ACCOUNT_USAGE_LIMIT, and the later calls use that account", async () => {
+      configure("codex");
+      const a = accounts({ "p-plan": [{ fail: "ACCOUNT_USAGE_LIMIT" }], "p-b": [{ stdout: "LIST\nSEARCH: a" }, { stdout: "LIST 2" }] });
+      const hit = { iri: "kg:1", type: "Learning", title: "Lesson one", snippet: "Snippet" };
+      const searching = vi.fn(async () => ({ content: [], structuredContent: { results: [hit], degraded: false } }));
+      const r = await run(a, [B], { callTool: searching });
+      expect(r.exitCode).toBe(0);
+      expect(a.calls.map((c) => [c.profile, c.params.callKind])).toEqual([["p-plan", "plan-study"], ["p-b", "plan-study"], ["p-b", "plan-study"], ["p-b", "plan"]]);
+      expect(searching).toHaveBeenCalledTimes(1);
+      await r.check!({ resultSink: vi.fn() });
+    });
+
+    it("moves through a third account when the second also fails", async () => {
+      configure("codex");
+      const C = { ...B, accountProfileId: "p-c", model: "gpt-c" };
+      const a = accounts({ "p-plan": [{ fail: "ACCOUNT_USAGE_LIMIT" }], "p-b": [{ fail: "PROVIDER_AUTH" }] });
+      expect((await run(a, [B, C])).exitCode).toBe(0);
+      expect(a.calls.map((c) => c.profile)).toEqual(["p-plan", "p-b", "p-c"]);
+    });
+
+    it("ends the run with the code in the reason when no account is left (returned failure)", async () => {
+      configure("codex");
+      const a = accounts({ "p-plan": [{ fail: "PROVIDER_AUTH" }], "p-b": [{ fail: "PROVIDER_AUTH" }] });
+      const sink = vi.fn();
+      const r = await run(a, [B], { resultSink: sink });
+      expect(r.exitCode).toBe(1);
+      expect(a.calls).toHaveLength(2);
+      expect(sink.mock.calls[0][0].outcome).toBe("failure");
+      expect(sink.mock.calls[0][0].failureReason).toContain("PROVIDER_AUTH");
+    });
+
+    it("a Codex planner whose first study call hits its limit goes on with a Claude account under the write guard", async () => {
+      configure("codex");
+      const a = accounts({ "p-plan": [{ fail: "ACCOUNT_USAGE_LIMIT" }] });
+      const spawned = fakeSpawn({ script: [{ result: "LIST" }, { plan: true }] });
+      const r = await run(a, [CLAUDE_B] as never, { callTool, spawnImpl: spawned.impl });
+      expect(r.exitCode).toBe(0);
+      expect(a.calls).toHaveLength(1);
+      expect(spawned.argv).toHaveLength(2);
+      for (const args of spawned.argv) {
+        expect(args[args.indexOf("--tools") + 1]).toBe("Read,Glob,Grep,Write");
+        expect(args).toContain("--settings");
+        expect(args.indexOf("--settings")).toBeLessThan(args.lastIndexOf("-p"));
+        expect(args[args.indexOf("--max-turns") + 1]).toBe("50");
+      }
+      await r.check!({ resultSink: vi.fn() });
+    });
+  });
+
   describe("plan check", () => {
     const callTool = vi.fn(async () => ({ content: [], structuredContent: { results: [], degraded: false } }));
     let warn: ReturnType<typeof vi.spyOn>;
@@ -1283,7 +1387,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       const codex = fakeCodex(true);
       const spawned = fakeSpawn({ script: [{ result: "ok" }], onSpawn: () => writeFileSync(planFile(), "# Corrected\n") });
       const accountFallbacks = {
-        planning: [{ accountProfileId: "p-other", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other" }],
+        planning: [{ accountProfileId: "p-other", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other", otherRow: true as const }],
       };
       const sink = vi.fn();
       const r = await runPlanning({
@@ -1309,7 +1413,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       expect(client.dispose).toHaveBeenCalledTimes(1);
     });
 
-    it("a Codex planner whose guard cannot be set up returns no check and still posts its plan", async () => {
+    it("a Codex planner whose guard cannot be set up makes no model call and the run fails", async () => {
       configure("codex");
       const codex = fakeCodex(true);
       const client = fakeClient();
@@ -1328,10 +1432,10 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
           resultSink: sink,
           configured: { modelAuthClient: client, createCodex: codex.createCodex },
         });
-        expect(r.exitCode).toBe(0);
-        expect("check" in r).toBe(false);
-        expect(sink.mock.calls[0][0]).toMatchObject({ outcome: "success", comments: [{ body: "# Plan\n" }] });
-        expect(client.dispose).toHaveBeenCalledTimes(1);
+        expect(r.exitCode).toBe(1);
+        expect(codex.calls).toHaveLength(0);
+        expect(sink.mock.calls[0][0]).toMatchObject({ outcome: "failure" });
+        expect(sink.mock.calls[0][0].failureReason).toContain("Planning write policy could not be set up; planning was not started");
       } finally {
         for (const [name, value] of Object.entries(saved)) {
           if (value === undefined) delete process.env[name];

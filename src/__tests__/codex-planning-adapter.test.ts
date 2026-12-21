@@ -18,6 +18,7 @@ import {
   type CodexTransportResult,
 } from "../pipeline/codex-planning-adapter.js";
 import { testDir } from "./helpers/test-dir.js";
+import { pinnedRunnerVersion } from "./helpers/pinned-runner-version.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 
 let ws: string;
@@ -368,6 +369,107 @@ describe("planning protocol driver", () => {
     const ordinaryFailure = await run(null);
     expect(ordinaryFailure.tokenExpired).toBeUndefined();
     expect(ordinaryFailure.result.telemetry).toMatchObject({ tokensIn: 35, tokensOut: 14, requestUsage: [[5, 0, 0, 2]] });
+  });
+
+  describe("recorded provider answers (AII-2548)", () => {
+    const FIXTURES = new URL(
+      `./fixtures/provider-errors/codex-app-server-${pinnedRunnerVersion("CODEX_CLI_VERSION")}/`,
+      import.meta.url,
+    );
+    const lines = (file: string): Msg[] =>
+      readFileSync(new URL(`${file}.jsonl`, FIXTURES), "utf8")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => JSON.parse(line.replaceAll("THREAD", "th1").replaceAll("TURN", "tu1")) as Msg);
+
+    const driveFixture = (file: string): Promise<CodexTransportResult> => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          for (const line of lines(file)) s.send(line);
+        }
+      });
+      return drive(server);
+    };
+
+    it.each([
+      ["api_usage_limit", "ACCOUNT_USAGE_LIMIT"],
+      ["api_quota", "ACCOUNT_USAGE_LIMIT"],
+      ["api_401", "PROVIDER_AUTH"],
+      ["api_404", "PROVIDER_CONFIG"],
+      ["api_rate", "PROVIDER_RATE_LIMITED"],
+    ])("%s.jsonl gives %s", async (file, code) => {
+      const out = await driveFixture(file);
+      const record = classifyLlmResult(out.result, { stage: "planning", attempt: 1, expectsStructuredOutput: false });
+      expect(record.code).toBe(code);
+    });
+
+    it("does not take a record from an error that will be retried", async () => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send({ method: "error", params: { error: { message: "x", codexErrorInfo: "usageLimitExceeded" }, willRetry: true, threadId: "th1", turnId: "tu1" } });
+          s.send(completed({ status: "failed", error: { message: "boom" } }));
+        }
+      });
+      const out = await drive(server);
+      expect(out.result.providerError).toBeUndefined();
+    });
+
+    it("does not take a record from a notification of another turn", async () => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send({ method: "error", params: { error: { message: "x", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 404 } } }, willRetry: false, threadId: "th1", turnId: "other" } });
+          s.send(completed({ status: "failed", error: { message: "boom" } }));
+        }
+      });
+      const out = await drive(server);
+      expect(out.result.providerError).toBeUndefined();
+    });
+
+    it("does not take a record from a notification of another thread", async () => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          ack(m, s);
+          s.send({ method: "error", params: { error: { message: "x", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 404 } } }, willRetry: false, threadId: "other", turnId: "tu1" } });
+          s.send(completed({ status: "failed", error: { message: "boom" } }));
+        }
+      });
+      const out = await drive(server);
+      expect(out.result.providerError).toBeUndefined();
+    });
+
+    it("validates an early notification's saved turn id once the acknowledgement arrives", async () => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          s.send({ method: "error", params: { error: { message: "x", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 404 } } }, willRetry: false, threadId: "th1", turnId: "other" } });
+          ack(m, s);
+          s.send(completed({ status: "failed", error: { message: "boom" } }));
+        }
+      });
+      const out = await drive(server);
+      expect(out.result.providerError).toBeUndefined();
+    });
+
+    it("accepts an early notification whose turn id matches once acknowledged", async () => {
+      const server = new FakeServer((m, s) => {
+        if (handshake(m, s)) return;
+        if (m.method === "turn/start") {
+          s.send({ method: "error", params: { error: { message: "x", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 404 } } }, willRetry: false, threadId: "th1", turnId: "tu1" } });
+          ack(m, s);
+          s.send(completed({ status: "failed", error: { message: "boom" } }));
+        }
+      });
+      const out = await drive(server);
+      expect(out.result.providerError).toEqual({ httpStatus: 404 });
+    });
   });
 
   it("resumes a saved thread: initialize, thread/resume, then turn/start with the prompt", async () => {

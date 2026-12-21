@@ -128,6 +128,29 @@ A builder makes a value a test passes in. A harness makes something the code und
 
 **Per-file helpers.** A test file keeps a helper over a harness for what only it needs, most often a function that installs `fakeFetch` with the routes one service answers in that file, each with the reply production's handler sends, such as `commentTriggerApi` in `webhook.test.ts`. `MockRequest` and `MockResponse`, a request and response pair for calling an HTTP handler directly, are still copied across the files that do so; they are not a harness yet.
 
+### Recorded provider answers
+
+`src/__tests__/fixtures/provider-errors/` holds the raw answers of the pinned Claude Code and Codex, one folder per tool and version (`claude-<version>`, `codex-exec-<version>`, `codex-app-server-<version>`). Each file is `<case>.jsonl`, the events that tool emitted for one HTTP status, set of headers and body. `src/__tests__/provider-errors.test.ts` reads them through the real parsers and pins the failure code each one classifies to; `src/__tests__/provider-errors-version.test.ts` fails when the version pinned in `Dockerfile.session` changes and no recording of that version exists.
+
+**Record again whenever `CLAUDE_CODE_VERSION` or `CODEX_CLI_VERSION` in `Dockerfile.session` changes.** The recorder runs the pinned tools inside the runner image with `--network none` and a false token, so it needs no network and no real key:
+
+```bash
+npm run record:provider-errors
+```
+
+which runs, from the repository root:
+
+```bash
+docker run --rm --network none --entrypoint node \
+  -v "$PWD:/repo" -w /repo \
+  "${RUNNER_IMAGE:-ghcr.io/builddownai/ai-implement-runner:next}" \
+  scripts/record-provider-errors.mjs
+```
+
+The image's default entrypoint is the session bootstrap, so `--entrypoint node` is required and only the script follows the image. Set `RUNNER_IMAGE` to the release image whose answers you want. The script writes into the repository folder, so commit the new folder. A second run gives the same bytes: the local port and the reset time are normalised.
+
+A recorded answer that changed in a way the classifier reads needs its expected code updated in `src/__tests__/provider-errors.test.ts`, not only the file committed.
+
 ## Rules for a reliable test
 
 1. **The verdict does not depend on the clock.** A wall-clock limit or a fixed sleep is never the proof. Example: [Restate Timing rules](restate-testing.md#timing-rules), rule 5, compares recorded completion and wake-up times to prove that cancellation interrupts a backed-off wait.

@@ -1,11 +1,13 @@
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
+import { helpersJs } from "../helpers.js";
 import { reportsHtml, reportsScript } from "../pages/reports.js";
 import type { FleetReport } from "../../report-card.js";
 import { makeJob } from "../../__tests__/helpers/builders.js";
 
 describe("reports page", () => {
   it("declares expected element ids", () => {
+    expect(reportsHtml).toContain('<span id="reports-repo-count">');
     for (const id of [
       "reports-days",
       "reports-repo-count",
@@ -31,6 +33,81 @@ describe("reports page", () => {
     expect(reportsHtml).toContain("Outcomes");
     expect(reportsHtml).toContain("Planning A/B");
     expect(reportsHtml).toContain("Runaways");
+  });
+
+  it("names the outcome KPIs plainly and drops the two wrong texts", () => {
+    expect(reportsHtml).toContain("Jobs approved at the first review");
+    expect(reportsHtml).toContain("Merged pull requests that needed a human change after approval");
+    expect(reportsHtml).not.toContain("Approved on first dispatch");
+    expect(reportsHtml).not.toContain("Human edits after merge");
+  });
+
+  it("gives each card a plain subtitle", () => {
+    for (const text of [
+      "What the pipeline did in the period: jobs, results and cost, for each repo and each model.",
+      "Each project sends its issues by turn to the first or the second row of models of a stage, with the share that the project sets. A moved issue did not run on the model of its group. It stays in the Issues count and is not in the other figures.",
+      "Results of the jobs that write code",
+      "Issues with at least one approved job",
+      "Jobs of issues that had a planning job before, compared with jobs that had none",
+      "Issues that are not merged and have 3 or more jobs, or 3 or more failures in a row",
+      "The last agent call of each job",
+      "&middot; One row for each repo of this orchestrator",
+      "One row for each stage and model. The result columns have a value only for the implementation stage.",
+    ]) {
+      expect(reportsHtml).toContain(text);
+    }
+  });
+
+  it("ends with a glossary card naming every word as the first cell of its row", () => {
+    const dom = new JSDOM(`<!DOCTYPE html><body>${reportsHtml}</body>`);
+    const card = dom.window.document.getElementById("reports-glossary");
+    expect(card).not.toBeNull();
+    expect(card!.querySelector(".card-title")!.textContent).toBe("Words on this page");
+    expect(Array.from(card!.querySelectorAll("thead th"), cell => cell.textContent)).toEqual(["Word", "Meaning"]);
+    expect(Array.from(card!.querySelectorAll("tbody tr"), row => row.querySelector("td")!.textContent)).toEqual([
+      "Job",
+      "Completed, Failed",
+      "Merged",
+      "Stage",
+      "Call",
+      "Tokens in",
+      "Estimate",
+      "Pass",
+      "One-shot",
+      "Approved",
+      "Eventual",
+      "Stopped jobs",
+      "Avg duration",
+      "Escape rate",
+      "Group (first, second)",
+      "Moved issues",
+      "Planned, Unplanned",
+      "Runaway",
+      "Usage",
+    ]);
+    expect(Array.from(card!.querySelectorAll("tbody tr"), row => row.querySelectorAll("td")[1]!.textContent)).toEqual([
+      "One run that the orchestrator started: a plan, a build, a review fix, or a knowledge graph refresh.",
+      "Completed: the job finished its work. Failed: the job failed, or its pull request was not approved. A job that timed out or did not start is in neither column.",
+      "Issues whose pull request was merged and that the orchestrator then set to Done.",
+      "Planning writes the plan. Implementation writes the code. Review checks the code.",
+      "One start of the AI agent for one task. One call can contain many model requests.",
+      "The tokens sent to the model, cache tokens included.",
+      "A cost calculated from the price list, for calls that reported no cost. A cost cell shows the total, then the estimate part of it.",
+      "One cycle of implement and review inside a job.",
+      "The share of jobs that the review approved at the first pass. A job with no known first result is not counted.",
+      "The share of jobs whose last review in the run approved the change. It is not a GitHub approval and not a merge.",
+      "The share of issues with at least one approved job.",
+      "Jobs that ended with no result: timed out, cancelled, or no report.",
+      "The average time from the start of a job to its end. It includes the wait for a machine.",
+      "The share of merged pull requests that needed a human commit or a blocking review finding after the AI review approved them.",
+      "The first or the second row of models of a stage in the project settings. Issues go to the two groups by turn, with the share that the project sets.",
+      "Issues that did not run on the model of their group. Their jobs are not in the figures of the group.",
+      "A job is planned when its issue had a planning job before it.",
+      "An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.",
+      "Complete: both token counts are known. Partial: one is known. Unavailable: none is known.",
+    ]);
+    const body = dom.window.document.querySelector(".page-body")!;
+    expect(body.lastElementChild!.id).toBe("reports-glossary");
   });
 
   it("has a days selector with 7, 30, and 90 options", () => {
@@ -105,9 +182,12 @@ function mountPage(report: FleetReport, jobs: unknown[] = []): { win: Record<str
     status: 200,
     json: async () => (url.startsWith("/api/log") ? jobs : { content: [{ type: "text", text: JSON.stringify(report) }], isError: false }),
   });
-  win["escAttr"] = (s: string) => (win["esc"] as (value: string) => string)(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  win["esc"] = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   win["registerPage"] = () => {};
+  // The page formats durations with the shared helper, so mount the real helpers script
+  // ahead of the page, as the admin page does, rather than stubbing esc/escAttr.
+  const helpers = dom.window.document.createElement("script");
+  helpers.textContent = helpersJs;
+  dom.window.document.head.appendChild(helpers);
   const script = dom.window.document.createElement("script");
   script.textContent = reportsScript;
   dom.window.document.head.appendChild(script);
@@ -224,7 +304,7 @@ describe("reports page render", () => {
         job("A-2", attr({ outcome: "max_turns", limit: { kind: "max_turns", value: 7 } })),
       ]);
       expect(body.children[0].textContent).toContain("error");
-      expect(body.children[0].textContent).toContain("5000 ms timeout");
+      expect(body.children[0].textContent).toContain("5s timeout");
       expect(body.children[1].textContent).toContain("7 max turns");
     });
 
@@ -321,6 +401,95 @@ describe("reports page render", () => {
     expect(doc.getElementById("reports-total-cost")!.textContent).toBe("Total cost, last 30 days: $33.68 (includes $9.00 estimate)");
   });
 
+  it("shows model durations as time text and token counts as short numbers", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      byModel: [model({ avgDurationMs: 750000, tokensIn: 668791907, tokensOut: 150288 })],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const cells = Array.from(doc.querySelectorAll("#reports-model-body td"), cell => cell.textContent);
+    expect(cells[7]).toBe("668.8M");
+    expect(cells[8]).toBe("150.3K");
+    expect(cells[15]).toBe("12m 30s");
+    const row = doc.querySelector("#reports-model-body tr")!;
+    expect(row.textContent).not.toContain("750000");
+    expect(row.textContent).not.toContain("668791907");
+  });
+
+  it("shortens token counts and rolls a rounded unit up to the next one", async () => {
+    const counts: Array<number | null> = [null, 850, 10, 999949, 999999, 999999999, 1200000000];
+    const report: FleetReport = { ...baseReport, byModel: counts.map(tokensIn => model({ tokensIn })) };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const cells = Array.from(
+      doc.querySelectorAll("#reports-model-body tr"),
+      row => row.querySelectorAll("td")[7]!.textContent,
+    );
+    expect(cells).toEqual(["—", "850", "10", "999.9K", "1.0M", "1.0B", "1.2B"]);
+  });
+
+  it("shows A/B stage durations as time text and keeps absent ones as the em dash", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [
+        { projectKey: "p", stage: "planning",
+          first: abGroup({ stageAvgDurationMs: 90000 }),
+          second: abGroup({ stageAvgDurationMs: null }) },
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const rows = doc.querySelectorAll("#reports-ab-test-body tr:has(td)");
+    const stageCells = (row: Element) =>
+      Array.from(row.querySelectorAll("td"), cell => cell.textContent).slice(0, 2);
+    expect(stageCells(rows[0]!)).toEqual(["0", "1m 30s"]);
+    expect(stageCells(rows[1]!)).toEqual(["0", "—"]);
+    expect(rows[1]!.textContent).not.toContain("NaN");
+  });
+
+  it("shows A/B result durations as time text and token counts as short numbers", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [
+        { projectKey: "p", stage: "implementation",
+          first: abGroup({ avgDurationMs: 750000, tokensIn: 668791907, tokensOut: 150288 }),
+          second: abGroup({ avgDurationMs: null }) },
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const rows = doc.querySelectorAll("#reports-ab-test-body tr:has(td)");
+    const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
+    expect(cells(rows[0]!)[11]).toBe("12m 30s");
+    expect(cells(rows[0]!)[14]).toBe("668.8M");
+    expect(cells(rows[0]!)[15]).toBe("150.3K");
+    expect(cells(rows[1]!)[11]).toBe("—");
+    expect(rows[0]!.textContent).not.toContain("750000");
+    expect(rows[0]!.textContent).not.toContain("668791907");
+  });
+
+  it("labels the duration columns without a unit", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [{ projectKey: "p", stage: "implementation", first: abGroup(), second: abGroup() }],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const modelHeaders = Array.from(
+      doc.querySelectorAll("#reports-model-body")[0]!.previousElementSibling!.querySelectorAll("th"),
+      cell => cell.textContent,
+    );
+    expect(modelHeaders).toContain("Avg duration");
+    expect(modelHeaders.some(header => header.includes("(ms)"))).toBe(false);
+    const abHeaders = Array.from(
+      doc.querySelectorAll("#reports-ab-test-body th[scope=\"col\"]"),
+      cell => cell.textContent,
+    );
+    expect(abHeaders).toContain("Avg duration");
+    expect(abHeaders.some(header => header.includes("(ms)"))).toBe(false);
+  });
+
   it("starts and stays at the em dash when the read fails or the report has no cost", async () => {
     const fresh = mountPage(baseReport);
     expect(fresh.doc.getElementById("reports-total-cost")!.textContent).toBe("—");
@@ -368,7 +537,7 @@ it("renders adjacent escaped A/B groups and clears the section on refresh", asyn
   for (const row of rows) {
     const cells = row.querySelectorAll('td');
     expect(cells).toHaveLength(18);
-    expect(Array.from(cells).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '42']);
+    expect(Array.from(cells).slice(0, 2).map(cell => cell.textContent)).toEqual(['7', '0s']);
     expect(Array.from(cells).slice(15).map(cell => cell.textContent)).toEqual(['$2.00', '10', '2']);
   }
   expect(rows[0]!.textContent).toContain('<project>first<provider><model>41');
@@ -422,7 +591,7 @@ it("names the stage in planning values and shows absent ones as em dashes", asyn
   expect(oddColumns.slice(0, 2)).toEqual(["Planning jobs", "Planning avg time"]);
   expect(columnRows[0]!.querySelector("plan")).toBeNull();
   const oddRows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
-  expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0"]);
+  expect(Array.from(oddRows[0]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["3", "0s"]);
   expect(Array.from(oddRows[1]!.querySelectorAll("td")).slice(0, 2).map(cell => cell.textContent)).toEqual(["\u2014", "\u2014"]);
   // The implementation entry keeps its earlier labels, and its rows stay aligned with them.
   const implColumns = Array.from(columnRows[1]!.querySelectorAll("th"), cell => cell.textContent);

@@ -154,7 +154,7 @@ export function parseStudyAnswer(answer: string): { searches: string[]; list: st
  * A study call may write Markdown to the planner's output directory; none of it may reach the posted plan. Each file is
  * removed on its own; a file that cannot be removed gets one warning line and the rest go on.
  */
-function removeCommentFiles(workspaceDir: string): void {
+export function removeCommentFiles(workspaceDir: string): void {
   const dir = join(workspaceDir, "ai-output", "comments");
   let names: string[];
   try {

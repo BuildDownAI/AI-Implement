@@ -8,6 +8,7 @@ import {
   type AccountProfile,
   type StageAgentConfigurationV1,
 } from "../agent-config.js";
+import { copyAccountFallbacks } from "../run-config.js";
 
 const orchestratorDefaults: StageAgentConfigurationV1 = {
   version: 1,
@@ -976,5 +977,114 @@ describe("stage-under-test resolution", () => {
     expect(result.accountEntries!.planning!.map(entry => entry.accountProfileId))
       .toEqual(["claude-api", "claude-bedrock", "claude-subscription"]);
     expect(result.accountEntries!.planning![1]).toMatchObject({ accountProfileId: "claude-bedrock", model: "named" });
+  });
+});
+
+describe("one fallback order for every stage", () => {
+  const profiles: AccountProfile[] = ["A", "B", "C"].map((id, index) => ({
+    id, identity: `Profile ${id}`, revision: index + 1, agent: "claude" as const,
+    provider: "anthropic" as const, authMode: "anthropic-api-key" as const,
+  }));
+  const accounts = [
+    { accountProfileId: "A", model: "model-a" },
+    { accountProfileId: "B", model: "model-b" },
+    { accountProfileId: "C", model: "model-c" },
+  ];
+  const stageSelection = (list = accounts) => ({
+    agent: "claude" as const, provider: "anthropic" as const, model: list[0]!.model,
+    accountProfileId: list[0]!.accountProfileId, invocationTimeoutMs: 60_000, accounts: list,
+  });
+  const defaultsFor = (list = accounts): StageAgentConfigurationV1 => ({
+    version: 1, mode: "configured", stages: {
+      planning: stageSelection(list), implementation: stageSelection(list), review: stageSelection(list),
+    },
+  });
+  const inputFor = (stage: import("../agent-config.js").StageName, list = accounts) => ({
+    orchestratorDefaults: defaultsFor(list),
+    projectConfig: configuredProject({ [stage]: { abTest: true } }),
+    accountProfiles: profiles,
+  });
+  const fallbackIds = (result: ReturnType<typeof resolveStageAgentConfig>, stage: import("../agent-config.js").StageName) => {
+    if (result.mode !== "configured") throw new Error("expected configured");
+    return result.accountFallbacks[stage]?.map(entry => entry.accountProfileId);
+  };
+
+  it.each(["planning", "implementation", "review"] as const)("gives %s row 1 [B, C] and row 2 [A, C]", stage => {
+    const input = inputFor(stage);
+    expect(fallbackIds(resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "first" } }), stage)).toEqual(["B", "C"]);
+    expect(fallbackIds(resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "second" } }), stage)).toEqual(["A", "C"]);
+  });
+
+  it.each(["planning", "implementation", "review"] as const)("leaves out a %s entry that fails its check", stage => {
+    const input = inputFor(stage);
+    expect(fallbackIds(resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "first" },
+      checkAccount: entry => entry.accountProfileId === "B" ? "unsupported_combination" : null }), stage)).toEqual(["C"]);
+    expect(fallbackIds(resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "second" },
+      checkAccount: entry => entry.accountProfileId === "A" ? "unsupported_combination" : null }), stage)).toEqual(["C"]);
+  });
+
+  it("keeps entry 1 first in a row 2 list even after a subscription account", () => {
+    const subscriptionProfiles = profiles.map(profile =>
+      profile.id === "B" ? { ...profile, authMode: "claude-subscription" as const } : profile);
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaultsFor(),
+      projectConfig: configuredProject({ implementation: {
+        accountProfileId: "A", agent: "claude", provider: "anthropic", model: "model-a",
+        fallbackAccountProfileId: "B", fallbackModel: "model-b",
+      } }),
+      accountProfiles: subscriptionProfiles,
+      abTestRows: { implementation: "second" },
+    });
+    // The subscription→API filter drops paid appended defaults, but entry 1 is the
+    // operator's main account and must stay in front of the list.
+    expect(fallbackIds(result, "implementation")).toEqual(["A"]);
+  });
+
+  it.each(["planning", "implementation", "review"] as const)("copies row 2 entry 1 with only the StageAccount keys for %s", stage => {
+    const result = resolveStageAgentConfig({ ...inputFor(stage), abTestRows: { [stage]: "second" } });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    const first = result.accountFallbacks[stage]![0]!;
+    const six = ["accountProfileId", "agent", "authMode", "model", "profileRevision", "provider"];
+    expect(Object.keys(first).sort()).toEqual(stage === "planning" ? [...six, "otherRow"].sort() : six);
+    expect(first).not.toHaveProperty("invocationTimeoutMs");
+    // The stored list must survive the runner's strict copier for every stage.
+    expect(() => copyAccountFallbacks(result.accountFallbacks)).not.toThrow();
+  });
+
+  it("marks exactly the other A/B row for planning on row 1 and row 2", () => {
+    const input = inputFor("planning");
+    const row1 = resolveStageAgentConfig({ ...input, abTestRows: { planning: "first" } });
+    const row2 = resolveStageAgentConfig({ ...input, abTestRows: { planning: "second" } });
+    if (row1.mode !== "configured" || row2.mode !== "configured") throw new Error("expected configured");
+    expect(row1.accountFallbacks.planning!.map(entry => [entry.accountProfileId, entry.otherRow === true])).toEqual([["B", true], ["C", false]]);
+    expect(row2.accountFallbacks.planning!.map(entry => [entry.accountProfileId, entry.otherRow === true])).toEqual([["A", true], ["C", false]]);
+    expect(row1.accountFallbacks.planning!.filter(entry => entry.otherRow).length).toBe(1);
+    expect(row2.accountFallbacks.planning!.filter(entry => entry.otherRow).length).toBe(1);
+  });
+
+  it.each(["implementation", "review"] as const)("never marks a %s entry even under its own A/B row", stage => {
+    const input = inputFor(stage);
+    for (const row of ["first", "second"] as const) {
+      const result = resolveStageAgentConfig({ ...input, abTestRows: { [stage]: row } });
+      if (result.mode !== "configured") throw new Error("expected configured");
+      expect(result.accountFallbacks[stage]?.some(entry => entry.otherRow)).toBe(false);
+    }
+  });
+
+  it("sets no mark without a planning A/B row", () => {
+    const result = resolveStageAgentConfig({ ...inputFor("planning"), abTestRows: undefined });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountFallbacks.planning?.some(entry => entry.otherRow)).toBe(false);
+  });
+
+  it.each(["first", "second"] as const)("keeps the other row but does not mark it when it matches the run on row %s", row => {
+    const list = row === "first"
+      ? [{ accountProfileId: "A", model: "model-a" }, { accountProfileId: "B", model: "model-a" }, { accountProfileId: "C", model: "model-c" }]
+      : [{ accountProfileId: "A", model: "model-b" }, { accountProfileId: "B", model: "model-b" }, { accountProfileId: "C", model: "model-c" }];
+    const result = resolveStageAgentConfig({ ...inputFor("planning", list), abTestRows: { planning: row } });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    const other = row === "first" ? "B" : "A";
+    expect(result.accountFallbacks.planning?.map(entry => entry.accountProfileId)).toContain(other);
+    expect(result.accountFallbacks.planning?.some(entry => entry.otherRow)).toBe(false);
   });
 });
