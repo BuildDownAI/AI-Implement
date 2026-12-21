@@ -465,14 +465,15 @@ call reads only the marked entry through `InvokeParams.otherRow`, and uses the
 stage's own account when no entry is marked.
 
 The same credential grant binds the chosen profile and every fallback profile for
-each stage, within the 16-binding cap. Preparation trims fallback tails across
-stages to fit the cap while preserving each chosen account and fallback prefix.
+each stage, within the 16-binding cap. Preparation trims unmarked fallback tails
+across stages to fit the cap while preserving each chosen account, its fallback
+prefix, and the planning entry marked `otherRow: true` with its binding.
 Preparation checks credential readiness only for the chosen profile;
 fallback credentials are issued only on checkout. The model-auth server authorizes
 fallbacks from the frozen row's provider, revision and auth mode after checking the
 grant binding. No credential values or credential references enter this list.
 The runner forwards it to stage executor options. Implement, review and planning switch to
-the next account when an account reaches its usage limit or fails to sign in (planning repeats the failed study or plan call there; the plan check never moves); exhausted accounts stop
+the next account on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG` (planning repeats the failed study or plan call there; the plan check never moves); exhausted accounts stop
 the stage, preserving partial work for a draft PR when available.
 
 
