@@ -4351,6 +4351,175 @@ describe("classifyTemplate", () => {
   });
 });
 
+describe("updateProjectSettingsAction (AII-2508)", () => {
+  const TEAM = "UPDATE-ONLY";
+  // Every column carries a non-default value, so a reset by the builder shows up in the row diff.
+  const FULL = makeMapping({
+    owner: "BuildDownAI",
+    repo: "skills",
+    workflowFile: "custom.yml",
+    defaultBranch: "testing",
+    maxInProgressAiIssues: 7,
+    executionMode: "fly-machines",
+    sessionMode: "hybrid",
+    machineCpuKind: "performance",
+    machineCpus: 4,
+    machineMemoryMb: 8192,
+    planningEnabled: true,
+    planningWorkflowFile: "plan-custom.yml",
+    autoApprovePlans: false,
+    autoMerge: true,
+    extraEnv: { SUPER_SECRET: "leak-me", OTHER: "kept" },
+    provider: "anthropic",
+    ticketingProvider: "linear",
+    ticketingConfig: { kind: "linear" },
+    awsRegion: "us-east-1",
+    paused: true,
+    maxTurns: 12,
+    maxIterations: 3,
+    maxJobMinutes: 45,
+    branchPrefix: "pr",
+    skillsRepo: "https://github.com/BuildDownAI/skills",
+    referenceRepos: [{ repo: "https://github.com/BuildDownAI/ref", path: "ref" }],
+    sensitiveAddPatterns: ["secrets/**"],
+    sensitiveAllowPatterns: ["public/**"],
+    dependencyTokenScope: "installation",
+    memoryProviderId: "sidecar",
+    reviewers: [{ id: "gap-analysis", gates: true, maxTurns: 5 }],
+    prDispatchBudget: 2,
+    reviewFixLifecycle: "restate",
+    trustedReviewAuthors: ["trusted"],
+    reviewProcess: "claude-code-review",
+  });
+  const row = (team = TEAM) => dedup.getDb().prepare("SELECT * FROM mappings WHERE team_key = ?").get(team) as Record<string, unknown> | undefined;
+
+  function registry(): ProviderRegistry {
+    return { forMapping: async () => provider, forAllMappings: async () => [provider], invalidate: vi.fn() } as unknown as ProviderRegistry;
+  }
+
+  it("changes only the named column, leaving every other column (Extra Env included) as stored", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const reg = registry();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, false, adminConfig("secret"), reg);
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: false, changed: { maxTurns: { from: 12, to: 30 } } });
+    expect(row()).toEqual({ ...before, max_turns: 30 });
+    expect(reg.invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a non-default provider and awsRegion when another setting changes", () => {
+    // bedrock requires github-actions, so provider and executionMode cannot both be non-default at once.
+    config.upsertMapping(TEAM, makeMapping({ provider: "bedrock", awsRegion: "us-east-1", maxTurns: null }));
+    const before = row();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: false, changed: { maxTurns: { from: null, to: 30 } } });
+    expect(row()).toEqual({ ...before, max_turns: 30 });
+  });
+
+  it("refuses an empty settings object before reading the mapping", () => {
+    const result = admin.updateProjectSettingsAction("NO-SUCH-TEAM", {}, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: false, code: "no-settings" });
+  });
+
+  it("refuses an unknown team key and writes nothing", () => {
+    const result = admin.updateProjectSettingsAction("NO-SUCH-TEAM", { maxTurns: 5 }, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: false, code: "mapping-not-found" });
+    expect(row("NO-SUCH-TEAM")).toBeUndefined();
+  });
+
+  it("returns the save's own message for a value buildMappingFromBody refuses, and writes nothing", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const result = admin.updateProjectSettingsAction(TEAM, { machineCpus: 0 }, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: false, code: "invalid", error: "CPUs must be a whole number of 1 or more." });
+    expect(row()).toEqual(before);
+  });
+
+  it("dryRun reports the changes but writes nothing, starts no sync and does not invalidate the registry", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const reg = registry();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, true, adminConfig("secret"), reg);
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: true, changed: { maxTurns: { from: 12, to: 30 } } });
+    expect(row()).toEqual(before);
+    expect(queue.getWorkflowSyncByTeam(TEAM)).toBeNull();
+    expect(reg.invalidate).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing when every sent value equals the stored value", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const reg = registry();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 12, autoMerge: true }, false, adminConfig("secret"), reg);
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: false, changed: {} });
+    expect(row()).toEqual(before);
+    expect(queue.getWorkflowSyncByTeam(TEAM)).toBeNull();
+    expect(reg.invalidate).not.toHaveBeenCalled();
+  });
+
+  it("refuses a change to fly-machines when the project cannot use Fly, including under dryRun", () => {
+    const gha = makeMapping({ provider: "anthropic", executionMode: "github-actions" });
+    config.upsertMapping(TEAM, gha);
+    const before = row();
+    for (const dryRun of [false, true]) {
+      const result = admin.updateProjectSettingsAction(TEAM, { executionMode: "fly-machines" }, dryRun, adminConfig("secret"), registry());
+      expect(result).toEqual({ ok: false, code: "fly-not-eligible", reason: "no Fly sessions app configured (FLY_SESSIONS_APP)" });
+      expect(row()).toEqual(before);
+    }
+  });
+
+  it("null clears a nullable setting and resets reviewers to the default", () => {
+    config.upsertMapping(TEAM, FULL);
+    const cleared = admin.updateProjectSettingsAction(TEAM, { awsRegion: null }, false, adminConfig("secret"), registry());
+    expect(cleared).toMatchObject({ ok: true, changed: { awsRegion: { from: "us-east-1", to: null } } });
+    expect(row()?.aws_region).toBeNull();
+
+    const repos = admin.updateProjectSettingsAction(TEAM, { referenceRepos: null }, false, adminConfig("secret"), registry());
+    expect(repos).toMatchObject({ ok: true, changed: { referenceRepos: { from: FULL.referenceRepos, to: null } } });
+    expect(row()?.reference_repos).toBeNull();
+
+    const reviewers = admin.updateProjectSettingsAction(TEAM, { reviewers: null }, false, adminConfig("secret"), registry());
+    expect(reviewers).toMatchObject({ ok: true, changed: { reviewers: { from: FULL.reviewers, to: null } } });
+    expect(row()?.reviewers).toBeNull();
+  });
+
+  it("keeps Extra Env, the repository and the tracker configuration from the stored mapping, and never reports Extra Env", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const result = admin.updateProjectSettingsAction(
+      TEAM,
+      {
+        maxTurns: 30,
+        owner: "evil-org",
+        repo: "evil-repo",
+        extraEnv: { LEAKED: "value" },
+        ticketingProvider: "jira",
+        ticketingConfig: { kind: "jira", jql: "project = EVIL", repoFieldValue: "evil" },
+      } as unknown as AdminModule.UpdateProjectSettingsPatch,
+      false,
+      adminConfig("secret"),
+      registry(),
+    );
+    expect(result).toMatchObject({ ok: true, changed: { maxTurns: { from: 12, to: 30 } } });
+    expect(JSON.stringify(result)).not.toContain("SUPER_SECRET");
+    expect(JSON.stringify(result)).not.toContain("leak-me");
+    expect(JSON.stringify(result)).not.toContain("LEAKED");
+    expect(row()).toEqual({ ...before, max_turns: 30 });
+  });
+
+  it("starts no workflow sync for a maxTurns change, and starts one with a syncJobId for a workflowFile change", () => {
+    config.upsertMapping(TEAM, FULL);
+    const turns = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, false, adminConfig("secret"), registry());
+    expect(turns).toMatchObject({ ok: true });
+    expect(queue.getWorkflowSyncByTeam(TEAM)).toBeNull();
+
+    const sync = admin.updateProjectSettingsAction(TEAM, { workflowFile: "other.yml" }, false, adminConfig("secret"), registry());
+    expect(sync).toMatchObject({ ok: true, changed: { workflowFile: { from: "custom.yml", to: "other.yml" } } });
+    if (!sync.ok || sync.syncJobId === undefined) throw new Error("expected a sync job id");
+    expect(queue.getWorkflowSyncById(sync.syncJobId)?.teamKey).toBe(TEAM);
+  });
+});
+
 describe("async sync on mapping upsert", () => {
   it("returns 202 with a syncJobId, no inline sync field, and persists the mapping", async () => {
     const token = await login("secret");

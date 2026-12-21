@@ -35,6 +35,9 @@ import {
   pauseProjectTool,
   setProjectRunLimitTool,
   addProjectTool,
+  ADD_PROJECT_DESCRIPTION,
+  updateProjectSettingsTool,
+  UpdateProjectSettingsArgsSchema,
   setProjectAgentModeTool,
   SetProjectAgentModeArgsSchema,
   setProjectExecutionModeTool,
@@ -66,7 +69,7 @@ import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
 import type { PreflightCheckResult, RefreshOutcome } from "../kg-refresh.js";
 import type { KgRefreshToolDeps } from "../restate/kg-refresh-production.js";
-import { getMappings, type RepoMapping } from "../config.js";
+import { getMappings, mappingRowExists, type RepoMapping } from "../config.js";
 import { setOrchestratorSetting } from "../orchestrator-settings.js";
 import { initSettingsTable } from "../runner-mode.js";
 import { FLY_MACHINE_PROFILE_DEFAULTS, mergeProfile, type FlyMachineProfileConfig } from "../restate/fly-machine-profile.js";
@@ -78,6 +81,7 @@ import { getIssueReportCard, getFleetReport } from "../report-card.js";
 import {
   setProjectAgentModeAction,
   setProjectExecutionModeAction,
+  updateProjectSettingsAction,
   setRunnerModeAction,
   pauseProjectAction,
   setRunLimitAction,
@@ -116,6 +120,7 @@ vi.mock("../fly-machines.js", async (importOriginal) => ({
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
   getMappings: vi.fn(),
+  mappingRowExists: vi.fn(() => false),
 }));
 
 // The six non-kg-refresh writes call these action functions verbatim (AII-713) — mocked
@@ -126,6 +131,7 @@ vi.mock("../admin.js", () => ({
   putProjectAgentConfigAction: vi.fn(),
   setProjectAgentModeAction: vi.fn(),
   setProjectExecutionModeAction: vi.fn(),
+  updateProjectSettingsAction: vi.fn(),
   setRunnerModeAction: vi.fn(),
   pauseProjectAction: vi.fn(),
   setRunLimitAction: vi.fn(),
@@ -388,6 +394,82 @@ describe("tool()", () => {
 
       expect(handlerBody).toHaveBeenCalledOnce();
       expect(logSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  // ---- AII-2511: a machine caller is admitted to a write only by a declared grant it
+  // holds, never by its `user` role alone. The first user-role write is unpark_issue.
+  describe("machine callers on writes (AII-2511)", () => {
+    function userWrite(opts: { grant?: "deploy" } = {}) {
+      const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+      const handler = tool(
+        { description: "d", input: z.object({}), role: "user", operation: "write", ...(opts.grant ? { grant: opts.grant } : {}) },
+        handlerBody,
+      );
+      return { handler, handlerBody };
+    }
+
+    it.each([
+      ["human user", HUMAN_USER],
+      ["human admin", { kind: "human", email: "admin@example.com", role: "admin", grants: [] } as Caller],
+      ["system", SYSTEM_ADMIN],
+    ])("admits a %s to a user-role write", async (_label, caller) => {
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller, args: {} });
+      expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+      expect(handlerBody).toHaveBeenCalledOnce();
+    });
+
+    it("refuses a grantless service caller admitted only by role: user, without running the handler", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller: serviceCaller(), args: {} });
+      expect(result).toEqual({
+        isError: true,
+        content: [{ type: "text", text: "forbidden: my_user_write is not available to a machine caller" }],
+      });
+      expect(handlerBody).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=my_user_write actor=control-plane role=user result=forbidden kind=service",
+      );
+      logSpy.mockRestore();
+    });
+
+    it("refuses a service caller holding an unrelated grant", async () => {
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller: serviceCaller({ grants: ["deploy"] }), args: {} });
+      expect(result.content[0].text).toBe("forbidden: my_user_write is not available to a machine caller");
+      expect(handlerBody).not.toHaveBeenCalled();
+    });
+
+    it("admits a service caller holding the grant the write declares", async () => {
+      const { handler, handlerBody } = userWrite({ grant: "deploy" });
+      const result = await handler(fakeContext("my_user_write"), { caller: serviceCaller({ grants: ["deploy"] }), args: {} });
+      expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+      expect(handlerBody).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the admin-role refusal for a service caller on an admin write", async () => {
+      const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+      const handler = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
+      const result = await handler(fakeContext("my_admin_write"), { caller: serviceCaller(), args: {} });
+      expect(result.content[0].text).toBe("forbidden: my_admin_write requires the admin role");
+      expect(handlerBody).not.toHaveBeenCalled();
+    });
+
+    it("keeps the user-role refusal for a caller whose role is null", async () => {
+      const { handler, handlerBody } = userWrite();
+      const result = await handler(fakeContext("my_user_write"), { caller: NO_ROLE, args: {} });
+      expect(result.content[0].text).toBe("forbidden: my_user_write requires the user role");
+      expect(handlerBody).not.toHaveBeenCalled();
+    });
+
+    it("keeps a user read open to a grantless service caller", async () => {
+      const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+      const handler = tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody);
+      const result = await handler(fakeContext("my_user_read"), { caller: serviceCaller(), args: {} });
+      expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+      expect(handlerBody).toHaveBeenCalledOnce();
     });
   });
 });
@@ -2325,6 +2407,7 @@ describe("migrated write handlers (AII-713)", () => {
 
   describe("add_project", () => {
     it("has no separate pre-validation — a partial args object reaches upsertMappingAction through ctx.run, whose own 400 comes back verbatim", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 400, body: { error: "teamKey, owner, and repo are required" } });
       const runCalls: RunCall[] = [];
       const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
@@ -2338,6 +2421,7 @@ describe("migrated write handlers (AII-713)", () => {
     });
 
     it("on a full args set, calls upsertMappingAction and returns its success body verbatim", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "AII", syncJobId: 5 } });
       const args = { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main" };
       const runCalls: RunCall[] = [];
@@ -2349,6 +2433,43 @@ describe("migrated write handlers (AII-713)", () => {
         options: { maxRetryAttempts: 1 },
         result: { status: 202, body: { teamKey: "AII", syncJobId: 5 } },
       }]);
+    });
+
+    it("refuses an existing project before the action, journals null, and changes nothing", async () => {
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockClear();
+      vi.mocked(mappingRowExists).mockReturnValueOnce(true);
+      const runCalls: RunCall[] = [];
+      const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
+      expect(result).toEqual({
+        isError: true,
+        content: [{ type: "text", text: "project-exists: AII. Use update_project_settings to change it." }],
+      });
+      expect(upsertMappingAction).not.toHaveBeenCalled();
+      expect(runCalls).toEqual([{ name: "upsert-mapping", options: { maxRetryAttempts: 1 }, result: null }]);
+    });
+
+    it("treats only stored rows as projects, so an inherited name such as constructor reaches the action", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "constructor", syncJobId: 6 } });
+      const result = await addProjectTool(fakeContext("add_project"), {
+        caller: admin, args: { teamKey: "constructor", owner: "org", repo: "repo", defaultBranch: "main" },
+      });
+      expect(result.isError).toBeUndefined();
+      expect(upsertMappingAction).toHaveBeenCalledWith(
+        { teamKey: "constructor", owner: "org", repo: "repo", defaultBranch: "main" },
+        expect.any(Object),
+        expect.any(Object),
+      );
+    });
+
+    it("describes add as create-only, while update keeps the stored-value guidance", () => {
+      expect(ADD_PROJECT_DESCRIPTION).toContain("Create a project mapping");
+      expect(ADD_PROJECT_DESCRIPTION).toContain("project-exists");
+      expect(ADD_PROJECT_DESCRIPTION).toContain("update_project_settings");
+      for (const key of ["reviewers", "trustedReviewAuthors", "reviewProcess"] as const) {
+        expect(addProjectArgsSchema.shape[key].description).not.toContain("Omit to keep the stored value");
+        expect(UpdateProjectSettingsArgsSchema.shape.settings.shape[key].description).toContain("Omit to keep the stored value");
+      }
     });
 
     // AII-720: the tool description promises "pass null to reset to the default" for
@@ -2399,6 +2520,142 @@ describe("migrated write handlers (AII-713)", () => {
         teamKey: "AII", owner: "org", repo: "repo",
         trustedReviewAuthors: [123],
       }).success).toBe(false);
+    });
+  });
+
+  describe("update_project_settings", () => {
+    it("journals one ctx.run with the team key, settings and dryRun, and returns the action's reply", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      const runCalls: RunCall[] = [];
+      const result = await updateProjectSettingsTool(fakeContext("update_project_settings", runCalls), {
+        caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 } },
+      });
+      expect(updateProjectSettingsAction).toHaveBeenCalledWith("AII", { maxTurns: 30 }, false, expect.any(Object), expect.any(Object));
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      expect(runCalls).toEqual([{
+        name: "update-project-settings",
+        options: { maxRetryAttempts: 1 },
+        result: { ok: true, teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } } },
+      }]);
+    });
+
+    it.each([
+      ["no-settings", { ok: false, code: "no-settings" }],
+      ["mapping-not-found", { ok: false, code: "mapping-not-found" }],
+    ] as const)("returns the bare refusal %s", async (text, result) => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue(result);
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 } },
+      })).toEqual({ isError: true, content: [{ type: "text", text }] });
+    });
+
+    it("returns the save's own message for a refused value", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "invalid", error: "CPUs must be a whole number of 1 or more." });
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { machineCpus: 0 } },
+      })).toEqual({ isError: true, content: [{ type: "text", text: "CPUs must be a whole number of 1 or more." }] });
+    });
+
+    it("prefixes a Fly refusal with fly-not-eligible", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: false, code: "fly-not-eligible", reason: "no Fly sessions app configured (FLY_SESSIONS_APP)",
+      });
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { executionMode: "fly-machines" } },
+      })).toEqual({ isError: true, content: [{ type: "text", text: "fly-not-eligible: no Fly sessions app configured (FLY_SESSIONS_APP)" }] });
+    });
+
+    it("passes dryRun: true through and omits syncJobId when the action returns none", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: true, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      const result = await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 }, dryRun: true },
+      });
+      expect(updateProjectSettingsAction).toHaveBeenCalledWith("AII", { maxTurns: 30 }, true, expect.any(Object), expect.any(Object));
+      expect(JSON.parse(result.content[0].text)).not.toHaveProperty("syncJobId");
+      expect(JSON.parse(result.content[0].text).dryRun).toBe(true);
+    });
+
+    it("includes syncJobId when the action returns one", async () => {
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: false,
+        changed: { workflowFile: { from: "a.yml", to: "b.yml" } }, syncJobId: 17,
+      });
+      const result = await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: admin, args: { teamKey: "AII", settings: { workflowFile: "b.yml" } },
+      });
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ syncJobId: 17 });
+    });
+
+    it("audits the changed field names and dryRun, never an Extra Env name or value", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({
+        ok: true, teamKey: "AII", dryRun: true, changed: { maxTurns: { from: 12, to: 30 } },
+      });
+      await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
+        args: { teamKey: "AII", settings: { maxTurns: 30 }, dryRun: true },
+      });
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=update_project_settings actor=admin@example.com role=admin result=ok kind=human teamKey=AII changed=maxTurns dryRun=true",
+      );
+      const logged = logSpy.mock.calls.flat().join(" ");
+      expect(logged).not.toContain("SUPER_SECRET");
+      expect(logged).not.toContain("leak-me");
+      logSpy.mockRestore();
+    });
+
+    it("audits changed=none for a refused call", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "no-settings" });
+      await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
+        args: { teamKey: "AII", settings: {} },
+      });
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=update_project_settings actor=admin@example.com role=admin result=error kind=human teamKey=AII changed=none dryRun=false",
+      );
+      logSpy.mockRestore();
+    });
+
+    it("refuses a caller without the admin role before the action runs", async () => {
+      vi.mocked(updateProjectSettingsAction).mockClear();
+      expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: HUMAN_USER, args: { teamKey: "AII", settings: { maxTurns: 30 } },
+      })).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: update_project_settings requires the admin role" }] });
+      expect(updateProjectSettingsAction).not.toHaveBeenCalled();
+    });
+
+    it("requires teamKey and settings at the schema level", () => {
+      expect(UpdateProjectSettingsArgsSchema.safeParse({}).success).toBe(false);
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII" }).success).toBe(false);
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ settings: {} }).success).toBe(false);
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII", settings: {} }).success).toBe(true);
+    });
+
+    it("refuses unknown and excluded setting names rather than stripping them", () => {
+      for (const settings of [
+        { notASetting: 1 },
+        { extraEnv: { A: "b" } },
+        { owner: "org" },
+        { repo: "repo" },
+        { ticketingProvider: "jira" },
+        { ticketingConfig: { kind: "jira" } },
+      ]) {
+        expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII", settings }).success, JSON.stringify(settings)).toBe(false);
+      }
+      expect(UpdateProjectSettingsArgsSchema.safeParse({ teamKey: "AII", settings: { maxTurns: 30 }, extra: 1 }).success).toBe(false);
+    });
+
+    it("accepts null to clear awsRegion and referenceRepos", () => {
+      expect(UpdateProjectSettingsArgsSchema.safeParse({
+        teamKey: "AII", settings: { awsRegion: null, referenceRepos: null },
+      }).success).toBe(true);
     });
   });
 
@@ -2485,6 +2742,7 @@ describe("add_project uses the registry the boot shares (AII-713 review)", () =>
     const registry = makeRegistry();
     setProviderRegistry(registry);
     try {
+      vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "AII" } });
       await addProjectTool(fakeContext("add_project"), { caller: SYSTEM_ADMIN, args: { teamKey: "AII", owner: "o", repo: "r", defaultBranch: "main" } });
       expect(upsertMappingAction).toHaveBeenLastCalledWith(expect.objectContaining({ teamKey: "AII" }), expect.anything(), registry);
@@ -3324,13 +3582,14 @@ describe("model administration acceptance through shared actions", () => {
     const docs = readFileSync("docs/mcp-server.md", "utf8");
     for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
       expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service[name]).toBe(handler);
-      expect(docs).toContain(`| \`${name}\` | admin |`);
+      // unpark_issue is the sole user-role write (AII-2511); every other write is admin.
+      expect(docs).toContain(`| \`${name}\` | ${name === "unpark_issue" ? "user" : "admin"} |`);
     }
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(28);
-    expect(docs).toContain("twenty-eight declared write handlers");
+    expect(writes).toBe(29);
+    expect(docs).toContain("twenty-nine declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });
@@ -3568,12 +3827,12 @@ describe("unpark_issue (AII-2018)", () => {
     breaker.markTripNotified(issueId, phase);
   }
 
-  it("clears all phases, counters and notices in one journaled step and audits the resolved identity", async () => {
+  it("clears all phases, counters and notices for a human user and audits exactly one success line", async () => {
     park();
     park("tracker-id", "planning");
     const audit = vi.spyOn(console, "log").mockImplementation(() => {});
     const calls: RunCall[] = [];
-    const result = await call({ identifier: "con-146" }, SYSTEM_ADMIN, calls);
+    const result = await call({ identifier: "con-146" }, HUMAN_USER, calls);
     expect(result.isError).toBeUndefined();
     expect(parse(result)).toEqual({ identifier: "con-146", issueId: "tracker-id", unparked: true });
     expect(calls).toHaveLength(1);
@@ -3583,7 +3842,10 @@ describe("unpark_issue (AII-2018)", () => {
     for (const row of rows()) expect(row).toMatchObject({
       parked_at: null, consecutive_failures: 0, trip_notified_at: null, pr_budget_notified_at: null,
     });
-    expect(audit.mock.calls.some(c => String(c[0]).includes("identifier=con-146 issue=tracker-id phase=all"))).toBe(true);
+    expect(audit.mock.calls.map(c => String(c[0])).filter(line => line.startsWith("[mcp] write tool=unpark_issue")))
+      .toEqual([
+        "[mcp] write tool=unpark_issue actor=user@example.com role=user result=ok kind=human identifier=con-146 issue=tracker-id phase=all",
+      ]);
   });
 
   it("clears only the specified phase", async () => {
@@ -3602,6 +3864,40 @@ describe("unpark_issue (AII-2018)", () => {
     const result = await call({ identifier: "CON-999" });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toBe("no dispatch record for CON-999");
+    expect(rows()).toEqual(before);
+  });
+
+  it("unparks an issue parked before its first dispatch through the breaker row's identifier", async () => {
+    db.prepare("DELETE FROM dispatch_log").run();
+    breaker.parkIssue("parked-id", "implementation", "tracker_setup_refused", { project: "owner/repo", identifier: "MED-125" });
+    expect(breaker.isParked("parked-id", "implementation")).toBe(true);
+    const result = await call({ identifier: "med-125" });
+    expect(result.isError).toBeUndefined();
+    expect(parse(result)).toEqual({ identifier: "med-125", issueId: "parked-id", unparked: true });
+    expect(breaker.isParked("parked-id", "implementation")).toBe(false);
+  });
+
+  it("unparks by the identifier list_parked_issues shows when only the dispatched table knows it", async () => {
+    // A breaker row with no recorded identifier, and a pruned dispatch log: the list still
+    // names the issue from the dispatched table, so unpark_issue must accept that name.
+    db.prepare("DELETE FROM dispatch_log").run();
+    breaker.parkIssue("old-park-id", "implementation", "failure", null);
+    db.prepare("INSERT INTO dispatched (issue_id, dispatched_at, issue_identifier) VALUES (?, ?, ?)").run("old-park-id", 1, "MED-126");
+    const { listParkedIssues } = await import("../log.js");
+    expect(listParkedIssues().map(p => p.identifier)).toEqual(["MED-126"]);
+    const result = await call({ identifier: "med-126" });
+    expect(result.isError).toBeUndefined();
+    expect(parse(result)).toEqual({ identifier: "med-126", issueId: "old-park-id", unparked: true });
+    expect(breaker.isParked("old-park-id", "implementation")).toBe(false);
+  });
+
+  it("returns the exact unknown-identifier error when neither a dispatch nor a parked breaker row matches", async () => {
+    db.prepare("DELETE FROM dispatch_log").run();
+    breaker.parkIssue("parked-id", "implementation", "tracker_setup_refused", { project: "owner/repo", identifier: "MED-125" });
+    const before = rows();
+    const result = await call({ identifier: "MED-999" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("no dispatch record for MED-999");
     expect(rows()).toEqual(before);
   });
 
@@ -3633,13 +3929,23 @@ describe("unpark_issue (AII-2018)", () => {
     expect(rows()).toEqual(before);
   });
 
-  it("refuses callers without the admin role before running the mutation", async () => {
+  it("refuses a machine caller without a declared grant before running the mutation", async () => {
     park();
     const before = rows();
     const calls: RunCall[] = [];
-    const result = await call({ identifier: "CON-146" }, HUMAN_USER, calls);
+    const result = await call({ identifier: "CON-146" }, serviceCaller(), calls);
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toBe("forbidden: unpark_issue requires the admin role");
+    expect(result.content[0].text).toBe("forbidden: unpark_issue is not available to a machine caller");
+    expect(calls).toEqual([]);
+    expect(rows()).toEqual(before);
+  });
+
+  it("refuses a service caller holding an unrelated grant without running the mutation", async () => {
+    park();
+    const before = rows();
+    const calls: RunCall[] = [];
+    const result = await call({ identifier: "CON-146" }, serviceCaller({ grants: ["deploy"] }), calls);
+    expect(result.content[0].text).toBe("forbidden: unpark_issue is not available to a machine caller");
     expect(calls).toEqual([]);
     expect(rows()).toEqual(before);
   });
@@ -3653,6 +3959,101 @@ describe("unpark_issue (AII-2018)", () => {
     expect(parse(await call({ identifier: "Con-146" })).issueId).toBe("newest");
     db.prepare("UPDATE dispatch_log SET dispatched_at = 200 WHERE id = ?").run(older);
     expect(parse(await call({ identifier: "Con-146" })).issueId).toBe("older");
+  });
+});
+
+describe("list_parked_issues (AII-2510)", () => {
+  let tools: typeof ToolsModule;
+  let log: typeof LogModule;
+  let breaker: typeof import("../dispatch-breaker.js");
+  let db: ReturnType<typeof import("../dedup.js").getDb>;
+  const parse = (r: { content: { text: string }[] }) => JSON.parse(r.content[0].text);
+  const call = (args: { teamKey?: string } = {}, caller = HUMAN_USER) =>
+    tools.listParkedIssuesTool(fakeContext("list_parked_issues"), { caller, args });
+
+  /** Three failures trip the breaker at its default threshold, recording the phase and project. */
+  function parkThree(issueId: string, project: string, identifier: string): void {
+    for (let i = 0; i < 3; i++) {
+      breaker.recordDispatchFailure(issueId, "implementation", "MAX_TURNS_EXHAUSTED", { project, identifier });
+    }
+  }
+  /** Distinct park times, since Date.now() can return the same millisecond twice. */
+  function setTimes(issueId: string, parkedAt: number, lastFailureAt: number | null): void {
+    db.prepare("UPDATE dispatch_breaker SET parked_at = ?, last_failure_at = ? WHERE issue_id = ?")
+      .run(parkedAt, lastFailureAt, issueId);
+  }
+
+  beforeEach(async () => {
+    const fixture = await testDb({ modules: {
+      tools: () => import("../restate/tools.js"),
+      log: () => import("../log.js"),
+      breaker: () => import("../dispatch-breaker.js"),
+      dedup: () => import("../dedup.js"),
+    } });
+    ({ tools, log, breaker } = fixture.modules);
+    db = fixture.modules.dedup.getDb();
+
+    // The log's team_key deliberately disagrees with the breaker's project: the filter must
+    // read the breaker row, because a pre-first-dispatch park has no log row at all.
+    log.appendLog(makeAppendLogEntry({
+      issueId: "issue-logged", issueIdentifier: "AII-1", issueTitle: "Logged issue",
+      repo: "org/logged", teamKey: "OTHER", phase: "implementation",
+    }));
+    parkThree("issue-logged", "AII", "AII-1");
+    setTimes("issue-logged", 2000, 9001);
+
+    // No dispatch_log row: the identifier and title come only from the breaker row.
+    parkThree("issue-no-log", "BET", "BET-2");
+    setTimes("issue-no-log", 1000, 8002);
+
+    // A park written with no project at all.
+    breaker.parkIssue("issue-null-project", "planning", "DISPATCH_FAILED", null);
+    setTimes("issue-null-project", 1500, null);
+
+    // A breaker row that never reached the threshold is not parked and must not appear.
+    breaker.recordDispatchFailure("issue-not-parked", "implementation", "FAILED", { project: "AII", identifier: "AII-9" });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("returns every parked issue newest first with every field, to a user", async () => {
+    const result = await call();
+    expect(result.isError).toBeUndefined();
+    expect(parse(result)).toEqual([
+      {
+        issueId: "issue-logged", identifier: "AII-1", title: "Logged issue", teamKey: "AII",
+        repo: "org/logged", phase: "implementation", failures: 3,
+        lastConclusion: "MAX_TURNS_EXHAUSTED", lastFailureAt: 9001, parkedAt: 2000,
+      },
+      {
+        issueId: "issue-null-project", identifier: null, title: null, teamKey: null,
+        repo: null, phase: "planning", failures: 0,
+        lastConclusion: "DISPATCH_FAILED", lastFailureAt: null, parkedAt: 1500,
+      },
+      {
+        issueId: "issue-no-log", identifier: "BET-2", title: null, teamKey: "BET",
+        repo: null, phase: "implementation", failures: 3,
+        lastConclusion: "MAX_TURNS_EXHAUSTED", lastFailureAt: 8002, parkedAt: 1000,
+      },
+    ]);
+  });
+
+  it("filters on the breaker's project, keeps the null-project row unfiltered, and excludes nonparked rows", async () => {
+    const issueIds = (rows: Array<{ issueId: string }>) => rows.map((r) => r.issueId);
+    const unfiltered = parse(await call());
+    expect(issueIds(unfiltered)).toEqual(["issue-logged", "issue-null-project", "issue-no-log"]);
+    expect(issueIds(unfiltered)).not.toContain("issue-not-parked");
+
+    expect(issueIds(parse(await call({ teamKey: "AII" })))).toEqual(["issue-logged"]);
+    expect(issueIds(parse(await call({ teamKey: "BET" })))).toEqual(["issue-no-log"]);
+    expect(parse(await call({ teamKey: "NOPE" }))).toEqual([]);
+    expect(issueIds(parse(await call({ teamKey: "AII" })))).not.toContain("issue-null-project");
+  });
+
+  it("rejects extra arguments at the strict SDK boundary", async () => {
+    const calls: RunCall[] = [];
+    await expect(invokeModelTool(tools.listParkedIssuesTool, "list_parked_issues", { unexpected: true }, calls))
+      .rejects.toThrow("deserialize");
+    expect(calls).toEqual([]);
   });
 });
 
@@ -3789,6 +4190,45 @@ describe("grant-only discovery", () => {
     expect(tools.filter(t => toolAllowsCaller(t, SYSTEM_ADMIN))).toEqual([]);
     expect(tools.filter(t => toolAllowsCaller(t, HUMAN_USER))).toEqual([]);
     expect(toolAllowsCaller({ ...tools[0], grant: undefined }, SYSTEM_ADMIN)).toBe(false);
+  });
+});
+
+describe("toolAllowsCaller — machine callers on writes (AII-2511)", () => {
+  const userWrite = (grant?: "deploy") => ({
+    name: "user_write",
+    description: "",
+    inputSchema: {},
+    role: "user" as const,
+    operation: "write" as const,
+    ...(grant ? { grant } : {}),
+  });
+
+  it("hides a role-user write from a grantless service caller and from an unrelated grant", () => {
+    const tool = userWrite();
+    expect(toolAllowsCaller(tool, serviceCaller())).toBe(false);
+    expect(toolAllowsCaller(tool, serviceCaller({ grants: ["deploy", "projects"] }))).toBe(false);
+  });
+
+  it("shows a role-user write to a service caller holding the declared grant", () => {
+    expect(toolAllowsCaller(userWrite("deploy"), serviceCaller({ grants: ["deploy"] }))).toBe(true);
+    expect(toolAllowsCaller(userWrite("deploy"), serviceCaller({ grants: ["projects"] }))).toBe(false);
+  });
+
+  it("shows a role-user write to human user, human admin and system callers", () => {
+    const tool = userWrite();
+    expect(toolAllowsCaller(tool, HUMAN_USER)).toBe(true);
+    expect(toolAllowsCaller(tool, { kind: "human", email: "admin@example.com", role: "admin", grants: [] })).toBe(true);
+    expect(toolAllowsCaller(tool, SYSTEM_ADMIN)).toBe(true);
+  });
+
+  it("keeps a user read visible to a grantless service caller", () => {
+    expect(toolAllowsCaller({ ...userWrite(), name: "user_read", operation: "read" }, serviceCaller())).toBe(true);
+  });
+
+  it("keeps an admin write hidden from a service caller and visible to an admin", () => {
+    const adminWrite = { ...userWrite(), role: "admin" as const };
+    expect(toolAllowsCaller(adminWrite, serviceCaller())).toBe(false);
+    expect(toolAllowsCaller(adminWrite, { kind: "human", email: "admin@example.com", role: "admin", grants: [] })).toBe(true);
   });
 });
 

@@ -49,12 +49,15 @@ import {
   setProjectRunLimitTool,
   importEnvironmentCredentialTool,
   addProjectTool,
+  updateProjectSettingsTool,
   setProjectExecutionModeTool,
   setKgBaseSettingsTool,
   triggerWorkflowSyncTool,
   clearDispatchDedupTool,
   listDispatchReservationsTool,
   releaseDispatchReservationTool,
+  unparkIssueTool,
+  listParkedIssuesTool,
   createAdminSignInLinkTool,
   type ToolResponse,
 } from "../restate/tools.js";
@@ -83,6 +86,7 @@ vi.mock("../admin.js", () => ({
   triggerWorkflowSyncAction: vi.fn(),
   clearDedupEntryAction: vi.fn(),
   setProjectExecutionModeAction: vi.fn(),
+  updateProjectSettingsAction: vi.fn(),
 }));
 
 /**
@@ -135,16 +139,19 @@ const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   set_project_run_limit: setProjectRunLimitTool,
   import_environment_credential: importEnvironmentCredentialTool,
   add_project: addProjectTool,
+  update_project_settings: updateProjectSettingsTool,
   set_project_execution_mode: setProjectExecutionModeTool,
   set_kg_base_settings: setKgBaseSettingsTool,
   trigger_workflow_sync: triggerWorkflowSyncTool,
   clear_dispatch_dedup: clearDispatchDedupTool,
   list_dispatch_reservations: listDispatchReservationsTool,
   release_dispatch_reservation: releaseDispatchReservationTool,
+  unpark_issue: unparkIssueTool,
+  list_parked_issues: listParkedIssuesTool,
   create_admin_sign_in_link: createAdminSignInLinkTool,
 };
 
-/** The seven writes plus two privileged review-fix reads declare role: "admin"; every other discoverable tool is "user". */
+/** The admin writes plus three privileged reads declare role: "admin"; every other discoverable tool is "user". */
 const WRITE_TOOL_NAMES = new Set([
   "trigger_kg_refresh",
   "set_runner_mode",
@@ -154,6 +161,7 @@ const WRITE_TOOL_NAMES = new Set([
   "set_project_run_limit",
   "import_environment_credential",
   "add_project",
+  "update_project_settings",
   "trigger_workflow_sync",
   "clear_dispatch_dedup",
   "set_project_execution_mode",
@@ -161,6 +169,8 @@ const WRITE_TOOL_NAMES = new Set([
   "release_dispatch_reservation",
   "create_admin_sign_in_link",
 ]);
+/** AII-2511: the sole user-role write; it is still a write for discovery and idempotency. */
+const USER_WRITE_TOOL_NAMES = new Set(["unpark_issue"]);
 const ADMIN_READ_TOOL_NAMES = new Set(["get_review_fix_attempt", "get_review_fix_activity", "get_fly_setup"]);
 
 const DISCOVERED_TOOLS = Object.keys(TOOL_HANDLERS).map((name) => ({
@@ -168,7 +178,7 @@ const DISCOVERED_TOOLS = Object.keys(TOOL_HANDLERS).map((name) => ({
   description: name === "get_tenant_health" ? GET_TENANT_HEALTH_DESCRIPTION : name,
   inputSchema: { type: "object", properties: {} },
   role: (WRITE_TOOL_NAMES.has(name) || ADMIN_READ_TOOL_NAMES.has(name) ? "admin" : "user") as "admin" | "user",
-  operation: (WRITE_TOOL_NAMES.has(name) ? "write" : "read") as "read" | "write",
+  operation: (WRITE_TOOL_NAMES.has(name) || USER_WRITE_TOOL_NAMES.has(name) ? "write" : "read") as "read" | "write",
 }));
 
 // AII-717: every write handler now runs its side effect through ctx.run — this fake just
@@ -221,6 +231,7 @@ vi.mock("../runner-mode.js", async (importOriginal) => ({
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
   getMappings: vi.fn(() => ({})),
+  mappingRowExists: vi.fn(() => false),
 }));
 
 vi.mock("../log.js", async (importOriginal) => ({
@@ -1733,6 +1744,22 @@ describe("handleMcpRequest", () => {
       }
     });
 
+    it("tools/list as user lists unpark_issue and no other write tool", async () => {
+      mockRole("user");
+      const result = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}',
+      );
+      const names = JSON.parse(result.body).result.tools.map((t: { name: string }) => t.name);
+      const writeNames = DISCOVERED_TOOLS.filter((t) => t.operation === "write").map((t) => t.name);
+      expect(writeNames).toContain("unpark_issue");
+      expect(names.filter((name: string) => writeNames.includes(name))).toEqual(["unpark_issue"]);
+    });
+
     it("lists get_session_identity and every existing read tool for both roles", async () => {
       const expectedReads = [
         "get_tenant_health",
@@ -1743,6 +1770,7 @@ describe("handleMcpRequest", () => {
         "get_session_machine",
         "list_session_machines",
         "get_issue_dispatch_status",
+        "list_parked_issues",
         "get_issue_report_card",
         "get_fleet_report",
         "get_reviewer_scorecard",
@@ -2343,6 +2371,36 @@ describe("handleMcpRequest", () => {
       const data = JSON.parse(parsed.result.content[0].text);
       expect(data).toEqual({ status: 202, body: { teamKey: "AII", syncJobId: 5 } });
       expect(addProjectMock).toHaveBeenCalledWith(args);
+    });
+
+    it("add_project: as admin, refuses an existing project with the typed error and logs result=error", async () => {
+      mockRole("admin");
+      vi.mocked(configMock.mappingRowExists).mockReturnValueOnce(true);
+      const addProjectMock = vi.fn(() => ({ status: 202, body: { teamKey: "AII", syncJobId: 5 } }));
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+      const result = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 66, method: "tools/call", params: { name: "add_project", arguments: { teamKey: "AII" } } }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { addProject: addProjectMock },
+      );
+
+      expect(result.statusCode).toBe(200);
+      const parsed = JSON.parse(result.body);
+      expect(parsed.result.isError).toBe(true);
+      expect(parsed.result.content[0].text).toBe("project-exists: AII. Use update_project_settings to change it.");
+      expect(addProjectMock).not.toHaveBeenCalled();
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/\[mcp\] write tool=add_project actor=user@example\.com role=admin result=error/),
+      );
     });
 
     it("add_project: as user, returns isError forbidden and never calls addProject", async () => {

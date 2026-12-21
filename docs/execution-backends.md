@@ -166,7 +166,7 @@ Fly implementation, planning, gap-fill and review-fix runs use the project's
 `machineCpus`, `machineMemoryMb` and `machineCpuKind`. Defaults are 2 CPUs,
 4096 MB and `shared`. On `/admin#projects`, the project drawer's Execution tab
 and the New project stepper's Execution step have a **CPU kind** select beside
-CPUs and Memory. The kind can also be set through `add_project` or the mapping API.
+CPUs and Memory. The kind can also be set through `add_project` (a new project), through `update_project_settings` (an existing project), or the mapping API.
 Omitting the kind on an existing project's save preserves its stored value; new projects default to shared.
 
 The mapping API accepts `shared` and `performance` only. Shared machines retain
