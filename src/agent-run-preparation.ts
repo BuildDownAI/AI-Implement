@@ -430,14 +430,24 @@ function pruneAccountFallbacks(accountFallbacks: AccountFallbacks, deps: AgentRe
   }
   let count = STAGE_NAMES.length + Object.values(pruned).reduce((sum, entries) => sum + (entries?.length ?? 0), 0);
   while (count > MAX_MODEL_AUTH_BINDINGS) {
+    let removed = false;
     for (const stage of STAGE_NAMES) {
       if (count <= MAX_MODEL_AUTH_BINDINGS) break;
-      const entry = pruned[stage]?.pop();
-      if (entry) {
-        dropped.push({ stage, profileId: entry.accountProfileId });
-        count--;
+      const entries = pruned[stage];
+      // The other A/B row is the one fallback a call may need by name (the plan check
+      // reads its mark), so trim the last unmarked entry instead of `pop()`, which would
+      // delete that row when it is the stage's only fallback.
+      let index = -1;
+      for (let i = entries?.length ?? 0; i > 0; i--) {
+        if (entries![i - 1]!.otherRow !== true) { index = i - 1; break; }
       }
+      if (!entries || index < 0) continue;
+      const [entry] = entries.splice(index, 1);
+      dropped.push({ stage, profileId: entry!.accountProfileId });
+      count--;
+      removed = true;
     }
+    if (!removed) break;
   }
   return { accountFallbacks: pruned, dropped };
 }

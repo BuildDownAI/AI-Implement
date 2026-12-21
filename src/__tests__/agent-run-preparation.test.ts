@@ -1682,6 +1682,57 @@ describe("planning other-row fallback", () => {
     }
   });
 
+  it("keeps the marked other-row fallback when the binding budget trims unmarked tails", async () => {
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    // Planning's only fallback is entry 2, the other A/B row, and it carries the mark.
+    configure([{ accountProfileId: "api", model: "first" }, { accountProfileId: "api2", model: "second" }]);
+    const extras = Array.from({ length: 8 }, (_, i) => `extra-${i}`);
+    for (const profileId of extras) {
+      store.saveAccountProfileRevision({
+        profileId, identity: profileId, revision: 1, agent: "claude", provider: "anthropic",
+        authMode: "anthropic-api-key", metadata: { credentialRef: `model-account:${profileId}` },
+      });
+      secrets.set(`model-account:${profileId}`, API_SENTINEL);
+    }
+    const config = store.getOrchestratorDefaults()!.config;
+    // Eight implementation and seven review fallbacks put the grant three over the cap.
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "impl" },
+      ...extras.map(accountProfileId => ({ accountProfileId, model: "impl" })),
+    ] };
+    config.stages!.review = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "rev" },
+      ...extras.slice(0, 7).map(accountProfileId => ({ accountProfileId, model: "rev" })),
+    ] };
+    store.setOrchestratorDefaults(config);
+
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+
+    expect(result.grant.bindings).toHaveLength(16);
+    // The marked other-row entry survives with its mark and its grant binding.
+    expect(result.accountFallbacks?.planning).toEqual([
+      expect.objectContaining({ accountProfileId: "api2", model: "second", otherRow: true }),
+    ]);
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api", "api2"]);
+    expect(rows("model_credential_grant_profiles").filter(r => r.stage === "planning").map(r => r.profile_id))
+      .toEqual(["api", "api2"]);
+    expect(prep.loadStoredAccountFallbacks("d1")?.planning).toEqual([
+      expect.objectContaining({ accountProfileId: "api2", otherRow: true }),
+    ]);
+    // Only unmarked tails are trimmed: implementation and review lose their last entries.
+    expect(result.accountFallbacks?.implementation?.map(e => e.accountProfileId)).toEqual(extras.slice(0, 6));
+    expect(result.accountFallbacks?.review?.map(e => e.accountProfileId)).toEqual(extras.slice(0, 6));
+    const dropped = JSON.parse(rows("run_agent_config_snapshots")[0]!.resolved_config_json as string).droppedAccountFallbacks;
+    expect(dropped).toEqual([
+      { stage: "implementation", profileId: "extra-7", reason: "binding_budget_full" },
+      { stage: "review", profileId: "extra-6", reason: "binding_budget_full" },
+      { stage: "implementation", profileId: "extra-6", reason: "binding_budget_full" },
+    ]);
+    log.mockRestore();
+  });
+
   it("leaves the implementation and review lists unchanged", async () => {
     configure();
     const config = store.getOrchestratorDefaults()!.config;
