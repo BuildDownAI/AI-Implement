@@ -499,3 +499,78 @@ it("names each model of a changed group with its job count and notices it once",
   // One or zero selections add no notice.
   expect(headingCells[3]!.querySelector("p")).toBeNull();
 });
+
+function abGroup(overrides: Partial<FleetReport["abTest"][number]["first"]> = {}): FleetReport["abTest"][number]["first"] {
+  return {
+    provider: null, model: null, selections: [], issues: 0, movedIssues: 0,
+    byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null,
+    stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
+    avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
+    listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null,
+    ...overrides,
+  };
+}
+
+// Implementation rows put the Project, Group, Provider and Model cells first;
+// provider and model are cells 2 and 3.
+function abCells(doc: Document, index: number): string[] {
+  const row = doc.querySelectorAll('#reports-ab-test-body tr:has(td)')[index]!;
+  return Array.from(row.querySelectorAll("td"), cell => cell.textContent).slice(2, 4);
+}
+
+it("keeps a non-null model while naming the providers of a changed group", async () => {
+  // One model on two providers: the model label is known and stays as it is.
+  const group = abGroup({
+    provider: null,
+    model: "shared-model",
+    selections: [
+      { provider: "openai", model: "shared-model", jobs: 2 },
+      { provider: "anthropic", model: "shared-model", jobs: 1 },
+    ],
+    issues: 3, stageJobs: 3, jobs: 3,
+  });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation", first: group, second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  expect(abCells(doc, 0)).toEqual(["openai, anthropic", "shared-model"]);
+});
+
+it("keeps a non-null provider while naming each model of a changed group", async () => {
+  // Two models on one provider: the provider label is known and stays as it is.
+  const group = abGroup({
+    provider: "openai",
+    model: null,
+    selections: [
+      { provider: "openai", model: "model-a", jobs: 2 },
+      { provider: "openai", model: "model-b", jobs: 1 },
+    ],
+    issues: 3, stageJobs: 3, jobs: 3,
+  });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation", first: group, second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  expect(abCells(doc, 0)).toEqual(["openai", "model-a (2 jobs), model-b (1 jobs)"]);
+});
+
+it("names one model once with the sum of its jobs across providers", async () => {
+  // One row of the group had no stored selection, so the counts sum to fewer than stageJobs.
+  const group = abGroup({
+    provider: null,
+    model: null,
+    selections: [
+      { provider: "openai", model: "only-model", jobs: 2 },
+      { provider: "anthropic", model: "only-model", jobs: 1 },
+    ],
+    issues: 4, stageJobs: 4, jobs: 4,
+  });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation", first: group, second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  expect(abCells(doc, 0)).toEqual(["openai, anthropic", "only-model (3 jobs)"]);
+});

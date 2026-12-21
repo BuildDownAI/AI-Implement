@@ -313,10 +313,21 @@ export const reportsScript = `
           const stageValues = hasStageColumns ? [m.stageJobs, m.stageAvgDurationMs] : [];
           // An older report has no selections field; fall back to the legacy labels.
           const selections = Array.isArray(m.selections) ? m.selections : [];
+          // Each cell is replaced only when its own label is null: provider and model
+          // are computed independently, so one can be known while the other is not.
           let providerValue = m.provider;
           let modelValue = m.model;
-          if ((m.model == null || m.provider == null) && selections.length > 0) {
-            modelValue = selections.map(s => String(s.model) + ' (' + s.jobs + ' jobs)').join(', ');
+          if (m.model == null && selections.length > 0) {
+            const models = [];
+            for (const s of selections) {
+              const model = String(s.model);
+              const entry = models.find(candidate => candidate.model === model);
+              if (entry) entry.jobs += s.jobs;
+              else models.push({ model, jobs: s.jobs });
+            }
+            modelValue = models.map(entry => entry.model + ' (' + entry.jobs + ' jobs)').join(', ');
+          }
+          if (m.provider == null && selections.length > 0) {
             const providers = [];
             for (const s of selections) {
               const provider = String(s.provider);
