@@ -1232,7 +1232,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   try {
     mergedByRepoRows = db
       .prepare(
-        `SELECT dl.repo, COUNT(*) as cnt
+        `SELECT dl.repo, COUNT(DISTINCT dl.issue_identifier) as cnt
          FROM dispatch_log dl
          WHERE dl.dispatched_at >= ?
            AND dl.repo IS NOT NULL AND dl.repo NOT LIKE 'test-org/%'

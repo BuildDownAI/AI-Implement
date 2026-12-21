@@ -1488,9 +1488,10 @@ describe("getFleetReport", () => {
   });
 
   describe("merged count semantics", () => {
-    it("counts dispatch jobs (not distinct issues) for merged", () => {
+    it("counts distinct issues (not dispatch jobs) for merged", () => {
       insertDispatch({ issueId: "mg-a", issueIdentifier: "AII-MGA", repo: "org/rmg", status: "failed" });
       insertDispatch({ issueId: "mg-a", issueIdentifier: "AII-MGA", repo: "org/rmg", status: "completed" });
+      insertDispatch({ issueId: "mg-b", issueIdentifier: "AII-MGB", repo: "org/rmg", status: "completed" });
       dedup.getDb()
         .prepare(
           `INSERT INTO reconciliation_queue (issue_id, issue_identifier, pr_number, repo, merge_commit_sha, status, created_at)
@@ -1500,7 +1501,8 @@ describe("getFleetReport", () => {
 
       const report = rc.getFleetReport({ days: 365 });
       const r = report.byRepo.find((x) => x.repo === "org/rmg");
-      expect(r!.merged).toBe(2);
+      expect(r!.merged).toBe(1);
+      expect(r!.issues).toBe(2);
     });
   });
 
