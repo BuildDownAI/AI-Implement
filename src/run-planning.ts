@@ -14,7 +14,8 @@ import { cloneReferenceRepos } from "./pipeline/steps/reference-repos.js";
 import { buildReferenceReposSection, type ReferenceRepo, type ReferenceRepoResult } from "./reference-repos.js";
 import { setupPlanningWritePolicy, type PlanningSkillInput, type PlanningWritePolicy } from "./planning-write-policy.js";
 import { resetJobAccounting } from "./pipeline/job-accounting.js";
-import { buildStudyBlock, runPlanningStudy, type PlanningStudyIssue, type PlanningStudyResult } from "./planning-study.js";
+import type { FailureRecord } from "./pipeline/failure-classification.js";
+import { buildStudyBlock, removeCommentFiles, runPlanningStudy, type PlanningStudyIssue, type PlanningStudyResult } from "./planning-study.js";
 import { runPlanCheck, type PlanCheckCallFields } from "./plan-check.js";
 
 export type PlanningExecutorResult = { status: number | null; stdout: string; stderr: string };
@@ -248,9 +249,26 @@ type ConfiguredPlanningOutcome =
   | { ok: false; reason: string; attribution?: InvocationAttributionV1; planningStudy?: PlanningStudyResult };
 
 /**
+ * Makes one call and, when the executor moved to the next account (`failure.accountFallback`), removes the Markdown
+ * the failed call left behind and makes the same call again. No counter: the executor uses each account once.
+ */
+async function invokeMovingAccount(executor: LLMExecutor, workspaceDir: string, params: InvokeParams): Promise<LLMResult> {
+  for (;;) {
+    try {
+      const result = await executor.invoke(params);
+      if (!result.failure?.accountFallback) return result;
+    } catch (err) {
+      if (!(err as { failure?: FailureRecord } | null)?.failure?.accountFallback) throw err;
+    }
+    removeCommentFiles(workspaceDir);
+  }
+}
+
+/**
  * Configured (opted-in) planning: with a `study`, up to three study calls first, then one planning invocation, all
  * through the one shared selected stage executor with the frozen planning selection. Model and timeout come from the snapshot; legacy model sources are not consulted. Never falls back to
- * the legacy executor, and never retries on another account. Success requires a readable Markdown plan.
+ * the legacy executor. A call that moves to the next account is repeated there, after the comment files of the failed
+ * call are removed. Success requires a readable Markdown plan.
  *
  * A served run (AII-2478) also defers its write guard and `finish` when it returns a check: the check call
  * uses the same executor and guard, and it removes and finishes them at its end. A check that never runs
@@ -266,25 +284,15 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
   // Set only when this successful served plan returns a check; the finally below then leaves the guard and finish to it.
   let deferred: DeferredPlanCheck | undefined;
 
-  // Claude keeps the trusted write guard: Read/Glob/Grep plus Write confined to ai-output/comments.
-  // Codex uses its own native planning driver and receives no Claude flags, but a Codex planner's check may
-  // select the other row's Claude account, so the same guard is set up for it before the executor is made.
+  // Every configured planner gets the trusted write guard (Read/Glob/Grep plus Write confined to ai-output/comments)
+  // before the executor is made: the executor moves to the next account at once, so even a Codex planner (which
+  // receives no Claude flags itself) can have its next call run on a Claude account.
   let policy: PlanningWritePolicy | undefined;
-  let canCheck = true;
   try {
-    if (selection.agent === "claude") {
-      try {
-        policy = setupPlanningWritePolicy(workspaceDir, skills);
-      } catch {
-        return { ok: false, reason: "Planning write policy could not be set up; planning was not started" };
-      }
-    } else if (selection.agent === "codex" && input.serve) {
-      try {
-        policy = setupPlanningWritePolicy(workspaceDir, skills);
-      } catch {
-        // The plan does not need the guard; without it the check cannot run, so this run returns none.
-        canCheck = false;
-      }
+    try {
+      policy = setupPlanningWritePolicy(workspaceDir, skills);
+    } catch {
+      return { ok: false, reason: "Planning write policy could not be set up; planning was not started" };
     }
     const policyArgs = policy?.args ?? [];
     const guardedSpawn = ((cmd: string, args: readonly string[], options: never) => {
@@ -306,11 +314,11 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         invocationTimeoutMs: selection.invocationTimeoutMs,
         agentStage: "planning" as const,
         stage: "plan",
-        ...(selection.agent === "claude" ? { maxTurns: configured.turnLimit("planning") ?? 50 } : {}),
+        maxTurns: configured.turnLimit("planning") ?? 50,
       };
       if (input.study) {
         const study = await runPlanningStudy({
-          executor,
+          executor: { invoke: (p) => invokeMovingAccount(executor, workspaceDir, p) },
           invokeBase: { ...callFields, callKind: "plan-study" },
           callTool: input.study.callTool,
           issue: input.study.issue,
@@ -320,7 +328,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         studyResult = study;
         if (study.list) prompt = `${input.prompt}\n\n${buildStudyBlock(study.list)}`;
       }
-      result = await executor.invoke({ prompt, ...callFields, callKind: "plan" });
+      result = await invokeMovingAccount(executor, workspaceDir, { prompt, ...callFields, callKind: "plan" });
 
       const attribution = result.attribution ?? result.telemetry?.attribution;
       const attr = attribution ? { attribution } : {};
@@ -343,7 +351,7 @@ async function invokeConfiguredPlanning(input: ConfiguredPlanningInput): Promise
         };
       }
       completed = true;
-      if (input.serve && canCheck && input.study) {
+      if (input.serve && input.study) {
         deferred = {
           executor,
           callFields: {

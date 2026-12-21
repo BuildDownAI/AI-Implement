@@ -2468,6 +2468,38 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     expect(auth.invoke.mock.calls.map(call => call[0])).toEqual(["B", "p-impl"]);
   });
 
+  it("keeps the planning account after a usage-limited planning other-row call", async () => {
+    const failure = { ...overload("planning"), code: "ACCOUNT_USAGE_LIMIT", category: "auth" as const };
+    const claude = fakeExec();
+    claude.invoke.mockResolvedValueOnce({ ...ok, failure });
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(result.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it.each(["ACCOUNT_USAGE_LIMIT", "PROVIDER_AUTH", "PROVIDER_CONFIG"])("moves planning to the next account after %s", async (code) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const failure = { ...overload("planning"), code, category: "auth" as const };
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce({ ...ok, exitCode: 1, failure });
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-other" });
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+    log.mockRestore();
+  });
+
   it("replaces a saved Claude effort for one call and keeps the other saved settings", async () => {
     const settings: ModelSettings = {
       "claude-impl": { contextTokens: 123456, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },

@@ -298,9 +298,9 @@ The planning writer of `agentConfig` is `launchPlanningSession` (`src/planning-l
 
 - **Production entry takes no options.** `runPlanning()` finds its snapshot and protected grant in the envelope and its dispatch context in `AI_IMPLEMENT_MODEL_AUTH_*`. A snapshot with no grant is `bootstrap_missing`; a grant with no snapshot is `snapshot_incomplete`. The local default entry has no credential source, so a snapshot there fails closed (`bootstrap_missing`) until the caller passes `configured.localCredentialPort`.
 - **Invalid configured intent is judged first.** A present envelope that shows configured intent (`agentConfig` or `credentials.modelAuthGrant`) but does not decode reports `Configured planning failed (invalid_snapshot)` through the normal result callback, before any `ISSUE_*` env lookup, prompt, write-policy, auth or model work, and never uses the legacy executor. A malformed envelope with no such signal keeps the legacy env fallback.
-- **Claude write policy is preserved.** The guarded `ClaudeCliExecutor` (trusted `--tools Read,Glob,Grep,Write`, `--settings` hook inserted before `-p`) is the `legacy` handed to `createExecutor`, which uses it for Claude stages; the policy directory is removed in a `finally`. Codex planning uses its native driver and receives no Claude flags or policy.
+- **Claude write policy is preserved.** The guarded `ClaudeCliExecutor` (trusted `--tools Read,Glob,Grep,Write`, `--settings` hook inserted before `-p`) is the `legacy` handed to `createExecutor`, which uses it for Claude stages; the policy directory is removed in a `finally`. Every configured planner gets the guard before the executor is made, and a run where it cannot be set up stops (`Planning write policy could not be set up; planning was not started`), because a call can move to a Claude account. Codex planning uses its native driver and receives no Claude flags itself.
 - **Lifecycle ownership.** Managed planning owns the client: after the executor returns (child stopped) it calls `finish("completed" | "failed")`, which holds instead when a child may be live or a checkpoint is uncertain. `runPlanningLocally` finishes a client it built from a credential port; an injected `configured.modelAuthClient` stays with the caller.
-- **Safe failures.** Only a bounded category reaches `failureReason` / `diagnostics` (`Configured planning failed (<category>)`); the planning call has no retry on another profile, and a study call that fails ends the study, never the run. Success still requires a readable Markdown file under `ai-output/comments`.
+- **Safe failures.** Only a bounded category reaches `failureReason` / `diagnostics` (`Configured planning failed (<category>)`); a study or plan call that moves to the next account is repeated there, and a study call that fails ends the study, never the run. Success still requires a readable Markdown file under `ai-output/comments`.
 
 ### Verifying masking in real Actions logs (AII-984)
 
@@ -462,8 +462,8 @@ Preparation checks credential readiness only for the chosen profile;
 fallback credentials are issued only on checkout. The model-auth server authorizes
 fallbacks from the frozen row's provider, revision and auth mode after checking the
 grant binding. No credential values or credential references enter this list.
-The runner forwards it to stage executor options. Implement and review switch to
-the next account when an account reaches its usage limit; exhausted accounts stop
+The runner forwards it to stage executor options. Implement, review and planning switch to
+the next account when an account reaches its usage limit or fails to sign in (planning repeats the failed study or plan call there; the plan check never moves); exhausted accounts stop
 the stage, preserving partial work for a draft PR when available.
 
 
