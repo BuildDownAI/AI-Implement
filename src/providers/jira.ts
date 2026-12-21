@@ -476,7 +476,7 @@ export class JiraProvider implements TicketingProvider {
     const res = await this.client.searchJqlPage(
       `(${cfg.jql})${filter ? ' AND summary ~ ' + JSON.stringify(filter.titlePrefix.replace(/[\[\]]/g, "")) : ""}`,
       [
-        "summary", "description", "status", "labels", "project", "parent", "issuelinks", "comment",
+        "summary", "description", "status", "labels", "project", "parent", "issuelinks", "comment", "created",
         fieldIds.repoFieldId,
         ...(fieldIds.epicLinkFieldId ? [fieldIds.epicLinkFieldId] : []),
       ],
@@ -588,11 +588,17 @@ export class JiraProvider implements TicketingProvider {
       return ta === tb ? 0 : tb > ta ? 1 : -1;
     });
 
+    // Jira sends `created` as `2026-12-01T10:00:00.000+0000`; the export carries UTC
+    // ISO-8601 (`toISOString` form). A missing or unparsable value becomes null, never
+    // `new Date(NaN).toISOString()`, which throws and would fail the whole page.
+    const createdTs = Date.parse(typeof f.created === "string" ? f.created : "");
+
     return {
       id: raw.id,
       identifier: raw.key,
       title: typeof f.summary === "string" ? f.summary : "",
       description: descriptionText(f),
+      createdAt: Number.isNaN(createdTs) ? null : new Date(createdTs).toISOString(),
       state: status?.name ? { name: status.name, type: status.statusCategory?.key ?? "" } : null,
       labels: { nodes: labels.map((name) => ({ name })) },
       project: projectName ? { name: projectName } : null,
