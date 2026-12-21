@@ -372,6 +372,27 @@ describe("reports page render", () => {
     expect(rows[1]!.textContent).not.toContain("NaN");
   });
 
+  it("shows A/B result durations as time text and token counts as short numbers", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      abTest: [
+        { projectKey: "p", stage: "implementation",
+          first: abGroup({ avgDurationMs: 750000, tokensIn: 668791907, tokensOut: 150288 }),
+          second: abGroup({ avgDurationMs: null }) },
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    const rows = doc.querySelectorAll("#reports-ab-test-body tr:has(td)");
+    const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
+    expect(cells(rows[0]!)[11]).toBe("12m 30s");
+    expect(cells(rows[0]!)[14]).toBe("668.8M");
+    expect(cells(rows[0]!)[15]).toBe("150.3K");
+    expect(cells(rows[1]!)[11]).toBe("—");
+    expect(rows[0]!.textContent).not.toContain("750000");
+    expect(rows[0]!.textContent).not.toContain("668791907");
+  });
+
   it("labels the duration columns without a unit", async () => {
     const report: FleetReport = {
       ...baseReport,
