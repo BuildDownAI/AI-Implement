@@ -1221,10 +1221,13 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
 
     it("repeats a first study call that fails with ACCOUNT_USAGE_LIMIT, and the later calls use that account", async () => {
       configure("codex");
-      const a = accounts({ "p-plan": [{ fail: "ACCOUNT_USAGE_LIMIT" }] });
-      const r = await run(a, [B], { callTool });
+      const a = accounts({ "p-plan": [{ fail: "ACCOUNT_USAGE_LIMIT" }], "p-b": [{ stdout: "LIST\nSEARCH: a" }, { stdout: "LIST 2" }] });
+      const hit = { iri: "kg:1", type: "Learning", title: "Lesson one", snippet: "Snippet" };
+      const searching = vi.fn(async () => ({ content: [], structuredContent: { results: [hit], degraded: false } }));
+      const r = await run(a, [B], { callTool: searching });
       expect(r.exitCode).toBe(0);
-      expect(a.calls.map((c) => [c.profile, c.params.callKind])).toEqual([["p-plan", "plan-study"], ["p-b", "plan-study"], ["p-b", "plan"]]);
+      expect(a.calls.map((c) => [c.profile, c.params.callKind])).toEqual([["p-plan", "plan-study"], ["p-b", "plan-study"], ["p-b", "plan-study"], ["p-b", "plan"]]);
+      expect(searching).toHaveBeenCalledTimes(1);
       await r.check!({ resultSink: vi.fn() });
     });
 
