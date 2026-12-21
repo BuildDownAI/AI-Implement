@@ -3,7 +3,7 @@ export const reportsHtml = `
   <header class="page-header">
     <div class="page-header-left">
       <h1 class="page-title">Reports</h1>
-      <div class="page-subtitle">Fleet outcomes, planning comparison, escape rate, and runaways.</div>
+      <div class="page-subtitle">What the pipeline did in the period: jobs, results and cost, for each repo and each model.</div>
       <div class="page-subtitle" id="reports-total-cost">&mdash;</div>
     </div>
     <div class="page-header-actions">
@@ -19,7 +19,7 @@ export const reportsHtml = `
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Fleet by repo</h2>
-        <div class="card-subtitle"><span id="reports-repo-count">&mdash;</span></div>
+        <div class="card-subtitle"><span id="reports-repo-count">&mdash;</span> &middot; One row for each repo of this orchestrator</div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -32,7 +32,10 @@ export const reportsHtml = `
       </div>
     </div>
     <div class="card">
-      <div class="card-header"><h2 class="card-title">Fleet by model</h2></div>
+      <div class="card-header">
+        <h2 class="card-title">Fleet by model</h2>
+        <div class="card-subtitle">One row for each stage and model. The result columns have a value only for the implementation stage.</div>
+      </div>
       <div class="card-body tight">
         <table class="tbl">
           <thead><tr><th>Stage</th><th>Agent</th><th>Provider</th><th>Model</th><th>Calls</th><th>Failed calls</th><th>Timed out calls</th><th>Tokens in</th><th>Tokens out</th><th>Cost (USD)</th><th>Jobs</th><th>One-shot</th><th>Approved jobs</th><th>Approved</th><th>Avg passes</th><th>Avg duration</th><th>Stopped jobs</th></tr></thead>
@@ -43,7 +46,7 @@ export const reportsHtml = `
     </div>
     <div class="card hidden" id="reports-ab-test">
       <div class="card-header"><h2 class="card-title">A/B test</h2>
-        <div class="card-subtitle">Moved issues stay in their group and are excluded from comparison figures.</div></div>
+        <div class="card-subtitle">Each project sends its issues by turn to the first or the second row of models of a stage, with the share that the project sets. A moved issue did not run on the model of its group. It stays in the Issues count and is not in the other figures.</div></div>
       <div class="card-body tight"><table class="tbl">
         <tbody id="reports-ab-test-body"></tbody>
       </table></div>
@@ -51,24 +54,24 @@ export const reportsHtml = `
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Outcomes</h2>
-        <div class="card-subtitle">Fleet-wide pass rates</div>
+        <div class="card-subtitle">Results of the jobs that write code</div>
       </div>
       <div class="card-body">
         <div class="kpi-grid">
           <div class="kpi" id="reports-kpi-oneshot">
             <div class="kpi-label">One-shot</div>
             <div class="kpi-value"><span id="reports-oneshot">&mdash;</span></div>
-            <span class="kpi-trend">Approved on first dispatch</span>
+            <span class="kpi-trend">Jobs approved at the first review</span>
           </div>
           <div class="kpi" id="reports-kpi-eventual">
             <div class="kpi-label">Eventual</div>
             <div class="kpi-value"><span id="reports-eventual">&mdash;</span></div>
-            <span class="kpi-trend">Approved across all dispatches</span>
+            <span class="kpi-trend">Issues with at least one approved job</span>
           </div>
           <div class="kpi" id="reports-kpi-escape">
             <div class="kpi-label">Escape rate</div>
             <div class="kpi-value"><span id="reports-escape">&mdash;</span></div>
-            <span class="kpi-trend">Human edits after merge</span>
+            <span class="kpi-trend">Merged pull requests that needed a human change after approval</span>
           </div>
         </div>
       </div>
@@ -76,7 +79,7 @@ export const reportsHtml = `
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Planning A/B</h2>
-        <div class="card-subtitle">Planned vs. unplanned issues</div>
+        <div class="card-subtitle">Jobs of issues that had a planning job before, compared with jobs that had none</div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -90,7 +93,7 @@ export const reportsHtml = `
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Runaways</h2>
-        <div class="card-subtitle">Issues with 3+ dispatches or 3+ consecutive failures</div>
+        <div class="card-subtitle">Issues that are not merged and have 3 or more jobs, or 3 or more failures in a row</div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -105,7 +108,7 @@ export const reportsHtml = `
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Agent attribution</h2>
-        <div class="card-subtitle">Latest invocation per job &middot; <span id="reports-attr-count">&mdash;</span></div>
+        <div class="card-subtitle">The last agent call of each job &middot; <span id="reports-attr-count">&mdash;</span></div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -116,6 +119,37 @@ export const reportsHtml = `
         </table>
         <div id="reports-attr-empty" class="hidden text-tertiary" style="padding:12px">No jobs in this period</div>
         <div id="reports-attr-note" class="hidden text-tertiary" style="padding:12px"></div>
+      </div>
+    </div>
+    <div class="card" id="reports-glossary">
+      <div class="card-header">
+        <h2 class="card-title">Words on this page</h2>
+      </div>
+      <div class="card-body tight">
+        <table class="tbl">
+          <thead><tr><th>Word</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td>Job</td><td>One run that the orchestrator started: a plan, a build, a review fix, or a knowledge graph refresh.</td></tr>
+            <tr><td>Completed, Failed</td><td>Completed: the job finished its work. Failed: the job failed, or its pull request was not approved. A job that timed out or did not start is in neither column.</td></tr>
+            <tr><td>Merged</td><td>Issues whose pull request was merged and that the orchestrator then set to Done.</td></tr>
+            <tr><td>Stage</td><td>Planning writes the plan. Implementation writes the code. Review checks the code.</td></tr>
+            <tr><td>Call</td><td>One start of the AI agent for one task. One call can contain many model requests.</td></tr>
+            <tr><td>Tokens in</td><td>The tokens sent to the model, cache tokens included.</td></tr>
+            <tr><td>Estimate</td><td>A cost calculated from the price list, for calls that reported no cost. A cost cell shows the total, then the estimate part of it.</td></tr>
+            <tr><td>Pass</td><td>One cycle of implement and review inside a job.</td></tr>
+            <tr><td>One-shot</td><td>The share of jobs that the review approved at the first pass. A job with no known first result is not counted.</td></tr>
+            <tr><td>Approved</td><td>The share of jobs whose last review in the run approved the change. It is not a GitHub approval and not a merge.</td></tr>
+            <tr><td>Eventual</td><td>The share of issues with at least one approved job.</td></tr>
+            <tr><td>Stopped jobs</td><td>Jobs that ended with no result: timed out, cancelled, or no report.</td></tr>
+            <tr><td>Avg duration</td><td>The average time from the start of a job to its end. It includes the wait for a machine.</td></tr>
+            <tr><td>Escape rate</td><td>The share of merged pull requests that needed a human commit or a blocking review finding after the AI review approved them.</td></tr>
+            <tr><td>Group (first, second)</td><td>The first or the second row of models of a stage in the project settings. Issues go to the two groups by turn, with the share that the project sets.</td></tr>
+            <tr><td>Moved issues</td><td>Issues that did not run on the model of their group. Their jobs are not in the figures of the group.</td></tr>
+            <tr><td>Planned, Unplanned</td><td>A job is planned when its issue had a planning job before it.</td></tr>
+            <tr><td>Runaway</td><td>An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.</td></tr>
+            <tr><td>Usage</td><td>Complete: both token counts are known. Partial: one is known. Unavailable: none is known.</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </div>
