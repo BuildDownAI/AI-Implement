@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createHash } from "node:crypto";
 import type * as DedupModule from "../dedup.js";
 import type * as LogModule from "../log.js";
@@ -994,5 +994,29 @@ describe("run-scoped pushed commit appends", () => {
     appendPushedCommit("fix-1");
     appendPushedCommit("fix-2");
     expect(collectedPushedCommits()).toEqual(["initial", "fix-1", "fix-2"]);
+  });
+});
+
+describe("providerUse beside requestUsage", () => {
+  const stored = (usage: unknown) => ({ dispatch_id: "d", stage: "implementation", agent: "claude", provider: "openrouter", model: "m", status: "succeeded", usage_json: JSON.stringify(usage) });
+  const use = { provider: "Mistral", status: 200, error: null, recovered: false, calls: 1, generationId: null, tokensIn: 1, tokensOut: 2, costUsd: 0.1, generationMs: 5 };
+
+  it("returns the validated rows from one parse and keeps them off the served record", () => {
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const parsed = acc.toInvocationWithUsage(stored({ tokensIn: 1, providerUse: [use] }));
+      expect(parse).toHaveBeenCalledTimes(1);
+      expect(parsed.providerUse).toEqual([use]);
+      expect(parsed.invocation).not.toHaveProperty("providerUse");
+    } finally {
+      parse.mockRestore();
+    }
+    expect(acc.toInvocation(stored({ providerUse: [use] }))).not.toHaveProperty("providerUse");
+  });
+
+  it("is null when absent or malformed", () => {
+    expect(acc.toInvocationWithUsage(stored({})).providerUse).toBeNull();
+    expect(acc.toInvocationWithUsage(stored({ providerUse: [{ ...use, calls: 0 }] })).providerUse).toBeNull();
+    expect(acc.toInvocationWithUsage({ ...stored({}), usage_json: "{" }).providerUse).toBeNull();
   });
 });

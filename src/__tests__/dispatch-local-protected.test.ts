@@ -56,6 +56,7 @@ vi.mock("../github.js", async (importOriginal) => {
 let dedup: typeof DedupModule;
 let store: typeof StoreModule;
 let index: typeof IndexModule;
+let implementationLaunch: typeof import("../implementation-launch.js");
 let repoImage: typeof RepoImageModule;
 let github: typeof GithubModule;
 let probe: typeof WorkflowProbeModule;
@@ -88,7 +89,22 @@ function grantRevoked(): boolean {
   return row?.revoked_at != null;
 }
 function dispatchLocal(m: RepoMapping = mapping, cfg: AppConfig = config) {
-  return index.dispatchLocalDocker(cfg, provider, issue, m, prior, "default", m.defaultBranch, null);
+  return index.dispatchSession(cfg, provider, issue, m, prior, "default", {
+    phase: "implementation",
+    tokenTtlSeconds: 60,
+    doMarkDispatched: true,
+    backendKind: "local-docker",
+    managedAuth: { runtime: holder.runtime as ModelAuthRuntime, workflowFile: m.workflowFile },
+    isDefinitiveLaunchFailure: () => false,
+    branchInfo: { fieldValue: null, defaultBranch: m.defaultBranch },
+    backend: async (input) => {
+      const launched = await implementationLaunch.launchImplementationLocalSession({
+        config: cfg, issue, mapping: m, baseBranch: m.defaultBranch, input,
+        isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+      });
+      return { ...launched, ghToken: "" };
+    },
+  });
 }
 type DockerCall = { args: string[]; envFile: string; mode: number };
 let dockerCalls: DockerCall[];
@@ -121,13 +137,14 @@ beforeEach(async () => {
       own: () => import("../model-session-ownership.js"),
       sessionMod: () => import("../model-session-store.js"),
       index: () => import("../index.js"),
+      implementationLaunch: () => import("../implementation-launch.js"),
       repoImage: () => import("../repo-image.js"),
       github: () => import("../github.js"),
       probe: () => import("../workflow-probe.js"),
       auth: () => import("../github-app-auth.js"),
     },
   })).modules;
-  ({ dedup, store, index, repoImage, github, probe } = modules);
+  ({ dedup, store, index, implementationLaunch, repoImage, github, probe } = modules);
   const { own, sessionMod, auth } = modules;
   const sessions = sessionMod.createModelSessionStore({
     keys: createModelSessionKeyProvider({ RUNNER_TOKEN_SECRET: RUNNER_SECRET }),
@@ -243,12 +260,6 @@ describe("opted-in local Docker implementation", () => {
 });
 
 describe("opted-out local Docker implementation", () => {
-  it("still refuses without an Anthropic credential", async () => {
-    store.setProjectConfigured("AII", false);
-    await dispatchLocal();
-    expect(dockerCalls).toHaveLength(0);
-  });
-
   it("keeps the legacy shape: raw credential and run config in argv", async () => {
     store.setProjectConfigured("AII", false);
     await dispatchLocal(mapping, { ...config, anthropicApiKey: "sk-ant-synthetic" });

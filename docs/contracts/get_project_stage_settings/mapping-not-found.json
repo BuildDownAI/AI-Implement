@@ -1,0 +1,23 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "UNKNOWN-STAGE"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "mapping-not-found"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 404,
+        "error": "mapping-not-found"
+      }
+    }
+  }
+}

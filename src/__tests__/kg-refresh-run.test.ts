@@ -21,6 +21,13 @@ vi.mock("node:child_process", async importOriginal => {
   return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
 });
 
+// Pass-through spy: the step's git calls are real, and a base-mode test can prove
+// the shared helper is never reached.
+vi.mock("../pipeline/git-run.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../pipeline/git-run.js")>();
+  return { ...actual, runGit: vi.fn(actual.runGit) };
+});
+
 // Pass-through spy: every test keeps the real refresh unless it overrides the
 // implementation for one call.
 vi.mock("../runner-token.js", async (importOriginal) => {
@@ -130,6 +137,7 @@ import { kgIngestStep, KgIngestError, isSignalLine } from "../pipeline/steps/kg-
 import { kgScopeReconcileStep } from "../pipeline/steps/kg-scope-reconcile.js";
 import { refreshRunnerGithubCredentials } from "../runner-token.js";
 import { __resetPublicationCredentialForTests } from "../publication-credential.js";
+import { runGit } from "../pipeline/git-run.js";
 import { modelProcessEnv } from "../pipeline/process-env.js";
 import type { PipelineContextData } from "../pipeline/types.js";
 
@@ -3382,13 +3390,8 @@ describe("kg-refresh execution path selection (resolveExecutionPath with github-
     expect(resolveExecutionPath("local", "github-actions")).toBe("local-docker");
   });
 
-  it("shadow mode returns both, which kg-refresh collapses to github-actions", () => {
-    const resolved = resolveExecutionPath("shadow", "github-actions");
-    expect(resolved).toBe("both");
-    // the KG refresh senders collapses "both" to "github-actions" to prevent two
-    // concurrent ingest runs racing to push the same snapshot commit.
-    const effective = resolved === "both" ? "github-actions" : resolved;
-    expect(effective).toBe("github-actions");
+  it("gha mode resolves to github-actions for a Fly mapping", () => {
+    expect(resolveExecutionPath("gha", "fly-machines")).toBe("github-actions");
   });
 });
 
@@ -4212,6 +4215,103 @@ describe("runKgRefresh — KgIngestError maps to KG_INGEST_FAILED", () => {
     const capturedResults = resultBodies(orchestrator);
     expect(result.exitCode).toBe(1);
     expect(capturedResults.some((r) => r.failureCode === "KG_INGEST_FAILED")).toBe(true);
+  });
+});
+
+// ── runKgRefresh — result sink (AII-2531) ────────────────────────────────────
+
+describe("runKgRefresh — result sink", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = testDir("kgrun-sink");
+    vi.stubEnv("GITHUB_OWNER", "org");
+    vi.stubEnv("GITHUB_REPO", "kg-repo");
+    vi.stubEnv("GITHUB_TOKEN", "tok");
+    vi.stubEnv("RUNNER_CALLBACK_URL", "http://orch");
+    vi.stubEnv("RUN_TOKEN", "run-tok");
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", "");
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function steps(kgSnapshotPush = makeStepModule({ snapshotPushed: true, commitSha: "sha123" })) {
+    return {
+      clone: makeStepModule({ workspaceDir: tmpDir, repoOwner: "org", repoRepo: "kg-repo", githubToken: "tok", clonedRef: "abc" }),
+      kgIngest: makeStepModule({ statsFile: null }),
+      kgSnapshotPush,
+    };
+  }
+
+  it("a successful refresh gives the sink one body and posts no callback", async () => {
+    const orchestrator = runnerApi();
+    const bodies: Array<Record<string, unknown>> = [];
+    const result = await runKgRefresh({
+      workspaceDir: tmpDir,
+      stepsOverride: steps(),
+      reporter: { report: async () => undefined },
+      fetchImpl: orchestrator.fetch,
+      resultSink: (body) => { bodies.push(body as unknown as Record<string, unknown>); },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ phase: "kg-refresh", outcome: "success", snapshotCommit: "sha123" });
+    expect(resultBodies(orchestrator)).toEqual([]);
+  });
+
+  it("an ordinary failure gives the sink one body and posts no callback", async () => {
+    const orchestrator = runnerApi();
+    const bodies: Array<Record<string, unknown>> = [];
+    const result = await runKgRefresh({
+      workspaceDir: tmpDir,
+      stepsOverride: steps(makeStepModule({}, new KgSnapshotMissingError("no parts"))),
+      reporter: { report: async () => undefined },
+      fetchImpl: orchestrator.fetch,
+      resultSink: (body) => { bodies.push(body as unknown as Record<string, unknown>); },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ phase: "kg-refresh", outcome: "failure", failureCode: "KG_SNAPSHOT_MISSING" });
+    expect(resultBodies(orchestrator)).toEqual([]);
+  });
+
+  it("a held refresh gives the sink one body with the held fields and posts no callback", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const orchestrator = runnerApi();
+    const bodies: Array<Record<string, unknown>> = [];
+    try {
+      const result = await runKgRefresh({
+        workspaceDir: tmpDir,
+        stepsOverride: steps(makeStepModule({}, new KgSnapshotHeldError(
+          "content regression detected — comment.nt: shrank",
+          [{ part: "comment.nt", prev: "9995", new: "3793" }],
+          21,
+          "deadbeef",
+          "kg-refresh/20260912T100000Z",
+        ))),
+        reporter: { report: async () => undefined },
+        fetchImpl: orchestrator.fetch,
+        resultSink: (body) => { bodies.push(body as unknown as Record<string, unknown>); },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toMatchObject({
+        phase: "kg-refresh",
+        outcome: "failure",
+        failureCode: "KG_SNAPSHOT_HELD",
+        guardVerdict: "held",
+        snapshotPr: 21,
+        snapshotCommit: "deadbeef",
+        snapshotBranch: "kg-refresh/20260912T100000Z",
+        partTable: [{ part: "comment.nt", prev: "9995", new: "3793" }],
+      });
+      expect(resultBodies(orchestrator)).toEqual([]);
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 
@@ -7038,7 +7138,7 @@ describe("base-mode runner", () => {
     mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
     writeFileSync(join(dir, "snapshot/parts/a.nt"), "<s> <p> <o> .\n");
     const log = vi.spyOn(console, "log");
-    const git = vi.mocked(spawnSync);
+    const git = vi.mocked(runGit);
     git.mockClear();
     const ctx = makeContext({ baseline: { parts: { "a.nt": 1 }, at: 123, triggerId: "last-load" }, kgBaseMode: true, kgRunStartedAt: Date.parse("2026-11-20T12:34:56Z") });
     if (verdict === "warnings") ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 0, failedTeams: ["EMPTY"] });
@@ -7076,7 +7176,7 @@ describe("base-mode snapshot guard failures", () => {
     }
     const ctx = makeContext({ kgBaseMode: true, kgRunStartedAt: Date.parse("2026-11-20T12:34:56Z") });
     ctx.setOutputs("kg-ingest", { sourceResults: [{ source: "code", kind: "code", status: "failed", reason: "fetch failed", counts: {} }] });
-    const git = vi.mocked(spawnSync);
+    const git = vi.mocked(runGit);
     git.mockClear();
     try {
       await expect(kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "unused", defaultBranch: "main", clonedRef: "not-a-repo" }, noopReporter)).rejects.toMatchObject({ code: verdict === "held" ? "KG_SNAPSHOT_HELD" : "KG_SNAPSHOT_MISSING", ...(verdict === "held" ? { prNumber: null, commitSha: null } : {}) });
@@ -7181,7 +7281,7 @@ describe("base snapshot baseline", () => {
     writeFileSync(join(dir, "snapshot/parts/new.nt"), "new\n");
     const ctx = makeContext({ kgBaseMode: true, ...(previous === undefined ? {} : { baseline: { parts: { "issue.nt": previous }, at: 123, triggerId: "last" } }) });
     ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 0, failedTeams: team === true ? ["X"] : [], teamResults: team === "skipped" ? [{ source: "tracker:X", kind: "tracker", status: "skipped", counts: {} }] : [] });
-    const git = vi.mocked(spawnSync);
+    const git = vi.mocked(runGit);
     git.mockClear();
     vi.mocked(sendStardogPackage).mockClear();
     const run = kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter);

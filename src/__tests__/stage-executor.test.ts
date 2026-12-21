@@ -91,7 +91,7 @@ afterEach(() => {
 });
 
 function fakeMeter(calls: OpenRouterMeterCall[] = []) {
-  return { settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), close: vi.fn(async () => {}) };
+  return { settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1", calls: vi.fn(() => calls.map(c => ({ ...c }))), providerUse: vi.fn(() => []), close: vi.fn(async () => {}) };
 }
 const meteredSnapshot: ResolvedAgentSnapshotV1 = {
   ...snapshot,
@@ -773,6 +773,7 @@ describe("OpenRouter metered cost through attribution", () => {
       startMeter: async () => ({
         settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:39999/api/v1",
         calls: () => [{ generationId: "gen-a", costUsd: highPrecision }, { generationId: "gen-b", costUsd: highPrecision }],
+        providerUse: () => [],
         close: async () => {},
       }),
       codexOptions: {
@@ -1030,7 +1031,7 @@ describe("static attribution validation", () => {
         });
         await ex.invoke({ ...base, agentStage: "implementation" });
         // Exactly the selected model and its body, plus the existing session id.
-        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), addBody: { [KIMI]: BODY } });
+        expect(startMeter.mock.calls[0][0]).toEqual({ sessionId: expect.stringMatching(/^[0-9a-f-]{36}$/), routerMetadata: true, dropToolResultErrors: true, addBody: { [KIMI]: BODY } });
         expect(executor.invoke).toHaveBeenCalledOnce();
       });
 
@@ -1144,10 +1145,13 @@ describe("static attribution validation", () => {
         const ex = createStageExecutor({
           workspaceDir: "/tmp", legacy: fakeExec(), snapshot: withModel(withImpl(agent, provider, authMode), KIMI),
           auth: fakeAuth(), createClaude: () => executor as never, createCodex: () => executor,
-          startMeter, modelSettings: { [KIMI]: { body: BODY } },
+          startMeter, modelSettings: { [KIMI]: { body: BODY } }, callDetails: true,
         });
         const result = await ex.invoke({ ...base, agentStage: "implementation" });
         expect(startMeter).toHaveBeenCalledExactlyOnceWith({ upstream, addBody: { [KIMI]: BODY } });
+        expect(startMeter.mock.calls[0][0]).not.toHaveProperty("dropToolResultErrors");
+        // The direct proxy is not OpenRouter: it never reads or reports provider rows.
+        expect(collectedInvocations()[0].details).not.toHaveProperty("providerUse");
         const [call, options] = executor.invoke.mock.calls[0];
         if (agent === "claude") {
           expect(options).toEqual({ env: { ...selectedEnv, ANTHROPIC_BASE_URL: "http://127.0.0.1:39999", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
@@ -1155,6 +1159,7 @@ describe("static attribution validation", () => {
         expect(result.telemetry?.costUsd).toBe(0.25);
         expect(collectedOpenRouterGenerations()).toEqual([]);
         expect(meter.calls).not.toHaveBeenCalled();
+        expect(meter.providerUse).not.toHaveBeenCalled();
         expect(meter.close).toHaveBeenCalledOnce();
       });
 
@@ -1203,6 +1208,7 @@ describe("static attribution validation", () => {
         await ex.invoke({ ...base, agentStage: "implementation" });
         expect(startMeter).toHaveBeenCalledOnce();
         expect(startMeter.mock.calls[0][0]).not.toHaveProperty("addBody");
+        expect(startMeter.mock.calls[0][0]).toHaveProperty("dropToolResultErrors", true);
       });
 
       it("throws MODEL_SETTINGS_NOT_APPLIED and starts no model process when the meter cannot start with a body", async () => {
@@ -1782,6 +1788,7 @@ describe("stage-owned OpenRouter meter", () => {
     const meter = {
       settingsProblem: () => null, refused: () => false, baseUrl: "http://127.0.0.1:4010/api/v1",
       calls: vi.fn(() => [{ generationId: "gen-claude", costUsd: "0.0004" }, { generationId: "gen-claude-2", costUsd: "0.0006" }]),
+      providerUse: vi.fn(() => []),
       close: vi.fn(async () => {}),
     };
     const auth = proxyAwareAuth(
@@ -1858,6 +1865,90 @@ describe("stage-owned OpenRouter meter", () => {
     expect(meter.calls).toHaveBeenCalledTimes(1);
     expect(startMeter).toHaveBeenCalledTimes(1);
     expect(meter.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("stores providerUse rows in call details on success and error, only with callDetails", async () => {
+    const rows = [{
+      provider: "Wafer", status: 200, error: null, recovered: false, calls: 1,
+      generationId: null, tokensIn: 10, tokensOut: 2, costUsd: 0.01, generationMs: 5,
+    }];
+    const meter = { ...fakeMeter([{ generationId: "gen-a", costUsd: "0.01" }]), providerUse: vi.fn(() => rows) };
+    const claude = fakeExec(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => claude as never, startMeter: async () => meter, callDetails: true,
+    });
+
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    claude.invoke.mockRejectedValueOnce(Object.assign(new Error("boom"), { telemetry: { ...ok.telemetry! } }));
+    await ex.invoke({ ...base, agentStage: "implementation" }).catch(() => undefined);
+
+    const recorded = collectedInvocations();
+    expect(recorded[0].details?.providerUse).toEqual(rows);
+    expect(recorded[1].details?.providerUse).toEqual(rows);
+
+    // Without callDetails the rows are not read into a record.
+    resetJobAccounting();
+    const noDetails = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => fakeExec(ok) as never, startMeter: async () => meter,
+    });
+    await noDetails.invoke({ ...base, agentStage: "implementation" });
+    expect(collectedInvocations()[0].details).toBeUndefined();
+  });
+
+  it("omits providerUse from call details when the meter saw no rows", async () => {
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot: claudeOpenRouterSnapshot(), auth: fakeAuth(),
+      createClaude: () => fakeExec(ok) as never, startMeter: async () => fakeMeter(), callDetails: true,
+    });
+    await ex.invoke({ ...base, agentStage: "implementation", callKind: "in-loop-review" });
+    expect(collectedInvocations()[0].details).toBeDefined();
+    expect(collectedInvocations()[0].details).not.toHaveProperty("providerUse");
+  });
+
+  it("keeps the good calls' cost and only their generation ids when one call is refused", async () => {
+    const upstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (body.includes("refuse")) {
+          res.writeHead(400, { "content-type": "application/json", "x-generation-id": "gen-refused" });
+          res.end(`{"error":{"message":"no"}}`);
+          return;
+        }
+        const first = body.includes("first");
+        res.writeHead(200, { "content-type": "application/json", "x-generation-id": first ? "gen-good-1" : "gen-good-2" });
+        res.end(JSON.stringify({ usage: { cost: first ? "0.1" : "0.2" } }));
+      });
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address() as import("node:net").AddressInfo;
+    try {
+      const child = {
+        invoke: async (params: InvokeParams) => {
+          for (const body of ["refuse", "first", "second"]) {
+            const response = await fetch(`${params.openrouterBaseUrl}/chat/completions`, { method: "POST", body });
+            await response.text();
+          }
+          return ok;
+        },
+      };
+      const ex = createStageExecutor({
+        workspaceDir: "/tmp", legacy: fakeExec(), snapshot: meteredSnapshot, auth: fakeAuth(), createCodex: () => child,
+        startMeter: options => startOpenRouterMeter({ ...options, upstream: `http://127.0.0.1:${address.port}/api/v1` }),
+      });
+
+      const result = await ex.invoke({ ...base, agentStage: "implementation" });
+
+      expect(result.attribution?.usage).toMatchObject({ costUsd: 0.3, costStatus: "reported" });
+      expect(collectedOpenRouterGenerations()).toEqual([
+        { invocationId: result.attribution!.invocationId, generationIds: ["gen-good-1", "gen-good-2"] },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
   });
 
   it.each([
@@ -1962,7 +2053,7 @@ describe("stage-owned OpenRouter meter", () => {
     await ex.invoke({ ...base, agentStage: "implementation" });
 
     expect(startMeter).toHaveBeenCalledTimes(2);
-    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId });
+    for (const [options] of startMeter.mock.calls) expect(options).toEqual({ sessionId: runId, routerMetadata: true, dropToolResultErrors: true });
   });
 
   it("isolates meters across invocations and leaves held rejections unmetered", async () => {
@@ -2278,5 +2369,179 @@ describe("per-call codexConfig", () => {
       await ex.invoke({ ...base, agentStage: stage, codexConfig: { model_reasoning_effort: "max" } });
     expect(claude.invoke.mock.calls[0][0]).not.toHaveProperty("codexConfig");
     expect(codex.invoke.mock.calls[0][0]).not.toHaveProperty("codexConfig");
+  });
+});
+
+describe("other-row call and per-call effort (AII-2525)", () => {
+  const OTHER = {
+    accountProfileId: "p-other", profileRevision: 3, agent: "claude" as const,
+    provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other",
+  };
+  const B = {
+    accountProfileId: "B", profileRevision: 2, agent: "claude" as const,
+    provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-next",
+  };
+  const overload = (stage: string) => ({
+    category: "transient" as const, code: "PROVIDER_OVERLOADED", stage, attempt: 1, retryable: false,
+    message: "overloaded", evidence: { truncated: false },
+  });
+
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it("runs the call with entry 0's agent, provider, model and profile and records plan-check", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(), callDetails: true,
+      accountFallbacks: { planning: [OTHER] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-other", invocationTimeoutMs: 1000 });
+    expect(codex.invoke).not.toHaveBeenCalled();
+    expect(result.attribution).toMatchObject({
+      stage: "planning", agent: "claude", provider: "anthropic", model: "claude-other", profileId: "p-other",
+    });
+    expect(collectedInvocations()[0]!.details?.kind).toBe("plan-check");
+    // After a successful other-row call, the next ordinary call uses the stage selection.
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+  });
+
+  it("uses the stage's own selection when no entry exists", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+    expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it.each(["settled", "thrown"] as const)("keeps the stage model after a %s overloaded other-row call", async (kind) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const claude = fakeExec();
+    if (kind === "settled") claude.invoke.mockResolvedValueOnce({ ...ok, failure: overload("planning") });
+    else claude.invoke.mockRejectedValueOnce(Object.assign(new Error("overloaded"), { failure: overload("planning") }));
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, fallbackModels: { planning: "gpt-fallback" },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const params = { ...base, agentStage: "planning" as const, otherRow: true as const };
+    if (kind === "settled") {
+      const result = await ex.invoke(params);
+      expect(result.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+      expect(result.failure?.modelFallback).toBeUndefined();
+    } else {
+      const err = await ex.invoke(params).catch((e) => e);
+      expect(err.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+      expect(err.failure?.modelFallback).toBeUndefined();
+    }
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+    expect(log).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("keeps the stage account after a usage-limited other-row call", async () => {
+    const failure = { ...overload("implementation"), code: "ACCOUNT_USAGE_LIMIT", category: "auth" as const };
+    const claude = fakeExec();
+    claude.invoke.mockResolvedValueOnce({ ...ok, failure });
+    const auth = fakeAuth();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth,
+      accountFallbacks: { implementation: [B] }, createClaude: () => claude as never,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "implementation", otherRow: true });
+    expect(result.attribution).toMatchObject({ profileId: "B", model: "claude-next" });
+    expect(result.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(next.attribution).toMatchObject({ profileId: "p-impl", model: "claude-impl" });
+    expect(auth.invoke.mock.calls.map(call => call[0])).toEqual(["B", "p-impl"]);
+  });
+
+  it("replaces a saved Claude effort for one call and keeps the other saved settings", async () => {
+    const settings: ModelSettings = {
+      "claude-impl": { contextTokens: 123456, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },
+    };
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createClaude: () => claude as never, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "implementation", effort: "high" });
+    expect(claude.invoke.mock.calls[0][1]).toMatchObject({
+      env: { CLAUDE_CODE_EFFORT_LEVEL: "high", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "123456" },
+    });
+    expect(settings["claude-impl"]!.env!.CLAUDE_CODE_EFFORT_LEVEL).toBe("low");
+    await ex.invoke({ ...base, agentStage: "implementation" });
+    expect(claude.invoke.mock.calls[1][1]).toMatchObject({
+      env: { CLAUDE_CODE_EFFORT_LEVEL: "low", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "123456" },
+    });
+  });
+
+  it("replaces a saved Codex effort for one call and keeps the other saved settings", async () => {
+    const settings: ModelSettings = {
+      "gpt-plan": { codexConfig: { model_reasoning_effort: "low", model_reasoning_summary: "detailed" } },
+    };
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createCodex: () => codex, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "planning", effort: "high" });
+    expect(codex.invoke.mock.calls[0][0].codexConfig).toEqual({
+      model_reasoning_effort: "high", model_reasoning_summary: "detailed",
+    });
+    expect(settings["gpt-plan"]!.codexConfig).toEqual({ model_reasoning_effort: "low", model_reasoning_summary: "detailed" });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    expect(codex.invoke.mock.calls[1][0].codexConfig).toEqual({
+      model_reasoning_effort: "low", model_reasoning_summary: "detailed",
+    });
+  });
+
+  it("applies the effort to the other row's own Claude model settings", async () => {
+    const settings: ModelSettings = {
+      "claude-other": { contextTokens: 654321, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },
+    };
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "planning", otherRow: true, effort: "high" });
+    expect(claude.invoke.mock.calls[0][1]).toMatchObject({
+      env: { CLAUDE_CODE_EFFORT_LEVEL: "high", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "654321" },
+    });
+    expect(settings["claude-other"]!.env!.CLAUDE_CODE_EFFORT_LEVEL).toBe("low");
+  });
+
+  it("applies the effort to the other row's own Codex model settings", async () => {
+    const otherCodex = {
+      accountProfileId: "p-other-codex", profileRevision: 4, agent: "codex" as const,
+      provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-other",
+    };
+    const settings: ModelSettings = {
+      "gpt-other": { codexConfig: { model_reasoning_effort: "low", model_reasoning_summary: "concise" } },
+    };
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [otherCodex] }, createCodex: () => codex, modelSettings: settings,
+    });
+    await ex.invoke({ ...base, agentStage: "planning", otherRow: true, effort: "high" });
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({
+      model: "gpt-other",
+      codexConfig: { model_reasoning_effort: "high", model_reasoning_summary: "concise" },
+    });
+    expect(settings["gpt-other"]!.codexConfig).toEqual({ model_reasoning_effort: "low", model_reasoning_summary: "concise" });
   });
 });

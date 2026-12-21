@@ -81,12 +81,21 @@ describe("resolveSession", () => {
     const token = session.createSession({ email: "ada@eudoxus.ai", sub: "google|123", provider: "google", name: "Ada" });
     expect(session.resolveSession(token)).toEqual({
       identity: { email: "ada@eudoxus.ai", sub: "google|123", provider: "google", name: "Ada" },
+      signInLink: false,
+    });
+  });
+
+  it("marks only a sign-in-link session with signInLink", () => {
+    const token = session.createSession({ email: "ada@eudoxus.ai", sub: "google|123", provider: "google" }, { signInLink: true });
+    expect(session.resolveSession(token)).toEqual({
+      identity: { email: "ada@eudoxus.ai", sub: "google|123", provider: "google", name: null },
+      signInLink: true,
     });
   });
 
   it("distinguishes a live access-code session from no session at all", () => {
     const token = session.createSession();
-    expect(session.resolveSession(token)).toEqual({ identity: null });
+    expect(session.resolveSession(token)).toEqual({ identity: null, signInLink: false });
     expect(session.resolveSession("not-a-real-token")).toBeNull();
   });
 
@@ -157,7 +166,7 @@ describe("authenticateAdminRequest", () => {
     allow("");
     const token = session.createSession();
     // Admin despite having no entry to take a role from: the access-code path is local development.
-    expect(session.authenticateAdminRequest(withToken(token))).toEqual({ ok: true, identity: null, entry: null, role: "admin" });
+    expect(session.authenticateAdminRequest(withToken(token))).toEqual({ ok: true, identity: null, entry: null, role: "admin", signInLink: false });
   });
 
   it("admits an allowed identity and hands back the entry that matched", () => {

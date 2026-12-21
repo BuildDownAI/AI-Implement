@@ -66,7 +66,7 @@ export async function adoptProjects(deps: AdoptionDeps, options: { projectKey?: 
     const runnerMode = deps.runnerMode();
     const expectedAdoptionInputs = adoptionInputsFingerprint(mapping, runnerMode);
     const path = resolveExecutionPath(runnerMode, mapping.executionMode);
-    const backends = path === "both" ? ["github-actions", "fly-machines"] as const : [path];
+    const backends = [path] as const;
     const planningBackend = resolveExecutionBackend(runnerMode, mapping.executionMode);
     const candidate: StageAgentConfigurationV1 = { version: 1, mode: "configured", stages: {} };
     let revision: string | null = null;

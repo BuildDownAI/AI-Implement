@@ -2080,15 +2080,25 @@ describe("admin runner-mode", () => {
 
   it("POST /api/runner-mode persists a valid mode and returns 200", async () => {
     const token = await login("secret");
-    const res = await request("/api/runner-mode", "POST", "secret", { mode: "shadow" }, token);
+    const res = await request("/api/runner-mode", "POST", "secret", { mode: "local" }, token);
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
-    expect(body.mode).toBe("shadow");
+    expect(body.mode).toBe("local");
     expect(body.source).toBe("db");
 
     // Confirm it survives a fresh GET
     const get = await request("/api/runner-mode", "GET", "secret", undefined, token);
-    expect(JSON.parse(get.body).mode).toBe("shadow");
+    expect(JSON.parse(get.body).mode).toBe("local");
+  });
+
+  it("POST /api/runner-mode refuses the removed shadow mode and leaves the row alone", async () => {
+    const token = await login("secret");
+    await request("/api/runner-mode", "POST", "secret", { mode: "fly" }, token);
+    const res = await request("/api/runner-mode", "POST", "secret", { mode: "shadow" }, token);
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toBe("mode must be one of: default, gha, fly, local");
+    const get = await request("/api/runner-mode", "GET", "secret", undefined, token);
+    expect(JSON.parse(get.body).mode).toBe("fly");
   });
 
   it("GET /api/runner-mode lists ineligible mappings when a force is active (AII-306)", async () => {
@@ -2338,7 +2348,7 @@ describe("admin kg refresh options removed (AII-1263)", () => {
     const res = await kgRequest("/api/kg/refresh", "POST", token);
     expect(res.statusCode).toBe(202);
     expect(kgRefreshDeps.trigger).toHaveBeenCalledTimes(1);
-    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, role: "admin", grants: [] });
+    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] });
     expect(JSON.parse(res.body)).toMatchObject({ refreshing: true });
   });
 
@@ -2346,7 +2356,7 @@ describe("admin kg refresh options removed (AII-1263)", () => {
     const token = await login("secret");
     const res = await kgRequest("/api/kg/refresh", "POST", token, { dryRun: false });
     expect(res.statusCode).toBe(202);
-    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, role: "admin", grants: [] });
+    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] });
     expect(JSON.parse(res.body)).toEqual({ refreshing: true, triggerId: "t-0" });
   });
 
@@ -4872,6 +4882,29 @@ describe("POST /api/tools/<name>", () => {
     expect(JSON.parse(res.body)).toEqual({ content: [{ type: "text", text: "health" }], isError: undefined });
   });
 
+  it("passes a tool's structuredContent through to the 200 body", async () => {
+    const structuredContent = { backend: "fly", models: [{ id: "gpt-5", stage: "implement" }] };
+    const token = await login("secret");
+    const res = await toolRequest(token, { args: {} }, {
+      callTool: async () => ({ status: "ok", content: [{ type: "text", text: "settings" }], structuredContent }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({
+      content: [{ type: "text", text: "settings" }],
+      structuredContent,
+    });
+  });
+
+  it("keeps today's body byte-for-byte when the tool has no structuredContent", async () => {
+    const token = await login("secret");
+    const res = await toolRequest(token, { args: {} }, {
+      callTool: async () => ({ status: "ok", content: [{ type: "text", text: "health" }] }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.body)).not.toHaveProperty("structuredContent");
+    expect(res.body).toBe('{"content":[{"type":"text","text":"health"}]}');
+  });
+
   it("maps an access-code admin session to a system-less human Caller, passing the tool name and args through", async () => {
     const token = await login("secret");
     let captured: { name: string; args: Record<string, unknown>; caller: unknown } | undefined;
@@ -4884,7 +4917,7 @@ describe("POST /api/tools/<name>", () => {
     expect(captured).toEqual({
       name: "get_tenant_health",
       args: { foo: "bar" },
-      caller: { kind: "human", email: null, role: "admin", grants: [] },
+      caller: { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] },
     });
   });
 
@@ -4910,7 +4943,7 @@ describe("POST /api/tools/<name>", () => {
       },
     }, "some_write_tool");
     expect(res.statusCode).toBe(200);
-    expect(capturedCaller).toEqual({ kind: "human", email: "reader@eudoxus.ai", role: "user", grants: [] });
+    expect(capturedCaller).toEqual({ kind: "human", email: "reader@eudoxus.ai", sub: "google|reader", provider: "google", role: "user", grants: [] });
     expect(JSON.parse(res.body)).toEqual({
       content: [{ type: "text", text: "forbidden: some_write_tool requires the admin role" }],
       isError: true,
@@ -5146,13 +5179,13 @@ describe("control-plane token on /api (AII-1514)", () => {
     const callTool = vi.fn<NonNullable<AdminModule.AdminDeps["callTool"]>>(async () => ({ status: "ok" as const, content: [] }));
     const res = await call("/api/tools/get_tenant_health", "POST", await cpToken(), { callTool });
     expect(res.statusCode).toBe(200);
-    expect(callTool).toHaveBeenCalledWith("get_tenant_health", {}, { kind: "service", email: null, role: "user", grants: [] }, undefined);
+    expect(callTool).toHaveBeenCalledWith("get_tenant_health", {}, { kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] }, undefined);
   });
 
   it("hands a write tool the user-role service caller, which the tool() wrapper refuses", async () => {
     const callTool = vi.fn<NonNullable<AdminModule.AdminDeps["callTool"]>>(async () => ({ status: "ok" as const, content: [] }));
     await call("/api/tools/set_runner_mode", "POST", await cpToken(), { callTool });
-    expect(callTool.mock.calls[0]?.[2]).toEqual({ kind: "service", email: null, role: "user", grants: [] });
+    expect(callTool.mock.calls[0]?.[2]).toEqual({ kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] });
   });
 
   it("answers 401 for a token for another orchestrator, without running the tool", async () => {
@@ -6196,8 +6229,8 @@ describe("per-page grants", () => {
 
     // A grant is matched on the path alone, so a query string must not defeat it.
     it("matches the path with its query string stripped", async () => {
-      accessGrants.savePageGrants(["reports"], "ada@eudoxus.ai");
-      const res = await request("/api/report?days=30", "GET", "secret", undefined, userSession());
+      accessGrants.savePageGrants(["jobs"], "ada@eudoxus.ai");
+      const res = await request("/api/log?since=1", "GET", "secret", undefined, userSession());
       expect(res.statusCode).toBe(200);
     });
 

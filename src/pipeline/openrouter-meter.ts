@@ -4,11 +4,16 @@ import type { ClientRequest, IncomingHttpHeaders, IncomingMessage, OutgoingHttpH
 import type { AddressInfo, Socket } from "node:net";
 import type { Transform } from "node:stream";
 import zlib from "node:zlib";
+import { INVOCATION_PROVIDER_USE_MAX, type ProviderUseRow } from "./types.js";
+import { redactAndCap } from "./failure-classification.js";
+import { redactionSecrets } from "./redaction.js";
 
 /**
  * A loopback meter for OpenRouter calls, shared by every harness. It forwards each request body byte
  * for byte to the fixed OpenRouter endpoint, adding only the optional sticky-routing header when the
- * caller sent none. When a model map is configured, a POST to a messages, chat-completions or
+ * caller sent none. Two options change a body: with `dropToolResultErrors`, a POST to a messages
+ * endpoint is buffered and loses the `is_error` key of its tool-result blocks; the body is
+ * re-serialized only when a key was removed. When a model map is configured, a POST to a messages, chat-completions or
  * responses endpoint whose JSON object body names a listed model gets each missing top-level key of
  * that entry spliced in before the body's final brace, every other byte unchanged. It reads cost and
  * the generation id from a transient copy of the reply, using rules that do not depend on the API
@@ -37,6 +42,19 @@ export interface StartOpenRouterMeterOptions {
    * have. A key the request already has, with any value, is left as it is.
    */
   addBody?: Record<string, Record<string, unknown>>;
+  /**
+   * Add `x-openrouter-metadata: enabled` to a forwarded request that does not already carry that
+   * header, so OpenRouter names the provider that served each attempt. No other byte changes.
+   */
+  routerMetadata?: boolean;
+  /**
+   * Remove the own key `is_error`, with any value, from each `tool_result` block that sits directly
+   * in the `content` array of an entry of `messages`, in a POST whose path ends in `/messages`.
+   * Some providers behind OpenRouter refuse the field. The body is re-serialized only when a key was
+   * removed. Without saved body settings a request that cannot be read (encoded, over the buffer
+   * cap, not a JSON object) is forwarded as it arrived, never refused.
+   */
+  dropToolResultErrors?: boolean;
 }
 
 export interface OpenRouterMeter {
@@ -47,6 +65,11 @@ export interface OpenRouterMeter {
    * that closes before its forward starts is removed, so it leaves no entry.
    */
   calls(): OpenRouterMeterCall[];
+  /**
+   * One aggregated row for each different provider, status, error and recovered value of the model
+   * calls this meter forwarded, in first-seen order. A fault while reading never changes a call.
+   */
+  providerUse(): ProviderUseRow[];
   /** Whether a request was refused because saved settings could not be applied. */
   refused(): boolean;
   /** Fixed diagnostic for saved body settings, local to this invocation. */
@@ -63,11 +86,20 @@ const MAX_JSON_COPY_BYTES = 16 * 1024 * 1024;
 const REFUSAL_BODY =
   `{"error":{"type":"invalid_request_error","message":"model settings could not be applied to this request"}}`;
 
-const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/;
+/** A generation id is at most 128 characters, so the suffix is at most 124. */
+const GENERATION_ID = /^gen-[0-9A-Za-z-]{1,124}$/;
 const SESSION_ID_MAX_LENGTH = 256;
 const DECIMAL_TEXT = /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 /** Guard only exponent-driven zero insertion; literal precision is already bounded by the reply copy. */
 const MAX_EXPONENT_ZEROS = 1_000_000;
+/** After this many distinct provider-use rows, a new error text is stored as null. */
+const PROVIDER_USE_ROWS_MAX = 20;
+/** A provider name is cut to this many characters. */
+const PROVIDER_NAME_MAX = 64;
+/** An error text is redacted and capped to this many characters. */
+const PROVIDER_ERROR_MAX = 200;
+const ROUTER_METADATA_HEADER = "x-openrouter-metadata";
+type ModelKind = "messages" | "responses" | "chat";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -90,6 +122,34 @@ interface CostCandidate {
   source: string;
 }
 
+interface RouterAttempt {
+  provider: string | null;
+  status: number | null;
+}
+
+interface RouterMetadata {
+  /** null when the reply carried no `attempts` list. */
+  attempts: RouterAttempt[] | null;
+  /** The `selected` entry of `endpoints.available`, or null. */
+  selected: string | null;
+  generationTime: number | null;
+}
+
+/** Only the named usage keys of the last event that carried each one; never the whole usage object. */
+interface UsagePatch {
+  inputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  outputTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+}
+
+interface RouterError {
+  message: string | null;
+  code: number | null;
+}
+
 interface EventMetadata {
   type: string | null;
   /** True when the event object carries a `response` envelope; the root-cost rule excludes those. */
@@ -100,6 +160,37 @@ interface EventMetadata {
   id: string | null;
   hasCost: boolean;
   costUsd: string | null;
+  routerMetadata: RouterMetadata | null;
+  usagePatch: UsagePatch | null;
+  error: RouterError | null;
+}
+
+/** One forwarded request's transient observation state; never retained after the invocation. */
+interface CallState extends OpenRouterMeterCall {
+  kind: ModelKind | null;
+  /** A forwarded POST to a model path, so it contributes a provider-use row. */
+  counted: boolean;
+  forwarded: boolean;
+  /** An upstream reply arrived (an absent reply is a connection failure before an answer). */
+  answered: boolean;
+  /** The connection to OpenRouter failed before any answer, while the client still read. */
+  connectFailed: boolean;
+  httpStatus: number | null;
+  terminalSeen: boolean;
+  clientClosed: boolean;
+  upstreamEnded: boolean;
+  upstreamErrored: boolean;
+  /** Set on any error event or error object, even one that names no message or code. */
+  errorSeen: boolean;
+  errorMessage: string | null;
+  errorCode: number | null;
+  routerMetadata: RouterMetadata | null;
+  inputTokens: number | null;
+  cacheReadInputTokens: number | null;
+  cacheCreationInputTokens: number | null;
+  outputTokens: number | null;
+  promptTokens: number | null;
+  completionTokens: number | null;
 }
 
 type ParsedEvent = { ok: true; metadata: EventMetadata | null } | { ok: false };
@@ -179,6 +270,35 @@ function isModelPath(pathname: string): boolean {
   return MODEL_PATH_SUFFIXES.some((suffix) => pathname.endsWith(suffix));
 }
 
+/** The API form of a model path, which decides how its usage token keys are read. */
+function modelKind(pathname: string): ModelKind | null {
+  if (pathname.endsWith("/messages")) return "messages";
+  if (pathname.endsWith("/chat/completions")) return "chat";
+  if (pathname.endsWith("/responses")) return "responses";
+  return null;
+}
+
+/**
+ * Deletes the own key `is_error` from each `tool_result` block directly in a `content` array of an
+ * entry of `messages`. Nothing deeper is touched. Returns whether a key was deleted.
+ */
+function deleteToolResultErrors(body: JsonRecord): boolean {
+  if (!Array.isArray(body.messages)) return false;
+  let deleted = false;
+  for (const message of body.messages) {
+    const content = asRecord(message)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      const record = asRecord(block);
+      if (record !== null && record.type === "tool_result" && hasOwn(record, "is_error")) {
+        delete record.is_error;
+        deleted = true;
+      }
+    }
+  }
+  return deleted;
+}
+
 /** The four whitespace bytes JSON permits between tokens. */
 const isJsonWhitespace = (byte: number): boolean =>
   byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
@@ -252,6 +372,100 @@ function decimalSource(key: string, value: unknown, context: unknown): string | 
   return plainDecimalText(source);
 }
 
+function providerName(value: unknown): string | null {
+  return typeof value === "string" ? value.slice(0, PROVIDER_NAME_MAX) : null;
+}
+
+/** Reads only the named `openrouter_metadata` fields; every other part of the object is dropped. */
+function readRouterMetadata(value: unknown): RouterMetadata | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  let attempts: RouterAttempt[] | null = null;
+  if (Array.isArray(record.attempts)) {
+    attempts = record.attempts.map((entry) => {
+      const item = asRecord(entry);
+      return {
+        provider: providerName(item?.provider),
+        // Only a whole status of 0 or more is usable; a fraction or a negative is not a status.
+        status: typeof item?.status === "number" && Number.isSafeInteger(item.status) && item.status >= 0
+          ? item.status
+          : null,
+      };
+    });
+  }
+  let selected: string | null = null;
+  const endpoints = asRecord(record.endpoints);
+  if (endpoints && Array.isArray(endpoints.available)) {
+    const chosen = endpoints.available.find((entry) => asRecord(entry)?.selected === true);
+    if (chosen) selected = providerName(asRecord(chosen)?.provider);
+  }
+  const generationTime = typeof record.generation_time === "number"
+    && Number.isFinite(record.generation_time) && record.generation_time >= 0
+    ? record.generation_time
+    : null;
+  // An object naming none of the fields is not usable metadata, so it never marks a stream terminal.
+  if (attempts === null && selected === null && generationTime === null) return null;
+  return { attempts, selected, generationTime };
+}
+
+function usageCount(value: unknown): number | null {
+  // A token count is a whole number of 0 or more; a fraction would be dropped by the sanitizer.
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** Only the keys this event actually carries, so the observer can keep the last value of each. */
+function readUsagePatch(usage: JsonRecord | null): UsagePatch | null {
+  if (!usage) return null;
+  const patch: UsagePatch = {};
+  const take = (target: keyof UsagePatch, source: string): void => {
+    const value = usageCount(usage[source]);
+    if (value !== null) patch[target] = value;
+  };
+  take("inputTokens", "input_tokens");
+  take("cacheReadInputTokens", "cache_read_input_tokens");
+  take("cacheCreationInputTokens", "cache_creation_input_tokens");
+  take("outputTokens", "output_tokens");
+  take("promptTokens", "prompt_tokens");
+  take("completionTokens", "completion_tokens");
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
+/** A numeric code is usable only as a safe integer of 0 or more; a digit string must also be safe. */
+function readErrorCode(value: unknown): number | null {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/** The message and numeric code of a reply's error object, if it has one. */
+function readRouterError(root: JsonRecord, response: JsonRecord | null): RouterError | null {
+  // A top-level string error is a failed try with no code.
+  if (typeof root.error === "string") return { message: root.error, code: null };
+  const error = asRecord(root.error) ?? (response ? asRecord(response.error) : null);
+  if (!error) {
+    // A flat `{"type":"error","code":...,"message":...}` event carries its fields at the root.
+    if (root.type === "error") {
+      return {
+        message: typeof root.message === "string" ? root.message : null,
+        code: readErrorCode(root.code),
+      };
+    }
+    return null;
+  }
+  const message = typeof error.message === "string" ? error.message : null;
+  return { message, code: readErrorCode(error.code) };
+}
+
+function isTerminalEventType(type: string | null): boolean {
+  return type === "message_stop"
+    || type === "response.failed"
+    || type === "error"
+    || (type !== null && TERMINAL_SSE_EVENTS.has(type));
+}
+
 function parseEventJson(raw: string, eventName: string, allowRootId: boolean): ParsedEvent {
   const candidates: CostCandidate[] = [];
   let parsed: unknown;
@@ -272,6 +486,9 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
   const response = asRecord(root.response) ?? null;
   const scope = response ?? root;
   const usage = asRecord(scope.usage) ?? asRecord(root.usage);
+  // A Messages stream reports its counts under `message.usage`; that scope supplies counts only,
+  // never the cost or the generation id (`message.id` is not a generation id).
+  const countUsage = usage ?? asRecord(asRecord(root.message)?.usage);
   const hasResponseId = response !== null && hasOwn(response, "id");
   const hasRootId = allowRootId && hasOwn(root, "id");
   const hasId = hasResponseId || hasRootId;
@@ -287,7 +504,41 @@ function parseEventJson(raw: string, eventName: string, allowRootId: boolean): P
     }
   }
   const type = typeof root.type === "string" ? root.type : eventName || null;
-  return { ok: true, metadata: { type, hasResponseEnvelope: response !== null, hasId, hasResponseId, id, hasCost, costUsd } };
+  return {
+    ok: true,
+    metadata: {
+      type, hasResponseEnvelope: response !== null, hasId, hasResponseId, id, hasCost, costUsd,
+      routerMetadata: readRouterMetadata(root.openrouter_metadata ?? (response ? response.openrouter_metadata : undefined)),
+      usagePatch: readUsagePatch(countUsage),
+      error: readRouterError(root, response),
+    },
+  };
+}
+
+function applyUsagePatch(state: CallState, patch: UsagePatch | null): void {
+  if (!patch) return;
+  if (patch.inputTokens !== undefined) state.inputTokens = patch.inputTokens;
+  if (patch.cacheReadInputTokens !== undefined) state.cacheReadInputTokens = patch.cacheReadInputTokens;
+  if (patch.cacheCreationInputTokens !== undefined) state.cacheCreationInputTokens = patch.cacheCreationInputTokens;
+  if (patch.outputTokens !== undefined) state.outputTokens = patch.outputTokens;
+  if (patch.promptTokens !== undefined) state.promptTokens = patch.promptTokens;
+  if (patch.completionTokens !== undefined) state.completionTokens = patch.completionTokens;
+}
+
+/** Keeps the last value of each named field and latches an error or a terminal event. */
+function applyObservation(state: CallState, metadata: EventMetadata, terminalOnMetadata: boolean): void {
+  applyUsagePatch(state, metadata.usagePatch);
+  if (metadata.routerMetadata !== null) state.routerMetadata = metadata.routerMetadata;
+  if (metadata.error !== null) {
+    state.errorSeen = true;
+    if (metadata.error.message !== null) state.errorMessage = metadata.error.message;
+    if (metadata.error.code !== null) state.errorCode = metadata.error.code;
+  }
+  if (metadata.type === "error" || metadata.type === "response.failed") state.errorSeen = true;
+  if (isTerminalEventType(metadata.type) || metadata.error !== null
+    || (terminalOnMetadata && metadata.routerMetadata !== null)) {
+    state.terminalSeen = true;
+  }
 }
 
 class SseObserver implements Observer {
@@ -303,7 +554,7 @@ class SseObserver implements Observer {
   private terminalCostSeen = false;
 
   constructor(
-    private readonly state: OpenRouterMeterCall,
+    private readonly state: CallState,
     private readonly onParseError: () => void,
   ) {}
 
@@ -382,7 +633,12 @@ class SseObserver implements Observer {
     this.dataLines = [];
     this.dataBytes = 0;
     this.eventName = "";
-    if (data.length === 0 || data.trim() === "[DONE]") return;
+    if (data.length === 0) return;
+    if (data.trim() === "[DONE]") {
+      // `[DONE]` ends a Chat Completions stream; it is not a terminal event of the other forms.
+      if (this.state.kind === "chat") this.state.terminalSeen = true;
+      return;
+    }
 
     const parsed = parseEventJson(data, name, false);
     if (!parsed.ok) {
@@ -391,6 +647,7 @@ class SseObserver implements Observer {
     }
     const metadata = parsed.metadata;
     if (!metadata) return;
+    applyObservation(this.state, metadata, true);
     if (!this.idSeen && metadata.hasResponseId) {
       this.idSeen = true;
       if (metadata.id !== null && GENERATION_ID.test(metadata.id)) {
@@ -416,7 +673,7 @@ class JsonObserver implements Observer {
   private capped = false;
 
   constructor(
-    private readonly state: OpenRouterMeterCall,
+    private readonly state: CallState,
     private readonly onParseError: () => void,
   ) {}
 
@@ -444,6 +701,9 @@ class JsonObserver implements Observer {
     }
     const metadata = parsed.metadata;
     if (!metadata) return;
+    applyObservation(this.state, metadata, true);
+    // A complete JSON reply is terminal: there are no later events.
+    this.state.terminalSeen = true;
     if (metadata.id !== null && GENERATION_ID.test(metadata.id)) this.state.generationId = metadata.id;
     if (metadata.costUsd !== null) this.state.costUsd = metadata.costUsd;
   }
@@ -451,7 +711,7 @@ class JsonObserver implements Observer {
 
 function observerForContentType(
   contentType: string,
-  state: OpenRouterMeterCall,
+  state: CallState,
   onParseError: () => void,
 ): Observer | null {
   if (contentType.includes("text/event-stream")) return new SseObserver(state, onParseError);
@@ -479,7 +739,7 @@ function decompressorFor(encoding: string): Transform | null {
 function observationFor(
   contentType: string,
   contentEncoding: string,
-  state: OpenRouterMeterCall,
+  state: CallState,
   onParseError: () => void,
 ): Observer | null {
   const observer = observerForContentType(contentType, state, onParseError);
@@ -561,6 +821,211 @@ function observationFor(
   };
 }
 
+/** One try of one call, before aggregation. */
+interface TryObservation {
+  provider: string | null;
+  status: number | null;
+  error: string | null;
+  recovered: boolean;
+  good: boolean;
+  generationId: string | null;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  costUsd: string | null;
+  generationMs: number | null;
+}
+
+/** Tokens in for a good try: Messages sums both cache counts into `input_tokens`. */
+function tokensInFor(call: CallState): number | null {
+  switch (call.kind) {
+    case "messages": {
+      if (call.inputTokens === null && call.cacheReadInputTokens === null && call.cacheCreationInputTokens === null) return null;
+      return (call.inputTokens ?? 0) + (call.cacheReadInputTokens ?? 0) + (call.cacheCreationInputTokens ?? 0);
+    }
+    case "responses":
+      return call.inputTokens;
+    case "chat":
+      return call.promptTokens;
+    default:
+      return null;
+  }
+}
+
+function tokensOutFor(call: CallState): number | null {
+  switch (call.kind) {
+    case "messages":
+    case "responses":
+      return call.outputTokens ?? call.completionTokens;
+    case "chat":
+      return call.completionTokens ?? call.outputTokens;
+    default:
+      return null;
+  }
+}
+
+/** The tries of one call, or null when the agent program closed before the reply's last event. */
+function providerUseTries(call: CallState): TryObservation[] | null {
+  if (!call.answered) {
+    // Only a failed connection to OpenRouter is a try. A request the agent program stopped first,
+    // or one that is still open, counts nothing.
+    if (!call.connectFailed) return null;
+    return [{
+      provider: null, status: null, error: null, recovered: false, good: false,
+      generationId: null, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null,
+    }];
+  }
+
+  const attempts = call.routerMetadata?.attempts && call.routerMetadata.attempts.length > 0
+    ? call.routerMetadata.attempts
+    : null;
+  const lastAttempt = attempts ? attempts[attempts.length - 1] : null;
+  const lastProvider = lastAttempt ? lastAttempt.provider : (call.routerMetadata?.selected ?? null);
+
+  let good: boolean;
+  let lastStatus: number | null;
+  if (call.httpStatus !== null && call.httpStatus >= 400) {
+    good = false;
+    lastStatus = call.httpStatus;
+  } else if (call.errorSeen) {
+    good = false;
+    // The number in the error's code, else the last attempt's 4xx/5xx status, else none.
+    lastStatus = call.errorCode ?? (lastAttempt?.status != null && lastAttempt.status >= 400 ? lastAttempt.status : null);
+  } else if (call.terminalSeen) {
+    good = true;
+    lastStatus = 200;
+  } else if (call.clientClosed && !call.upstreamEnded && !call.upstreamErrored) {
+    // The agent program closed before the reply's last event; the request does not count.
+    return null;
+  } else if (call.upstreamEnded || call.upstreamErrored) {
+    // The reply broke with no last event while the agent program still read; no status is known.
+    good = false;
+    lastStatus = null;
+  } else {
+    // Still open: nothing has settled yet.
+    return null;
+  }
+
+  const tries: TryObservation[] = [];
+  for (let index = 0; attempts && index < attempts.length - 1; index++) {
+    tries.push({
+      provider: attempts[index].provider,
+      status: attempts[index].status,
+      error: null,
+      recovered: good,
+      good: false,
+      generationId: null,
+      tokensIn: null,
+      tokensOut: null,
+      costUsd: null,
+      generationMs: null,
+    });
+  }
+  tries.push({
+    provider: lastProvider,
+    status: good ? 200 : lastStatus,
+    error: good || call.errorMessage === null ? null : redactAndCap(call.errorMessage, PROVIDER_ERROR_MAX, redactionSecrets()),
+    recovered: false,
+    good,
+    generationId: good ? null : call.generationId,
+    tokensIn: good ? tokensInFor(call) : null,
+    tokensOut: good ? tokensOutFor(call) : null,
+    costUsd: call.costUsd,
+    generationMs: good ? (call.routerMetadata?.generationTime ?? null) : null,
+  });
+  return tries;
+}
+
+interface ProviderUseAccumulator {
+  provider: string | null;
+  status: number | null;
+  error: string | null;
+  recovered: boolean;
+  calls: number;
+  generationId: string | null;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  cost: { value: bigint; scale: number } | null;
+  costMissing: boolean;
+  generationMs: number | null;
+}
+
+function addCount(current: number | null, value: number | null): number | null {
+  if (value === null) return current;
+  return (current ?? 0) + value;
+}
+
+function providerUseKey(
+  provider: string | null,
+  status: number | null,
+  error: string | null,
+  recovered: boolean,
+): string {
+  return `${provider ?? ""}\u0000${status ?? ""}\u0000${error ?? ""}\u0000${recovered}`;
+}
+
+/**
+ * Groups one try into its row; after the row cap, a new error text is stored as null. A try that
+ * would add a row past the invocation cap is skipped, so the stored list always validates.
+ */
+function accumulateProviderUse(
+  rows: ProviderUseAccumulator[],
+  index: Map<string, ProviderUseAccumulator>,
+  observation: TryObservation,
+): void {
+  // A repeat of a known error text joins its own row, even after the row cap.
+  let row = index.get(providerUseKey(observation.provider, observation.status, observation.error, observation.recovered));
+  if (!row) {
+    const error = observation.error !== null && rows.length >= PROVIDER_USE_ROWS_MAX ? null : observation.error;
+    const key = providerUseKey(observation.provider, observation.status, error, observation.recovered);
+    row = index.get(key);
+    if (!row) {
+      if (rows.length >= INVOCATION_PROVIDER_USE_MAX) return;
+      row = {
+        provider: observation.provider, status: observation.status, error, recovered: observation.recovered,
+        calls: 0, generationId: null, tokensIn: null, tokensOut: null, cost: null, costMissing: false, generationMs: null,
+      };
+      index.set(key, row);
+      rows.push(row);
+    }
+  }
+  row.calls += 1;
+  // Only a failed try carries a generation id, and the last one wins.
+  if (observation.generationId !== null) row.generationId = observation.generationId;
+  row.tokensIn = addCount(row.tokensIn, observation.tokensIn);
+  row.tokensOut = addCount(row.tokensOut, observation.tokensOut);
+  if (observation.costUsd === null) row.costMissing = true;
+  else row.cost = addDecimal(row.cost, parseDecimal(observation.costUsd));
+  row.generationMs = addCount(row.generationMs, observation.generationMs);
+}
+
+function addDecimal(
+  current: { value: bigint; scale: number } | null,
+  next: { value: bigint; scale: number } | null,
+): { value: bigint; scale: number } | null {
+  if (!next) return current;
+  if (!current) return next;
+  const scale = Math.max(current.scale, next.scale);
+  return {
+    value: current.value * 10n ** BigInt(scale - current.scale) + next.value * 10n ** BigInt(scale - next.scale),
+    scale,
+  };
+}
+
+function finishProviderUse(rows: readonly ProviderUseAccumulator[]): ProviderUseRow[] {
+  return rows.map((row) => ({
+    provider: row.provider,
+    status: row.status,
+    error: row.error,
+    recovered: row.recovered,
+    calls: row.calls,
+    generationId: row.generationId,
+    tokensIn: row.tokensIn,
+    tokensOut: row.tokensOut,
+    costUsd: row.cost === null || row.costMissing ? null : Number(formatDecimal(row.cost.value, row.cost.scale)),
+    generationMs: row.generationMs,
+  }));
+}
+
 export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions = {}): Promise<OpenRouterMeter> {
   const upstream = new URL(options.upstream ?? DEFAULT_UPSTREAM);
   if (upstream.protocol !== "http:" && upstream.protocol !== "https:") {
@@ -568,15 +1033,18 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   }
   // Validate once before Node constructs upstream headers: a rejected value is simply not forwarded.
   const sessionId = options.sessionId !== undefined && validSessionId(options.sessionId) ? options.sessionId : null;
-  // A missing map, or one whose only names are inherited, rewrites and buffers nothing.
+  // A missing map, or one whose only names are inherited, adds no saved settings. A request is then
+  // buffered only for `dropToolResultErrors`.
   const addBody = options.addBody !== undefined && Object.keys(options.addBody).length > 0 ? options.addBody : null;
+  const routerMetadata = options.routerMetadata === true;
+  const dropToolResultErrors = options.dropToolResultErrors === true;
   const transport = upstream.protocol === "https:" ? https : http;
   // Node 24 agents honor HTTP(S)_PROXY and NO_PROXY for the real network hop.
   // This is separate from the model child's loopback NO_PROXY exemption.
   const agent = upstream.protocol === "https:"
     ? new https.Agent({ proxyEnv: process.env })
     : new http.Agent({ proxyEnv: process.env });
-  const calls: OpenRouterMeterCall[] = [];
+  const calls: CallState[] = [];
   const sockets = new Set<Socket>();
   const activeRequests = new Set<ClientRequest>();
   let closed = false;
@@ -590,9 +1058,27 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
   };
 
   const server = http.createServer((req, res) => {
-    const call: OpenRouterMeterCall = { generationId: null, costUsd: null };
+    const kind = req.method === "POST" ? modelKind(requestPathname(req.url)) : null;
+    const call: CallState = {
+      generationId: null, costUsd: null, kind, counted: kind !== null, forwarded: false, answered: false,
+      connectFailed: false,
+      httpStatus: null, terminalSeen: false, clientClosed: false, upstreamEnded: false, upstreamErrored: false,
+      errorSeen: false, errorMessage: null, errorCode: null, routerMetadata: null,
+      inputTokens: null, cacheReadInputTokens: null, cacheCreationInputTokens: null,
+      outputTokens: null, promptTokens: null, completionTokens: null,
+    };
     // Reserve the entry on arrival, before any body is buffered, so calls() keeps request order.
     calls.push(call);
+    // The forwarded request this call currently owns, so a client that goes away before an answer
+    // can end it.
+    let activeUpstream: ClientRequest | null = null;
+    // A client that goes away before an answer leaves no try behind. Recording it here also keeps
+    // the upstream error that follows the abort from being read as a connection failure.
+    res.on("close", () => {
+      if (call.answered) return;
+      call.clientClosed = true;
+      if (activeUpstream !== null && !activeUpstream.destroyed) activeUpstream.destroy();
+    });
     let forwarded = false;
     let hasSavedBody = false;
     const dropIfUnforwarded = (): void => {
@@ -607,13 +1093,22 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       if (sessionId !== null && !Object.prototype.hasOwnProperty.call(req.headers, "x-session-id")) {
         headers["x-session-id"] = sessionId;
       }
+      // A caller's own metadata header, whatever its value or case, is never replaced.
+      if (routerMetadata && !Object.prototype.hasOwnProperty.call(req.headers, ROUTER_METADATA_HEADER)) {
+        headers[ROUTER_METADATA_HEADER] = "enabled";
+      }
       const target = requestTarget(req.url);
 
       const onUpstreamResponse = (proxyRes: IncomingMessage): void => {
         let clientGone = false;
+        call.answered = true;
         proxyRes.on("error", () => {
+          if (!clientGone) call.upstreamErrored = true;
           if (!clientGone) logFailure();
           if (!res.destroyed) res.destroy();
+        });
+        proxyRes.on("aborted", () => {
+          if (!clientGone) call.upstreamErrored = true;
         });
 
         // OpenRouter carries the call id on this header for every API form. A body id found by
@@ -622,6 +1117,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
 
         const responseHeaders = dropHopByHop(proxyRes.headers, "response");
         const status = proxyRes.statusCode ?? 502;
+        call.httpStatus = status;
         if (hasSavedBody && status >= 400 && status <= 999) lastUpstreamProblem = `upstream.${status}`;
         try {
           if (proxyRes.statusMessage) res.writeHead(status, proxyRes.statusMessage, responseHeaders);
@@ -669,6 +1165,7 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           }
         });
         proxyRes.on("end", () => {
+          call.upstreamEnded = true;
           void finishObserver().finally(() => {
             try {
               res.end();
@@ -677,14 +1174,13 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
             }
           });
         });
-        res.on("close", () => {
+        const clientLeft = (): void => {
           clientGone = true;
+          call.clientClosed = true;
           if (!proxyRes.destroyed) proxyRes.destroy();
-        });
-        res.on("error", () => {
-          clientGone = true;
-          if (!proxyRes.destroyed) proxyRes.destroy();
-        });
+        };
+        res.on("close", clientLeft);
+        res.on("error", clientLeft);
       };
 
       const startUpstream = (outgoing: OutgoingHttpHeaders): ClientRequest => {
@@ -701,13 +1197,18 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
           onUpstreamResponse,
         );
         forwarded = true;
+        call.forwarded = true;
+        activeUpstream = proxyReq;
         activeRequests.add(proxyReq);
         proxyReq.on("close", () => activeRequests.delete(proxyReq));
         proxyReq.on("error", () => {
+          // The connection to OpenRouter failed before any answer while the client still read.
+          if (!call.answered && !call.clientClosed && !res.destroyed) call.connectFailed = true;
           if (!closed && !res.destroyed) logFailure();
           if (res.headersSent) res.destroy();
           else {
-            if (hasSavedBody) lastUpstreamProblem = "upstream.502";
+            // A client that closed first destroyed this request; that is not a connection failure.
+            if (hasSavedBody && !call.clientClosed) lastUpstreamProblem = "upstream.502";
             res.writeHead(502, { "content-type": "text/plain" });
             res.end("Bad gateway");
           }
@@ -716,12 +1217,26 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       };
 
       const method = req.method ?? "GET";
-      // addBody applies only to a POST whose pathname, without its query, is a model path.
-      // Everything else streams through untouched, exactly as it arrived.
-      if (addBody === null || method !== "POST" || !isModelPath(requestPathname(req.url))) {
+      // addBody applies only to a POST whose pathname, without its query, is a model path; the
+      // tool-result removal applies only to one that ends in /messages. Everything else streams
+      // through untouched, exactly as it arrived. Without saved settings a body that cannot be read
+      // (encoded) also streams, because it is never refused.
+      const pathname = requestPathname(req.url);
+      const buffersBody =
+        method === "POST" &&
+        (addBody !== null
+          ? isModelPath(pathname)
+          : dropToolResultErrors &&
+            pathname.endsWith("/messages") &&
+            !Object.prototype.hasOwnProperty.call(req.headers, "content-encoding"));
+      if (!buffersBody) {
         const proxyReq = startUpstream(headers);
-        req.on("error", () => proxyReq.destroy());
-        req.on("aborted", () => proxyReq.destroy());
+        const clientGone = (): void => {
+          if (!call.answered) call.clientClosed = true;
+          proxyReq.destroy();
+        };
+        req.on("error", clientGone);
+        req.on("aborted", clientGone);
         req.pipe(proxyReq);
         return;
       }
@@ -765,11 +1280,13 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
       req.on("error", () => {
         chunks.length = 0;
         buffered = 0;
+        if (!call.answered) call.clientClosed = true;
         proxyReq?.destroy();
       });
       req.on("aborted", () => {
         chunks.length = 0;
         buffered = 0;
+        if (!call.answered) call.clientClosed = true;
         proxyReq?.destroy();
       });
 
@@ -778,10 +1295,30 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
         return;
       }
 
+      // Sends the buffered bytes, then the rest of the body, with the headers as they arrived.
+      const startPassing = (chunk: Buffer): void => {
+        buffering = false;
+        const upstreamRequest = startUpstream(headers);
+        proxyReq = upstreamRequest;
+        for (const held of chunks) upstreamRequest.write(held);
+        upstreamRequest.write(chunk);
+        chunks.length = 0;
+        buffered = 0;
+        req.on("error", () => upstreamRequest.destroy());
+        req.on("aborted", () => upstreamRequest.destroy());
+        req.pipe(upstreamRequest);
+      };
+
       req.on("data", (chunk: Buffer) => {
         if (!buffering) return;
         try {
           if (buffered + chunk.length > MAX_JSON_COPY_BYTES) {
+            if (addBody === null) {
+              req.pause();
+              req.removeAllListeners("data");
+              startPassing(chunk);
+              return;
+            }
             refuse("too_large");
             return;
           }
@@ -805,27 +1342,45 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
             parsed = null;
           }
           const record = asRecord(parsed);
-          if (!record) {
+          if (!record && addBody !== null) {
             refuse("not_json_object");
             return;
           }
+          // The removal never decides the outcome: a failure sends the original bytes.
+          let source = original;
+          if (record && dropToolResultErrors && pathname.endsWith("/messages")) {
+            try {
+              if (deleteToolResultErrors(record)) source = Buffer.from(JSON.stringify(record), "utf8");
+            } catch {
+              source = original;
+            }
+          }
           // An own key only: a name inherited from the map's prototype is not a listed model.
-          const model = record.model;
-          const entry = typeof model === "string" && hasOwn(addBody, model) ? asRecord(addBody[model]) : null;
+          const model = record?.model;
+          const entry =
+            record && addBody !== null && typeof model === "string" && hasOwn(addBody, model)
+              ? asRecord(addBody[model])
+              : null;
           hasSavedBody = entry !== null;
-          const rewritten = entry !== null ? spliceAddedKeys(original, record, entry) : null;
+          const rewritten = record && entry !== null ? spliceAddedKeys(source, record, entry) : null;
           // Every buffered forward carries the exact length of the bytes it sends, changed or not,
           // because the meter dropped any transfer-encoding.
           const outgoing: OutgoingHttpHeaders = {
             ...headers,
-            "content-length": String((rewritten ?? original).length),
+            "content-length": String((rewritten ?? source).length),
           };
           buffering = false;
           const upstreamRequest = startUpstream(outgoing);
           proxyReq = upstreamRequest;
-          req.on("error", () => upstreamRequest.destroy());
-          req.on("aborted", () => upstreamRequest.destroy());
-          upstreamRequest.end(rewritten ?? original);
+          req.on("error", () => {
+            if (!call.answered) call.clientClosed = true;
+            upstreamRequest.destroy();
+          });
+          req.on("aborted", () => {
+            if (!call.answered) call.clientClosed = true;
+            upstreamRequest.destroy();
+          });
+          upstreamRequest.end(rewritten ?? source);
         } catch {
           failBuffered();
         }
@@ -872,7 +1427,23 @@ export async function startOpenRouterMeter(options: StartOpenRouterMeterOptions 
     baseUrl: `http://127.0.0.1:${address.port}/api/v1`,
     refused: () => refused,
     settingsProblem: () => firstRefusal ?? lastUpstreamProblem,
-    calls: () => calls.map((call) => ({ ...call })),
+    // A reply OpenRouter refused (status 400 or more) leaves no entry, so it cannot hide a good call's cost.
+    calls: () => calls
+      .filter((call) => !(call.httpStatus !== null && call.httpStatus >= 400))
+      .map((call) => ({ generationId: call.generationId, costUsd: call.costUsd })),
+    providerUse: () => {
+      const rows: ProviderUseAccumulator[] = [];
+      const index = new Map<string, ProviderUseAccumulator>();
+      for (const call of calls) {
+        if (!call.counted || !call.forwarded) continue;
+        try {
+          for (const observation of providerUseTries(call) ?? []) accumulateProviderUse(rows, index, observation);
+        } catch {
+          // A fault in this reading never stops or changes a call.
+        }
+      }
+      return finishProviderUse(rows);
+    },
     close: () => {
       if (closing) return closing;
       closing = new Promise<void>((resolve) => {

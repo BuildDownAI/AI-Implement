@@ -54,6 +54,7 @@ export const SETUP_CHECK_IDS = [
   "admin.providers",
   "admin.redirect-url",
   "admin.allowlist",
+  "admin.sign-in-link",
   // tracker-config.ts
   "tracker.provider",
   "tracker.linear.credentials",

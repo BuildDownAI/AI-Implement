@@ -148,7 +148,9 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
       if (isRunnerMode(env.RUNNER_MODE)) return [{ state: "pass", detail: `RUNNER_MODE=${env.RUNNER_MODE}` }];
       return [{
         state: "warn",
-        detail: `RUNNER_MODE=${env.RUNNER_MODE} is not a runner mode, so it is ignored`,
+        detail: env.RUNNER_MODE === "shadow"
+          ? "RUNNER_MODE=shadow was removed and works as gha"
+          : `RUNNER_MODE=${env.RUNNER_MODE} is not a runner mode, so it is ignored`,
         fix: `Set RUNNER_MODE to one of ${VALID_RUNNER_MODES.join(", ")}, or unset it.`,
       }];
     },
@@ -603,6 +605,28 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
           ? "The sign-in allowlist is empty, so sign-in admits nobody"
           : "The sign-in allowlist names no admin address, so nobody can administer this orchestrator",
         fix: "Add an admin address to OAUTH_ALLOWED_EMAILS. A domain admits its addresses as user only.",
+      }];
+    },
+  }),
+  defineCheck({
+    id: "admin.sign-in-link",
+    title: "Admin sign-in link",
+    group: "orchestrator",
+    tier: "feature",
+    onAdminPath: false,
+    perProject: false,
+    verifiable: true,
+    contextReaders: ["env"],
+    run: ({ env }) => {
+      // Advisory only, and deliberately no fix: the switch has no admin UI control or settings
+      // row, so the only way to change it is an environment change and a restart.
+      if (env.ADMIN_SIGN_IN_LINK_ENABLED !== "true") {
+        return [{ state: "not-applicable", detail: "The one-time admin sign-in link is off" }];
+      }
+      return [{
+        state: "warn",
+        detail: "The one-time admin sign-in link is on. This is for a test orchestrator only: an allowlisted admin on /mcp can mint a 60-second link that opens an admin browser session.",
+        fix: "Unset ADMIN_SIGN_IN_LINK_ENABLED and restart to turn it off.",
       }];
     },
   }),

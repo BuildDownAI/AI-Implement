@@ -58,6 +58,7 @@ import {
   releaseDispatchReservationTool,
   unparkIssueTool,
   listParkedIssuesTool,
+  createAdminSignInLinkTool,
   type ToolResponse,
 } from "../restate/tools.js";
 import {
@@ -147,6 +148,7 @@ const TOOL_HANDLERS: Record<string, FixtureToolHandler> = {
   release_dispatch_reservation: releaseDispatchReservationTool,
   unpark_issue: unparkIssueTool,
   list_parked_issues: listParkedIssuesTool,
+  create_admin_sign_in_link: createAdminSignInLinkTool,
 };
 
 /** The admin writes plus three privileged reads declare role: "admin"; every other discoverable tool is "user". */
@@ -165,6 +167,7 @@ const WRITE_TOOL_NAMES = new Set([
   "set_project_execution_mode",
   "set_kg_base_settings",
   "release_dispatch_reservation",
+  "create_admin_sign_in_link",
 ]);
 /** AII-2511: the sole user-role write; it is still a write for discovery and idempotency. */
 const USER_WRITE_TOOL_NAMES = new Set(["unpark_issue"]);
@@ -436,7 +439,12 @@ beforeEach(async () => {
       const handler = TOOL_HANDLERS[name];
       if (!handler) return { status: "unavailable" };
       const result = await handler(fakeRestateContext(name), { caller, args });
-      return { status: "ok", content: result.content, isError: result.isError };
+      return {
+        status: "ok",
+        content: result.content,
+        isError: result.isError,
+        ...(result.structuredContent !== undefined ? { structuredContent: result.structuredContent } : {}),
+      };
     },
   );
   setKgMemoryProvider(null);
@@ -1034,6 +1042,59 @@ describe("handleMcpRequest", () => {
       );
       expect(result.statusCode).toBe(503);
       expect(JSON.parse(result.body)).toEqual({ error: "restate-unavailable" });
+    });
+
+    it("carries the verified provider and subject into the caller", async () => {
+      mockRole("user");
+      const result = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 19, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
+      );
+      expect(result.statusCode).toBe(200);
+      expect(toolsClientMock.callTool).toHaveBeenCalledWith(
+        "get_tenant_health",
+        {},
+        expect.objectContaining({ kind: "human", email: "user@example.com", sub: "sub1", provider: "google", role: "user" }),
+        undefined,
+      );
+    });
+
+    it("passes structuredContent through when present and omits it when absent", async () => {
+      (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        status: "ok",
+        content: [{ type: "text", text: "created" }],
+        structuredContent: { link: "https://o.example/api/auth/link/code", expiresAt: 61_000 },
+      });
+      const withContent = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
+      );
+      expect(JSON.parse(withContent.body).result.structuredContent).toEqual({
+        link: "https://o.example/api/auth/link/code",
+        expiresAt: 61_000,
+      });
+
+      (toolsClientMock.callTool as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        status: "ok",
+        content: [{ type: "text", text: "plain" }],
+      });
+      const without = await callMcp(
+        { authorization: "Bearer tok" },
+        true,
+        null,
+        BASE_URL,
+        "POST",
+        JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "get_tenant_health", arguments: {} } }),
+      );
+      expect(JSON.parse(without.body).result).not.toHaveProperty("structuredContent");
     });
 
     it.each([
@@ -1844,7 +1905,7 @@ describe("handleMcpRequest", () => {
       expect(toolsClientMock.callTool).toHaveBeenLastCalledWith(
         "get_review_fix_attempt",
         { attemptId: "attempt-1" },
-        { kind: "human", email: "user@example.com", role: "admin", grants: [] },
+        { kind: "human", email: "user@example.com", sub: "sub1", provider: "google", role: "admin", grants: [] },
         undefined,
       );
     });
@@ -2176,9 +2237,9 @@ describe("handleMcpRequest", () => {
       expect(setRunnerModeMock).toHaveBeenCalledWith({ mode: "local" });
     });
 
-    it("set_runner_mode: as admin, an unknown mode reaches setRunnerMode and returns the action's own 400", async () => {
+    it.each(["bogus", "shadow"])("set_runner_mode: as admin, the mode %s reaches setRunnerMode and returns the action's own 400", async (mode) => {
       mockRole("admin");
-      const setRunnerModeMock = vi.fn(() => ({ status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } }));
+      const setRunnerModeMock = vi.fn(() => ({ status: 400, body: { error: "mode must be one of: default, gha, fly, local" } }));
       vi.spyOn(console, "log").mockImplementation(() => {});
 
       const result = await callMcp(
@@ -2187,7 +2248,7 @@ describe("handleMcpRequest", () => {
         null,
         BASE_URL,
         "POST",
-        JSON.stringify({ jsonrpc: "2.0", id: 63, method: "tools/call", params: { name: "set_runner_mode", arguments: { mode: "bogus" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 63, method: "tools/call", params: { name: "set_runner_mode", arguments: { mode } } }),
         undefined,
         undefined,
         undefined,
@@ -2196,8 +2257,8 @@ describe("handleMcpRequest", () => {
       );
 
       const parsed = JSON.parse(result.body);
-      expect(JSON.parse(parsed.result.content[0].text)).toEqual({ status: 400, body: { error: "mode must be one of: default, gha, fly, local, shadow" } });
-      expect(setRunnerModeMock).toHaveBeenCalledWith({ mode: "bogus" });
+      expect(JSON.parse(parsed.result.content[0].text)).toEqual({ status: 400, body: { error: "mode must be one of: default, gha, fly, local" } });
+      expect(setRunnerModeMock).toHaveBeenCalledWith({ mode });
     });
 
     it("set_runner_mode: as user, returns isError forbidden and never calls setRunnerMode", async () => {
@@ -2932,7 +2993,7 @@ describe("handleMcpRequest", () => {
     expect(parsed.result).toEqual({ content });
     expect(toolsClientMock.callTool).toHaveBeenCalledExactlyOnceWith(
       "get_project_stage_settings", args,
-      { kind: "human", email: "user@example.com", role: "admin", grants: [] }, undefined,
+      { kind: "human", email: "user@example.com", sub: "sub1", provider: "google", role: "admin", grants: [] }, undefined,
     );
     // The key is supplied, so the door asks for the operation; a "read" answer leaves the key off.
     expect(toolsClientMock.toolOperation).toHaveBeenCalledWith("get_project_stage_settings");

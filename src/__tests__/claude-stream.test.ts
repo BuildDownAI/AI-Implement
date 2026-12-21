@@ -13,6 +13,7 @@ import {
   isRetainedStreamEvent,
   type StreamEvent,
 } from "../pipeline/claude-stream.js";
+import { classifyLlmResult } from "../pipeline/failure-classification.js";
 
 const initEvent: StreamEvent = { type: "system", subtype: "init", model: "claude-x", cwd: "/workspace" };
 const toolEvent: StreamEvent = {
@@ -463,6 +464,58 @@ describe("extractErrorMessage", () => {
     const text = "sk-" + "a".repeat(2100) + " " + "b".repeat(2100);
     const message = extractErrorMessage([{ type: "result", is_error: true, result: text }]);
     expect(message).toBe(("[redacted] " + "b".repeat(2100)).slice(0, 2000) + "…");
+  });
+
+  it.each([
+    { attempts: [429, 404], label: "429, 404" },
+    { attempts: [403, 404], label: "403, 404" },
+  ])(
+    "classifies a prefixed body with attempts $label like the same text without metadata",
+    ({ attempts }) => {
+      const errorObject = { message: "provider rejected the request", code: 400 };
+      const withMetadata = JSON.stringify({
+        error: errorObject,
+        openrouter_metadata: {
+          attempts: attempts.map((status) => ({ provider: "Wafer", model: "m", status })),
+        },
+      });
+      const withoutMetadata = JSON.stringify({ error: errorObject });
+      const prefix = "unexpected status 404 Not Found: ";
+      const suffix = ", url: http://127.0.0.1:9/api/v1/responses";
+      const asResult = (text: string) => ({
+        stdout: "",
+        stderr: "",
+        exitCode: 1,
+        tokensUsed: 0,
+        errorMessage: extractErrorMessage([{ type: "result", is_error: true, result: text }]),
+      });
+      const ctx = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
+      const withMeta = classifyLlmResult(asResult(`${prefix}${withMetadata}${suffix}`), ctx);
+      const without = classifyLlmResult(asResult(`${prefix}${withoutMetadata}${suffix}`), ctx);
+
+      expect([withMeta.category, withMeta.code, withMeta.retryable]).toEqual([
+        without.category, without.code, without.retryable,
+      ]);
+      expect(withMeta.code).toBe("PROCESS_EXIT_NONZERO");
+
+      const message = extractErrorMessage([{ type: "result", is_error: true, result: `${prefix}${withMetadata}${suffix}` }]);
+      expect(message).toContain(prefix);
+      expect(message).toContain(suffix);
+      expect(message).not.toContain("openrouter_metadata");
+    },
+  );
+
+  it("strips metadata before the length cut, so the provider error survives", () => {
+    const body = JSON.stringify({
+      openrouter_metadata: { attempts: [{ provider: "Wafer", model: "m", status: 429 }], padding: "x".repeat(3000) },
+      error: { message: "provider rejected the request" },
+    });
+    expect(body.length).toBeGreaterThan(2000);
+    const message = extractErrorMessage([{ type: "result", is_error: true, result: `unexpected status 404 Not Found: ${body}` }]);
+    expect(message).toContain("provider rejected the request");
+    expect(message).not.toContain("openrouter_metadata");
+    expect(message).not.toContain("padding");
+    expect(message!.length).toBeLessThanOrEqual(2001);
   });
 });
 

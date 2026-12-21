@@ -2,7 +2,7 @@
 // testDir() here rather than mkdtempSync: the directory and everything in it are removed
 // when the test finishes, whether it passed or failed. testTempRoot() also points the OS
 // temp directory at one (AII-1073). See README.md in this directory.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onTestFinished } from "vitest";
@@ -17,7 +17,9 @@ export function testDir(prefix = "test"): string {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
   dir = mkdtempSync(join(tmpdir(), `ai-implement-${prefix}-`));
-  return dir;
+  // Resolve links, so a test comparing against a path the code under test canonicalized matches.
+  // On macOS the OS temp directory is under /var, a link to /private/var.
+  return realpathSync(dir);
 }
 
 /** The variables os.tmpdir() reads, on POSIX and Windows between them. */

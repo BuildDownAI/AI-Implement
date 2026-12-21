@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "backend": "not-a-backend"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "400 {\"code\":400,\"message\":\"Failed to deserialize input: [\\n  {\\n    \\\"code\\\": \\\"invalid_value\\\",\\n    \\\"values\\\": [\\n      \\\"fly-machines\\\",\\n      \\\"github-actions\\\",\\n      \\\"local-docker\\\"\\n    ],\\n    \\\"path\\\": [\\n      \\\"args\\\",\\n      \\\"backend\\\"\\n    ],\\n    \\\"message\\\": \\\"Invalid option: expected one of \\\\\\\"fly-machines\\\\\\\"|\\\\\\\"github-actions\\\\\\\"|\\\\\\\"local-docker\\\\\\\"\\\"\\n  }\\n]\",\"source\":\"invocation\"}"
+      }
+    ],
+    "isError": true
+  }
+}

@@ -48,6 +48,35 @@ For an older database it checks `PRAGMA table_info(mappings)` and adds the missi
 column with the same default. Existing projects read as `shared`; repeated boots
 leave it unchanged. Older orchestrators ignore the column on rollback.
 
+### Admin sign-in links
+
+AII-2536 adds one column to `admin_sessions` and one short-lived table, both created by
+`getDb()` (`src/dedup.ts`).
+
+`ensureAdminSessionColumns()` adds `sign_in_link INTEGER NOT NULL DEFAULT 0` when
+`PRAGMA table_info(admin_sessions)` does not show it. Every existing row reads as `0`, so an
+SSO or access-code session behaves exactly as before, and an older orchestrator ignores the
+column on rollback (section 3). `createSession` writes `1` only for a session minted by
+redeeming a one-time link; `resolveSession` carries it as `signInLink`, which the Access page
+uses to stay read-only.
+
+`admin_sign_in_links` holds a one-time code per row, keyed by the code's SHA-256 hash:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `code_hash` | TEXT PRIMARY KEY | Lowercase hex SHA-256 of the plaintext code; the code itself is never stored |
+| `email` | TEXT NOT NULL | The caller's verified address |
+| `sub` | TEXT NOT NULL | The caller's provider subject |
+| `provider` | TEXT NOT NULL | The caller's sign-in provider |
+| `name` | TEXT nullable | The caller's display name, when one was resolved |
+| `created_at` | INTEGER NOT NULL | Epoch milliseconds the link was minted |
+| `expires_at` | INTEGER NOT NULL | Epoch milliseconds, `created_at + 60_000` |
+
+The table is created with `CREATE TABLE IF NOT EXISTS`, and expired rows are deleted at boot
+and on every creation. Redemption is one `DELETE ... RETURNING`, so a row is consumed whether
+or not it was still valid and two concurrent redemptions cannot both win. Rollback leaves the
+table in place; an older orchestrator never reads it, and the column defaults to `0`.
+
 ### Merge capture rows
 
 `initMergeCaptureTable()` (`src/merge-capture.ts`) creates `pr_merge_capture` lazily, on the first
@@ -332,7 +361,8 @@ can reopen a resolved finding and clear stale fixed credit.
 | `turns` | number or null | Harness-reported turn count (Claude Code only; Codex reports none) |
 | `durationMs` | number or null | Call duration in milliseconds |
 | `requestUsage` | array of four-number rows or null | One row per model request: `[inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens]`; `inputTokens` includes the cached tokens |
+| `providerUse` | array, or absent | Optional OpenRouter provider-attempt rows (AII-2495), one per different provider, status, error text and recovered value: `{ provider, status, error, recovered, calls, generationId, tokensIn, tokensOut, costUsd, generationMs }`. At most 50 rows; `provider` at most 64 characters and `error` at most 200 before storage. |
 
-A record without `details` stores the four keys as explicit `null`. The write is insert-only, like every other usage value: a repeated delivery for the same `invocation_id` changes only the status, so the first values stand, including through the timeout upgrade. `usage_json` is free call data, so this needs no migration or backfill, and a reader ignores a key it does not know. Continuing updates (for example the OpenRouter cost sweep) use `json_set` and leave these keys untouched.
+A record without `details` stores the four keys as explicit `null`. `providerUse` is different: it is written only when the runner reported it, so a record without it leaves the key absent and an older runner's `usage_json` is unchanged. The write is insert-only, like every other usage value: a repeated delivery for the same `invocation_id` changes only the status, so the first values stand, including through the timeout upgrade. `usage_json` is free call data, so this needs no migration or backfill, and a reader ignores a key it does not know. Continuing updates (for example the OpenRouter cost sweep) use `json_set` and leave these keys untouched.
 
 `usage_json.costSource` is `"openrouter-generation"` only when the background sweep in `src/openrouter-costs.ts` stored a cost it read from OpenRouter by those generation ids. That sweep runs one transaction per row: it sets `usage_json.costUsd` (a number), `usage_json.costStatus` to `reported` and `usage_json.costSource` with `json_set`, only while `costUsd` is still null, so a repeat or an already-reported cost is never overwritten. When the update changed the attribution row, the same transaction sets `changed_at` to now in `dispatch_log` and `review_fix_attempts` for that `dispatch_id`, because the attribution triggers fire on INSERT and status changes only; without this write `list_job_accounting` would keep serving the old record with no cost. A sweep that stores nothing moves no `changed_at`.

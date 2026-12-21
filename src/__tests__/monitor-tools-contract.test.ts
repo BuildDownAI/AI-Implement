@@ -75,6 +75,11 @@ describe("recorded get_tenant_health exchanges", () => {
   });
 });
 
+const providerRow = (provider: string) => ({
+  provider, status: 200, error: null, recovered: false, calls: 1, generationId: null,
+  tokensIn: null, tokensOut: null, costUsd: null, generationMs: null,
+});
+
 async function seedFleet() {
   const insert = dedup.getDb().prepare(`INSERT INTO dispatch_log
     (issue_id, issue_identifier, repo, dispatched_at, phase, status, dispatch_id, completed_at)
@@ -85,7 +90,12 @@ async function seedFleet() {
     dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'test', 1, 'codex', 'openai', 'model-a', 'test', 'succeeded', 1, ?)`)
-      .run(`call-${age}`, `dispatch-${age}`, JSON.stringify({ tokensIn: 100, tokensOut: 10, costUsd: 0.5, costStatus: "reported" }));
+      .run(`call-${age}`, `dispatch-${age}`, JSON.stringify({ tokensIn: 100, tokensOut: 10, costUsd: 0.5, costStatus: "reported",
+        providerUse: age === 2 ? [
+          { ...providerRow("Mistral"), status: 429, error: "rate limited", recovered: true },
+          { ...providerRow("Mistral"), status: 503, error: "provider unavailable" },
+          { ...providerRow("Baseten"), tokensIn: 100, tokensOut: 10, costUsd: 0.5, generationMs: 400 },
+        ] : age === 14 ? [{ ...providerRow("Mistral"), tokensIn: 100, tokensOut: 10, costUsd: 0.5, generationMs: 250 }] : undefined }));
   }
   for (const [row, model, issue] of [["first", "model-a", "a"], ["second", "model-b", "b"], ["first", "fallback", "moved"]] as const) {
     const dispatchId = `ab-${issue}`;
@@ -162,6 +172,10 @@ describe("recorded get_fleet_report exchanges", () => {
     });
     expect(payload(recorded).escapeRate).toBe(escapeRate);
     expect(payload(recorded).byModel).toHaveLength(3);
+    const providers = payload(recorded).byProvider as Array<{ model: string; provider: string; calls: number; failedCalls: number; recoveredCalls: number }>;
+    const mistral = providers.find(p => p.model === "model-a" && p.provider === "Mistral")!;
+    expect(mistral).toMatchObject({ failedCalls: 2, recoveredCalls: 1, calls: jobs === 2 ? 3 : 2 });
+    expect(providers.filter(p => p.model === "model-a").map(p => p.provider).sort()).toEqual(["Baseten", "Mistral"]);
     expect(payload(recorded).byModel.find((model: { model: string }) => model.model === "model-a").listPriceCostUsd).not.toBeNull();
     expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
       { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
@@ -181,8 +195,8 @@ describe("recorded get_fleet_report exchanges", () => {
     expect(implementationFirst.bySize.unknown).toMatchObject({ issues: 0, jobs: 0 });
     expect(payload(recorded).byRepo).toEqual([{
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
-      merged: 0, avgPasses: null, costUsd: null,
-    }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: null }]);
+      merged: 0, avgPasses: null, costUsd: jobs === 2 ? 1 : 0.5, estimatedCostUsd: null,
+    }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: 3, estimatedCostUsd: 0.024 }]);
     checkExchange("get_fleet_report", scenario, recorded);
   });
 

@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "STAGEWRITE",
+      "stage": "implementation"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: set_project_stage requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

@@ -52,6 +52,7 @@ import { remediateFailedJob } from "../stuck-watchdog.js";
 import { destroyMachine, getMachine, getMachineRunnerAddress, listMachines, machineNeverStarted } from "../fly-machines.js";
 import { findLocalContainerIdByName, inspectLocalContainer, readPublishedPort, removeLocalContainer, stopLocalContainer } from "../local-docker.js";
 import { acceptRunnerCallResult } from "../runner-callback.js";
+import { getStepRecord, getStepsByJobId, initStepLogTable } from "../step-log.js";
 import { planningSessionName } from "../planning-launch.js";
 import {
   PLANNING_RUN_TITLE_PREFIX,
@@ -363,6 +364,136 @@ describe("production deps", () => {
       expect(vi.mocked(acceptRunnerCallResult).mock.calls[0][0].body).toBe(body);
       vi.mocked(acceptRunnerCallResult).mockResolvedValueOnce({ status: 503, body: { error: "unavailable" } } as never);
       await expect(d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body)).rejects.toThrow(/intake failed: 503/);
+    });
+
+    it("stores the study record as one planning-study step, also when the result is delivered twice", async () => {
+      initStepLogTable();
+      vi.mocked(getJobByDispatchId).mockReturnValue({ id: 7 } as never);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValue({ status: 200, body: { ok: true } } as never);
+      const record = {
+        calls: 2,
+        list: "LIST",
+        searches: [
+          { query: "one", results: [{ iri: "kg:1", title: "Lesson 1" }] },
+          { query: "two", results: [], failed: true },
+        ],
+      };
+      const body = { phase: "planning", outcome: "success", comments: [], planningStudy: record } as never;
+      const { d } = compose();
+      await d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body);
+      await d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body);
+      const row = getStepRecord(7, "planning-study")!;
+      expect(row).toMatchObject({ stepType: "custom", status: "completed" });
+      expect(JSON.parse(row.inputsJson)).toEqual({});
+      expect(JSON.parse(row.outputsJson)).toEqual(record);
+      expect(getStepsByJobId(7).filter((r) => r.stepId === "planning-study")).toHaveLength(1);
+    });
+
+    it("redacts credential-shaped keys and truncates a long output string before storing", async () => {
+      initStepLogTable();
+      vi.mocked(getJobByDispatchId).mockReturnValue({ id: 8 } as never);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValue({ status: 200, body: { ok: true } } as never);
+      const longTitle = "y".repeat(70_000);
+      const body = {
+        phase: "planning",
+        outcome: "success",
+        comments: [],
+        planningStudy: {
+          calls: 1,
+          searches: [{ query: "q", results: [{ iri: "kg:1", title: longTitle }], machineNonce: "nested-nonce" }],
+          machineNonce: "top-level-nonce",
+        },
+      } as never;
+      await compose().d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body);
+      const outputs = JSON.parse(getStepRecord(8, "planning-study")!.outputsJson) as Record<string, unknown>;
+      expect(outputs.machineNonce).toBeUndefined();
+      expect((outputs.searches as Array<Record<string, unknown>>)[0].machineNonce).toBeUndefined();
+      const title = ((outputs.searches as Array<{ results: Array<{ title: string }> }>)[0].results[0].title);
+      expect(title.length).toBeLessThan(longTitle.length);
+      expect(title).toContain("[truncated:");
+    });
+
+    it.each([
+      ["top-level", { calls: "two", searches: [] }],
+      ["nested", { calls: 1, searches: [{ query: 1, results: [] }] }],
+    ])("drops a malformed study record with one warning and still accepts the plan (%s)", async (_label, planningStudy) => {
+      initStepLogTable();
+      vi.mocked(getJobByDispatchId).mockReturnValue({ id: 9 } as never);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValue({ status: 200, body: { ok: true } } as never);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const body = { phase: "planning", outcome: "success", comments: [], planningStudy } as never;
+        await expect(compose().d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body)).resolves.toBeUndefined();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(getStepRecord(9, "planning-study")).toBeUndefined();
+        // The body reaches the lifecycle intake unchanged.
+        expect(vi.mocked(acceptRunnerCallResult).mock.calls[0][0].body).toBe(body);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("drops extra fields at every level, including deeply nested and oversized ones, and stores only the declared record", async () => {
+      initStepLogTable();
+      vi.mocked(getJobByDispatchId).mockReturnValue({ id: 11 } as never);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValue({ status: 200, body: { ok: true } } as never);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        // Deep enough that a recursive walk over it would overflow the stack, and an extra array past every bound.
+        let deep: Record<string, unknown> = { leaf: true };
+        for (let i = 0; i < 50_000; i++) deep = { child: deep };
+        const body = {
+          phase: "planning",
+          outcome: "success",
+          comments: [],
+          planningStudy: {
+            calls: 1,
+            list: "LIST",
+            searches: [{ query: "q", results: [{ iri: "kg:1", title: "T" }], extra: deep }],
+            extra: deep,
+            extraRows: Array.from({ length: 10_000 }, (_, i) => ({ iri: `kg:x${i}`, title: "x" })),
+          },
+        } as never;
+        await expect(compose().d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body)).resolves.toBeUndefined();
+        expect(warn).not.toHaveBeenCalled();
+        expect(JSON.parse(getStepRecord(11, "planning-study")!.outputsJson)).toEqual({
+          calls: 1,
+          list: "LIST",
+          searches: [{ query: "q", results: [{ iri: "kg:1", title: "T" }] }],
+        });
+        // The body reaches the lifecycle intake unchanged.
+        expect(vi.mocked(acceptRunnerCallResult).mock.calls[0][0].body).toBe(body);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("turns a record-processing error into one warning and still accepts the plan", async () => {
+      initStepLogTable();
+      vi.mocked(getJobByDispatchId).mockReturnValue({ id: 12 } as never);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValue({ status: 200, body: { ok: true } } as never);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        // Reading a declared field throws, as an adversarial or corrupt object could; the plan must survive it.
+        const planningStudy = { searches: [] as unknown[] };
+        Object.defineProperty(planningStudy, "calls", { enumerable: true, get() { throw new Error("boom"); } });
+        const body = { phase: "planning", outcome: "success", comments: [], planningStudy } as never;
+        await expect(compose().d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body)).resolves.toBeUndefined();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(getStepRecord(12, "planning-study")).toBeUndefined();
+        expect(vi.mocked(acceptRunnerCallResult).mock.calls[0][0].body).toBe(body);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("stores nothing when the lifecycle intake refuses the result", async () => {
+      initStepLogTable();
+      vi.mocked(getJobByDispatchId).mockReturnValue({ id: 10 } as never);
+      vi.mocked(acceptRunnerCallResult).mockResolvedValue({ status: 503, body: { error: "unavailable" } } as never);
+      const body = { phase: "planning", outcome: "success", comments: [], planningStudy: { calls: 1, searches: [] } } as never;
+      await expect(compose().d.acceptRunnerResult!({ ...INPUT, backend: "fly-machines" }, body)).rejects.toThrow(/intake failed: 503/);
+      expect(getStepRecord(10, "planning-study")).toBeUndefined();
     });
   });
 

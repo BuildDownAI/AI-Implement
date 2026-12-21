@@ -67,11 +67,19 @@ describe("runner-mode", () => {
       expect(source).toBe("env");
     });
 
-    it("returns env mode when RUNNER_MODE is set to shadow", () => {
+    it("reads RUNNER_MODE=shadow as gha from the env, without reading a different row", () => {
+      runnerMode.setRunnerMode("fly");
       process.env.RUNNER_MODE = "shadow";
-      const { mode, source } = runnerMode.getRunnerMode();
-      expect(mode).toBe("shadow");
-      expect(source).toBe("env");
+      const prepareSpy = vi.spyOn(dedup.getDb(), "prepare");
+      expect(runnerMode.getRunnerMode()).toEqual({ mode: "gha", source: "env" });
+      expect(prepareSpy).not.toHaveBeenCalled();
+      prepareSpy.mockRestore();
+      expect(runnerMode.resolveRunnerMode("shadow", "fly")).toEqual({ mode: "gha", source: "env" });
+    });
+
+    it("keeps the fallback for other invalid values", () => {
+      process.env.RUNNER_MODE = "Shadow";
+      expect(runnerMode.getRunnerMode()).toEqual({ mode: "default", source: "default" });
     });
 
     it("env var overrides a DB setting", () => {
@@ -120,11 +128,10 @@ describe("runner-mode", () => {
       expect(source).toBe("db");
     });
 
-    it("stores and retrieves shadow mode", () => {
-      runnerMode.setRunnerMode("shadow");
-      const { mode, source } = runnerMode.getRunnerMode();
-      expect(mode).toBe("shadow");
-      expect(source).toBe("db");
+    it("reads a stored shadow row as gha and leaves the row as it is", () => {
+      dedup.getDb().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(runnerMode.RUNNER_MODE_SETTING_KEY, "shadow");
+      expect(runnerMode.getRunnerMode()).toEqual({ mode: "gha", source: "db" });
+      expect(dedup.getDb().prepare("SELECT value FROM settings WHERE key = ?").get(runnerMode.RUNNER_MODE_SETTING_KEY)).toEqual({ value: "shadow" });
     });
 
     it("overwrites a previous DB setting", () => {
@@ -384,8 +391,8 @@ describe("runner-mode", () => {
   });
 
   describe("VALID_RUNNER_MODES", () => {
-    it("contains exactly default, gha, fly, local, shadow", () => {
-      expect(runnerMode.VALID_RUNNER_MODES).toEqual(["default", "gha", "fly", "local", "shadow"]);
+    it("contains exactly default, gha, fly, local", () => {
+      expect(runnerMode.VALID_RUNNER_MODES).toEqual(["default", "gha", "fly", "local"]);
     });
   });
 
@@ -394,11 +401,14 @@ describe("runner-mode", () => {
       expect(runnerMode.isRunnerMode("default")).toBe(true);
     });
 
-    it("accepts gha, fly, local, shadow", () => {
+    it("accepts gha, fly, local", () => {
       expect(runnerMode.isRunnerMode("gha")).toBe(true);
       expect(runnerMode.isRunnerMode("fly")).toBe(true);
       expect(runnerMode.isRunnerMode("local")).toBe(true);
-      expect(runnerMode.isRunnerMode("shadow")).toBe(true);
+    });
+
+    it("rejects the removed shadow value", () => {
+      expect(runnerMode.isRunnerMode("shadow")).toBe(false);
     });
 
     it("rejects unknown values", () => {
@@ -432,7 +442,7 @@ describe("runner-mode", () => {
     });
 
     it("stays unset for non-local modes", () => {
-      for (const RUNNER_MODE of [undefined, "default", "gha", "fly", "shadow"]) {
+      for (const RUNNER_MODE of [undefined, "default", "gha", "fly"]) {
         expect(
           runnerMode.resolveRunnerCallbackBaseUrl({ RUNNER_MODE, PORT: "3000" }),
         ).toEqual({ url: null, source: "unset" });
@@ -468,10 +478,9 @@ describe("runner-mode", () => {
       expect(runnerMode.checkForcedPathEligibility("gha", optIn, true).eligible).toBe(true);
     });
 
-    // Shadow mode runs every run kind on GitHub Actions alone (AII-1555), so the opt-in it carries can run.
-    it.each(["github-actions", "fly-machines"] as const)("ephemeral full-access opt-in is eligible under shadow mode for a %s mapping", (executionMode) => {
+    it.each(["github-actions", "fly-machines"] as const)("ephemeral full-access opt-in is eligible under gha mode for a %s mapping", (executionMode) => {
       const optIn = { ...ghaMapping, executionMode, extraEnv: { AI_IMPLEMENT_EPHEMERAL_FULL_ACCESS: "ephemeral-runner-asserted-v1" } };
-      expect(runnerMode.checkForcedPathEligibility("shadow", optIn, true)).toEqual({ eligible: true, reason: null });
+      expect(runnerMode.checkForcedPathEligibility("gha", optIn, true)).toEqual({ eligible: true, reason: null });
     });
 
     it("forced fly + fly-capable mapping → eligible", () => {

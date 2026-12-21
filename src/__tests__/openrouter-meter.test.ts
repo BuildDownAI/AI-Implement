@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
+import os from "node:os";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { spliceAddedKeys, startOpenRouterMeter, type OpenRouterMeter, type StartOpenRouterMeterOptions } from "../pipeline/openrouter-meter.js";
+import { sanitizeProviderUse } from "../pipeline/types.js";
 
 const FIXED_ERROR_LOG = "[openrouter-meter] forwarding or parsing failed";
 
@@ -129,6 +131,19 @@ function captureLogs(): unknown[][] {
     });
   }
   return logs;
+}
+
+/** The host's first non-internal IPv4 address, or undefined when it has none. On CI its absence
+ *  fails the test: the loopback-only proof needs an outside address, and skipping the probe
+ *  there would let a wildcard bind pass. */
+function outsideIPv4Address(): string | undefined {
+  const address = Object.values(os.networkInterfaces())
+    .flatMap((entries) => entries ?? [])
+    .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+  if (!address && process.env.CI) {
+    throw new Error("CI host has no non-internal IPv4 address, so the loopback-only probe cannot run");
+  }
+  return address;
 }
 
 describe("startOpenRouterMeter", () => {
@@ -495,7 +510,8 @@ describe("startOpenRouterMeter", () => {
 
     expect(response.status).toBe(429);
     expect(response.bytes.toString("utf8")).toBe(errorBody);
-    expect(meter.calls()).toEqual([{ generationId: null, costUsd: null }]);
+    // A refused reply (400 or more) leaves no call entry, so it cannot hide a good call's cost.
+    expect(meter.calls()).toEqual([]);
   });
 
   it("never logs header values or body text", async () => {
@@ -541,14 +557,28 @@ describe("startOpenRouterMeter", () => {
 
     const recursive = await fetch(`http://127.0.0.1:${port}/responses`, { method: "POST", body: "{}" });
     expect(recursive.status).toBe(200);
-    // A wildcard listener on the same port is refused while the meter holds 127.0.0.1 only.
-    const wildcard = http.createServer();
-    const wildcardResult = await new Promise<string>((resolve) => {
-      wildcard.once("error", (error: NodeJS.ErrnoException) => resolve(error.code ?? "error"));
-      wildcard.listen(Number(port), "0.0.0.0", () => resolve("bound"));
-    });
-    expect(wildcardResult).toBe("EADDRINUSE");
-    await closeServer(wildcard);
+    // Prove loopback-only by behavior: a connection to another address of this host is refused.
+    // A bind probe would test the platform's bind rules instead (macOS allows a wildcard bind
+    // beside a loopback listener), so it would not prove anything about the meter.
+    const outsideAddress = outsideIPv4Address();
+    if (outsideAddress) {
+      await new Promise<void>((resolve, reject) => {
+        const socket = net.createConnection({ host: outsideAddress, port: Number(port) });
+        socket.once("error", (error: NodeJS.ErrnoException) => {
+          socket.destroy();
+          if (error.code === "ECONNREFUSED") resolve();
+          else reject(new Error(`expected ECONNREFUSED from ${outsideAddress}:${port}, got ${error.code ?? error.message}`));
+        });
+        socket.once("connect", () => {
+          socket.destroy();
+          reject(new Error(`meter accepted a connection on ${outsideAddress}:${port}`));
+        });
+      });
+    }
+    // Off CI, a host with no non-internal IPv4 address skips only the outside-address probe; the
+    // loopback hostname check, the loopback request and the close/rebind checks below still run.
+    // On CI the missing address is a failure (outsideIPv4Address throws), since a skipped probe
+    // cannot prove the meter refused a connection it never tried.
 
     await meter.close();
     const probe = http.createServer();
@@ -557,6 +587,18 @@ describe("startOpenRouterMeter", () => {
       probe.listen(Number(port), "127.0.0.1", () => resolve());
     });
     await closeServer(probe);
+  });
+
+  it("fails rather than skips the loopback-only probe on a CI host with no outside IPv4 address", () => {
+    vi.spyOn(os, "networkInterfaces").mockReturnValue({
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+    });
+    vi.stubEnv("CI", "true");
+    try {
+      expect(() => outsideIPv4Address()).toThrow("CI host has no non-internal IPv4 address");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("parses SSE across arbitrary chunk splits, CRLF, multiline data and a last-terminal-wins cost", async () => {
@@ -1218,6 +1260,78 @@ describe("startOpenRouterMeter", () => {
     expect(meter.refused()).toBe(false);
   });
 
+  it("keeps settingsProblem() null when the client closes before an answer", async () => {
+    let requests = 0;
+    let upstreamClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+    const upstream = await fakeUpstream(async (_req, res) => {
+      requests += 1;
+      if (requests > 1) {
+        replyJson(res, "{}");
+        return;
+      }
+      // Never answer; the meter destroys this connection when the client aborts.
+      res.on("close", upstreamClosed);
+      await new Promise(() => {});
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    const controller = new AbortController();
+    const pending = fetch(`${meter.baseUrl}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ model: ADDED_MODEL }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(upstream.hits).toHaveLength(1));
+    controller.abort();
+    await pending;
+    await closed;
+
+    // A successful follow-up call fences the event loop: the upstream error from the abort
+    // has been processed by the time it answers, so the reading is not a race.
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBeNull();
+  });
+
+  it("keeps an earlier saved-model problem when a later client closes before an answer", async () => {
+    let requests = 0;
+    let upstreamClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+    const upstream = await fakeUpstream(async (_req, res) => {
+      requests += 1;
+      if (requests === 1) {
+        replyJson(res, "{}", 500);
+        return;
+      }
+      if (requests > 2) {
+        replyJson(res, "{}");
+        return;
+      }
+      res.on("close", upstreamClosed);
+      await new Promise(() => {});
+    });
+    servers.push(upstream.server);
+    const meter = await start(upstream.url, { addBody: ADD_BODY });
+
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBe("upstream.500");
+
+    const controller = new AbortController();
+    const pending = fetch(`${meter.baseUrl}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ model: ADDED_MODEL }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(upstream.hits).toHaveLength(2));
+    controller.abort();
+    await pending;
+    await closed;
+
+    await rawCall(meter, JSON.stringify({ model: ADDED_MODEL }), {}, MESSAGES_PATH);
+    expect(meter.settingsProblem()).toBe("upstream.500");
+  });
+
   it("keeps the last saved-model error across retries and gives the first refusal precedence", async () => {
     let status = 400;
     const upstream = await fakeUpstream((_req, res) => { res.statusCode = status; res.end("{}"); });
@@ -1396,5 +1510,868 @@ describe("startOpenRouterMeter", () => {
     expect(logs).toEqual([[FIXED_ERROR_LOG]]);
     // The request never began forwarding, so it leaves no call entry.
     expect(meter.calls()).toEqual([]);
+  });
+
+  describe("dropToolResultErrors", () => {
+    const MSG = "/api/v1/messages?beta=true";
+    const toolResult = (extra: Record<string, unknown>) => ({ type: "tool_result", tool_use_id: "t", content: "failed ✓", ...extra });
+    const sample = (): Record<string, unknown> => ({
+      model: "m/x",
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Edit", input: { is_error: true, note: "is_error" } }] },
+        {
+          role: "user",
+          content: [
+            toolResult({ is_error: true }),
+            toolResult({ is_error: false }),
+            toolResult({ is_error: "yes" }),
+            toolResult({}),
+            { type: "text", text: 'the word "is_error" stays', is_error: true },
+            { type: "tool_result", tool_use_id: "n", content: [toolResult({ is_error: true })] },
+          ],
+        },
+      ],
+    });
+    const echo = async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      servers.push(upstream.server);
+      return upstream;
+    };
+
+    it("removes only the own key of direct tool-result blocks and sends the exact length", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const reply = await rawCall(meter, JSON.stringify(sample()), {}, MSG);
+      expect(reply.status).toBe(200);
+      const received = upstream.hits[0].body;
+      expect(upstream.hits[0].headers["content-length"]).toBe(String(received.length));
+      const expected = sample() as { messages: { content: Record<string, unknown>[] }[] };
+      for (const block of expected.messages[1].content.slice(0, 3)) delete block.is_error;
+      expect(JSON.parse(received.toString("utf8"))).toEqual(expected);
+      expect(received.toString("utf8")).toContain('"input":{"is_error":true,"note":"is_error"}');
+      expect(meter.refused()).toBe(false);
+    });
+
+    it.each([
+      ["no key in a tool result", JSON.stringify({ model: "m", messages: [{ role: "user", content: [toolResult({})] }] }, null, 2)],
+      ["a nested-only key", ` {"model":"m","messages":[{"content":[{"type":"text","is_error":true,"t":"é"}]}]} `],
+    ])("sends the original bytes for %s", async (_name, body) => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      await rawCall(meter, body, {}, MSG);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+    });
+
+    it("sends the original bytes when the option is off", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url);
+      const body = JSON.stringify(sample());
+      await rawCall(meter, body, {}, MSG);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+    });
+
+    it("keeps the original bytes of an unlisted model when nothing is removed", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+      const body = `{ "model": "${OTHER_MODEL}",  "messages": [] }`;
+      await rawCall(meter, body, {}, MSG);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+    });
+
+    it("removes the key and adds the saved settings in one request", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+      const body = { model: ADDED_MODEL, messages: [{ role: "user", content: [toolResult({ is_error: true })] }] };
+      await rawCall(meter, JSON.stringify(body), {}, MSG);
+      const received = upstream.hits[0].body;
+      expect(JSON.parse(received.toString("utf8"))).toEqual({
+        model: ADDED_MODEL,
+        messages: [{ role: "user", content: [toolResult({})] }],
+        provider: { only: ["deepinfra/turbo", "fireworks"] },
+        temperature: 0,
+      });
+      expect(upstream.hits[0].headers["content-length"]).toBe(String(received.length));
+    });
+
+    it.each([
+      ["a Content-Encoding header", "{}", { "content-encoding": "identity" }],
+      ["a body that is not JSON", "not json", {}],
+      ["an array body", "[ 1 ]", {}],
+      ["a scalar body", "7", {}],
+    ])("forwards %s as it arrived when no settings are saved", async (_name, body, headers) => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const reply = await rawCall(meter, body, headers, MSG);
+      expect(reply.status).toBe(200);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it("forwards an over-cap chunked body complete, once, with no settings saved", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const parts: Buffer[] = [];
+      for (let i = 0; i < 18; i++) parts.push(Buffer.alloc(1024 * 1024, 97 + i));
+      parts.push(Buffer.from("tail"));
+      const reply = await rawChunkedCall(meter, parts, MSG);
+      expect(reply.status).toBe(200);
+      expect(upstream.hits[0].body.equals(Buffer.concat(parts))).toBe(true);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it.each([
+      ["/api/v1/responses", "POST"],
+      ["/api/v1/chat/completions", "POST"],
+      ["/api/v1/messages/count_tokens", "POST"],
+      ["/api/v1/messages", "GET"],
+    ])("streams %s (%s) unchanged", async (path, method) => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true });
+      const body = method === "GET" ? "" : JSON.stringify(sample());
+      await rawCall(meter, body, { "content-encoding": "identity" }, path, method);
+      expect(upstream.hits[0].body.toString("utf8")).toBe(body);
+      expect(meter.refused()).toBe(false);
+    });
+
+    it("sends the original bytes, not a 502, when the removal fails, and still adds saved settings", async () => {
+      const upstream = await echo();
+      const meter = await start(upstream.url, { dropToolResultErrors: true, addBody: ADD_BODY });
+      const body = JSON.stringify({ model: ADDED_MODEL, messages: [{ content: [toolResult({ is_error: true })] }] });
+      const stringify = vi.spyOn(JSON, "stringify").mockImplementationOnce(() => {
+        throw new Error("boom");
+      });
+      const reply = await rawCall(meter, body, {}, MSG);
+      stringify.mockRestore();
+      expect(reply.status).toBe(200);
+      const received = JSON.parse(upstream.hits[0].body.toString("utf8"));
+      expect(received.messages[0].content[0].is_error).toBe(true);
+      expect(received.temperature).toBe(0);
+    });
+  });
+
+  describe("provider use", () => {
+    const MESSAGES = "/api/v1/messages";
+    const RESPONSES = "/api/v1/responses";
+    const CHAT = "/api/v1/chat/completions";
+
+    // The real Messages stream carries the token counts under `message.usage` on the first event
+    // and the last counts (and cost) on the root `usage` of `message_delta`.
+    const messageStream = (metadata: Record<string, unknown>): string =>
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", usage: { input_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 2, output_tokens: 0 } } })}\n\n` +
+      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: 7, cost: "0.01" } })}\n\n` +
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop", openrouter_metadata: metadata })}\n\n`;
+
+    const responsesStream = (metadata: Record<string, unknown>, id = "gen-r"): string =>
+      `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id } })}\n\n` +
+      `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id, usage: { input_tokens: 9, output_tokens: 4, cost: "0.02" }, openrouter_metadata: metadata } })}\n\n`;
+
+    const good = (provider: string, generationTime: number, extra: Record<string, unknown> = {}) => ({
+      attempts: [{ provider, model: "m", status: 200 }], generation_time: generationTime, ...extra,
+    });
+
+    const row = (over: Record<string, unknown>) => ({
+      provider: null, status: null, error: null, recovered: false, calls: 1, generationId: null,
+      tokensIn: null, tokensOut: null, costUsd: null, generationMs: null, ...over,
+    });
+
+    it("adds x-openrouter-metadata: enabled only when asked, keeping a caller header or empty value", async () => {
+      const body = `{"id":"gen-header-meta","usage":{"cost":"0.01"}}`;
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, body));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      expect((await call(meter, "{}")).bytes.toString("utf8")).toBe(body);
+      await rawCall(meter, "{}", { "X-OpenRouter-Metadata": "caller-value" });
+      await rawCall(meter, "{}", { "x-openrouter-metadata": "" });
+
+      expect(upstream.hits[0].headers["x-openrouter-metadata"]).toBe("enabled");
+      expect(upstream.hits[1].headers["x-openrouter-metadata"]).toBe("caller-value");
+      expect(upstream.hits[2].headers["x-openrouter-metadata"]).toBe("");
+
+      const plain = await start(upstream.url);
+      await call(plain, "{}");
+      expect(upstream.hits[3].headers["x-openrouter-metadata"]).toBeUndefined();
+    });
+
+    it.each([
+      {
+        label: "a Messages stream",
+        path: MESSAGES,
+        contentType: "text/event-stream",
+        body: messageStream(good("Wafer", 1234)),
+        expected: row({ provider: "Wafer", status: 200, tokensIn: 17, tokensOut: 7, costUsd: 0.01, generationMs: 1234 }),
+      },
+      {
+        label: "a Responses stream",
+        path: RESPONSES,
+        contentType: "text/event-stream",
+        body: responsesStream(good("Relace", 50)),
+        expected: row({ provider: "Relace", status: 200, tokensIn: 9, tokensOut: 4, costUsd: 0.02, generationMs: 50 }),
+      },
+      {
+        label: "a Chat Completions stream",
+        path: CHAT,
+        contentType: "text/event-stream",
+        body: `data: ${JSON.stringify({
+          choices: [{ delta: { content: "hi" } }],
+          usage: { prompt_tokens: 8, completion_tokens: 3, cost: "0.03" },
+          openrouter_metadata: good("Wafer", 75),
+        })}\n\n`,
+        expected: row({ provider: "Wafer", status: 200, tokensIn: 8, tokensOut: 3, costUsd: 0.03, generationMs: 75 }),
+      },
+      {
+        label: "a non-streamed JSON reply",
+        path: CHAT,
+        contentType: "application/json",
+        body: JSON.stringify({
+          id: "gen-json",
+          usage: { prompt_tokens: 6, completion_tokens: 2, cost: "0.04" },
+          openrouter_metadata: good("Mistral", 10),
+        }),
+        expected: row({ provider: "Mistral", status: 200, tokensIn: 6, tokensOut: 2, costUsd: 0.04, generationMs: 10 }),
+      },
+    ])("$label gives one 200 row with its provider, tokens, cost and generation time", async ({ path, contentType, body, expected }) => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": contentType });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const reply = await rawCall(meter, "{}", {}, path);
+
+      expect(reply.status).toBe(200);
+      expect(reply.bytes.toString("utf8")).toBe(body);
+      expect(meter.providerUse()).toEqual([expected]);
+    });
+
+    it("reads token counts from message.usage in a streamed Messages reply", async () => {
+      const body =
+        `event: message_start\ndata: ${JSON.stringify({
+          type: "message_start",
+          message: {
+            id: "msg_1",
+            // A cost here is not a generation cost: only the root usage supplies cost.
+            usage: { input_tokens: 12, cache_read_input_tokens: 100, output_tokens: 0, cost: "0.99" },
+          },
+        })}\n\n` +
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: "message_delta",
+          usage: { input_tokens: null, output_tokens: 15, cost: "0.02" },
+        })}\n\n` +
+        `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop", openrouter_metadata: good("Wafer", 40) })}\n\n`;
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      // 112 = input_tokens 12 + cache_read_input_tokens 100; the null input count in the later
+      // event does not replace it, and `msg_1` is not a generation id.
+      expect(meter.providerUse()).toEqual([
+        row({ provider: "Wafer", status: 200, tokensIn: 112, tokensOut: 15, costUsd: 0.02, generationMs: 40 }),
+      ]);
+    });
+
+    it("counts only POST requests to a model path", async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, `{"openrouter_metadata":${JSON.stringify(good("Wafer", 5))}}`));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, "/api/v1/messages/count_tokens");
+      await rawCall(meter, "", {}, MESSAGES, "GET");
+
+      expect(meter.providerUse()).toEqual([]);
+    });
+
+    it("reports a refused 400 with its attempt provider, error text, header id and no recovery", async () => {
+      const body = JSON.stringify({
+        error: { message: "bad request" },
+        openrouter_metadata: { attempts: [{ provider: "Mistral", model: "m", status: 400 }] },
+      });
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(400, { "content-type": "application/json", "x-generation-id": "gen-refused" });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const reply = await rawCall(meter, "{}", {}, MESSAGES);
+
+      expect(reply.status).toBe(400);
+      expect(meter.calls()).toEqual([]);
+      expect(meter.providerUse()).toEqual([
+        row({ provider: "Mistral", status: 400, error: "bad request", generationId: "gen-refused" }),
+      ]);
+    });
+
+    it("marks an earlier failed attempt recovered when a later provider answered", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(messageStream({
+          attempts: [
+            { provider: "Wafer", model: "m", status: 503 },
+            { provider: "Relace", model: "m", status: 200 },
+          ],
+          generation_time: 30,
+        }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      expect(meter.providerUse()).toEqual([
+        row({ provider: "Wafer", status: 503, recovered: true }),
+        row({ provider: "Relace", status: 200, tokensIn: 17, tokensOut: 7, costUsd: 0.01, generationMs: 30 }),
+      ]);
+    });
+
+    it("reports a metadata-less 500 with a null provider and that status", async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}", 500));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      expect(meter.calls()).toEqual([]);
+      expect(meter.providerUse()).toEqual([row({ status: 500 })]);
+    });
+
+    it("keeps the last observed value of each usage key and cost", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ usage: { prompt_tokens: 5, completion_tokens: 1, cost: "0.01" } })}\n\n` +
+          `data: ${JSON.stringify({ usage: { prompt_tokens: 7, completion_tokens: 2, cost: "0.02" }, openrouter_metadata: good("Wafer", 4) })}\n\n`,
+        );
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      expect(meter.providerUse()).toEqual([
+        row({ provider: "Wafer", status: 200, tokensIn: 7, tokensOut: 2, costUsd: 0.02, generationMs: 4 }),
+      ]);
+    });
+
+    it("treats [DONE] as the last event of a Chat Completions stream", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "hi" } }], usage: { prompt_tokens: 4, completion_tokens: 1 } })}\n\n` +
+          `data: [DONE]\n\n`,
+        );
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      expect(meter.providerUse()).toEqual([row({ status: 200, tokensIn: 4, tokensOut: 1 })]);
+    });
+
+    it("does not treat [DONE] as the last event of a Messages stream", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: [DONE]\n\n`);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      // Messages ends on its own terminal event, so a bare [DONE] leaves no known status.
+      expect(meter.providerUse()).toEqual([row({})]);
+    });
+
+    it("forwards a reply with malformed metadata and usage unchanged", async () => {
+      const body = JSON.stringify({
+        id: "gen-bad",
+        usage: { prompt_tokens: -1, completion_tokens: "x", cost: "0.05" },
+        openrouter_metadata: { attempts: "nope", endpoints: { available: "no" }, generation_time: "soon" },
+      });
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, body));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const reply = await rawCall(meter, "{}", {}, CHAT);
+
+      expect(reply.bytes.toString("utf8")).toBe(body);
+      expect(meter.providerUse()).toEqual([row({ status: 200, costUsd: 0.05 })]);
+    });
+
+    it("keeps an odd attempt status and token count local to those fields", async () => {
+      const body = JSON.stringify({
+        error: { message: "boom" },
+        usage: { input_tokens: -1 },
+        openrouter_metadata: { attempts: [{ provider: "Wafer", model: "m", status: 503.5 }] },
+      });
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, body));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      // 503.5 is not a whole status and -1 is not a token count: both become null, while the
+      // provider and the error text stay. The list still passes the stored-result sanitizer.
+      expect(rows).toEqual([row({ provider: "Wafer", status: null, error: "boom" })]);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    it("ignores a fractional token count instead of dropping the rows", async () => {
+      const body = JSON.stringify({
+        usage: { prompt_tokens: 10.5, completion_tokens: 2, cost: "0.01" },
+        openrouter_metadata: good("Wafer", 5),
+      });
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, body));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      const rows = meter.providerUse();
+      expect(rows).toEqual([
+        row({ provider: "Wafer", status: 200, tokensIn: null, tokensOut: 2, costUsd: 0.01, generationMs: 5 }),
+      ]);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    it.each([
+      {
+        label: "response.failed",
+        path: RESPONSES,
+        contentType: "text/event-stream",
+        body:
+          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "gen-failed" } })}\n\n` +
+          `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "gen-failed", error: { message: "failed", code: 500 } } })}\n\n`,
+        expected: row({ status: 500, error: "failed", generationId: "gen-failed" }),
+      },
+      {
+        label: "a top-level chunk error with an attempt-status fallback",
+        path: CHAT,
+        contentType: "text/event-stream",
+        body: `data: ${JSON.stringify({
+          choices: [],
+          error: { message: "oops" },
+          openrouter_metadata: { attempts: [{ provider: "Wafer", model: "m", status: 503 }] },
+        })}\n\n`,
+        expected: row({ provider: "Wafer", status: 503, error: "oops" }),
+      },
+      {
+        label: "a JSON error reply with an attempt-status fallback",
+        path: CHAT,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { message: "done" },
+          openrouter_metadata: { attempts: [{ provider: "Relace", model: "m", status: 502 }] },
+        }),
+        expected: row({ provider: "Relace", status: 502, error: "done" }),
+      },
+    ])("reports $label as a failed try after HTTP 200", async ({ path, contentType, body, expected }) => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": contentType });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, path);
+
+      expect(meter.providerUse()).toEqual([expected]);
+    });
+
+    it("reports a top-level string error after HTTP 200 as a failed try", async () => {
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, JSON.stringify({ error: "boom" })));
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      // A string error has no code, so the failed try keeps no status.
+      expect(meter.providerUse()).toEqual([row({ status: null, error: "boom" })]);
+    });
+
+    it("reports an error event in a started stream as a failed try with the error's code", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 3 } } })}\n\n` +
+          `event: error\ndata: ${JSON.stringify({ type: "error", error: { message: "boom", code: 503 } })}\n\n`,
+        );
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      expect(meter.providerUse()).toEqual([row({ status: 503, error: "boom" })]);
+    });
+
+    it.each([
+      {
+        label: "response.failed with a null error",
+        path: RESPONSES,
+        contentType: "text/event-stream",
+        body:
+          `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "gen-null-error" } })}\n\n` +
+          `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "gen-null-error", error: null } })}\n\n`,
+        expected: row({ generationId: "gen-null-error" }),
+      },
+      {
+        label: "a response.failed JSON reply with a null error",
+        path: RESPONSES,
+        contentType: "application/json",
+        body: JSON.stringify({ type: "response.failed", response: { error: null } }),
+        expected: row({}),
+      },
+      {
+        label: "a flat error event in a stream",
+        path: RESPONSES,
+        contentType: "text/event-stream",
+        body: `event: error\ndata: ${JSON.stringify({ type: "error", code: "503", message: "flat sse" })}\n\n`,
+        expected: row({ status: 503, error: "flat sse" }),
+      },
+      {
+        label: "a flat error JSON reply",
+        path: CHAT,
+        contentType: "application/json",
+        body: JSON.stringify({ type: "error", code: "502", message: "flat json" }),
+        expected: row({ status: 502, error: "flat json" }),
+      },
+    ])("reports $label as a failed try", async ({ path, contentType, body, expected }) => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": contentType });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, path);
+
+      expect(meter.providerUse()).toEqual([expected]);
+    });
+
+    it.each([
+      ["a negative code", -1],
+      ["a fractional code", 1.5],
+      ["an unsafe digit-string code", "99999999999999999999"],
+    ])("ignores %s without dropping the rows", async (_label, code) => {
+      const upstream = await fakeUpstream((_req, res) =>
+        replyJson(res, JSON.stringify({ error: { message: "boom", code } })),
+      );
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows).toEqual([row({ status: null, error: "boom" })]);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    const id128 = `gen-${"a".repeat(124)}`;
+    const id129 = `gen-${"a".repeat(125)}`;
+    const genIdCases: Array<[string, { bodyId?: string; headerId?: string }, string | null]> = [
+      ["a 128-character body id", { bodyId: id128 }, id128],
+      ["a 129-character body id", { bodyId: id129 }, null],
+      ["a 128-character header id", { headerId: id128 }, id128],
+      ["a 129-character header id", { headerId: id129 }, null],
+    ];
+    it.each(genIdCases)("accepts %s only within the 128-character bound", async (_label, source, expected) => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          ...(source.headerId ? { "x-generation-id": source.headerId } : {}),
+        });
+        res.end(JSON.stringify({ ...(source.bodyId ? { id: source.bodyId } : {}), error: { message: "boom" } }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      const rows = meter.providerUse();
+      expect(rows).toEqual([row({ status: null, error: "boom", generationId: expected })]);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    it("keeps counting a repeat of a known error text after the 20-row cap", async () => {
+      let index = 0;
+      const upstream = await fakeUpstream((_req, res) => {
+        const error = `failure-${index < 25 ? index : 0}`;
+        index += 1;
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          error: { message: error },
+          openrouter_metadata: { attempts: [{ provider: "Mistral", model: "m", status: 400 }] },
+        }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      for (let callIndex = 0; callIndex < 30; callIndex++) await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows.find((entry) => entry.error === "failure-0")?.calls).toBe(6);
+    });
+
+    it("stops at 50 rows and skips a try that would add another", async () => {
+      let index = 0;
+      const upstream = await fakeUpstream((_req, res) => {
+        const provider = `p${index++}`;
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          openrouter_metadata: { attempts: [{ provider, model: "m", status: 400 }] },
+        }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      for (let callIndex = 0; callIndex < 55; callIndex++) await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows).toHaveLength(50);
+      expect(sanitizeProviderUse(rows)).not.toBeNull();
+    });
+
+    it("keeps a cost reported before an error event in a status 200 stream", async () => {
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({ usage: { prompt_tokens: 5, completion_tokens: 1, cost: "0.01" } })}\n\n` +
+          `data: ${JSON.stringify({ type: "error", code: 500, message: "boom" })}\n\n`,
+        );
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, CHAT);
+
+      expect(meter.calls()).toEqual([{ generationId: null, costUsd: "0.01" }]);
+      expect(meter.providerUse()).toEqual([row({ status: 500, error: "boom", costUsd: 0.01 })]);
+    });
+
+    it("coalesces two identical refusals into one row with calls: 2", async () => {
+      const body = JSON.stringify({
+        error: { message: "bad request" },
+        openrouter_metadata: { attempts: [{ provider: "Mistral", model: "m", status: 400 }] },
+      });
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(body);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      await rawCall(meter, "{}", {}, MESSAGES);
+      await rawCall(meter, "{}", {}, MESSAGES);
+
+      expect(meter.providerUse()).toEqual([
+        row({ provider: "Mistral", status: 400, error: "bad request", calls: 2 }),
+      ]);
+    });
+
+    it("counts a client close after response.completed", async () => {
+      const completed = responsesStream(good("Wafer", 20), "gen-codex");
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(completed);
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const response = await fetch(`${meter.baseUrl}/responses`, { method: "POST", body: "{}" });
+      const reader = response.body!.getReader();
+      await reader.read();
+      await reader.cancel();
+
+      await vi.waitFor(() => expect(meter.providerUse()).toEqual([
+        row({ provider: "Wafer", status: 200, tokensIn: 9, tokensOut: 4, costUsd: 0.02, generationMs: 20 }),
+      ]));
+    });
+
+    it("does not count a client close before the reply's last event", async () => {
+      let closeUpstream!: () => void;
+      const upstreamClosed = new Promise<void>((resolve) => { closeUpstream = resolve; });
+      const created = `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "gen-early" } })}\n\n`;
+      const upstream = await fakeUpstream(async (_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(created);
+        // The client aborts before the reply's last event, so none is ever sent.
+        res.on("close", closeUpstream);
+        await upstreamClosed;
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const response = await fetch(`${meter.baseUrl}/responses`, { method: "POST", body: "{}" });
+      const reader = response.body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      await upstreamClosed;
+
+      expect(meter.providerUse()).toEqual([]);
+    });
+
+    it("reports an upstream break with no last event as a failed try with no status", async () => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const created = `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "gen-broken" } })}\n\n`;
+      const upstream = await fakeUpstream(async (_req, res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(created);
+        await held;
+        res.destroy();
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const response = await fetch(`${meter.baseUrl}/responses`, { method: "POST", body: "{}" });
+      const reader = response.body!.getReader();
+      await reader.read();
+      release();
+      await reader.read().catch(() => undefined);
+
+      await vi.waitFor(() => expect(meter.providerUse()).toEqual([row({ generationId: "gen-broken" })]));
+    });
+
+    it("counts nothing when the client stops before any answer", async () => {
+      let upstreamClosed!: () => void;
+      const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+      const upstream = await fakeUpstream(async (_req, res) => {
+        // Never answer; the meter destroys this connection when the client aborts.
+        res.on("close", upstreamClosed);
+        await new Promise(() => {});
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const controller = new AbortController();
+      const pending = fetch(`${meter.baseUrl}/messages`, {
+        method: "POST",
+        body: "{}",
+        signal: controller.signal,
+      }).catch(() => undefined);
+      await vi.waitFor(() => expect(upstream.hits).toHaveLength(1));
+      controller.abort();
+      await pending;
+      await closed;
+
+      expect(meter.providerUse()).toEqual([]);
+    });
+
+    it("counts nothing when the client stops before any answer on a buffered request", async () => {
+      let upstreamClosed!: () => void;
+      const closed = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+      const upstream = await fakeUpstream(async (_req, res) => {
+        // Never answer; the meter destroys this connection when the client aborts.
+        res.on("close", upstreamClosed);
+        await new Promise(() => {});
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { addBody: ADD_BODY, routerMetadata: true });
+
+      const controller = new AbortController();
+      const pending = fetch(`${meter.baseUrl}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ model: ADDED_MODEL }),
+        signal: controller.signal,
+      }).catch(() => undefined);
+      await vi.waitFor(() => expect(upstream.hits).toHaveLength(1));
+      controller.abort();
+      await pending;
+      await closed;
+
+      expect(meter.providerUse()).toEqual([]);
+    });
+
+    it("counts nothing while the request is still open", async () => {
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const upstream = await fakeUpstream(async (_req, res) => {
+        await held;
+        replyJson(res, "{}");
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      const pending = fetch(`${meter.baseUrl}/messages`, { method: "POST", body: "{}" });
+      await vi.waitFor(() => expect(upstream.hits).toHaveLength(1));
+
+      expect(meter.providerUse()).toEqual([]);
+
+      release();
+      await (await pending).arrayBuffer();
+    });
+
+    it("reports a connection failure before any answer as an all-null row", async () => {
+      captureLogs();
+      const upstream = await fakeUpstream((_req, res) => replyJson(res, "{}"));
+      const unavailable = upstream.url;
+      await closeServer(upstream.server);
+      const meter = await start(unavailable, { routerMetadata: true });
+
+      const reply = await rawCall(meter, "{}", {}, MESSAGES);
+
+      expect(reply.status).toBe(502);
+      expect(meter.providerUse()).toEqual([row({})]);
+    });
+
+    it("cuts a provider name to 64 characters and redacts and caps an error text", async () => {
+      const secret = "synthetic-provider-secret-value";
+      vi.stubEnv("TEST_PROVIDER_TOKEN", secret);
+      try {
+        const longProvider = "p".repeat(100);
+        const body = JSON.stringify({
+          error: { message: `${secret} ${"x".repeat(400)}` },
+          openrouter_metadata: { attempts: [{ provider: longProvider, model: "m", status: 400 }] },
+        });
+        const upstream = await fakeUpstream((_req, res) => {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(body);
+        });
+        servers.push(upstream.server);
+        const meter = await start(upstream.url, { routerMetadata: true });
+
+        await rawCall(meter, "{}", {}, MESSAGES);
+
+        const [entry] = meter.providerUse();
+        expect(entry.provider).toBe("p".repeat(64));
+        expect(entry.error).not.toContain(secret);
+        expect(entry.error).toContain("***");
+        expect(entry.error!.length).toBeLessThanOrEqual(200);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("stores a new error text as null after 20 rows while later counts aggregate", async () => {
+      let index = 0;
+      const upstream = await fakeUpstream((_req, res) => {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          error: { message: `failure-${index++}` },
+          openrouter_metadata: { attempts: [{ provider: "Mistral", model: "m", status: 400 }] },
+        }));
+      });
+      servers.push(upstream.server);
+      const meter = await start(upstream.url, { routerMetadata: true });
+
+      for (let callIndex = 0; callIndex < 22; callIndex++) await rawCall(meter, "{}", {}, MESSAGES);
+
+      const rows = meter.providerUse();
+      expect(rows).toHaveLength(21);
+      expect(rows.slice(0, 20).map((entry) => entry.error)).toEqual(
+        Array.from({ length: 20 }, (_, callIndex) => `failure-${callIndex}`),
+      );
+      expect(rows[20]).toMatchObject({ provider: "Mistral", status: 400, error: null, calls: 2 });
+      expect(rows.reduce((total, entry) => total + entry.calls, 0)).toBe(22);
+    });
   });
 });

@@ -13,6 +13,7 @@ import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
 import { importEnvironmentCredential } from "../model-account-cli.js";
 import { createModelProtectedSecrets } from "../model-protected-secrets.js";
 import { applyCreationSettings } from "../creation-settings.js";
+import { createSignInLink, SIGN_IN_LINK_CONFIG, type SignInLinkAnswer } from "../sign-in-link.js";
 import { modelPrices } from "./model-prices.js";
 // The tools service skeleton (AII-710): a tool() wrapper that attaches a zod input
 // schema, the fixed ToolResponse output shape, and the "mcp.type"/"mcp.role"/"mcp.operation" metadata
@@ -48,7 +49,7 @@ import { breakersForIssue } from "../dispatch-breaker.js";
 import { breakerSetupChecks } from "../dispatch-failure.js";
 import { listOpenPulls } from "../open-pulls.js";
 import { listIssueStatuses } from "../issue-statuses.js";
-import { JobAccountingArgsSchema, listJobAccounting } from "../job-accounting.js";
+import { JobAccountingArgsSchema, listJobAccounting, toInvocationWithUsage } from "../job-accounting.js";
 import {
   listHeldReservations,
   read as readDispatchAdmission,
@@ -70,7 +71,14 @@ import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
 import { ModelAbTestObject } from "./model-ab-test.js";
-import { MODEL_SETTING_KEYS, checkModelSettings } from "../model-settings.js";
+import { MODEL_SETTING_KEYS, checkModelSettings, type StoredModelSettings } from "../model-settings.js";
+import type {
+  AbTestShareAnswer,
+  GetModelSettingsAnswer,
+  GetProjectStageSettingsAnswer,
+  ModelSetupRefusal,
+  SetModelSettingsAnswer,
+} from "../model-setup-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -102,6 +110,9 @@ import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js
 const CallerSchema = z.object({
   kind: z.enum(["human", "system", "service"]),
   email: z.string().nullable(),
+  // Optional on the wire so a caller journaled before AII-2536 still parses; new callers send both.
+  sub: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
   role: z.enum(["user", "admin"]).nullable(),
   grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks", "access"])).readonly().default([]),
 });
@@ -158,6 +169,18 @@ export type WireInput<I extends z.ZodType> = z.infer<ReturnType<typeof wireInput
 export function auditActor(caller: { email: string | null; kind: string }, fallback: string): string {
   return caller.email ?? (caller.kind === "service" ? "control-plane" : fallback);
 }
+
+/** A caller-supplied audit value is written only when it cannot forge a second line. */
+const AUDIT_VALUE = /^[A-Za-z0-9._:/-]{1,200}$/;
+const auditValue = (value: string): string => (AUDIT_VALUE.test(value) ? value : "invalid");
+
+/**
+ * A caller identity field for a write-audit line. Unlike `auditValue`, which drops anything
+ * outside a narrow set (a BuildDown subject such as `bd|1` would read as `invalid`), this
+ * percent-encodes the value: no whitespace or control character can split the line or forge a
+ * second one, and the subject stays recoverable. Capped so a hostile value cannot bloat the log.
+ */
+const auditIdentity = (value: string): string => encodeURIComponent(value).slice(0, 200);
 
 /** The one retry policy every tool handler gets; ToolOptions has no way to change it. */
 const TOOL_RETRY_POLICY: restate.RetryPolicy = { maxAttempts: 1, onMaxAttempts: "kill" };
@@ -360,7 +383,7 @@ export const listOrchestratorWarnings = tool(
 );
 
 export const GET_RUNNER_MODE_DESCRIPTION =
-  "Returns the current global runner mode (default/gha/fly/local/shadow) and whether it came from an env var, database setting, or built-in default.";
+  "Returns the current global runner mode (default/gha/fly/local) and whether it came from an env var, database setting, or built-in default.";
 
 export const getRunnerModeTool = tool(
   { description: GET_RUNNER_MODE_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
@@ -533,6 +556,17 @@ function toolError(text: string): ToolResponse {
   return { isError: true, content: [{ type: "text", text }] };
 }
 
+/** The `structuredContent` of a model setup refusal; `error` and `code` are copied when present. */
+function refusalDetail(status: number, body?: { error?: unknown; code?: unknown }): ModelSetupRefusal {
+  return {
+    refused: {
+      status,
+      ...(typeof body?.error === "string" ? { error: body.error } : {}),
+      ...(typeof body?.code === "string" ? { code: body.code } : {}),
+    },
+  };
+}
+
 export const GET_SESSION_MACHINE_DESCRIPTION =
   "Reads one session machine from the Fly Machines API. Answers 'did the machine run out of memory' (exit.oomKilled, exit.probableOom, exit signal/code) and 'what memory size did it get' (guest.memoryMb). Also returns state, region, CPUs, and the matching issue, phase, and job status. Pass issueIdentifier (e.g. 'AII-123', newest job) or machineId. exit is null while the machine runs; a destroyed machine returns state 'destroyed'. Optional logLines (0-200) returns the last log lines.";
 
@@ -628,7 +662,7 @@ function stepMetadata(step: StepRecord) {
 
 export const getRunDetailsTool = tool(
   {
-    description: "Reads one run's steps and Restate call and journal metadata. Supply jobId or dispatchId; add stepId for stored inputs and outputs. A kg-refresh job has no stored steps (steps is []); use get_kg_status for those.",
+    description: "Reads one run's steps and Restate call and journal metadata, and modelCalls: one entry for each stored model call (kind, stage, model, status, durationMs, costUsd and providerUse, the OpenRouter provider rows with status and error text; null when none), in stored order, which is not always the order of the calls. Supply jobId or dispatchId; add stepId for stored inputs and outputs (the reply then has no modelCalls). A kg-refresh job has no stored steps (steps is []); use get_kg_status for those.",
     input: GetRunDetailsArgsSchema,
     role: "admin",
     operation: "read",
@@ -656,7 +690,15 @@ export const getRunDetailsTool = tool(
       catch (error) { restate = { ...ref, error: error instanceof Error ? error.message : String(error) }; }
     }
     const { id, dispatchId, issueIdentifier, repo, phase, status, conclusion, dispatchedAt } = job;
-    return reply({ job: { id, dispatchId, issueIdentifier, repo, phase, status, conclusion, dispatchedAt }, steps, restate });
+    const modelCalls = dispatchId === null ? [] : (getDb()
+      .prepare(`SELECT dispatch_id, stage, agent, provider, model, status, usage_json
+        FROM model_invocation_attribution WHERE dispatch_id = ? ORDER BY rowid`)
+      .all(dispatchId) as Parameters<typeof toInvocationWithUsage>[0][]).map((row) => {
+      const { invocation, providerUse } = toInvocationWithUsage(row);
+      const { kind, stage, model, status, durationMs, costUsd } = invocation;
+      return { kind, stage, model, status, durationMs, costUsd, providerUse };
+    });
+    return reply({ job: { id, dispatchId, issueIdentifier, repo, phase, status, conclusion, dispatchedAt }, steps, restate, modelCalls });
   },
 );
 
@@ -678,7 +720,7 @@ export const getFlySetup = tool(
     const result = {
       usedBy: Object.keys(mappings).filter((key) => {
         const path = resolveExecutionPath(getRunnerMode().mode, mappings[key].executionMode);
-        return path === "fly-machines" || path === "both";
+        return path === "fly-machines";
       }).sort(),
       appSource, configured, app: config.flySessionsApp || null,
       processLevelSecrets: getFlyProcessLevelSecrets(),
@@ -856,7 +898,7 @@ export const getIssueReportCardTool = tool(
 );
 
 export const GET_FLEET_REPORT_DESCRIPTION =
-  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts, byModel call usage, reported, estimated and list-price costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning, implementation or review) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. For a review entry, result jobs are its issues' implementation and review-fix jobs carrying the review record; usage, tokens and cost come only from review calls. Review has no job of its own, so stageJobs and stageAvgDurationMs repeat jobs and avgDurationMs. Each abTest group includes cacheReadTokens, cacheCreationTokens and byKind, sorted by kind with null last (missing or invalid stored kind). byKind splits the same stage calls into distinct dispatch jobs, calls, failedCalls, timedOutCalls, input/cache/output tokens, reported costUsd, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls, requests (request-usage row count; null without rows), and durationMs (null without values). Kinds include plan, plan-study, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> and roll-up:<reviewer id>; jobs may overlap between kinds. Each abTest group also includes bySize, keyed exactly small, medium, large and unknown; each part has that size's distinct unmoved issues, result jobs, approvedJobs, approvedPct, oneShotPct, avgPasses, reported costUsd, listPriceCostUsd, listPriceMissingCalls and tierUnknownCalls. An issue's size comes from its own newest pr_merge_capture row by merged_at: small when lines (additions + deletions) <= 90 and changed files <= 4, large when lines > 260 or files > 8, and medium otherwise; an issue with no capture, or with a null size input, is unknown. Part issues are the group's distinct unmoved issues, part jobs are the group's result jobs for those issues (a planning entry resolves a downstream job's issue through its stored record or PR link), and part costs come only from the stage's calls of those issues' stage jobs. byModel and every abTest group carry listPriceCostUsd (the estimate of every call, reported or not, at the current price list, applying a price tier per request when request usage is recorded), listPriceMissingCalls (calls with no price row or no token totals) and tierUnknownCalls (calls whose token total may reach a tier whose per-request usage is absent). The list-price estimate uses base rates until a price row has a tier. costUsd stays the reported total and is complete only when estimatedCostUsd is null and both listPriceMissingCalls and tierUnknownCalls are 0. Optional `days` parameter (default 30) controls the look-back window.";
+  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts (each byRepo entry has costUsd and estimatedCostUsd over the same calls as byModel, planning included), byModel call usage, byProvider (one entry per model and OpenRouter provider, sorted by model, then calls high to low, then provider with null last: calls, failedCalls for a status other than 200, recoveredCalls, tokensIn, tokensOut, costUsd and generationMs; a sum is null without a value), reported, estimated and list-price costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning, implementation or review) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. For a review entry, result jobs are its issues' implementation and review-fix jobs carrying the review record; usage, tokens and cost come only from review calls. Review has no job of its own, so stageJobs and stageAvgDurationMs repeat jobs and avgDurationMs. Each abTest group includes selections, one entry per stored provider and model of its unmoved runs with the job count of that selection. Each abTest group includes cacheReadTokens, cacheCreationTokens and byKind, sorted by kind with null last (missing or invalid stored kind). byKind splits the same stage calls into distinct dispatch jobs, calls, failedCalls, timedOutCalls, input/cache/output tokens, reported costUsd, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls, requests (request-usage row count; null without rows), and durationMs (null without values). Kinds include plan, plan-study, plan-check, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> and roll-up:<reviewer id>; jobs may overlap between kinds. Each abTest group also includes bySize, keyed exactly small, medium, large and unknown; each part has that size's distinct unmoved issues, result jobs, approvedJobs, approvedPct, oneShotPct, avgPasses, reported costUsd, listPriceCostUsd, listPriceMissingCalls and tierUnknownCalls. An issue's size comes from its own newest pr_merge_capture row by merged_at: small when lines (additions + deletions) <= 90 and changed files <= 4, large when lines > 260 or files > 8, and medium otherwise; an issue with no capture, or with a null size input, is unknown. Part issues are the group's distinct unmoved issues, part jobs are the group's result jobs for those issues (a planning entry resolves a downstream job's issue through its stored record or PR link), and part costs come only from the stage's calls of those issues' stage jobs. byModel and every abTest group carry listPriceCostUsd (the estimate of every call, reported or not, at the current price list, applying a price tier per request when request usage is recorded), listPriceMissingCalls (calls with no price row or no token totals) and tierUnknownCalls (calls whose token total may reach a tier whose per-request usage is absent). The list-price estimate uses base rates until a price row has a tier. costUsd stays the reported total and is complete only when estimatedCostUsd is null and both listPriceMissingCalls and tierUnknownCalls are 0. Optional `days` parameter (default 30) controls the look-back window.";
 
 export const GetFleetReportArgsSchema = z.object({ days: z.number().optional() });
 
@@ -1456,7 +1498,7 @@ export const listIssueStatusesTool = tool(
 );
 
 export const LIST_JOB_ACCOUNTING_DESCRIPTION =
-  "Returns one page of finished-job accounting records, oldest change first: dispatch id, phase, status, conclusion, lifecycle owner, times, changedAt, issue, PR, pushed SHAs, every model invocation (kind, turns, duration in milliseconds, the number of stored per-request usage rows as requests, tokens, cost, cost status, attempts) and compute (backend, size, start, stop). Each invocation's kind, turns, durationMs and requests are null when the stored value is absent or of the wrong type. A kind is one of plan, plan-study, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> or roll-up:<reviewer id>. The per-request usage rows themselves are never served. A job that changes after it was served (a second terminal write, a late review conclusion, a late invocation row) is served again with a newer changedAt: the newest copy of a job replaces older ones. usage is reported only when the runner's invocation list arrived whole, partial when some invocation rows exist without that, unknown when none exist. Args: optional cursor { changedAt, dispatchId }, optional pageSize 1..200 (default 100), optional includeUnsettled (boolean; also serves jobs that changed in the last 10 minutes — only for a caller about to lose the orchestrator; such records may still change and are replaced by changedAt). Returns records, nextCursor, oldestRetainedCompletedAt (information only) and prunedThrough ({ changedAt, dispatchId } of the newest finished job pruned, or null). Without includeUnsettled a record is returned 10 minutes after its last change. Read.";
+  "Returns one page of finished-job accounting records, oldest change first: dispatch id, phase, status, conclusion, lifecycle owner, times, changedAt, issue, PR, pushed SHAs, every model invocation (kind, turns, duration in milliseconds, the number of stored per-request usage rows as requests, tokens, cost, cost status, attempts) and compute (backend, size, start, stop). Each invocation's kind, turns, durationMs and requests are null when the stored value is absent or of the wrong type. A kind is one of plan, plan-study, plan-check, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> or roll-up:<reviewer id>. The per-request usage rows themselves are never served. A job that changes after it was served (a second terminal write, a late review conclusion, a late invocation row) is served again with a newer changedAt: the newest copy of a job replaces older ones. usage is reported only when the runner's invocation list arrived whole, partial when some invocation rows exist without that, unknown when none exist. Args: optional cursor { changedAt, dispatchId }, optional pageSize 1..200 (default 100), optional includeUnsettled (boolean; also serves jobs that changed in the last 10 minutes — only for a caller about to lose the orchestrator; such records may still change and are replaced by changedAt). Returns records, nextCursor, oldestRetainedCompletedAt (information only) and prunedThrough ({ changedAt, dispatchId } of the newest finished job pruned, or null). Without includeUnsettled a record is returned 10 minutes after its last change. Read.";
 
 export const listJobAccountingTool = tool(
   {
@@ -1667,7 +1709,7 @@ export const setRunnerModeTool = tool(
     description: SET_RUNNER_MODE_DESCRIPTION,
     input: z.object({
       mode: z.string().optional().describe(
-        "Global runner mode: default restores per-project modes, gha/fly force that execution path, shadow dispatches to both without acting on either result, local runs dispatches in local Docker (a developer-machine mode the admin UI does not offer). Validated by the same check as POST /api/runner-mode.",
+        "Global runner mode: default restores per-project modes, gha/fly force that execution path, local runs dispatches in local Docker (a developer-machine mode the admin UI does not offer). Validated by the same check as POST /api/runner-mode.",
       ),
     }),
     role: "admin",
@@ -1746,63 +1788,86 @@ export const setRunProfileTool = tool(
   },
 );
 
+export const GetModelSettingsArgsSchema = z.object({ backend: modelSettingsBackendSchema }).strict();
+
 export const getModelSettingsTool = tool(
   {
     description: "Read a runner backend’s model settings map, or its default before the first save. Returns two text items: the map as JSON, then {\"allowedKeys\": [...]} naming every key an entry may carry, each with its description, valueType and harness.",
-    input: z.object({ backend: modelSettingsBackendSchema }).strict(),
+    input: GetModelSettingsArgsSchema,
     role: "user",
     operation: "read",
   },
-  async (ctx, input): Promise<ToolResponse> => ({
-    content: [
-      { type: "text", text: JSON.stringify(await ctx.objectClient(ModelSettingsObject, input.args.backend).get(), null, 2) },
-      { type: "text", text: JSON.stringify({ allowedKeys: MODEL_SETTING_KEYS }, null, 2) },
-    ],
-  }),
+  async (ctx, input): Promise<ToolResponse> => {
+    const settings = await ctx.objectClient(ModelSettingsObject, input.args.backend).get();
+    return {
+      structuredContent: { backend: input.args.backend, settings } satisfies GetModelSettingsAnswer,
+      content: [
+        { type: "text", text: JSON.stringify(settings, null, 2) },
+        { type: "text", text: JSON.stringify({ allowedKeys: MODEL_SETTING_KEYS }, null, 2) },
+      ],
+    };
+  },
 );
 
 const modelSettingsEntrySchema = z.record(z.string(), z.unknown()).nullable();
 
+export const SetModelSettingsArgsSchema = z.object({
+  backend: modelSettingsBackendSchema,
+  model: z.string().min(1),
+  entry: z.union([modelSettingsEntrySchema, z.string()]),
+}).strict();
+
 export const setModelSettingsTool = tool(
   {
     description: "Save one model entry for a runner backend; entry accepts an object, null, or JSON text representing an object or null. null removes that model. Returns the full runner map. A save also returns a second text item, {\"results\": {<key>: {status, reason?}}}, with one result per key of the saved entry and one dotted result <key>.<name> for each nested name of codexConfig or turnLimits; a top-level key that contains a dot is refused with 400, because dotted names are reserved for nested results; a removal returns only the map.",
-    input: z.object({ backend: modelSettingsBackendSchema, model: z.string().min(1), entry: z.union([modelSettingsEntrySchema, z.string()]) }).strict(),
+    input: SetModelSettingsArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `backend=${input.args.backend} model=${auditValue(input.args.model)}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
-    const reply = (value: unknown): ToolResponse => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
+    const refusal = (status: number, body: { error: string }): ToolResponse => ({
+      structuredContent: refusalDetail(status, body),
+      content: [{ type: "text", text: JSON.stringify({ status, body }, null, 2) }],
+    });
     let entry = input.args.entry;
     if (typeof entry === "string") {
       let parsed: unknown;
       try {
         parsed = JSON.parse(entry);
       } catch {
-        return reply({ status: 400, body: { error: "entry JSON text must be valid JSON representing an object or null." } });
+        return refusal(400, { error: "entry JSON text must be valid JSON representing an object or null." });
       }
       const checked = modelSettingsEntrySchema.safeParse(parsed);
       if (!checked.success) {
-        return reply({ status: 400, body: { error: "entry JSON text must represent an object or null." } });
+        return refusal(400, { error: "entry JSON text must represent an object or null." });
       }
       entry = checked.data;
     }
-    let saved: unknown;
+    let saved: StoredModelSettings;
     try {
       saved = await ctx.objectClient(ModelSettingsObject, input.args.backend).set({ model: input.args.model, entry });
     } catch (err) {
-      if (err instanceof restate.TerminalError && err.code === 400) return reply({ status: 400, body: { error: err.message } });
+      if (err instanceof restate.TerminalError && err.code === 400) return refusal(400, { error: err.message });
       throw err;
     }
-    const mapReply = reply(saved);
-    if (entry === null) return mapReply;
+    const mapAnswer = { backend: input.args.backend, settings: saved } satisfies SetModelSettingsAnswer;
+    const mapReply = (): ToolResponse => ({
+      structuredContent: mapAnswer,
+      content: [{ type: "text", text: JSON.stringify(saved, null, 2) }],
+    });
+    if (entry === null) return mapReply();
     // The set succeeded, so this repeats the object's own check: a result per key of the saved
     // entry, unknown keys reported rather than dropped.
     const checkedEntry = checkModelSettings({ [input.args.model]: entry }, "save");
-    if (!checkedEntry.ok) return mapReply;
+    if (!checkedEntry.ok) return mapReply();
+    const results = checkedEntry.results[input.args.model];
     return {
+      structuredContent: { ...mapAnswer, results } satisfies SetModelSettingsAnswer,
       content: [
-        ...mapReply.content,
-        { type: "text", text: JSON.stringify({ results: checkedEntry.results[input.args.model] }, null, 2) },
+        ...mapReply().content,
+        { type: "text", text: JSON.stringify({ results }, null, 2) },
       ],
     };
   },
@@ -1811,46 +1876,76 @@ export const setModelSettingsTool = tool(
 export const GET_AB_TEST_SHARE_DESCRIPTION =
   "Read a project's A/B test share: how often row 2 gets a new issue. Returns { teamKey, every }; 2 is 50/50 and 10 is 90/10. An unknown project answers mapping-not-found.";
 
+export const GetAbTestShareArgsSchema = z.object({ teamKey: z.string() }).strict();
+
 export const getAbTestShareTool = tool(
   {
     description: GET_AB_TEST_SHARE_DESCRIPTION,
-    input: z.object({ teamKey: z.string() }).strict(),
+    input: GetAbTestShareArgsSchema,
     role: "user",
     operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey } = input.args;
     const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
-    if (!known) return toolError("mapping-not-found");
+    if (!known) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
     const every = await ctx.objectClient(ModelAbTestObject, teamKey).getEvery();
-    return { content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }] };
+    return {
+      structuredContent: { teamKey, every } satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }],
+    };
   },
 );
 
 export const SET_AB_TEST_SHARE_DESCRIPTION =
   "Set a project's A/B test share: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
 
+export const SetAbTestShareArgsSchema = z.object({
+  teamKey: z.string(),
+  every: z.number().int().min(2).max(10),
+}).strict();
+
 export const setAbTestShareTool = tool(
   {
     description: SET_AB_TEST_SHARE_DESCRIPTION,
-    input: z.object({ teamKey: z.string(), every: z.number().int().min(2).max(10) }).strict(),
+    input: SetAbTestShareArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} every=${input.args.every}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey, every } = input.args;
     const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
-    if (!known) return toolError("mapping-not-found");
+    if (!known) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
     let saved: number;
     try {
       saved = await ctx.objectClient(ModelAbTestObject, teamKey).setEvery(every);
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) {
-        return { content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: err.message } }, null, 2) }] };
+        return {
+          structuredContent: refusalDetail(400, { error: err.message }),
+          content: [{ type: "text", text: JSON.stringify({ status: 400, body: { error: err.message } }, null, 2) }],
+        };
       }
       throw err;
     }
-    return { content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }] };
+    return {
+      structuredContent: { teamKey, every: saved } satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }],
+    };
   },
 );
 
@@ -2159,10 +2254,13 @@ export const addModelAccountTool = tool(
   },
 );
 
+export const GetProjectStageSettingsArgsSchema = z.object({ teamKey: z.string() }).strict();
+
 export const getProjectStageSettingsTool = tool(
   {
     description: "Read stored project stage settings and safe model account profiles, without resolving defaults.",
-    input: z.object({ teamKey: z.string() }).strict(),
+    input: GetProjectStageSettingsArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "read",
   },
@@ -2178,10 +2276,19 @@ export const getProjectStageSettingsTool = tool(
         ...(stored?.config.stages === undefined ? {} : { stages: stored.config.stages }),
         accounts: listAccountProfiles().map(({ profileId, agent, provider, authMode, status }) =>
           ({ profileId, agent, provider, authMode, status })),
-      };
+      } satisfies GetProjectStageSettingsAnswer;
     })();
-    if (!result) return toolError("mapping-not-found");
-    return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    if (!result) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
+    return {
+      structuredContent: result,
+      content: [{ type: "text", text: JSON.stringify(result) }],
+    };
   },
 );
 
@@ -2191,8 +2298,10 @@ export const setProjectStageTool = tool(
   {
     description: SET_PROJECT_STAGE_DESCRIPTION,
     input: SetProjectStageArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} stage=${input.args.stage}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { teamKey, stage, ...patch } = input.args;
@@ -2200,8 +2309,17 @@ export const setProjectStageTool = tool(
       putProjectAgentConfigAction(teamKey, modelAdminDeps(), auditActor(input.caller, "system"), {
         stages: { [stage]: patch },
       }), { maxRetryAttempts: 1 });
-    if (result.status >= 400) return toolError(JSON.stringify(result));
-    return { content: [{ type: "text", text: JSON.stringify(result.body) }] };
+    if (result.status >= 400) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(result.status, result.body),
+        content: [{ type: "text", text: JSON.stringify(result) }],
+      };
+    }
+    return {
+      structuredContent: result.body,
+      content: [{ type: "text", text: JSON.stringify(result.body) }],
+    };
   },
 );
 
@@ -2217,7 +2335,7 @@ export const setProjectAgentModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("set-project-agent-mode", () =>
@@ -2274,7 +2392,7 @@ export const setProjectExecutionModeTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${input.args.teamKey} mode=${input.args.mode}`,
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} mode=${input.args.mode}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("set-project-execution-mode", () =>
@@ -2706,6 +2824,46 @@ export const getKgGraphCountsTool = tool(
   },
 );
 
+export const CREATE_ADMIN_SIGN_IN_LINK_DESCRIPTION =
+  "Mint a one-time link that opens an ordinary 24-hour admin browser session for the caller's own identity (AII-2536). Refused unless ADMIN_SIGN_IN_LINK_ENABLED was exactly `true` at boot, and only a human `admin` caller with a verified email, provider and subject may use it. Returns `{ link, expiresAt }`; the code is shown once, only its hash is stored, and it expires after 60 seconds.";
+
+export const CreateAdminSignInLinkArgsSchema = z.object({}).strict();
+
+export const createAdminSignInLinkTool = tool(
+  {
+    description: CREATE_ADMIN_SIGN_IN_LINK_DESCRIPTION,
+    input: CreateAdminSignInLinkArgsSchema,
+    role: "admin",
+    operation: "write",
+    // Names the caller's provider and subject on the wrapper's one write line; the actor already
+    // carries the email. Reads only `caller`, never the response, so no link or code is logged.
+    auditDetail: (input) =>
+      `provider=${auditIdentity(input.caller.provider ?? "")} sub=${auditIdentity(input.caller.sub ?? "")}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    // Read the boot snapshot, never process.env: no tool, settings row or UI control can turn this on.
+    if (!SIGN_IN_LINK_CONFIG.enabled) return toolError("sign-in-link-disabled");
+    // Role alone is not the human boundary: a system caller carries admin, and a service or
+    // control-plane caller carries no identity. Identity fields arrive only in `caller`.
+    const { kind, email, sub, provider, role } = input.caller;
+    if (kind !== "human" || role !== "admin" || !email || !sub || !provider) {
+      return toolError("sign-in-link-human-admin-required");
+    }
+    // One journaled step: generation, expiry, insertion and the sweep replay from the journal,
+    // so a keyed retry returns the original answer and writes no second row.
+    const created = await ctx.run(
+      "create-sign-in-link",
+      () => createSignInLink({ email, sub, provider, name: null }, Date.now(), SIGN_IN_LINK_CONFIG),
+      { maxRetryAttempts: 1 },
+    );
+    if (!created.ok) return toolError(created.error);
+    // The shared schema's inferred type, checked at compile time: never parsed after the write,
+    // where a failure would report an error for a link that was already stored.
+    const answer: SignInLinkAnswer = created.answer;
+    return { structuredContent: answer, content: [{ type: "text", text: JSON.stringify(answer) }] };
+  },
+);
+
 export const orchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
@@ -2774,5 +2932,6 @@ export const orchestratorTools = restate.service({
     release_dispatch_reservation: releaseDispatchReservationTool,
     unpark_issue: unparkIssueTool,
     list_parked_issues: listParkedIssuesTool,
+    create_admin_sign_in_link: createAdminSignInLinkTool,
   },
 });

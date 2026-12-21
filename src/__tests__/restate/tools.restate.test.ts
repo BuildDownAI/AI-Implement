@@ -15,7 +15,7 @@ import { getProjectStageConfig, listAccountProfiles, getOrchestratorDefaults, sa
 import { createSession } from "../../admin-session.js";
 import { handleAdminRequest } from "../../admin.js";
 import { initReconciliationTable } from "../../reconciliation.js";
-import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createModelPrices, type ModelPrice } from "../../restate/model-prices.js";
 import { setObjectState } from "./harness.js";
 // Binary-backed round-trip coverage for the orchestratorTools service (src/restate/tools.ts,
@@ -71,6 +71,8 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     case "set_project_stage": return { teamKey: "BDS", stage: "implementation" };
     case "set_kg_graph_source": return { source: "sidecar" };
     case "deliver_github_webhook": return { event: "pull_request", deliveryId: "grant-test-delivery", payload: {} };
+    // Strict empty args: the shared permissive fields would be an ingress 400, not a role refusal.
+    case "create_admin_sign_in_link": return {};
     default: return fallback;
   }
 }
@@ -353,14 +355,11 @@ describe("orchestratorTools (Restate)", () => {
       expect(answer.stages).toEqual({ implementation: { agent: "claude", provider: "anthropic", model: "claude-sonnet-4-6", accountProfileId: "stage-primary", invocationTimeoutMs: 60000, abTest: true, fallbackModel: "claude-sonnet-4-6", fallbackAccountProfileId: "stage-read" } });
       for (const account of answer.accounts) expect(Object.keys(account).sort()).toEqual(["agent", "authMode", "profileId", "provider", "status"]);
       for (const secret of ["PRIVATE-STORED-API-KEY", "PRIVATE IDENTITY", "model-account:stage-read"]) expect(response.content[0].text).not.toContain(secret);
-      const file = new URL("../../../docs/contracts/get_project_stage_settings/stored.json", import.meta.url);
-      const exchange = { request, response };
-      if (process.env.UPDATE_CONTRACT_FIXTURES === "1") {
-        mkdirSync(new URL(".", file), { recursive: true });
-        writeFileSync(file, JSON.stringify(exchange, null, 2) + "\n");
-      }
-      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(exchange);
-      expect(await invoke("UNKNOWN-STAGE-READ")).toEqual({ isError: true, content: [{ type: "text", text: "mapping-not-found" }] });
+      expect(await invoke("UNKNOWN-STAGE-READ")).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 404, error: "mapping-not-found" } },
+        content: [{ type: "text", text: "mapping-not-found" }],
+      });
       const denied = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "get_project_stage_settings", {
         caller: { kind: "human", email: "user@example.com", role: "user" }, args: { teamKey },
       });
@@ -634,7 +633,8 @@ describe("orchestratorTools (Restate)", () => {
       backend: "fly-machines", patch: {}, schedule: null, mode: "default", teamKey: "BDS",
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
     // Only the project tools are reachable with the projects grant.
-    for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings"].includes(handler.name))) {
+    for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings",
+      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });

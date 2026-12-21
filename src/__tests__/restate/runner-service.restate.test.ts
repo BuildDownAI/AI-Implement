@@ -27,14 +27,16 @@ import { getDb } from "../../dedup.js";
 import { listJobAccounting } from "../../job-accounting.js";
 import { getJobByDispatchId, initLogTable } from "../../log.js";
 import { recordInvocation } from "../../pipeline/job-accounting.js";
-import type { InvocationRecordV1 } from "../../pipeline/types.js";
+import type { InvocationRecordV1, Step } from "../../pipeline/types.js";
 import { createImplementationRunWorkflow, type ImplementationRunDependencies } from "../../restate/implementation-run-workflow.js";
+import { createReviewFixAttempt } from "../../restate/review-fix-attempt.js";
 import { removeDeployment } from "../../restate/endpoint.js";
 import { initSettingsTable } from "../../runner-mode.js";
 import {
   RunnerFlight,
   sanitizeRunnerFailure,
   FLY_PRIVATE_IP_ENV,
+  PLAN_CHECK_UNAVAILABLE_MESSAGE,
   RUNNER_IDENTITY_KEY_ENV,
   RUNNER_ID_ENV,
   RUNNER_SERVICE_PORT,
@@ -79,17 +81,36 @@ const RUNNER_HOST = "127.0.0.1";
 /** The server under test runs with two-second invoker timeouts (startVariants below). */
 const SERVER_INACTIVITY_TIMEOUT_MS = 2_000;
 
-/** The eight shared scenarios run for both run kinds; `RUNNER_PHASE` chooses which pipeline the service starts. */
-const KINDS = ["implementation", "planning"] as const;
+/** The shared scenarios run for every run kind; `RUNNER_PHASE` and the run config choose the pipeline and its event target. */
+const KINDS = ["implementation", "planning", "review-fix", "kg-refresh"] as const;
 type RunKind = (typeof KINDS)[number];
 const CASES = VARIANTS.flatMap(([label]) => KINDS.map(kind => ({ label, kind })));
+/** A refresh makes no model call and no tool call, so those shared scenarios skip it. */
+const CASES_WITH_CALLS = CASES.filter(({ kind }) => kind !== "kg-refresh");
+
+/** The phase a shared scenario's fake result body carries for this kind. */
+function resultPhase(kind: RunKind): "implementation" | "planning" | "gap-analysis" | "kg-refresh" {
+  return kind === "review-fix" ? "gap-analysis" : kind;
+}
 
 /** The service for one run kind: the fake pipeline goes to the seam that kind starts. */
-function kindService(kind: RunKind, deps: Omit<RunnerServiceDeps, "runAutonomous" | "runPlanning"> & { pipeline: RunnerPipeline }): ServiceDefinition<string, unknown> {
+function kindService(kind: RunKind, deps: Omit<RunnerServiceDeps, "runAutonomous" | "runPlanning" | "runKgRefresh"> & { pipeline: RunnerPipeline }): ServiceDefinition<string, unknown> {
   const { pipeline, env, ...rest } = deps;
-  return kind === "planning"
-    ? createRunnerService({ ...rest, env: { ...env, RUNNER_PHASE: "planning" }, runPlanning: pipeline })
-    : createRunnerService({ ...rest, ...(env ? { env } : {}), runAutonomous: pipeline });
+  if (kind === "planning") {
+    return createRunnerService({ ...rest, env: { ...env, RUNNER_PHASE: "planning" }, runPlanning: pipeline });
+  }
+  if (kind === "kg-refresh") {
+    return createRunnerService({ ...rest, env: { ...env, RUNNER_PHASE: "kg-refresh" }, runKgRefresh: pipeline });
+  }
+  if (kind === "review-fix") {
+    // The run config, read when the call starts, is the only thing that makes a run a review fix.
+    return createRunnerService({
+      ...rest,
+      env: { ...env, AI_IMPLEMENT_RUN_CONFIG: encodeRunConfig(makeReviewFixRunConfig({ attemptId: "attempt-1" })) },
+      runAutonomous: pipeline,
+    });
+  }
+  return createRunnerService({ ...rest, ...(env ? { env } : {}), runAutonomous: pipeline });
 }
 
 /** A second endpoint the Restate server under test can reach. */
@@ -386,6 +407,54 @@ const placeholder = restate.service({
   handlers: { ping: async () => "pong" },
 });
 
+/** Stand-ins for the two workflows' `recordInvocation`, keyed like the real ones. */
+function recorders() {
+  const calls: Array<{ service: string; key: string; record: InvocationRecordV1 }> = [];
+  const steps: Array<{ service: string; key: string }> = [];
+  const make = (name: string) => restate.object({
+    name,
+    handlers: {
+      recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); },
+      step: async (ctx: restate.ObjectContext, _step: unknown) => { steps.push({ service: name, key: ctx.key }); },
+    },
+  });
+  return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun"), make("ReviewFixAttempt")] };
+}
+
+/** The `KgRefresh.step` stand-in the refresh row calls; the production workflow's step handler is `progress` (AII-2532). */
+function kgRefreshRecorder() {
+  const steps: Array<{ key: string; step: Step }> = [];
+  const service = restate.object({
+    name: "KgRefresh",
+    handlers: {
+      // Shared, like the production workflow's `progress` handler, so a second step call is not
+      // queued behind a held one.
+      step: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext, step: Step) => {
+        steps.push({ key: ctx.key, step });
+      }),
+    },
+  });
+  return { steps, service };
+}
+
+function stepBody(id: string, status: "running" | "passed" = "passed"): Step {
+  return {
+    id, type: "custom", status, started_at: "2026-11-01T00:00:00Z",
+    ended_at: status === "passed" ? "2026-11-01T00:01:00Z" : null,
+    parent_step_id: null, logs_url: null, inputs: {}, outputs: {},
+  };
+}
+
+/** The `sys_invocation` row of one service's handler, waiting until the engine created it. */
+async function waitForHandlerInvocation(env: RestateEnvironment, service: string, handler: string): Promise<Record<string, unknown>> {
+  const rows = await eventually(
+    () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = '${service}' AND target_handler_name = '${handler}'`),
+    (found) => found.length === 1,
+    { label: `one ${service}.${handler} invocation` },
+  );
+  return rows[0];
+}
+
 let envs: Map<string, RestateEnvironment>;
 const endpoints: RunnerEndpoint[] = [];
 // Independent of endpoint lifetime: dead-runner tests close their listener early.
@@ -483,6 +552,37 @@ function implementationWorkflow(seams: Partial<ImplementationRunDependencies> = 
   });
 }
 
+/** The real ReviewFixAttempt workflow, with every run-side dependency parked or inert. */
+function reviewFixAttemptWorkflow(): ReturnType<typeof createReviewFixAttempt> {
+  const parked = (): Promise<never> => new Promise(() => {});
+  return createReviewFixAttempt({
+    store: {
+      admit: parked,
+      getPreparedAttempt: async () => null,
+      recordLaunchIntent: parked,
+      hasCurrentAuthority: async () => false,
+      bindExecution: parked,
+      revokeAuthority: async () => undefined,
+      recordResult: async () => ({ status: "stale", attemptId: "unused", reason: "not under test" }),
+      releaseOwner: async () => ({ status: "released" }),
+    },
+    worker: {
+      prepare: parked,
+      launch: parked,
+      reconcile: async () => ({ status: "unknown" }),
+      cancel: async () => ({ status: "cancelled" }),
+      inspectTerminal: async () => ({ reached: false }),
+    },
+    finalizer: {
+      recordOutcome: async (_outcome: unknown, now: number) => ({ status: "recorded", completedAt: now }),
+      applyApproval: async (input: { attemptId: string }) => ({ status: "applied", effectId: input.attemptId }),
+    },
+    loadApprovalEvidence: async () => ({
+      currentPrHeadSha: "", findingDispositions: [], policyAllows: false, dispositionsComplete: false,
+    }),
+  } as never);
+}
+
 describe("runner deployment registration", () => {
   it("closes discovery sessions when registration rejects a stale deployment", async () => {
     let client: http2.ClientHttp2Session | undefined;
@@ -551,7 +651,7 @@ describe("runner call diagnostics", () => {
 });
 
 describe("Runner_<runId> Restate service (AII-2034)", () => {
-  it.each(CASES)("a tool call reaches orchestratorTools with the service caller and returns its answer ($kind, $label)", async ({ label, kind }) => {
+  it.each(CASES_WITH_CALLS)("a tool call reaches orchestratorTools with the service caller and returns its answer ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const tools = createFakeOrchestratorTools();
@@ -567,11 +667,12 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       },
     }), tools.service]);
     endpoints.push(endpoint);
-    expect(await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toBeNull();
+    expect(await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId }))
+      .toEqual(kind === "review-fix" ? { exitCode: 0 } : null);
     expect(result).toEqual(answer);
     expect(tools.callCount()).toBe(1);
     expect(tools.calls[0]).toEqual({
-      caller: { kind: "service", email: null, role: "user", grants: [] },
+      caller: { kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] },
       args,
     });
   });
@@ -603,7 +704,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     held.release();
   }, 60_000);
 
-  it.each(CASES)("cancelling while the callee is held ends the run as cancelled ($kind, $label)", async ({ label, kind }) => {
+  it.each(CASES_WITH_CALLS)("cancelling while the callee is held ends the run as cancelled ($kind, $label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const service = runnerServiceName(runId);
@@ -697,7 +798,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     expect(await flight.next(1)).toEqual({ kind: "result", result: { ...result,
       failureReason: safeText, comments: [{ body: safeText }], failure: { ...result.failure,
         message: safeText, evidence: { stderrTail: safeText, truncated: false } } } });
-    expect(await flight.next(2)).toEqual({ kind: "settled" });
+    expect(await flight.next(2)).toEqual({ kind: "settled", exitCode: 1 });
     expect({ step, result }).toEqual(original);
     const failure = sanitizeRunnerFailure(new Error(text), env);
     expect(failure).not.toContain(secret);
@@ -714,7 +815,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
     endpoints.push(endpoint);
     const result = await callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "workflow-key" });
-    expect(result).toBeNull();
+    // A review fix answers with its exit code alone when the pipeline gives no body.
+    expect(result).toEqual(kind === "review-fix" ? { exitCode: 3 } : null);
     expect(state.starts).toBe(1);
     const invocation = await waitForInvocation(env, runnerServiceName(runId));
     expect(await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).toContain("ev-0");
@@ -724,7 +826,7 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const finish = gate("result pipeline settlement");
-    const body = { phase: kind, outcome: "failure" as const, comments: [{ body: "summary" }], failureReason: "failed" };
+    const body = { phase: resultPhase(kind), outcome: "failure" as const, comments: [{ body: "summary" }], failureReason: "failed" };
     let starts = 0;
     const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: async options => {
       starts++;
@@ -741,7 +843,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     finish.release();
     const attached = await fetch(`${env.baseUrl()}/restate/invocation/${invocation.id}/attach`);
     expect(attached.ok).toBe(true);
-    expect(await attached.json()).toEqual(body);
+    // A review fix's answer adds the exit code the pipeline returned; every other run keeps the body alone.
+    expect(await attached.json()).toEqual(kind === "review-fix" ? { ...body, exitCode: 1 } : body);
     expect(starts).toBe(1);
     const names = await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id));
     expect(names.filter(name => /^ev-/.test(name))).toEqual(["ev-0", "ev-1", "ev-2"]);
@@ -856,12 +959,16 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
         runner: new PipelineRunner().register("feedback-loop", { run: async () => makeFeedbackLoopOutputs({ approved: false }) }),
       }) }));
       endpoints.push(endpoint);
-      expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toBeNull();
+      const answer = await callService<Record<string, unknown>>(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+      // A served review fix with no published commit still answers with its body and exit code,
+      // without the marker, and posts no result callback.
+      expect(answer).toMatchObject({ phase: "gap-analysis", outcome: "failure", exitCode: 0 });
+      expect(answer).not.toHaveProperty("reviewFix");
       expect(ghSpawn).toHaveBeenCalled();
       expect(ghSpawn.mock.calls.some(([args]) => args[0] === "api" && args[1] === "graphql")).toBe(true);
       expect(recording.calls.some(call => call.path === "/runner/result")).toBe(false);
       const invocation = await waitForInvocation(env, runnerServiceName(runId));
-      expect((await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).filter(name => /^ev-/.test(name))).toEqual(["ev-0"]);
+      expect((await journalEntryNames(env.adminAPIBaseUrl(), String(invocation.id))).filter(name => /^ev-/.test(name))).toEqual(["ev-0", "ev-1"]);
     } finally {
       vi.unstubAllEnvs();
       await rm(workspaceDir, { recursive: true, force: true });
@@ -882,6 +989,20 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
     const privatePem = other.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     expect(await directStatus(endpoint.port, signedHeaders(env, privatePem, "/discover"))).toBe(401);
     expect((await directInvoke(endpoint.port, service, signedHeaders(env, privatePem, `/invoke/${service}/run`))).status).toBe(401);
+    await settle(100);
+    expect(state.starts).toBe(0);
+  });
+
+  it.each(CASES)("a whitespace-only workflow key is rejected before the pipeline starts ($kind, $label)", async ({ label, kind }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const state = fakeState();
+    const endpoint = await registerRunner(env, kindService(kind, { runId, pipeline: fakePipeline(state) }));
+    endpoints.push(endpoint);
+    // The schema accepts " " (it only checks the length), so the handler's own check must
+    // run before `flightFor` creates and starts the flight (AII-2492 review).
+    await expect(callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "   " }))
+      .rejects.toThrow(/workflowKey is required/);
     await settle(100);
     expect(state.starts).toBe(0);
   });
@@ -995,8 +1116,8 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
       callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(firstId), "run", { workflowKey: "one" }),
       callService<RunAutonomousResult>(env.baseUrl(), runnerServiceName(secondId), "run", { workflowKey: "two" }),
     ]);
-    expect(firstResult).toBeNull();
-    expect(secondResult).toBeNull();
+    expect(firstResult).toEqual(kind === "review-fix" ? { exitCode: 11 } : null);
+    expect(secondResult).toEqual(kind === "review-fix" ? { exitCode: 22 } : null);
     expect(first.starts).toBe(1);
     expect(second.starts).toBe(1);
     expect(await invocationRows(env, runnerServiceName(firstId))).toHaveLength(1);
@@ -1177,21 +1298,165 @@ describe("Runner_<runId> Restate service (AII-2034)", () => {
   }, 60_000);
 });
 
-describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
-  /** Stand-ins for the two workflows' `recordInvocation`, keyed like the real ones. */
-  function recorders() {
-    const calls: Array<{ service: string; key: string; record: InvocationRecordV1 }> = [];
-    const steps: Array<{ service: string; key: string }> = [];
-    const make = (name: string) => restate.object({
-      name,
+describe("Runner_<runId> kg-refresh steps are ordered calls (AII-2531)", () => {
+  it("delivers each step to KgRefresh.step in order and returns the last result body", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const recorder = kgRefreshRecorder();
+    const body = { phase: "kg-refresh" as const, outcome: "success" as const, comments: [{ body: "done" }] };
+    const steps = [stepBody("clone"), stepBody("kg-ingest")];
+    const endpoint = await registerRunner(env, [kindService("kg-refresh", {
+      runId,
+      pipeline: async options => {
+        for (const step of steps) await options.reporter!.report(step);
+        await options.resultSink!(body);
+        return { exitCode: 0 };
+      },
+    }), recorder.service]);
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toEqual(body);
+    expect(recorder.steps.map(({ key, step }) => ({ key, id: step.id }))).toEqual([
+      { key: runId, id: "clone" },
+      { key: runId, id: "kg-ingest" },
+    ]);
+    // A refresh sends no invocation and nothing to another workflow.
+    const others = await queryInvocations(
+      env.adminAPIBaseUrl(),
+      `(target_service_name = 'ImplementationRun' OR target_service_name = 'PlanningRun' OR target_service_name = 'ReviewFixAttempt') AND target_service_key = '${runId}'`,
+    );
+    expect(others).toEqual([]);
+  }, 60_000);
+
+  it("a failed step call warns once and does not end the refresh", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const reached: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const service = restate.object({
+      name: "KgRefresh",
       handlers: {
-        recordInvocation: async (ctx: restate.ObjectContext, record: InvocationRecordV1) => { calls.push({ service: name, key: ctx.key, record }); },
-        step: async (ctx: restate.ObjectContext, _step: unknown) => { steps.push({ service: name, key: ctx.key }); },
+        step: restate.handlers.object.shared(async (_ctx: restate.ObjectSharedContext, step: Step) => {
+          reached.push(step.id);
+          if (step.id === "clone") throw new restate.TerminalError("step refused");
+        }),
       },
     });
-    return { calls, steps, services: [make("PlanningRun"), make("ImplementationRun")] };
-  }
+    const body = { phase: "kg-refresh" as const, outcome: "success" as const, comments: [] };
+    const endpoint = await registerRunner(env, [kindService("kg-refresh", {
+      runId,
+      pipeline: async options => {
+        await options.reporter!.report(stepBody("clone"));
+        await options.reporter!.report(stepBody("kg-ingest"));
+        await options.resultSink!(body);
+        return { exitCode: 0 };
+      },
+    }), service]);
+    endpoints.push(endpoint);
+    try {
+      expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId })).toEqual(body);
+      expect(reached).toEqual(["clone", "kg-ingest"]);
+      expect(warn.mock.calls.filter(([line]) => String(line).includes("[runner-service]"))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 60_000);
 
+  it("a step call held past the tool timeout warns once and the refresh continues", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const held = gate("held step");
+    const reachedIds: string[] = [];
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((resolve) => { reachedResolve = resolve; });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const service = restate.object({
+      name: "KgRefresh",
+      handlers: {
+        step: restate.handlers.object.shared(async (_ctx: restate.ObjectSharedContext, step: Step) => {
+          reachedIds.push(step.id);
+          if (step.id === "clone") {
+            reachedResolve();
+            await held.wait();
+          }
+        }),
+      },
+    });
+    const body = { phase: "kg-refresh" as const, outcome: "success" as const, comments: [] };
+    const endpoint = await registerRunner(env, [kindService("kg-refresh", {
+      runId,
+      toolTimeoutMs: 1_000,
+      toolLocalGraceMs: 10_000,
+      pipeline: async options => {
+        await options.reporter!.report(stepBody("clone"));
+        await options.reporter!.report(stepBody("kg-ingest"));
+        await options.resultSink!(body);
+        return { exitCode: 0 };
+      },
+    }), service]);
+    endpoints.push(endpoint);
+    try {
+      const pending = callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+      await reached;
+      expect(await pending).toEqual(body);
+      expect(reachedIds).toEqual(["clone", "kg-ingest"]);
+      expect(warn.mock.calls.filter(([line]) => String(line).includes("[runner-service]"))).toHaveLength(1);
+    } finally {
+      held.release();
+      warn.mockRestore();
+    }
+  }, 60_000);
+
+  it("cancelling while a step call is held still ends the run as cancelled", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const serviceName = runnerServiceName(runId);
+    const held = gate("held step");
+    let reachedResolve!: () => void;
+    const reached = new Promise<void>((resolve) => { reachedResolve = resolve; });
+    const service = restate.object({
+      name: "KgRefresh",
+      handlers: {
+        step: restate.handlers.object.shared(async (_ctx: restate.ObjectSharedContext, step: Step) => {
+          if (step.id === "clone") {
+            reachedResolve();
+            await held.wait();
+          }
+        }),
+      },
+    });
+    const endpoint = await registerRunner(env, [kindService("kg-refresh", {
+      runId,
+      toolTimeoutMs: 60_000,
+      toolLocalGraceMs: 10_000,
+      pipeline: async options => {
+        await options.reporter!.report(stepBody("clone"));
+        return { exitCode: 0 };
+      },
+    }), service]);
+    endpoints.push(endpoint);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const pending = callService(env.baseUrl(), serviceName, "run", { workflowKey: runId }).catch(() => undefined);
+      const invocation = await waitForInvocation(env, serviceName);
+      await reached;
+      await cancelInvocation(env.adminAPIBaseUrl(), String(invocation.id));
+      await pending;
+      const terminal = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocation.id}'`),
+        rows => rows.length === 1 && rows[0].completion_result === "failure" && String(rows[0].completion_failure).includes("[409]"),
+        { label: "the runner invocation to end with the cancel code" },
+      );
+      expect(terminal[0].completion_failure).toBe("[409] Cancelled");
+      // The cancel arm rejects the race; it never reaches the warning path.
+      expect(warn.mock.calls.filter(([line]) => String(line).includes("[runner-service]"))).toHaveLength(0);
+    } finally {
+      held.release();
+      warn.mockRestore();
+    }
+  }, 60_000);
+});
+
+describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
   it.each(CASES.filter(({ kind }) => kind === "planning"))("a planning run goes to runPlanning and its last result returns ($label)", async ({ label }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
@@ -1208,18 +1473,34 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     expect(autonomous).not.toHaveBeenCalled();
   });
 
-  it.each(["implementation", undefined, "gap-analysis", "other"].map(phase => ({ phase })))("RUNNER_PHASE=$phase starts runAutonomous and not runPlanning", async ({ phase }) => {
-    const env = envs.get(VARIANTS[0][0])!;
-    const runId = randomUUID();
-    const planning = vi.fn(async () => ({ exitCode: 0 }));
-    const autonomous = vi.fn(async () => ({ exitCode: 0 }));
-    endpoints.push(await registerRunner(env, createRunnerService({ runId, env: phase ? { RUNNER_PHASE: phase } : {}, runPlanning: planning, runAutonomous: autonomous })));
-    await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
-    expect(autonomous).toHaveBeenCalledTimes(1);
-    expect(planning).not.toHaveBeenCalled();
-  });
+  it.each(["implementation", undefined, "gap-analysis", "other", "toString", "constructor", "__proto__", "hasOwnProperty"].map(phase => ({ phase })))(
+    "RUNNER_PHASE=$phase starts runAutonomous, not runPlanning, and routes its events to ImplementationRun", async ({ phase }) => {
+      const env = envs.get(VARIANTS[0][0])!;
+      const runId = randomUUID();
+      const sent = recorders();
+      const record = invocationRecord(runId, "snapshot", 1);
+      const planning = vi.fn(async () => ({ exitCode: 0 }));
+      const autonomous = vi.fn(async (options: Parameters<RunnerPipeline>[0]) => {
+        await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
+          ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
+        recordInvocation(record);
+        return { exitCode: 0 };
+      });
+      endpoints.push(await registerRunner(env, [
+        createRunnerService({ runId, env: phase ? { RUNNER_PHASE: phase } : {}, runPlanning: planning, runAutonomous: autonomous }),
+        ...sent.services,
+      ]));
+      await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" });
+      expect(autonomous).toHaveBeenCalledTimes(1);
+      expect(planning).not.toHaveBeenCalled();
+      await eventually(() => sent.calls.length, length => length === 1, { label: "the implementation recordInvocation send" });
+      await settle(200);
+      // An inherited property name is not a row: its events go to the implementation workflow.
+      expect(sent.calls).toEqual([{ service: "ImplementationRun", key: "wf-key", record }]);
+      expect(sent.steps).toEqual([{ service: "ImplementationRun", key: "wf-key" }]);
+    });
 
-  it.each(CASES)("an invocation event goes to $kind's workflow only ($label)", async ({ label, kind }) => {
+  it.each(CASES_WITH_CALLS)("an invocation event goes to $kind's workflow only ($label)", async ({ label, kind }) => {
     const env = envs.get(label)!;
     const runId = randomUUID();
     const sent = recorders();
@@ -1227,7 +1508,7 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     endpoints.push(await registerRunner(env, [
       kindService(kind, { runId, pipeline: async options => {
         // Only an implementation pipeline reports steps; runPlanning never does.
-        if (kind === "implementation") {
+        if (kind !== "planning") {
           await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
             ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
         }
@@ -1239,9 +1520,298 @@ describe("Runner_<runId> chooses the run from RUNNER_PHASE (AII-2476)", () => {
     await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" });
     await eventually(() => sent.calls.length, length => length === 1, { label: "the recordInvocation send" });
     await settle(200);
-    expect(sent.calls).toEqual([{ service: kind === "planning" ? "PlanningRun" : "ImplementationRun", key: "wf-key", record }]);
-    expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: "ImplementationRun", key: "wf-key" }]);
+    const target = kind === "planning" ? "PlanningRun" : kind === "review-fix" ? "ReviewFixAttempt" : "ImplementationRun";
+    expect(sent.calls).toEqual([{ service: target, key: "wf-key", record }]);
+    // Planning has no `step` handler, so its row receives invocation events only; a review fix's
+    // steps go to ReviewFixAttempt and never to ImplementationRun.
+    expect(sent.steps).toEqual(kind === "planning" ? [] : [{ service: target, key: "wf-key" }]);
   });
+
+  it("a served review fix persists its steps and model calls through the real ReviewFixAttempt workflow", async () => {
+    const env = envs.get("strict")!;
+    // The attempt id is both the workflow key and the dispatch id its launch recorded.
+    const attemptId = randomUUID();
+    getDb().prepare(`INSERT INTO dispatch_log (issue_id, issue_identifier, dispatched_at, status, dispatch_id, phase)
+      VALUES (?, ?, ?, 'dispatched', ?, 'gap-analysis')`)
+      .run(`issue-${attemptId}`, `ENG-${attemptId.slice(0, 8)}`, Date.now(), attemptId);
+    const snapshotId = seedImplementationSnapshot(attemptId);
+    const record = invocationRecord(attemptId, snapshotId, 1);
+    const endpoint = await registerRunner(env, [
+      kindService("review-fix", {
+        runId: attemptId,
+        pipeline: async (options) => {
+          await options.reporter!.report({ id: "custom", type: "custom", status: "passed", started_at: "2026-11-01T00:00:00Z",
+            ended_at: "2026-11-01T00:01:00Z", parent_step_id: null, logs_url: null, inputs: {}, outputs: {} });
+          recordInvocation(record);
+          return { exitCode: 0 };
+        },
+      }),
+      reviewFixAttemptWorkflow(),
+    ]);
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), runnerServiceName(attemptId), "run", { workflowKey: attemptId }))
+      .toEqual({ exitCode: 0 });
+    const job = getJobByDispatchId(attemptId);
+    expect(job).not.toBeNull();
+    const steps = await eventually(() => getStepsByJobId(job!.id), found => found.length === 1, { label: "the served review-fix step row" });
+    expect(steps[0]).toEqual(expect.objectContaining({ stepId: "custom", status: "passed" }));
+    const rows = await eventually(() => storedInvocations(attemptId), found => found.length === 1, { label: "the served review-fix invocation row" });
+    expect(rows[0].invocation_id).toBe(`${attemptId}-call-1`);
+    expect(JSON.parse(rows[0].usage_json)).toEqual(expect.objectContaining({ tokensIn: 11, tokensOut: 2 }));
+  }, 60_000);
+
+  it("reads the review-fix run config when the call starts, not when the service is built", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const sent = recorders();
+    const record = invocationRecord(runId, "snapshot", 1);
+    // Built with no envelope, so construction sees the implementation row.
+    const routeEnv: NodeJS.ProcessEnv = {};
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      env: routeEnv,
+      runAutonomous: async () => { recordInvocation(record); return { exitCode: 0 }; },
+    }), ...sent.services]);
+    endpoints.push(endpoint);
+    // The config arrives with the call: the same service now routes to ReviewFixAttempt.
+    routeEnv.AI_IMPLEMENT_RUN_CONFIG = encodeRunConfig(makeReviewFixRunConfig({ attemptId: "attempt-call-scoped" }));
+    expect(await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" }))
+      .toEqual({ exitCode: 0 });
+    await eventually(() => sent.calls.length, length => length === 1, { label: "the call-scoped recordInvocation send" });
+    expect(sent.calls).toEqual([{ service: "ReviewFixAttempt", key: "wf-key", record }]);
+  });
+
+  it("fails the call before the pipeline starts when the run config is malformed", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const state = fakeState();
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { AI_IMPLEMENT_RUN_CONFIG: "not-a-valid-envelope" },
+      runAutonomous: fakePipeline(state),
+    }));
+    endpoints.push(endpoint);
+    await expect(callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" }))
+      .rejects.toThrow(/run_config is not valid base64 JSON/);
+    await settle(100);
+    expect(state.starts).toBe(0);
+  });
+
+  it("redacts and bounds a malformed run config's decoder message before it reaches the journal", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const state = fakeState();
+    // The decoder echoes the unsupported version. Make it carry both a configured secret
+    // value and a token-shaped string, and make it longer than the journal bound.
+    const secret = "configured-secret-value";
+    const token = "ghp_abcdefghijklmnopqrst";
+    const version = `${token}-${secret}-${"x".repeat(3_000)}`;
+    const envelope = Buffer.from(JSON.stringify({ v: version }), "utf-8").toString("base64");
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { AI_IMPLEMENT_RUN_CONFIG: envelope, AI_IMPLEMENT_SECRET: secret },
+      runAutonomous: fakePipeline(state),
+    }));
+    endpoints.push(endpoint);
+    const error = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "wf-key" })
+      .then(() => null, (err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("unsupported run_config version");
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain(token);
+    expect(message).toContain("[redacted]");
+    // The 2000-character journal bound plus the ellipsis and the harness's status prefix.
+    expect(message).toContain("…");
+    expect(message.length).toBeLessThan(2_200);
+    await settle(100);
+    expect(state.starts).toBe(0);
+  });
+});
+
+describe("Runner_<runId>.check: the planning run's second call (AII-2492)", () => {
+  const firstBody = { phase: "planning" as const, outcome: "success" as const, comments: [{ body: "first plan" }] };
+  const improvedBody = { phase: "planning" as const, outcome: "success" as const, comments: [{ body: "improved plan" }] };
+
+  it("a planning pipeline that returns a check marks the run answer and runs the function one time", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    let checkStarts = 0;
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async checkOptions => {
+            checkStarts++;
+            await checkOptions.resultSink!(improvedBody);
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }));
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), service, "run", { workflowKey: runId }))
+      .toEqual({ ...firstBody, planCheck: true });
+    expect(await callService(env.baseUrl(), service, "check", { workflowKey: runId })).toEqual(improvedBody);
+    expect(checkStarts).toBe(1);
+    // The function is taken once: a fresh invocation has nothing left to run.
+    await expect(callService(env.baseUrl(), service, "check", { workflowKey: runId }))
+      .rejects.toThrow(PLAN_CHECK_UNAVAILABLE_MESSAGE);
+    expect(checkStarts).toBe(1);
+  }, 60_000);
+
+  it("the kept check survives a Restate server restart and still runs its pipeline once", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    const hold = gate("check pipeline");
+    let checkStarts = 0;
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async checkOptions => {
+            checkStarts++;
+            await hold.wait();
+            await checkOptions.resultSink!(improvedBody);
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }));
+    endpoints.push(endpoint);
+    expect(await callService(env.baseUrl(), service, "run", { workflowKey: runId }))
+      .toEqual({ ...firstBody, planCheck: true });
+    const pending = callService(env.baseUrl(), service, "check", { workflowKey: runId }).catch(() => undefined);
+    await eventually(() => checkStarts, starts => starts === 1, { label: "the check pipeline to start" });
+    const invocation = await waitForHandlerInvocation(env, service, "check");
+    await env.startedRestateServer.restart();
+    hold.release();
+    await pending;
+    const terminal = await waitForTerminal(env, String(invocation.id));
+    expect(terminal.completion_result).toBe("success");
+    const attached = await fetch(`${env.baseUrl()}/restate/invocation/${invocation.id}/attach`);
+    expect(attached.ok).toBe(true);
+    expect(await attached.json()).toEqual(improvedBody);
+    expect(checkStarts).toBe(1);
+  }, 60_000);
+
+  it.each(CASES)("a $kind pipeline without a check omits planCheck ($label)", async ({ label, kind }) => {
+    const env = envs.get(label)!;
+    const runId = randomUUID();
+    const body = { phase: resultPhase(kind), outcome: "success" as const, comments: [{ body: "plan" }] };
+    const endpoint = await registerRunner(env, kindService(kind, {
+      runId,
+      pipeline: async options => {
+        await options.resultSink!(body);
+        return { exitCode: 0 };
+      },
+    }));
+    endpoints.push(endpoint);
+    const result = await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: runId });
+    // A review fix answers with the body plus its exit code; every other run keeps the body alone.
+    expect(result).toEqual(kind === "review-fix" ? { ...body, exitCode: 0 } : body);
+    expect(result).not.toHaveProperty("planCheck");
+  });
+
+  it("an implementation service has no check handler", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const state = fakeState();
+    state.gate.release();
+    const endpoint = await registerRunner(env, createRunnerService({ runId, runAutonomous: fakePipeline(state) }));
+    endpoints.push(endpoint);
+    const rejection = await callService(env.baseUrl(), runnerServiceName(runId), "check", { workflowKey: runId })
+      .then(() => null, (error: Error) => error);
+    expect(rejection).toBeInstanceOf(Error);
+    expect(rejection!.message).toMatch(/404/);
+  });
+
+  it("a check pipeline's step, tool call and model call take the run's loop", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const sent = recorders();
+    const tools = createFakeOrchestratorTools();
+    const answer = { structuredContent: { results: [] }, content: [{ type: "text", text: JSON.stringify({ lessons: ["check"] }) }], isError: false };
+    tools.setAnswer(answer);
+    const record = invocationRecord(runId, "snapshot", 1);
+    const step = { id: "check", type: "custom" as const, status: "passed" as const,
+      started_at: "2026-11-01T00:00:00Z", ended_at: "2026-11-01T00:01:00Z", parent_step_id: null,
+      logs_url: null, inputs: {}, outputs: {} };
+    let toolAnswer: unknown;
+    const endpoint = await registerRunner(env, [createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async checkOptions => {
+            await checkOptions.reporter!.report(step);
+            toolAnswer = await checkOptions.callTool!("kg_hybrid_search", { query: "check" });
+            recordInvocation(record);
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }), tools.service, ...sent.services]);
+    endpoints.push(endpoint);
+    await callService(env.baseUrl(), runnerServiceName(runId), "run", { workflowKey: "check-workflow" });
+    await callService(env.baseUrl(), runnerServiceName(runId), "check", { workflowKey: "check-workflow" });
+    expect(toolAnswer).toEqual(answer);
+    expect(tools.callCount()).toBe(1);
+    await eventually(() => sent.calls.length, length => length === 1, { label: "the check's invocation record" });
+    expect(sent.calls).toEqual([{ service: "PlanningRun", key: "check-workflow", record }]);
+    // The planning row receives invocation events only; its check's step is not sent.
+    expect(sent.steps).toEqual([]);
+  });
+
+  it("cancelling the check invocation ends it as cancelled", async () => {
+    const env = envs.get("strict")!;
+    const runId = randomUUID();
+    const service = runnerServiceName(runId);
+    const hold = gate("check pipeline");
+    const endpoint = await registerRunner(env, createRunnerService({
+      runId,
+      env: { RUNNER_PHASE: "planning" },
+      runPlanning: async options => {
+        await options.resultSink!(firstBody);
+        return {
+          exitCode: 0,
+          check: async () => {
+            await hold.wait();
+            return { exitCode: 0 };
+          },
+        };
+      },
+    }));
+    endpoints.push(endpoint);
+    try {
+      await callService(env.baseUrl(), service, "run", { workflowKey: runId });
+      const pending = callService(env.baseUrl(), service, "check", { workflowKey: runId })
+        .then(() => null, (error: Error) => error);
+      const invocation = await waitForHandlerInvocation(env, service, "check");
+      await cancelInvocation(env.adminAPIBaseUrl(), String(invocation.id));
+      const rejection = await pending;
+      expect(rejection).toBeInstanceOf(Error);
+      expect(rejection!.message).toMatch(/409.*Cancelled/);
+      const terminal = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `id = '${invocation.id}'`),
+        rows => rows.length === 1 && rows[0].completion_result === "failure" && String(rows[0].completion_failure).includes("[409]"),
+        { label: "the check invocation to end with the cancel code" },
+      );
+      expect(terminal[0].completion_failure).toBe("[409] Cancelled");
+    } finally {
+      hold.release();
+    }
+  }, 60_000);
 });
 
 describe("runner-service listen host (AII-2272)", () => {

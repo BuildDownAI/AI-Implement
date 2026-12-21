@@ -1,4 +1,4 @@
-import { redactSecrets } from "./codex-stream.js";
+import { redactSecrets, stripRouterMetadata } from "./codex-stream.js";
 import type { LLMTerminalStatus, RunTelemetry } from "./types.js";
 
 export interface StreamEvent {
@@ -64,7 +64,7 @@ export function extractErrorMessage(events: StreamEvent[]): string | undefined {
     return undefined;
   }
   if (typeof result.result !== "string" || !result.result.trim()) return undefined;
-  return truncate(redactSecrets(result.result.trim()), ERROR_MESSAGE_MAX);
+  return truncate(redactSecrets(stripRouterMetadata(result.result.trim())), ERROR_MESSAGE_MAX);
 }
 
 export function finalStructuredOutput(events: StreamEvent[]): unknown {

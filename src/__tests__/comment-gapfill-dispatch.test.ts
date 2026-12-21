@@ -581,7 +581,6 @@ describe("ImplementationRun gap-fill ingress", () => {
       ["gha", "fly-machines", "github-actions"],
       ["fly", "github-actions", "fly-machines"],
       ["local", "github-actions", "local-docker"],
-      ["shadow", "fly-machines", "github-actions"],
     ] as const)(`stored lifecycle ${lifecycle}, mode %s, mapping %s submits %s`, async (runnerMode, executionMode, backend) => {
       config.upsertMapping("AII", makeMapping({ owner: "acme", repo: "billing", reviewFixLifecycle: lifecycle,
         executionMode, maxJobMinutes: 123, prDispatchBudget: 7 }));
@@ -811,7 +810,7 @@ it("selects integration-review plus deduplicated effective gating reviewers only
 it("counts parked automatic rows through three refusals across explicit ticks", async () => {
   const lines = vi.spyOn(console, "log").mockImplementation(() => {});
   seedOrigin();
-  const id = seedItem({ commenter: queue.ROLLUP_REVIEW_COMMENTER });
+  const id = seedItem({ commentId: -1, commenter: queue.CONFLICT_COMMENTER });
   breaker.parkIssue("issue-1", "gap-analysis", "pr_budget", null);
   for (let tick = 1; tick <= 4; tick++) {
     await drain.drainCommentGapfillQueue(optsFor());
@@ -826,7 +825,7 @@ it("counts parked automatic rows through three refusals across explicit ticks", 
 
 it("previews budget exhaustion without admission writes and parks the PR", async () => {
   seedOrigin();
-  const id = seedItem({ commenter: queue.ROLLUP_REVIEW_COMMENTER });
+  const id = seedItem({ commentId: -1, commenter: queue.CONFLICT_COMMENTER });
   const mapping = makeMapping({ owner: "acme", repo: "billing", prDispatchBudget: 1 });
   const prior = admission.acquire({ dispatchId: "spent-budget", mappingKey: "AII", scope: { kind: "pr", issueId: "issue-1", installationId: "778899", repository: "acme/billing", prNumber: 42 }, kind: "gap-fill", backend: "github-actions", lifecycleOwner: { kind: "legacy" }, cap: 10 });
   if (!prior.ok) throw new Error("seed refused");
@@ -846,6 +845,59 @@ it("previews budget exhaustion without admission writes and parks the PR", async
   }
   expect(submit).not.toHaveBeenCalled();
   expect(opts.postComment).toHaveBeenCalledTimes(1);
+});
+
+it("submits a roll-up review row on a PR at its dispatch budget with humanRequested true and no limit message", async () => {
+  const mapping = makeMapping({ owner: "acme", repo: "billing", prDispatchBudget: 2 });
+  seedOrigin();
+  seedGapAnalysisDispatch("issue-1", "AII-1554", "Caller switch", "acme", "billing", 42);
+  seedGapAnalysisDispatch("issue-1", "AII-1554", "Caller switch", "acme", "billing", 42);
+  expect(queue.enqueueRollupReview({ owner: "acme", repo: "billing", prNumber: 42, headSha: "a".repeat(40) })).toBe(true);
+  const id = queue.claimPendingCommentGapfills()[0]!.id;
+  const opts = optsFor(mapping);
+
+  await drain.drainCommentGapfillQueue(opts);
+
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit.mock.calls[0]![1].gapFill).toEqual(expect.objectContaining({ queueItemId: id, humanRequested: true }));
+  expect(queue.getCommentGapfillItem(id)?.status).toBe("dispatched");
+  expect(opts.postComment).not.toHaveBeenCalled();
+  expect(opts.postTrackerComment).not.toHaveBeenCalled();
+  expect(breaker.listParked()).toHaveLength(0);
+
+  // A second drain cannot submit the dispatched row again.
+  await drain.drainCommentGapfillQueue(opts);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it("submits a roll-up review row while the issue is parked in gap-analysis, with no refusal or comment", async () => {
+  seedOrigin();
+  breaker.parkIssue("issue-1", "gap-analysis", "pr_budget", null);
+  expect(queue.enqueueRollupReview({ owner: "acme", repo: "billing", prNumber: 42, headSha: "a".repeat(40) })).toBe(true);
+  const id = queue.claimPendingCommentGapfills()[0]!.id;
+  const opts = optsFor();
+
+  await drain.drainCommentGapfillQueue(opts);
+  await drain.drainCommentGapfillQueue(opts);
+
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit.mock.calls[0]![1].gapFill).toEqual(expect.objectContaining({ queueItemId: id, humanRequested: true }));
+  expect(queue.getCommentGapfillItem(id)).toEqual(expect.objectContaining({ status: "dispatched", refusalCount: 0 }));
+  expect(opts.postComment).not.toHaveBeenCalled();
+  expect(opts.postTrackerComment).not.toHaveBeenCalled();
+});
+
+it("keeps a roll-up review row pending while a run of the same issue is in flight", async () => {
+  seedOrigin("running");
+  expect(queue.enqueueRollupReview({ owner: "acme", repo: "billing", prNumber: 42, headSha: "a".repeat(40) })).toBe(true);
+  const id = queue.claimPendingCommentGapfills()[0]!.id;
+  const opts = optsFor();
+
+  await drain.drainCommentGapfillQueue(opts);
+
+  expect(submit).not.toHaveBeenCalled();
+  expect(opts.postComment).not.toHaveBeenCalled();
+  expect(queue.getCommentGapfillItem(id)).toEqual(expect.objectContaining({ status: "pending", refusalCount: 0 }));
 });
 
 it.each(["occupied", "budget_exhausted", "parked", "at_capacity"] as const)("admission preview shares acquire's %s decision without writing", reason => {

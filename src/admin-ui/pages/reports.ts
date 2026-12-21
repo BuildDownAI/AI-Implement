@@ -4,6 +4,7 @@ export const reportsHtml = `
     <div class="page-header-left">
       <h1 class="page-title">Reports</h1>
       <div class="page-subtitle">Fleet outcomes, planning comparison, escape rate, and runaways.</div>
+      <div class="page-subtitle" id="reports-total-cost">&mdash;</div>
     </div>
     <div class="page-header-actions">
       <select id="reports-days" class="input" onchange="loadReports()">
@@ -132,6 +133,16 @@ export const reportsScript = `
   function fmtCost(v) {
     return v == null ? '\u2014' : '$' + v.toFixed(2);
   }
+  // The reported cost plus the estimate of calls that report none. An older report
+  // has no estimate field, so undefined means null.
+  function fmtCostWithEstimate(costUsd, estimatedCostUsd) {
+    const reported = costUsd == null ? null : Number(costUsd);
+    const estimate = estimatedCostUsd == null ? null : Number(estimatedCostUsd);
+    const hasEstimate = estimate != null && estimate > 0;
+    if (!hasEstimate) return reported == null ? '\u2014' : '$' + reported.toFixed(2);
+    if (reported == null || reported === 0) return '$' + estimate.toFixed(2) + ' estimate';
+    return '$' + (reported + estimate).toFixed(2) + ' ($' + estimate.toFixed(2) + ' estimate)';
+  }
   function fmtPasses(v) {
     return v == null ? '\u2014' : v.toFixed(1);
   }
@@ -206,11 +217,37 @@ export const reportsScript = `
   async function loadReports() {
     const daysEl = document.getElementById('reports-days');
     const days = daysEl ? daysEl.value : '30';
+    const totalEl = document.getElementById('reports-total-cost');
+    // A failed read leaves the em dash, so an old total never stays on screen.
+    if (totalEl) totalEl.textContent = '\u2014';
     await loadAttribution(days);
     try {
-      const res = await window.api('/api/report?days=' + encodeURIComponent(days));
+      const res = await window.api('/api/tools/get_fleet_report', {
+        method: 'POST',
+        body: JSON.stringify({ args: { days: Number(days) } }),
+      });
       if (!res.ok) { console.error('loadReports failed:', res.status); return; }
-      const data = await res.json();
+      const body = await res.json();
+      if (body.isError) { console.error('loadReports failed:', body); return; }
+      const data = JSON.parse(body.content[0].text);
+
+      const byModel = data.byModel || [];
+      let reportedTotal = 0;
+      let estimateTotal = 0;
+      let hasCost = false;
+      for (const m of byModel) {
+        if (typeof m.costUsd === 'number') { reportedTotal += m.costUsd; hasCost = true; }
+        if (typeof m.estimatedCostUsd === 'number') { estimateTotal += m.estimatedCostUsd; hasCost = true; }
+      }
+      if (totalEl) {
+        if (!hasCost) {
+          totalEl.textContent = 'Total cost, last ' + Number(days) + ' days: \u2014';
+        } else {
+          let text = 'Total cost, last ' + Number(days) + ' days: $' + (reportedTotal + estimateTotal).toFixed(2);
+          if (estimateTotal > 0) text += ' (includes $' + estimateTotal.toFixed(2) + ' estimate)';
+          totalEl.textContent = text;
+        }
+      }
 
       const fleetBody = document.getElementById('reports-fleet-body');
       const fleetEmpty = document.getElementById('reports-fleet-empty');
@@ -231,7 +268,7 @@ export const reportsScript = `
             + '<td>' + r.failed + '</td>'
             + '<td>' + r.merged + '</td>'
             + '<td>' + fmtPasses(r.avgPasses) + '</td>'
-            + '<td>' + fmtCost(r.costUsd) + '</td>';
+            + '<td>' + fmtCostWithEstimate(r.costUsd, r.estimatedCostUsd) + '</td>';
           fleetBody.appendChild(tr);
         }
       }
@@ -243,7 +280,7 @@ export const reportsScript = `
       for (const m of models) {
         const tr = document.createElement('tr');
         const values = [m.stage, m.agent, m.provider, m.model, m.calls, m.failedCalls,
-          m.timedOutCalls, m.tokensIn, m.tokensOut, fmtCost(m.costUsd), m.jobs,
+          m.timedOutCalls, m.tokensIn, m.tokensOut, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), m.jobs,
           pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses), m.avgDurationMs, m.stoppedJobs];
         tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
         modelBody.appendChild(tr);
@@ -261,9 +298,12 @@ export const reportsScript = `
         const hasStageColumns = stageName === 'planning';
         const stageColumns = hasStageColumns ? [stageLabel + ' jobs', stageLabel + ' avg time'] : [];
         const colspan = 16 + stageColumns.length;
+        const changedModel = ['first', 'second'].some(group =>
+          Array.isArray(project[group].selections) && project[group].selections.length >= 2);
         const heading = document.createElement('tr');
         heading.innerHTML = '<th colspan="' + colspan + '" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
-          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : stageName === 'review' ? '<p>Result columns are the implementation results of the issues of each group; usage and cost come from review calls.</p>' : '') + '</th>';
+          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : stageName === 'review' ? '<p>Result columns are the implementation results of the issues of each group; usage and cost come from review calls.</p>' : '') +
+          (changedModel ? '<p>The model of a group changed in this period. The numbers of that group include all of its models.</p>' : '') + '</th>';
         abBody.appendChild(heading);
         const columns = document.createElement('tr');
         columns.innerHTML = stageColumns.concat(AB_COLUMN_LABELS).map(cell => '<th scope="col">' + window.esc(cell) + '</th>').join('');
@@ -271,9 +311,33 @@ export const reportsScript = `
         for (const group of ['first', 'second']) {
           const m = project[group];
           const stageValues = hasStageColumns ? [m.stageJobs, m.stageAvgDurationMs] : [];
-          const values = stageValues.concat([project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,
+          // An older report has no selections field; fall back to the legacy labels.
+          const selections = Array.isArray(m.selections) ? m.selections : [];
+          // Each cell is replaced only when its own label is null: provider and model
+          // are computed independently, so one can be known while the other is not.
+          let providerValue = m.provider;
+          let modelValue = m.model;
+          if (m.model == null && selections.length > 0) {
+            const models = [];
+            for (const s of selections) {
+              const model = String(s.model);
+              const entry = models.find(candidate => candidate.model === model);
+              if (entry) entry.jobs += s.jobs;
+              else models.push({ model, jobs: s.jobs });
+            }
+            modelValue = models.map(entry => entry.model + ' (' + entry.jobs + ' jobs)').join(', ');
+          }
+          if (m.provider == null && selections.length > 0) {
+            const providers = [];
+            for (const s of selections) {
+              const provider = String(s.provider);
+              if (!providers.includes(provider)) providers.push(provider);
+            }
+            providerValue = providers.join(', ');
+          }
+          const values = stageValues.concat([project.projectKey, group, providerValue, modelValue, m.issues, m.movedIssues,
             m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
-            m.avgDurationMs, m.stoppedJobs, fmtCost(m.costUsd), m.tokensIn, m.tokensOut]);
+            m.avgDurationMs, m.stoppedJobs, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), m.tokensIn, m.tokensOut]);
           const tr = document.createElement('tr');
           tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
           abBody.appendChild(tr);

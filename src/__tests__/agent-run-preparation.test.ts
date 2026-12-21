@@ -825,7 +825,7 @@ describe("ordered account preparation", () => {
   }
   it.each([false, true])("fits frozen fallbacks into sixteen bindings (overflow=%s)", async overflow => {
     const log = vi.spyOn(console, "info").mockImplementation(() => {});
-    const accounts = ["api", ...Array.from({ length: 6 }, (_, i) => `fallback-${i}`)];
+    const accounts = ["api", ...Array.from({ length: 9 }, (_, i) => `fallback-${i}`)];
     for (const profileId of accounts.slice(1)) {
       store.saveAccountProfileRevision({
         profileId, identity: profileId, revision: 1, agent: "claude", provider: "anthropic",
@@ -833,28 +833,35 @@ describe("ordered account preparation", () => {
       });
       secrets.set(`model-account:${profileId}`, API_SENTINEL);
     }
+    // Planning's default accounts are no longer frozen (its only entry is the other A/B
+    // row), so implementation and review carry the bindings up to the sixteen-entry cap.
+    const perStage = overflow
+      ? { planning: 1, implementation: 10, review: 9 }
+      : { planning: 1, implementation: 8, review: 7 };
     const config = store.getOrchestratorDefaults()!.config;
     for (const stage of ["planning", "implementation", "review"] as const) {
       config.stages![stage] = {
         invocationTimeoutMs: 60_000,
-        accounts: (overflow ? accounts : accounts.slice(0, stage === "review" ? 6 : 5)).map(accountProfileId => ({ accountProfileId, model: "m" })),
+        accounts: accounts.slice(0, perStage[stage]).map(accountProfileId => ({ accountProfileId, model: "m" })),
       };
     }
     store.setOrchestratorDefaults(config);
     const first = ready(await prep.prepareAgentRun(request(), deps));
     expect(first.grant.bindings).toHaveLength(16);
     expect(first.takeBootstrap()!.bindings).toEqual(first.grant.bindings);
-    for (const stage of ["planning", "implementation", "review"] as const) {
-      expect(first.grant.bindings.filter(b => b.stage === stage).map(b => b.profileId)).toEqual(accounts.slice(0, stage === "review" ? 6 : 5));
-      expect(first.accountFallbacks?.[stage]?.map(b => b.accountProfileId)).toEqual(accounts.slice(1, stage === "review" ? 6 : 5));
+    expect(first.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api"]);
+    expect(first.accountFallbacks?.planning).toBeUndefined();
+    for (const [stage, kept] of [["implementation", 8], ["review", 7]] as const) {
+      expect(first.grant.bindings.filter(b => b.stage === stage).map(b => b.profileId)).toEqual(accounts.slice(0, kept));
+      expect(first.accountFallbacks?.[stage]?.map(b => b.accountProfileId)).toEqual(accounts.slice(1, kept));
     }
     const bindings = rows("model_credential_grant_profiles");
     expect(bindings).toHaveLength(16);
     expect(JSON.parse(rows("run_agent_config_snapshots")[0]!.resolved_config_json as string).accountFallbacks).toEqual(first.accountFallbacks);
     const drops = log.mock.calls.map(call => call[0] as string).filter(line => line.startsWith("Stage account fallback dropped "));
     expect(drops).toEqual(overflow ? [
-      ["planning", "fallback-5"], ["implementation", "fallback-5"], ["review", "fallback-5"],
-      ["planning", "fallback-4"], ["implementation", "fallback-4"],
+      ["implementation", "fallback-8"], ["review", "fallback-7"],
+      ["implementation", "fallback-7"], ["review", "fallback-6"],
     ].map(([stage, profileId]) => `Stage account fallback dropped ${JSON.stringify({ stage, profileId })}`) : []);
     config.stages!.planning!.accounts = [{ accountProfileId: "api", model: "changed" }];
     store.setOrchestratorDefaults(config);
@@ -1481,7 +1488,9 @@ describe("A/B stage selection", () => {
     expect(result.selection[stage]).toEqual({ chosen: 1, skipped: [] });
     expect(result.accountFallbacks?.[stage]?.map(entry => entry.accountProfileId) ?? []).not.toContain("router");
     expect(prep.loadStoredAbTests("d1")).toEqual([{ stage, row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 }]);
-    expect(payload("d1").droppedAccountFallbacks).toEqual([
+    // Planning carries only the other row, so its row-3 candidate never enters the list.
+    if (stage === "planning") expect(payload("d1")).not.toHaveProperty("droppedAccountFallbacks");
+    else expect(payload("d1").droppedAccountFallbacks).toEqual([
       { stage, profileId: "router", reason: expect.any(String) },
     ]);
   });
@@ -1546,5 +1555,200 @@ describe("A/B stage selection", () => {
       SELECT 'legacy-stage', 'legacy-stage', project_key, ?, source_map_json, config_revision_ids_json, created_at
       FROM run_agent_config_snapshots WHERE dispatch_id = 'd1'`).run(JSON.stringify(legacy));
     expect(prep.loadStoredAbTests("legacy-stage")).toEqual([{ stage: "implementation", row: "first", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 0 }]);
+  });
+});
+
+describe("planning other-row fallback", () => {
+  function configure(accounts = [
+    { accountProfileId: "api", model: "first" },
+    { accountProfileId: "api2", model: "second" },
+    { accountProfileId: "sub2", model: "third" },
+  ]) {
+    useStages(["api", "claude", "anthropic"], ["api", "claude", "anthropic"]);
+    store.saveAccountProfileRevision({
+      profileId: "api2", identity: "Api2", revision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key", metadata: { credentialRef: "model-account:api2" },
+    });
+    secrets.set("model-account:api2", API_SENTINEL);
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.planning = { invocationTimeoutMs: 60_000, accounts };
+    store.setOrchestratorDefaults(config);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { planning: { abTest: true } } });
+    optIn();
+  }
+
+  function localDeps() {
+    deps.checkRunnerCapability = async () => true;
+    return deps;
+  }
+
+  const SIX_KEYS = ["accountProfileId", "agent", "authMode", "model", "profileRevision", "provider"];
+
+  it("stores and grants only the other row for a row 1 run", async () => {
+    configure();
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
+    const entry = result.accountFallbacks!.planning!;
+    expect(entry).toHaveLength(1);
+    expect(entry[0]).toEqual({
+      accountProfileId: "api2", profileRevision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key", model: "second",
+    });
+    expect(Object.keys(entry[0]!).sort()).toEqual(SIX_KEYS);
+    const bootstrap = result.takeBootstrap()!;
+    expect(bootstrap.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api", "api2"]);
+    expect(rows("model_credential_grant_profiles").filter(r => r.stage === "planning").map(r => r.profile_id))
+      .toEqual(["api", "api2"]);
+  });
+
+  it("stores and grants only the other row for a row 2 run", async () => {
+    configure();
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "second", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api2", model: "second" });
+    expect(result.accountFallbacks!.planning).toEqual([{
+      accountProfileId: "api", profileRevision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key", model: "first",
+    }]);
+    expect(Object.keys(result.accountFallbacks!.planning![0]!).sort()).toEqual(SIX_KEYS);
+    const bootstrap = result.takeBootstrap()!;
+    expect(bootstrap.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api2", "api"]);
+  });
+
+  it("keeps a valid grant and no other-row entry when row 2 is unusable", async () => {
+    configure([
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "brk", model: "second" },
+    ]);
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "second", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+    expect(prep.loadStoredAbTests("d1")[0]!.reason).toBe("no-second-row");
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api"]);
+  });
+
+  it("omits the entry when a row 1 run already chose entry 2", async () => {
+    configure([
+      { accountProfileId: "brk", model: "first" },
+      { accountProfileId: "api2", model: "second" },
+      { accountProfileId: "sub2", model: "third" },
+    ]);
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    // Bedrock cannot run locally, so entry 2 is chosen even for row 1; the other row is
+    // the same account, so binding it twice would make the grant invalid.
+    expect(result.snapshot.stages.planning).toMatchObject({ accountProfileId: "api2", model: "second" });
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api2"]);
+  });
+
+  it("omits an unresolved other row and still fails on a database fault", async () => {
+    configure();
+    store.retireAccountProfile("api2");
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+
+    const db = dedup.getDb();
+    db.pragma("journal_mode = DELETE");
+    db.pragma("busy_timeout = 1");
+    const { default: Database } = await import("better-sqlite3");
+    const other = new Database(testDatabase.path);
+    other.exec("BEGIN EXCLUSIVE");
+    try {
+      expect(await prep.prepareAgentRun(request({
+        dispatchId: "d2", backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+      }), localDeps())).toEqual({ status: "configuration-error", code: "resolution_unavailable" });
+    } finally {
+      other.exec("ROLLBACK");
+      other.close();
+    }
+  });
+
+  it("leaves the implementation and review lists unchanged", async () => {
+    configure();
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "impl" }, { accountProfileId: "api2", model: "impl-2" },
+    ] };
+    config.stages!.review = { invocationTimeoutMs: 60_000, accounts: [
+      { accountProfileId: "api", model: "rev" }, { accountProfileId: "api2", model: "rev-2" },
+    ] };
+    store.setOrchestratorDefaults(config);
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.accountFallbacks?.implementation?.map(entry => entry.accountProfileId)).toEqual(["api2"]);
+    expect(result.accountFallbacks?.review?.map(entry => entry.accountProfileId)).toEqual(["api2"]);
+  });
+
+  it("has no planning list without a planning A/B record", async () => {
+    configure();
+    const result = ready(await prep.prepareAgentRun(request({ backend: "local-docker" }), localDeps()));
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+  });
+
+  it("has no planning list when the issue names its planning model", async () => {
+    configure();
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", issueModels: { planning: "first" },
+      abTests: [{ stage: "planning", row: "second", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.snapshot.sources.planning.model).toBe("issue");
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+    expect(prep.loadStoredAbTests("d1")).toEqual([]);
+  });
+
+  it("has no planning list on GitHub Actions", async () => {
+    configure();
+    const result = ready(await prep.prepareAgentRun(request({
+      abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), deps));
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+    expect(result.grant.bindings.filter(b => b.stage === "planning").map(b => b.profileId)).toEqual(["api"]);
+  });
+
+  it("drops an other-row entry with an unusable credential and logs it", async () => {
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    store.saveAccountProfileRevision({
+      profileId: "missing", identity: "Missing", revision: 1, agent: "claude", provider: "anthropic",
+      authMode: "anthropic-api-key",
+    });
+    configure([
+      { accountProfileId: "api", model: "first" },
+      { accountProfileId: "missing", model: "second" },
+    ]);
+    const result = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    expect(result.accountFallbacks?.planning).toBeUndefined();
+    expect(JSON.parse(rows("run_agent_config_snapshots")[0]!.resolved_config_json as string).droppedAccountFallbacks).toEqual([
+      { stage: "planning", profileId: "missing", reason: expect.any(String) },
+    ]);
+    expect(log.mock.calls.map(call => call[0] as string).some(line =>
+      line.startsWith("Stage account fallback dropped ") && line.includes('"stage":"planning"') && line.includes('"profileId":"missing"'))).toBe(true);
+    log.mockRestore();
+  });
+
+  it("keeps a frozen other-row entry across a retry", async () => {
+    configure();
+    const first = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.planning = { invocationTimeoutMs: 60_000, accounts: [{ accountProfileId: "api", model: "changed" }] };
+    store.setOrchestratorDefaults(config);
+    const again = ready(await prep.prepareAgentRun(request({
+      backend: "local-docker", abTests: [{ stage: "planning", row: "first", issueId: "issue" }],
+    }), localDeps()));
+    expect(again.accountFallbacks?.planning).toEqual(first.accountFallbacks?.planning);
+    expect(again.snapshot).toEqual(first.snapshot);
   });
 });

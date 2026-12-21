@@ -1,0 +1,24 @@
+{
+  "request": {
+    "args": {
+      "backend": "fly-machines",
+      "model": "test/invalid",
+      "entry": "{"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"status\": 400,\n  \"body\": {\n    \"error\": \"entry JSON text must be valid JSON representing an object or null.\"\n  }\n}"
+      }
+    ],
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "entry JSON text must be valid JSON representing an object or null."
+      }
+    }
+  }
+}

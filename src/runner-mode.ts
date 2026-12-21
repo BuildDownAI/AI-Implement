@@ -15,7 +15,7 @@ declare global {
   }
 }
 
-export const VALID_RUNNER_MODES = ["default", "gha", "fly", "local", "shadow"] as const;
+export const VALID_RUNNER_MODES = ["default", "gha", "fly", "local"] as const;
 export type RunnerMode = typeof VALID_RUNNER_MODES[number];
 export const DEFAULT_RUNNER_MODE: RunnerMode = "default";
 export const RUNNER_MODE_SETTING_KEY = "runner_mode";
@@ -50,35 +50,41 @@ function readSettingRowOrNull(key: string): string | null {
   }
 }
 
+/** A valid mode, with the removed value "shadow" read as "gha"; undefined for anything else. */
+function readLegacyRunnerMode(value: string | undefined | null): RunnerMode | undefined {
+  if (value === "shadow") return "gha";
+  return isRunnerMode(value) ? value : undefined;
+}
+
 /**
  * The effective runner mode from the variable and the stored row.
  * Priority: RUNNER_MODE env var > DB setting > default ("default").
  * The env var acts as a break-glass override when the DB is unavailable.
  */
 export function resolveRunnerMode(envValue: string | undefined, rowValue: string | null): RunnerModeStatus {
-  if (isRunnerMode(envValue)) return { mode: envValue, source: "env" };
-  if (isRunnerMode(rowValue)) return { mode: rowValue, source: "db" };
+  const env = readLegacyRunnerMode(envValue);
+  if (env) return { mode: env, source: "env" };
+  const row = readLegacyRunnerMode(rowValue);
+  if (row) return { mode: row, source: "db" };
   return { mode: DEFAULT_RUNNER_MODE, source: "default" };
 }
 
 /** The effective runner mode in this process. The row is read only when the variable does not decide it. */
 export function getRunnerMode(): RunnerModeStatus {
   const envMode = process.env.RUNNER_MODE;
-  if (isRunnerMode(envMode)) return resolveRunnerMode(envMode, null);
+  const fromEnv = resolveRunnerMode(envMode, null);
+  if (fromEnv.source === "env") return fromEnv;
   return resolveRunnerMode(envMode, readSettingRowOrNull(RUNNER_MODE_SETTING_KEY));
 }
 
 /**
  * Returns the execution path for a single dispatch given the global runner mode
  * and the per-team execution mode. Pure — no I/O.
- *
- * "both" means shadow mode: dispatch GHA (primary) and Fly (secondary).
  */
 export function resolveExecutionPath(
   runnerMode: RunnerMode,
   mappingMode: "github-actions" | "fly-machines",
-): "github-actions" | "fly-machines" | "local-docker" | "both" {
-  if (runnerMode === "shadow") return "both";
+): "github-actions" | "fly-machines" | "local-docker" {
   if (runnerMode === "local") return "local-docker";
   if (runnerMode === "fly") return "fly-machines";
   if (runnerMode === "gha") return "github-actions";
@@ -121,17 +127,12 @@ export function checkForcedPathEligibility(
 /** Where a run executes. */
 export type ExecutionBackend = "github-actions" | "fly-machines" | "local-docker";
 
-/**
- * The backend a run goes to: resolveExecutionPath with shadow ("both") collapsed to
- * "github-actions", since shadow mode runs every run kind on GitHub Actions alone.
- */
+/** The backend a run goes to. */
 export function resolveExecutionBackend(
   runnerMode: RunnerMode,
   mappingMode: "github-actions" | "fly-machines",
 ): ExecutionBackend {
-  const path = resolveExecutionPath(runnerMode, mappingMode);
-  if (path === "both") return "github-actions";
-  return path;
+  return resolveExecutionPath(runnerMode, mappingMode);
 }
 
 export interface RunnerCallbackBaseUrlResult {
@@ -324,7 +325,6 @@ export interface KgBackendResolution {
 
 /**
  * Pure KG refresh backend rule: runner mode, then the KG setting, then whether Fly is configured.
- * `shadow` ("both") collapses to the setting's own mode: two concurrent ingests race on the snapshot commit.
  * An unconfigured Fly falls back to GitHub Actions (retrying cannot configure Fly).
  */
 export function resolveKgBackend(
@@ -332,10 +332,9 @@ export function resolveKgBackend(
   setting: KgExecutionModeStatus,
   flyConfigured: boolean,
 ): KgBackendResolution {
-  const path = resolveExecutionPath(runnerMode, setting.mode);
-  const mode = path === "both" ? setting.mode : path;
+  const mode = resolveExecutionPath(runnerMode, setting.mode);
   if (mode === "fly-machines" && !flyConfigured) return { mode: "github-actions", source: "fly-unconfigured" };
-  if (runnerMode !== "default" && runnerMode !== "shadow") return { mode, source: "runner-mode" };
+  if (runnerMode !== "default") return { mode, source: "runner-mode" };
   const source = setting.source === "db" ? "kg-setting" : setting.source;
   return { mode, source };
 }

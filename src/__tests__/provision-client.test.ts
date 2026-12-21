@@ -582,6 +582,7 @@ describe("runProvisionClient", () => {
       expect(PROVISION_ENV_CHECKS.map((check) => check.id)).toEqual([
         "env.github-app", "env.admin-access-code", "env.runner-mode", "env.poll-interval", "env.breaker-threshold",
         "callback.config", "admin.path", "admin.providers", "admin.redirect-url", "admin.allowlist",
+        "admin.sign-in-link",
       ]);
     });
 

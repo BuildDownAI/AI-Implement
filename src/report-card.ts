@@ -1,5 +1,6 @@
 import { loadStoredAbTests, loadStoredSnapshot } from "./agent-run-preparation.js";
 import { estimateCallCost, type ModelPriceRates } from "./model-price-estimate.js";
+import type { ProviderUseRow } from "./pipeline/types.js";
 import { cut, toInvocation, toInvocationWithUsage, type ParsedInvocationUsage } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
@@ -80,6 +81,7 @@ export interface RepoAggregate {
   merged: number;
   avgPasses: number | null;
   costUsd: number | null;
+  estimatedCostUsd: number | null;
 }
 
 export interface PlanningCohort {
@@ -147,6 +149,7 @@ export interface AbTestSize {
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
+  selections: Array<{ provider: string; model: string; jobs: number }>;
   issues: number;
   movedIssues: number;
   cacheReadTokens: number | null;
@@ -157,10 +160,24 @@ export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" 
   stageAvgDurationMs: number | null;
 }
 
+/** One model on one OpenRouter provider; a sum is null when no row gave a value. */
+export interface ProviderAggregate {
+  model: string;
+  provider: string | null;
+  calls: number;
+  failedCalls: number;
+  recoveredCalls: number;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  costUsd: number | null;
+  generationMs: number | null;
+}
+
 export interface FleetReport {
   abTest: Array<{ projectKey: string; stage: AbTestStageName; first: AbTestGroup; second: AbTestGroup }>;
   byRepo: RepoAggregate[];
   byModel: ModelAggregate[];
+  byProvider: ProviderAggregate[];
   oneShotPct: number | null;
   eventualPct: number | null;
   planning: {
@@ -907,6 +924,24 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     }
     return group;
   };
+  const providerGroups = new Map<string, ProviderAggregate>();
+  const addProviderUse = (model: string, rows: ProviderUseRow[] | null) => {
+    for (const use of rows ?? []) {
+      const key = JSON.stringify([model, use.provider]);
+      let entry = providerGroups.get(key);
+      if (!entry) {
+        entry = { model, provider: use.provider, calls: 0, failedCalls: 0, recoveredCalls: 0, tokensIn: null, tokensOut: null, costUsd: null, generationMs: null };
+        providerGroups.set(key, entry);
+      }
+      entry.calls += use.calls;
+      if (use.status !== 200) entry.failedCalls += use.calls;
+      if (use.recovered) entry.recoveredCalls += use.calls;
+      if (use.tokensIn !== null) entry.tokensIn = (entry.tokensIn ?? 0) + use.tokensIn;
+      if (use.tokensOut !== null) entry.tokensOut = (entry.tokensOut ?? 0) + use.tokensOut;
+      if (use.costUsd !== null) entry.costUsd = (entry.costUsd ?? 0) + use.costUsd;
+      if (use.generationMs !== null) entry.generationMs = (entry.generationMs ?? 0) + use.generationMs;
+    }
+  };
   for (const row of calls) {
     const group = modelGroup(row);
     group.dispatchIds.add(row.dispatch_id);
@@ -914,8 +949,15 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     a.calls++;
     if (row.status === "failed") a.failedCalls++;
     if (row.status === "timed_out") a.timedOutCalls++;
-    addCallTotals(a, toInvocationWithUsage(row), prices);
+    const parsed = toInvocationWithUsage(row);
+    addCallTotals(a, parsed, prices);
+    addProviderUse(cut(row.model), parsed.providerUse);
   }
+  const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const byProvider = Array.from(providerGroups.values()).sort((a, b) =>
+    compareText(a.model, b.model)
+    || b.calls - a.calls
+    || (a.provider === null ? (b.provider === null ? 0 : 1) : b.provider === null ? -1 : compareText(a.provider, b.provider)));
   // A frozen implementation selection can attribute a stopped job before its first call.
   // Any real call remains authoritative, even when it belongs to another stage.
   const calledDispatchIds = new Set(calls.map(row => row.dispatch_id));
@@ -987,9 +1029,15 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   const abTest = Array.from(projects.values(), ({ projectKey, stage, rows: project }) => {
     const stageCalls = (id: string) => (callsByDispatch.get(id) ?? []).filter(call => call.stage === stage);
     const aggregate = (rows: typeof project.first, expectedChosen: number): AbTestGroup => {
-      const moved = new Set(rows.filter(({ job, selection, chosen, reason }) => reason === "no-second-row" || chosen !== expectedChosen || (selection &&
-        stageCalls(job.dispatch_id!).some(call => call.model !== selection.model || call.provider !== selection.provider)))
-        .map(row => row.issueId));
+      const moved = new Set(rows.filter(({ job, selection, chosen, reason }) => {
+        if (reason === "no-second-row" || chosen !== expectedChosen) return true;
+        if (!selection) return false;
+        // A call on another model or provider moves the issue, except the deliberate
+        // other-row plan check. Check the mismatch first, so a matching call is not parsed.
+        return stageCalls(job.dispatch_id!).some(call =>
+          (call.model !== selection.model || call.provider !== selection.provider)
+          && toInvocationWithUsage(call).invocation.kind !== "plan-check");
+      }).map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));
       const stageJobs = eligibleRows.map(row => row.job);
       // A planning result counts only implementation jobs in the same stored
@@ -1092,7 +1140,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
-      return { provider: labels("provider"), model: labels("model"),
+      // Every stored selection among the eligible rows, distinct after the same
+      // normalization the labels use, with the number of rows that used it.
+      const selectionCounts = new Map<string, { provider: string; model: string; jobs: number }>();
+      for (const row of eligibleRows) {
+        if (!row.selection) continue;
+        const provider = cut(row.selection.provider);
+        const model = cut(row.selection.model);
+        const key = JSON.stringify([provider, model]);
+        const entry = selectionCounts.get(key);
+        if (entry) entry.jobs++;
+        else selectionCounts.set(key, { provider, model, jobs: 1 });
+      }
+      const selections = [...selectionCounts.values()].sort((a, b) =>
+        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model));
+      return { provider: labels("provider"), model: labels("model"), selections,
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
         ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,
         stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
@@ -1111,7 +1173,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       failed: number;
       totalPasses: number;
       passCount: number;
-      costUsd: number | null;
+      totals: CallTotals;
     }
   >();
 
@@ -1126,7 +1188,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         failed: 0,
         totalPasses: 0,
         passCount: 0,
-        costUsd: null,
+        totals: { tokensIn: null, tokensOut: null, costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0 },
       });
     }
     const agg = repoMap.get(d.repo)!;
@@ -1148,8 +1210,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         agg.totalPasses += stats.passes;
         agg.passCount++;
       }
-      if (stats.costUsd != null) agg.costUsd = (agg.costUsd ?? 0) + stats.costUsd;
     }
+  }
+
+  // The repo cost uses the same call rows as byModel, so both tables agree. Every
+  // phase counts, planning included; the window above guarantees each call has one repo.
+  const repoByDispatchId = new Map<string, string>();
+  for (const d of dispatches) {
+    if (d.dispatch_id !== null) repoByDispatchId.set(d.dispatch_id, d.repo);
+  }
+  for (const row of calls) {
+    const repo = repoByDispatchId.get(row.dispatch_id);
+    if (repo === undefined) continue;
+    const agg = repoMap.get(repo);
+    if (!agg) continue;
+    addCallTotals(agg.totals, toInvocationWithUsage(row), prices);
   }
 
   // Merged count per repo
@@ -1157,7 +1232,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   try {
     mergedByRepoRows = db
       .prepare(
-        `SELECT dl.repo, COUNT(*) as cnt
+        `SELECT dl.repo, COUNT(DISTINCT dl.issue_identifier) as cnt
          FROM dispatch_log dl
          WHERE dl.dispatched_at >= ?
            AND dl.repo IS NOT NULL AND dl.repo NOT LIKE 'test-org/%'
@@ -1187,7 +1262,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       failed: agg.failed,
       merged: mergedByRepo.get(repo) ?? 0,
       avgPasses: agg.passCount > 0 ? agg.totalPasses / agg.passCount : null,
-      costUsd: agg.costUsd,
+      costUsd: agg.totals.costUsd,
+      estimatedCostUsd: agg.totals.estimatedCostUsd,
     });
   }
 
@@ -1368,6 +1444,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   return {
     byRepo,
     byModel,
+    byProvider,
     abTest,
     oneShotPct,
     eventualPct,

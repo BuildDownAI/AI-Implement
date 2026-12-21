@@ -58,12 +58,12 @@ by implementation when review has `abTest: true`.
 The project Agents tab exposes “A/B test: divide issues between row 1 and row 2 of the account list”
 in each eligible stage block, and saves it with **Save agent settings**, including for
 legacy projects. Each stage's checkbox is set on its own.
-The admin-only `set_project_stage` tool can also set `abTest`.
+The admin-only `set_project_stage` tool — also reachable with the control plane's `projects` grant — can also set `abTest`.
 
 Below the stage blocks the same tab shows the project's share as one list, **A/B test share: row 2
 gets one new issue in every**, with the numbers 2 (`2 (50/50)`) to 10 (`10 (90/10)`). The tab reads
 it with `get_ab_test_share` and **Save share** writes it with the admin-only `set_ab_test_share`
-tool, so it has a button of its own: **Save agent settings** checks the project's readiness and can
+tool (also reachable with the control plane's `projects` grant), so it has a button of its own: **Save agent settings** checks the project's readiness and can
 refuse, while a share change needs no such check. The list and button stay disabled until the read
 answers with a whole number from 2 to 10, and a read that fails, a refused tool, or a late answer
 for a project the operator has since left leaves them disabled with a message of their own while
@@ -94,7 +94,7 @@ With `every` 3 to 10, a stage's row is `second` when
 `(mix + position) % every === every - 1`, where `position` is the stage's place among the
 stages under test: row 2 gets one new issue in every `every`, so 2 is 50/50 and 10 is
 90/10. The share is stored on the project's `ModelAbTest` object (absent means 2) and is
-saved with the admin-only `set_ab_test_share` tool, or `ModelAbTest.setEvery`; a saved
+saved with the admin-only `set_ab_test_share` tool (also reachable with the control plane's `projects` grant), or `ModelAbTest.setEvery`; a saved
 number takes effect at the next new issue, with no deploy. With more than one stage under
 test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
 stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9.
@@ -133,6 +133,16 @@ fallbacks. Other stages keep their rows. A stored snapshot is never rechecked or
 that fails the capability check remains a configuration error. Operational database failures still
 fail preparation.
 
+For planning, the frozen `accountFallbacks.planning` list holds at most one entry: the other
+A/B row. A run on row 1 stores the entry `resolveProjectSecondRowAccount` returns; a run on
+row 2 stores the planning selection and profile that resolve for row `first`. The entry is
+absent when it does not resolve or when its account is the account the run itself uses (a row 1
+run can have chosen entry 2), and no planning list exists without a planning A/B record (the
+test is off, or the issue names its planning model) or on GitHub Actions, where no check runs.
+The list uses the row in use, not the record's row, so a record that says `second` with reason
+`no-second-row` is treated as row 1. Only a call that passes `InvokeParams.otherRow: true` reads
+the entry, and the call's kind is `plan-check`; the implementation and review lists are unchanged.
+
 The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
 neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
 retaining the row from ModelAbTest, plus `reason: "no-second-row"` when ordinary resolution is used
@@ -144,9 +154,11 @@ the stored records; `loadStoredAbTests` reads them
 with the stage, project key and stored selection for that stage's `chosen` index
 (defaulting to 0 without a stored selection). A run is moved if that index differs
 from its row (0 for first, 1 for second), or a call for the stage under test differs
-from its stored model or provider. Fleet comparisons exclude every run of a moved
-issue from that row’s figures, and a run with more than one record contributes once per
-record under its stage. Planning comparisons use linked implementation and review-fix
+from its stored model or provider. A call of the kind `plan-check` is the exception: it
+deliberately uses the other row, so it does not move the issue, and its cost and tokens
+stay in the row that planned the issue under that kind. Fleet comparisons exclude every
+run of a moved issue from that row’s figures, and a run with more than one record
+contributes once per record under its stage. Planning comparisons use linked implementation and review-fix
 jobs for outcomes, while usage and stage duration come from planning runs. Without an
 explicit row there is no new key. Managed dispatch omits A/B assignment for an
 issue-model override on the stage under test.
@@ -448,6 +460,13 @@ providers keep today's arguments exactly. For Claude Code the executor sets
 each call reaches the same OpenRouter path as the fixed endpoint, and
 `call.openrouterBaseUrl` is set but unused by `ClaudeCliExecutor`.
 
+The meter also removes the `is_error` field from the tool results of each Claude Code
+`/messages` request it sends to OpenRouter. Some providers behind OpenRouter, Mistral first,
+refuse a request that holds the field; the result text still says the call failed, so the
+model loses nothing. Only that field in direct tool-result blocks is removed, and the body is
+re-serialized only when a field was removed. See
+[OpenRouter usage meter](pipeline-architecture.md#openrouter-usage-meter).
+
 Because `HTTP(S)_PROXY` reaches the model child, the executor adds `127.0.0.1`
 to the child's `NO_PROXY` and `no_proxy` while a meter is active, so meter
 loopback traffic never goes to the proxy. Existing entries are kept. The meter’s
@@ -460,12 +479,32 @@ unavailable and forwarding unchanged.
 Cost rule: when the meter saw at least one call and every call reported a
 non-null cost, the invocation's `RunTelemetry.costUsd` is the exact decimal sum
 of those calls (converted to a number only at that boundary), and the cost
-status is `reported`. Zero calls, or any call without a cost, gives `null` /
-`unavailable`, never `0`. The metered cost replaces any cost the harness's own
-events carried for an OpenRouter invocation, so a Claude Code run stores the
-OpenRouter cost rather than Claude Code's own session cost. A call without a
-generation id contributes no id, but the invocation still reports the ids it
-did see.
+status is `reported`. A request OpenRouter answered with status 400 or more
+leaves the meter's `calls()` list, so a refused call no longer hides the cost of
+the good calls: their sum is reported and only their generation ids are sent. A
+failure inside a reply that began with `200` (an error event or an error object)
+still belongs to a call in `calls()`; it makes the invocation's cost `null` /
+`unavailable` only when OpenRouter reported no cost for that call. A reported
+cost stays, because OpenRouter charged it. Zero calls, or any remaining call
+without a cost, gives `null` / `unavailable`, never `0`. The metered cost
+replaces any cost the harness's own events carried for an OpenRouter invocation,
+so a Claude Code run stores the OpenRouter cost rather than Claude Code's own
+session cost. A call without a generation id contributes no id, but the
+invocation still reports the ids it did see.
+
+For an OpenRouter call the stage executor starts the meter with
+`routerMetadata: true`, so each forwarded request without its own
+`x-openrouter-metadata` header carries `x-openrouter-metadata: enabled`; a
+caller's header is kept. This makes OpenRouter name the provider of each try,
+which the meter aggregates with `providerUse()` into one `ProviderUseRow` per
+different provider, status, error and recovered value. With `callDetails` on,
+a non-empty list is stored in the invocation record as `details.providerUse`;
+an empty list omits the key, and the direct Anthropic/OpenAI proxy (started
+without `routerMetadata`) never reports rows. The reading rules — which reply
+event carries the metadata, how each try's status and error are derived, the
+redaction/limits, and the exclusion of a request the agent program closed before
+the reply's last event — are in
+[pipeline-architecture.md](pipeline-architecture.md#openrouter-usage-meter).
 
 Meter metadata rules that do not depend on the API form: a call's generation id
 comes from the reply body under the existing rules, else from a valid

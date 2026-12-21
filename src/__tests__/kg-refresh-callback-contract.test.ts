@@ -131,6 +131,15 @@ describe("kg-refresh callback is verify-only and reports to the KgRefresh workfl
 
   const resultBody = { phase: "kg-refresh", outcome: "success", comments: [], snapshotPr: 7, snapshotCommit: "abc" } as never;
 
+  const INVALID_PART_COUNTS = [
+    null, [], "counts", 3, true,
+    { "issue.nt": "25" }, { "issue.nt": -1 }, { "issue.nt": 1.5 },
+    { "issue.nt": NaN }, { "issue.nt": Infinity }, { "issue.nt": -Infinity },
+    { "issue.nt": null }, { "issue.nt": {} },
+    { "issue.nt": 25, "comment.nt": -1 },
+  ];
+  const VALID_PART_COUNTS = [{}, { "issue.nt": 0, "comment.nt": 25 }];
+
   function run(token: string, c: ReturnType<typeof client>, body = resultBody) {
     return callback.handleRunnerResult({
       authorization: `Bearer ${token}`,
@@ -162,13 +171,7 @@ describe("kg-refresh callback is verify-only and reports to the KgRefresh workfl
     );
   });
 
-  it.each([
-    null, [], "counts", 3, true,
-    { "issue.nt": "25" }, { "issue.nt": -1 }, { "issue.nt": 1.5 },
-    { "issue.nt": NaN }, { "issue.nt": Infinity }, { "issue.nt": -Infinity },
-    { "issue.nt": null }, { "issue.nt": {} },
-    { "issue.nt": 25, "comment.nt": -1 },
-  ])("rejects malformed partCounts %j before reporting", async partCounts => {
+  it.each(INVALID_PART_COUNTS)("rejects malformed partCounts %j before reporting", async partCounts => {
     const { token, dispatchId } = mint();
     const c = client();
     for (const outcome of ["success", "failure"]) {
@@ -181,11 +184,77 @@ describe("kg-refresh callback is verify-only and reports to the KgRefresh workfl
     expect(consumedAt(dispatchId)).toBeNull();
   });
 
-  it.each([{}, { "issue.nt": 0, "comment.nt": 25 }])("accepts valid partCounts %j", async partCounts => {
+  it.each(VALID_PART_COUNTS)("accepts valid partCounts %j", async partCounts => {
     const { token, dispatchId } = mint();
     const c = client();
     expect((await run(token, c, { phase: "kg-refresh", outcome: "success", comments: [], partCounts } as never)).status).toBe(200);
     expect(c.report).toHaveBeenCalledWith(dispatchId, expect.objectContaining({ partCounts }), { idempotencyKey: dispatchId });
+  });
+
+  // The one conversion the callback and a served runner's signed call share (AII-2531).
+  describe("kgRefreshReportFrom", () => {
+    it.each(VALID_PART_COUNTS)("converts valid partCounts %j", partCounts => {
+      expect(callback.kgRefreshReportFrom({
+        phase: "kg-refresh", outcome: "success", comments: [], partCounts,
+      } as never)).toEqual({
+        ok: true,
+        report: expect.objectContaining({ ok: true, partCounts }),
+      });
+    });
+
+    it.each(INVALID_PART_COUNTS)("refuses malformed partCounts %j", partCounts => {
+      expect(callback.kgRefreshReportFrom({
+        phase: "kg-refresh", outcome: "success", comments: [], partCounts,
+      } as never)).toEqual({ ok: false, error: "invalid_part_counts" });
+    });
+
+    it("converts the held fields and the usage", () => {
+      const attribution = {
+        version: 1, invocationId: "kg-inv-1", stage: "implementation", snapshotId: "kg-snapshot",
+        agent: "codex", provider: "openai", model: "gpt-5", profileId: "kg-profile",
+        authMode: "openai-api-key", limit: null, outcome: "success",
+        usage: { availability: "complete", tokensIn: 100, tokensOut: 10, costUsd: 0.5, costStatus: "reported" },
+      };
+      const record = { attribution, cacheReadTokens: 0, cacheCreationTokens: 0, attempts: 1 };
+      const partTable = [{ part: "comment.nt", prev: "9995", new: "3793" }];
+      const sources = [{ source: "tracker:X", kind: "tracker", status: "failed", reason: "503", counts: {} }];
+      const converted = callback.kgRefreshReportFrom({
+        phase: "kg-refresh", outcome: "failure", comments: [],
+        failureCode: "KG_SNAPSHOT_HELD", failureReason: "held", guardVerdict: "held",
+        partCounts: { "comment.nt": 3793 }, partTable, cause: "tracker-missing",
+        failedTeams: ["X"], acceptBlocked: true, lostTeams: [{ team: "X", servedIssues: 40 }],
+        warnings: ["w"], sources, snapshotPr: 21, snapshotCommit: "abc", snapshotBranch: "b",
+        attribution, invocations: [record],
+      } as never);
+      expect(converted).toEqual({
+        ok: true,
+        report: expect.objectContaining({
+          ok: false, failureCode: "KG_SNAPSHOT_HELD", failureReason: "held", guardVerdict: "held",
+          partCounts: { "comment.nt": 3793 }, partTable, cause: "tracker-missing",
+          failedTeams: ["X"], acceptBlocked: true, lostTeams: [{ team: "X", servedIssues: 40 }],
+          warnings: ["w"], sources, snapshotPr: 21, snapshotCommit: "abc", snapshotBranch: "b",
+          usage: expect.objectContaining({ attribution: expect.objectContaining({ invocationId: "kg-inv-1" }), records: [record] }),
+        }),
+      });
+    });
+  });
+
+  it("rejects a bad signature before converting partCounts", async () => {
+    const { token } = mint();
+    const c = client();
+    expect((await run(`${token}x`, c, {
+      phase: "kg-refresh", outcome: "success", comments: [], partCounts: { "issue.nt": -1 },
+    } as never)).status).toBe(401);
+    expect(c.report).not.toHaveBeenCalled();
+  });
+
+  it("rejects a phase mismatch before converting partCounts", async () => {
+    const { token } = mint("result", "planning");
+    const c = client();
+    expect(await run(token, c, {
+      phase: "kg-refresh", outcome: "success", comments: [], partCounts: { "issue.nt": -1 },
+    } as never)).toEqual({ status: 400, body: { error: "phase_mismatch" } });
+    expect(c.report).not.toHaveBeenCalled();
   });
 
   it.each(["success", "failure"] as const)("forwards sanitized usage on %s and identical retries", async (outcome) => {

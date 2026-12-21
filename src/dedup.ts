@@ -98,6 +98,9 @@ function ensureAdminSessionColumns(): void {
   if (!names.has("sub")) db.exec("ALTER TABLE admin_sessions ADD COLUMN sub TEXT");
   if (!names.has("provider")) db.exec("ALTER TABLE admin_sessions ADD COLUMN provider TEXT");
   if (!names.has("name")) db.exec("ALTER TABLE admin_sessions ADD COLUMN name TEXT");
+  // A session minted from a one-time sign-in link (AII-2536) is read-only on the Access page.
+  // Additive with a default, so rows written before the column read as an ordinary session.
+  if (!names.has("sign_in_link")) db.exec("ALTER TABLE admin_sessions ADD COLUMN sign_in_link INTEGER NOT NULL DEFAULT 0");
 }
 
 /** AII-792: the source event identity a webhook-intake caller supplies to
@@ -799,6 +802,20 @@ export function getDb(): Database.Database {
     `);
     ensureAdminSessionColumns();
     db.prepare("DELETE FROM admin_sessions WHERE expires_at < ?").run(Date.now());
+    // AII-2536: one-time codes for an admin sign-in link. Only the SHA-256 hash is stored;
+    // a row is consumed (deleted) on redemption, and expired rows are swept at boot and on create.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS admin_sign_in_links (
+        code_hash  TEXT PRIMARY KEY,
+        email      TEXT NOT NULL,
+        sub        TEXT NOT NULL,
+        provider   TEXT NOT NULL,
+        name       TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+    db.prepare("DELETE FROM admin_sign_in_links WHERE expires_at < ?").run(Date.now());
     db.exec(`
       CREATE TABLE IF NOT EXISTS oauth_transactions (
         state         TEXT PRIMARY KEY,

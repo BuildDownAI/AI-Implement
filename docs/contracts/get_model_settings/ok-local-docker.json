@@ -1,0 +1,42 @@
+{
+  "request": {
+    "args": {
+      "backend": "local-docker"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"test/merge-model\": {\n    \"contextTokens\": 1000000,\n    \"env\": {\n      \"CLAUDE_CODE_EFFORT_LEVEL\": \"low\"\n    }\n  },\n  \"test/current-model\": {\n    \"contextTokens\": 1000000,\n    \"body\": {\n      \"provider\": {\n        \"only\": [\n          \"cohere/fp8\"\n        ],\n        \"allow_fallbacks\": true\n      }\n    }\n  }\n}"
+      },
+      {
+        "type": "text",
+        "text": "{\n  \"allowedKeys\": [\n    {\n      \"name\": \"turnLimits\",\n      \"description\": \"Claude Code turn limits for planning, implementation, review and fix.\",\n      \"valueType\": \"object\",\n      \"harness\": \"claude\"\n    },\n    {\n      \"name\": \"codexConfig\",\n      \"description\": \"Allowlisted Codex reasoning effort and summary configuration, applied per call.\",\n      \"valueType\": \"object\",\n      \"harness\": \"codex\"\n    },\n    {\n      \"name\": \"body\",\n      \"description\": \"Request-body parameters added to a model request when the request does not already set them.\",\n      \"valueType\": \"object\",\n      \"harness\": \"both\"\n    },\n    {\n      \"name\": \"contextTokens\",\n      \"description\": \"Claude Code context size, exported as CLAUDE_CODE_MAX_CONTEXT_TOKENS.\",\n      \"valueType\": \"integer\",\n      \"harness\": \"claude\"\n    },\n    {\n      \"name\": \"env\",\n      \"description\": \"CLAUDE_CODE_* variables applied to the Claude Code process before it starts.\",\n      \"valueType\": \"string-map\",\n      \"harness\": \"claude\"\n    }\n  ]\n}"
+      }
+    ],
+    "structuredContent": {
+      "backend": "local-docker",
+      "settings": {
+        "test/merge-model": {
+          "contextTokens": 1000000,
+          "env": {
+            "CLAUDE_CODE_EFFORT_LEVEL": "low"
+          }
+        },
+        "test/current-model": {
+          "contextTokens": 1000000,
+          "body": {
+            "provider": {
+              "only": [
+                "cohere/fp8"
+              ],
+              "allow_fallbacks": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

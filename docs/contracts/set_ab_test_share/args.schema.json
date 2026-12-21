@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "teamKey": {
+      "type": "string"
+    },
+    "every": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 10
+    }
+  },
+  "required": [
+    "teamKey",
+    "every"
+  ],
+  "additionalProperties": false
+}

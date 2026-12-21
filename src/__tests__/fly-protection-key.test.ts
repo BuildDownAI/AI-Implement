@@ -77,7 +77,7 @@ describe("ensureProtectionKeySecret", () => {
 describe("buildProtectedFlyBootstrap", () => {
   it("returns builder input that passes validation end to end", async () => {
     flySecrets("s", flySecretsUpdated(9));
-    // As dispatchFlyMachine builds them: the envelope carries the snapshot, and the project is the issue's scope.
+    // As the Fly implementation launch builds them: the envelope carries the snapshot, and the project is the issue's scope.
     const issue = makeIssue();
     const mapping = makeMapping({ executionMode: "fly-machines" });
     const snapshot = makeSnapshot("codex-subscription");

@@ -1394,6 +1394,8 @@ export function recordInvocationAttribution(
     turns: opts.details?.turns ?? null,
     durationMs: opts.details?.durationMs ?? null,
     requestUsage: opts.details?.requestUsage ?? null,
+    // Present only when the runner reported provider-use rows; absent keeps legacy usage_json.
+    ...(opts.details?.providerUse !== undefined ? { providerUse: opts.details.providerUse } : {}),
   };
   const info = getDb()
     .prepare(
