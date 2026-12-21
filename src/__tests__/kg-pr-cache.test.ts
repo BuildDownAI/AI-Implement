@@ -1,10 +1,31 @@
-import { it, expect, onTestFinished } from "vitest";
+import { it, expect, onTestFinished, vi } from "vitest";
 import { createServer, request } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { EventEmitter, once } from "node:events";
+import { Readable, Writable } from "node:stream";
+import type { FileHandle } from "node:fs/promises";
 import { readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testDir } from "./helpers/test-dir.js";
 import { testDb } from "./helpers/test-db.js";
+
+/** The real `open`, captured by the mock below, plus an optional per-test replacement. A test sets
+ *  `override` to hand the handler a controlled handle (failing `stat`, failing read stream) and to
+ *  observe its `close`; unset, every caller gets the real `open`. */
+const fsOpen = vi.hoisted(() => ({
+  actual: undefined as undefined | typeof import("node:fs/promises").open,
+  override: undefined as undefined | ((path: string, flags: string | undefined) => Promise<FileHandle>),
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  fsOpen.actual = actual.open;
+  return {
+    ...actual,
+    open: (path: string, flags?: string | number) =>
+      fsOpen.override ? fsOpen.override(path, typeof flags === "string" ? flags : undefined) : actual.open(path, flags),
+  };
+});
 
 async function fixture() {
   const { modules } = await testDb({ modules: {
@@ -136,4 +157,147 @@ it("streams the opened file's bytes when the path is replaced before the stream 
   const body = Buffer.concat(chunks);
   expect(body).toEqual(original);
   expect(body).toHaveLength(size);
+});
+
+/** A ServerResponse stand-in: a real Writable (so `pipeline` drives it) carrying the header methods
+ *  the handler uses. `abortOnFirstWrite` models a client closing mid-download and `failWriteHead` a
+ *  throw before streaming starts. */
+class FakeResponse extends Writable {
+  status: number | undefined;
+  headers: Record<string, string | number> | undefined;
+  headersSent = false;
+  readonly chunks: Buffer[] = [];
+  abortOnFirstWrite = false;
+  failWriteHead: Error | undefined;
+
+  override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    if (this.abortOnFirstWrite) {
+      this.abortOnFirstWrite = false;
+      this.destroy();
+      return;
+    }
+    this.chunks.push(Buffer.from(chunk));
+    callback();
+  }
+
+  writeHead(status: number, headers?: Record<string, string | number>): this {
+    if (this.failWriteHead) throw this.failWriteHead;
+    this.status = status;
+    this.headers = headers;
+    this.headersSent = true;
+    return this;
+  }
+}
+
+interface HandleOverrides {
+  stat?: () => Promise<{ size: number }>;
+  createReadStream?: () => Readable;
+}
+
+/** Replaces `open` for one test with a handle over the real file that records its `close`, applying
+ *  any method overrides. Cleared when the test finishes. */
+function openWith(closed: { value: boolean }, overrides: HandleOverrides = {}): void {
+  fsOpen.override = async (path) => {
+    const real = await fsOpen.actual!(path, "r");
+    return {
+      stat: overrides.stat ?? (() => real.stat()),
+      createReadStream: overrides.createReadStream ?? (() => real.createReadStream()),
+      close: async () => {
+        closed.value = true;
+        await real.close();
+      },
+    } as unknown as FileHandle;
+  };
+  onTestFinished(() => { fsOpen.override = undefined; });
+}
+
+const requestWith = (token: string): IncomingMessage =>
+  ({ headers: { authorization: `Bearer ${token}` } } as unknown as IncomingMessage);
+
+/** Calls the GET handler directly, so the test controls the response and the opened handle. */
+async function getDirect(
+  modules: Awaited<ReturnType<typeof fixture>>["modules"],
+  token: string,
+  dataRoot: string,
+  res: FakeResponse,
+): Promise<void> {
+  await modules.cache.handleKgPrCacheGet(requestWith(token), res as unknown as ServerResponse, { secret: "test-secret", dataRoot });
+}
+
+it("closes the cache handle after a successful GET", async () => {
+  const { dir, modules, token } = await fixture();
+  const bytes = Buffer.from("cache body");
+  writeFileSync(join(dir, "pr-cache.json.gz"), bytes);
+  const closed = { value: false };
+  openWith(closed);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => error.mockRestore());
+  const res = new FakeResponse();
+  await getDirect(modules, token, dir, res);
+  expect(res.status).toBe(200);
+  expect(res.headers).toMatchObject({ "Content-Type": "application/gzip", "Content-Length": bytes.length });
+  expect(Buffer.concat(res.chunks)).toEqual(bytes);
+  expect(closed.value).toBe(true);
+  expect(error).not.toHaveBeenCalled();
+});
+
+it("logs an aborted GET download without rejecting, and closes the handle", async () => {
+  const { dir, modules, token } = await fixture();
+  writeFileSync(join(dir, "pr-cache.json.gz"), Buffer.from("cache body"));
+  const closed = { value: false };
+  openWith(closed);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => error.mockRestore());
+  const res = new FakeResponse();
+  res.abortOnFirstWrite = true;
+  // Awaiting proves the aborted pipeline did not reject the handler.
+  await getDirect(modules, token, dir, res);
+  expect(closed.value).toBe(true);
+  expect(error).toHaveBeenCalledWith("[kg-pr-cache] Read failed", expect.anything());
+});
+
+it("logs a failed GET stream without rejecting, and closes the handle", async () => {
+  const { dir, modules, token } = await fixture();
+  writeFileSync(join(dir, "pr-cache.json.gz"), Buffer.from("cache body"));
+  const closed = { value: false };
+  const readError = new Error("read failed");
+  openWith(closed, { createReadStream: () => new Readable({ read() { this.destroy(readError); } }) });
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => error.mockRestore());
+  const res = new FakeResponse();
+  await getDirect(modules, token, dir, res);
+  expect(res.status).toBe(200);
+  expect(closed.value).toBe(true);
+  expect(error).toHaveBeenCalledWith("[kg-pr-cache] Read failed", readError);
+});
+
+it("closes the handle when stat fails before streaming starts", async () => {
+  const { dir, modules, token } = await fixture();
+  writeFileSync(join(dir, "pr-cache.json.gz"), Buffer.from("cache body"));
+  const closed = { value: false };
+  const statError = new Error("stat failed");
+  openWith(closed, { stat: async () => { throw statError; } });
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => error.mockRestore());
+  const res = new FakeResponse();
+  await getDirect(modules, token, dir, res);
+  expect(res.status).toBe(500);
+  expect(closed.value).toBe(true);
+  expect(error).toHaveBeenCalledWith("[kg-pr-cache] Read failed", statError);
+});
+
+it("closes the handle when writeHead fails before streaming starts", async () => {
+  const { dir, modules, token } = await fixture();
+  writeFileSync(join(dir, "pr-cache.json.gz"), Buffer.from("cache body"));
+  const closed = { value: false };
+  openWith(closed);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => error.mockRestore());
+  const res = new FakeResponse();
+  const writeHeadError = new Error("writeHead failed");
+  res.failWriteHead = writeHeadError;
+  await getDirect(modules, token, dir, res);
+  expect(res.headersSent).toBe(false);
+  expect(closed.value).toBe(true);
+  expect(error).toHaveBeenCalledWith("[kg-pr-cache] Read failed", writeHeadError);
 });
