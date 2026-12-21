@@ -7,6 +7,7 @@ import { makeJob } from "../../__tests__/helpers/builders.js";
 
 describe("reports page", () => {
   it("declares expected element ids", () => {
+    expect(reportsHtml).toContain('<span id="reports-repo-count">');
     for (const id of [
       "reports-days",
       "reports-repo-count",
@@ -32,6 +33,81 @@ describe("reports page", () => {
     expect(reportsHtml).toContain("Outcomes");
     expect(reportsHtml).toContain("Planning A/B");
     expect(reportsHtml).toContain("Runaways");
+  });
+
+  it("names the outcome KPIs plainly and drops the two wrong texts", () => {
+    expect(reportsHtml).toContain("Jobs approved at the first review");
+    expect(reportsHtml).toContain("Merged pull requests that needed a human change after approval");
+    expect(reportsHtml).not.toContain("Approved on first dispatch");
+    expect(reportsHtml).not.toContain("Human edits after merge");
+  });
+
+  it("gives each card a plain subtitle", () => {
+    for (const text of [
+      "What the pipeline did in the period: jobs, results and cost, for each repo and each model.",
+      "Each project sends its issues by turn to the first or the second row of models of a stage, with the share that the project sets. A moved issue did not run on the model of its group. It stays in the Issues count and is not in the other figures.",
+      "Results of the jobs that write code",
+      "Issues with at least one approved job",
+      "Jobs of issues that had a planning job before, compared with jobs that had none",
+      "Issues that are not merged and have 3 or more jobs, or 3 or more failures in a row",
+      "The last agent call of each job",
+      "&middot; One row for each repo of this orchestrator",
+      "One row for each stage and model. The result columns have a value only for the implementation stage.",
+    ]) {
+      expect(reportsHtml).toContain(text);
+    }
+  });
+
+  it("ends with a glossary card naming every word as the first cell of its row", () => {
+    const dom = new JSDOM(`<!DOCTYPE html><body>${reportsHtml}</body>`);
+    const card = dom.window.document.getElementById("reports-glossary");
+    expect(card).not.toBeNull();
+    expect(card!.querySelector(".card-title")!.textContent).toBe("Words on this page");
+    expect(Array.from(card!.querySelectorAll("thead th"), cell => cell.textContent)).toEqual(["Word", "Meaning"]);
+    expect(Array.from(card!.querySelectorAll("tbody tr"), row => row.querySelector("td")!.textContent)).toEqual([
+      "Job",
+      "Completed, Failed",
+      "Merged",
+      "Stage",
+      "Call",
+      "Tokens in",
+      "Estimate",
+      "Pass",
+      "One-shot",
+      "Approved",
+      "Eventual",
+      "Stopped jobs",
+      "Avg duration",
+      "Escape rate",
+      "Group (first, second)",
+      "Moved issues",
+      "Planned, Unplanned",
+      "Runaway",
+      "Usage",
+    ]);
+    expect(Array.from(card!.querySelectorAll("tbody tr"), row => row.querySelectorAll("td")[1]!.textContent)).toEqual([
+      "One run that the orchestrator started: a plan, a build, a review fix, or a knowledge graph refresh.",
+      "Completed: the job finished its work. Failed: the job failed, or its pull request was not approved. A job that timed out or did not start is in neither column.",
+      "Issues whose pull request was merged and that the orchestrator then set to Done.",
+      "Planning writes the plan. Implementation writes the code. Review checks the code.",
+      "One start of the AI agent for one task. One call can contain many model requests.",
+      "The tokens sent to the model, cache tokens included.",
+      "A cost calculated from the price list, for calls that reported no cost. A cost cell shows the total, then the estimate part of it.",
+      "One cycle of implement and review inside a job.",
+      "The share of jobs that the review approved at the first pass. A job with no known first result is not counted.",
+      "The share of jobs whose last review in the run approved the change. It is not a GitHub approval and not a merge.",
+      "The share of issues with at least one approved job.",
+      "Jobs that ended with no result: timed out, cancelled, or no report.",
+      "The average time from the start of a job to its end. It includes the wait for a machine.",
+      "The share of merged pull requests that needed a human commit or a blocking review finding after the AI review approved them.",
+      "The first or the second row of models of a stage in the project settings. Issues go to the two groups by turn, with the share that the project sets.",
+      "Issues that did not run on the model of their group. Their jobs are not in the figures of the group.",
+      "A job is planned when its issue had a planning job before it.",
+      "An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.",
+      "Complete: both token counts are known. Partial: one is known. Unavailable: none is known.",
+    ]);
+    const body = dom.window.document.querySelector(".page-body")!;
+    expect(body.lastElementChild!.id).toBe("reports-glossary");
   });
 
   it("has a days selector with 7, 30, and 90 options", () => {
