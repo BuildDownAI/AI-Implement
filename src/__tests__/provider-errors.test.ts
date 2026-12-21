@@ -9,13 +9,18 @@ import {
 import { CodexStreamParser } from "../pipeline/codex-stream.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 import type { LLMResult } from "../pipeline/types.js";
+import { pinnedRunnerVersion } from "./helpers/pinned-runner-version.js";
 
 /**
- * The recorded provider answers of Claude Code 2.1.293 and Codex 0.159.2 (the pinned
- * versions in Dockerfile.session), read through each tool's real parser. Every recording
- * ended with exit code 1 (the Claude and Codex exec processes, and the adapter's failure).
+ * The recorded provider answers of the pinned Claude Code and Codex versions (the ARGs in
+ * Dockerfile.session), read through each tool's real parser. Every recording ended with exit
+ * code 1 (the Claude and Codex exec processes, and the adapter's failure).
  */
 const FIXTURES = new URL("./fixtures/provider-errors/", import.meta.url);
+const CLAUDE_VERSION = pinnedRunnerVersion("CLAUDE_CODE_VERSION");
+const CODEX_VERSION = pinnedRunnerVersion("CODEX_CLI_VERSION");
+const CLAUDE_FOLDER = `claude-${CLAUDE_VERSION}`;
+const CODEX_EXEC_FOLDER = `codex-exec-${CODEX_VERSION}`;
 const CTX = { stage: "implement", attempt: 1, expectsStructuredOutput: false };
 
 function fixtureLines(folder: string, file: string): string[] {
@@ -68,15 +73,15 @@ const CODEX_EXEC_CASES: Array<[file: string, code: string]> = [
   ["api_rate", "PROVIDER_RATE_LIMITED"],
 ];
 
-describe("Claude Code 2.1.293 recorded provider answers", () => {
+describe(`Claude Code ${CLAUDE_VERSION} recorded provider answers`, () => {
   it.each(CLAUDE_CASES)("%s.jsonl gives %s", (file, code) => {
-    const record = classifyLlmResult(claudeResult("claude-2.1.293", file), CTX);
+    const record = classifyLlmResult(claudeResult(CLAUDE_FOLDER, file), CTX);
     expect(record.code).toBe(code);
   });
 
   it("reads the status but no limit from a short 429 that carries no api_error", () => {
     expect(extractProviderError(
-      fixtureLines("claude-2.1.293", "rate_429").map((line) => parseLine(line)).filter((e): e is StreamEvent => e !== null),
+      fixtureLines(CLAUDE_FOLDER, "rate_429").map((line) => parseLine(line)).filter((e): e is StreamEvent => e !== null),
     )).toEqual({ httpStatus: 429 });
   });
 
@@ -93,13 +98,13 @@ describe("Claude Code 2.1.293 recorded provider answers", () => {
   });
 });
 
-describe("Codex exec 0.159.2 recorded provider answers", () => {
+describe(`Codex exec ${CODEX_VERSION} recorded provider answers`, () => {
   it.each(CODEX_EXEC_CASES)("%s.jsonl gives %s", (file, code) => {
-    const record = classifyLlmResult(codexExecResult("codex-exec-0.159.2", file), CTX);
+    const record = classifyLlmResult(codexExecResult(CODEX_EXEC_FOLDER, file), CTX);
     expect(record.code).toBe(code);
   });
 
   it("reads the status from the fixed unexpected-status form", () => {
-    expect(codexExecResult("codex-exec-0.159.2", "api_404").providerError).toEqual({ httpStatus: 404 });
+    expect(codexExecResult(CODEX_EXEC_FOLDER, "api_404").providerError).toEqual({ httpStatus: 404 });
   });
 });
