@@ -18,8 +18,10 @@ export const reportsHtml = `
   <div class="page-body">
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Fleet by repo</h2>
-        <div class="card-subtitle"><span id="reports-repo-count">&mdash;</span> &middot; One row for each repo of this orchestrator</div>
+        <div>
+          <h2 class="card-title">Fleet by repo</h2>
+          <div class="card-subtitle"><span id="reports-repo-count">&mdash;</span> &middot; One row for each repo of this orchestrator</div>
+        </div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -33,8 +35,10 @@ export const reportsHtml = `
     </div>
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Fleet by model</h2>
-        <div class="card-subtitle">One row for each stage and model. The result columns have a value only for the implementation stage.</div>
+        <div>
+          <h2 class="card-title">Fleet by model</h2>
+          <div class="card-subtitle">One row for each stage and model. The result columns have a value only for the implementation stage.</div>
+        </div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -45,16 +49,22 @@ export const reportsHtml = `
       </div>
     </div>
     <div class="card hidden" id="reports-ab-test">
-      <div class="card-header"><h2 class="card-title">A/B test</h2>
-        <div class="card-subtitle">Each project sends its issues by turn to the first or the second row of models of a stage, with the share that the project sets. A moved issue did not run on the model of its group. It stays in the Issues count and is not in the other figures.</div></div>
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">A/B test</h2>
+          <div class="card-subtitle">Each project sends its issues by turn to the first or the second row of models of a stage, with the share that the project sets. A moved issue did not run on the model of its group. It stays in the Issues count and is not in the other figures.</div>
+        </div>
+      </div>
       <div class="card-body tight"><table class="tbl">
         <tbody id="reports-ab-test-body"></tbody>
       </table></div>
     </div>
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Outcomes</h2>
-        <div class="card-subtitle">Results of the jobs that write code</div>
+        <div>
+          <h2 class="card-title">Outcomes</h2>
+          <div class="card-subtitle">Results of the jobs that write code</div>
+        </div>
       </div>
       <div class="card-body">
         <div class="kpi-grid">
@@ -78,8 +88,10 @@ export const reportsHtml = `
     </div>
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Planning A/B</h2>
-        <div class="card-subtitle">Jobs of issues that had a planning job before, compared with jobs that had none</div>
+        <div>
+          <h2 class="card-title">Planning A/B</h2>
+          <div class="card-subtitle">Jobs of issues that had a planning job before, compared with jobs that had none</div>
+        </div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -92,8 +104,10 @@ export const reportsHtml = `
     </div>
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Runaways</h2>
-        <div class="card-subtitle">Issues that are not merged and have 3 or more jobs, or 3 or more failures in a row</div>
+        <div>
+          <h2 class="card-title">Runaways</h2>
+          <div class="card-subtitle">Issues that are not merged and have 3 or more jobs, or 3 or more failures in a row</div>
+        </div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -107,8 +121,10 @@ export const reportsHtml = `
     </div>
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">Agent attribution</h2>
-        <div class="card-subtitle">The last agent call of each job &middot; <span id="reports-attr-count">&mdash;</span></div>
+        <div>
+          <h2 class="card-title">Agent attribution</h2>
+          <div class="card-subtitle">The last agent call of each job &middot; <span id="reports-attr-count">&mdash;</span></div>
+        </div>
       </div>
       <div class="card-body tight">
         <table class="tbl">
@@ -135,6 +151,7 @@ export const reportsHtml = `
             <tr><td>Stage</td><td>Planning writes the plan. Implementation writes the code. Review checks the code.</td></tr>
             <tr><td>Call</td><td>One start of the AI agent for one task. One call can contain many model requests.</td></tr>
             <tr><td>Tokens in</td><td>The tokens sent to the model, cache tokens included.</td></tr>
+            <tr><td>Tokens out</td><td>The tokens that the model wrote.</td></tr>
             <tr><td>Estimate</td><td>A cost calculated from the price list, for calls that reported no cost. A cost cell shows the total, then the estimate part of it.</td></tr>
             <tr><td>Pass</td><td>One cycle of implement and review inside a job.</td></tr>
             <tr><td>One-shot</td><td>The share of jobs that the review approved at the first pass. A job with no known first result is not counted.</td></tr>
