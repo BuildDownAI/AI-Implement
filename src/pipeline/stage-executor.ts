@@ -115,7 +115,7 @@ export interface StageExecutorOptions {
   modelSettings?: ModelSettings;
 }
 
-/** Provider failures that permit trying the next configured account. Planning uses model fallback only. */
+/** Provider failures that permit trying the next configured account. Every stage may move; an `otherRow` call (the plan check) never does. */
 export const ACCOUNT_FALLBACK_CODES: ReadonlySet<string> = new Set([
   "ACCOUNT_USAGE_LIMIT", "PROVIDER_AUTH", "PROVIDER_CONFIG",
 ]);
@@ -145,10 +145,6 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   const effectiveAccounts = new Map<StageName, StageAccount>();
   const usedAccounts = new Map<StageName, Set<string>>();
   const switchOnFailure = (stage: StageName, failure?: FailureRecord) => {
-    if (stage === "planning") {
-      switchOnOverload(stage, failure);
-      return;
-    }
     const current = effectiveAccounts.get(stage)?.accountProfileId ?? snapshot.stages[stage].accountProfileId;
     const used = usedAccounts.get(stage) ?? new Set([current]);
     usedAccounts.set(stage, used);
@@ -253,10 +249,13 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = requireStage(params.agentStage);
-      // A transient other-row call uses the first frozen fallback entry for this call only.
-      // It never enters `effectiveAccounts`/`effectiveModels`, so a later call keeps the
-      // stage's own selection even when this one fails (AII-2525).
-      const otherRowAccount = params.otherRow ? options.accountFallbacks?.[stage]?.[0] : undefined;
+      // A transient other-row call uses the frozen entry marked `otherRow` for this call
+      // only; without one it uses the stage's own account. It never enters
+      // `effectiveAccounts`/`effectiveModels`, so a later call keeps the stage's own
+      // selection even when this one fails (AII-2525).
+      const otherRowAccount = params.otherRow
+        ? options.accountFallbacks?.[stage]?.find(entry => entry.otherRow === true)
+        : undefined;
       const account = otherRowAccount ?? effectiveAccounts.get(stage);
       const selection = {
         ...snapshot.stages[stage], ...account,

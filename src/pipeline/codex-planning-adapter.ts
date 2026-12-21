@@ -376,6 +376,35 @@ function hasHttp401(err: unknown, depth = 0): boolean {
   return Object.values(err).some((v) => hasHttp401(v, depth + 1));
 }
 
+/**
+ * The first numeric `httpStatusCode` at depths 0 to 3, mirroring `hasHttp401`'s traversal.
+ * A sibling of it rather than a replacement: `hasHttp401` must keep finding a later 401
+ * even when an earlier field carries another status, and this record comes from
+ * `codexErrorInfo`, not from unrelated fields of the turn error.
+ */
+function findHttpStatus(info: unknown, depth = 0): number | undefined {
+  if (!isRecord(info) || depth > 3) return undefined;
+  if (typeof info.httpStatusCode === "number") return info.httpStatusCode;
+  for (const v of Object.values(info)) {
+    const found = findHttpStatus(v, depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/**
+ * The provider fault of a failed app-server turn (AII-2548), read only from `codexErrorInfo`.
+ * The string `"usageLimitExceeded"` means an account limit; otherwise a numeric
+ * `httpStatusCode` nested in the object is the HTTP status of the failed request.
+ */
+function providerErrorOf(err: unknown): LLMResult["providerError"] | undefined {
+  if (!isRecord(err)) return undefined;
+  const info = err.codexErrorInfo;
+  if (info === "usageLimitExceeded") return { limitReached: true };
+  const httpStatus = findHttpStatus(info);
+  return httpStatus !== undefined ? { httpStatus } : undefined;
+}
+
 type FailCode =
   | "protocol_error"
   | "malformed_message"
@@ -422,6 +451,10 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
     let turnId: string | null = null;
     let sawHttp401 = false;
     let tokenExpired = false;
+    // An `error` notification with `willRetry: false` is not a bound notification, so it can
+    // arrive before the turn acknowledgement. Its turn id is retained and checked against the
+    // acknowledged turn before the record is used (AII-2548).
+    let pendingProviderError: { turnId: string | null; error: NonNullable<LLMResult["providerError"]> } | null = null;
     // Events for the right thread that outrun the turn/start acknowledgement; replayed once the turn id is known.
     const deferred: Array<() => void> = [];
     let nextId = 1;
@@ -457,9 +490,14 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
       io.halt.removeEventListener("abort", onHalt);
       resolveRun(outcome);
     };
-    const fail = (code: FailCode, markUnsafe = false, detail?: string): void => {
+    const fail = (
+      code: FailCode,
+      markUnsafe = false,
+      detail?: string,
+      providerError?: LLMResult["providerError"],
+    ): void => {
       if (markUnsafe) unsafe = true;
-      settle(failure(code, unsafe, code === "stdin_failed" ? "stdin" : null, input, detail));
+      settle(failure(code, unsafe, code === "stdin_failed" ? "stdin" : null, input, detail, providerError));
     };
 
     const send = (msg: Record<string, unknown>): void => {
@@ -640,7 +678,24 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
     };
 
     const onNotification = (method: string, params: unknown): void => {
-      if (method === "error" && isRecord(params) && hasHttp401(params.error)) sawHttp401 = true;
+      if (method === "error" && isRecord(params)) {
+        if (hasHttp401(params.error)) sawHttp401 = true;
+        // Only a non-retried error decides; a `willRetry: true` error is about to be tried again.
+        if (params.willRetry === false && params.threadId === threadId) {
+          const error = providerErrorOf(params.error);
+          if (error) {
+            const notificationTurnId = typeof params.turnId === "string" ? params.turnId : null;
+            // Before the turn acknowledgement the active turn id is unknown; retain the
+            // notification's own id and validate it when the failed turn arrives. Once known,
+            // a candidate for any other turn is ignored outright.
+            if (turnId === null) {
+              pendingProviderError = { turnId: notificationTurnId, error };
+            } else if (notificationTurnId === turnId) {
+              pendingProviderError = { turnId, error };
+            }
+          }
+        }
+      }
       if (!BOUND_NOTIFICATIONS.has(method)) return;
       if (!isRecord(params)) return fail("malformed_message", true);
       if (method === "thread/tokenUsage/updated") {
@@ -678,7 +733,13 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
       if (status === "failed") {
         const err = isRecord(turn.error) && typeof turn.error.message === "string" ? turn.error.message : undefined;
         if (sawHttp401 || hasHttp401(turn.error)) tokenExpired = true;
-        return fail("turn_failed", false, err);
+        // The failed turn's own error wins; a pending notification is used only when it names
+        // this turn, which also rejects one that arrived before the acknowledgement.
+        const fromTurn = providerErrorOf(turn.error);
+        const fromPending = pendingProviderError && pendingProviderError.turnId === turnId
+          ? pendingProviderError.error
+          : undefined;
+        return fail("turn_failed", false, err, fromTurn ?? fromPending);
       }
       if (status === "interrupted") return fail("turn_interrupted");
       return fail("protocol_error", false, "turn status not known");
@@ -780,7 +841,14 @@ function runSession(input: CodexTransportRunInput, policy: CodexProtocolPolicy):
   });
 }
 
-function failure(code: FailCode, sawUnsafe: boolean, stopReason: "stdin" | null, input: CodexTransportRunInput, detail?: string): CodexTransportResult {
+function failure(
+  code: FailCode,
+  sawUnsafe: boolean,
+  stopReason: "stdin" | null,
+  input: CodexTransportRunInput,
+  detail?: string,
+  providerError?: LLMResult["providerError"],
+): CodexTransportResult {
   const safeDetail = detail
     ? `: ${redactSecrets(input.redact(stripRouterMetadata(detail))).replace(/\s+/g, " ").slice(0, PLANNING_LIMITS.errorChars)}`
     : "";
@@ -800,6 +868,7 @@ function failure(code: FailCode, sawUnsafe: boolean, stopReason: "stdin" | null,
     },
     terminalStatus: { subtype: "error", isError: true },
     signal: null,
+    ...(providerError ? { providerError } : {}),
   };
   return { result, sawUnsafe, stopReason };
 }

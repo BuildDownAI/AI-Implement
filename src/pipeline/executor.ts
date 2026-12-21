@@ -17,6 +17,7 @@ import {
   formatEvent,
   finalText,
   extractErrorMessage,
+  extractProviderError,
   extractSessionId,
   finalStructuredOutput,
   extractTerminalStatus,
@@ -1082,6 +1083,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
         if (stderr.trim()) console.error("[claude] stderr:", stderr.trim());
         const telemetry = extractTelemetry(events);
         const errorMessage = extractErrorMessage(events);
+        const providerError = extractProviderError(events);
         console.log(summaryLine(telemetry));
         if (errorMessage) console.log(`[claude] error: ${errorMessage}`);
         if (timeoutStop) {
@@ -1103,6 +1105,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
               sessionId: extractSessionId(events),
               stdout: stripRouterMetadata(finalText(events)),
               errorMessage,
+              ...(providerError ? { providerError } : {}),
               stderr,
               exitCode: code ?? 1,
               tokensUsed: (telemetry.tokensIn ?? 0) + (telemetry.tokensOut ?? 0),
@@ -1127,6 +1130,7 @@ export class ClaudeCliExecutor implements LLMExecutor {
           sessionId: extractSessionId(events),
           stdout: stripRouterMetadata(finalText(events)),
           errorMessage,
+          ...(providerError ? { providerError } : {}),
           stderr,
           exitCode: code ?? 1,
           tokensUsed: (telemetry.tokensIn ?? 0) + (telemetry.tokensOut ?? 0),

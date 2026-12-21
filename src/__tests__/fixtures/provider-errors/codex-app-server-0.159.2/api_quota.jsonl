@@ -1,0 +1,2 @@
+{"method":"error","params":{"error":{"message":"Quota exceeded. Check your plan and billing details.","codexErrorInfo":"usageLimitExceeded"},"willRetry":false,"threadId":"THREAD","turnId":"TURN"}}
+{"method":"turn/completed","params":{"threadId":"THREAD","turn":{"id":"TURN","status":"failed","error":{"message":"Quota exceeded. Check your plan and billing details.","codexErrorInfo":"usageLimitExceeded"}}}}

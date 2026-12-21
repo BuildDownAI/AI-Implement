@@ -298,9 +298,9 @@ The planning writer of `agentConfig` is `launchPlanningSession` (`src/planning-l
 
 - **Production entry takes no options.** `runPlanning()` finds its snapshot and protected grant in the envelope and its dispatch context in `AI_IMPLEMENT_MODEL_AUTH_*`. A snapshot with no grant is `bootstrap_missing`; a grant with no snapshot is `snapshot_incomplete`. The local default entry has no credential source, so a snapshot there fails closed (`bootstrap_missing`) until the caller passes `configured.localCredentialPort`.
 - **Invalid configured intent is judged first.** A present envelope that shows configured intent (`agentConfig` or `credentials.modelAuthGrant`) but does not decode reports `Configured planning failed (invalid_snapshot)` through the normal result callback, before any `ISSUE_*` env lookup, prompt, write-policy, auth or model work, and never uses the legacy executor. A malformed envelope with no such signal keeps the legacy env fallback.
-- **Claude write policy is preserved.** The guarded `ClaudeCliExecutor` (trusted `--tools Read,Glob,Grep,Write`, `--settings` hook inserted before `-p`) is the `legacy` handed to `createExecutor`, which uses it for Claude stages; the policy directory is removed in a `finally`. Codex planning uses its native driver and receives no Claude flags or policy.
+- **Claude write policy is preserved.** The guarded `ClaudeCliExecutor` (trusted `--tools Read,Glob,Grep,Write`, `--settings` hook inserted before `-p`) is the `legacy` handed to `createExecutor`, which uses it for Claude stages; the policy directory is removed in a `finally`. Every configured planner gets the guard before the executor is made, and a run where it cannot be set up stops (`Planning write policy could not be set up; planning was not started`), because a call can move to a Claude account. Codex planning uses its native driver and receives no Claude flags itself.
 - **Lifecycle ownership.** Managed planning owns the client: after the executor returns (child stopped) it calls `finish("completed" | "failed")`, which holds instead when a child may be live or a checkpoint is uncertain. `runPlanningLocally` finishes a client it built from a credential port; an injected `configured.modelAuthClient` stays with the caller.
-- **Safe failures.** Only a bounded category reaches `failureReason` / `diagnostics` (`Configured planning failed (<category>)`); the planning call has no retry on another profile, and a study call that fails ends the study, never the run. Success still requires a readable Markdown file under `ai-output/comments`.
+- **Safe failures.** Only a bounded category reaches `failureReason` / `diagnostics` (`Configured planning failed (<category>)`); a study or plan call that moves to the next account is repeated there, and a study call that fails ends the study, never the run. Success still requires a readable Markdown file under `ai-output/comments`.
 
 ### Verifying masking in real Actions logs (AII-984)
 
@@ -443,27 +443,37 @@ clear fallback models from every stored configuration.
 
 
 The optional `run_config.accountFallbacks` carries the ordered account fallback
-lists frozen in `resolved_config_json.accountFallbacks`. Each stage maps to an
-array of complete entries: `{accountProfileId, profileRevision, agent, provider,
-authMode, model}`. Preparation returns the stored list unchanged on reuse and
-`managedRunConfigFields` copies it into every managed launch envelope. Absent or
-empty lists mean no fallback accounts; the snapshot schema is unchanged. The
-strict copier rejects unknown stages, missing fields and extra keys with the fixed
-error `invalid run_config.accountFallbacks`, without echoing input values. Older
-runners ignore the new optional field. For `planning` the list holds at most the other
-A/B row's entry (row 1 carries row 2, row 2 carries row 1); a run without a planning A/B
-record, or on GitHub Actions, carries no planning list. A `plan-check` call reads it
-through `InvokeParams.otherRow`.
+lists frozen in `resolved_config_json.accountFallbacks`. Every stage uses one
+order: its own account, then the other A/B row, then the remaining accounts. Each
+stage maps to an array of complete entries: `{accountProfileId, profileRevision,
+agent, provider, authMode, model}`, plus the optional `otherRow: true` on the
+planning entry that is the other A/B row. Preparation returns the stored list
+unchanged on reuse and `managedRunConfigFields` copies it into every managed
+launch envelope. Absent or empty lists mean no fallback accounts; the snapshot
+schema is unchanged. The strict copier rejects unknown stages, missing fields and
+extra keys with the fixed error `invalid run_config.accountFallbacks`, without
+echoing input values; it keeps `otherRow` only when it is exactly `true` and
+refuses every other value. Older runners ignore the new optional field and refuse
+the `otherRow` key, so the runner image of a release is published before the
+orchestrator deploys. For `planning` the entry of the other A/B row is marked
+(row 1 carries entry 2, row 2 carries entry 1) when it is usable and can supply a
+different model or provider. Without a planning A/B record the planning list
+still holds the remaining eligible accounts in order, with no entry marked, so
+the plan check uses the stage's own account; an issue that names its planning
+model keeps no planning list, and GitHub Actions carries none. A `plan-check`
+call reads only the marked entry through `InvokeParams.otherRow`, and uses the
+stage's own account when no entry is marked.
 
 The same credential grant binds the chosen profile and every fallback profile for
-each stage, within the 16-binding cap. Preparation trims fallback tails across
-stages to fit the cap while preserving each chosen account and fallback prefix.
+each stage, within the 16-binding cap. Preparation trims unmarked fallback tails
+across stages to fit the cap while preserving each chosen account, its fallback
+prefix, and the planning entry marked `otherRow: true` with its binding.
 Preparation checks credential readiness only for the chosen profile;
 fallback credentials are issued only on checkout. The model-auth server authorizes
 fallbacks from the frozen row's provider, revision and auth mode after checking the
 grant binding. No credential values or credential references enter this list.
-The runner forwards it to stage executor options. Implement and review switch to
-the next account when an account reaches its usage limit; exhausted accounts stop
+The runner forwards it to stage executor options. Implement, review and planning switch to
+the next account on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG` (planning repeats the failed study or plan call there; the plan check never moves); exhausted accounts stop
 the stage, preserving partial work for a draft PR when available.
 
 

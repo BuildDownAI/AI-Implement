@@ -155,6 +155,8 @@ export class CodexStreamParser {
   private stderrText = "";
   /** First terminal error text (`error` / `turn.failed`), redacted and bounded; the provider's own reason for failing. */
   private errorText: string | null = null;
+  /** HTTP status from the first error text that starts with `unexpected status <n>` (AII-2548). */
+  private httpStatus: number | null = null;
 
   threadId: string | null = null;
   /** A `turn.failed` / `error` event carried `401 Unauthorized`: the provider rejected the access token. */
@@ -265,6 +267,12 @@ export class CodexStreamParser {
 
   private noteError(message: unknown): void {
     if (typeof message === "string" && /401 Unauthorized/i.test(message)) this.tokenExpired = true;
+    if (this.httpStatus === null && typeof message === "string") {
+      // Codex exec writes the status in a fixed form at the start of the text. A reconnect
+      // notice such as `Reconnecting… (unexpected status 404 …)` does not start with it.
+      const match = /^unexpected status (\d{3})\b/.exec(message.trim());
+      if (match) this.httpStatus = Number(match[1]);
+    }
     if (this.errorText !== null || typeof message !== "string" || !message.trim()) return;
     this.errorText = truncate(redactSecrets(stripRouterMetadata(message.trim())), ERROR_MESSAGE_MAX);
   }
@@ -412,6 +420,9 @@ export class CodexStreamParser {
       ...(structuredOutput !== undefined ? { structuredOutput } : {}),
       ...(this.terminalStatus ? { terminalStatus: this.terminalStatus } : {}),
       ...(this.errorText !== null ? { errorMessage: this.errorText } : {}),
+      ...(this.httpStatus !== null && this.terminalStatus?.isError === true
+        ? { providerError: { httpStatus: this.httpStatus } }
+        : {}),
       ...(proc.signal !== undefined ? { signal: proc.signal } : {}),
     };
   }

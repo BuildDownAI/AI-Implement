@@ -2376,10 +2376,12 @@ describe("other-row call and per-call effort (AII-2525)", () => {
   const OTHER = {
     accountProfileId: "p-other", profileRevision: 3, agent: "claude" as const,
     provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other",
+    otherRow: true as const,
   };
   const B = {
     accountProfileId: "B", profileRevision: 2, agent: "claude" as const,
     provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-next",
+    otherRow: true as const,
   };
   const overload = (stage: string) => ({
     category: "transient" as const, code: "PROVIDER_OVERLOADED", stage, attempt: 1, retryable: false,
@@ -2389,7 +2391,7 @@ describe("other-row call and per-call effort (AII-2525)", () => {
   beforeEach(() => resetJobAccounting());
   afterEach(() => resetJobAccounting());
 
-  it("runs the call with entry 0's agent, provider, model and profile and records plan-check", async () => {
+  it("runs the call with the marked entry's agent, provider, model and profile and records plan-check", async () => {
     const claude = fakeExec();
     const codex = fakeExec();
     const ex = createStageExecutor({
@@ -2410,11 +2412,41 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
   });
 
+  it("uses the marked entry even when it is not the first fallback", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const unmarked = { ...OTHER, accountProfileId: "p-unmarked", model: "claude-unmarked", otherRow: undefined };
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [unmarked, OTHER] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-other" });
+    expect(codex.invoke).not.toHaveBeenCalled();
+    expect(result.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+  });
+
   it("uses the stage's own selection when no entry exists", async () => {
     const claude = fakeExec();
     const codex = fakeExec();
     const ex = createStageExecutor({
       workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+    expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it("uses the stage's own selection when the list has no marked entry", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const unmarked = { ...OTHER, accountProfileId: "p-unmarked", model: "claude-unmarked", otherRow: undefined };
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [unmarked] },
       createClaude: () => claude as never, createCodex: () => codex,
     });
     const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
@@ -2466,6 +2498,38 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     const next = await ex.invoke({ ...base, agentStage: "implementation" });
     expect(next.attribution).toMatchObject({ profileId: "p-impl", model: "claude-impl" });
     expect(auth.invoke.mock.calls.map(call => call[0])).toEqual(["B", "p-impl"]);
+  });
+
+  it("keeps the planning account after a usage-limited planning other-row call", async () => {
+    const failure = { ...overload("planning"), code: "ACCOUNT_USAGE_LIMIT", category: "auth" as const };
+    const claude = fakeExec();
+    claude.invoke.mockResolvedValueOnce({ ...ok, failure });
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(result.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it.each(["ACCOUNT_USAGE_LIMIT", "PROVIDER_AUTH", "PROVIDER_CONFIG"])("moves planning to the next account after %s", async (code) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const failure = { ...overload("planning"), code, category: "auth" as const };
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce({ ...ok, exitCode: 1, failure });
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-other" });
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+    log.mockRestore();
   });
 
   it("replaces a saved Claude effort for one call and keeps the other saved settings", async () => {
@@ -2528,6 +2592,7 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     const otherCodex = {
       accountProfileId: "p-other-codex", profileRevision: 4, agent: "codex" as const,
       provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-other",
+      otherRow: true as const,
     };
     const settings: ModelSettings = {
       "gpt-other": { codexConfig: { model_reasoning_effort: "low", model_reasoning_summary: "concise" } },

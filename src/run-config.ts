@@ -119,7 +119,8 @@ export function copyAccountFallbacks(value: unknown): AccountFallbacks | undefin
     if (!(STAGE_NAMES as readonly string[]).includes(stage) || !Array.isArray(entries)) return fail();
     const copied: StageAccount[] = [];
     for (const entry of entries) {
-      if (!isRec(entry) || Object.keys(entry).length !== keys.length || Object.keys(entry).some(k => !keys.includes(k))
+      if (!isRec(entry) || Object.keys(entry).some(k => !keys.includes(k) && k !== "otherRow")
+        || (Object.prototype.hasOwnProperty.call(entry, "otherRow") && entry.otherRow !== true)
         || typeof entry.accountProfileId !== "string" || !entry.accountProfileId.trim()
         || !Number.isSafeInteger(entry.profileRevision) || (entry.profileRevision as number) < 1
         || !["claude", "codex"].includes(entry.agent as string)
@@ -127,7 +128,8 @@ export function copyAccountFallbacks(value: unknown): AccountFallbacks | undefin
         || !["anthropic-api-key", "bedrock", "claude-subscription", "openai-api-key", "codex-subscription", "openrouter-api-key"].includes(entry.authMode as string)
         || typeof entry.model !== "string" || !entry.model.trim()) return fail();
       copied.push({ accountProfileId: entry.accountProfileId, profileRevision: entry.profileRevision,
-        agent: entry.agent, provider: entry.provider, authMode: entry.authMode, model: entry.model } as StageAccount);
+        agent: entry.agent, provider: entry.provider, authMode: entry.authMode, model: entry.model,
+        ...(entry.otherRow === true ? { otherRow: true as const } : {}) } as StageAccount);
     }
     if (copied.length) out[stage as StageName] = copied;
   }
