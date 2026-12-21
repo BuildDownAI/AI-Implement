@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { cpSync, rmSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, rmSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, openAsBlob } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseSourceResults } from "../../kg-source-results.js";
 import type { SourceResult } from "../../kg-source-results.js";
@@ -21,7 +22,7 @@ export class KgIngestError extends Error {
 const MAX_TAIL_LINES = 40;
 const MAX_TAIL_BYTES = 8192;
 
-const SIGNAL_TOKENS = new Set(["commits:", "prs:", "pr_error:", "people:", "issues:", "tracker:"]);
+const SIGNAL_TOKENS = new Set(["commits:", "prs:", "pr_error:", "people:", "issues:", "tracker:", "KG_PR_CACHE:"]);
 
 /** Returns true for lines that name a result or a cause worth echoing to the run log. */
 export function isSignalLine(line: string): boolean {
@@ -50,6 +51,10 @@ interface KgIngestInputs extends Record<string, unknown> {
   /** Short-lived installation token forwarded as GH_TOKEN to the ingest subprocess so
    *  gh commands (e.g. gh pr list) can authenticate. Sourced from ctx.data.dependencyToken. */
   ghToken?: string;
+  /** Bare orchestrator URL, used to fetch and store the pull request cache. */
+  callbackUrl?: string;
+  /** Injectable fetch for testing. */
+  fetchImpl?: typeof fetch;
   /** Injectable spawn for testing. */
   spawnImpl?: SpawnImplFn;
   /** Injectable writeFileSync for testing. */
@@ -156,6 +161,8 @@ export const kgIngestStep: StepModule<KgIngestInputs, KgIngestOutputs> = {
       codeRepoDir,
       reposRootDir,
       ghToken,
+      callbackUrl,
+      fetchImpl,
       spawnImpl,
       writeFileSyncImpl: writeFn = writeFileSync,
       mkdirSyncImpl: mkdirFn = (p, o) => mkdirSync(p, o),
@@ -247,10 +254,38 @@ export const kgIngestStep: StepModule<KgIngestInputs, KgIngestOutputs> = {
     // not leftover venv-setup or pip-install lines.
     tailBuffer.length = 0;
 
+    // The cache only saves GitHub requests, so a failed fetch or store is logged and the
+    // refresh goes on. Without a callback URL (the local dev harness) neither runs.
+    const progressToken = process.env.RUN_PROGRESS_TOKEN?.trim();
+    const fetchFn = fetchImpl ?? fetch;
+    const cacheUrl = callbackUrl ? `${callbackUrl.replace(/\/$/, "")}/api/runner/kg-pr-cache` : null;
+    const prCacheInput = join(workspaceDir, "pr-cache.in.json.gz");
+    let prCacheLoaded = false;
+
+    if (cacheUrl && progressToken) {
+      try {
+        const response = await fetchFn(cacheUrl, {
+          headers: { Authorization: `Bearer ${progressToken}` },
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (response.status === 200) {
+          // Write the whole body before passing the flag: a truncated file must never reach the CLI.
+          await writeFile(prCacheInput, Buffer.from(await response.arrayBuffer()));
+          prCacheLoaded = true;
+        } else {
+          await response.body?.cancel();
+          console.log(`[kg-ingest] pr cache: GET HTTP ${response.status}`);
+        }
+      } catch (err) {
+        console.log(`[kg-ingest] pr cache: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     const ingestArgs = ["-m", "kg_ingest", "refresh"];
     if (inputs.kgBaseMode) ingestArgs.push("--no-embed");
     if (codeRepoDir) ingestArgs.push("--code-repo", codeRepoDir);
     if (reposRootDir) ingestArgs.push("--repos-root", reposRootDir);
+    if (prCacheLoaded) ingestArgs.push("--pr-cache", prCacheInput);
 
     const trackerDataFile = join(workspaceDir, "tracker-data.json");
     if (existsFn(trackerDataFile)) ingestArgs.push("--tracker-data", trackerDataFile);
@@ -266,6 +301,26 @@ export const kgIngestStep: StepModule<KgIngestInputs, KgIngestOutputs> = {
     const logLines: string[] = [];
     const aiOutputDir = join(workspaceDir, "ai-output");
     mkdirFn(aiOutputDir, { recursive: true });
+
+    // The ingest writes the cache also on a failed run, and every entry is good GitHub data,
+    // so the upload runs whatever the exit code. Its own failures only log.
+    async function storePrCache(): Promise<void> {
+      if (!cacheUrl || !progressToken) return;
+      try {
+        const cacheFile = join(aiOutputDir, "pr-cache.json.gz");
+        if (!existsFn(cacheFile)) return;
+        const response = await fetchFn(cacheUrl, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${progressToken}`, "Content-Type": "application/gzip" },
+          body: await openAsBlob(cacheFile),
+          signal: AbortSignal.timeout(120_000),
+        });
+        await response.body?.cancel();
+        if (!response.ok) console.log(`[kg-ingest] pr cache: PUT HTTP ${response.status}`);
+      } catch (err) {
+        console.log(`[kg-ingest] pr cache: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -302,6 +357,7 @@ export const kgIngestStep: StepModule<KgIngestInputs, KgIngestOutputs> = {
       });
     } finally {
       writeFn(join(aiOutputDir, "kg-ingest.log"), logLines.join("\n"));
+      await storePrCache();
     }
 
     const durationSec = (Date.now() - start) / 1000;

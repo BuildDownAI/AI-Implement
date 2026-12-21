@@ -6,6 +6,7 @@ import { createClaudeReviewStart, claudeReviewStartClient } from "./restate/clau
 import { createMergeCapture, createMergeCaptureSender, mergeCaptureClient } from "./restate/merge-capture.js";
 import { capturePrMerge, markCaptureGone } from "./merge-capture.js";
 import { handleKgPackageUpload } from "./kg-package-upload.js";
+import { handleKgPrCachePut, handleKgPrCacheGet } from "./kg-pr-cache.js";
 import { DATA_ROOT as KG_PACKAGE_DATA_ROOT } from "./kg-refresh.js";
 import { resolveKgRefreshSource, setBootKgRefreshSource, kgRefreshRunRepo, getBootKgRefreshSource } from "./kg-refresh-source.js";
 import { getStardogValues } from "./kg-graph-source.js";
@@ -3864,6 +3865,20 @@ export function startServer(
         dataRoot: KG_PACKAGE_DATA_ROOT,
       }).catch(err => {
         console.error("[kg-package] Unhandled error", err);
+        if (!res.headersSent) { res.writeHead(500); res.end(); }
+      });
+      return;
+    }
+
+    // KG pull request cache — progress token authenticated, kg-refresh phase only. One global
+    // file, so it serves both base and KG-repo modes; the workflow never removes it.
+    if (url === "/api/runner/kg-pr-cache" && (req.method === "PUT" || req.method === "GET")) {
+      const handler = req.method === "PUT" ? handleKgPrCachePut : handleKgPrCacheGet;
+      void handler(req, res, {
+        secret: config.runnerTokenSecret ?? "",
+        dataRoot: KG_PACKAGE_DATA_ROOT,
+      }).catch(err => {
+        console.error("[kg-pr-cache] Unhandled error", err);
         if (!res.headersSent) { res.writeHead(500); res.end(); }
       });
       return;

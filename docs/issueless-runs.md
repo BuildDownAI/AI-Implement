@@ -317,6 +317,10 @@ Each secondary repo is cloned using a bare `https://github.com/<slug>.git` URL. 
 
 The `kg-ingest` step passes `--repos-root <workspaceDir>/repos` to `python -m kg_ingest refresh` only when `clone-secondary-repos` actually ran (i.e., was not skipped). The step is skipped when `sources.yml` has no `secondary_repos` entries or when `dependency-auth` did not acquire a token; in those cases `--repos-root` is omitted and the ingest subprocess runs without it. When the flag is present the ingest tool reads secondary repos from the `repos/` directory; if all individual clones failed the directory is empty and the ingest tool handles that gracefully. **Deployment note:** the `--repos-root` flag requires the KGA-8 runner image. Merge KGA-8 and release the image before any KG source repo gains `secondary_repos` entries, since the flag is only passed when the step runs.
 
+### `--pr-cache` flag to the ingest
+
+The `kg-ingest` step passes `--pr-cache <workspaceDir>/pr-cache.in.json.gz` to `python -m kg_ingest refresh` when it first downloads the pull request cache from the orchestrator. Before the ingest, with both `callbackUrl` and a `RUN_PROGRESS_TOKEN`, it sends `GET /api/runner/kg-pr-cache`; on 200 it writes the body to the workspace and adds the flag, and on 404, another HTTP status or a network error it logs `[kg-ingest] pr cache: <reason>` and omits the flag. After the ingest, whatever the exit code, it sends `PUT /api/runner/kg-pr-cache` with `ai-output/pr-cache.json.gz` when that file exists. A failed GET or PUT only logs: the cache saves GitHub requests and must never fail a refresh. A run with no callback URL (the local dev harness) skips both. The stored file lives at `/data/kg/pr-cache.json.gz` and is safe to delete — see [kg-architecture.md](kg-architecture.md).
+
 ### KG push token
 
 The runner's `kg-snapshot-push` step pushes the snapshot branch with the primary token, exactly as the implement pipeline's `push` step does; there is no separate push-token endpoint. The publication token (§6) is the credential the runner exchanges for that scoped token.

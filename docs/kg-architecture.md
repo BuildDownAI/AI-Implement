@@ -878,6 +878,9 @@ GitHub token; it never pushes.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/runner/kg-tracker-data` | POST | Returns one paginated page (50 issues) of Linear issues for the run's team, including comments. The orchestrator performs the read; no Linear credential ever leaves the orchestrator. |
+| `/api/runner/kg-pr-cache` | GET, PUT | GET returns the stored pull request cache (`application/gzip`), or 404 when there is none. PUT replaces it (64 MB limit; a partial or oversized body never replaces the stored copy). Both require a `kg-refresh` progress token and serve base mode and KG-repo mode alike. |
+
+The pull request cache lives at `/data/kg/pr-cache.json.gz`, outside the per-dispatch `stardog/` directory the `KgRefresh` workflow removes when a run ends. The `kg-ingest` step downloads it before `python -m kg_ingest refresh` and uploads `ai-output/pr-cache.json.gz` back after the ingest, whatever the exit code, so the next refresh fetches details only for pull requests that changed. The file is safe to delete: the next refresh then fetches every pull request's details once and rewrites the cache. Delete it before rolling the runner image back to a KGB CLI that predates `--pr-cache`, since that CLI rejects the flag.
 
 The snapshot push step (`src/pipeline/steps/kg-snapshot-push.ts`) calls `refreshRunnerGithubCredentials`
 immediately before the push — the same pattern as `push.ts`. In Fly/local-docker mode this re-mints
