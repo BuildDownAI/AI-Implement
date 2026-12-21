@@ -295,7 +295,7 @@ const simRunners = {
   /** The model calls the fake executor served. */
   modelCalls: [] as string[],
   /** A configured run (a Codex planning snapshot, fake model calls) that studies the issue before it plans (AII-2491). */
-  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; profiles: string[]; holdCheck?: Gate; corrects?: boolean },
+  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; profiles: string[]; holdCheck?: Gate; corrects?: boolean; failProfile?: string },
   async start(dispatchId: string, backendId: string): Promise<void> {
     const resultGate = gate(`runner ${dispatchId}`);
     this.gates.set(dispatchId, resultGate);
@@ -354,6 +354,13 @@ const simRunners = {
                   invoke: async (p: InvokeParams): Promise<LLMResult> => {
                     study.calls.push(p);
                     study.profiles.push(profileId);
+                    // A new failure object for every call: the executor writes `accountFallback` on the object it gets.
+                    if (profileId === study.failProfile) {
+                      return {
+                        stdout: "", exitCode: 1, tokensUsed: 0,
+                        failure: { category: "auth", code: "ACCOUNT_USAGE_LIMIT", stage: "planning", attempt: 1, retryable: false, message: "usage limit", evidence: { truncated: false } },
+                      };
+                    }
                     if (p.callKind === "plan") {
                       mkdirSync(join(workspaceDir, "ai-output", "comments"), { recursive: true });
                       writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
@@ -1210,6 +1217,23 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
       list: "LIST TWO",
       searches: [{ query: "study mechanism", results: [{ iri: "kg:study-1", title: "A past lesson" }] }],
     });
+  }, 60_000);
+
+  // AII-2549: a planner account at its limit moves the run to its next account, inside the one run.
+  it.each(["fly-machines", "local-docker"] as const)("a planner account at its limit moves the run to the next account and the plan is posted once (%s)", async (backend) => {
+    orchestratorToolsFake.reset();
+    // The failed first study call uses answer 0; the repeat on the next account uses answer 1.
+    simRunners.study = { answers: ["unused", "LIST"], calls: [], profiles: [], failProfile: "p-plan" };
+    const w = await dispatch(labels[0], "PLT-MOVE", backend);
+    await waitForStep(w.read, "wait");
+    simRunners.finish(w.dispatchId);
+    await untilReleased(w.dispatchId);
+    expect(launches).toEqual(["PLT-MOVE"]);
+    expect(simRunners.study!.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan", "plan-check"]);
+    expect(simRunners.study!.profiles).toEqual(["p-plan", "p-check", "p-check", "p-check"]);
+    expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+    expect(planningFailedCalls).toEqual([]);
+    expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason: "finalized" });
   }, 60_000);
 
   // AII-2478: a runner that dies during the check must not lose the plan. The check invocation is killed while

@@ -115,7 +115,7 @@ export interface StageExecutorOptions {
   modelSettings?: ModelSettings;
 }
 
-/** Provider failures that permit trying the next configured account. Planning uses model fallback only. */
+/** Provider failures that permit trying the next configured account. Every stage may move; an `otherRow` call (the plan check) never does. */
 export const ACCOUNT_FALLBACK_CODES: ReadonlySet<string> = new Set([
   "ACCOUNT_USAGE_LIMIT", "PROVIDER_AUTH", "PROVIDER_CONFIG",
 ]);
@@ -145,10 +145,6 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   const effectiveAccounts = new Map<StageName, StageAccount>();
   const usedAccounts = new Map<StageName, Set<string>>();
   const switchOnFailure = (stage: StageName, failure?: FailureRecord) => {
-    if (stage === "planning") {
-      switchOnOverload(stage, failure);
-      return;
-    }
     const current = effectiveAccounts.get(stage)?.accountProfileId ?? snapshot.stages[stage].accountProfileId;
     const used = usedAccounts.get(stage) ?? new Set([current]);
     usedAccounts.set(stage, used);
