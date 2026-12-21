@@ -40,6 +40,34 @@ function readFolders(): Array<{ name: string; files: string[] }> {
     }));
 }
 
+/** The recording files one tool's cases write, as a fixture folder holds them. */
+function caseFiles(tool: "claude" | "codex"): string[] {
+  return CASES.filter((entry) => entry.tool === tool)
+    .map((entry) => `${entry.name}.jsonl`)
+    .sort();
+}
+
+/**
+ * An inventory that holds exactly the pinned versions' folders. The changed-version tests use
+ * this rather than the real fixture folders, so recording one of their example versions in the
+ * repository later cannot make a "missing recording" assertion pass or fail by accident.
+ */
+function pinnedInventory(claude: string, codex: string): Array<{ name: string; files: string[] }> {
+  return [
+    { name: `claude-${claude}`, files: caseFiles("claude") },
+    { name: `codex-exec-${codex}`, files: caseFiles("codex") },
+    { name: `codex-app-server-${codex}`, files: caseFiles("codex") },
+  ];
+}
+
+/** The next patch version of a pin, so a "changed" version never equals the pinned one. */
+function nextPatch(version: string): string {
+  const parts = version.split(".");
+  const last = Number(parts[parts.length - 1]);
+  if (!Number.isInteger(last)) throw new Error(`not a x.y.z version: ${version}`);
+  return [...parts.slice(0, -1), String(last + 1)].join(".");
+}
+
 describe("recorded provider answers", () => {
   const claudeVersion = readArg("CLAUDE_CODE_VERSION");
   const codexVersion = readArg("CODEX_CLI_VERSION");
@@ -49,15 +77,18 @@ describe("recorded provider answers", () => {
   });
 
   it("asks for a new recording when the pinned Claude Code version changes", () => {
-    const problems = checkRecordings("2.1.294", codexVersion, readFolders());
-    expect(problems.length).toBeGreaterThan(0);
-    expect(problems.join("\n")).toContain("npm run record:provider-errors");
+    const changed = nextPatch(claudeVersion);
+    const problems = checkRecordings(changed, codexVersion, pinnedInventory(claudeVersion, codexVersion));
+    expect(problems).toEqual([`missing folder claude-${changed}: run \`npm run record:provider-errors\``]);
   });
 
   it("asks for a new recording when the pinned Codex version changes", () => {
-    const problems = checkRecordings(claudeVersion, "0.160.0", readFolders());
-    expect(problems.length).toBeGreaterThan(0);
-    expect(problems.join("\n")).toContain("npm run record:provider-errors");
+    const changed = nextPatch(codexVersion);
+    const problems = checkRecordings(claudeVersion, changed, pinnedInventory(claudeVersion, codexVersion));
+    expect(problems).toEqual([
+      `missing folder codex-exec-${changed}: run \`npm run record:provider-errors\``,
+      `missing folder codex-app-server-${changed}: run \`npm run record:provider-errors\``,
+    ]);
   });
 
   it("keeps one file per case in each folder of its tool, and no file without a case", () => {
