@@ -103,9 +103,11 @@ describe("create_admin_sign_in_link (Restate ingress)", () => {
     expect(rowCount()).toBe(0);
   });
 
-  it("refuses a forged-admin service caller inside the handler", async () => {
+  it("refuses a forged-admin service caller before the handler runs", async () => {
+    // AII-2511: the tool() wrapper refuses a service caller on a write with no declared grant,
+    // so this caller no longer reaches the handler's own human-admin check.
     const result = await invoke(SERVICE_ADMIN);
-    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "sign-in-link-human-admin-required" }] });
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: create_admin_sign_in_link is not available to a machine caller" }] });
     expect(rowCount()).toBe(0);
   });
 

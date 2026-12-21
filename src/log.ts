@@ -6,6 +6,7 @@ import { getMappings } from "./config.js";
 import { markCommentGapfillRunTerminal, requeueGapfillAfterPushFailure } from "./comment-gapfill-queue.js";
 import { isFailureRecord, type FailureRecord } from "./pipeline/failure-classification.js";
 import { read as readAdmission, release as releaseAdmission } from "./dispatch-admission.js";
+import { listParked } from "./dispatch-breaker.js";
 import { REVIEW_FIX_EVIDENCE_RETENTION_MS } from "./review-fix-evidence.js";
 import { cancelRunningSteps } from "./step-log.js";
 
@@ -1094,6 +1095,51 @@ export function getIssueEnrichment(
     issueTitle: row?.issue_title ?? null,
     repo: row?.repo ?? null,
   };
+}
+
+/** One parked issue as the admin page and `list_parked_issues` show it. */
+export interface ParkedIssue {
+  issueId: string;
+  /** The breaker's recorded identifier, else the enrichment fallback; null when neither knows it. */
+  identifier: string | null;
+  title: string | null;
+  /** The mapping key the breaker row recorded; null for a park written without one. */
+  teamKey: string | null;
+  repo: string | null;
+  phase: string;
+  failures: number;
+  lastConclusion: string | null;
+  lastFailureAt: number | null;
+  parkedAt: number;
+}
+
+/**
+ * Every currently-parked issue, newest park first, enriched with the identifier, title and
+ * repo `getIssueEnrichment` can find. The admin page and the `list_parked_issues` tool both
+ * read this one list, so they cannot disagree.
+ *
+ * `teamKey` filters on the breaker row's recorded project, never the dispatch log's team
+ * key: a park written before its first dispatch has no log row at all, and a row with no
+ * recorded project appears only in the unfiltered list.
+ */
+export function listParkedIssues(teamKey?: string): ParkedIssue[] {
+  return listParked()
+    .filter((row) => teamKey === undefined || row.project === teamKey)
+    .map((row) => {
+      const enrichment = getIssueEnrichment(row.issueId, row.phase);
+      return {
+        issueId: row.issueId,
+        identifier: row.identifier ?? enrichment.issueIdentifier,
+        title: enrichment.issueTitle,
+        teamKey: row.project,
+        repo: enrichment.repo,
+        phase: row.phase,
+        failures: row.failures,
+        lastConclusion: row.lastConclusion,
+        lastFailureAt: row.lastFailureAt,
+        parkedAt: row.parkedAt,
+      };
+    });
 }
 
 /**
