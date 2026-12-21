@@ -25,7 +25,6 @@ import trajectory  # transcript import and trajectory views (same directory)
 import otlp  # harness telemetry: OTLP/HTTP+JSON receiver and summaries (same directory)
 
 SECRET_RE = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[bp]-[A-Za-z0-9-]+)")
-DROP_HEADERS = {"authorization", "cookie", "x-api-key"}
 SECRET_KEYS = {"nonce", "token", "progresstoken", "authorization", "apikey", "api_key", "secret"}
 
 

@@ -98,7 +98,8 @@ Each harness has a parser that produces one neutral session; everything after th
 - The external review parser reads the implementer's prompt (the sections that `post-push-review` builds), so it sees only findings that reached the implementer, with no author, timestamp or thread state, and it depends on that wording. It has not been run against a real run that reached `post-push-review`.
 - Only the Claude Code and Codex formats are parsed. Subagent sidechains, compaction and sessions with several prompts are not handled.
 - Transcripts are not shipped out of a runner container by anything in AI-Implement. With `dev:run` they stay in the stopped container; the observer copies them with `docker cp`.
+- Fly and local-Docker runs in serve mode deliver step progress and results through Restate, not `POST /runner/progress` and `/runner/result` ([runner-callbacks.md](runner-callbacks.md)), so the callback path probably cannot see them. Only legacy `dev:run` runs were tried; OTLP and transcripts do not depend on it.
 - The runner environment for **configured** runs is an allowlist, which probably drops the `OTEL_*` variables. Only legacy runs were tried.
 - A real orchestrator's callback tokens are signed and differ per endpoint, so the run key would be a hash; the simulated `sim-<key>-progress` tokens give readable keys.
 
-Findings from the runs this was built on: [research/2026-12-20-run-observer-findings.md](research/2026-12-20-run-observer-findings.md).
+Design, data flow and what to check in review: [run-observer-architecture.md](run-observer-architecture.md). Findings from the runs this was built on: [research/2026-12-20-run-observer-findings.md](research/2026-12-20-run-observer-findings.md).

@@ -119,7 +119,7 @@ Entry points for areas that are easy to miss. Each names the module to start fro
 | Execution backends | `src/fly-machines.ts`, `src/local-docker.ts`, `src/github.ts` | [docs/fly-machine-lifecycle.md](docs/fly-machine-lifecycle.md), [docs/execution-backends.md](docs/execution-backends.md) |
 | Durable runner (kept Fly machine per pipeline) | `src/restate/fly-machine-profile.ts` | [docs/fly-machine-lifecycle.md](docs/fly-machine-lifecycle.md), [ADR 037](docs/adr/037-a-durable-runner-is-a-profile-object-that-owns-one-kept-machine.md) |
 | Runner callbacks and tokens | `src/runner-callback.ts`, `src/runner-token.ts`, `src/token-vending.ts` | [docs/runner-callbacks.md](docs/runner-callbacks.md) |
-| Run observer (local dev aid: records callbacks, harness telemetry and transcripts; trajectory views) | `tools/run-observer/` | [docs/run-observer.md](docs/run-observer.md) |
+| Run observer (local dev aid: records callbacks, harness telemetry and transcripts; trajectory views) | `tools/run-observer/` | [docs/run-observer.md](docs/run-observer.md), design: [docs/run-observer-architecture.md](docs/run-observer-architecture.md) |
 | Merge reconciliation | `src/reconciliation.ts`, `src/reconcile-merged.ts`, `src/poll-merged-prs.ts` | |
 | Workflow sync to target repos | `src/workflow-sync.ts`, `src/workflow-sync-queue.ts` | [docs/workflow-sync.md](docs/workflow-sync.md) |
 | `/ai-implement` comment rail | `src/webhook.ts`, `src/comment-gapfill-drain.ts` | [docs/comment-gapfill-rail.md](docs/comment-gapfill-rail.md) |
