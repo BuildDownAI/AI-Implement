@@ -1717,14 +1717,20 @@ const emptyBySize = {
 function storeSnapshot(dispatchId: string, model = "frozen", malformed = false, abTest?: StoredAbTestFixture | StoredAbTestFixture[], provider = "openai", fallbackModel?: string, projectKey = "project") {
   const records = abTest === undefined ? [] : Array.isArray(abTest) ? abTest : [abTest];
   const first = records[0];
+  // The snapshot must name a supported agent/provider/authMode combination, so
+  // derive it from the provider the caller selected.
+  const agent = provider === "anthropic" || provider === "bedrock" ? "claude" : "codex";
+  const authMode = provider === "anthropic" ? "anthropic-api-key"
+    : provider === "bedrock" ? "bedrock"
+      : provider === "openrouter" ? "openrouter-api-key" : "openai-api-key";
   const stages = Object.fromEntries(["planning", "implementation", "review"].map(stage => [stage, {
-    agent: "codex", provider, model: stage === (first?.stage ?? "implementation") ? model : stage,
+    agent, provider, model: stage === (first?.stage ?? "implementation") ? model : stage,
     accountProfileId: "profile", invocationTimeoutMs: 1000,
   }]));
   const sources = Object.fromEntries(Object.entries(stages).map(([stage, selection]) =>
     [stage, Object.fromEntries(Object.keys(selection).map(field => [field, "project"]))]));
   const profiles = Object.fromEntries(Object.keys(stages).map(stage => [stage, {
-    id: "profile", identity: "profile", revision: 1, agent: "codex", provider: "openai", authMode: "openai-api-key",
+    id: "profile", identity: "profile", revision: 1, agent, provider, authMode,
   }]));
   const revision = { configRevisionId: "revision", revision: 1 };
   const chosenFor = (record: StoredAbTestFixture) => record.chosen ?? (record.row === "second" && !record.reason ? 1 : 0);
@@ -2315,14 +2321,15 @@ describe("fleet A/B comparison", () => {
           passes: [{ iteration: 1, costUsd: 99, implementOutcome: "success", reviewApproved: !moved }] });
         call.run(impl, impl, "implementation", "bedrock", "implementer", usage);
       }
-      const empty = { provider: null, model: null, issues: 0, movedIssues: 0,
+      const empty = { provider: null, model: null, selections: [], issues: 0, movedIssues: 0,
         jobs: 0, approvedJobs: 0, approvedPct: null, oneShotPct: null, avgPasses: null,
         avgDurationMs: null, stoppedJobs: 0, tokensIn: null, tokensOut: null,
         costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
         tierUnknownCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, byKind: [], bySize: emptyBySize, stageJobs: 0, stageAvgDurationMs: null };
       const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
-        first: empty, second: { provider: "openai", model: "planner", issues: 2, movedIssues: 1,
+        first: empty, second: { provider: "openai", model: "planner",
+          selections: [{ provider: "openai", model: "planner", jobs: 1 }], issues: 2, movedIssues: 1,
           jobs: 1, approvedJobs: 1, approvedPct: 1, oneShotPct: 1, avgPasses: 1,
           avgDurationMs: 100, stoppedJobs: 0, tokensIn: 10, tokensOut: 2,
           costUsd: 3, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 1,
@@ -2383,6 +2390,91 @@ describe("fleet A/B comparison", () => {
     });
   });
 
+  it("names each stored selection with its job count when a group's model changed", () => {
+    for (const [dispatchId, provider, model] of [
+      ["sel-a1", "openai", "model-a"],
+      ["sel-a2", "openai", "model-a"],
+      ["sel-b", "anthropic", "model-b"],
+    ] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId });
+      storeSnapshot(dispatchId, model, false, { row: "second", issueId: dispatchId }, provider);
+    }
+    const group = rc.getFleetReport().abTest[0]!.second;
+    expect(group.provider).toBeNull();
+    expect(group.model).toBeNull();
+    expect(group.stageJobs).toBe(3);
+    expect(group.selections).toEqual([
+      { provider: "openai", model: "model-a", jobs: 2 },
+      { provider: "anthropic", model: "model-b", jobs: 1 },
+    ]);
+  });
+
+  it("keeps one selection's labels and an empty group's selections", () => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "single-selection" });
+    storeSnapshot("single-selection", "only-model", false, { row: "second", issueId: "only-issue" }, "openai");
+    const report = rc.getFleetReport().abTest[0]!;
+    expect(report.second.provider).toBe("openai");
+    expect(report.second.model).toBe("only-model");
+    expect(report.second.stageJobs).toBe(1);
+    expect(report.second.selections).toEqual([{ provider: "openai", model: "only-model", jobs: 1 }]);
+    expect(report.first.provider).toBeNull();
+    expect(report.first.model).toBeNull();
+    expect(report.first.selections).toEqual([]);
+  });
+
+  it("skips a row with no stored selection and keeps one entry with null labels", () => {
+    const db = dedup.getDb();
+    insertDispatch({ repo: "acme/repo", dispatchId: "real-selection" });
+    storeSnapshot("real-selection", "real-model", false, { row: "second", issueId: "real-issue" }, "openai");
+    insertDispatch({ repo: "acme/repo", dispatchId: "no-selection" });
+    // A record whose snapshot does not validate yields a row with no stored selection.
+    db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1)`).run("no-selection-snapshot", "no-selection", "project",
+      JSON.stringify({
+        abTests: [{ row: "second", issueId: "no-selection-issue" }],
+        selection: { implementation: { chosen: 1 } },
+      }), "{}", "{}");
+    const group = rc.getFleetReport().abTest[0]!.second;
+    expect(group.stageJobs).toBe(2);
+    // The absent selection counts as another value in the legacy labels.
+    expect(group.provider).toBeNull();
+    expect(group.model).toBeNull();
+    expect(group.selections).toEqual([{ provider: "openai", model: "real-model", jobs: 1 }]);
+  });
+
+  it("normalizes and orders selections by jobs, then provider, then model", () => {
+    for (const [dispatchId, provider, model] of [
+      ["tie-a", "openai", "coa\u0000lesced"],
+      ["tie-b", "openai", "coalesced"],
+      ["tie-c", "anthropic", "zeta"],
+      ["tie-d", "openai", "alpha"],
+      ["tie-e", "openai", "beta"],
+    ] as const) {
+      insertDispatch({ repo: "acme/repo", dispatchId });
+      storeSnapshot(dispatchId, model, false, { row: "second", issueId: dispatchId }, provider);
+    }
+    expect(rc.getFleetReport().abTest[0]!.second.selections).toEqual([
+      { provider: "openai", model: "coalesced", jobs: 2 },
+      { provider: "anthropic", model: "zeta", jobs: 1 },
+      { provider: "openai", model: "alpha", jobs: 1 },
+      { provider: "openai", model: "beta", jobs: 1 },
+    ]);
+  });
+
+  it("excludes moved issues from selections and reconciles to stageJobs", () => {
+    for (const dispatchId of ["sel-stable", "sel-fallback", "sel-retry"]) {
+      insertDispatch({ repo: "acme/repo", dispatchId });
+    }
+    storeSnapshot("sel-stable", "second-model", false, { row: "second", issueId: "stable" });
+    storeSnapshot("sel-fallback", "first-model", false,
+      { row: "second", issueId: "moved", reason: "no-second-row" }, "anthropic");
+    storeSnapshot("sel-retry", "other-model", false, { row: "second", issueId: "moved" }, "anthropic");
+    const group = rc.getFleetReport().abTest[0]!.second;
+    expect(group.selections).toEqual([{ provider: "openai", model: "second-model", jobs: 1 }]);
+    expect(group.selections.reduce((sum, entry) => sum + entry.jobs, 0)).toBe(group.stageJobs);
+  });
+
   it("uses stored issue identity, excludes whole moved issues, and shares model denominators", () => {
     const db = dedup.getDb();
     const call = db.prepare(`INSERT INTO model_invocation_attribution
@@ -2412,7 +2504,8 @@ describe("fleet A/B comparison", () => {
       const eligible = fixtures.filter(f => f.row === row && f.issue !== 0);
       const group = baseline.abTest[0]![row];
       expect(baseline.abTest[0]!.stage).toBe("implementation");
-      expect(group).toEqual({ cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: eligible.length, calls: eligible.length, failedCalls: 0, timedOutCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, requests: null, durationMs: null, tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0), listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0), listPriceMissingCalls: 0, tierUnknownCalls: 0 }], stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row, issues: 4, movedIssues: 1,
+      expect(group).toEqual({ cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: eligible.length, calls: eligible.length, failedCalls: 0, timedOutCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, requests: null, durationMs: null, tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0), listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0), listPriceMissingCalls: 0, tierUnknownCalls: 0 }], stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row,
+        selections: [{ provider: "openai", model: row, jobs: eligible.length }], issues: 4, movedIssues: 1,
         jobs: eligible.length, oneShotPct: eligible.filter(f => f.issue === 2).length / eligible.length,
         approvedJobs: eligible.filter(f => f.approved).length,
         approvedPct: eligible.filter(f => f.approved).length / eligible.length,

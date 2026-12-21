@@ -149,6 +149,7 @@ export interface AbTestSize {
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
+  selections: Array<{ provider: string; model: string; jobs: number }>;
   issues: number;
   movedIssues: number;
   cacheReadTokens: number | null;
@@ -1139,7 +1140,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
-      return { provider: labels("provider"), model: labels("model"),
+      // Every stored selection among the eligible rows, distinct after the same
+      // normalization the labels use, with the number of rows that used it.
+      const selectionCounts = new Map<string, { provider: string; model: string; jobs: number }>();
+      for (const row of eligibleRows) {
+        if (!row.selection) continue;
+        const provider = cut(row.selection.provider);
+        const model = cut(row.selection.model);
+        const key = JSON.stringify([provider, model]);
+        const entry = selectionCounts.get(key);
+        if (entry) entry.jobs++;
+        else selectionCounts.set(key, { provider, model, jobs: 1 });
+      }
+      const selections = [...selectionCounts.values()].sort((a, b) =>
+        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model));
+      return { provider: labels("provider"), model: labels("model"), selections,
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
         ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,
         stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
