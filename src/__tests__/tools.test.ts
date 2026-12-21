@@ -3878,6 +3878,20 @@ describe("unpark_issue (AII-2018)", () => {
     expect(breaker.isParked("parked-id", "implementation")).toBe(false);
   });
 
+  it("unparks by the identifier list_parked_issues shows when only the dispatched table knows it", async () => {
+    // A breaker row with no recorded identifier, and a pruned dispatch log: the list still
+    // names the issue from the dispatched table, so unpark_issue must accept that name.
+    db.prepare("DELETE FROM dispatch_log").run();
+    breaker.parkIssue("old-park-id", "implementation", "failure", null);
+    db.prepare("INSERT INTO dispatched (issue_id, dispatched_at, issue_identifier) VALUES (?, ?, ?)").run("old-park-id", 1, "MED-126");
+    const { listParkedIssues } = await import("../log.js");
+    expect(listParkedIssues().map(p => p.identifier)).toEqual(["MED-126"]);
+    const result = await call({ identifier: "med-126" });
+    expect(result.isError).toBeUndefined();
+    expect(parse(result)).toEqual({ identifier: "med-126", issueId: "old-park-id", unparked: true });
+    expect(breaker.isParked("old-park-id", "implementation")).toBe(false);
+  });
+
   it("returns the exact unknown-identifier error when neither a dispatch nor a parked breaker row matches", async () => {
     db.prepare("DELETE FROM dispatch_log").run();
     breaker.parkIssue("parked-id", "implementation", "tracker_setup_refused", { project: "owner/repo", identifier: "MED-125" });

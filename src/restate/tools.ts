@@ -6,7 +6,7 @@ import { checkOpenRouterCosts } from "../openrouter-costs.js";
 import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
-import { listParked, unpark } from "../dispatch-breaker.js";
+import { unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
 import { STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
@@ -2617,8 +2617,10 @@ export const unparkIssueTool = tool(
     const { identifier, phase } = input.args;
     const result = await ctx.run("unpark-issue", () => {
       // Read the parked rows once: they both resolve an identifier that has no dispatch
-      // row yet (a pre-first-dispatch park) and decide whether a matching phase is parked.
-      const parkedRows = listParked();
+      // row (a pre-first-dispatch park, or a pruned log) and decide whether a matching phase
+      // is parked. This is the list list_parked_issues shows, so every identifier it shows
+      // is one this tool accepts.
+      const parkedRows = listParkedIssues();
       const wanted = identifier.toLowerCase();
       const issueId = getLatestIssueIdForIdentifier(identifier)
         ?? parkedRows.find(row => row.identifier !== null && row.identifier.toLowerCase() === wanted)?.issueId
