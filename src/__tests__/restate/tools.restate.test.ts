@@ -1612,6 +1612,38 @@ describe("orchestratorTools (Restate)", () => {
     },
   );
 
+  it("add_project refuses an existing project whose stored tracker configuration cannot be read", async () => {
+    // getMappings() drops a row with a bad ticketing_config, so a guard that reads it would
+    // let a valid create call replace the row and lose its Extra Env.
+    const env = environments.get("strict")!;
+    const db = dedup.getDb();
+    const teamKey = "EXISTS-UNREADABLE";
+    const row = () => db.prepare("SELECT * FROM mappings WHERE team_key = ?").get(teamKey);
+    try {
+      upsertMapping(teamKey, makeMapping({
+        owner: "BuildDownAI", repo: "unreadable-fixture", workflowFile: "claude.yml", defaultBranch: "main",
+        extraEnv: { KEEP_ME: "yes" }, maxTurns: 12,
+      }));
+      db.prepare("UPDATE mappings SET ticketing_config = ? WHERE team_key = ?").run("{bad json", teamKey);
+      expect(getMappings()[teamKey]).toBeUndefined();
+      const before = row();
+
+      const result = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "add_project", {
+        caller: SYSTEM, args: { teamKey, owner: "BuildDownAI", repo: "unreadable-fixture", defaultBranch: "main" },
+      });
+
+      expect(result).toEqual({
+        isError: true,
+        content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
+      });
+      expect(row()).toEqual(before);
+      expect(getWorkflowSyncByTeam(teamKey)).toBeNull();
+    } finally {
+      db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+      db.prepare("DELETE FROM workflow_sync_queue WHERE team_key = ?").run(teamKey);
+    }
+  }, 60_000);
+
   it.each(VARIANTS.map(([label]) => label))("add_project starts configured with defaults on (%s)", async (label) => {
     const env = environments.get(label)!;
     const teamKey = `CONFIGURED-${label}`;

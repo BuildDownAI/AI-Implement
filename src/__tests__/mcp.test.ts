@@ -231,6 +231,7 @@ vi.mock("../runner-mode.js", async (importOriginal) => ({
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
   getMappings: vi.fn(() => ({})),
+  mappingRowExists: vi.fn(() => false),
 }));
 
 vi.mock("../log.js", async (importOriginal) => ({
@@ -2374,7 +2375,7 @@ describe("handleMcpRequest", () => {
 
     it("add_project: as admin, refuses an existing project with the typed error and logs result=error", async () => {
       mockRole("admin");
-      vi.mocked(configMock.getMappings).mockReturnValue({ AII: makeMapping() });
+      vi.mocked(configMock.mappingRowExists).mockReturnValueOnce(true);
       const addProjectMock = vi.fn(() => ({ status: 202, body: { teamKey: "AII", syncJobId: 5 } }));
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 

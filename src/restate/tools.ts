@@ -35,7 +35,7 @@ import { z } from "zod";
 import { setBuilddownAccess, type AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
-import { getMappings, resolveReviewProcessId, type RepoMapping } from "../config.js";
+import { getMappings, mappingRowExists, resolveReviewProcessId, type RepoMapping } from "../config.js";
 import { getLatestIssueIdForIdentifier, getInFlightJobs, getRunRecordMergeVerdict, getJobById, getJobByDispatchId, getJobByMachineId, listParkedIssues, parseFailureJson, type Job } from "../log.js";
 import {
   classifyFlySecretNames, listAppSecrets, FlyApiError, getMachine, listMachines, fetchMachineLogs, readMachineExit,
@@ -2420,12 +2420,13 @@ export const addProjectTool = tool(
     const config = mcpAdminConfig();
     const registry = providerRegistryForTools();
     // A project this tool already created is refused rather than overwritten: a sparse call
-    // would otherwise reset every setting it leaves out. The check reads the stored row the
-    // way getOwnMapping does, and journals null so a replay restores the same decision. An
-    // absent or empty teamKey stays on upsertMappingAction's own 400 path.
+    // would otherwise reset every setting it leaves out. The check reads the mappings table
+    // itself, not getMappings(), which drops a row whose tracker configuration it cannot
+    // decode. It journals null so a replay restores the same decision. An absent or empty
+    // teamKey stays on upsertMappingAction's own 400 path.
     const teamKey = args.teamKey;
     const result = await ctx.run("upsert-mapping", async () => {
-      if (typeof teamKey === "string" && teamKey && Object.hasOwn(getMappings(), teamKey)) return null;
+      if (typeof teamKey === "string" && teamKey && mappingRowExists(teamKey)) return null;
       return upsertMappingAction(args, config, registry);
     }, { maxRetryAttempts: 1 });
     if (result === null) return toolError(`project-exists: ${teamKey}. Use update_project_settings to change it.`);

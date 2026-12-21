@@ -69,7 +69,7 @@ import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
 import type { PreflightCheckResult, RefreshOutcome } from "../kg-refresh.js";
 import type { KgRefreshToolDeps } from "../restate/kg-refresh-production.js";
-import { getMappings, type RepoMapping } from "../config.js";
+import { getMappings, mappingRowExists, type RepoMapping } from "../config.js";
 import { setOrchestratorSetting } from "../orchestrator-settings.js";
 import { initSettingsTable } from "../runner-mode.js";
 import { FLY_MACHINE_PROFILE_DEFAULTS, mergeProfile, type FlyMachineProfileConfig } from "../restate/fly-machine-profile.js";
@@ -120,6 +120,7 @@ vi.mock("../fly-machines.js", async (importOriginal) => ({
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
   getMappings: vi.fn(),
+  mappingRowExists: vi.fn(() => false),
 }));
 
 // The six non-kg-refresh writes call these action functions verbatim (AII-713) — mocked
@@ -2436,9 +2437,7 @@ describe("migrated write handlers (AII-713)", () => {
 
     it("refuses an existing project before the action, journals null, and changes nothing", async () => {
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockClear();
-      vi.mocked(getMappings).mockReturnValue({
-        AII: makeMapping({ extraEnv: { KEEP_ME: "yes" }, maxTurns: 12, maxIterations: 5 }),
-      });
+      vi.mocked(mappingRowExists).mockReturnValueOnce(true);
       const runCalls: RunCall[] = [];
       const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
       expect(result).toEqual({
@@ -2449,7 +2448,7 @@ describe("migrated write handlers (AII-713)", () => {
       expect(runCalls).toEqual([{ name: "upsert-mapping", options: { maxRetryAttempts: 1 }, result: null }]);
     });
 
-    it("treats only stored keys as projects, so an inherited name such as constructor reaches the action", async () => {
+    it("treats only stored rows as projects, so an inherited name such as constructor reaches the action", async () => {
       vi.mocked(getMappings).mockReturnValue({});
       (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "constructor", syncJobId: 6 } });
       const result = await addProjectTool(fakeContext("add_project"), {
