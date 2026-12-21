@@ -340,7 +340,9 @@ arguments. The fleet window includes dispatches at or after the cutoff and
 excludes `test-org/%` repos. The response has:
 
 * `byRepo`: per-repo `repo`, `jobs`, `issues`, `completed`, `failed`, `merged`,
-  `avgPasses`, `costUsd` and `estimatedCostUsd` (USD). Both cost fields come from the
+  `avgPasses`, `costUsd` and `estimatedCostUsd` (USD). `merged` is the number of
+  distinct merged issues of the repo, not the number of dispatch jobs (a merged issue
+  is one with a `dispatched` `reconciliation_queue` row). Both cost fields come from the
   same calls as `byModel`, planning included: `costUsd` is the reported cost and
   `estimatedCostUsd` the estimate of the calls that report none.
 * `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
