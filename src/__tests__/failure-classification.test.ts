@@ -1336,3 +1336,74 @@ describe("terminal provider 400", () => {
     expect(isFailureRecord({ ...failure, causeCode: 400 })).toBe(false);
   });
 });
+
+describe("structured provider error record (AII-2548)", () => {
+  const withRecord = (
+    providerError: LLMResult["providerError"],
+    overrides: Partial<LLMResult> = {},
+  ) => classifyLlmResult(llmResult({ exitCode: 1, ...overrides, providerError }), CTX);
+
+  const cases: Array<[NonNullable<LLMResult["providerError"]>, string, string, boolean]> = [
+    [{ limitReached: true }, "auth", "ACCOUNT_USAGE_LIMIT", false],
+    [{ httpStatus: 402 }, "auth", "ACCOUNT_USAGE_LIMIT", false],
+    [{ httpStatus: 401 }, "auth", "PROVIDER_AUTH", false],
+    [{ httpStatus: 403 }, "auth", "PROVIDER_AUTH", false],
+    [{ httpStatus: 404 }, "config", "PROVIDER_CONFIG", false],
+    [{ httpStatus: 429 }, "transient", "PROVIDER_RATE_LIMITED", true],
+    [{ httpStatus: 429, limitReached: true }, "auth", "ACCOUNT_USAGE_LIMIT", false],
+  ];
+
+  it.each(cases)("maps %j to %s/%s with retryable %s", (providerError, category, code, retryable) => {
+    expect(withRecord(providerError)).toMatchObject({ category, code, retryable });
+  });
+
+  it("falls through to the text table for any other status", () => {
+    expect(withRecord({ httpStatus: 400 }, { errorMessage: "rate_limit_error" }).code).toBe("PROVIDER_RATE_LIMITED");
+    expect(withRecord({ httpStatus: 500 }).code).toBe("PROCESS_EXIT_NONZERO");
+  });
+
+  it("keeps a signalled call PROCESS_SIGNALLED whatever the record says", () => {
+    for (const providerError of [{ limitReached: true }, { httpStatus: 429 }, { httpStatus: 401 }] as const) {
+      expect(withRecord(providerError, { signal: "SIGTERM" })).toMatchObject({
+        category: "cancelled",
+        code: "PROCESS_SIGNALLED",
+        retryable: false,
+      });
+    }
+  });
+
+  it("keeps the exit-zero branch to the three terminal codes", () => {
+    const exitZero = (providerError: LLMResult["providerError"]) => classifyLlmResult(llmResult({
+      exitCode: 0,
+      terminalStatus: { isError: true, subtype: "error_during_execution" },
+      providerError,
+    }), CTX);
+    // A 429 record is dropped here; the text match (none) leaves LLM_TERMINAL_ERROR.
+    expect(exitZero({ httpStatus: 429 })).toMatchObject({
+      category: "invalid_output",
+      code: "LLM_TERMINAL_ERROR",
+      retryable: false,
+    });
+    expect(exitZero({ httpStatus: 401 })).toMatchObject({ category: "auth", code: "PROVIDER_AUTH", retryable: false });
+    expect(exitZero({ limitReached: true })).toMatchObject({
+      category: "auth",
+      code: "ACCOUNT_USAGE_LIMIT",
+      retryable: false,
+    });
+    expect(exitZero({ httpStatus: 404 })).toMatchObject({
+      category: "config",
+      code: "PROVIDER_CONFIG",
+      retryable: false,
+    });
+  });
+
+  it("adds the account-limit texts for the cases with no structured field", () => {
+    for (const errorMessage of ["Credit balance is too low", "Quota exceeded. Check your plan and billing details."]) {
+      expect(classifyLlmResult(llmResult({ exitCode: 1, errorMessage }), CTX)).toMatchObject({
+        category: "auth",
+        code: "ACCOUNT_USAGE_LIMIT",
+        retryable: false,
+      });
+    }
+  });
+});
