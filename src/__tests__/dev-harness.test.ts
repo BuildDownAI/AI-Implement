@@ -645,6 +645,63 @@ describe("startDevRun", () => {
     expect(secretEnv["ANTHROPIC_API_KEY"]).toBe("sk-ant-secret");
     expect(publicEnv["ANTHROPIC_API_KEY"]).toBeUndefined();
   });
+
+  describe("optional host settings forwarded to a legacy run", () => {
+    const FORWARDED = {
+      ANTHROPIC_BASE_URL: "https://provider.example/anthropic",
+      ANTHROPIC_DEFAULT_SONNET_MODEL: "some-model",
+      RUNNER_CALLBACK_URL: "http://host.docker.internal:8090",
+      RUN_PROGRESS_TOKEN: "progress-token",
+      RUN_TOKEN: "run-token",
+      CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://host.docker.internal:8090",
+      OTEL_RESOURCE_ATTRIBUTES: "run.id=dev-1",
+    };
+
+    it("forwards each setting that is set, whichever bucket the secret split puts it in", async () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      for (const [k, v] of Object.entries(FORWARDED)) vi.stubEnv(k, v);
+      makeSpawnSyncMock("");
+
+      await startDevRun({ workspace: "/tmp/repo", task: "task.md" });
+
+      const opts = vi.mocked(launchLocalSession).mock.calls[0]![0];
+      const passed = { ...opts.publicEnv, ...opts.secretEnv };
+      for (const [k, v] of Object.entries(FORWARDED)) expect(passed[k]).toBe(v);
+    });
+
+    it("forwards nothing extra when the settings are not set", async () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      for (const k of Object.keys(FORWARDED)) vi.stubEnv(k, "");
+      makeSpawnSyncMock("");
+
+      await startDevRun({ workspace: "/tmp/repo", task: "task.md" });
+
+      const opts = vi.mocked(launchLocalSession).mock.calls[0]![0];
+      const passed = { ...opts.publicEnv, ...opts.secretEnv };
+      for (const k of Object.keys(FORWARDED)) expect(passed[k]).toBeUndefined();
+    });
+
+    it("puts the callback URL in the implementation envelope only when RUNNER_CALLBACK_URL is set", async () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      makeSpawnSyncMock("");
+
+      vi.stubEnv("RUNNER_CALLBACK_URL", "http://host.docker.internal:8090");
+      await startDevRun({ workspace: "/tmp/repo", task: "task.md" });
+      const withUrl = decodeRunConfig(vi.mocked(launchLocalSession).mock.calls[0]![0].publicEnv["AI_IMPLEMENT_RUN_CONFIG"]!);
+      expect(withUrl.runnerCallbackUrl).toBe("http://host.docker.internal:8090");
+
+      vi.clearAllMocks();
+      vi.mocked(launchLocalSession).mockResolvedValue(DEFAULT_SESSION_HANDLE);
+      vi.stubEnv("RUNNER_CALLBACK_URL", "");
+      await startDevRun({ workspace: "/tmp/repo", task: "task.md" });
+      const withoutUrl = decodeRunConfig(vi.mocked(launchLocalSession).mock.calls[0]![0].publicEnv["AI_IMPLEMENT_RUN_CONFIG"]!);
+      expect(withoutUrl.runnerCallbackUrl).toBeUndefined();
+    });
+  });
 });
 
 describe("startDevRun — kg-refresh phase", () => {

@@ -172,6 +172,8 @@ The task file is Markdown with front matter: `title` required; `identifier`, `ma
 
 Per-run artifacts land in `.dev-runs/<timestamp>/` (gitignored): `run.log`, `changes.diff`, `diffstat.txt`, `telemetry.json`.
 
+Optional host environment variables are forwarded into the container of a **legacy** run (one with no configured agent snapshot), each only when set: an Anthropic-compatible provider for every model call (`ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, the `ANTHROPIC_DEFAULT_*_MODEL` names, `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_MODEL`); a stand-in orchestrator to report to (`RUNNER_CALLBACK_URL`, `RUN_PROGRESS_TOKEN`, `RUN_TOKEN`); and the model CLI's OpenTelemetry export (`CLAUDE_CODE_ENABLE_TELEMETRY`, `OTEL_*`). Because the runner reads its callback URL from the envelope and not the environment, an implementation run also copies `RUNNER_CALLBACK_URL` into the run config as `runnerCallbackUrl`. Use fake tokens: they are for a local stand-in, never for a real orchestrator.
+
 ### kg-refresh phase
 
 `--phase kg-refresh` runs the kg-refresh pipeline locally without a mounted workspace — the operator's KG source checkout is the workspace, and the container clones it via `file://` rather than binding it directly. This lets the pipeline exercise the real clone and secondary-repo paths (branch selection, depth, credential helper) against uncommitted local edits to `sources.yml`.

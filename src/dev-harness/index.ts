@@ -548,6 +548,9 @@ export async function startDevRun(opts: DevRunOptions): Promise<DevRunHandle> {
     ...(task.maxIterations !== undefined ? { maxIterations: task.maxIterations } : {}),
     ...(task.profiles !== undefined ? { profiles: task.profiles } : {}),
     ...(localConfigured.snapshot ? { agentConfig: localConfigured.snapshot } : {}),
+    // The runner reads its callback URL from the envelope, not from the environment, so a dev run that reports to a
+    // stand-in orchestrator needs it here (see the forwarded RUNNER_CALLBACK_URL below).
+    ...(phase === "implementation" && process.env.RUNNER_CALLBACK_URL ? { runnerCallbackUrl: process.env.RUNNER_CALLBACK_URL } : {}),
   });
 
   if (phase === "kg-refresh") {
@@ -643,6 +646,41 @@ export async function startDevRun(opts: DevRunOptions): Promise<DevRunHandle> {
     ...(process.getgid ? { AI_IMPLEMENT_HOST_GID: String(process.getgid()) } : {}),
     ...(!localConfigured.snapshot && anthropicApiKey ? { ANTHROPIC_API_KEY: anthropicApiKey } : {}),
     ...(!localConfigured.snapshot && claudeOAuthToken ? { CLAUDE_CODE_OAUTH_TOKEN: claudeOAuthToken } : {}),
+    // Legacy runs only. Optional host settings forwarded into the container, each only when it is set: an
+    // Anthropic-compatible provider for every model call, a stand-in orchestrator's callback URL and tokens, and
+    // the model CLI's OpenTelemetry export.
+    ...(!localConfigured.snapshot
+      ? Object.fromEntries(
+          [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+            "CLAUDE_MODEL",
+            // Lets a dev run report to a stand-in orchestrator instead of the no-op reporter.
+            "RUNNER_CALLBACK_URL",
+            "RUN_PROGRESS_TOKEN",
+            "RUN_TOKEN",
+            // OpenTelemetry export of the model CLI (OTEL_RESOURCE_ATTRIBUTES can tag the run, for example run.id=<key>).
+            "CLAUDE_CODE_ENABLE_TELEMETRY",
+            "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+            "OTEL_METRICS_EXPORTER",
+            "OTEL_LOGS_EXPORTER",
+            "OTEL_TRACES_EXPORTER",
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_METRIC_EXPORT_INTERVAL",
+            "OTEL_LOGS_EXPORT_INTERVAL",
+            "OTEL_TRACES_EXPORT_INTERVAL",
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "OTEL_LOG_TOOL_DETAILS",
+            "OTEL_LOG_USER_PROMPTS",
+            "OTEL_LOG_ASSISTANT_RESPONSES",
+          ].flatMap((name) => (process.env[name] ? [[name, process.env[name] as string]] : [])),
+        )
+      : {}),
     ...(opts.env ?? {}),
   };
 
