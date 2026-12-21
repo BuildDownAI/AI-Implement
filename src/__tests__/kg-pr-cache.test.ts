@@ -1,7 +1,7 @@
 import { it, expect, onTestFinished } from "vitest";
 import { createServer, request } from "node:http";
-import { once } from "node:events";
-import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testDir } from "./helpers/test-dir.js";
 import { testDb } from "./helpers/test-db.js";
@@ -15,10 +15,20 @@ async function fixture() {
     modules.tokens.mintRunToken({ issueId: "kg-refresh", mappingTeamKey: "KG", phase, audience: "progress", secret: "test-secret", ttlSeconds: 3600 }).token;
   const token = mint("kg-refresh");
   const otherPhaseToken = mint("implementation");
+  // Every handler promise, in request order, plus an event so a test can wait for one to be
+  // registered instead of racing the server's `request` event.
+  const handlers: Promise<void>[] = [];
+  const handlerStarted = new EventEmitter();
   const server = createServer((req, res) => {
     const handler = req.method === "PUT" ? modules.cache.handleKgPrCachePut : modules.cache.handleKgPrCacheGet;
-    void handler(req, res, { secret: "test-secret", dataRoot });
+    handlers.push(handler(req, res, { secret: "test-secret", dataRoot }));
+    handlerStarted.emit("handler");
   });
+  /** The promise of the handler at `index`, waiting for it to be registered if it is not yet. */
+  const handlerAt = async (index: number): Promise<Promise<void>> => {
+    while (handlers.length <= index) await once(handlerStarted, "handler");
+    return handlers[index];
+  };
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   onTestFinished(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
@@ -42,7 +52,7 @@ async function fixture() {
     req.on("error", reject);
     req.end();
   });
-  return { put, get, token, otherPhaseToken, dir: dataRoot, port: address.port };
+  return { put, get, token, otherPhaseToken, dir: dataRoot, port: address.port, modules, handlerAt };
 }
 
 it("stores the bytes and returns them as application/gzip", async () => {
@@ -60,6 +70,15 @@ it("returns 404 when no cache has been stored", async () => {
   const { get } = await fixture();
   const response = await get();
   expect(response.status).toBe(404);
+  expect(response.body).toHaveLength(0);
+});
+
+it("returns 500 when the cache cannot be opened", async () => {
+  const { get, dir } = await fixture();
+  // A self-referential symlink makes `open` fail with ELOOP, which is not the missing-file case.
+  symlinkSync("pr-cache.json.gz", join(dir, "pr-cache.json.gz"));
+  const response = await get();
+  expect(response.status).toBe(500);
   expect(response.body).toHaveLength(0);
 });
 
@@ -82,8 +101,11 @@ it("rejects a body above 64 MB and keeps the earlier file", async () => {
 });
 
 it("keeps the earlier file when an upload is aborted partway", async () => {
-  const { put, get, token, dir, port } = await fixture();
+  const { put, get, token, dir, port, handlerAt } = await fixture();
   expect(await put([Buffer.from("good")])).toBe(200);
+  // The aborted upload is the second request, so its handler is at index 1. Capture that before
+  // sending it, then await it after the client closes, so the temp-file cleanup has run.
+  const abortedHandler = handlerAt(1);
   await new Promise<void>((resolve) => {
     const req = request({ hostname: "127.0.0.1", port, path: "/api/runner/kg-pr-cache", method: "PUT",
       headers: { Authorization: `Bearer ${token}` } }, res => { res.resume(); });
@@ -92,6 +114,26 @@ it("keeps the earlier file when an upload is aborted partway", async () => {
     // Send part of a body, then abort before the request ends.
     req.write(Buffer.alloc(1024 * 1024, 97), () => req.destroy());
   });
-  expect(existsSync(join(dir, "pr-cache.json.gz"))).toBe(true);
+  await (await abortedHandler);
+  expect(readFileSync(join(dir, "pr-cache.json.gz"), "utf8")).toBe("good");
+  expect(readdirSync(dir).filter(name => name.startsWith(".pr-cache-"))).toEqual([]);
   expect((await get()).body.toString()).toBe("good");
+});
+
+it("streams the opened file's bytes when the path is replaced before the stream starts", async () => {
+  const { put, dir, modules } = await fixture();
+  const original = Buffer.from("original bytes");
+  expect(await put([original])).toBe(200);
+  const target = join(dir, "pr-cache.json.gz");
+  const { handle, size } = await modules.cache.openPrCache(target);
+  onTestFinished(() => handle.close().catch(() => {}));
+  // Replace the cache the way an upload does: write a temp file beside it, then rename over it.
+  const replacement = join(dir, ".pr-cache-replacement");
+  writeFileSync(replacement, Buffer.from("a much longer replacement body"));
+  renameSync(replacement, target);
+  const chunks: Buffer[] = [];
+  for await (const chunk of handle.createReadStream()) chunks.push(Buffer.from(chunk as Buffer));
+  const body = Buffer.concat(chunks);
+  expect(body).toEqual(original);
+  expect(body).toHaveLength(size);
 });

@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { mkdir, open, rename, rm, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { mkdir, open, rename, rm } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { pipeline } from "node:stream/promises";
 import { verifyRunToken } from "./runner-tokens.js";
 
 /** The ingest writes about 20 MB today; the cap leaves room for growth. */
@@ -77,6 +78,21 @@ export async function handleKgPrCachePut(
   }
 }
 
+/**
+ * Opens the cache once and takes its size from that same handle. On POSIX an open file keeps its
+ * content after a `rename` replaces the path, so a concurrent upload can never make the streamed
+ * body disagree with the `Content-Length` read here.
+ */
+export async function openPrCache(target: string): Promise<{ handle: FileHandle; size: number }> {
+  const handle = await open(target, "r");
+  try {
+    return { handle, size: (await handle.stat()).size };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
 /** Returns the stored pull request cache, or 404 when no refresh has written one yet. */
 export async function handleKgPrCacheGet(
   req: IncomingMessage,
@@ -91,9 +107,9 @@ export async function handleKgPrCacheGet(
     return;
   }
   const target = join(input.dataRoot, FILE_NAME);
-  let size: number;
+  let opened: { handle: FileHandle; size: number };
   try {
-    size = (await stat(target)).size;
+    opened = await openPrCache(target);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       res.writeHead(404);
@@ -105,11 +121,14 @@ export async function handleKgPrCacheGet(
     res.end();
     return;
   }
-  res.writeHead(200, { "Content-Type": "application/gzip", "Content-Length": size });
-  const stream = createReadStream(target);
-  stream.on("error", (err) => {
+  try {
+    res.writeHead(200, { "Content-Type": "application/gzip", "Content-Length": opened.size });
+    // pipeline destroys both streams on a read error or a client abort, and its rejection is
+    // swallowed here: an aborted download is routine, not an unhandled handler failure.
+    await pipeline(opened.handle.createReadStream(), res);
+  } catch (err) {
     console.error("[kg-pr-cache] Read failed", err);
-    res.destroy();
-  });
-  stream.pipe(res);
+  } finally {
+    await opened.handle.close().catch(() => {});
+  }
 }
