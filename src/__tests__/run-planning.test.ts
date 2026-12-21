@@ -1387,7 +1387,7 @@ describe("configured planning (shared prepareConfiguredRun + selected stage exec
       const codex = fakeCodex(true);
       const spawned = fakeSpawn({ script: [{ result: "ok" }], onSpawn: () => writeFileSync(planFile(), "# Corrected\n") });
       const accountFallbacks = {
-        planning: [{ accountProfileId: "p-other", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other" }],
+        planning: [{ accountProfileId: "p-other", profileRevision: 1, agent: "claude" as const, provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other", otherRow: true as const }],
       };
       const sink = vi.fn();
       const r = await runPlanning({

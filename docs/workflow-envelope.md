@@ -443,17 +443,26 @@ clear fallback models from every stored configuration.
 
 
 The optional `run_config.accountFallbacks` carries the ordered account fallback
-lists frozen in `resolved_config_json.accountFallbacks`. Each stage maps to an
-array of complete entries: `{accountProfileId, profileRevision, agent, provider,
-authMode, model}`. Preparation returns the stored list unchanged on reuse and
-`managedRunConfigFields` copies it into every managed launch envelope. Absent or
-empty lists mean no fallback accounts; the snapshot schema is unchanged. The
-strict copier rejects unknown stages, missing fields and extra keys with the fixed
-error `invalid run_config.accountFallbacks`, without echoing input values. Older
-runners ignore the new optional field. For `planning` the list holds at most the other
-A/B row's entry (row 1 carries row 2, row 2 carries row 1); a run without a planning A/B
-record, or on GitHub Actions, carries no planning list. A `plan-check` call reads it
-through `InvokeParams.otherRow`.
+lists frozen in `resolved_config_json.accountFallbacks`. Every stage uses one
+order: its own account, then the other A/B row, then the remaining accounts. Each
+stage maps to an array of complete entries: `{accountProfileId, profileRevision,
+agent, provider, authMode, model}`, plus the optional `otherRow: true` on the
+planning entry that is the other A/B row. Preparation returns the stored list
+unchanged on reuse and `managedRunConfigFields` copies it into every managed
+launch envelope. Absent or empty lists mean no fallback accounts; the snapshot
+schema is unchanged. The strict copier rejects unknown stages, missing fields and
+extra keys with the fixed error `invalid run_config.accountFallbacks`, without
+echoing input values; it keeps `otherRow` only when it is exactly `true` and
+refuses every other value. Older runners ignore the new optional field and refuse
+the `otherRow` key, so the runner image of a release is published before the
+orchestrator deploys. For `planning` the entry of the other A/B row is marked
+(row 1 carries entry 2, row 2 carries entry 1) when it is usable and can supply a
+different model or provider. Without a planning A/B record the planning list
+still holds the remaining eligible accounts in order, with no entry marked, so
+the plan check uses the stage's own account; an issue that names its planning
+model keeps no planning list, and GitHub Actions carries none. A `plan-check`
+call reads only the marked entry through `InvokeParams.otherRow`, and uses the
+stage's own account when no entry is marked.
 
 The same credential grant binds the chosen profile and every fallback profile for
 each stage, within the 16-binding cap. Preparation trims fallback tails across
