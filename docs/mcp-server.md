@@ -417,6 +417,16 @@ excludes `test-org/%` repos. The response has:
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
+  Each group also has `selections`, one entry per stored provider and model among its
+  unmoved runs, with the keys `provider`, `model` and `jobs` (the number of those runs
+  with that selection). A run with no stored selection adds no entry. Entries are
+  distinct after the same normalization as the labels and sort by `jobs` high to low,
+  then by `provider`, then by `model`, each as text. When every unmoved run has a
+  stored selection, the entries' `jobs` add up to `stageJobs`; when some have none,
+  the sum is smaller. For a planning entry these are planning jobs, while the group's
+  `jobs` is the implementation result count. `provider` and `model` stay `null` when
+  the eligible stored values differ; they are computed independently, so a group whose
+  runs share a model but differ in provider keeps its model and has a null provider.
   Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.

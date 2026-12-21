@@ -298,9 +298,12 @@ export const reportsScript = `
         const hasStageColumns = stageName === 'planning';
         const stageColumns = hasStageColumns ? [stageLabel + ' jobs', stageLabel + ' avg time'] : [];
         const colspan = 16 + stageColumns.length;
+        const changedModel = ['first', 'second'].some(group =>
+          Array.isArray(project[group].selections) && project[group].selections.length >= 2);
         const heading = document.createElement('tr');
         heading.innerHTML = '<th colspan="' + colspan + '" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
-          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : stageName === 'review' ? '<p>Result columns are the implementation results of the issues of each group; usage and cost come from review calls.</p>' : '') + '</th>';
+          (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : stageName === 'review' ? '<p>Result columns are the implementation results of the issues of each group; usage and cost come from review calls.</p>' : '') +
+          (changedModel ? '<p>The model of a group changed in this period. The numbers of that group include all of its models.</p>' : '') + '</th>';
         abBody.appendChild(heading);
         const columns = document.createElement('tr');
         columns.innerHTML = stageColumns.concat(AB_COLUMN_LABELS).map(cell => '<th scope="col">' + window.esc(cell) + '</th>').join('');
@@ -308,7 +311,31 @@ export const reportsScript = `
         for (const group of ['first', 'second']) {
           const m = project[group];
           const stageValues = hasStageColumns ? [m.stageJobs, m.stageAvgDurationMs] : [];
-          const values = stageValues.concat([project.projectKey, group, m.provider, m.model, m.issues, m.movedIssues,
+          // An older report has no selections field; fall back to the legacy labels.
+          const selections = Array.isArray(m.selections) ? m.selections : [];
+          // Each cell is replaced only when its own label is null: provider and model
+          // are computed independently, so one can be known while the other is not.
+          let providerValue = m.provider;
+          let modelValue = m.model;
+          if (m.model == null && selections.length > 0) {
+            const models = [];
+            for (const s of selections) {
+              const model = String(s.model);
+              const entry = models.find(candidate => candidate.model === model);
+              if (entry) entry.jobs += s.jobs;
+              else models.push({ model, jobs: s.jobs });
+            }
+            modelValue = models.map(entry => entry.model + ' (' + entry.jobs + ' jobs)').join(', ');
+          }
+          if (m.provider == null && selections.length > 0) {
+            const providers = [];
+            for (const s of selections) {
+              const provider = String(s.provider);
+              if (!providers.includes(provider)) providers.push(provider);
+            }
+            providerValue = providers.join(', ');
+          }
+          const values = stageValues.concat([project.projectKey, group, providerValue, modelValue, m.issues, m.movedIssues,
             m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
             m.avgDurationMs, m.stoppedJobs, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), m.tokensIn, m.tokensOut]);
           const tr = document.createElement('tr');
