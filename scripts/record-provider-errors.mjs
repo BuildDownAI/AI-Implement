@@ -20,6 +20,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -270,21 +271,40 @@ export function normalize(text) {
     .replace(/try again at \d{1,2}(?::\d{2})?\s?(?:am|pm)/gi, "try again at RESET");
 }
 
+/**
+ * A streaming UTF-8 decoder. A pipe can split a multibyte character across two chunks, so
+ * decoding each chunk on its own would replace the character in the recording; StringDecoder
+ * holds the partial bytes until the rest arrives.
+ */
+export function createUtf8Decoder() {
+  const decoder = new StringDecoder("utf8");
+  return {
+    write(chunk) {
+      return decoder.write(chunk);
+    },
+    end() {
+      return decoder.end();
+    },
+  };
+}
+
 function runTool(command, args, { env, cwd, timeoutMs = RUN_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    const stdoutDecoder = createUtf8Decoder();
+    const stderrDecoder = createUtf8Decoder();
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGKILL");
     }, timeoutMs);
     child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
+      stdout += stdoutDecoder.write(chunk);
     });
     child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+      stderr += stderrDecoder.write(chunk);
     });
     child.on("error", (error) => {
       clearTimeout(timer);
@@ -292,6 +312,8 @@ function runTool(command, args, { env, cwd, timeoutMs = RUN_TIMEOUT_MS } = {}) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
       if (timedOut) reject(new Error(`${command} ${args[0] ?? ""} timed out after ${timeoutMs}ms`));
       else resolve({ code, stdout, stderr });
     });
@@ -419,6 +441,8 @@ function recordCodexAppServer(definition, port, home) {
     let stderr = "";
     let settled = false;
     const collected = [];
+    const stdoutDecoder = createUtf8Decoder();
+    const stderrDecoder = createUtf8Decoder();
     const timer = setTimeout(() => finish(new Error(`codex app-server ${definition.name}: timed out`)), RUN_TIMEOUT_MS);
 
     const send = (message) => {
@@ -509,7 +533,7 @@ function recordCodexAppServer(definition, port, home) {
     };
 
     child.stdout.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      buffer += stdoutDecoder.write(chunk);
       let index;
       while ((index = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, index).trim();
@@ -523,12 +547,14 @@ function recordCodexAppServer(definition, port, home) {
       }
     });
     child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+      stderr += stderrDecoder.write(chunk);
     });
     // A write after the child exits is reported by the close handler, not as an unhandled error.
     child.stdin.on("error", () => {});
     child.on("error", (error) => finish(error));
     child.on("close", () => {
+      buffer += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
       if (!settled) finish(new Error(`codex app-server ${definition.name}: exited before turn/completed: ${stderr.trim()}`));
     });
 

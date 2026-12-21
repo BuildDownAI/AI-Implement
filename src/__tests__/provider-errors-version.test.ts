@@ -14,13 +14,17 @@ const FIXTURES = new URL("./fixtures/provider-errors/", import.meta.url);
 // The recorder is a Node ESM script with pure helper exports.
 // @ts-ignore no declaration file for the repo-local .mjs recorder module
 const recorder = await import("../../scripts/record-provider-errors.mjs");
-const { CASES, checkRecordings, versionFrom } = recorder as {
+const { CASES, checkRecordings, createUtf8Decoder, versionFrom } = recorder as {
   CASES: Array<{ name: string; tool: "claude" | "codex" }>;
   checkRecordings: (
     claudeVersion: string,
     codexVersion: string,
     folders: Array<{ name: string; files: string[] }>,
   ) => string[];
+  createUtf8Decoder: () => {
+    write: (chunk: Uint8Array) => string;
+    end: () => string;
+  };
   versionFrom: (text: string) => string;
 };
 
@@ -77,5 +81,24 @@ describe("recorded provider answers", () => {
   it("reads the version from a tool's --version output", () => {
     expect(versionFrom("codex-cli 0.159.2")).toBe("0.159.2");
     expect(versionFrom("2.1.293 (Claude Code)")).toBe("2.1.293");
+  });
+
+  it("decodes a multibyte character split across two chunks", () => {
+    const text = "it’s fine — really";
+    const bytes = Buffer.from(text, "utf8");
+    // The first byte of the right single quote (U+2019), which is three bytes long.
+    const split = bytes.indexOf(0xe2) + 1;
+    expect(split).toBeGreaterThan(0);
+    const decoder = createUtf8Decoder();
+    expect(decoder.write(bytes.subarray(0, split)) + decoder.write(bytes.subarray(split))).toBe(text);
+    expect(decoder.end()).toBe("");
+  });
+
+  it("decodes a multibyte character split one byte per chunk", () => {
+    const text = "codex’s answer";
+    const decoder = createUtf8Decoder();
+    let decoded = "";
+    for (const byte of Buffer.from(text, "utf8")) decoded += decoder.write(Buffer.from([byte]));
+    expect(decoded + decoder.end()).toBe(text);
   });
 });

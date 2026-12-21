@@ -18,6 +18,7 @@ import {
   type CodexTransportResult,
 } from "../pipeline/codex-planning-adapter.js";
 import { testDir } from "./helpers/test-dir.js";
+import { pinnedRunnerVersion } from "./helpers/pinned-runner-version.js";
 import { classifyLlmResult } from "../pipeline/failure-classification.js";
 
 let ws: string;
@@ -371,7 +372,10 @@ describe("planning protocol driver", () => {
   });
 
   describe("recorded provider answers (AII-2548)", () => {
-    const FIXTURES = new URL("./fixtures/provider-errors/codex-app-server-0.159.2/", import.meta.url);
+    const FIXTURES = new URL(
+      `./fixtures/provider-errors/codex-app-server-${pinnedRunnerVersion("CODEX_CLI_VERSION")}/`,
+      import.meta.url,
+    );
     const lines = (file: string): Msg[] =>
       readFileSync(new URL(`${file}.jsonl`, FIXTURES), "utf8")
         .split("\n")
