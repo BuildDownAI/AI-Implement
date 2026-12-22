@@ -163,7 +163,7 @@ export const PROVIDER_SIGNATURES: SignatureRow[] = [
   {
     category: "auth",
     code: "ACCOUNT_USAGE_LIMIT",
-    test: /usage limit reached|reached your weekly usage limit|hit your usage limit|usage_limit_reached|workspace_member_usage_limit_reached|reached their Subscription Sharing usage limit|credit balance is too low|quota exceeded/i,
+    test: /usage limit reached|reached your weekly usage limit|hit your usage limit|usage_limit_reached|workspace_member_usage_limit_reached|reached their Subscription Sharing usage limit|credit balance is too low|quota exceeded\. check your plan/i,
   },
   {
     category: "transient",

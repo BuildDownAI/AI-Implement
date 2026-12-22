@@ -371,7 +371,9 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
   // On GitHub Actions the planning list is absent: a planning run there stays as it is,
   // and a fallback account can need a newer workflow file. Everywhere else the list
   // follows the one order built by `resolveStageAgentConfig` (own account, then the other
-  // A/B row, then the remaining accounts); the plan check reads only the marked entry.
+  // A/B row, then the remaining accounts); the `otherRow` mark tells the plan check that
+  // A/B planning is on, and with a marked entry the check takes the first entry whose model
+  // differs from the planner's current model.
   if (request.backend === "github-actions") delete resolution.accountFallbacks.planning;
   try {
     const snapshot = validateResolvedAgentSnapshot({
@@ -434,9 +436,9 @@ function pruneAccountFallbacks(accountFallbacks: AccountFallbacks, deps: AgentRe
     for (const stage of STAGE_NAMES) {
       if (count <= MAX_MODEL_AUTH_BINDINGS) break;
       const entries = pruned[stage];
-      // The other A/B row is the one fallback a call may need by name (the plan check
-      // reads its mark), so trim the last unmarked entry instead of `pop()`, which would
-      // delete that row when it is the stage's only fallback.
+      // The mark tells the plan check that A/B planning is on, so the marked entry is kept:
+      // trim the last unmarked entry instead of `pop()`, which would delete that row when it
+      // is the stage's only fallback.
       let index = -1;
       for (let i = entries?.length ?? 0; i > 0; i--) {
         if (entries![i - 1]!.otherRow !== true) { index = i - 1; break; }

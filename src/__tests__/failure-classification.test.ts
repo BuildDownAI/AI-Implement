@@ -1406,4 +1406,18 @@ describe("structured provider error record (AII-2548)", () => {
       });
     }
   });
+
+  it("does not treat a per-minute quota message as an account usage limit", () => {
+    // Google's per-minute rate-limit wording: a short wait on the same account, not an account move.
+    const record = classifyLlmResult(llmResult({
+      exitCode: 1,
+      errorMessage: "Quota exceeded for quota metric 'Generate Content API requests per minute'",
+    }), CTX);
+    expect(record.code).not.toBe("ACCOUNT_USAGE_LIMIT");
+    // The narrowed pattern keeps /i, so a lower-case billing text still matches.
+    expect(classifyLlmResult(llmResult({
+      exitCode: 1,
+      errorMessage: "quota exceeded. check your plan and billing details.",
+    }), CTX)).toMatchObject({ category: "auth", code: "ACCOUNT_USAGE_LIMIT", retryable: false });
+  });
 });

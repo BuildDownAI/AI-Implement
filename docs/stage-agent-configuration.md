@@ -147,17 +147,23 @@ own account, then the other A/B row, then the remaining accounts. With a plannin
 entry of the other row carries `otherRow: true` — entry 2 on row 1, entry 1 on row 2. It is marked
 only while it is in the list, its account differs from the run's, and its model or provider differs
 from the run's; an entry that cannot supply a different model is not marked. The mark is set only
-for planning, because only the plan check reads it, and it is absent when the other row's entry
-does not resolve or when its credential is dropped later. Without a planning A/B record (the test
-is off) the list still holds the remaining eligible accounts in the one order, with no entry
-marked, so the plan check uses the stage's own account. An issue that names its planning model
+for planning; preparation uses it when trimming bindings, and it tells the plan check that A/B
+planning is on; it is absent when the other row's entry does not resolve or when its credential is
+dropped later. Without a planning A/B record (the
+test is off) the list still holds the remaining eligible accounts in the one order, with no entry
+marked, so the plan check uses the stage's own (possibly moved-to) account and model. An issue that
+names its planning model
 keeps no planning list, and GitHub Actions carries none, where no check runs. The list uses the
 row in use, not the record's row, so a record that says
 `second` with reason `no-second-row` is treated as row 1. An ordinary planning call reads the list
 when its account reaches a limit or fails to sign in, and moves to the next entry; a call that
-passes `InvokeParams.otherRow: true` (kind `plan-check`) uses only the marked entry as a fixed
-account, and uses the stage's own account when no entry is marked. The implementation and review
-lists are unchanged apart from the same one order.
+passes `InvokeParams.otherRow: true` (kind `plan-check`) uses the first entry whose model differs
+from the planner's current model — the overload fallback when one is active, otherwise the
+moved-to account's model, otherwise the stage model — as a fixed account, so it never reviews the
+planner's own model. An account the planner has already used stays eligible; with a marked entry
+but no entry whose model differs, the check uses the stage's own (possibly moved-to) account
+(AII-2562). The implementation and review lists are
+unchanged apart from the same one order.
 
 The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
 neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
