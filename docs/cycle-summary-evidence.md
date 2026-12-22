@@ -281,8 +281,8 @@ evidence for the same byte budget, and a cycle summary is never dropped or
 truncated because unrelated tool activity has already used up an attempt's
 byte allowance.
 
-`appendLog` retains a pilot-correlated `dispatch_log` row beyond its usual
-500-row limit while the attempt is active, within seven days of completion,
+`appendLog` retains a pilot-correlated `dispatch_log` row beyond its usual retention
+(30 days, and the newest 500 rows) while the attempt is active, within seven days of completion,
 or still has unresolved delivery, reservation, result-conflict, or execution
 identity. The poller sweeps activity payloads and cycle summaries seven days
 after completion only when those ownership checks are clear. It leaves the

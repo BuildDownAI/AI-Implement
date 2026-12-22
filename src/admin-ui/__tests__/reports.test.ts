@@ -120,7 +120,7 @@ describe("reports page", () => {
       "A job is planned when its issue had a planning job before it.",
       "An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.",
       "Complete: both token counts are known. Partial: one is known. Unavailable: none is known.",
-      "The orchestrator keeps at least the newest 500 jobs, and each finished job for 7 days after its last change. A long period can have less data than its name says. The line at the top shows where the data starts.",
+      "The orchestrator keeps each job for 30 days, and at least the newest 500 jobs. A period longer than 30 days can have less data than its name says. The line at the top shows where the data starts.",
     ]);
     const body = dom.window.document.querySelector(".page-body")!;
     expect(body.lastElementChild!.id).toBe("reports-glossary");

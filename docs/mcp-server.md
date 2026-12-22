@@ -460,9 +460,9 @@ summed from these sorted entries, preserving null when all entries are null.
   `null` when no measured row is in the window; `runaways`: ranked entries
   with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
 * `dataStartsAt`: the dispatch time of the oldest job in the look-back window, in
-  epoch milliseconds, or `null` when the window has no job. `dispatch_log` keeps the
-  newest 500 rows plus the finished rows of the last 7 days, so the window can hold
-  less than `days` of data.
+  epoch milliseconds, or `null` when the window has no job. `dispatch_log` keeps each
+  job for 30 days and at least the newest 500 rows, so a window of 30 days or less is
+  complete once the retention has run for 30 days.
 
 The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`), the `byKind` breakdown and the `bySize` breakdown are exposed

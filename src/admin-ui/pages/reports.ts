@@ -167,7 +167,7 @@ export const reportsHtml = `
             <tr><td>Planned, Unplanned</td><td>A job is planned when its issue had a planning job before it.</td></tr>
             <tr><td>Runaway</td><td>An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.</td></tr>
             <tr><td>Usage</td><td>Complete: both token counts are known. Partial: one is known. Unavailable: none is known.</td></tr>
-            <tr><td>Period</td><td>The orchestrator keeps at least the newest 500 jobs, and each finished job for 7 days after its last change. A long period can have less data than its name says. The line at the top shows where the data starts.</td></tr>
+            <tr><td>Period</td><td>The orchestrator keeps each job for 30 days, and at least the newest 500 jobs. A period longer than 30 days can have less data than its name says. The line at the top shows where the data starts.</td></tr>
           </tbody>
         </table>
       </div>
