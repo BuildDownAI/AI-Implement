@@ -459,6 +459,10 @@ summed from these sorted entries, preserving null when all entries are null.
   rule 2 or later (`capture_rule >= 2`) with an approval (`approval_ts` set) count;
   `null` when no measured row is in the window; `runaways`: ranked entries
   with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
+* `dataStartsAt`: the dispatch time of the oldest job in the look-back window, in
+  epoch milliseconds, or `null` when the window has no job. `dispatch_log` keeps the
+  newest 500 rows plus the finished rows of the last 7 days, so the window can hold
+  less than `days` of data.
 
 The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`), the `byKind` breakdown and the `bySize` breakdown are exposed
@@ -528,6 +532,9 @@ copies the same recordings once more, with the `byProvider` key.
 Control-Plane issue
 [CON-304](https://linear.app/eudoxus/issue/CON-304/copy-the-get-fleet-report-contract-files-with-the-byrepo)
 copies the regenerated recordings that carry the `byRepo` cost fields.
+Control-Plane issue
+[CON-307](https://linear.app/eudoxus/issue/CON-307/copy-the-get-fleet-report-contract-files-with-the-datastartsat-key)
+copies the regenerated recordings that carry the `dataStartsAt` key.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.

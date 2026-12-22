@@ -10,6 +10,7 @@ describe("reports page", () => {
     expect(reportsHtml).toContain('<span id="reports-repo-count">');
     for (const id of [
       "reports-days",
+      "reports-data-start",
       "reports-repo-count",
       "reports-fleet-body",
       "reports-fleet-empty",
@@ -26,6 +27,15 @@ describe("reports page", () => {
     ]) {
       expect(reportsHtml).toContain(`id="${id}"`);
     }
+  });
+
+  it("shows the data start line below the total cost line, empty at first", () => {
+    const dom = new JSDOM(`<!DOCTYPE html><body>${reportsHtml}</body>`);
+    const total = dom.window.document.getElementById("reports-total-cost")!;
+    const start = dom.window.document.getElementById("reports-data-start")!;
+    expect(start.previousElementSibling).toBe(total);
+    expect(start.className).toBe("page-subtitle");
+    expect(start.textContent).toBe("");
   });
 
   it("includes all five sections", () => {
@@ -64,6 +74,7 @@ describe("reports page", () => {
     expect(card).not.toBeNull();
     expect(card!.querySelector(".card-title")!.textContent).toBe("Words on this page");
     expect(Array.from(card!.querySelectorAll("thead th"), cell => cell.textContent)).toEqual(["Word", "Meaning"]);
+    expect(card!.querySelectorAll("tbody tr")).toHaveLength(21);
     expect(Array.from(card!.querySelectorAll("tbody tr"), row => row.querySelector("td")!.textContent)).toEqual([
       "Job",
       "Completed, Failed",
@@ -85,6 +96,7 @@ describe("reports page", () => {
       "Planned, Unplanned",
       "Runaway",
       "Usage",
+      "Period",
     ]);
     expect(Array.from(card!.querySelectorAll("tbody tr"), row => row.querySelectorAll("td")[1]!.textContent)).toEqual([
       "One run that the orchestrator started: a plan, a build, a review fix, or a knowledge graph refresh.",
@@ -107,6 +119,7 @@ describe("reports page", () => {
       "A job is planned when its issue had a planning job before it.",
       "An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.",
       "Complete: both token counts are known. Partial: one is known. Unavailable: none is known.",
+      "The orchestrator keeps at least the newest 500 jobs, and each finished job for 7 days after its last change. A long period can have less data than its name says. The line at the top shows where the data starts.",
     ]);
     const body = dom.window.document.querySelector(".page-body")!;
     expect(body.lastElementChild!.id).toBe("reports-glossary");
@@ -187,6 +200,7 @@ const baseReport: FleetReport = {
   },
   escapeRate: 0.05,
   runaways: [{ issueIdentifier: "AII-99", repo: "org/repo-a", dispatches: 4, consecutiveFailures: 3 }],
+  dataStartsAt: null,
 };
 
 function mountPage(report: FleetReport, jobs: unknown[] = []): { win: Record<string, unknown> & { loadReports: () => Promise<void> }; doc: Document } {
@@ -530,6 +544,43 @@ describe("reports page render", () => {
       await win.loadReports();
       expect(doc.getElementById("reports-total-cost")!.textContent).toBe("—");
     }
+  });
+
+  describe("data start line", () => {
+    it("shows the date where the data of the period starts", async () => {
+      const { win, doc } = mountPage({ ...baseReport, dataStartsAt: Date.UTC(2026, 11, 12, 15, 0, 0) });
+      await win.loadReports();
+      expect(doc.getElementById("reports-data-start")!.textContent).toBe("Data in this period starts on 2026-12-12 (UTC).");
+    });
+
+    it("stays empty for a null start and for a report without the field", async () => {
+      const nullStart = mountPage({ ...baseReport, dataStartsAt: null });
+      await nullStart.win.loadReports();
+      expect(nullStart.doc.getElementById("reports-data-start")!.textContent).toBe("");
+
+      const withoutField = { ...baseReport } as Partial<FleetReport>;
+      delete withoutField.dataStartsAt;
+      const legacy = mountPage(withoutField as FleetReport);
+      await legacy.win.loadReports();
+      expect(legacy.doc.getElementById("reports-data-start")!.textContent).toBe("");
+    });
+
+    it("clears the line when a failed read follows a good one", async () => {
+      const withStart: FleetReport = { ...baseReport, dataStartsAt: Date.UTC(2026, 11, 12, 15, 0, 0) };
+      const answers = [
+        { ok: false, status: 503, json: async () => ({}) },
+        { ok: true, status: 200, json: async () => ({ isError: true, content: [] }) },
+        { ok: true, status: 200, json: async () => ({ isError: false, content: [{ type: "text", text: "not json" }] }) },
+      ];
+      for (const answer of answers) {
+        const { win, doc } = mountPage(withStart);
+        await win.loadReports();
+        expect(doc.getElementById("reports-data-start")!.textContent).toBe("Data in this period starts on 2026-12-12 (UTC).");
+        win["api"] = async (url: string) => (url.startsWith("/api/log") ? { ok: true, status: 200, json: async () => [] } : answer);
+        await win.loadReports();
+        expect(doc.getElementById("reports-data-start")!.textContent).toBe("");
+      }
+    });
   });
 });
 
