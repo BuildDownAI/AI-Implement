@@ -344,7 +344,9 @@ excludes `test-org/%` repos. The response has:
 * `byRepo`: per-repo `repo`, `jobs`, `issues`, `completed`, `failed`, `merged`,
   `avgPasses`, `costUsd` and `estimatedCostUsd` (USD). `merged` is the number of
   distinct merged issues of the repo, not the number of dispatch jobs (a merged issue
-  is one with a `dispatched` `reconciliation_queue` row). Both cost fields come from the
+  is one with a `dispatched` `reconciliation_queue` row, or a parent issue whose
+  roll-up is merged — recorded by its roll-up marker, in `feature` or `multi-issue`
+  mode). Both cost fields come from the
   same calls as `byModel`, planning included: `costUsd` is the reported cost and
   `estimatedCostUsd` the estimate of the calls that report none.
 * `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
@@ -456,11 +458,14 @@ summed from these sorted entries, preserving null when all entries are null.
 * `oneShotPct` and `eventualPct`: first-pass approval per eligible implementation
   dispatch and eventual approval per distinct implementation issue.
 * `planning`: `planned` and `unplanned` cohorts, each with `jobs`, `oneShotPct`,
-  `avgPasses`, `avgCostUsd`, and `mergedPct`.
+  `avgPasses`, `avgCostUsd`, and `mergedPct`. `mergedPct` counts a parent issue whose
+  roll-up is merged as merged, on the same rule as `byRepo.merged`.
 * `escapeRate`: review escapes among measured merges — only rows captured under
   rule 2 or later (`capture_rule >= 2`) with an approval (`approval_ts` set) count;
-  `null` when no measured row is in the window; `runaways`: ranked entries
-  with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
+  `null` when no measured row is in the window.
+* `runaways`: ranked entries with `issueIdentifier`, `repo`, `dispatches`, and
+  `consecutiveFailures`. A parent issue whose roll-up is merged is left out, on the
+  same rule as `byRepo.merged`.
 * `dataStartsAt`: the dispatch time of the oldest job in the look-back window, in
   epoch milliseconds, or `null` when the window has no job. `dispatch_log` keeps each
   job for 30 days and at least the newest 500 rows, so a window of 30 days or less is
