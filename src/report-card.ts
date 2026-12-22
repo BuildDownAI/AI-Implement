@@ -191,6 +191,7 @@ export interface FleetReport {
     dispatches: number;
     consecutiveFailures: number;
   }>;
+  dataStartsAt: number | null;
 }
 
 // ---- Internal types ----
@@ -1451,6 +1452,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     planning: { planned: cohortFor(true), unplanned: cohortFor(false) },
     escapeRate,
     runaways,
+    dataStartsAt: dispatches[0]?.dispatched_at ?? null,
   };
 }
 

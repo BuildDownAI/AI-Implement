@@ -965,6 +965,7 @@ describe("getFleetReport", () => {
     expect(report.eventualPct).toBeNull();
     expect(report.escapeRate).toBeNull();
     expect(report.runaways).toEqual([]);
+    expect(report.dataStartsAt).toBeNull();
   });
 
   describe("byProvider", () => {
@@ -1047,6 +1048,43 @@ describe("getFleetReport", () => {
     insertDispatch({ issueId: "issue-old", issueIdentifier: "AII-OLD", repo: "org/repo", dispatchedAt: oldTs });
     const report = rc.getFleetReport({ days: 30 });
     expect(report.byRepo.map((r) => r.repo)).not.toContain("org/repo");
+  });
+
+  it("starts the data at the oldest job inside the window", () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const cutoff = now - 30 * 86400000;
+      insertDispatch({ repo: "org/repo", dispatchedAt: cutoff - 1 });
+      const oldest = cutoff + 1000;
+      insertDispatch({ repo: "org/repo", dispatchedAt: oldest });
+      insertDispatch({ repo: "org/repo", dispatchedAt: cutoff + 2000 });
+      insertDispatch({ repo: "org/repo", dispatchedAt: cutoff + 3000 });
+      expect(rc.getFleetReport({ days: 30 }).dataStartsAt).toBe(oldest);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("has no data start when the window has no job", () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      insertDispatch({ repo: "org/repo", dispatchedAt: now - 40 * 86400000 });
+      expect(rc.getFleetReport({ days: 30 }).dataStartsAt).toBeNull();
+    } finally { clock.mockRestore(); }
+  });
+
+  it("ignores test-org, no-repo and other-repo rows when it finds the start", () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const cutoff = now - 30 * 86400000;
+      insertDispatch({ repo: "test-org/sandbox", dispatchedAt: cutoff + 100 });
+      insertDispatch({ dispatchedAt: cutoff + 200 });
+      insertDispatch({ repo: "other/repo", dispatchedAt: cutoff + 300 });
+      const oldest = cutoff + 400;
+      insertDispatch({ repo: "org/repo", dispatchedAt: oldest });
+      expect(rc.getFleetReport({ days: 30, repo: "org/repo" }).dataStartsAt).toBe(oldest);
+    } finally { clock.mockRestore(); }
   });
 
   it("computes per-repo aggregates correctly", () => {

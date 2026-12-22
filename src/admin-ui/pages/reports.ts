@@ -5,6 +5,7 @@ export const reportsHtml = `
       <h1 class="page-title">Reports</h1>
       <div class="page-subtitle">What the pipeline did in the period: jobs, results and cost, for each repo and each model.</div>
       <div class="page-subtitle" id="reports-total-cost">&mdash;</div>
+      <div class="page-subtitle" id="reports-data-start"></div>
     </div>
     <div class="page-header-actions">
       <select id="reports-days" class="input" onchange="loadReports()">
@@ -165,6 +166,7 @@ export const reportsHtml = `
             <tr><td>Planned, Unplanned</td><td>A job is planned when its issue had a planning job before it.</td></tr>
             <tr><td>Runaway</td><td>An issue that is not merged and has 3 or more jobs, or whose last 3 or more jobs failed or timed out.</td></tr>
             <tr><td>Usage</td><td>Complete: both token counts are known. Partial: one is known. Unavailable: none is known.</td></tr>
+            <tr><td>Period</td><td>The orchestrator keeps at least the newest 500 jobs, and each finished job for 7 days after its last change. A long period can have less data than its name says. The line at the top shows where the data starts.</td></tr>
           </tbody>
         </table>
       </div>
@@ -295,6 +297,9 @@ export const reportsScript = `
     const totalEl = document.getElementById('reports-total-cost');
     // A failed read leaves the em dash, so an old total never stays on screen.
     if (totalEl) totalEl.textContent = '\u2014';
+    const dataStartEl = document.getElementById('reports-data-start');
+    // A failed read, or a report without the field, leaves the line empty.
+    if (dataStartEl) dataStartEl.textContent = '';
     await loadAttribution(days);
     try {
       const res = await window.api('/api/tools/get_fleet_report', {
@@ -305,6 +310,11 @@ export const reportsScript = `
       const body = await res.json();
       if (body.isError) { console.error('loadReports failed:', body); return; }
       const data = JSON.parse(body.content[0].text);
+
+      if (dataStartEl && typeof data.dataStartsAt === 'number') {
+        dataStartEl.textContent = 'Data in this period starts on '
+          + new Date(data.dataStartsAt).toISOString().slice(0, 10) + ' (UTC).';
+      }
 
       const byModel = data.byModel || [];
       let reportedTotal = 0;
