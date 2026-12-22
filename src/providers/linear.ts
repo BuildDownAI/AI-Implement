@@ -230,7 +230,7 @@ export class LinearProvider implements TicketingProvider {
       `query($teamKey: String!, $first: Int!, $after: String${hasTitlePrefix ? ", $title: String" : ""}) {
         issues(filter: { team: { key: { eq: $teamKey } }${hasTitlePrefix ? ", title: { startsWith: $title }" : ""} }, first: $first, after: $after, orderBy: updatedAt) {
           nodes {
-            id identifier title description branchName
+            id identifier title description branchName createdAt
             state { name type }
             labels { nodes { name } }
             project { name }

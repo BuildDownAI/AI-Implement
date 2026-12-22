@@ -323,6 +323,28 @@ describe("loadPipelineDefinition", () => {
     expect(inputs.callbackUrl).toBe("https://orchestrator.example/callback");
   });
 
+  it("wires the callback URL into the kg-ingest step without a progress token", () => {
+    const KG_PIPELINE_YAML = `id: kg-refresh
+steps:
+  - id: clone
+    type: clone
+  - id: kg-ingest
+    type: custom
+    moduleId: kg-ingest
+`;
+    const pipeline = loadPipelineDefinition("pipelines/kg-refresh.yml", {
+      existsSyncImpl: () => false,
+      readFileSyncImpl: (_path, _enc) => KG_PIPELINE_YAML,
+    });
+    const ctx = makeContext({ callbackUrl: "https://orchestrator.example" });
+    ctx.setOutputs("clone", { workspaceDir: "/tmp/kg" });
+    const step = pipeline.steps.find((s) => s.id === "kg-ingest")!;
+    const inputs = ctx.resolveInputs(step.inputs);
+    expect(inputs.callbackUrl).toBe("https://orchestrator.example");
+    expect(inputs).not.toHaveProperty("progressToken");
+    expect(inputs).not.toHaveProperty("RUN_PROGRESS_TOKEN");
+  });
+
   it("applies push input wiring with an issue-scoped implementation branch", () => {
     const pipeline = loadPipelineDefinition("pipelines/autonomous.yml", {
       existsSyncImpl: () => false,

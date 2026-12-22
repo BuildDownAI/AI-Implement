@@ -1784,7 +1784,7 @@ describe("kgTrackerDataStep", () => {
 
   it("writes tracker-data.json as a flat JSON array and returns fetched: true", async () => {
     process.env.RUN_PROGRESS_TOKEN = "test-token";
-    const issues = [{ id: "1", identifier: "AII-1", title: "T", description: "D", state: { name: "S", type: "started" }, comments: [] }];
+    const issues = [{ id: "1", identifier: "AII-1", title: "T", description: "D", createdAt: "2026-12-01T10:00:00.000Z", state: { name: "S", type: "started" }, comments: [] }];
     const written: Array<[string, string]> = [];
     const result = await kgTrackerDataStep.run(
       makeContext(),
@@ -3880,6 +3880,189 @@ describe("kgIngestStep", () => {
   });
 });
 
+// ── kgIngestStep — pull request cache ─────────────────────────────────────────
+
+describe("kgIngestStep — pull request cache", () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = testDir("kgingest-pr-cache");
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  const cacheFile = () => join(tmpDir, "ai-output", "pr-cache.json.gz");
+
+  function harness(overrides: { getStatus?: number; getThrows?: boolean; putStatus?: number; putThrows?: boolean } = {}) {
+    const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, authorization: new Headers(init?.headers).get("authorization") });
+      if (method === "GET") {
+        if (overrides.getThrows) throw new Error("network down");
+        const status = overrides.getStatus ?? 404;
+        return new Response(status === 200 ? Buffer.from("cached-bytes") : null, { status });
+      }
+      if (overrides.putThrows) throw new Error("put down");
+      return new Response(null, { status: overrides.putStatus ?? 200 });
+    }) as unknown as typeof fetch;
+    return { calls, fetchImpl };
+  }
+
+  function runIngest(fetchImpl: typeof fetch, options: {
+    callbackUrl?: string; exitCode?: number; cacheExists?: boolean; stderrLines?: string[];
+  }) {
+    const captured: string[][] = [];
+    const spawnImpl = (_cmd: string, args: string[]) => {
+      captured.push(args);
+      return makeFakeProcess(options.exitCode ?? 0, [], options.stderrLines) as unknown as ChildProcess;
+    };
+    return {
+      captured,
+      result: kgIngestStep.run(makeContext(), {
+        workspaceDir: tmpDir,
+        codeRepoDir: "/repo",
+        kgBaseMode: true,
+        callbackUrl: options.callbackUrl,
+        spawnImpl,
+        fetchImpl,
+        writeFileSyncImpl: () => undefined,
+        mkdirSyncImpl: () => undefined,
+        existsSyncImpl: (p) => options.cacheExists === true && p === cacheFile(),
+      }, noopReporter),
+    };
+  }
+
+  it("downloads the cache and passes --pr-cache when the GET returns 200", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    mkdirSync(join(tmpDir, "ai-output"), { recursive: true });
+    writeFileSync(cacheFile(), "cache-out");
+    const { calls, fetchImpl } = harness({ getStatus: 200 });
+
+    const { captured, result } = runIngest(fetchImpl, { callbackUrl: "http://orch", cacheExists: true });
+    await result;
+
+    expect(captured[0]).toContain("--pr-cache");
+    expect(captured[0]).toContain(join(tmpDir, "pr-cache.in.json.gz"));
+    // The flag is passed only after the complete GET body is on disk.
+    expect(readFileSync(join(tmpDir, "pr-cache.in.json.gz"), "utf8")).toBe("cached-bytes");
+    expect(calls[0]).toMatchObject({ url: "http://orch/api/runner/kg-pr-cache", method: "GET", authorization: "Bearer tok" });
+    expect(calls.some(call => call.method === "PUT")).toBe(true);
+  });
+
+  it.each([404, 500])("leaves --pr-cache out and logs when the GET returns %i", async (status) => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    const { fetchImpl } = harness({ getStatus: status });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const { captured, result } = runIngest(fetchImpl, { callbackUrl: "http://orch" });
+      await result;
+      expect(captured[0]).not.toContain("--pr-cache");
+      expect(log.mock.calls.some(([line]) => String(line).startsWith("[kg-ingest] pr cache:"))).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("leaves --pr-cache out and logs when the GET throws", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    const { fetchImpl } = harness({ getThrows: true });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const { captured, result } = runIngest(fetchImpl, { callbackUrl: "http://orch" });
+      await result;
+      expect(captured[0]).not.toContain("--pr-cache");
+      expect(log.mock.calls.some(([line]) => String(line).includes("network down"))).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("uploads the cache even when the ingest fails", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    mkdirSync(join(tmpDir, "ai-output"), { recursive: true });
+    writeFileSync(cacheFile(), "cache-out");
+    const { calls, fetchImpl } = harness({ getStatus: 404 });
+
+    const { result } = runIngest(fetchImpl, { callbackUrl: "http://orch", exitCode: 1, cacheExists: true, stderrLines: ["boom"] });
+    const err = await result.catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(KgIngestError);
+    expect((err as KgIngestError).exitCode).toBe(1);
+    expect((err as KgIngestError).outputTail).toContain("boom");
+    expect(calls.some(call => call.method === "PUT")).toBe(true);
+  });
+
+  it("uploads the cache when the ingest process fails to spawn", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    mkdirSync(join(tmpDir, "ai-output"), { recursive: true });
+    writeFileSync(cacheFile(), "cache-out");
+    const { calls, fetchImpl } = harness({ getStatus: 404 });
+    const spawnImpl = () => {
+      const proc = new EventEmitter() as FakeProcess;
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      setImmediate(() => proc.emit("error", new Error("spawn fail")));
+      return proc as unknown as ChildProcess;
+    };
+
+    const err = await kgIngestStep.run(makeContext(), {
+      workspaceDir: tmpDir,
+      codeRepoDir: "/repo",
+      kgBaseMode: true,
+      callbackUrl: "http://orch",
+      spawnImpl,
+      fetchImpl,
+      writeFileSyncImpl: () => undefined,
+      mkdirSyncImpl: () => undefined,
+      existsSyncImpl: (p) => p === cacheFile(),
+    }, noopReporter).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(KgIngestError);
+    expect(calls.some(call => call.method === "PUT")).toBe(true);
+  });
+
+  it("resolves when the PUT returns an error", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    mkdirSync(join(tmpDir, "ai-output"), { recursive: true });
+    writeFileSync(cacheFile(), "cache-out");
+    const { fetchImpl } = harness({ getStatus: 404, putStatus: 500 });
+
+    const { result } = runIngest(fetchImpl, { callbackUrl: "http://orch", cacheExists: true });
+    await expect(result).resolves.toBeDefined();
+  });
+
+  it("resolves when the PUT throws", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    mkdirSync(join(tmpDir, "ai-output"), { recursive: true });
+    writeFileSync(cacheFile(), "cache-out");
+    const { fetchImpl } = harness({ getStatus: 404, putThrows: true });
+
+    const { result } = runIngest(fetchImpl, { callbackUrl: "http://orch", cacheExists: true });
+    await expect(result).resolves.toBeDefined();
+  });
+
+  it("makes no fetch calls without a callback URL", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "tok");
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+
+    const { result } = runIngest(fetchImpl, {});
+    await result;
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("makes no fetch calls without a progress token", async () => {
+    vi.stubEnv("RUN_PROGRESS_TOKEN", "");
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+
+    const { result } = runIngest(fetchImpl, { callbackUrl: "http://orch" });
+    await result;
+
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
 // ── kgIngestStep — log file and signal echo ───────────────────────────────────
 
 describe("isSignalLine", () => {
@@ -3893,6 +4076,8 @@ describe("isSignalLine", () => {
     ["people: 42", true],
     ["issues: 7", true],
     ["tracker: field 'x' missing from 3/10", true],
+    ["KG_PR_CACHE: loaded", true],
+    ["KG_PR_CACHE: ignored", true],
     ["secondary repo foo/bar SKIPPED", true],
     ["some random output line", false],
     ["people joined the call", false],
@@ -6575,7 +6760,11 @@ describe("kgTrackerDataStep — KG_TRACKER_DATA_FILE preload", () => {
   });
 
   it("returns { fetched: true, issueCount: N } and writes tracker-data.json when KG_TRACKER_DATA_FILE points to a valid file", async () => {
-    const issues = [{ id: "1" }, { id: "2" }, { id: "3" }];
+    const issues = [
+      { id: "1", createdAt: "2026-12-01T10:00:00.000Z" },
+      { id: "2", createdAt: null },
+      { id: "3", createdAt: "2026-12-03T10:00:00.000Z" },
+    ];
     writeFileSync(preloadFile, JSON.stringify(issues));
     process.env.KG_TRACKER_DATA_FILE = preloadFile;
 

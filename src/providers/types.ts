@@ -121,6 +121,12 @@ export interface TrackerIssueRecord {
   title: string;
   description: string | null;
   branchName?: string | null;
+  /**
+   * When the issue was created, as UTC ISO-8601 text (`Date.prototype.toISOString` form),
+   * or null when the tracker gave no usable date. Optional: the filesystem provider has
+   * no issue date and leaves it out.
+   */
+  createdAt?: string | null;
   state: { name: string; type: string } | null;
   labels: { nodes: Array<{ name: string }> };
   project: { name: string } | null;
