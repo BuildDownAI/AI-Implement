@@ -426,15 +426,35 @@ excludes `test-org/%` repos. The response has:
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
   Each group also has `selections`, one entry per stored provider and model among its
-  unmoved runs, with the keys `provider`, `model` and `jobs` (the number of those runs
-  with that selection). A run with no stored selection adds no entry. Entries are
-  distinct after the same normalization as the labels and sort by `jobs` high to low,
-  then by `provider`, then by `model`, each as text. When every unmoved run has a
-  stored selection, the entries' `jobs` add up to `stageJobs`; when some have none,
-  the sum is smaller. For a planning entry these are planning jobs, while the group's
-  `jobs` is the implementation result count. `provider` and `model` stay `null` when
-  the eligible stored values differ; they are computed independently, so a group whose
-  runs share a model but differ in provider keeps its model and has a null provider.
+  unmoved runs, with the keys `provider`, `model`, `jobs` (the number of those runs
+  with that selection) and `results`. A run with no stored selection adds no entry.
+  Entries are distinct after the same normalization as the labels and sort by `jobs`
+  high to low, then by `provider`, then by `model`, each as text. When every unmoved
+  run has a stored selection, the entries' `jobs` add up to `stageJobs`; when some
+  have none, the sum is smaller. For a planning entry these are planning jobs, while
+  the group's `jobs` is the implementation result count. `provider` and `model` stay
+  `null` when the eligible stored values differ; they are computed independently, so a
+  group whose runs share a model but differ in provider keeps its model and has a null
+  provider.
+  `results` gives that selection its own figures over its own rows, with the keys
+  `issues`, `stageJobs`, `stageAvgDurationMs`, `jobs`, `oneShotPct`, `approvedJobs`,
+  `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`, `costUsd`,
+  `estimatedCostUsd`, `tokensIn` and `tokensOut`, each with the meaning of the group
+  key of the same name. Four rules place a row in a part. A row belongs to the
+  selection stored for its run. A planning result job of an issue that was planned on
+  two selections goes to the newest plan row of that issue and repository that started
+  at or before the job; with no such row it goes to the earliest plan row. A row with
+  no stored selection is in no part, and its figures are in the group total only.
+  `results.issues` counts the distinct unmoved issues of the part, while the group's
+  `issues` includes moved issues, so one issue planned on two selections counts in
+  both parts and issue counts are not additive. The parts' `jobs` add up to the
+  group's `jobs`, and their `stageJobs`, `costUsd`, `estimatedCostUsd`, `tokensIn` and
+  `tokensOut` add up to the group's, only when every row has a stored selection; a
+  missing selection leaves its work in the group total, so the sum is then smaller or,
+  for an unused plan row, the same. `results.costUsd` and the token fields come from
+  the stage calls of the part's stage jobs, so a planning part includes the cost of a
+  `plan-check` call on the other row's model. Percentages, averages and issue counts
+  are not summed.
   Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.
