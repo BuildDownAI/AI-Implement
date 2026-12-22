@@ -1805,6 +1805,21 @@ describe("listMergedPullRequests", () => {
     expect(fake.calls).toHaveLength(1);
   });
 
+  it("reads the last raw pull request, not the first, for the early stop", async () => {
+    const fake = fakeFetch({
+      [PULLS]: githubPulls([
+        { number: 1, title: "new", mergedAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z" },
+        { number: 2, title: "old", mergedAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z" },
+      ], { next: NEXT }),
+    }).install();
+
+    const result = await listMergedPullRequests("tok", "o", "r", "main", "2026-12-10T00:00:00Z", READ_BUDGET);
+
+    expect(result.stop).toBe("complete");
+    expect(result.items.map((pull) => pull.number)).toEqual([1]);
+    expect(fake.calls).toHaveLength(1);
+  });
+
   it("continues when the last raw pull request was updated exactly at mergedAfter", async () => {
     const fake = fakeFetch({
       [PULLS]: [
