@@ -155,9 +155,12 @@ keeps no planning list, and GitHub Actions carries none, where no check runs. Th
 row in use, not the record's row, so a record that says
 `second` with reason `no-second-row` is treated as row 1. An ordinary planning call reads the list
 when its account reaches a limit or fails to sign in, and moves to the next entry; a call that
-passes `InvokeParams.otherRow: true` (kind `plan-check`) uses only the marked entry as a fixed
-account, and uses the stage's own account when no entry is marked. The implementation and review
-lists are unchanged apart from the same one order.
+passes `InvokeParams.otherRow: true` (kind `plan-check`) uses the marked entry as a fixed account,
+and uses the stage's own account when no entry is marked. Once planning has moved onto the marked
+entry, the check instead takes the first entry whose model differs from the marked entry's and whose
+account the planner has not used, so it never reviews the planner's own model; with no such entry it
+uses the stage's own (moved-to) account (AII-2562). The implementation and review lists are
+unchanged apart from the same one order.
 
 The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
 neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
