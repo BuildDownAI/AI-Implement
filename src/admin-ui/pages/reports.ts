@@ -134,6 +134,7 @@ export const reportsHtml = `
           </tr></thead>
           <tbody id="reports-attr-body"></tbody>
         </table>
+        <button id="reports-attr-more" class="btn btn-sm hidden" style="margin:12px"></button>
         <div id="reports-attr-empty" class="hidden text-tertiary" style="padding:12px">No jobs in this period</div>
         <div id="reports-attr-note" class="hidden text-tertiary" style="padding:12px"></div>
       </div>
@@ -239,14 +240,43 @@ export const reportsScript = `
     const c = '$' + Number(u.costUsd).toFixed(2);
     return u.availability === 'complete' ? c : window.esc(c) + ' (partial cost)';
   }
+  // The attribution card shows this many rows first; the rest wait behind its button.
+  const ATTR_FIRST_ROWS = 20;
+  function appendAttrRow(body, j) {
+    const a = j.attribution;
+    const tr = document.createElement('tr');
+    const issue = '<td><span class="mono">' + window.esc(j.issueIdentifier || j.issueId || '') + '</span></td>';
+    if (!a) {
+      tr.innerHTML = issue + '<td colspan="7" class="text-tertiary">No attribution (legacy)</td>';
+    } else {
+      const u = a.usage;
+      const cost = fmtAttrCost(u);
+      tr.innerHTML = issue
+        + '<td>' + window.esc(a.stage) + '</td>'
+        + '<td><span class="mono">' + window.esc(a.agent + '/' + a.provider + '/' + a.model) + '</span></td>'
+        + '<td>' + window.esc((a.profileId || 'no profile') + ' \u00b7 ' + a.authMode) + '</td>'
+        + '<td>' + window.esc(a.outcome) + '</td>'
+        + '<td>' + fmtLimit(a.limit) + '</td>'
+        + '<td>' + fmtAttrUsage(u) + '</td>'
+        + '<td>' + (cost === 'unavailable' ? 'unavailable' : cost) + '</td>';
+    }
+    body.appendChild(tr);
+  }
   function renderAttribution(jobs, note) {
     const body = document.getElementById('reports-attr-body');
     const empty = document.getElementById('reports-attr-empty');
     const noteEl = document.getElementById('reports-attr-note');
     const countEl = document.getElementById('reports-attr-count');
+    const moreBtn = document.getElementById('reports-attr-more');
     body.innerHTML = '';
     noteEl.classList.add('hidden');
     empty.classList.add('hidden');
+    // A new read starts with the first rows only. Assigning the handler replaces the
+    // one that holds the older list, so a click can never append rows twice.
+    if (moreBtn) {
+      moreBtn.classList.add('hidden');
+      moreBtn.onclick = null;
+    }
     if (note) {
       noteEl.textContent = note;
       noteEl.classList.remove('hidden');
@@ -258,25 +288,14 @@ export const reportsScript = `
     }
     empty.classList.add('hidden');
     if (countEl) countEl.textContent = '(' + jobs.length + ' jobs)';
-    for (const j of jobs) {
-      const a = j.attribution;
-      const tr = document.createElement('tr');
-      const issue = '<td><span class="mono">' + window.esc(j.issueIdentifier || j.issueId || '') + '</span></td>';
-      if (!a) {
-        tr.innerHTML = issue + '<td colspan="7" class="text-tertiary">No attribution (legacy)</td>';
-      } else {
-        const u = a.usage;
-        const cost = fmtAttrCost(u);
-        tr.innerHTML = issue
-          + '<td>' + window.esc(a.stage) + '</td>'
-          + '<td><span class="mono">' + window.esc(a.agent + '/' + a.provider + '/' + a.model) + '</span></td>'
-          + '<td>' + window.esc((a.profileId || 'no profile') + ' \u00b7 ' + a.authMode) + '</td>'
-          + '<td>' + window.esc(a.outcome) + '</td>'
-          + '<td>' + fmtLimit(a.limit) + '</td>'
-          + '<td>' + fmtAttrUsage(u) + '</td>'
-          + '<td>' + (cost === 'unavailable' ? 'unavailable' : cost) + '</td>';
-      }
-      body.appendChild(tr);
+    for (const j of jobs.slice(0, ATTR_FIRST_ROWS)) appendAttrRow(body, j);
+    if (moreBtn && jobs.length > ATTR_FIRST_ROWS) {
+      moreBtn.textContent = 'Show all ' + jobs.length + ' jobs';
+      moreBtn.classList.remove('hidden');
+      moreBtn.onclick = function () {
+        for (const j of jobs.slice(ATTR_FIRST_ROWS)) appendAttrRow(body, j);
+        moreBtn.classList.add('hidden');
+      };
     }
   }
   async function loadAttribution(days) {
