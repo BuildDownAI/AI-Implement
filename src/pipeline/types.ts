@@ -729,12 +729,13 @@ export interface InvokeParams {
   agentStage?: StageName;
   callKind?: string;
   /**
-   * Use the first `accountFallbacks[stage]` entry whose model differs from the planner's
-   * current model — the other A/B row — for this one call's agent, provider, model and
-   * profile (AII-2525, AII-2562). The `otherRow` mark is neither required nor prioritized,
-   * and a previously used account stays eligible. Without such an entry the stage's own
-   * selection is used. The call never changes the stage's account or model for a later
-   * call, including when it fails.
+   * Use a fallback entry for this one call's agent, provider, model and profile (AII-2525,
+   * AII-2562). The mark tells the plan check that A/B planning is on: with no marked
+   * `accountFallbacks[stage]` entry the check uses the stage's own (possibly moved-to)
+   * account and model. With a marked entry it uses the first entry whose model differs
+   * from the planner's current model, so a previously used account stays eligible. The
+   * call never changes the stage's account or model for a later call, including when it
+   * fails.
    */
   otherRow?: true;
   /**

@@ -132,13 +132,15 @@ export function nextAccount(fallbacks: readonly StageAccount[] | undefined, used
 
 /**
  * Account for one transient `otherRow` call (AII-2562); `undefined` means "use the stage's own selection".
- * The check must not run on the planner's own model, so it takes the first fallback entry in list
- * order whose model differs from `plannerModel`. The `otherRow` mark is neither required nor
- * prioritized, and an account the planner has already used stays eligible. With no fallback list,
- * or no entry whose model differs, the stage's own (possibly moved-to) account is used.
+ * A list with no `otherRow` mark means A/B planning is off, so the check uses the stage's own
+ * (possibly moved-to) account and model. With a marked entry, the check must not run on the planner's
+ * own model, so it takes the first fallback entry in list order whose model differs from
+ * `plannerModel`. An account the planner has already used stays eligible. With no entry whose model
+ * differs, the stage's own account is used.
  */
 export function selectOtherRowAccount(fallbacks: readonly StageAccount[] | undefined, plannerModel: string): StageAccount | undefined {
-  return fallbacks?.find(entry => entry.model !== plannerModel);
+  if (!fallbacks || !fallbacks.some(entry => entry.otherRow === true)) return undefined;
+  return fallbacks.find(entry => entry.model !== plannerModel);
 }
 
 /**
@@ -261,9 +263,10 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = requireStage(params.agentStage);
       // A transient other-row call (the plan check) uses a frozen entry from this stage's fallback
-      // list for this call only. It is the first entry whose model differs from the planner's
-      // current model, so the check never reviews the planner's own model (AII-2562). Without one
-      // it uses the stage's own account. It never enters
+      // list for this call only. The `otherRow` mark means A/B planning is on; without a marked
+      // entry the check uses the stage's own (possibly moved-to) account and model. With one, it
+      // uses the first entry whose model differs from the planner's current model, so the check
+      // never reviews the planner's own model (AII-2562). It never enters
       // `effectiveAccounts`/`effectiveModels`/`usedAccounts`, so a later call keeps the stage's own
       // selection even when this one fails (AII-2525).
       const otherRowAccount = params.otherRow

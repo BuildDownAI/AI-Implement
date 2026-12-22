@@ -2440,7 +2440,7 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
   });
 
-  it("uses an unmarked different-model entry when no entry is marked", async () => {
+  it("uses the stage's own account and model when no entry is marked, even with a different-model entry", async () => {
     const claude = fakeExec();
     const codex = fakeExec();
     const unmarked = { ...OTHER, accountProfileId: "p-unmarked", model: "claude-unmarked", otherRow: undefined };
@@ -2450,8 +2450,9 @@ describe("other-row call and per-call effort (AII-2525)", () => {
       createClaude: () => claude as never, createCodex: () => codex,
     });
     const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
-    expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-unmarked" });
-    expect(result.attribution).toMatchObject({ model: "claude-unmarked", profileId: "p-unmarked" });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0]![0]).toMatchObject({ model: "gpt-plan" });
+    expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
   });
 
   it.each(["settled", "thrown"] as const)("keeps the stage model after a %s overloaded other-row call", async (kind) => {
@@ -2715,7 +2716,7 @@ describe("other-row call after a move to the marked entry (AII-2562)", () => {
     } }).mockResolvedValue(ok);
     const ex = createStageExecutor({
       workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
-      accountFallbacks: { planning: [fallbackModel, ELIGIBLE] },
+      accountFallbacks: { planning: [fallbackModel, ELIGIBLE, MARKED] },
       fallbackModels: { planning: "gpt-fallback" },
       createCodex: () => codex,
     });
@@ -2807,21 +2808,24 @@ describe("selectOtherRowAccount (AII-2562)", () => {
   const FIRST_DIFFERENT = { ...MARKED, accountProfileId: "p-first", model: "gpt-alt", otherRow: undefined };
   const LATER = { ...MARKED, accountProfileId: "p-later", model: "gpt-later", otherRow: undefined };
 
-  it("returns undefined without a fallback list or without an entry whose model differs", () => {
+  it("returns undefined without a fallback list", () => {
     expect(selectOtherRowAccount(undefined, "gpt-plan")).toBeUndefined();
-    expect(selectOtherRowAccount([SAME_MODEL], "gpt-marked")).toBeUndefined();
   });
 
-  it("uses the first entry whose model differs, even when a marked entry comes later", () => {
+  it("uses the stage's own selection when no entry is marked, even when an unmarked entry has a different model", () => {
+    expect(selectOtherRowAccount([FIRST_DIFFERENT, LATER], "gpt-plan")).toBeUndefined();
+  });
+
+  it("uses the first entry whose model differs from a marked list", () => {
+    expect(selectOtherRowAccount([SAME_MODEL, FIRST_DIFFERENT, LATER, MARKED], "gpt-marked")).toBe(FIRST_DIFFERENT);
+  });
+
+  it("uses the first different-model entry even when the marked entry comes later", () => {
     expect(selectOtherRowAccount([FIRST_DIFFERENT, MARKED], "gpt-plan")).toBe(FIRST_DIFFERENT);
   });
 
-  it("uses the first different-model entry from a list with no marked entry", () => {
-    expect(selectOtherRowAccount([SAME_MODEL, FIRST_DIFFERENT, LATER], "gpt-marked")).toBe(FIRST_DIFFERENT);
-  });
-
-  it("skips a marked entry whose model is the planner's current model", () => {
-    expect(selectOtherRowAccount([MARKED, SAME_MODEL, FIRST_DIFFERENT], "gpt-marked")).toBe(FIRST_DIFFERENT);
+  it("returns undefined from a marked list with no different model", () => {
+    expect(selectOtherRowAccount([MARKED, SAME_MODEL], "gpt-marked")).toBeUndefined();
   });
 
   it("selects by model alone, so an account the planner has already used stays eligible", () => {
