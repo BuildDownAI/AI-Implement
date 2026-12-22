@@ -458,11 +458,12 @@ the `otherRow` key, so the runner image of a release is published before the
 orchestrator deploys. For `planning` the entry of the other A/B row is marked
 (row 1 carries entry 2, row 2 carries entry 1) when it is usable and can supply a
 different model or provider. Without a planning A/B record the planning list
-still holds the remaining eligible accounts in order, with no entry marked, so
-the plan check uses the stage's own account; an issue that names its planning
-model keeps no planning list, and GitHub Actions carries none. A `plan-check`
-call reads only the marked entry through `InvokeParams.otherRow`, and uses the
-stage's own account when no entry is marked.
+still holds the remaining eligible accounts in order, with no entry marked; an
+issue that names its planning model keeps no planning list, and GitHub Actions
+carries none. A `plan-check` call through `InvokeParams.otherRow` uses the first
+entry whose model differs from the planner's current model; the `otherRow` mark
+is neither required nor prioritized, and a previously used account stays
+eligible. With no such entry it uses the stage's own account.
 
 The same credential grant binds the chosen profile and every fallback profile for
 each stage, within the 16-binding cap. Preparation trims unmarked fallback tails
