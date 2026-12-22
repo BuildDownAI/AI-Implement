@@ -371,7 +371,8 @@ function resolveCurrent(request: AgentRunRequest, deps: AgentReadinessDeps, cand
   // On GitHub Actions the planning list is absent: a planning run there stays as it is,
   // and a fallback account can need a newer workflow file. Everywhere else the list
   // follows the one order built by `resolveStageAgentConfig` (own account, then the other
-  // A/B row, then the remaining accounts); the plan check reads only the marked entry.
+  // A/B row, then the remaining accounts); the plan check takes the first entry whose model
+  // differs from the planner's current model.
   if (request.backend === "github-actions") delete resolution.accountFallbacks.planning;
   try {
     const snapshot = validateResolvedAgentSnapshot({

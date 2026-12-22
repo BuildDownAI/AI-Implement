@@ -385,8 +385,9 @@ excludes `test-org/%` repos. The response has:
   reason of `no-second-row`, a stored chosen entry index differing from the row
   (0 for first, 1 for second), or a call of the stage under test on another model or
   provider than the stored selection marks its issue moved within that group.
-  A call of the kind `plan-check` is the exception: it deliberately uses the other A/B
-  row, so it does not move the issue, and its cost and tokens stay in the row that
+  A call of the kind `plan-check` is the exception: it deliberately uses a different
+  model (the first fallback entry whose model differs from the planner's current model),
+  so it does not move the issue, and its cost and tokens stay in the row that
   planned the issue under that kind.
   This includes a change to the stored stage fallback model on the same account.
   A `no-second-row` run stays in group `second`. All jobs and calls of
