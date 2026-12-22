@@ -8,7 +8,7 @@ import type { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "../pipeline/steps/install-skills.js";
-import { AgentRecoveryRequiredError, AgentStageError, createLegacyRecordingExecutor, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel } from "../pipeline/stage-executor.js";
+import { AgentRecoveryRequiredError, AgentStageError, createLegacyRecordingExecutor, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel, selectOtherRowAccount } from "../pipeline/stage-executor.js";
 import { ClaudeCliExecutor } from "../pipeline/executor.js";
 import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { collectedInvocations, collectedTimedOutInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
@@ -2608,5 +2608,183 @@ describe("other-row call and per-call effort (AII-2525)", () => {
       codexConfig: { model_reasoning_effort: "high", model_reasoning_summary: "concise" },
     });
     expect(settings["gpt-other"]!.codexConfig).toEqual({ model_reasoning_effort: "low", model_reasoning_summary: "concise" });
+  });
+});
+
+describe("other-row call after a move to the marked entry (AII-2562)", () => {
+  const MARKED = {
+    accountProfileId: "p-marked", profileRevision: 3, agent: "codex" as const,
+    provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-marked",
+    otherRow: true as const,
+  };
+  const SAME_MODEL = { ...MARKED, accountProfileId: "p-same", otherRow: undefined };
+  const ELIGIBLE = { ...MARKED, accountProfileId: "p-eligible", model: "gpt-alt", otherRow: undefined };
+  const C = { ...MARKED, accountProfileId: "p-c", model: "gpt-c", otherRow: undefined };
+  const usageLimit = (stage = "planning") => ({
+    category: "auth" as const, code: "ACCOUNT_USAGE_LIMIT", stage, attempt: 1, retryable: false,
+    message: "usage limit", evidence: { truncated: false },
+  });
+  const failed = (stage = "planning") => ({ ...ok, exitCode: 1, failure: usageLimit(stage) });
+
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it("uses the marked entry with the stage's model on a different provider when no move has happened", async () => {
+    const sameModelOtherProvider = {
+      accountProfileId: "p-marked-anthropic", profileRevision: 3, agent: "claude" as const,
+      provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "gpt-plan",
+      otherRow: true as const,
+    };
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [sameModelOtherProvider] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke.mock.calls[0]![0]).toMatchObject({ model: "gpt-plan" });
+    expect(codex.invoke).not.toHaveBeenCalled();
+    expect(result.attribution).toMatchObject({
+      profileId: "p-marked-anthropic", provider: "anthropic", model: "gpt-plan",
+    });
+  });
+
+  it("after a move to the marked entry, uses the first different-model entry the planner has not used", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED, SAME_MODEL, ELIGIBLE] },
+      createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-marked" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-eligible", model: "gpt-alt", provider: "openai" });
+    expect(codex.invoke.mock.calls[1]![0]).toMatchObject({ model: "gpt-alt" });
+    // The transient choice never enters the stage's own state.
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(codex.invoke.mock.calls[2]![0]).toMatchObject({ model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it.each([
+    ["only the marked entry", [MARKED]],
+    ["only same-model entries", [MARKED, SAME_MODEL]],
+  ] as const)("after a move to the marked entry with %s, uses the moved-to account and model", async (_label, fallbacks) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [...fallbacks] }, createCodex: () => codex,
+    });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(codex.invoke.mock.calls[1]![0]).toMatchObject({ model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it("after a second move away from the marked entry, uses the marked entry again", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED, C] }, createCodex: () => codex,
+    });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    const second = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(second.failure?.accountFallback).toEqual({ stage: "planning", from: "p-marked", to: "p-c" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it("never moves the stage's account when an other-row call fails after a move", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED] }, createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-marked" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(check.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(codex.invoke.mock.calls[2]![0]).toMatchObject({ model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it("does not mark the other-row entry as used when no move has happened", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(ok).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED] }, createCodex: () => codex,
+    });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    // A used marked entry would leave the planner with no fallback; it must still move there first.
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-marked" });
+    log.mockRestore();
+  });
+});
+
+describe("selectOtherRowAccount (AII-2562)", () => {
+  const MARKED = {
+    accountProfileId: "p-marked", profileRevision: 3, agent: "codex" as const,
+    provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-marked",
+    otherRow: true as const,
+  };
+  const SAME_MODEL = { ...MARKED, accountProfileId: "p-same", otherRow: undefined };
+  const USED_MODEL = { ...MARKED, accountProfileId: "p-used", model: "gpt-used", otherRow: undefined };
+  const ELIGIBLE = { ...MARKED, accountProfileId: "p-eligible", model: "gpt-alt", otherRow: undefined };
+  const LATER = { ...MARKED, accountProfileId: "p-later", model: "gpt-later", otherRow: undefined };
+
+  it("returns undefined without a fallback list or without a marked entry", () => {
+    expect(selectOtherRowAccount(undefined, undefined, undefined)).toBeUndefined();
+    expect(selectOtherRowAccount([SAME_MODEL, ELIGIBLE], "p-plan", new Set(["p-plan"]))).toBeUndefined();
+  });
+
+  it("returns the marked entry when the planner has not moved onto it", () => {
+    expect(selectOtherRowAccount([SAME_MODEL, MARKED, ELIGIBLE], undefined, undefined)).toBe(MARKED);
+    expect(selectOtherRowAccount([SAME_MODEL, MARKED, ELIGIBLE], "p-plan", new Set(["p-plan"]))).toBe(MARKED);
+  });
+
+  it("returns the marked entry after a second move away from it", () => {
+    expect(selectOtherRowAccount([MARKED, ELIGIBLE], "p-c", new Set(["p-plan", "p-marked", "p-c"]))).toBe(MARKED);
+  });
+
+  it("after a move, skips same-model and used entries in list order", () => {
+    const used = new Set(["p-plan", "p-marked", "p-used"]);
+    expect(selectOtherRowAccount([MARKED, SAME_MODEL, USED_MODEL, ELIGIBLE], "p-marked", used)).toBe(ELIGIBLE);
+    // The used different-model entry is first and would win without the used filter.
+    expect(selectOtherRowAccount([MARKED, USED_MODEL, ELIGIBLE], "p-marked", used)).toBe(ELIGIBLE);
+    // A second unused different-model entry follows ELIGIBLE: the first eligible one must win.
+    expect(selectOtherRowAccount([MARKED, USED_MODEL, ELIGIBLE, LATER], "p-marked", used)).toBe(ELIGIBLE);
+  });
+
+  it("after a move, returns undefined when no different-model unused entry remains", () => {
+    const used = new Set(["p-plan", "p-marked", "p-used"]);
+    expect(selectOtherRowAccount([MARKED], "p-marked", used)).toBeUndefined();
+    expect(selectOtherRowAccount([MARKED, SAME_MODEL], "p-marked", used)).toBeUndefined();
+    expect(selectOtherRowAccount([MARKED, USED_MODEL], "p-marked", used)).toBeUndefined();
+  });
+
+  it("never adds to the used set", () => {
+    const used = new Set(["p-plan", "p-marked"]);
+    selectOtherRowAccount([MARKED, ELIGIBLE], "p-marked", used);
+    expect([...used]).toEqual(["p-plan", "p-marked"]);
   });
 });
