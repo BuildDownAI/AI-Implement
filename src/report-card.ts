@@ -4,6 +4,7 @@ import type { ProviderUseRow } from "./pipeline/types.js";
 import { cut, toInvocation, toInvocationWithUsage, type ParsedInvocationUsage } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
+import { hasHandledRollUp } from "./merge-up.js";
 import { findLinkByPr } from "./pr-links.js";
 import type { AbTestStageName } from "./agent-config.js";
 
@@ -540,7 +541,8 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
   const mergedRow = db
     .prepare(`SELECT 1 FROM reconciliation_queue WHERE issue_identifier = ? AND status = 'dispatched' LIMIT 1`)
     .get(identifier);
-  const merged = mergedRow !== undefined;
+  // A finished feature-node parent carries a roll-up marker instead of a queue row.
+  const merged = mergedRow !== undefined || (repo !== null && hasHandledRollUp(repo, identifier));
 
   // Merge metadata includes unmeasured captures, independently of escape eligibility.
   let merge: IssueReportCard["merge"] = null;
@@ -1250,8 +1252,36 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       .all(since, repoFilter, repoFilter) as typeof mergedByRepoRows;
   } catch { /* table absent */ }
 
+  // Finished feature-node parents have no queue row: they carry a roll-up marker. Take the
+  // distinct issues of the window with no `dispatched` row (so one that has one is not counted
+  // twice) and add each whose marker exists.
+  let unmergedPairs: Array<{ repo: string; issue_identifier: string }> = [];
+  try {
+    unmergedPairs = db
+      .prepare(
+        `SELECT DISTINCT dl.repo, dl.issue_identifier
+         FROM dispatch_log dl
+         WHERE dl.dispatched_at >= ?
+           AND dl.repo IS NOT NULL AND dl.repo NOT LIKE 'test-org/%'
+           AND (? IS NULL OR dl.repo = ?)
+           AND dl.issue_identifier IS NOT NULL
+           AND dl.phase != 'planning'
+           AND NOT EXISTS (
+             SELECT 1 FROM reconciliation_queue rq
+             WHERE rq.issue_identifier = dl.issue_identifier
+               AND rq.status = 'dispatched'
+           )`,
+      )
+      .all(since, repoFilter, repoFilter) as typeof unmergedPairs;
+  } catch { /* reconciliation_queue absent */ }
+
   const mergedByRepo = new Map<string, number>();
   for (const r of mergedByRepoRows) mergedByRepo.set(r.repo, r.cnt);
+  for (const p of unmergedPairs) {
+    if (hasHandledRollUp(p.repo, p.issue_identifier)) {
+      mergedByRepo.set(p.repo, (mergedByRepo.get(p.repo) ?? 0) + 1);
+    }
+  }
 
   const byRepo: RepoAggregate[] = [];
   for (const [repo, agg] of repoMap) {
@@ -1315,14 +1345,15 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     let oneShotC = 0;
     let totalPassesC = 0;
     let totalCostC: number | null = null;
-    const cohortIssues = new Set<string>();
+    // Issue key → the repo of its dispatch, so a roll-up marker can be looked up per issue.
+    const cohortIssues = new Map<string, string>();
 
     for (const d of implDispatches) {
       const key = d.issue_identifier ?? d.issue_id;
       const planAt = planningByIssue.get(key);
       if ((planAt !== undefined && planAt <= d.dispatched_at) !== planned) continue;
       jobs++;
-      cohortIssues.add(key);
+      cohortIssues.set(key, d.repo);
 
       const stats = jobPassStats(db, d.id);
       if (stats) {
@@ -1345,13 +1376,16 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     }
 
     let mergedC = 0;
-    for (const key of cohortIssues) {
+    for (const [key, issueRepo] of cohortIssues) {
+      let hasRow = false;
       try {
         const row = db
           .prepare(`SELECT 1 FROM reconciliation_queue WHERE issue_identifier = ? AND status = 'dispatched' LIMIT 1`)
           .get(key);
-        if (row !== undefined) mergedC++;
+        hasRow = row !== undefined;
       } catch { /* absent */ }
+      // Outside the catch, so a marker read error is not mistaken for an absent table.
+      if (hasRow || hasHandledRollUp(issueRepo, key)) mergedC++;
     }
 
     return {
@@ -1433,6 +1467,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     }
 
     if (r.dispatches >= 3 || consecutive >= 3) {
+      // A finished feature-node parent's roll-up marker counts as merged, so it is not a runaway.
+      if (hasHandledRollUp(r.repo, r.issue_identifier)) continue;
       runaways.push({
         issueIdentifier: r.issue_identifier,
         repo: r.repo,

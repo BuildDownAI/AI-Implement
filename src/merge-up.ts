@@ -59,6 +59,18 @@ export function isRollUpHandled(owner: string, repo: string, branch: string): bo
   return getDb().prepare("SELECT 1 FROM settings WHERE key = ?").get(handledKey(owner, repo, branch)) !== undefined;
 }
 
+/**
+ * True when this issue's roll-up is merged, in either grouping mode — the persisted marker a
+ * finished feature-node parent carries instead of a `reconciliation_queue` row. `repository` is
+ * `owner/name`. A malformed repository answers false rather than throwing.
+ */
+export function hasHandledRollUp(repository: string, identifier: string): boolean {
+  const [owner, repo, ...rest] = repository.split("/");
+  if (!owner || !repo || rest.length > 0) return false;
+  return (["feature", "multi-issue"] as const).some((mode) =>
+    isRollUpHandled(owner, repo, buildGroupingBranchName(identifier, mode)));
+}
+
 export function markRollUpHandled(owner: string, repo: string, branch: string): void {
   ensureSettingsTable();
   getDb()

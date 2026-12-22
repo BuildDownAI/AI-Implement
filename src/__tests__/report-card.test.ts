@@ -4,22 +4,29 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import type * as DedupModule from "../dedup.js";
 import type * as RcModule from "../report-card.js";
 import type * as AccountingModule from "../job-accounting.js";
+import type * as MergeUpModule from "../merge-up.js";
 import { testDb } from "./helpers/test-db.js";
 
 let dedup: typeof DedupModule;
 let rc: typeof RcModule;
 let accounting: typeof AccountingModule;
+let mergeUp: typeof MergeUpModule;
 
 beforeEach(async () => {
-  ({ dedup, rc, accounting } = (
+  ({ dedup, rc, accounting, mergeUp } = (
     await testDb({
       modules: {
         dedup: () => import("../dedup.js"),
         rc: () => import("../report-card.js"),
         accounting: () => import("../job-accounting.js"),
+        mergeUp: () => import("../merge-up.js"),
       },
     })
   ).modules);
+
+  // Roll-up markers live in `settings`; a fresh database starts empty, but a memory-mode
+  // clone could carry a prior test's row. Reset explicitly so each test owns its markers.
+  mergeUp.resetRollUpHandledMarkers();
 
   // Initialise pr_merge_capture manually (normally lazy-init inside capturePrMerge)
   dedup.getDb().exec(`
@@ -830,6 +837,43 @@ describe("getIssueReportCard", () => {
         expect(card!.merged).toBe(false);
       },
     );
+
+    it("is true when the feature roll-up marker exists and reconciliation_queue has no row", () => {
+      insertDispatch({ issueId: "issue-mk", issueIdentifier: "AII-MK", repo: "org/repo" });
+      mergeUp.markRollUpHandled("org", "repo", "ai-implement/feature/aii-mk");
+
+      const card = rc.getIssueReportCard("AII-MK");
+      expect(card!.merged).toBe(true);
+    });
+
+    it("counts a multi-issue roll-up marker too", () => {
+      insertDispatch({ issueId: "issue-mk-mi", issueIdentifier: "AII-MK-MI", repo: "org/repo" });
+      mergeUp.markRollUpHandled("org", "repo", "ai-implement/multi-issue/aii-mk-mi");
+
+      const card = rc.getIssueReportCard("AII-MK-MI");
+      expect(card!.merged).toBe(true);
+    });
+
+    it("is true for a non-dispatched queue row alongside a marker", () => {
+      insertDispatch({ issueId: "issue-mk-skip", issueIdentifier: "AII-MK-SKIP", repo: "org/repo" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO reconciliation_queue (issue_id, issue_identifier, pr_number, repo, merge_commit_sha, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("issue-mk-skip", "AII-MK-SKIP", 203, "org/repo", "", "skipped", Date.now());
+      mergeUp.markRollUpHandled("org", "repo", "ai-implement/feature/aii-mk-skip");
+
+      const card = rc.getIssueReportCard("AII-MK-SKIP");
+      expect(card!.merged).toBe(true);
+    });
+
+    it("does not throw and stays unmerged when no dispatch of the issue has a repo", () => {
+      insertDispatch({ issueId: "issue-mk-norepo", issueIdentifier: "AII-MK-NOREPO" });
+
+      const card = rc.getIssueReportCard("AII-MK-NOREPO");
+      expect(card!.merged).toBe(false);
+    });
   });
 
   describe("escape field", () => {
@@ -910,6 +954,47 @@ describe("getIssueReportCard", () => {
       const identifiers = report.runaways.map((r) => r.issueIdentifier);
       expect(identifiers).toContain("AII-RUN");
       expect(identifiers).not.toContain("AII-DONE");
+    });
+
+    it("omits a 3-job issue whose feature roll-up is merged and has no queue row", () => {
+      const now = Date.now();
+      for (let i = 0; i < 3; i++) {
+        insertDispatch({
+          issueId: "issue-mrk", issueIdentifier: "AII-MRK", repo: "org/repo",
+          status: "completed", dispatchedAt: now - (3 - i) * 1000,
+        });
+      }
+      mergeUp.markRollUpHandled("org", "repo", "ai-implement/feature/aii-mrk");
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.runaways.map((r) => r.issueIdentifier)).not.toContain("AII-MRK");
+    });
+
+    it("omits a 3-job issue whose multi-issue roll-up is merged", () => {
+      const now = Date.now();
+      for (let i = 0; i < 3; i++) {
+        insertDispatch({
+          issueId: "issue-mrk-mi", issueIdentifier: "AII-MRK-MI", repo: "org/repo",
+          status: "completed", dispatchedAt: now - (3 - i) * 1000,
+        });
+      }
+      mergeUp.markRollUpHandled("org", "repo", "ai-implement/multi-issue/aii-mrk-mi");
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.runaways.map((r) => r.issueIdentifier)).not.toContain("AII-MRK-MI");
+    });
+
+    it("keeps a 3-job issue with neither a queue row nor a marker in runaways", () => {
+      const now = Date.now();
+      for (let i = 0; i < 3; i++) {
+        insertDispatch({
+          issueId: "issue-nomk", issueIdentifier: "AII-NOMK", repo: "org/repo",
+          status: "completed", dispatchedAt: now - (3 - i) * 1000,
+        });
+      }
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.runaways.map((r) => r.issueIdentifier)).toContain("AII-NOMK");
     });
   });
 
@@ -1442,6 +1527,38 @@ describe("getFleetReport", () => {
       expect(report.planning.planned.oneShotPct).toBeCloseTo(1.0);   // j2 was one-shot
       expect(report.planning.unplanned.oneShotPct).toBeCloseTo(0.0); // j1 was not one-shot
     });
+
+    it("counts an issue with a roll-up marker and no queue row in its cohort mergedPct", () => {
+      const base = Date.now() - 10000;
+      const j = insertDispatch({ issueId: "plan-mk", issueIdentifier: "AII-PMK", repo: "org/r",
+        phase: "implementation", dispatchedAt: base, status: "completed" });
+      insertFeedbackLoopStep(j, {
+        approved: true, iterations: 1, terminationReason: "approved",
+        passes: [{ iteration: 1, costUsd: 0.10, implementOutcome: "success", reviewApproved: true }],
+      });
+      mergeUp.markRollUpHandled("org", "r", "ai-implement/feature/aii-pmk");
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.planning.unplanned.jobs).toBe(1);
+      expect(report.planning.unplanned.mergedPct).toBeCloseTo(1.0);
+    });
+
+    it("counts a non-dispatched queue row plus a marker in mergedPct", () => {
+      const base = Date.now() - 10000;
+      insertDispatch({ issueId: "plan-mk-skip", issueIdentifier: "AII-PMKSKIP", repo: "org/r",
+        phase: "implementation", dispatchedAt: base, status: "completed" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO reconciliation_queue (issue_id, issue_identifier, pr_number, repo, merge_commit_sha, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("plan-mk-skip", "AII-PMKSKIP", 204, "org/r", "", "skipped", Date.now());
+      mergeUp.markRollUpHandled("org", "r", "ai-implement/feature/aii-pmkskip");
+
+      const report = rc.getFleetReport({ days: 365 });
+      expect(report.planning.unplanned.jobs).toBe(1);
+      expect(report.planning.unplanned.mergedPct).toBeCloseTo(1.0);
+    });
   });
 
   describe("escape rate", () => {
@@ -1541,6 +1658,57 @@ describe("getFleetReport", () => {
       const r = report.byRepo.find((x) => x.repo === "org/rmg");
       expect(r!.merged).toBe(1);
       expect(r!.issues).toBe(2);
+    });
+
+    it("adds a parent issue with a feature roll-up marker and no queue row", () => {
+      const now = Date.now();
+      insertDispatch({ issueId: "mg-parent", issueIdentifier: "AII-MGPARENT", repo: "org/rmgp", phase: "planning", status: "completed", dispatchedAt: now - 3000 });
+      insertDispatch({ issueId: "mg-parent", issueIdentifier: "AII-MGPARENT", repo: "org/rmgp", phase: "implementation", status: "completed", dispatchedAt: now - 2000 });
+      insertDispatch({ issueId: "mg-parent", issueIdentifier: "AII-MGPARENT", repo: "org/rmgp", phase: "implementation", status: "completed", dispatchedAt: now - 1000 });
+      mergeUp.markRollUpHandled("org", "rmgp", "ai-implement/feature/aii-mgparent");
+
+      const report = rc.getFleetReport({ days: 365 });
+      const r = report.byRepo.find((x) => x.repo === "org/rmgp");
+      expect(r!.merged).toBe(1);
+    });
+
+    it("counts a multi-issue roll-up marker in the repo count", () => {
+      insertDispatch({ issueId: "mg-parent-mi", issueIdentifier: "AII-MGMI", repo: "org/rmgmi", phase: "implementation", status: "completed" });
+      mergeUp.markRollUpHandled("org", "rmgmi", "ai-implement/multi-issue/aii-mgmi");
+
+      const report = rc.getFleetReport({ days: 365 });
+      const r = report.byRepo.find((x) => x.repo === "org/rmgmi");
+      expect(r!.merged).toBe(1);
+    });
+
+    it("counts a skipped queue row plus a marker once", () => {
+      insertDispatch({ issueId: "mg-skip", issueIdentifier: "AII-MGSKIP", repo: "org/rmgskip", phase: "implementation", status: "completed" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO reconciliation_queue (issue_id, issue_identifier, pr_number, repo, merge_commit_sha, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("mg-skip", "AII-MGSKIP", 56, "org/rmgskip", "", "skipped", Date.now());
+      mergeUp.markRollUpHandled("org", "rmgskip", "ai-implement/feature/aii-mgskip");
+
+      const report = rc.getFleetReport({ days: 365 });
+      const r = report.byRepo.find((x) => x.repo === "org/rmgskip");
+      expect(r!.merged).toBe(1);
+    });
+
+    it("counts a dispatched row plus a marker once", () => {
+      insertDispatch({ issueId: "mg-both", issueIdentifier: "AII-MGBOTH", repo: "org/rmgboth", phase: "implementation", status: "completed" });
+      dedup.getDb()
+        .prepare(
+          `INSERT INTO reconciliation_queue (issue_id, issue_identifier, pr_number, repo, merge_commit_sha, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("mg-both", "AII-MGBOTH", 57, "org/rmgboth", "sha57", "dispatched", Date.now());
+      mergeUp.markRollUpHandled("org", "rmgboth", "ai-implement/feature/aii-mgboth");
+
+      const report = rc.getFleetReport({ days: 365 });
+      const r = report.byRepo.find((x) => x.repo === "org/rmgboth");
+      expect(r!.merged).toBe(1);
     });
   });
 
