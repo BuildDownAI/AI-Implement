@@ -385,18 +385,40 @@ describe("jobs table", () => {
     expect(jobs[0].runnerMode).toBeNull();
   });
 
-  it("respects MAX_LOG_ENTRIES limit", () => {
-    // Insert 501 entries (limit is 500)
+  it("keeps a row younger than 30 days beyond the newest 500", () => {
+    const kept = log.appendLog({ issueId: "young" });
+    dedup.getDb()
+      .prepare("UPDATE dispatch_log SET dispatched_at = ? WHERE id = ?")
+      .run(Date.now() - 29 * 24 * 60 * 60 * 1000, kept);
+
     for (let i = 0; i < 501; i++) {
       log.appendLog({ issueId: `issue-${i}` });
     }
 
-    const all = log.listLog({ limit: 600 });
-    expect(all.length).toBeLessThanOrEqual(500);
+    expect(log.getJobById(kept)).not.toBeNull();
+  });
+
+  it("prunes an unguarded row older than 30 days beyond the newest 500", () => {
+    const old = log.appendLog({ issueId: "old" });
+    dedup.getDb()
+      .prepare("UPDATE dispatch_log SET dispatched_at = ? WHERE id = ?")
+      .run(Date.now() - 31 * 24 * 60 * 60 * 1000, old);
+
+    for (let i = 0; i < 501; i++) {
+      log.appendLog({ issueId: `issue-${i}` });
+    }
+
+    expect(log.getJobById(old)).toBeNull();
+    const count = dedup.getDb().prepare("SELECT COUNT(*) AS c FROM dispatch_log").get() as { c: number };
+    expect(count.c).toBe(501);
   });
 
   it("retains rows with active machine nonces beyond the log window", () => {
-    log.appendLog({ issueId: "active-run", machineNonce: "active-nonce" });
+    const active = log.appendLog({ issueId: "active-run", machineNonce: "active-nonce" });
+    // Date it past the 30-day age rule so only the nonce guard can keep it.
+    dedup.getDb()
+      .prepare("UPDATE dispatch_log SET dispatched_at = ? WHERE id = ?")
+      .run(Date.now() - 31 * 24 * 60 * 60 * 1000, active);
 
     for (let i = 0; i < 501; i++) {
       log.appendLog({ issueId: `later-${i}` });
@@ -474,6 +496,17 @@ describe("listLog time filtering", () => {
 
     expect(log.listLog()).toHaveLength(100);
     expect(log.listLog({ since: 0 })).toHaveLength(150);
+  });
+
+  it("returns every matching row for a time filter, and keeps the default and explicit limits", () => {
+    const now = Date.now();
+    for (let i = 0; i < 600; i++) {
+      log.appendLog({ issueId: `issue-${i}`, dispatchedAt: now - i });
+    }
+
+    expect(log.listLog({ since: now - 24 * 60 * 60 * 1000 })).toHaveLength(600);
+    expect(log.listLog({ since: now - 24 * 60 * 60 * 1000, limit: 50 })).toHaveLength(50);
+    expect(log.listLog()).toHaveLength(100);
   });
 });
 

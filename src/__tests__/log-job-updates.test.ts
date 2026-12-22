@@ -440,10 +440,13 @@ describe("appendLog retains pilot-correlated rows beyond MAX_LOG_ENTRIES (AII-79
     insertReviewFixAttempt("attempt-active-2", "dispatch-active-2", null);
     ageOut(id);
 
-    floodWithUnrelatedJobs(501);
+    // Date the unrelated rows past the 30-day age rule, in rising order, so the
+    // trim (not the age rule) is what removes the oldest of them.
+    const base = Date.now() - 40 * 24 * 60 * 60 * 1000;
+    for (let i = 0; i < 501; i++) log.appendLog({ issueId: `unrelated-${i}`, dispatchedAt: base + i });
 
     const total = dedup.getDb().prepare("SELECT COUNT(*) as c FROM dispatch_log").get() as { c: number };
-    expect(total.c).toBeLessThanOrEqual(501);
+    expect(total.c).toBe(501);
     expect(log.getJobById(id)).not.toBeNull();
   });
 });
@@ -533,6 +536,10 @@ describe("prune keeps recently finished rows (AII-1564)", () => {
     // The trigger stamps the wall clock on the writes above; pin the change times afterwards.
     db.prepare("UPDATE dispatch_log SET changed_at = ? WHERE id = ?").run(now - 24 * 3600_000, recent);
     db.prepare("UPDATE dispatch_log SET changed_at = ? WHERE id = ?").run(now - 8 * 24 * 3600_000, old);
+    // Date both rows past the 30-day age rule so only the 7-day guard decides.
+    const aged = now - 31 * 24 * 3600_000;
+    db.prepare("UPDATE dispatch_log SET dispatched_at = ? WHERE id = ?").run(aged, recent);
+    db.prepare("UPDATE dispatch_log SET dispatched_at = ? WHERE id = ?").run(aged, old);
     for (let i = 0; i < 510; i++) log.appendLog({ issueId: `n${i}` });
     expect(log.getJobById(recent)).not.toBeNull();
     expect(log.getJobById(old)).toBeNull();

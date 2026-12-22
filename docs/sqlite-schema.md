@@ -181,10 +181,12 @@ it adds no table and no column.
 `changed_at` is not in any `UPDATE OF` list, so these triggers never fire themselves. Bookkeeping
 columns such as `notified_at` and `machine_nonce` do not move `changed_at`.
 
-**Prune rule.** `appendLog` (`src/log.ts`) keeps the newest `MAX_LOG_ENTRIES` (500) rows of
-`dispatch_log`. A finished row is kept while `COALESCE(changed_at, completed_at)` is less than
-7 days old (`FINISHED_JOB_RETENTION_MS`), even above `MAX_LOG_ENTRIES`. The table can therefore
-hold more than 500 rows. The older guards (active machine nonce, review-fix attempts) also still apply.
+**Prune rule.** `appendLog` (`src/log.ts`) deletes a `dispatch_log` row only when it is older
+than 30 days (`JOB_RETENTION_MS`, by `dispatched_at`), is not in the newest `MAX_LOG_ENTRIES`
+(500) rows, and no guard keeps it. A finished row is kept while `COALESCE(changed_at,
+completed_at)` is less than 7 days old (`FINISHED_JOB_RETENTION_MS`), even above
+`MAX_LOG_ENTRIES`. The older guards (active machine nonce, review-fix attempts) also still apply.
+The table can therefore hold more than 500 rows, and every job younger than 30 days is kept.
 
 `dispatch_log.callback_lifecycle_completed_at` is nullable callback bookkeeping. It records
 completion of owned callback lifecycle handling before the Restate forward, independently

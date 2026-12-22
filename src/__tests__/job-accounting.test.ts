@@ -547,7 +547,12 @@ describe("pruning (AII-1566)", () => {
   it("keeps a finished row younger than 7 days through the prune", () => {
     const young = finishedJob("young", Date.now() - 60 * MS);
     dedup.getDb().prepare("UPDATE dispatch_log SET dispatched_at = 1 WHERE id = ?").run(young);
-    for (let i = 0; i < 505; i++) log.appendLog({ issueId: `x${i}`, dispatchId: `x${i}` });
+    // Date the filler rows past the 30-day age rule, in rising order and larger
+    // than 1, so only the 7-day guard keeps the young row.
+    const base = Date.now() - 40 * 24 * 3600_000;
+    for (let i = 0; i < 505; i++) {
+      log.appendLog({ issueId: `x${i}`, dispatchId: `x${i}`, dispatchedAt: base + i + 2 });
+    }
     expect(dedup.getDb().prepare("SELECT 1 FROM dispatch_log WHERE id = ?").get(young)).toBeTruthy();
     expect(dedup.getDb().prepare("SELECT COUNT(*) AS n FROM dispatch_log").get()).toMatchObject({ n: 506 - 5 });
     expect(acc.listJobAccounting({ now: NOW }).prunedThrough).toBeNull();
