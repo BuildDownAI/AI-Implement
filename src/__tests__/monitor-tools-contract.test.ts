@@ -183,13 +183,32 @@ describe("recorded get_fleet_report exchanges", () => {
     // Every recorded group carries all four parts, and one part is not unknown.
     const abTests = payload(recorded).abTest as Array<{
       projectKey: string; stage: string;
-      first: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
-      second: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
+      first: {
+        bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }>;
+        selections: Array<{ results: Record<string, unknown> }>;
+      };
+      second: {
+        bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }>;
+        selections: Array<{ results: Record<string, unknown> }>;
+      };
     }>;
+    const resultKeys = [
+      "issues", "stageJobs", "stageAvgDurationMs", "jobs", "oneShotPct", "approvedJobs",
+      "approvedPct", "avgPasses", "avgDurationMs", "stoppedJobs", "costUsd",
+      "estimatedCostUsd", "tokensIn", "tokensOut",
+    ].sort();
     for (const entry of abTests) {
       expect(Object.keys(entry.first.bySize)).toEqual(["small", "medium", "large", "unknown"]);
       expect(Object.keys(entry.second.bySize)).toEqual(["small", "medium", "large", "unknown"]);
+      // Every recorded selection carries its own figures with exactly these keys.
+      for (const selection of [...entry.first.selections, ...entry.second.selections]) {
+        expect(Object.keys(selection.results).sort()).toEqual(resultKeys);
+      }
     }
+    // The implementation groups have one selection each; the review group's second has one.
+    expect(abTests[0]!.first.selections).toHaveLength(1);
+    expect(abTests[0]!.second.selections).toHaveLength(1);
+    expect(abTests[1]!.second.selections).toHaveLength(1);
     const implementationFirst = abTests.find(entry => entry.projectKey === "experiment" && entry.stage === "implementation")!.first;
     expect(implementationFirst.bySize.small).toMatchObject({ issues: 1, jobs: 1, costUsd: 1 });
     expect(implementationFirst.bySize.unknown).toMatchObject({ issues: 0, jobs: 0 });

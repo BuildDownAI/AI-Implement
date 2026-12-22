@@ -147,10 +147,17 @@ export interface AbTestSize {
   tierUnknownCalls: number;
 }
 
+/** The figures of one stored selection of an A/B group, over that selection's own rows. */
+export type AbTestSelectionResults = Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "tokensIn" | "tokensOut"> & {
+  issues: number;
+  stageJobs: number;
+  stageAvgDurationMs: number | null;
+};
+
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
-  selections: Array<{ provider: string; model: string; jobs: number }>;
+  selections: Array<{ provider: string; model: string; jobs: number; results: AbTestSelectionResults }>;
   issues: number;
   movedIssues: number;
   cacheReadTokens: number | null;
@@ -1144,19 +1151,92 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
       // Every stored selection among the eligible rows, distinct after the same
-      // normalization the labels use, with the number of rows that used it.
-      const selectionCounts = new Map<string, { provider: string; model: string; jobs: number }>();
+      // normalization the labels use, with the rows, stage jobs and result jobs
+      // that belong to it. A row with no stored selection belongs to no part.
+      const selectionBuckets = new Map<string, {
+        provider: string; model: string; jobs: number;
+        issueIds: Set<string>; stageJobs: FleetDispatchRow[]; resultJobs: FleetDispatchRow[];
+      }>();
       for (const row of eligibleRows) {
         if (!row.selection) continue;
         const provider = cut(row.selection.provider);
         const model = cut(row.selection.model);
         const key = JSON.stringify([provider, model]);
-        const entry = selectionCounts.get(key);
-        if (entry) entry.jobs++;
-        else selectionCounts.set(key, { provider, model, jobs: 1 });
+        let entry = selectionBuckets.get(key);
+        if (!entry) {
+          entry = { provider, model, jobs: 0, issueIds: new Set(), stageJobs: [], resultJobs: [] };
+          selectionBuckets.set(key, entry);
+        }
+        entry.jobs++;
+        entry.issueIds.add(row.issueId);
+        entry.stageJobs.push(row.job);
       }
-      const selections = [...selectionCounts.values()].sort((a, b) =>
-        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model));
+      // Split the group's own result jobs into the same buckets. Implementation and
+      // review result jobs are their row's job; a planning result job belongs to the
+      // plan row that governed it: the newest plan for its issue and repository at or
+      // before it, or the earliest such plan when none precedes it. A governing row
+      // with no stored selection leaves the job in the group total only.
+      if (stage === "planning") {
+        const planRows = new Map<string, typeof eligibleRows>();
+        for (const row of eligibleRows) {
+          if (row.job.phase !== "planning") continue;
+          const key = JSON.stringify([row.issueId, row.job.repo]);
+          const list = planRows.get(key) ?? [];
+          list.push(row);
+          planRows.set(key, list);
+        }
+        for (const job of jobs) {
+          const candidates = planRows.get(JSON.stringify([issueIdForJob(job), job.repo]));
+          if (!candidates || candidates.length === 0) continue;
+          let governing: (typeof eligibleRows)[number] | undefined;
+          for (const candidate of candidates) {
+            if (candidate.job.dispatched_at <= job.dispatched_at
+              && (!governing || candidate.job.dispatched_at > governing.job.dispatched_at)) governing = candidate;
+          }
+          if (!governing) governing = candidates.reduce((a, b) => (b.job.dispatched_at < a.job.dispatched_at ? b : a));
+          if (!governing.selection) continue;
+          const key = JSON.stringify([cut(governing.selection.provider), cut(governing.selection.model)]);
+          selectionBuckets.get(key)?.resultJobs.push(job);
+        }
+      } else {
+        for (const row of eligibleRows) {
+          if (!row.selection) continue;
+          const key = JSON.stringify([cut(row.selection.provider), cut(row.selection.model)]);
+          selectionBuckets.get(key)?.resultJobs.push(row.job);
+        }
+      }
+      const selections = [...selectionBuckets.values()].sort((a, b) =>
+        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model)).map(bucket => {
+        const metrics = implementationMetrics(db, bucket.resultJobs);
+        const partTotals: CallTotals = {
+          costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+          tierUnknownCalls: 0, tokensIn: null, tokensOut: null,
+        };
+        const partIds = new Set(bucket.stageJobs.map(job => job.dispatch_id));
+        for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, toInvocationWithUsage(row), prices);
+        const partCompleted = bucket.stageJobs.filter(job => job.completed_at !== null);
+        return {
+          provider: bucket.provider, model: bucket.model, jobs: bucket.jobs,
+          results: {
+            issues: bucket.issueIds.size,
+            stageJobs: bucket.stageJobs.length,
+            stageAvgDurationMs: partCompleted.length
+              ? partCompleted.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / partCompleted.length
+              : null,
+            jobs: metrics.jobs,
+            oneShotPct: metrics.oneShotPct,
+            approvedJobs: metrics.approvedJobs,
+            approvedPct: metrics.approvedPct,
+            avgPasses: metrics.avgPasses,
+            avgDurationMs: metrics.avgDurationMs,
+            stoppedJobs: metrics.stoppedJobs,
+            costUsd: partTotals.costUsd,
+            estimatedCostUsd: partTotals.estimatedCostUsd,
+            tokensIn: partTotals.tokensIn,
+            tokensOut: partTotals.tokensOut,
+          },
+        };
+      });
       return { provider: labels("provider"), model: labels("model"), selections,
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
         ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,

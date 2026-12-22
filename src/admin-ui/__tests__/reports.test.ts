@@ -185,6 +185,14 @@ const emptySizePart = {
 const emptyBySize = {
   small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
 };
+// A selection's figures; the page renders only its labels and job count.
+function selectionResults(): FleetReport["abTest"][number]["first"]["selections"][number]["results"] {
+  return {
+    issues: 0, stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null,
+    approvedJobs: 0, approvedPct: null, avgPasses: null, avgDurationMs: null,
+    stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null,
+  };
+}
 
 const baseReport: FleetReport = {
   byModel: [],
@@ -765,25 +773,25 @@ it("names the stage in planning values and shows absent ones as em dashes", asyn
 });
 
 it("names each model of a changed group with its job count and notices it once", async () => {
-  const empty = { provider: null, model: null, selections: [] as Array<{ provider: string; model: string; jobs: number }>,
+  const empty = { provider: null, model: null, selections: [] as FleetReport["abTest"][number]["first"]["selections"],
     issues: 0, movedIssues: 0, byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null,
     stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
     avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
     listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
   const changed = { ...empty, selections: [
-    { provider: "openai", model: "<model-a>", jobs: 2 },
-    { provider: "anthropic", model: "model-b", jobs: 1 },
+    { provider: "openai", model: "<model-a>", jobs: 2, results: selectionResults() },
+    { provider: "anthropic", model: "model-b", jobs: 1, results: selectionResults() },
   ], issues: 3, stageJobs: 3, jobs: 3 };
-  const single = { ...empty, selections: [{ provider: "openai", model: "only-model", jobs: 3 }],
+  const single = { ...empty, selections: [{ provider: "openai", model: "only-model", jobs: 3, results: selectionResults() }],
     issues: 3, stageJobs: 3, jobs: 3 };
   const repeated = { ...empty, selections: [
-    { provider: "openai", model: "a", jobs: 2 },
-    { provider: "anthropic", model: "b", jobs: 1 },
-    { provider: "openai", model: "c", jobs: 1 },
+    { provider: "openai", model: "a", jobs: 2, results: selectionResults() },
+    { provider: "anthropic", model: "b", jobs: 1, results: selectionResults() },
+    { provider: "openai", model: "c", jobs: 1, results: selectionResults() },
   ], issues: 4, stageJobs: 4, jobs: 4 };
   const labelled = { ...empty, provider: "kept-provider", model: "kept-model", selections: [
-    { provider: "openai", model: "x", jobs: 1 },
-    { provider: "anthropic", model: "y", jobs: 1 },
+    { provider: "openai", model: "x", jobs: 1, results: selectionResults() },
+    { provider: "anthropic", model: "y", jobs: 1, results: selectionResults() },
   ], issues: 2, stageJobs: 2, jobs: 2 };
   const { selections: _omitted, ...legacy } = single;
   const legacyGroup = legacy as unknown as FleetReport["abTest"][number]["first"];
@@ -850,8 +858,8 @@ it("keeps a non-null model while naming the providers of a changed group", async
     provider: null,
     model: "shared-model",
     selections: [
-      { provider: "openai", model: "shared-model", jobs: 2 },
-      { provider: "anthropic", model: "shared-model", jobs: 1 },
+      { provider: "openai", model: "shared-model", jobs: 2, results: selectionResults() },
+      { provider: "anthropic", model: "shared-model", jobs: 1, results: selectionResults() },
     ],
     issues: 3, stageJobs: 3, jobs: 3,
   });
@@ -869,8 +877,8 @@ it("keeps a non-null provider while naming each model of a changed group", async
     provider: "openai",
     model: null,
     selections: [
-      { provider: "openai", model: "model-a", jobs: 2 },
-      { provider: "openai", model: "model-b", jobs: 1 },
+      { provider: "openai", model: "model-a", jobs: 2, results: selectionResults() },
+      { provider: "openai", model: "model-b", jobs: 1, results: selectionResults() },
     ],
     issues: 3, stageJobs: 3, jobs: 3,
   });
@@ -888,8 +896,8 @@ it("names one model once with the sum of its jobs across providers", async () =>
     provider: null,
     model: null,
     selections: [
-      { provider: "openai", model: "only-model", jobs: 2 },
-      { provider: "anthropic", model: "only-model", jobs: 1 },
+      { provider: "openai", model: "only-model", jobs: 2, results: selectionResults() },
+      { provider: "anthropic", model: "only-model", jobs: 1, results: selectionResults() },
     ],
     issues: 4, stageJobs: 4, jobs: 4,
   });
