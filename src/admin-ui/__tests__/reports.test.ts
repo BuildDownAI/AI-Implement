@@ -21,6 +21,7 @@ describe("reports page", () => {
       "reports-runaways-body",
       "reports-runaways-empty",
       "reports-attr-body",
+      "reports-attr-more",
       "reports-attr-count",
       "reports-attr-empty",
       "reports-attr-note",
@@ -381,6 +382,93 @@ describe("reports page render", () => {
       const { win, doc } = mountPage(baseReport, [job("A-1", attr({})), job("A-2", attr({}))]);
       await win.loadReports();
       expect(doc.getElementById("reports-attr-count")!.textContent).toBe("(2 jobs)");
+    });
+
+    // Jobs arrive newest first from GET /api/log; A-1 is the first, A-25 the last.
+    const jobsById = (count: number) => Array.from({ length: count }, (_, i) => job("A-" + (i + 1), attr({})));
+    const firstCells = (body: Element) => Array.from(body.children, row => row.querySelector("td")!.textContent);
+
+    it("puts the show-all button below the attribution table, hidden at first", () => {
+      const dom = new JSDOM(`<!DOCTYPE html><body>${reportsHtml}</body>`);
+      const more = dom.window.document.getElementById("reports-attr-more")!;
+      expect(more.tagName).toBe("BUTTON");
+      expect(more.className).toBe("btn btn-sm hidden");
+      expect(more.getAttribute("style")).toBe("margin:12px");
+      expect(more.previousElementSibling!.tagName).toBe("TABLE");
+      expect(more.nextElementSibling!.id).toBe("reports-attr-empty");
+    });
+
+    it("shows the newest 20 jobs and a button that adds the rest", async () => {
+      const jobs = jobsById(25);
+      const { win, doc } = mountPage(baseReport, jobs);
+      await win.loadReports();
+      const body = doc.getElementById("reports-attr-body")!;
+      const more = doc.getElementById("reports-attr-more")!;
+      expect(body.children.length).toBe(20);
+      expect(firstCells(body)).toEqual(jobs.slice(0, 20).map(j => j.issueIdentifier));
+      expect(more.classList.contains("hidden")).toBe(false);
+      expect(more.textContent).toBe("Show all 25 jobs");
+      expect(doc.getElementById("reports-attr-count")!.textContent).toBe("(25 jobs)");
+
+      more.click();
+      expect(body.children.length).toBe(25);
+      expect(firstCells(body)).toEqual(jobs.map(j => j.issueIdentifier));
+      expect(more.classList.contains("hidden")).toBe(true);
+    });
+
+    it("keeps the button hidden at exactly 20 jobs", async () => {
+      const { win, doc } = mountPage(baseReport, jobsById(20));
+      await win.loadReports();
+      expect(doc.getElementById("reports-attr-body")!.children.length).toBe(20);
+      expect(doc.getElementById("reports-attr-more")!.classList.contains("hidden")).toBe(true);
+      expect(doc.getElementById("reports-attr-count")!.textContent).toBe("(20 jobs)");
+    });
+
+    it("shows the first rows again on a new read and does not stack the click handler", async () => {
+      const jobs = jobsById(25);
+      const { win, doc } = mountPage(baseReport, jobs);
+      await win.loadReports();
+      const body = doc.getElementById("reports-attr-body")!;
+      const more = doc.getElementById("reports-attr-more")!;
+      more.click();
+      expect(body.children.length).toBe(25);
+
+      await win.loadReports();
+      expect(body.children.length).toBe(20);
+      expect(firstCells(body)).toEqual(jobs.slice(0, 20).map(j => j.issueIdentifier));
+      expect(more.classList.contains("hidden")).toBe(false);
+      expect(more.textContent).toBe("Show all 25 jobs");
+
+      more.click();
+      expect(body.children.length).toBe(25);
+      expect(more.classList.contains("hidden")).toBe(true);
+    });
+
+    it("hides the button when a read fails after a good one", async () => {
+      const jobs = jobsById(25);
+      const refused = mountPage(baseReport, jobs);
+      await refused.win.loadReports();
+      const refusedMore = refused.doc.getElementById("reports-attr-more")!;
+      expect(refusedMore.classList.contains("hidden")).toBe(false);
+      const api = refused.win["api"] as (u: string) => Promise<unknown>;
+      refused.win["api"] = async (u: string) =>
+        (u.startsWith("/api/log") ? { ok: false, status: 403, json: async () => ({}) } : api(u));
+      await refused.win.loadReports();
+      expect(refusedMore.classList.contains("hidden")).toBe(true);
+      expect(refused.doc.getElementById("reports-attr-body")!.children.length).toBe(0);
+
+      const thrown = mountPage(baseReport, jobs);
+      await thrown.win.loadReports();
+      const thrownMore = thrown.doc.getElementById("reports-attr-more")!;
+      expect(thrownMore.classList.contains("hidden")).toBe(false);
+      const thrownApi = thrown.win["api"] as (u: string) => Promise<unknown>;
+      thrown.win["api"] = async (u: string) => {
+        if (u.startsWith("/api/log")) throw new Error("network down");
+        return thrownApi(u);
+      };
+      await thrown.win.loadReports();
+      expect(thrownMore.classList.contains("hidden")).toBe(true);
+      expect(thrown.doc.getElementById("reports-attr-body")!.children.length).toBe(0);
     });
   });
 
