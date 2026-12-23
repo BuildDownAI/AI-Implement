@@ -23,7 +23,13 @@ describe("RunnerFlight tool calls", () => {
     const answer = await flight.callTool("kg_search", { query: "x" });
     expect(answer).toBe(RUNNER_TOOL_ERROR_ANSWER);
     flight.start();
-    expect(await flight.next(0)).toEqual({ kind: "settled" });
+    expect(await flight.next(0)).toEqual({ kind: "settled", exitCode: 0 });
+  });
+
+  it("carries the pipeline's own exit code on the settled event", async () => {
+    const flight = new RunnerFlight(async () => ({ exitCode: 7 }), {}, undefined, TIMEOUTS);
+    flight.start();
+    expect(await flight.next(0)).toEqual({ kind: "settled", exitCode: 7 });
   });
 
   it("resolves a waiting call with the error answer when the local timer ends", async () => {
@@ -53,7 +59,7 @@ describe("RunnerFlight tool calls", () => {
 
     const terminal = new RunnerFlight(async () => settledFlight(), {}, undefined, TIMEOUTS);
     terminal.start();
-    expect(await terminal.next(0)).toEqual({ kind: "settled" });
+    expect(await terminal.next(0)).toEqual({ kind: "settled", exitCode: 0 });
     await expect(terminal.callTool("kg_hybrid_search", { query: "terminal" })).resolves.toBe(RUNNER_TOOL_ERROR_ANSWER);
   });
 
@@ -69,7 +75,7 @@ describe("RunnerFlight tool calls", () => {
     flight.start();
     expect(await flight.next(0)).toEqual({ kind: "tool", name: "kg_hybrid_search", args: { query: "x" } });
     release();
-    expect(await flight.next(1)).toEqual({ kind: "settled" });
+    expect(await flight.next(1)).toEqual({ kind: "settled", exitCode: 0 });
     await expect(pending).resolves.toBe(RUNNER_TOOL_ERROR_ANSWER);
   });
 

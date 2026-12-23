@@ -6,12 +6,15 @@ import { getMappings } from "./config.js";
 import { markCommentGapfillRunTerminal, requeueGapfillAfterPushFailure } from "./comment-gapfill-queue.js";
 import { isFailureRecord, type FailureRecord } from "./pipeline/failure-classification.js";
 import { read as readAdmission, release as releaseAdmission } from "./dispatch-admission.js";
+import { listParked } from "./dispatch-breaker.js";
 import { REVIEW_FIX_EVIDENCE_RETENTION_MS } from "./review-fix-evidence.js";
 import { cancelRunningSteps } from "./step-log.js";
 
 const MAX_LOG_ENTRIES = 500;
 /** A finished dispatch_log row is never pruned for this long, so its accounting record can be pulled. */
 const FINISHED_JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** Each job is kept for this long after its dispatch, so the Reports page's 30-day period is complete. */
+const JOB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export type JobStatus =
   | "unknown"
@@ -415,21 +418,24 @@ export function appendLog(entry: {
     entry.computeStartedAt ?? null,
   );
 
-  // Keep only the most recent MAX_LOG_ENTRIES rows, but never evict a row while
-  // its machine nonce is active (token vending and callbacks depend on that row
-  // for the run lifetime; invalidateNonce() makes it prunable when terminal), and
-  // never evict a row correlated to a Restate review-fix pilot attempt (via
-  // dispatch_id) that is still unresolved (review_fix_attempts.completed_at IS
-  // NULL) or completed within the last 7 days (AII-795). A terminal attempt
-  // stays exempt while reservation, result conflict, or execution
-  // identity is unresolved, matching review-fix-evidence's retention guard. A finished row
-  // (completed_at set) whose last change (changed_at, else completed_at) is younger than 7 days is also kept,
-  // so the control plane can pull its newest accounting record (AII-1564); that guard can hold the table
-  // above MAX_LOG_ENTRIES.
+  // A row is deleted only when it is older than JOB_RETENTION_MS (30 days, by
+  // dispatched_at), is not in the newest MAX_LOG_ENTRIES rows, and no guard keeps
+  // it. The guards: an active machine nonce (token vending and callbacks depend on
+  // that row for the run lifetime; invalidateNonce() makes it prunable when
+  // terminal); a Restate review-fix pilot attempt correlated via dispatch_id that
+  // is still unresolved (review_fix_attempts.completed_at IS NULL) or completed
+  // within the last 7 days (AII-795) — a terminal attempt stays exempt while
+  // reservation, result conflict, or execution identity is unresolved, matching
+  // review-fix-evidence's retention guard; and a finished row (completed_at set)
+  // whose last change (changed_at, else completed_at) is younger than 7 days, so
+  // the control plane can pull its newest accounting record (AII-1564). Those
+  // guards can hold the table above MAX_LOG_ENTRIES.
+  const now = Date.now();
   db.prepare(
     `DELETE FROM dispatch_log
      WHERE machine_nonce IS NULL
        AND id NOT IN (SELECT id FROM dispatch_log ORDER BY dispatched_at DESC LIMIT ?)
+       AND dispatched_at < ?
        AND NOT (completed_at IS NOT NULL AND COALESCE(changed_at, completed_at) >= ?)
        AND (
          dispatch_id IS NULL
@@ -444,7 +450,7 @@ export function appendLog(entry: {
              )
          )
        )`,
-  ).run(MAX_LOG_ENTRIES, Date.now() - FINISHED_JOB_RETENTION_MS, Date.now() - REVIEW_FIX_EVIDENCE_RETENTION_MS);
+  ).run(MAX_LOG_ENTRIES, now - JOB_RETENTION_MS, now - FINISHED_JOB_RETENTION_MS, now - REVIEW_FIX_EVIDENCE_RETENTION_MS);
 
   return Number(result.lastInsertRowid);
 }
@@ -876,9 +882,10 @@ export function getUnnotifiedTerminalJobs(): Job[] {
 
 export function listLog(opts: { since?: number; until?: number; limit?: number } = {}): Job[] {
   const { since, until } = opts;
-  // When a time filter is present, default to the full retained window so a
-  // range query isn't silently truncated to the newest 100 rows.
-  const limit = opts.limit ?? (since !== undefined || until !== undefined ? MAX_LOG_ENTRIES : 100);
+  // A time-filtered call returns every matching row (LIMIT -1 is SQLite's "no
+  // limit"), so a range query isn't silently truncated. Without a filter the
+  // default stays the newest 100 rows.
+  const limit = opts.limit ?? (since !== undefined || until !== undefined ? -1 : 100);
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (since !== undefined) { conditions.push("dispatched_at >= ?"); params.push(since); }
@@ -1094,6 +1101,51 @@ export function getIssueEnrichment(
     issueTitle: row?.issue_title ?? null,
     repo: row?.repo ?? null,
   };
+}
+
+/** One parked issue as the admin page and `list_parked_issues` show it. */
+export interface ParkedIssue {
+  issueId: string;
+  /** The breaker's recorded identifier, else the enrichment fallback; null when neither knows it. */
+  identifier: string | null;
+  title: string | null;
+  /** The mapping key the breaker row recorded; null for a park written without one. */
+  teamKey: string | null;
+  repo: string | null;
+  phase: string;
+  failures: number;
+  lastConclusion: string | null;
+  lastFailureAt: number | null;
+  parkedAt: number;
+}
+
+/**
+ * Every currently-parked issue, newest park first, enriched with the identifier, title and
+ * repo `getIssueEnrichment` can find. The admin page and the `list_parked_issues` tool both
+ * read this one list, so they cannot disagree.
+ *
+ * `teamKey` filters on the breaker row's recorded project, never the dispatch log's team
+ * key: a park written before its first dispatch has no log row at all, and a row with no
+ * recorded project appears only in the unfiltered list.
+ */
+export function listParkedIssues(teamKey?: string): ParkedIssue[] {
+  return listParked()
+    .filter((row) => teamKey === undefined || row.project === teamKey)
+    .map((row) => {
+      const enrichment = getIssueEnrichment(row.issueId, row.phase);
+      return {
+        issueId: row.issueId,
+        identifier: row.identifier ?? enrichment.issueIdentifier,
+        title: enrichment.issueTitle,
+        teamKey: row.project,
+        repo: enrichment.repo,
+        phase: row.phase,
+        failures: row.failures,
+        lastConclusion: row.lastConclusion,
+        lastFailureAt: row.lastFailureAt,
+        parkedAt: row.parkedAt,
+      };
+    });
 }
 
 /**

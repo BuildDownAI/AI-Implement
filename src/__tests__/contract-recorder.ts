@@ -124,7 +124,7 @@ export async function recordExchange(tool: string, body: { args: Record<string, 
   const deps: AdminModule.AdminDeps = {
     callTool: async (name, args, caller) => {
       expect(caller).toEqual({
-        kind: "service", email: null, role: "user",
+        kind: "service", email: null, sub: null, provider: null, role: "user",
         grants: ["deploy", "projects", "secrets", "webhooks", "access"].filter((grant) => (opts?.scope ?? "orchestrator:read").split(" ").includes(`orchestrator:${grant}`)),
       });
       return callTool(name, args, caller, {

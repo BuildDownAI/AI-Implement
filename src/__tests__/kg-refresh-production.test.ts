@@ -186,6 +186,26 @@ describe("createProductionKgRefreshServices", () => {
     expect(deps.dispatchRetryInitialIntervalMs).toBeUndefined();
   });
 
+  it("passes the identity-key serve input and every dependency a marked run needs (AII-2532)", () => {
+    createProductionKgRefreshServices(makeInput({ restateIdentityKey: "publickeyv1_test" }));
+    const deps = capturedWorkflowDeps.current!;
+    expect(deps.serve).toEqual({ identityKey: "publickeyv1_test" });
+    expect(deps.runnerRegistration).toBeTypeOf("function");
+    expect(deps.removeRunnerDeployment).toBeTypeOf("function");
+    expect(deps.kgRefreshReportFrom).toBeTypeOf("function");
+    expect(deps.markStarted).toBeTypeOf("function");
+    // The conversion is the callback's own, with its `partCounts` rule.
+    expect(deps.kgRefreshReportFrom!({ phase: "kg-refresh", outcome: "success", comments: [], partCounts: { a: 1 } } as never))
+      .toMatchObject({ ok: true, report: { ok: true, partCounts: { a: 1 } } });
+    expect(deps.kgRefreshReportFrom!({ phase: "kg-refresh", outcome: "success", comments: [], partCounts: { a: -1 } } as never))
+      .toEqual({ ok: false, error: "invalid_part_counts" });
+  });
+
+  it("omits the serve input without an identity key", () => {
+    createProductionKgRefreshServices(makeInput());
+    expect(capturedWorkflowDeps.current!.serve).toBeUndefined();
+  });
+
   it("persists a failed preflight as a preflight-gate outcome", () => {
     const persistLastRefresh = vi.fn();
     const { toolDeps } = createProductionKgRefreshServices(makeInput({ persistLastRefresh }));
@@ -527,6 +547,16 @@ describe("row projections (real log.ts, scratch database)", () => {
     });
   });
 
+  it("markStarted moves a dispatched row to running (AII-2532)", async () => {
+    await withScratchDb(async (log, prod) => {
+      prod.createProductionKgRefreshServices(makeInput({ restateIdentityKey: "publickeyv1_test" }));
+      const id = log.appendLogIfAbsent({ issueId: "kg-refresh", phase: "kg-refresh", dispatchId: "d-served", executionMode: "fly-machines", repo: "acme/kg" });
+      expect(log.getJobById(id)?.status).toBe("dispatched");
+      await capturedWorkflowDeps.current!.markStarted!("d-served");
+      expect(log.getJobById(id)?.status).toBe("running");
+    });
+  });
+
   it("setJobMachineNonce re-arms the nonce without clearing machine_id", async () => {
     await withScratchDb((log, _prod, db) => {
       const id = log.appendLogIfAbsent({ issueId: "kg-refresh", phase: "kg-refresh", dispatchId: "d-rearm", executionMode: "fly-machines", repo: "acme/kg" });
@@ -838,13 +868,16 @@ describe("resolveKgExecutionMode (AII-1130, AII-1218)", () => {
     ["fly", gha, unconfigured, "github-actions", "fly-unconfigured"],
     ["local", fly, configured, "local-docker", "runner-mode"],
     ["local", gha, unconfigured, "local-docker", "runner-mode"],
-    ["shadow", gha, configured, "github-actions", "kg-setting"],
-    ["shadow", fly, configured, "fly-machines", "kg-setting"],
-    ["shadow", fly, unconfigured, "github-actions", "fly-unconfigured"],
   ] as const)("runner mode %s, setting %j, Fly %j answers %s (%s)", (mode, setting, flyCfg, expected, source) => {
     runnerMode.current = mode;
     kgSetting.current = setting;
     expect(resolveKgExecutionMode(flyCfg)).toEqual({ mode: expected, source });
+  });
+
+  it("routes a legacy stored shadow row as gha, ignoring a Fly graph setting", () => {
+    runnerMode.current = "gha";
+    kgSetting.current = fly;
+    expect(resolveKgExecutionMode(configured)).toEqual({ mode: "github-actions", source: "runner-mode" });
   });
 
   it("with nothing set, keeps today's result", () => {

@@ -227,17 +227,19 @@ describe("every declared write handler wraps its side effect in ctx.run (AII-717
     return /role:\s*"admin"/.test(block) && /operation:\s*"read"/.test(block);
   });
 
-  it("no role: \"user\" declaration states operation: \"write\"", () => {
+  // AII-2511: the first user-role write is intentional and exact. A second one fails this
+  // test until someone decides on it and updates the list (and ADR 015).
+  it("the only role: \"user\" declaration with operation: \"write\" is unpark_issue", () => {
     const userWrites = handlerEntries.filter(({ identifier }) => {
       const block = definitionBlockFor(identifier, TOOLS_SOURCE);
       return /role:\s*"user"/.test(block) && /operation:\s*"write"/.test(block);
     });
-    expect(userWrites).toEqual([]);
+    expect(userWrites.map((e) => e.toolName).sort()).toEqual(["unpark_issue"]);
   });
 
-  it("found the twenty-seven documented write handlers as role: \"admin\" (not zero, not accidentally all of them)", () => {
+  it("found the twenty-nine documented write handlers (not zero, not accidentally all of them)", () => {
     expect(writeEntries.map((e) => e.toolName).sort()).toEqual(
-      ["add_model_account", "add_project", "apply_creation_settings", "clear_dispatch_dedup", "decide_kg_refresh", "deliver_github_webhook", "import_environment_credential", "pause_project", "release_dispatch_reservation", "set_ab_test_share", "set_builddown_access", "set_fly_machine_profile", "set_kg_base_settings", "set_kg_graph_source", "set_model_settings", "set_pipeline_schedule", "set_project_agent_mode", "set_project_execution_mode", "set_project_run_limit", "set_project_stage", "set_run_profile", "set_runner_backend", "set_runner_mode", "start_deploy", "trigger_kg_refresh", "trigger_workflow_sync", "unpark_issue"],
+      ["add_model_account", "add_project", "apply_creation_settings", "clear_dispatch_dedup", "create_admin_sign_in_link", "decide_kg_refresh", "deliver_github_webhook", "import_environment_credential", "pause_project", "release_dispatch_reservation", "set_ab_test_share", "set_builddown_access", "set_fly_machine_profile", "set_kg_base_settings", "set_kg_graph_source", "set_model_settings", "set_pipeline_schedule", "set_project_agent_mode", "set_project_execution_mode", "set_project_run_limit", "set_project_stage", "set_run_profile", "set_runner_backend", "set_runner_mode", "start_deploy", "trigger_kg_refresh", "trigger_workflow_sync", "unpark_issue", "update_project_settings"],
     );
   });
 

@@ -12,6 +12,10 @@ The group's checks are listed in [setup-checks.md § orchestrator](setup-checks.
 
 `main()` (`src/index.ts`) runs in this order: create the database tables, seeding the seed-once settings (below) right after the `settings` table, start the knowledge-graph sidecar and the Restate sidecar, then call `loadConfig()`. Both sidecars start before `loadConfig()` and only KG failure is non-fatal (see [restate.md](restate.md) and [kg-sidecar.md](kg-sidecar.md)). After `loadConfig()`, `main()` logs a summary, starts the HTTP server, waits for Restate readiness, registration and its completed hook, refreshes the runner-backend cache, runs startup reconciliation, posts the boot notice, runs the first poll cycle immediately, and only then schedules the poll interval.
 
+### Boot-only switches
+
+`ADMIN_SIGN_IN_LINK_ENABLED` is read once, when `src/sign-in-link.ts` loads, and only the exact value `true` turns the one-time admin sign-in link on (AII-2536). There is no settings row, admin UI control or tool that changes it, and a change to `process.env` after boot changes neither the tool nor the route. `OAUTH_REDIRECT_BASE_URL` is snapshotted in the same module for building the link; without it, creation is refused. The `admin.sign-in-link` setup check is advisory and reports the switch only when it is on.
+
 ### What `loadConfig` requires
 
 In own-App mode (`GITHUB_TOKEN_SOURCE` unset or any value other than `builddown`), `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are the only values `loadConfig()` requires. In builddown mode the orchestrator holds no App of its own, so it requires `BUILDDOWN_OIDC_ISSUER`, `BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` instead, and does not require the App pair. Either mode also requires an operator refresh-token key: `OPERATOR_REFRESH_TOKEN_KEY`, falling back to `GITHUB_APP_PRIVATE_KEY`, so builddown mode requires one of the two (see [GitHub installation token source](#github-installation-token-source)).
@@ -63,7 +67,7 @@ After `loadConfig()`, `main()` logs these lines in this order, among others:
 | `[main] WARNING: fly-machines mappings exist but FLY_SESSIONS_TOKEN or FLY_SESSIONS_APP is not set` | A mapping uses `fly-machines` and the token or the sessions app is missing |
 | `[main] Fly sessions app: <app>` and `[main] Session image: <image>` | A mapping uses `fly-machines` and both are present |
 
-The Fly rows read only each mapping's own execution mode, so under runner mode `fly` a mapping set to GitHub Actions is sent to Fly without this warning (with no sessions app it is skipped at dispatch instead, by `checkForcedPathEligibility`). Under `shadow` every run goes to GitHub Actions alone, whatever the mapping says. The `runner.fly-sessions` check resolves each mapping's path the way dispatch does (`resolveExecutionBackend`, `src/runner-mode.ts`, which reads `shadow` as GitHub Actions) and reports the `fly` case too.
+The Fly rows read only each mapping's own execution mode, so under runner mode `fly` a mapping set to GitHub Actions is sent to Fly without this warning (with no sessions app it is skipped at dispatch instead, by `checkForcedPathEligibility`). The `runner.fly-sessions` check resolves each mapping's path the way dispatch does (`resolveExecutionBackend`, `src/runner-mode.ts`) and reports the `fly` case too.
 
 The sessions app in the last two rows comes from the cache refreshed by the completed successful registration hook. These Fly logs print after the boot wait.
 
@@ -146,11 +150,13 @@ Two settings keep a row the admin UI writes, and let an environment variable ove
 
 | | `RUNNER_MODE` (`getRunnerMode`) | `FLY_PROCESS_LEVEL_SECRETS` (`getFlyProcessLevelSecrets`) |
 |---|---|---|
-| Recognized values | `default`, `gha`, `fly`, `local`, `shadow`, matched exactly (case-sensitive, untrimmed) | `true`, `1`, `yes` and `false`, `0`, `no`, case-insensitive, untrimmed |
+| Recognized values | `default`, `gha`, `fly`, `local`, matched exactly (case-sensitive, untrimmed) | `true`, `1`, `yes` and `false`, `0`, `no`, case-insensitive, untrimmed |
 | Unset, blank or unrecognized | Falls through to the row, silently | Falls through to the row, silently |
 | Row | `runner_mode`, used when it holds a recognized value | `fly_process_level_secrets`; `true` is on, anything else is off |
 | No usable row, or the database is unreadable | `default` | On (only when no row exists, since any row is used) |
 | Reported `source` | `env`, `db` or `default` | `env`, `db` or `default` |
+
+A saved or set value `shadow` works as `gha`, with the source it came from (`readLegacyRunnerMode` in `src/runner-mode.ts`).
 
 Both live in `src/runner-mode.ts`, where the precedence is decided by the pure `resolveRunnerMode` and `resolveFlyProcessLevelSecrets`, which the getters and the `settings.env-override` check share. An explicit false value for `FLY_PROCESS_LEVEL_SECRETS` is an override, not a fall-through. The comment on `resolveRunnerMode` names the variable a break-glass override for when the database is unavailable. The `env.runner-mode` check reports an unrecognized `RUNNER_MODE`, which is otherwise ignored silently.
 

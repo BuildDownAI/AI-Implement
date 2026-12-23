@@ -47,6 +47,8 @@ export type StageSelectionPatch = {
 export interface AccountEntry { accountProfileId: string; model: string }
 export interface StageAccount extends AccountEntry {
   profileRevision: number; agent: StageAgent; provider: ModelProvider; authMode: AccountAuthMode;
+  /** Planning only: this entry is the other A/B row, and the plan check uses it for its one call. */
+  otherRow?: true;
 }
 export type AccountFailure = "resolution_failed" | "unsupported_combination";
 export interface StageAccountSelection { chosen: number; skipped: { index: number; accountProfileId: string; reason: AccountFailure }[] }
@@ -529,6 +531,37 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
         validateAgentProvider(stage, resolved.selection, p);
       }
       throw new StageAccountError(stage, choice.failure);
+    }
+    // One order for every stage: its own account (the chosen entry), then the other A/B
+    // row, then the remaining accounts. A row 2 run starts its candidates at entry 2, so
+    // entry 1 is prepended when it passes its check. Entry 1 is the account the operator
+    // selected as the main one, so the subscription→API filter never removes it, as it
+    // never removes a named fallback account. Copy exactly the six `StageAccount` keys:
+    // entry 1 in `entries` also carries `invocationTimeoutMs`, which `copyAccountFallbacks`
+    // refuses, so spreading it would make every row-2 launch fail.
+    if (secondRow) {
+      const primary = entries[0];
+      if (primary.accountProfileId !== choice.chosen.accountProfileId && check(primary, 0) === null) {
+        choice.fallbacks.unshift({
+          accountProfileId: primary.accountProfileId,
+          profileRevision: primary.profileRevision,
+          agent: primary.agent,
+          provider: primary.provider,
+          authMode: primary.authMode,
+          model: primary.model,
+        });
+      }
+    }
+    // Only the plan check reads the mark, and only planning carries it. The other A/B row
+    // is entry 2 on row 1 and entry 1 on row 2. Mark it only while it is in the list,
+    // differs from the run's account, and can supply a different model or provider.
+    if (stage === "planning" && input.abTestRows?.planning !== undefined) {
+      const other = entries[secondRow ? 0 : 1];
+      const marked = other && choice.fallbacks.find(entry => entry.accountProfileId === other.accountProfileId);
+      if (marked && marked.accountProfileId !== choice.chosen.accountProfileId
+          && (marked.model !== choice.chosen.model || marked.provider !== choice.chosen.provider)) {
+        marked.otherRow = true;
+      }
     }
     if (defaults?.accounts || input.projectConfig.stages?.[stage]?.accountProfileId != null || fallbackAccountProfileId != null) {
       selection[stage] = { chosen: choice.chosen.index, skipped: choice.skipped };

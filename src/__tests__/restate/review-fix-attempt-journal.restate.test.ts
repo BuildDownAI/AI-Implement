@@ -8,8 +8,16 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { WorkflowContext, WorkflowHandlerOpts } from "@restatedev/restate-sdk";
 import { createReviewFixAttempt } from "../../restate/review-fix-attempt.js";
 import type { PreparedReviewFixAttempt } from "../../review-fix-ports.js";
+import type { WorkerTerminalOutcome } from "../../review-fix-contract.js";
 import { makeReviewFixResult } from "../helpers/builders.js";
-import { callWorkflow, eventually, gate, journalEntries, queryInvocations, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+import { callWorkflow, eventually, gate, journalEntries, journaledRunResult, queryInvocations, startVariants, stopAll, type RestateEnvironment } from "./harness.js";
+
+// A pre-change journal entry for `load-prepared-attempt`: the step recorded a container
+// attempt without the AII-2498 `serve` mark, so replay must take the polling path.
+const journalState = vi.hoisted(() => ({
+  legacyAttempt: null as PreparedReviewFixAttempt | null,
+  legacyTerminal: null as WorkerTerminalOutcome | null,
+}));
 
 // ReviewFixAttempt has no normal-path timing seams. Wrap only its workflow
 // context: every sleep still issues the real SDK command, with an hour-long tick.
@@ -21,6 +29,14 @@ vi.mock("@restatedev/restate-sdk", async (importOriginal) => {
       sdk.handlers.workflow.workflow(options, (ctx: WorkflowContext, input: unknown) => handler(new Proxy(ctx, {
         get(target, key) {
           if (key === "sleep") return () => target.sleep(3_600_000);
+          // Simulate a journal recorded before this change: the first step's recorded value has
+          // no `serve` mark even though the attempt's backend is a container.
+          if (key === "run") {
+            return (name: string, fn: (...args: unknown[]) => unknown, opts?: unknown) =>
+              name === "load-prepared-attempt" && journalState.legacyAttempt
+                ? target.run(name, async () => journalState.legacyAttempt, opts as never)
+                : target.run(name, fn, opts as never);
+          }
           const value = Reflect.get(target, key, target);
           return typeof value === "function" ? value.bind(target) : value;
         },
@@ -67,6 +83,7 @@ describe("ReviewFixAttempt journal at its pause points", () => {
   let inspections = 0;
   let reconciled = false;
   let prepared: PreparedReviewFixAttempt;
+  const releases: string[] = [];
 
   const workflow = createReviewFixAttempt({
     store: {
@@ -77,14 +94,26 @@ describe("ReviewFixAttempt journal at its pause points", () => {
       bindExecution: async () => { bound = true; return { status: "bound" }; },
       revokeAuthority: async () => undefined,
       recordResult: async (_id, result) => ({ status: "stored", result }),
-      releaseOwner: async () => ({ status: "released" }),
+      releaseOwner: async (_owner, reason) => { releases.push(reason); return { status: "released" }; },
     },
     worker: {
       prepare: async (attempt) => ({ ...attempt }),
-      launch: async () => unknownLaunch ? { status: "unknown" } : { status: "accepted", execution },
+      launch: async (plan) => {
+        if (unknownLaunch) return { status: "unknown" };
+        // A pre-change container attempt keeps the polling path, so its execution is the
+        // container identity the present path binds and inspects.
+        if (plan.executionBackend === "fly-machines" || plan.executionBackend === "local-docker") {
+          return { status: "accepted", execution: { backend: plan.executionBackend, runRef: "legacy-run" } };
+        }
+        return { status: "accepted", execution };
+      },
       reconcile: async () => { reconciled = true; return { status: "unknown" }; },
       cancel: async () => ({ status: "cancelled" }),
-      inspectTerminal: async () => { inspections++; return { reached: false }; },
+      inspectTerminal: async () => {
+        inspections++;
+        if (journalState.legacyTerminal) return { reached: true, outcome: journalState.legacyTerminal };
+        return { reached: false };
+      },
     },
     finalizer: {
       recordOutcome: async (_outcome, now) => ({ status: "recorded", completedAt: now }),
@@ -135,6 +164,46 @@ describe("ReviewFixAttempt journal at its pause points", () => {
       if (failures.length > 0) throw new Error(failures.join("\n\n"));
     } finally {
       reportGate.release();
+    }
+  }, 60_000);
+
+  // A journal recorded before AII-2498 has a container attempt's `load-prepared-attempt` result
+  // without the `serve` mark. Replay must take the present polling path and never register a
+  // runner, call one, or journal the served `runner-started` step.
+  it("replays a pre-change container journal without the serve mark on the polling path", async () => {
+    const env = envs.get("strict");
+    if (!env) throw new Error("missing Restate variant strict");
+    const attemptId = randomUUID();
+    unknownLaunch = false;
+    releases.length = 0;
+    journalState.legacyAttempt = {
+      attemptId, owner: attemptId, scope: { installationId: 7, repository: "BuildDownAI/AI-Implement", prNumber: 42 },
+      taskText: "Fix the reported findings", findings: [{ findingKey: "finding-1", version: 1 }],
+      executionBackend: "fly-machines", deadlineAt: Date.now() + 4 * 3_600_000,
+    };
+    journalState.legacyTerminal = { status: "succeeded", outputCommit: "a".repeat(40) };
+    try {
+      const done = await callWorkflow<{ status: string; terminal: WorkerTerminalOutcome; approval: string }>(
+        env.baseUrl(), "ReviewFixAttempt", attemptId, "run", { attemptId });
+      expect(done).toMatchObject({
+        status: "finalized",
+        terminal: { status: "succeeded", outputCommit: "a".repeat(40) },
+        approval: "not_applicable",
+      });
+      const rows = await queryInvocations(env.adminAPIBaseUrl(),
+        `target_service_name = 'ReviewFixAttempt' AND target_service_key = '${attemptId}' AND target_handler_name = 'run'`);
+      expect(rows).toHaveLength(1);
+      const entries = await journalEntries(env.adminAPIBaseUrl(), String(rows[0].id));
+      const names = entries.filter((e) => String(e.entry_type).startsWith("Command: ")).map((e) => String(e.name ?? ""));
+      expect(names.some((name) => name.startsWith("register-"))).toBe(false);
+      expect(names).not.toContain("runner-started");
+      expect(names).toContain("read-run-status-0");
+      // The journaled first step really is the pre-change value: no mark.
+      expect(journaledRunResult(entries, "load-prepared-attempt")).not.toHaveProperty("serve");
+      expect(releases).toHaveLength(1);
+    } finally {
+      journalState.legacyAttempt = null;
+      journalState.legacyTerminal = null;
     }
   }, 60_000);
 });

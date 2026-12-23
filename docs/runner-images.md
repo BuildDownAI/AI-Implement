@@ -128,6 +128,51 @@ Use the immutable **digest** for the strongest rollback pin; the SHA tag is a co
 
 Cancelled or failed runs can leave SHA-only images with no channel pointer. That is intentional fail-closed behaviour — clean them through GHCR retention rather than treating mutable channel tags as a retention mechanism.
 
+## An own runner image must match the orchestrator's version
+
+Every implementation, planning and review-fix run on Fly or local Docker is
+served: the runner starts a Restate service and the orchestrator's workflows call
+it, so the two images speak one wire contract. An own image — set with
+`AI_IMPLEMENT_RUNNER_IMAGE`, the deprecated `SESSION_IMAGE`, a repository's
+`.ai-implement/image.yml`, or `LOCAL_RUNNER_IMAGE` for local Docker — must
+therefore come from the same version as the orchestrator that dispatches it.
+Build it `FROM` the runner channel that matches the orchestrator commit, or from
+the same source revision. Nothing in image resolution compares the two versions,
+so this is operator guidance, not a runtime check.
+
+A matching channel is not enough by itself. A merge deploys the orchestrator and
+moves the runner channel with no order between them (see [When a change reaches a
+run](#when-a-change-reaches-a-run)), so for a window the orchestrator is newer
+than the image the channel names. Local Docker runs the image from the host cache
+and does not refresh a moving tag it already holds. Pin a digest when the image
+and the orchestrator must move together.
+
+An older image fails in two ways:
+
+- **A review fix is recorded as failed and never approves.** A review-fix answer
+  carries a numeric `exitCode` (AII-2497). An older image can serve the answer
+  without it; `ReviewFixAttempt` then reads no exit code, records the attempt
+  `failed`, and never applies approval — although the fix may already have pushed
+  its commit. An answer with no `reviewFix` marker at all fails earlier, before
+  intake, as a fix that pushed nothing.
+- **A refresh starts the wrong pipeline.** A served refresh reads its pipeline
+  from the `kg-refresh` row of `RUNNER_PIPELINES`. An older image with no such
+  row falls back to the implementation row and runs the build pipeline instead.
+
+Not every refresh is served, so the second case needs the right conditions. On
+Fly, the refresh sender serves only when the resolved image equals the paired
+`flyRunnerImage`; a repository `.ai-implement/image.yml` naming another image
+keeps the callback path. Base mode ignores `image.yml` and uses the paired image,
+so it is served. Local Docker serves the refresh whenever the launch carries the
+serve input. GitHub Actions has no address and always uses callbacks, so its
+image needs no row.
+
+A managed project's protected Fly launch refuses a repository `image.yml`
+override before creating the machine (`dispatchFlyGapfill` for gap-fill and
+review fix, and the protected implementation and planning launches). Local Docker
+ignores `image.yml` entirely, so its image is the operator's
+`LOCAL_RUNNER_IMAGE`.
+
 ## When a change reaches a run
 
 This section describes today's behavior. It uses the code on `testing` as its source.

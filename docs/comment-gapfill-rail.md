@@ -56,7 +56,7 @@ For an open PR, the drain resolves its dispatch row in this order:
 
 ## ImplementationRun ownership
 
-After the existing mapping, paused/filesystem, `canDispatch`, budget-notice and ephemeral full-access checks, the drain submits `ImplementationRun` with the queue item ID and PR-scoped gap-fill input. This applies to every project on GitHub Actions, Fly Machines and local Docker, including `CONFLICT_COMMENTER` feature-branch re-queues. Stored review-fix lifecycle is not read; shadow mode selects GitHub Actions only. There is no Legacy fallback.
+After the existing mapping, paused/filesystem, `canDispatch`, budget-notice and ephemeral full-access checks, the drain submits `ImplementationRun` with the queue item ID and PR-scoped gap-fill input. This applies to every project on GitHub Actions, Fly Machines and local Docker, including `CONFLICT_COMMENTER` feature-branch re-queues. Stored review-fix lifecycle is not read. There is no Legacy fallback.
 
 Restate unavailability or an unavailable submission leaves the item pending and logs `skipped: Restate unavailable`. An unregistered service also leaves it pending. Accepted and conflict submissions mark it dispatched; the workflow reserves capacity and PR occupancy, restoring pending if reservation is refused. Token minting, managed preparation and backend launch happen inside the workflow.
 
@@ -116,8 +116,11 @@ An incomplete roll-up review with a nonempty list of failed reviewers, all class
 `ROLLUP_REVIEW_RETRY_LIMIT = 1` caps retries per repository/PR/head across every queue
 state. Non-transient or unclassified failures and a second incomplete result get no
 retry. The initial queue key is unchanged; attempt 1 has a distinct hashed negative
-ID and retains `ROLLUP_REVIEW_COMMENTER`. The retry uses the normal drain and budget
-checks with `humanRequested=false`. The verdict follow-up says “one retry is queued”
+ID and retains `ROLLUP_REVIEW_COMMENTER`. Both the initial review and its retry pass
+the PR dispatch budget and a `gap-analysis` park, because the review is read-only and
+has its own bound: one row per head plus the single retry, and at most two
+`[roll-up-review]` children per PR. In-flight work on the issue, PR occupancy and team
+capacity still hold the run. The verdict follow-up says “one retry is queued”
 or “no retry is left; a person decides”. Partial findings remain advisory.
 
 The runner reviews the full PR diff once and posts one verdict comment marked

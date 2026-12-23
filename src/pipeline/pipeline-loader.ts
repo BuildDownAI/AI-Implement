@@ -514,6 +514,7 @@ function applyNormalWiring(step: YamlStep, options?: LoadPipelineOptions): StepD
             ...(codeRepoDir ? { codeRepoDir } : {}),
             ...(reposRootDir !== undefined ? { reposRootDir } : {}),
             ...(ctx.data.dependencyToken ? { ghToken: ctx.data.dependencyToken } : {}),
+            ...(ctx.data.callbackUrl ? { callbackUrl: ctx.data.callbackUrl } : {}),
           };
         },
       };

@@ -4,6 +4,7 @@
  * `codex-subscription` profile, no network.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import crypto from "node:crypto";
 import { serializeChatGptPlanRecord } from "../chatgpt-plan-token.js";
 import type * as DedupModule from "../dedup.js";
 import type * as StoreModule from "../agent-config-store.js";
@@ -13,6 +14,7 @@ import type * as RepoImageModule from "../repo-image.js";
 import type * as GithubModule from "../github.js";
 import type * as WorkflowProbeModule from "../workflow-probe.js";
 import type { ModelAuthRuntime } from "../model-auth-runtime.js";
+import type { ManagedDispatchDecision } from "../managed-dispatch-auth.js";
 import type { RepoMapping } from "../config.js";
 import type { TicketIssue } from "../providers/types.js";
 import { decodeTrustedRunConfig } from "../run-config.js";
@@ -61,6 +63,7 @@ let gate: typeof import("../dispatch-gate.js");
 let api: FakeFetch;
 let store: typeof StoreModule;
 let index: typeof IndexModule;
+let implementationLaunch: typeof import("../implementation-launch.js");
 let fly: typeof FlyModule;
 let repoImage: typeof RepoImageModule;
 let github: typeof GithubModule;
@@ -102,8 +105,76 @@ function grantRevoked(): boolean {
   const row = dedup.getDb().prepare("SELECT revoked_at FROM model_credential_grants").get() as { revoked_at: number | null } | undefined;
   return row?.revoked_at != null;
 }
-function dispatchFly(m: RepoMapping = mapping, shadow = false) {
-  return index.dispatchFlyMachine(config, provider, issue, m, prior, "default", m.defaultBranch, null, shadow);
+function dispatchFly(m: RepoMapping = mapping, cfg = config) {
+  return index.dispatchSession(cfg, provider, issue, m, prior, "default", {
+    phase: "implementation",
+    tokenTtlSeconds: 60,
+    doMarkDispatched: true,
+    backendKind: "fly-machines",
+    managedAuth: { runtime: holder.runtime as ModelAuthRuntime, workflowFile: m.workflowFile },
+    isDefinitiveLaunchFailure: (err) => {
+      const match = err instanceof Error ? /\((\d{3})\)/.exec(err.message) : null;
+      const status = match ? Number(match[1]) : 0;
+      return status >= 400 && status < 500;
+    },
+    branchInfo: { fieldValue: null, defaultBranch: m.defaultBranch },
+    backend: async (input) => {
+      const launched = await implementationLaunch.launchImplementationFlySession({
+        config: cfg, issue, mapping: m, baseBranch: m.defaultBranch, input,
+        isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+      });
+      return { ...launched, ghToken: "" };
+    },
+  });
+}
+
+/** The GitHub Actions implementation launch, composed from the live functions as production does. */
+function dispatchGhaImpl(cfg = config, m: RepoMapping = mapping, i: TicketIssue = issue, trustedCredentials?: unknown) {
+  return (async () => {
+    const dispatchId = crypto.randomUUID();
+    const admission = gate.acquireDispatch({
+      dispatchId, issueId: i.id, issueIdentifier: i.identifier, kind: "implementation",
+      teamKey: i.scopeKey, maxInProgressAiIssues: m.maxInProgressAiIssues, backend: "github-actions",
+    });
+    if (!admission.ok) return;
+    const managedRuntime = holder.runtime as ModelAuthRuntime;
+    let managedDecision: Extract<ManagedDispatchDecision, { kind: "legacy" | "launch" }> = { kind: "legacy" };
+    if (i.issueModels !== undefined || managed.isManagedProject(i.scopeKey, dispatchId)) {
+      let decision: ManagedDispatchDecision;
+      try {
+        decision = await managed.prepareManagedDispatch(
+          { dispatchId, projectKey: i.scopeKey, issueModels: i.issueModels, backend: "github-actions", owner: m.owner, repo: m.repo, workflowFile: m.workflowFile },
+          managedRuntime,
+        );
+      } catch (err) {
+        admission.release("launch_rejected");
+        throw err;
+      }
+      console.log(`[poll] Managed dispatch for ${i.identifier}: ${decision.kind}${"code" in decision ? ` (${decision.code})` : ""}`);
+      if (decision.kind === "legacy" || decision.kind === "launch") {
+        managedDecision = decision;
+      } else {
+        admission.release("launch_rejected");
+        if (decision.kind === "refuse") await provider.markImplementationFailed(i.id, i.scopeKey, managed.refusalText(decision));
+        return;
+      }
+    }
+    const launch = await implementationLaunch.prepareImplementationLaunch({
+      config: cfg, issue: i, mapping: m, dispatchId, baseBranch: m.defaultBranch, managedDecision, managedRuntime,
+      trustedCredentials: trustedCredentials as never,
+      resolveRunnerImage: (c, mm, t) => repoImage.resolveRunnerImageForDispatch({
+        owner: mm.owner, repo: mm.repo, token: t, defaultImage: c.sessionImage, runnerImageExplicit: c.runnerImageExplicit,
+      }),
+      isGroupingParentDispatch: () => false,
+    }).catch((err) => {
+      admission.release("launch_rejected");
+      throw err;
+    });
+    return implementationLaunch.launchImplementationRun({
+      config: cfg, provider, issue: i, mapping: m, launch, implSentBaseBranch: false, managedDecision, managedRuntime,
+      fireBreakerTrip: async () => {}, onRejected: () => admission.release("launch_rejected"),
+    });
+  })();
 }
 function machineBody() {
   expect(fly.createMachine).toHaveBeenCalledOnce();
@@ -125,6 +196,7 @@ beforeEach(async () => {
       own: () => import("../model-session-ownership.js"),
       sessionMod: () => import("../model-session-store.js"),
       index: () => import("../index.js"),
+      implementationLaunch: () => import("../implementation-launch.js"),
       fly: () => import("../fly-machines.js"),
       repoImage: () => import("../repo-image.js"),
       github: () => import("../github.js"),
@@ -134,7 +206,7 @@ beforeEach(async () => {
       gate: () => import("../dispatch-gate.js"),
     },
   })).modules;
-  ({ dedup, store, index, fly, repoImage, github, probe, managed, gate } = modules);
+  ({ dedup, store, index, implementationLaunch, fly, repoImage, github, probe, managed, gate } = modules);
   const { own, sessionMod, auth } = modules;
   const sessions = sessionMod.createModelSessionStore({
     keys: KEYS,
@@ -219,17 +291,6 @@ describe("opted-in Fly implementation", () => {
     expect(all).not.toMatch(/bearer/i);
   });
 
-  it("skips the Anthropic-key precheck only for an opted-in project", async () => {
-    const noKey = { ...config, anthropicApiKey: null };
-    await index.dispatchFlyMachine(noKey, provider, issue, mapping, prior, "default", "main", null);
-    expect(fly.createMachine).toHaveBeenCalledOnce();
-
-    vi.mocked(fly.createMachine).mockClear();
-    store.setProjectConfigured("AII", false);
-    await index.dispatchFlyMachine(noKey, provider, { ...issue, id: "issue-other" } as TicketIssue, mapping, prior, "default", "main", null);
-    expect(fly.createMachine).not.toHaveBeenCalled();
-  });
-
   it.each(["AI_IMPLEMENT_MODEL_AUTH_URL", "AI_IMPLEMENT_RUN_CONFIG"])(
     "a mapping.extraEnv %s creates no machine, releases the admission and revokes the grant",
     async (name) => {
@@ -250,7 +311,7 @@ describe("opted-in Fly implementation", () => {
 
   it("a missing runnerCallbackBaseUrl creates no machine and revokes the grant", async () => {
     const noUrl = { ...config, runnerCallbackBaseUrl: null };
-    await expect(index.dispatchFlyMachine(noUrl, provider, issue, mapping, prior, "default", "main", null)).rejects.toThrow(/callback/);
+    await expect(dispatchFly(mapping, noUrl)).rejects.toThrow(/callback/);
     expect(fly.createMachine).not.toHaveBeenCalled();
     expect(admissions()).toBe(0);
     expect(grantRevoked()).toBe(true);
@@ -305,17 +366,12 @@ describe("opted-in Fly implementation", () => {
     expect(grantRevoked()).toBe(true);
   });
 
-  it("a shadow dispatch launches nothing", async () => {
-    await dispatchFly(mapping, true);
-    expect(fly.createMachine).not.toHaveBeenCalled();
-    expect(admissions()).toBe(0);
-  });
 });
 
 describe("dispatchSession managed guards", () => {
   const session = (over: Record<string, unknown> = {}) =>
     index.dispatchSession(config, provider, issue, mapping, prior, "default", {
-      phase: "implementation", tokenTtlSeconds: 60, doMarkDispatched: false, shadow: false,
+      phase: "implementation", tokenTtlSeconds: 60, doMarkDispatched: false,
       backendKind: "fly-machines", backend: vi.fn(), ...over,
     } as never);
 
@@ -345,7 +401,7 @@ describe("dispatchSession managed guards", () => {
     });
     if (!admission.ok) throw new Error(`admission refused: ${admission.reason}`);
     await expect(index.dispatchSession(config, provider, issue, mapping, prior, "default", {
-      phase: "implementation", tokenTtlSeconds: 60, doMarkDispatched: false, shadow: false, backendKind: "fly-machines", backend,
+      phase: "implementation", tokenTtlSeconds: 60, doMarkDispatched: false, backendKind: "fly-machines", backend,
     } as never, { dispatchId: "d-held", admission })).rejects.toThrow("stop");
     expect(vi.mocked(backend).mock.calls[0]![0].dispatchId).toBe("d-held");
   });
@@ -360,23 +416,9 @@ describe("dispatchSession managed guards", () => {
   });
 });
 
-describe("GitHub Actions and both mode", () => {
-  it("fails closed with a fixed code when the workflow cannot be read, leaving no admission or grant", async () => {
-    await index.dispatchGitHubActions(config, provider, issue, mapping, prior, "default", "main", null);
-    expect(admissions()).toBe(0);
-    expect(count("model_credential_grants")).toBe(0);
-    expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
-    expect(probe.resolveWorkflowCapabilities).not.toHaveBeenCalled();
-    expect(provider.markImplementationFailed).toHaveBeenCalledOnce();
-    expect(vi.mocked(provider.markImplementationFailed).mock.calls[0]![2]).toContain("delivery_unreadable");
-    const row = dedup.getDb().prepare("SELECT consecutive_failures FROM dispatch_breaker WHERE issue_id = ?").get(issue.id) as { consecutive_failures: number };
-    expect(row.consecutive_failures).toBe(1);
-  });
-});
-
 describe("opted-in GitHub Actions implementation (AII-1420)", () => {
   const capabilities = { contract: "envelope", supportsRunPublicationToken: true, supportsAttemptCorrelation: false, supportsPrivateRunConfig: true, supportsExecutionPolicy: true } as const;
-  const dispatchGha = () => index.dispatchGitHubActions(config, provider, issue, mapping, prior, "default", "main", null);
+  const dispatchGha = () => dispatchGhaImpl();
   const sent = () => {
     expect(github.postWorkflowDispatch).toHaveBeenCalledOnce();
     return vi.mocked(github.postWorkflowDispatch).mock.calls[0]![0].inputs as Record<string, string>;
@@ -437,22 +479,6 @@ describe("opted-in GitHub Actions implementation (AII-1420)", () => {
     });
     expect(launched!.dispatchId).not.toBe("grant-dispatch");
     expect(launched!.projectKey).not.toBe("grant-project");
-  });
-
-  it.each([
-    ["an old template", { ...CAPABLE_WORKFLOWS, ".github/workflows/claude-implement.yml": "name: old\n" }, "runner_incompatible"],
-    ["a retired trigger", { ...CAPABLE_WORKFLOWS, ".github/workflows/comment-trigger.yml": "name: x" }, "retired_workflow_present"],
-    ["an unreadable workflow", {}, "delivery_unreadable"],
-  ])("refuses %s with a fixed code: no probe, no dispatch, no grant, admission released", async (_n, files, code) => {
-    workflows = files;
-    await dispatchGha();
-    expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
-    expect(probe.resolveWorkflowCapabilities).not.toHaveBeenCalled();
-    expect(count("model_credential_grants")).toBe(0);
-    expect(admissions()).toBe(0);
-    expect(vi.mocked(provider.markImplementationFailed).mock.calls[0]![2]).toContain(code);
-    const row = dedup.getDb().prepare("SELECT consecutive_failures FROM dispatch_breaker WHERE issue_id = ?").get(issue.id) as { consecutive_failures: number };
-    expect(row.consecutive_failures).toBe(1);
   });
 
   it("refuses when the target workflow lacks the private transport and revokes the grant", async () => {
@@ -611,29 +637,8 @@ describe("opted-out dispatch is unchanged", () => {
     vi.mocked(probe.resolveWorkflowContract).mockResolvedValue("legacy" as never);
     vi.mocked(repoImage.resolveRunnerImageForDispatch).mockResolvedValue(undefined as never);
     vi.mocked(github.postWorkflowDispatch).mockResolvedValue({ success: true, outcome: "accepted" } as never);
-    await index.dispatchGitHubActions(config, provider, { ...issue, id: "issue-gha" } as TicketIssue, { ...mapping, extraEnv: { FOO: "bar" } } as RepoMapping, prior, "default", "main", null);
+    await dispatchGhaImpl(config, { ...mapping, extraEnv: { FOO: "bar" } } as RepoMapping, { ...issue, id: "issue-gha" } as TicketIssue);
     expect(github.postWorkflowDispatch).toHaveBeenCalledOnce();
     expect(normalize(vi.mocked(github.postWorkflowDispatch).mock.calls[0]![0] as never)).toEqual(LEGACY_GHA_CALL);
-  });
-});
-
-describe("dispatchBothMode", () => {
-  const both = (i: TicketIssue) => index.dispatchBothMode(config, provider, i, mapping, prior, "default", "main", null);
-
-  it("creates no Fly machine for an opted-in project", async () => {
-    await both(issue);
-    expect(fly.createMachine).not.toHaveBeenCalled();
-    expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
-    expect(provider.markImplementationFailed).toHaveBeenCalledOnce();
-  });
-
-  it("still shadows an opted-out project on Fly", async () => {
-    store.setProjectConfigured("AII", false);
-    vi.mocked(probe.resolveWorkflowCapabilities).mockResolvedValue({ contract: "legacy", supportsRunPublicationToken: false, supportsAttemptCorrelation: false } as never);
-    vi.mocked(repoImage.resolveRunnerImageForDispatch).mockResolvedValue(undefined as never);
-    vi.mocked(github.postWorkflowDispatch).mockResolvedValue({ success: true, outcome: "accepted" } as never);
-    await both(issue);
-    expect(github.postWorkflowDispatch).toHaveBeenCalledOnce();
-    expect(fly.createMachine).toHaveBeenCalledOnce();
   });
 });

@@ -115,7 +115,7 @@ export interface StageExecutorOptions {
   modelSettings?: ModelSettings;
 }
 
-/** Provider failures that permit trying the next configured account. Planning uses model fallback only. */
+/** Provider failures that permit trying the next configured account. Every stage may move; an `otherRow` call (the plan check) never does. */
 export const ACCOUNT_FALLBACK_CODES: ReadonlySet<string> = new Set([
   "ACCOUNT_USAGE_LIMIT", "PROVIDER_AUTH", "PROVIDER_CONFIG",
 ]);
@@ -128,6 +128,19 @@ export function nextAccount(fallbacks: readonly StageAccount[] | undefined, used
   if (!failure || !ACCOUNT_FALLBACK_CODES.has(failure.code)) return { kind: "none" };
   const to = fallbacks?.find(entry => !used.has(entry.accountProfileId));
   return to ? { kind: "switch", to } : { kind: "exhausted", profiles: [...used] };
+}
+
+/**
+ * Account for one transient `otherRow` call (AII-2562); `undefined` means "use the stage's own selection".
+ * A list with no `otherRow` mark means A/B planning is off, so the check uses the stage's own
+ * (possibly moved-to) account and model. With a marked entry, the check must not run on the planner's
+ * own model, so it takes the first fallback entry in list order whose model differs from
+ * `plannerModel`. An account the planner has already used stays eligible. With no entry whose model
+ * differs, the stage's own account is used.
+ */
+export function selectOtherRowAccount(fallbacks: readonly StageAccount[] | undefined, plannerModel: string): StageAccount | undefined {
+  if (!fallbacks || !fallbacks.some(entry => entry.otherRow === true)) return undefined;
+  return fallbacks.find(entry => entry.model !== plannerModel);
 }
 
 /**
@@ -145,10 +158,6 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   const effectiveAccounts = new Map<StageName, StageAccount>();
   const usedAccounts = new Map<StageName, Set<string>>();
   const switchOnFailure = (stage: StageName, failure?: FailureRecord) => {
-    if (stage === "planning") {
-      switchOnOverload(stage, failure);
-      return;
-    }
     const current = effectiveAccounts.get(stage)?.accountProfileId ?? snapshot.stages[stage].accountProfileId;
     const used = usedAccounts.get(stage) ?? new Set([current]);
     usedAccounts.set(stage, used);
@@ -253,10 +262,19 @@ export function createStageExecutor(options: StageExecutorOptions): LLMExecutor 
   return {
     async invoke(params: InvokeParams): Promise<LLMResult> {
       const stage = requireStage(params.agentStage);
-      // A transient other-row call uses the first frozen fallback entry for this call only.
-      // It never enters `effectiveAccounts`/`effectiveModels`, so a later call keeps the
-      // stage's own selection even when this one fails (AII-2525).
-      const otherRowAccount = params.otherRow ? options.accountFallbacks?.[stage]?.[0] : undefined;
+      // A transient other-row call (the plan check) uses a frozen entry from this stage's fallback
+      // list for this call only. The `otherRow` mark means A/B planning is on; without a marked
+      // entry the check uses the stage's own (possibly moved-to) account and model. With one, it
+      // uses the first entry whose model differs from the planner's current model, so the check
+      // never reviews the planner's own model (AII-2562). It never enters
+      // `effectiveAccounts`/`effectiveModels`/`usedAccounts`, so a later call keeps the stage's own
+      // selection even when this one fails (AII-2525).
+      const otherRowAccount = params.otherRow
+        ? selectOtherRowAccount(
+            options.accountFallbacks?.[stage],
+            effectiveModels.get(stage) ?? effectiveAccounts.get(stage)?.model ?? snapshot.stages[stage].model,
+          )
+        : undefined;
       const account = otherRowAccount ?? effectiveAccounts.get(stage);
       const selection = {
         ...snapshot.stages[stage], ...account,

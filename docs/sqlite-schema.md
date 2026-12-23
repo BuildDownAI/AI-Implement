@@ -48,6 +48,35 @@ For an older database it checks `PRAGMA table_info(mappings)` and adds the missi
 column with the same default. Existing projects read as `shared`; repeated boots
 leave it unchanged. Older orchestrators ignore the column on rollback.
 
+### Admin sign-in links
+
+AII-2536 adds one column to `admin_sessions` and one short-lived table, both created by
+`getDb()` (`src/dedup.ts`).
+
+`ensureAdminSessionColumns()` adds `sign_in_link INTEGER NOT NULL DEFAULT 0` when
+`PRAGMA table_info(admin_sessions)` does not show it. Every existing row reads as `0`, so an
+SSO or access-code session behaves exactly as before, and an older orchestrator ignores the
+column on rollback (section 3). `createSession` writes `1` only for a session minted by
+redeeming a one-time link; `resolveSession` carries it as `signInLink`, which the Access page
+uses to stay read-only.
+
+`admin_sign_in_links` holds a one-time code per row, keyed by the code's SHA-256 hash:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `code_hash` | TEXT PRIMARY KEY | Lowercase hex SHA-256 of the plaintext code; the code itself is never stored |
+| `email` | TEXT NOT NULL | The caller's verified address |
+| `sub` | TEXT NOT NULL | The caller's provider subject |
+| `provider` | TEXT NOT NULL | The caller's sign-in provider |
+| `name` | TEXT nullable | The caller's display name, when one was resolved |
+| `created_at` | INTEGER NOT NULL | Epoch milliseconds the link was minted |
+| `expires_at` | INTEGER NOT NULL | Epoch milliseconds, `created_at + 60_000` |
+
+The table is created with `CREATE TABLE IF NOT EXISTS`, and expired rows are deleted at boot
+and on every creation. Redemption is one `DELETE ... RETURNING`, so a row is consumed whether
+or not it was still valid and two concurrent redemptions cannot both win. Rollback leaves the
+table in place; an older orchestrator never reads it, and the column defaults to `0`.
+
 ### Merge capture rows
 
 `initMergeCaptureTable()` (`src/merge-capture.ts`) creates `pr_merge_capture` lazily, on the first
@@ -152,10 +181,12 @@ it adds no table and no column.
 `changed_at` is not in any `UPDATE OF` list, so these triggers never fire themselves. Bookkeeping
 columns such as `notified_at` and `machine_nonce` do not move `changed_at`.
 
-**Prune rule.** `appendLog` (`src/log.ts`) keeps the newest `MAX_LOG_ENTRIES` (500) rows of
-`dispatch_log`. A finished row is kept while `COALESCE(changed_at, completed_at)` is less than
-7 days old (`FINISHED_JOB_RETENTION_MS`), even above `MAX_LOG_ENTRIES`. The table can therefore
-hold more than 500 rows. The older guards (active machine nonce, review-fix attempts) also still apply.
+**Prune rule.** `appendLog` (`src/log.ts`) deletes a `dispatch_log` row only when it is older
+than 30 days (`JOB_RETENTION_MS`, by `dispatched_at`), is not in the newest `MAX_LOG_ENTRIES`
+(500) rows, and no guard keeps it. A finished row is kept while `COALESCE(changed_at,
+completed_at)` is less than 7 days old (`FINISHED_JOB_RETENTION_MS`), even above
+`MAX_LOG_ENTRIES`. The older guards (active machine nonce, review-fix attempts) also still apply.
+The table can therefore hold more than 500 rows, and every job younger than 30 days is kept.
 
 `dispatch_log.callback_lifecycle_completed_at` is nullable callback bookkeeping. It records
 completion of owned callback lifecycle handling before the Restate forward, independently

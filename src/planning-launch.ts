@@ -267,7 +267,7 @@ export async function launchPlanningRun(args: LaunchPlanningRunArgs): Promise<Pl
   const planningMapping = { ...mapping, workflowFile: mapping.planningWorkflowFile };
 
   // returnRunDetails (AII-778): outcome "rejected" is the only signal precise enough to
-  // treat as a definitive non-launch — see the matching comment in dispatchGitHubActions.
+  // treat as a definitive non-launch — see the matching comment in launchImplementationRun.
   let result: Awaited<ReturnType<typeof postWorkflowDispatch>>;
   try {
     result = await postWorkflowDispatch({
@@ -453,7 +453,6 @@ export async function launchPlanningSession(args: LaunchPlanningSessionArgs): Pr
     phase: "planning",
     tokenTtlSeconds: PLANNING_TTL_SECONDS,
     doMarkDispatched: false,
-    shadow: false,
     backendKind: execPath,
     managedAuth: { runtime: getModelAuthRuntime(config), workflowFile: mapping.planningWorkflowFile },
     isDefinitiveLaunchFailure,

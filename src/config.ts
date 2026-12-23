@@ -422,6 +422,15 @@ export function getMappings(): Record<string, RepoMapping> {
   return result;
 }
 
+/**
+ * True when a mappings row exists for this key, whether or not `getMappings()` can decode it.
+ * `getMappings()` drops a row with an unreadable tracker configuration, so a create-only
+ * guard that read it would let `upsertMapping` replace that row.
+ */
+export function mappingRowExists(teamKey: string): boolean {
+  return getDb().prepare("SELECT 1 FROM mappings WHERE team_key = ?").get(teamKey) !== undefined;
+}
+
 export function upsertMapping(teamKey: string, mapping: RepoMapping): void {
   getDb()
     .prepare(

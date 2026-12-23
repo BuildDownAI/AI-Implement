@@ -43,8 +43,8 @@ and handler types that the typed clients use are in `src/restate/kg-refresh-type
 |---|---|---|---|
 | `PlanningRun` | reserve, `startServedRunner` (Fly Machines, local Docker), status/bounded read (GitHub Actions), cleanup, outcome | scenarios 1–6 owned-run, and all ten served-runner scenarios, every variant | the runner call's result on Fly Machines and local Docker (`acceptRunnerCallResult`); its optional second `check` call replaces that result only when the second call succeeds (AII-2492); shared `report` handler for the GitHub Actions callback only |
 | `ImplementationRun` | reserve, `startServedRunner` (Fly Machines, local Docker), status/bounded read, cleanup, outcome | scenarios 1–6, every variant, and the served-runner scenarios (`registerServedRunnerContract`) | the runner call's result on Fly Machines and local Docker (`acceptRunnerCallResult`); shared `report` handler for the other runs |
-| `KgRefresh` | bounded read | [scenarios 1 and 6](../src/__tests__/restate/kg-refresh-workflow.restate.test.ts), every variant | shared `report` handler |
-| `ReviewFixAttempt` | status read | scenario 6, every variant; 1–5 deferred to AII-1627 | shared `result` handler |
+| `KgRefresh` | bounded read (GitHub Actions, and a dispatch journaled without the serve mark); `startServedRunner` + `endServedRunner` (Fly Machines and local Docker, AII-2532) | [scenarios 1 and 6](../src/__tests__/restate/kg-refresh-workflow.restate.test.ts), every variant; all ten served-runner scenarios, every variant | the runner call's result through `kgRefreshReportFrom` and `acceptOwnedRunReport` on served backends; shared `report` handler for the callback path |
+| `ReviewFixAttempt` | status read (polling); `startServedRunner` + `endServedRunner` (served, Fly Machines and local Docker) | scenario 6 owned-run, every variant; all ten served-runner scenarios, every variant | the runner call's answer through `acceptReviewFixResult` on served backends; shared `result` handler for the callback path |
 | Test fixture | lifecycle and `acceptOwnedRunReport` (`record-usage`) | scenarios 1–6, every variant | exercised |
 
 `PlanningRun`'s served path takes a second call when the runner's `run` result carries `planCheck: true` (AII-2492). The workflow opens `Runner_<dispatchId>.check` on the same runner under the run's existing total deadline, and that call is the open runner call while it waits. A successful second result replaces the first plan. A failed call, a call with no successful result, and the total deadline fall back to the first plan: at the deadline the workflow cancels the call, stops the runner and waits for it to settle before the usual cleanup, and the run ends `finalized`, never `deadline_exceeded`. The selected plan is intaken once, and the first plan's fallback usage carries `listWhole: false` because its model-call list is not whole.
@@ -60,7 +60,7 @@ Every owned-run result uses the authenticated dispatch id as its forwarding idem
 | Restate feature | KG | RF | Tools | Notes |
 |---|---|---|---|---|
 | Workflow `run` handler | yes | yes | — | |
-| Shared workflow handlers | yes: `report`, `progress`, `cancel`, `status` | yes: `result`, `cancel` | — | |
+| Shared workflow handlers | yes: `report`, `progress`, `cancel`, `status` | yes: `result`, `cancel`, `step`, `recordInvocation` | — | `step` and `recordInvocation` are the served runner's live progress and model-call events (AII-2498) |
 | Durable promises (`ctx.promise` get/peek/resolve) | yes (`report`, `cancel`, `progress`) | yes | — | RF uses peek-then-resolve (§ 6 P1) |
 | `ctx.run` named steps | yes | yes (28 sites in `ReviewFixAttempt`, 5 in `ReviewFixPR`; § 2.1) | yes (one per write) | RF kinds are tabulated in § 2.1 |
 | `ctx.run` retry options | `maxRetryAttempts: 3` on the gate, `dispatch`, `outcome`, `merge` and `delete-branch` steps | none | `maxRetryAttempts: 1` | No `initialRetryInterval`, `maxRetryDuration` anywhere |
@@ -99,7 +99,7 @@ Every owned-run result uses the authenticated dispatch id as its forwarding idem
 
 Re-check of every `ctx.run` step against the journal rule of ADR 018 (amendment 2026-10-08): a value a SQLite row carries is a journaled step result, and a SQLite write is a projection of journaled values (`docs/restate.md` § "Journal projections"). Kinds: `read`; `external` (GitHub or the worker); `atomic SQLite step` (admission only); `projection` (a SQLite write of a journaled value, named in the last column).
 
-Existing step names are preserved; `alert-unknown-launch-at-end` is appended as the final workflow command when an unresolved launch has not yet alerted. `docs/restate-review-fix-pilot.md` and the job drawer read these names. The count differs from the issue text: `review-fix-attempt.ts` has 28 `ctx.run` sites (the `alert` helper is one site that runs under five step names; the `reconcile-N`, `cancel-worker-N` and `inspect-terminal-N` names are indexed), and `review-fix-pr.ts` has five.
+Existing step names are preserved; `alert-unknown-launch-at-end` is appended as the final workflow command when an unresolved launch has not yet alerted. `docs/restate-review-fix-pilot.md` and the job drawer read these names. The count differs from the issue text: `review-fix-attempt.ts` has 45 `ctx.run` sites (the `alert` helper is one site that runs under five step names; `reconcile-N`, `cancel-worker-N`, `inspect-terminal-N` and `inspect-served-terminal-N` names are indexed; the served branch adds its own stop, close, usage and intake steps), and `review-fix-pr.ts` has five.
 
 **`ReviewFixAttempt`**
 
@@ -133,6 +133,8 @@ Existing step names are preserved; `alert-unknown-launch-at-end` is appended as 
 | `store-result` | projection | `accepted_result_json` from the validated result; `result_conflict_at` = `ctx.date.now()` on a conflict |
 | `revoke-conflicting-result` | projection | `authority_revoked_at` = `ctx.date.now()` |
 | `revoke-cancelled-attempt` | projection | `authority_revoked_at` = `ctx.date.now()` |
+
+The served branch (Fly Machines and local Docker, AII-2498) adds its own steps. `runner-started` projects the job row `dispatched` → `running`; `cancel-served-worker-N` and `inspect-served-terminal-N` are the stop's external rounds, one pair per round until `inspectTerminal` confirms the end; `close-served-job-row`, `record-served-usage`, `record-served-outcome`, `revoke-served-unusable` and `release-served-run` are projections; `accept-served-runner-result` is the AII-2497 intake (external), and `read-pr-head` is a bounded read. `remove-runner-deployment` removes the runner's deployment after the machine or container is gone. A served run that gave a result closes its row before the stop; a cancel records the terminal `cancelled`.
 
 **`ReviewFixPR`**
 

@@ -1818,6 +1818,7 @@ describe("JiraProvider.listIssuesPage", () => {
       labels: ["a", "b"],
       project: { name: "Proj" },
       parent: { key: "P-0" },
+      created: "2026-12-01T10:00:00.000+0000",
       customfield_10101: { value: "acme/x" },
       issuelinks: [
         { type: { name: "Blocks" }, outwardIssue: { key: "P-2" } },
@@ -1843,6 +1844,7 @@ describe("JiraProvider.listIssuesPage", () => {
       identifier: "P-1",
       title: "Full issue",
       description: "Body text",
+      createdAt: "2026-12-01T10:00:00.000Z",
       state: { name: "In Progress", type: "indeterminate" },
       labels: { nodes: [{ name: "a" }, { name: "b" }] },
       project: { name: "Proj" },
@@ -1859,7 +1861,7 @@ describe("JiraProvider.listIssuesPage", () => {
     });
     const body = JSON.parse(fake.calls[1].body);
     expect(body.jql).toBe("(project = P)");
-    expect(body.fields).toEqual(expect.arrayContaining(["comment", "issuelinks", "customfield_10101", "customfield_10014"]));
+    expect(body.fields).toEqual(expect.arrayContaining(["comment", "issuelinks", "created", "customfield_10101", "customfield_10014"]));
   });
 
   it("takes the parent from Epic Link when there is no native parent", async () => {
@@ -1877,6 +1879,19 @@ describe("JiraProvider.listIssuesPage", () => {
       description: null, state: null, project: null, parent: null,
       labels: { nodes: [] }, comments: { nodes: [] }, relations: { nodes: [] },
     });
+  });
+
+  it("sets createdAt to null for a missing, empty, non-string or unparsable created field", async () => {
+    const issues = [
+      { id: "20", key: "P-20", fields: { summary: "missing", customfield_10101: "acme/x" } },
+      { id: "21", key: "P-21", fields: { summary: "empty", customfield_10101: "acme/x", created: "" } },
+      { id: "22", key: "P-22", fields: { summary: "non-string", customfield_10101: "acme/x", created: 12345 } },
+      { id: "23", key: "P-23", fields: { summary: "bad", customfield_10101: "acme/x", created: "not-a-date" } },
+    ];
+    jira([page(issues)]);
+    const res = await provider("lip-created-null").listIssuesPage(mapping(), null);
+    expect(res.issues.map((i) => i.identifier)).toEqual(["P-20", "P-21", "P-22", "P-23"]);
+    expect(res.issues.map((i) => i.createdAt)).toEqual([null, null, null, null]);
   });
 
   it("drops an issue whose repo field is another repo, for option and plain-string fields", async () => {
