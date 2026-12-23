@@ -232,7 +232,7 @@ An add-on is a feature that runs inside the orchestrator from its own folder, `s
 
 ## Add-on manifest
 
-The add-on manifest is the default export of an add-on's `addon.ts`. It describes the add-on to the orchestrator: its id, its name, the title and description an operator sees, and the orchestrator major version it was built for.
+The add-on manifest is the default export of an add-on's `addon.ts`. It describes the add-on to the orchestrator: its id, its name, the title and description an operator sees, the orchestrator major version it was built for, and what it contributes, such as its tools.
 
 **Not to be confused with:** An image manifest, which describes a container image.
 
@@ -247,3 +247,9 @@ The add-on id is the UUID in an add-on's manifest, written once when the add-on 
 The add-on record is the orchestrator's record of each add-on that has loaded, kept by its id, with its state and what it owns. It outlives the add-on's folder.
 
 **Not to be confused with:** The add-on manifest, which the add-on's own code declares and which a deleted folder takes with it.
+
+## Contribution point
+
+A contribution point is a kind of thing an add-on can add to the orchestrator, declared in its add-on manifest. Tools are the first, in the manifest's `tools` field; Restate services, tables and admin pages follow.
+
+**Not to be confused with:** An extension point, which ADR 001 uses for the places a fork's `custom/` files override a built-in, and ADR 013 for the places a new run kind adds code to.

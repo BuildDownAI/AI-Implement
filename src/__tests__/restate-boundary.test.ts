@@ -2,9 +2,11 @@
 // leaving them as claims in the issue body. Unit tests only — no Restate scenario, no
 // Docker requirement (npm test must stay green with Docker unavailable).
 import { execSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { loadAddons } from "../addon-loader.js";
 
 function gitGrepFiles(pattern: string, paths: string[]): string[] {
   try {
@@ -15,6 +17,41 @@ function gitGrepFiles(pattern: string, paths: string[]): string[] {
     if (status === 1) return []; // git grep: no matches
     throw err;
   }
+}
+
+/** An expression without the parentheses, `as`, `satisfies` and type assertions around it, which leave a literal path a literal. */
+function unwrapped(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isSatisfiesExpression(current) || ts.isTypeAssertionExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+/**
+ * Every module specifier in `content`, and whether it is type-only, read from its syntax tree: imports and re-exports of every kind, `import()` calls and types, and `require` calls, with a literal path read through parentheses, `as` and `satisfies`.
+ * A regular expression misses re-exports and `import()` calls, so this reads the tree as `addon-boundary.test.ts` does.
+ */
+function extractImportSpecifiers(content: string): Array<{ isTypeOnly: boolean; source: string }> {
+  const file = ts.createSourceFile("source.ts", content, ts.ScriptTarget.Latest, true);
+  const results: Array<{ isTypeOnly: boolean; source: string }> = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      results.push({ isTypeOnly: node.importClause?.isTypeOnly ?? false, source: node.moduleSpecifier.text });
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      results.push({ isTypeOnly: node.isTypeOnly, source: node.moduleSpecifier.text });
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteralLike(node.moduleReference.expression)) {
+      results.push({ isTypeOnly: node.isTypeOnly, source: node.moduleReference.expression.text });
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
+      results.push({ isTypeOnly: true, source: node.argument.literal.text });
+    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
+      const argument = node.arguments[0] === undefined ? undefined : unwrapped(node.arguments[0]);
+      if (argument !== undefined && ts.isStringLiteralLike(argument)) results.push({ isTypeOnly: false, source: argument.text });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return results;
 }
 
 describe("dependency direction: the main pipeline never reaches into Restate (AII-687)", () => {
@@ -62,37 +99,70 @@ describe("import allowlist: only the door adapters may import Restate from outsi
     return files;
   }
 
-  /** Every static `import ... from "..."` and bare `import "..."` statement's module specifier and type-only-ness. */
-  function extractImportSpecifiers(content: string): Array<{ isTypeOnly: boolean; source: string }> {
-    const results: Array<{ isTypeOnly: boolean; source: string }> = [];
-    const fromImport = /import\s+(type\s+)?[\w*\s{},]+\s+from\s+["']([^"']+)["']/g;
-    const bareImport = /import\s+["']([^"']+)["']/g;
-    let match: RegExpExecArray | null;
-    while ((match = fromImport.exec(content)) !== null) {
-      results.push({ isTypeOnly: Boolean(match[1]), source: match[2] });
-    }
-    while ((match = bareImport.exec(content)) !== null) {
-      results.push({ isTypeOnly: false, source: match[1] });
-    }
-    return results;
-  }
-
   const isRestateSpecifier = (source: string): boolean => source.startsWith("@restatedev/") || /(^|\/)restate\//.test(source);
 
   // src/**/*.ts outside src/__tests__/, with paths relative to the repo root and forward-slashed
   // (readdirSync/join already produce "/" on this project's CI and dev platforms).
   const allTsFiles = listTsFiles("src").filter((f) => !f.startsWith("src/__tests__/"));
 
-  it("no file outside src/restate/ and the allowlist imports @restatedev/* or ./restate/*", () => {
+  /**
+   * Restate's own folder, the door adapters, and in an add-on's folder its `restate/` folder, its `addon.ts` and its own `__tests__/` (AII-2376).
+   * An add-on's manifest is where it hands its Restate contributions to the host, so no other file in its folder may import Restate code.
+   * Its tests are left out as the host's are, since an add-on mirrors the host's layout (docs/addons.md).
+   */
+  function mayImportRestate(file: string): boolean {
+    return file.startsWith("src/restate/") || ALLOWLIST.has(file) || /^src\/addons\/[^/]+\/(?:(?:restate|__tests__)\/.+|addon)\.ts$/.test(file);
+  }
+
+  it("no file outside src/restate/, the allowlist, and an add-on's restate/ folder, addon.ts and tests imports @restatedev/* or ./restate/*", () => {
     const violations: string[] = [];
     for (const file of allTsFiles) {
-      if (file.startsWith("src/restate/")) continue;
+      if (mayImportRestate(file)) continue;
       const content = readFileSync(file, "utf8");
       const restateImports = extractImportSpecifiers(content).filter((i) => isRestateSpecifier(i.source));
-      if (restateImports.length === 0) continue;
-      if (!ALLOWLIST.has(file)) violations.push(file);
+      if (restateImports.length > 0) violations.push(file);
     }
     expect(violations).toEqual([]);
+  });
+
+  it("lets an add-on's restate/ files, its addon.ts and its own tests import Restate code, and no other file in its folder (AII-2376)", () => {
+    expect(mayImportRestate("src/addons/release/restate/tools.ts")).toBe(true);
+    expect(mayImportRestate("src/addons/release/restate/gate/decide.ts")).toBe(true);
+    expect(mayImportRestate("src/addons/release/addon.ts")).toBe(true);
+    expect(mayImportRestate("src/addons/release/__tests__/restate/gate.restate.test.ts")).toBe(true);
+    expect(mayImportRestate("src/addons/release/id.ts")).toBe(false);
+    expect(mayImportRestate("src/addons/release/settings.ts")).toBe(false);
+    expect(mayImportRestate("src/addons/release/restate.ts")).toBe(false);
+    expect(mayImportRestate("src/addons/release/admin-ui/release-page.ts")).toBe(false);
+    expect(mayImportRestate("src/addons/release/other/addon.ts")).toBe(false);
+    expect(mayImportRestate("src/addons/release/admin-ui/__tests__/release-page.test.ts")).toBe(false);
+    expect(mayImportRestate("src/addons/__tests__/release.test.ts")).toBe(false);
+  });
+
+  it("reads re-exports, import() calls and import types as imports, each with whether it is type-only", () => {
+    const source = [
+      'import { a } from "./restate/a.js";',
+      'import type { B } from "./restate/b.js";',
+      'export { addonTool } from "../../restate/tools.js";',
+      'export * from "@restatedev/restate-sdk";',
+      'export type { C } from "./restate/c.js";',
+      'const d = await import("./restate/d.js");',
+      'type E = import("./restate/e.js").E;',
+      'import "./restate/f.js";',
+      'const g = await import(("./restate/g.js") as string);',
+    ].join("\n");
+
+    expect(extractImportSpecifiers(source)).toEqual([
+      { isTypeOnly: false, source: "./restate/a.js" },
+      { isTypeOnly: true, source: "./restate/b.js" },
+      { isTypeOnly: false, source: "../../restate/tools.js" },
+      { isTypeOnly: false, source: "@restatedev/restate-sdk" },
+      { isTypeOnly: true, source: "./restate/c.js" },
+      { isTypeOnly: false, source: "./restate/d.js" },
+      { isTypeOnly: true, source: "./restate/e.js" },
+      { isTypeOnly: false, source: "./restate/f.js" },
+      { isTypeOnly: false, source: "./restate/g.js" },
+    ]);
   });
 
   it("the comment gap-fill door imports only ImplementationRun ingress and local readiness", () => {
@@ -147,22 +217,34 @@ describe("src/mcp.ts is adapter-only: the pre-migration tool registries are gone
 const TOOLS_SOURCE = readFileSync("src/restate/tools.ts", "utf8");
 const MCP_DOC = readFileSync("docs/mcp-server.md", "utf8");
 
-/** One `toolName: identifier` pair per line of orchestratorTools' `handlers: { ... }` object. */
-function extractHandlerEntries(source: string): Array<{ toolName: string; identifier: string }> {
-  const serviceMatch = source.match(/export const orchestratorTools = restate\.service\(\{[\s\S]*?handlers:\s*\{([\s\S]*?)\n\s*\},\n\s*\}\);/);
-  if (!serviceMatch) throw new Error("could not locate orchestratorTools' handlers block in src/restate/tools.ts");
-  return [...serviceMatch[1].matchAll(/(\w+):\s*(\w+),/g)].map(([, toolName, identifier]) => ({ toolName, identifier }));
+/** Each `toolName: identifier,` pair in the body of a tool map, one per line, as both `BUILTIN_TOOL_HANDLERS` and an add-on's manifest write them. */
+function toolMapEntries(body: string): Array<{ toolName: string; identifier: string }> {
+  return [...body.matchAll(/(\w+):\s*(\w+),/g)].map(([, toolName, identifier]) => ({ toolName, identifier }));
 }
 
-/** Every backtick-quoted name in a `docs/mcp-server.md` tools table row (`| \`name\` | user|admin |`), plus the kg_* names named in the KG-reads prose paragraph. */
+/** The tool name in each row of a tools table in `docs/mcp-server.md`'s row format (`| \`name\` | user|admin |`), which an add-on's docs page uses too. */
+function toolTableNames(section: string): string[] {
+  return [...section.matchAll(/^\|\s*`([a-z][a-z0-9_]*)`\s*\|\s*(?:user|admin)\s*\|/gm)].map((m) => m[1]);
+}
+
+/** One `toolName: identifier` pair per line of `BUILTIN_TOOL_HANDLERS`, the map `orchestratorTools` takes its handlers from. */
+function extractHandlerEntries(source: string): Array<{ toolName: string; identifier: string }> {
+  const mapMatch = source.match(/export const BUILTIN_TOOL_HANDLERS = \{\n([\s\S]*?)\n\};/);
+  if (!mapMatch) throw new Error("could not locate BUILTIN_TOOL_HANDLERS in src/restate/tools.ts");
+  if (!/export const orchestratorTools = restate\.service\(\{\s*name: "orchestratorTools",\s*handlers: BUILTIN_TOOL_HANDLERS,\s*\}\);/.test(source)) {
+    throw new Error("orchestratorTools no longer takes its handlers from BUILTIN_TOOL_HANDLERS in src/restate/tools.ts");
+  }
+  return toolMapEntries(mapMatch[1]);
+}
+
+/** Every backtick-quoted name in a `docs/mcp-server.md` tools table row, plus the kg_* names named in the KG-reads prose paragraph. */
 function extractDocumentedToolNames(doc: string): Set<string> {
   const start = doc.indexOf("\n## Tools\n");
   const end = doc.indexOf("\n## Run identities\n");
   if (start === -1 || end === -1) throw new Error("could not locate the ## Tools section in docs/mcp-server.md");
   const section = doc.slice(start, end);
-  const tableNames = [...section.matchAll(/^\|\s*`([a-z][a-z0-9_]*)`\s*\|\s*(?:user|admin)\s*\|/gm)].map((m) => m[1]);
   const kgNames = [...section.matchAll(/`(kg_[a-z0-9_]+)`/g)].map((m) => m[1]);
-  return new Set([...tableNames, ...kgNames]);
+  return new Set([...toolTableNames(section), ...kgNames]);
 }
 
 describe("orchestratorTools' handlers carry mcp.type/mcp.role metadata and match docs/mcp-server.md (AII-687)", () => {
@@ -259,6 +341,224 @@ describe("every declared write handler wraps its side effect in ctx.run (AII-717
       if (identifier === "checkOpenRouterCostsTool") expect(block).toContain("ctx.run(");
       else expect(block).not.toContain("ctx.run(");
     }
+  });
+});
+
+// ---- AII-2376: an add-on's tools get the built-in tools' checks that hold for any tool, read from the add-on's own files.
+// The pinned lists of write tools and admin reads above stay the built-in lists.
+
+/**
+ * The add-on writes a user may call, by full name. A first one is an operator's decision, recorded in ADR 015 as `unpark_issue` was, so a user-role add-on write fails until it is listed here.
+ */
+const ADDON_USER_WRITES = new Set<string>();
+
+/** One `toolName: identifier` pair per line of the `tools: { … }` block in an add-on's `addon.ts`. */
+function extractAddonToolEntries(addonSource: string): Array<{ toolName: string; identifier: string }> {
+  const block = addonSource.match(/\btools:\s*\{\n([\s\S]*?)\n\s*\}/);
+  return block === null ? [] : toolMapEntries(block[1]);
+}
+
+/** The tool names the loader finds in an add-on's manifest that cannot be read from its `addon.ts`, which would leave them unchecked here. */
+function unreadToolNames(addonSource: string, loadedToolNames: readonly string[]): string[] {
+  const read = new Set(extractAddonToolEntries(addonSource).map((entry) => entry.toolName));
+  return loadedToolNames.filter((toolName) => !read.has(toolName));
+}
+
+/** Every tool name in the `## Tools` table of an add-on's docs page. */
+function extractAddonDocToolNames(doc: string): Set<string> {
+  const start = doc.indexOf("\n## Tools\n");
+  if (start === -1) return new Set();
+  const section = doc.slice(start + 1);
+  const end = section.indexOf("\n## ");
+  return new Set(toolTableNames(end === -1 ? section : section.slice(0, end)));
+}
+
+interface AddonSources {
+  name: string;
+  addon: string;
+  tools: string;
+  doc: string;
+}
+
+/** What the built-in tools' checks find wrong with one add-on's tools, given the text of its `addon.ts`, `restate/tools.ts` and docs page. */
+function addonToolViolations({ name, addon, tools, doc }: AddonSources): string[] {
+  const entries = extractAddonToolEntries(addon);
+  const documented = extractAddonDocToolNames(doc);
+  const violations: string[] = [];
+  if (extractImportSpecifiers(tools).some((entry) => /^\.\.\/addon(?:\.js)?$/.test(entry.source))) {
+    violations.push(`${name}: src/addons/${name}/restate/tools.ts imports ../addon.js, which imports it back, so ADDON_ID is read before it is set; take the id from ../id.js`);
+  }
+  for (const { toolName, identifier } of entries) {
+    if (!new RegExp(`export const ${identifier} = addonTool\\(`).test(tools)) {
+      violations.push(`${name}: ${toolName} (${identifier}) is not declared with addonTool() in src/addons/${name}/restate/tools.ts`);
+      continue;
+    }
+    if (!documented.has(toolName)) violations.push(`${name}: ${toolName} has no row in docs/addons/${name}.md's ## Tools table`);
+    const block = definitionBlockFor(identifier, tools);
+    // The checks below read the operation and role from the source, so each must be written where they can read it.
+    if (!/operation:\s*"(?:read|write)"/.test(block) || !/role:\s*"(?:user|admin)"/.test(block)) {
+      violations.push(`${name}: ${toolName} does not state its operation and role as quoted literals ("read" or "write", "user" or "admin"), which these checks read`);
+      continue;
+    }
+    const isWrite = /operation:\s*"write"/.test(block);
+    if (isWrite && !/ctx\.run\(|ctx\.objectClient\(/.test(block)) {
+      violations.push(`${name}: ${toolName} is a write tool whose definition journals no side effect (ctx.run( or an object client call)`);
+    }
+    if (isWrite && /role:\s*"user"/.test(block) && !ADDON_USER_WRITES.has(toolName)) {
+      violations.push(`${name}: ${toolName} is a write a user may call, which needs an operator's decision recorded in ADR 015 and an entry in ADDON_USER_WRITES`);
+    }
+  }
+  const toolNames = new Set(entries.map((entry) => entry.toolName));
+  for (const toolName of documented) {
+    if (!toolNames.has(toolName)) violations.push(`${name}: docs/addons/${name}.md documents ${toolName}, which is not one of its tools`);
+  }
+  return violations;
+}
+
+describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => {
+  const SOUND: AddonSources = {
+    name: "demo",
+    addon: [
+      'import { ADDON_ID } from "./id.js";',
+      'import { demoStart, demoStatus } from "./restate/tools.js";',
+      "",
+      "export default {",
+      '  id: ADDON_ID, name: "demo", title: "Demo", description: "Does one thing.", orchestratorMajor: 2,',
+      "  tools: {",
+      "    demo_status: demoStatus,",
+      "    demo_start: demoStart,",
+      "  },",
+      "};",
+      "",
+    ].join("\n"),
+    tools: [
+      'import { ADDON_ID } from "../id.js";',
+      'import { addonTool } from "../../../restate/tools.js";',
+      "",
+      'export const demoStatus = addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] }));',
+      'export const demoStart = addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "admin", operation: "write" }, async (ctx) => {',
+      '  await ctx.run("demo-start", () => start());',
+      "  return { content: [] };",
+      "});",
+      "",
+    ].join("\n"),
+    doc: [
+      "# Demo",
+      "",
+      "## Tools",
+      "",
+      "| Tool | Role | What it does |",
+      "| -- | -- | -- |",
+      "| `demo_status` | user | Reads the status. |",
+      "| `demo_start` | admin | Starts it. |",
+      "",
+      "## Settings",
+      "",
+    ].join("\n"),
+  };
+
+  it("finds nothing wrong with an add-on whose tools meet every check", () => {
+    expect(extractAddonToolEntries(SOUND.addon)).toEqual([
+      { toolName: "demo_status", identifier: "demoStatus" },
+      { toolName: "demo_start", identifier: "demoStart" },
+    ]);
+    expect(addonToolViolations(SOUND)).toEqual([]);
+  });
+
+  it("names a tool that has no row in its add-on's docs page", () => {
+    const doc = SOUND.doc.replace("| `demo_start` | admin | Starts it. |\n", "");
+
+    expect(addonToolViolations({ ...SOUND, doc })).toEqual(["demo: demo_start has no row in docs/addons/demo.md's ## Tools table"]);
+  });
+
+  it("reads a docs row only inside the page's ## Tools section", () => {
+    const doc = SOUND.doc.replace("| `demo_start` | admin | Starts it. |\n", "").replace("## Settings\n", "## Settings\n\n| `demo_start` | admin | Starts it. |\n");
+
+    expect(addonToolViolations({ ...SOUND, doc })).toEqual(["demo: demo_start has no row in docs/addons/demo.md's ## Tools table"]);
+  });
+
+  it("names a write tool whose definition journals no side effect", () => {
+    const tools = SOUND.tools.replace('  await ctx.run("demo-start", () => start());\n', "  start();\n");
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([
+      "demo: demo_start is a write tool whose definition journals no side effect (ctx.run( or an object client call)",
+    ]);
+  });
+
+  it("accepts an object client call as a write tool's journaled side effect", () => {
+    const tools = SOUND.tools.replace('await ctx.run("demo-start", () => start());', 'await ctx.objectClient(gate, "key").open({ question: "?" });');
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([]);
+  });
+
+  it("names a tool that is not declared with addonTool()", () => {
+    const tools = SOUND.tools.replace("export const demoStatus = addonTool(", "export const demoStatus = tool(");
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([
+      "demo: demo_status (demoStatus) is not declared with addonTool() in src/addons/demo/restate/tools.ts",
+    ]);
+  });
+
+  it.each([
+    ["an operation in single quotes", 'role: "admin", operation: "write"', "role: \"admin\", operation: 'write'"],
+    ["an operation from a constant", 'role: "admin", operation: "write"', 'role: "admin", operation: WRITE'],
+    ["a role from a constant", 'role: "admin", operation: "write"', 'role: ADMIN, operation: "write"'],
+  ])("names a tool whose %s the checks cannot read", (_label, from, to) => {
+    const tools = SOUND.tools.replace(from, to);
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([
+      'demo: demo_start does not state its operation and role as quoted literals ("read" or "write", "user" or "admin"), which these checks read',
+    ]);
+  });
+
+  it("names a write a user may call, since a first one is an operator's decision", () => {
+    const tools = SOUND.tools.replace('role: "admin", operation: "write"', 'role: "user", operation: "write"');
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([
+      "demo: demo_start is a write a user may call, which needs an operator's decision recorded in ADR 015 and an entry in ADDON_USER_WRITES",
+    ]);
+  });
+
+  it("names a docs row for a tool the add-on does not have", () => {
+    const doc = SOUND.doc.replace("| `demo_start` | admin | Starts it. |\n", "| `demo_start` | admin | Starts it. |\n| `demo_stop` | admin | Stops it. |\n");
+
+    expect(addonToolViolations({ ...SOUND, doc })).toEqual(["demo: docs/addons/demo.md documents demo_stop, which is not one of its tools"]);
+  });
+
+  it("names a tool file that takes its id from addon.ts, which imports the tool file back", () => {
+    const tools = SOUND.tools.replace('import { ADDON_ID } from "../id.js";', 'import { ADDON_ID } from "../addon.js";');
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([
+      "demo: src/addons/demo/restate/tools.ts imports ../addon.js, which imports it back, so ADDON_ID is read before it is set; take the id from ../id.js",
+    ]);
+  });
+
+  it("names each tool the loader finds that it cannot read from addon.ts, in a layout other than one per line with a comma", () => {
+    const loaded = ["demo_status", "demo_start"];
+
+    expect(unreadToolNames(SOUND.addon, loaded)).toEqual([]);
+    expect(unreadToolNames(SOUND.addon.replace("    demo_start: demoStart,\n", "    demo_start: demoStart\n"), loaded)).toEqual(["demo_start"]);
+    expect(unreadToolNames(SOUND.addon.replace("  tools: {\n    demo_status: demoStatus,\n    demo_start: demoStart,\n  },", "  tools: { demo_status: demoStatus, demo_start: demoStart },"), loaded)).toEqual(loaded);
+  });
+
+  it("finds nothing wrong with any add-on in the tree, and reads every tool the loader finds there", async () => {
+    const read = (path: string): string => (existsSync(path) ? readFileSync(path, "utf8") : "");
+
+    const violations = (await loadAddons({ isReservedToolName: () => false })).flatMap((result) => {
+      const sources = {
+        name: result.name,
+        addon: read(`src/addons/${result.name}/addon.ts`),
+        tools: read(`src/addons/${result.name}/restate/tools.ts`),
+        doc: read(`docs/addons/${result.name}.md`),
+      };
+      const unread = result.state === "loaded" ? unreadToolNames(sources.addon, Object.keys(result.manifest.tools ?? {})) : [];
+      return [
+        ...unread.map((toolName) => `${result.name}: ${toolName} is in its manifest, and addon.ts does not list it on a line of its own as \`${toolName}: <identifier>,\``),
+        ...addonToolViolations(sources),
+      ];
+    });
+
+    expect(violations).toEqual([]);
   });
 });
 

@@ -1,6 +1,6 @@
 # Add-ons
 
-An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled. The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons and records each one that loads, in the add-on record (`src/addon-record.ts`). Later changes let an add-on contribute tools, Restate services, tables and admin pages, each with a section here.
+An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled. The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons and records each one that loads, in the add-on record (`src/addon-record.ts`). An add-on can declare tools in its manifest ([Tools](#tools)), which a later change serves through the tool doors. Later changes let it contribute Restate services, tables and admin pages, each with a section here.
 
 ## Where an add-on lives
 
@@ -29,6 +29,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | `title` | The name an operator sees | Not empty |
 | `description` | What enabling the add-on does, in one or two sentences for an operator | Not empty |
 | `orchestratorMajor` | The orchestrator major version the add-on was built for | A whole number, equal to the running orchestrator's major |
+| `tools` | The add-on's tools, by their full names | Optional. Each name is the add-on's name, an underscore, then lowercase letters, digits and underscores, at most 64 characters. Each value is what `addonTool()` returns for this add-on's id ([Tools](#tools)) |
 
 **The id.** The author writes it when the add-on is created, with `node -e "console.log(crypto.randomUUID())"`, which prints a lowercase UUID, so two ids compare as plain strings. It never changes, even when the add-on's name or title does. A name can be used again once an add-on is uninstalled, and the id keeps the two add-ons apart.
 
@@ -48,9 +49,12 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | An entry that throws when it is imported, a missing module inside it included | `failed`, `import-failed`, with the thrown message |
 | An entry whose import does not finish within the time limit | `failed`, `import-failed`, "did not finish importing within <ms> ms" |
 | No default export, or one that fails the schema | `failed`, `invalid-manifest`, naming the field at fault |
-| A manifest that throws while the loader reads it, such as from a getter | `failed`, `import-failed`, with the thrown message |
+| A manifest that throws while the loader reads it, such as from a getter | `failed`, `import-failed`, with the thrown message, and the add-on's `id` when a tool threw after the manifest's own fields were read |
 | A manifest whose `name` differs from its folder's name | `failed`, `name-mismatch`, naming both |
 | A manifest whose `orchestratorMajor` differs from the running major | `failed`, `wrong-major`, naming both majors |
+| A manifest with a tool that is misnamed, or not built by `addonTool()` for this add-on | `failed`, `invalid-manifest`, naming every tool at fault |
+| A manifest with a tool whose name the tool doors already answer | `failed`, `tool-conflict`, naming every such tool |
+| A manifest with tools, when the loader is not told which names the tool doors answer | `failed`, `tool-conflict` |
 | Two folders whose manifests are otherwise valid and give the same `id` | Both `failed`, `duplicate-id`, each naming the other folder |
 | A valid manifest | `loaded` |
 
@@ -60,7 +64,7 @@ Two folders with one id are almost always a folder copied to start a new add-on,
 
 `AddonLoadFailure` also holds `name-in-use` and `renamed`, which the loader never gives. The add-on record sets them at startup ([The add-on record](#the-add-on-record)).
 
-Each option of `loadAddons` defaults to the real value, and a test passes its own:
+Each option of `loadAddons` defaults to the real value, except `isReservedToolName`, which its caller builds ([Tools](#tools)). A test passes its own:
 
 | Option | Default |
 | -- | -- |
@@ -68,6 +72,7 @@ Each option of `loadAddons` defaults to the real value, and a test passes its ow
 | `orchestratorVersion` | The `version` field of the package root's `package.json` |
 | `importFn` | The runtime's `import()` |
 | `importTimeLimitMs` | `ADDON_IMPORT_TIME_LIMIT_MS`, 30,000 |
+| `isReservedToolName` | None, so an add-on that has tools fails as `tool-conflict` ([Tools](#tools)) |
 
 ## One add-on never holds up another
 
@@ -113,7 +118,29 @@ What startup does with each add-on, by the first row that matches:
 
 **A name in use.** An add-on whose name another add-on still holds would add tools, Restate services and tables under the other add-on's names, so it loads only once the other is uninstalled.
 
-## The import rule
+## Tools
+
+Tools are the first of an add-on's contribution points, the kinds of thing an add-on can add to the orchestrator through its manifest. An add-on's tools are built like the built-in ones, and a later change adds them to the same tools service (`orchestratorTools`, `src/restate/tools.ts`), so that `/mcp` and `POST /api/tools/<name>` serve them.
+
+**Declaring a tool.** An add-on declares each tool in `src/addons/<name>/restate/tools.ts` as `export const <identifier> = addonTool(ADDON_ID, options, handler)`, with the options `tool()` takes. Its manifest lists each one as `tools: { <name>_<tool>: <identifier>, … }`, one per line, each ending in a comma, which is how the boundary test reads them (**Its docs row**, below). `ADDON_ID` is the add-on's id, exported from `src/addons/<name>/id.ts`, which both `addon.ts` and the tool file import. The tool file cannot take the id from `addon.ts`, since `addon.ts` imports the tool file: the tool file then runs first and reads the id before it is set (`ReferenceError: Cannot access 'ADDON_ID' before initialization`, on Node 24).
+
+**Importing a tool file first.** Under Node, a process that imports an add-on's tool file before `src/deploy.ts` or `src/restate/endpoint.ts` has loaded fails the same way, through a cycle in the host: `src/restate/tools.ts` imports `src/deploy.ts`, which imports `src/restate/endpoint.ts`, which reads `orchestratorTools` while it loads (`ReferenceError: Cannot access 'orchestratorTools' before initialization`). The orchestrator is not affected, because `src/index.ts` imports `src/deploy.ts` long before startup loads any add-on.
+
+**Its name.** A tool's name is its add-on's name, an underscore, then lowercase letters, digits and underscores, at most 64 characters, so it fits `TOOL_NAME_SHAPE` (`src/mcp.ts`). An add-on's name has no underscore, so two add-ons' tools never share a name. Once the manifest's own schema passes, the loader checks the tools with a schema built from that manifest's name and id (`toolsSchema`, `src/addon-loader.ts`), so a tool's failure carries the add-on's id.
+
+**Names the tool doors already answer.** The loader refuses a tool whose name the tool doors already answer, as `tool-conflict`, by asking its `isReservedToolName` option. The change that serves add-on tools passes it, built from the doors' own rules: the built-in tools (`BUILTIN_TOOL_HANDLERS`), `get_session_identity`, which `/mcp` answers itself, and the `kg_` names, which `/mcp` hides while no knowledge graph is served. Without the option, the loader cannot check the names, so an add-on that has tools fails.
+
+**When a tool runs.** `addonTool()` builds the handler as `tool()` builds a built-in one, with the same caller checks, write audit and single attempt, and publishes the add-on's id as `mcp.addon`. The handler runs only while the add-on's recorded state is `enabled`. It reads the state in a journaled step (`addon-state`) after `tool()`'s caller checks, so a caller who may not call the tool gets `tool()`'s refusal and learns nothing about the add-on, and a replayed call sees the state its first attempt read. While the add-on is not enabled, it answers `<tool> is not available because its add-on <name> (<id>) is <state>`, or, with no record, `… because its add-on <id> is not recorded`, and runs nothing.
+
+**Its docs row.** Each tool has a row in a `## Tools` table in `docs/addons/<name>.md`, in the row format of `docs/mcp-server.md`'s tables (`` | `<tool>` | user | … | ``, with `admin` for an admin tool). `restate-boundary.test.ts` gives each add-on's tools the built-in tools' checks that hold for any tool:
+- the manifest lists every tool the loader finds, in the layout above;
+- each tool is declared with `addonTool(` and has its row, and the table has no row for a tool the add-on lacks;
+- each tool states its `operation` and `role` as quoted literals, which the checks below read from its source;
+- a write journals its side effect with `ctx.run(` or an object client call;
+- a write a user may call fails until an operator decides on it, recorded in ADR 015 as `unpark_issue` was, and it is added to the test's `ADDON_USER_WRITES`;
+- the tool file never imports `addon.ts`.
+
+## The import rules
 
 `src/__tests__/addon-boundary.test.ts` checks every `.ts` file under `src/`:
 
@@ -122,3 +149,5 @@ What startup does with each add-on, by the first row that matches:
 - An add-on may import host code, packages and its own files.
 
 The test reads each file's module specifiers from TypeScript's syntax tree, so it sees every form: imports with bindings, bare and type-only imports, re-exports, namespace re-exports included, `import()` calls and types, `require` calls, module augmentations (`declare module "…"`) and triple-slash path references, with a literal path read through parentheses, `as` and `satisfies`. It cannot see a path that is computed, such as the loader's own `import()`, which reaches an add-on only at runtime and only through the loader.
+
+Restate code has a rule of its own, which keeps it behind a few named files so no other module comes to depend on Restate unnoticed. `src/__tests__/restate-boundary.test.ts` lets only `src/restate/`, the door adapters it lists, and each add-on's `restate/` folder and `addon.ts` import it, and reads each file's imports from its syntax tree in the same way. An add-on's manifest is where it hands its Restate contributions to the host, so no other file in its folder imports Restate code. Its own `__tests__/` folder is left out of that check, as the host's is.

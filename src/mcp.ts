@@ -36,7 +36,7 @@ function bufferBody(req: http.IncomingMessage): Promise<Buffer> {
 const GET_SESSION_IDENTITY_TOOL = {
   name: "get_session_identity",
   description:
-    "Returns the caller's email, sign-in provider, and role (user | admin | null when the identity has no allowlist entry) as the allowlist resolves them now. Admin-only skills call this first.",
+    "Returns the caller's email, sign-in provider, and role (user | admin) as the allowlist resolves them now. Admin-only skills call this first.",
   inputSchema: { type: "object", properties: {} },
 };
 

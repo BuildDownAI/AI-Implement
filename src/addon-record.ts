@@ -19,16 +19,6 @@ export interface AddonRecord {
   stateChangedBy: string | null;
 }
 
-interface AddonRow {
-  id: string;
-  name: string;
-  state: AddonState;
-  first_seen_at: number;
-  last_seen_at: number;
-  state_changed_at: number | null;
-  state_changed_by: string | null;
-}
-
 let loadResults: readonly AddonLoadResult[] = [];
 
 export function initAddonRecordTables(): void {
@@ -53,20 +43,18 @@ export function initAddonRecordTables(): void {
   `);
 }
 
+/** Every column, named as `AddonRecord`'s fields, for the reads that return whole records. */
+const SELECT_RECORDS = `SELECT id, name, state, first_seen_at AS firstSeenAt, last_seen_at AS lastSeenAt,
+  state_changed_at AS stateChangedAt, state_changed_by AS stateChangedBy FROM addons`;
+
 /** Every recorded add-on, uninstalled ones included. */
 export function listAddonRecords(): AddonRecord[] {
-  const rows = getDb()
-    .prepare("SELECT id, name, state, first_seen_at, last_seen_at, state_changed_at, state_changed_by FROM addons ORDER BY name, id")
-    .all() as AddonRow[];
-  return rows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    state: row.state,
-    firstSeenAt: row.first_seen_at,
-    lastSeenAt: row.last_seen_at,
-    stateChangedAt: row.state_changed_at,
-    stateChangedBy: row.state_changed_by,
-  }));
+  return getDb().prepare(`${SELECT_RECORDS} ORDER BY name, id`).all() as AddonRecord[];
+}
+
+/** The recorded add-on with this id, an uninstalled one included, or `undefined` when none with it has loaded. */
+export function getAddonRecord(id: string): AddonRecord | undefined {
+  return getDb().prepare(`${SELECT_RECORDS} WHERE id = ?`).get(id) as AddonRecord | undefined;
 }
 
 /**
@@ -78,7 +66,7 @@ export function listAddonRecords(): AddonRecord[] {
 export function recordFoundAddons(results: readonly AddonLoadResult[], now: number): AddonLoadResult[] {
   const db = getDb();
   return db.transaction(() => {
-    const before = db.prepare("SELECT id, name, state FROM addons").all() as Pick<AddonRow, "id" | "name" | "state">[];
+    const before = db.prepare("SELECT id, name, state FROM addons").all() as Pick<AddonRecord, "id" | "name" | "state">[];
     const insert = db.prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)");
     const seen = db.prepare("UPDATE addons SET name = ?, last_seen_at = ? WHERE id = ?");
     return results.map((result): AddonLoadResult => {
@@ -109,7 +97,9 @@ export function getAddonLoadResults(): readonly AddonLoadResult[] {
 export async function loadAndRecordAddons(deps: { load?: () => Promise<AddonLoadResult[]>; now?: () => number } = {}): Promise<void> {
   const found = await (deps.load ?? loadAddons)();
   loadResults = recordFoundAddons(found, (deps.now ?? Date.now)());
+  // Every line break is written as `\n`, so a warning stays one line, tied to its add-on by the prefix. The result keeps the error as it was.
+  const oneLine = (text: string): string => text.replace(/\r\n|\r|\n/g, "\\n");
   for (const result of loadResults) {
-    if (result.state === "failed") console.warn(`[addons] ${result.name} failed to load (${result.code}): ${result.error}`);
+    if (result.state === "failed") console.warn(`[addons] ${result.name} failed to load (${result.code}): ${oneLine(result.error)}`);
   }
 }

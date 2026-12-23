@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult, type AddonManifest } from "../addon-loader.js";
+import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult } from "../addon-loader.js";
+import { TOOL_NAME_SHAPE } from "../mcp.js";
+import { makeAddonManifest } from "./helpers/builders.js";
 import { testDir } from "./helpers/test-dir.js";
 
 const VERSION = "2.0.1";
@@ -13,8 +15,7 @@ afterEach(() => {
 
 /** A manifest as an add-on's author writes it, with a fresh id unless the test gives one. Overrides may make it invalid, so they are not typed. */
 function manifest(name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  const valid: AddonManifest = { id: randomUUID(), name, title: `The ${name} add-on`, description: "Does one thing.", orchestratorMajor: 2 };
-  return { ...valid, ...overrides };
+  return { ...makeAddonManifest({ name }), ...overrides };
 }
 
 function addAddon(root: string, folder: string, source: string, file = "addon.ts"): void {
@@ -24,6 +25,17 @@ function addAddon(root: string, folder: string, source: string, file = "addon.ts
 
 function exportManifest(value: Record<string, unknown>): string {
   return `export default ${JSON.stringify(value)};\n`;
+}
+
+/** An entry whose manifest carries tools, each given as its source, since a tool's handler is a function JSON cannot hold. */
+function exportManifestWithTools(value: Record<string, unknown>, tools: Record<string, string>): string {
+  const entries = Object.entries(tools).map(([toolName, source]) => `${JSON.stringify(toolName)}: ${source}`).join(", ");
+  return `export default { ...${JSON.stringify(value)}, tools: { ${entries} } };\n`;
+}
+
+/** A tool's source in the shape `addonTool()` returns, without the Restate handler the loader never inspects. */
+function toolSource(addonId: unknown): string {
+  return `{ addonId: ${JSON.stringify(addonId)}, handler: async () => ({ content: [] }) }`;
 }
 
 /** The add-on's folder name, from the `addon.js` URL the loader imports. */
@@ -334,5 +346,155 @@ describe("loadAddons", () => {
     const failed = (await loadAddons()).filter((result) => result.state === "failed");
 
     expect(failed).toEqual([]);
+  });
+});
+
+// AII-2376: each row of the body's state table for a manifest's tools, one case per row.
+describe("an add-on's tools", () => {
+  it("loads a manifest with no tools field as before", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifest(demo));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: () => true })).toEqual([{ name: "demo", state: "loaded", manifest: demo }]);
+  });
+
+  it("fails each misnamed tool as invalid-manifest, naming every one, with the add-on's id", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    const sixtyFive = `demo_${"a".repeat(60)}`;
+    addAddon(root, "demo", exportManifestWithTools(demo, {
+      other_status: toolSource(demo.id),
+      demo_: toolSource(demo.id),
+      demo_Status: toolSource(demo.id),
+      demostatus: toolSource(demo.id),
+      [sixtyFive]: toolSource(demo.id),
+    }));
+    const misnamed = "is not named demo_ followed by lowercase letters, digits and underscores";
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{
+      name: "demo",
+      state: "failed",
+      code: "invalid-manifest",
+      error: [
+        ...["other_status", "demo_", "demo_Status", "demostatus"].map((toolName) => `tools.${toolName}: ${misnamed}`),
+        `tools.${sixtyFive}: is longer than 64 characters`,
+      ].join("; "),
+      id: demo.id,
+    }]);
+  });
+
+  it("loads names the tool doors accept: up to 64 characters, of lowercase letters, digits and underscores", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    const sixtyFour = `demo_${"a".repeat(59)}`;
+    addAddon(root, "demo", exportManifestWithTools(demo, { [sixtyFour]: toolSource(demo.id), demo_az_09: toolSource(demo.id) }));
+
+    const [result] = await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: () => false });
+
+    expect(result.state === "loaded" && Object.keys(result.manifest.tools ?? {})).toEqual([sixtyFour, "demo_az_09"]);
+    expect(TOOL_NAME_SHAPE.test(sixtyFour)).toBe(true);
+    expect(TOOL_NAME_SHAPE.test("demo_az_09")).toBe(true);
+    expect(TOOL_NAME_SHAPE.test(`${sixtyFour}a`)).toBe(false);
+  });
+
+  it("fails a tool that throws while it is checked as import-failed, with the add-on's id", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifestWithTools(demo, { demo_status: `{ addonId: ${JSON.stringify(demo.id)}, get handler() { throw new Error("getter boom"); } }` }));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: () => false })).toEqual([
+      { name: "demo", state: "failed", code: "import-failed", error: "getter boom", id: demo.id },
+    ]);
+  });
+
+  it("fails an add-on with tools as tool-conflict when the loader is not told which names the tool doors answer", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifestWithTools(demo, { demo_status: toolSource(demo.id) }));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{
+      name: "demo",
+      state: "failed",
+      code: "tool-conflict",
+      error: "tools: cannot be checked against the names the tool doors answer, since the loader was not given them",
+      id: demo.id,
+    }]);
+  });
+
+  it("fails a tool not built by addonTool(), or built for another add-on, as invalid-manifest naming it", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    const otherId = randomUUID();
+    addAddon(root, "demo", exportManifestWithTools(demo, {
+      demo_plain: '"a string"',
+      demo_noid: "{ handler: async () => ({ content: [] }) }",
+      demo_nohandler: `{ addonId: ${JSON.stringify(demo.id)} }`,
+      demo_other: toolSource(otherId),
+    }));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([{
+      name: "demo",
+      state: "failed",
+      code: "invalid-manifest",
+      error: [
+        "tools.demo_plain: must be built by addonTool()",
+        `tools.demo_noid.addonId: must be this add-on's id, ${demo.id}`,
+        "tools.demo_nohandler.handler: must be the handler addonTool() builds",
+        `tools.demo_other.addonId: must be this add-on's id, ${demo.id}`,
+      ].join("; "),
+      id: demo.id,
+    }]);
+  });
+
+  it("fails a tool whose name the tool doors already answer as tool-conflict, naming every one, with the add-on's id", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifestWithTools(demo, {
+      demo_status: toolSource(demo.id),
+      demo_taken: toolSource(demo.id),
+      demo_also_taken: toolSource(demo.id),
+    }));
+    const asked: string[] = [];
+    const isReservedToolName = (toolName: string): boolean => {
+      asked.push(toolName);
+      return toolName.endsWith("taken");
+    };
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName })).toEqual([{
+      name: "demo",
+      state: "failed",
+      code: "tool-conflict",
+      error: "tools.demo_taken: is a name the tool doors already answer; tools.demo_also_taken: is a name the tool doors already answer",
+      id: demo.id,
+    }]);
+    expect(asked).toEqual(["demo_status", "demo_taken", "demo_also_taken"]);
+  });
+
+  it("reports a misbuilt tool before a conflict, as invalid-manifest", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifestWithTools(demo, { demo_taken: toolSource(demo.id), demo_plain: '"a string"' }));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: (toolName) => toolName === "demo_taken" })).toEqual([{
+      name: "demo",
+      state: "failed",
+      code: "invalid-manifest",
+      error: "tools.demo_plain: must be built by addonTool()",
+      id: demo.id,
+    }]);
+  });
+
+  it("loads valid tools, keeping each one as the manifest gave it", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifestWithTools(demo, { demo_status: toolSource(demo.id), demo_start_release: toolSource(demo.id) }));
+
+    const [result] = await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: () => false });
+
+    expect(result).toEqual({ name: "demo", state: "loaded", manifest: { ...demo, tools: {
+      demo_status: { addonId: demo.id, handler: expect.any(Function) },
+      demo_start_release: { addonId: demo.id, handler: expect.any(Function) },
+    } } });
   });
 });
