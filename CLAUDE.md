@@ -96,7 +96,7 @@ Entry points for areas that are easy to miss. Each names the module to start fro
 | Subsystem | Start at | Reference |
 |---|---|---|
 | Pipeline, steps, custom overrides | `src/pipeline/` | [docs/pipeline-architecture.md](docs/pipeline-architecture.md) |
-| Add-ons: the loader, the manifest, and the import rule that keeps an add-on removable | `src/addon-loader.ts`, `src/addons/` | [docs/addons.md](docs/addons.md) |
+| Add-ons: the loader, the manifest, the add-on record, and the import rule that keeps an add-on removable | `src/addon-loader.ts`, `src/addon-record.ts`, `src/addons/` | [docs/addons.md](docs/addons.md) |
 | Stored issue and pull request links | `src/pr-links.ts` | [docs/pull-request-links.md](docs/pull-request-links.md) |
 | GitHub reads for a project's unreleased changes (request budget, paged stops, conditional ETags) | `src/github.ts` | [docs/github-reads.md](docs/github-reads.md) |
 | Spotter PR and issue status read tools | `src/open-pulls.ts`, `src/issue-statuses.ts` | [docs/spotter-status-tools.md](docs/spotter-status-tools.md) |
@@ -219,7 +219,7 @@ Fixing a bug: write the failing test first, then the fix, in one pull request �
 
 ## Data layer
 
-One SQLite file at `DEDUP_DB_PATH` (default `/data/dedup.sqlite`; `./dedup.sqlite` locally) holding 61 tables (including tables initialized on first use). `dedup.ts` owns the singleton — every other module imports `getDb` from it rather than opening its own handle.
+One SQLite file at `DEDUP_DB_PATH` (default `/data/dedup.sqlite`; `./dedup.sqlite` locally) holding 65 tables (including tables initialized on first use). `dedup.ts` owns the singleton — every other module imports `getDb` from it rather than opening its own handle.
 
 Schema changes run at boot and a trigger can block a column change — read [docs/sqlite-schema.md](docs/sqlite-schema.md) before changing a table or column.
 

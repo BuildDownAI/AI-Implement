@@ -10,7 +10,7 @@ The group's checks are listed in [setup-checks.md § orchestrator](setup-checks.
 
 ## Boot
 
-`main()` (`src/index.ts`) runs in this order: create the database tables, seeding the seed-once settings (below) right after the `settings` table, start the knowledge-graph sidecar and the Restate sidecar, then call `loadConfig()`. Both sidecars start before `loadConfig()` and only KG failure is non-fatal (see [restate.md](restate.md) and [kg-sidecar.md](kg-sidecar.md)). After `loadConfig()`, `main()` logs a summary, starts the HTTP server, waits for Restate readiness, registration and its completed hook, refreshes the runner-backend cache, runs startup reconciliation, posts the boot notice, runs the first poll cycle immediately, and only then schedules the poll interval.
+`main()` (`src/index.ts`) runs in this order: create the database tables, seeding the seed-once settings (below) right after the `settings` table, start the knowledge-graph sidecar and the Restate sidecar, load and record the add-ons (`loadAndRecordAddons()`, [addons.md](addons.md#the-add-on-record)), then call `loadConfig()`. Both sidecars start before `loadConfig()` and only KG failure is non-fatal (see [restate.md](restate.md) and [kg-sidecar.md](kg-sidecar.md)). After `loadConfig()`, `main()` logs a summary, starts the HTTP server, waits for Restate readiness, registration and its completed hook, refreshes the runner-backend cache, runs startup reconciliation, posts the boot notice, runs the first poll cycle immediately, and only then schedules the poll interval.
 
 ### Boot-only switches
 
@@ -20,7 +20,7 @@ The group's checks are listed in [setup-checks.md § orchestrator](setup-checks.
 
 In own-App mode (`GITHUB_TOKEN_SOURCE` unset or any value other than `builddown`), `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are the only values `loadConfig()` requires. In builddown mode the orchestrator holds no App of its own, so it requires `BUILDDOWN_OIDC_ISSUER`, `BUILDDOWN_OIDC_CLIENT_ID` and `BUILDDOWN_OIDC_CLIENT_SECRET` instead, and does not require the App pair. Either mode also requires an operator refresh-token key: `OPERATOR_REFRESH_TOKEN_KEY`, falling back to `GITHUB_APP_PRIVATE_KEY`, so builddown mode requires one of the two (see [GitHub installation token source](#github-installation-token-source)).
 
-Its `required` helper throws `Missing required env var: <name>` when the variable is unset or empty; the message names the variable and never its value. The requirement checks sit in the returned object, after every `[main]` warning below, so a boot missing a required value prints those first. The two `[deploy]` warnings are evaluated later in the same object, so they do not print. `main()` is called with a `catch` that logs `[main] Fatal startup error:` and exits with code 1. By then the tables, seeds and both sidecars have already run.
+Its `required` helper throws `Missing required env var: <name>` when the variable is unset or empty; the message names the variable and never its value. The requirement checks sit in the returned object, after every `[main]` warning below, so a boot missing a required value prints those first. The two `[deploy]` warnings are evaluated later in the same object, so they do not print. `main()` is called with a `catch` that logs `[main] Fatal startup error:` and exits with code 1. By then the tables, seeds and both sidecars have already run, and the add-ons have been loaded and recorded.
 
 ### What boot warns about
 

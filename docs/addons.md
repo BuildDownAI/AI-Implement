@@ -1,6 +1,6 @@
 # Add-ons
 
-An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on and leaves the orchestrator building, starting and passing its tests. The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. Nothing calls the loader yet. Later changes call it at startup, record each add-on, and let an add-on contribute tools, Restate services, tables and admin pages, each with a section here.
+An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled. The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons and records each one that loads, in the add-on record (`src/addon-record.ts`). Later changes let an add-on contribute tools, Restate services, tables and admin pages, each with a section here.
 
 ## Where an add-on lives
 
@@ -30,7 +30,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | `description` | What enabling the add-on does, in one or two sentences for an operator | Not empty |
 | `orchestratorMajor` | The orchestrator major version the add-on was built for | A whole number, equal to the running orchestrator's major |
 
-**The id.** The author writes it when the add-on is created, with `node -e "console.log(crypto.randomUUID())"`, which prints a lowercase UUID, so two ids compare as plain strings. It never changes, even when the add-on's name or title does. A name can be used again once an add-on is gone, and the id keeps the two add-ons apart.
+**The id.** The author writes it when the add-on is created, with `node -e "console.log(crypto.randomUUID())"`, which prints a lowercase UUID, so two ids compare as plain strings. It never changes, even when the add-on's name or title does. A name can be used again once an add-on is uninstalled, and the id keeps the two add-ons apart.
 
 **The name.** It has no hyphen, because a tool name allows only lowercase letters, digits and underscores (`TOOL_NAME_SHAPE`, `src/mcp.ts`). It has no underscore either, so the part of a tool's name before its first underscore always names its add-on, and two add-ons' tools can never share a name.
 
@@ -38,7 +38,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 
 ## What the loader gives
 
-`loadAddons(options?)` returns one result per folder under its root, sorted by folder name. A result is `loaded`, with the manifest, or `failed`, with a failure code and its error text. The loader never throws because of an add-on's own fault.
+`loadAddons(options?)` returns one result per folder under its root, sorted by folder name. A result is `loaded`, with the manifest, or `failed`, with a failure code, its error text and, once the manifest was read, the add-on's `id`, so the add-on record can be matched to a folder that failed. The loader never throws because of an add-on's own fault.
 
 | What the loader finds | Result |
 | -- | -- |
@@ -58,7 +58,7 @@ The loader checks that the entry exists before it imports it, because a missing 
 
 Two folders with one id are almost always a folder copied to start a new add-on, with its id left unchanged. The loader cannot tell which of the two the id belongs to, so neither loads until one of them has an id of its own.
 
-`AddonLoadFailure` also holds `name-in-use`, which the loader never gives. It is the add-on record's, for an add-on whose name another add-on still holds.
+`AddonLoadFailure` also holds `name-in-use` and `renamed`, which the loader never gives. The add-on record sets them at startup ([The add-on record](#the-add-on-record)).
 
 Each option of `loadAddons` defaults to the real value, and a test passes its own:
 
@@ -78,6 +78,40 @@ The limit counts free time because every module evaluates on one thread. While o
 An add-on that hangs waiting, such as one whose top-level `await` never resolves, fails as `import-failed` once the limit passes. Node cannot stop a module's evaluation, so its import keeps running unseen, and nothing reads its result. The loader keeps nothing about a failure, so the next start loads every add-on again. Acting on a broken add-on is the operator's, never automatic.
 
 An add-on whose top-level code never gives the thread back is bounded by nothing in the process: it holds up the start, as the orchestrator's own code would. Add-ons run in the orchestrator's process, as its own modules and `custom/` overrides do, so what bounds them is what bounds that code: review, and the image check that pull requests into `testing` and `main` run (`.github/workflows/orchestrator-image.yml`), which fails when the orchestrator does not report itself healthy within 120 seconds of starting.
+
+## The add-on record
+
+The orchestrator keeps a record of each add-on that has loaded, by its `id`, and of what each add-on owns (`src/addon-record.ts`). At startup, `main()` creates the record's tables with `initAddonRecordTables()` beside its other tables. Then, before it reads its configuration, `loadAndRecordAddons()` loads the add-ons and records them. Startup goes on whatever the add-ons do, since the loader never throws for an add-on's own fault. Each add-on that fails, a refusal by the record included, logs one line, `[addons] <name> failed to load (<code>): <error>`, and `getAddonLoadResults()` gives this process's results.
+
+Two tables hold the record:
+
+| Table | One row per | Holds |
+| -- | -- | -- |
+| `addons` | Add-on that has loaded, by its `id` | The name it last loaded with, its state (`disabled`, `enabled` or `uninstalled`), when it was first and last seen, and when and by whom its state last changed |
+| `addons_owned` | Thing an add-on owns | The owner's `id`, the kind (`table` or `restate-service`) and the name. It stays empty until add-ons declare tables and Restate services |
+
+Neither table has a CHECK constraint on its values, since widening a CHECK list later rebuilds the table ([sqlite-schema.md](sqlite-schema.md#openrouter-check-constraint-rebuilds-aii-1883)). The module writes only the values its types allow.
+
+**Why the record lives in the database.** A deleted folder takes its manifest with it, while the add-on's tables and Restate state stay. The record outlives the folder, so an uninstall, which a later change adds, can still drop what the add-on owned after its code is gone. Odoo works the same way: it records the module that owns each table.
+
+**Why it is keyed by the id.** A name can be used again. Keyed by the name, a later add-on given the name of one that was removed but never uninstalled would take over its row with no error: its state, so it could start enabled, and the tables and Restate state the row points at.
+
+**Why a new add-on starts disabled.** An operator learns what an action changes before it changes it, so an add-on that arrives with a deploy changes nothing until an admin enables it. Startup never changes a recorded state. Only an admin's action does, through tools a later change adds.
+
+What startup does with each add-on, by the first row that matches:
+
+| At startup | Result |
+| -- | -- |
+| An add-on loads under a new name, and its row is not `uninstalled` | `failed`, `renamed`, naming its id and the name it was recorded under. Its row stays as it was |
+| An add-on loads, and another add-on's row that is not `uninstalled` holds its name | `failed`, `name-in-use`, naming that add-on's id and state. Nothing is written |
+| An add-on loads, and has no row | Recorded as `disabled`, first and last seen now |
+| An add-on loads, and has a row | Its state kept, and its name and the time it was last seen updated |
+| An add-on fails to load | Nothing is written. An add-on is recorded only once it loads, and a manifest that cannot be read gives no id to record it by. The load results and the log carry its failure |
+| A recorded add-on's folder is gone | Its row stays as it was, and so does what it owns, until an uninstall |
+
+**A rename waits for an admin.** An add-on's name is the prefix of everything it adds, so a rename recorded silently would leave its tables and Restate services under the old name, and free that name for another add-on to take them over. A recorded add-on that loads under a new name does not load until its rename is confirmed, an admin action a later change adds. An uninstalled add-on owns nothing, so it may come back under any name.
+
+**A name in use.** An add-on whose name another add-on still holds would add tools, Restate services and tables under the other add-on's names, so it loads only once the other is uninstalled.
 
 ## The import rule
 

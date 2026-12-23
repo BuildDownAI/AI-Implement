@@ -79,6 +79,7 @@ import { allowlistHasNoAdmin, initAccessEntriesTable } from "./access-entries.js
 import { initAccessAuditTable } from "./access-audit.js";
 import { initAuthEventsTable } from "./mcp-auth-events.js";
 import { initAccessPageGrantsTable } from "./access-page-grants.js";
+import { initAddonRecordTables, loadAndRecordAddons } from "./addon-record.js";
 import { createModelAuthRoutes } from "./model-auth-routes.js";
 import { createAgentConfigAdminDeps, getModelAuthRuntime, type ModelAuthRuntime } from "./model-auth-runtime.js";
 import {
@@ -4752,6 +4753,7 @@ async function main(): Promise<void> {
   initAccessPageGrantsTable();
   initAuthEventsTable();
   initReviewFixEvidenceTable();
+  initAddonRecordTables();
   try {
     sweepLegacyKgRefreshRows();
   } catch (err) {
@@ -4769,6 +4771,9 @@ async function main(): Promise<void> {
   // Restate is required: HTTP routes open below, but dispatch waits for registration and its hook.
   const restateSidecar = new RestateSidecar({ onUnexpectedExit: restateExit.onUnexpectedExit });
   await restateSidecar.start();
+
+  // The loader never throws for an add-on's own fault, so startup goes on whatever the add-ons do.
+  await loadAndRecordAddons();
 
   const config = loadConfig();
   const graph = getStardogValues();

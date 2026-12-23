@@ -1,0 +1,216 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadAddons, type AddonLoadResult, type AddonManifest } from "../addon-loader.js";
+import type { AddonRecord, AddonState } from "../addon-record.js";
+import { testDb } from "./helpers/test-db.js";
+import { testDir } from "./helpers/test-dir.js";
+
+let record: typeof import("../addon-record.js");
+let dedup: typeof import("../dedup.js");
+
+beforeEach(async () => {
+  ({ record, dedup } = (
+    await testDb({
+      modules: {
+        record: () => import("../addon-record.js"),
+        dedup: () => import("../dedup.js"),
+      },
+    })
+  ).modules);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const EARLIER = 1_000;
+const NOW = 2_000;
+const ADMIN = "admin@example.com";
+
+/** A loaded result as the loader returns it: the manifest's name is its folder's. */
+function loaded(name: string, id: string = randomUUID()): Extract<AddonLoadResult, { state: "loaded" }> {
+  const manifest: AddonManifest = { id, name, title: `The ${name} add-on`, description: "Does one thing.", orchestratorMajor: 2 };
+  return { name, state: "loaded", manifest };
+}
+
+/** A row as an earlier startup left it, or, when its state is not `disabled`, as an admin's action left it after that. */
+function seedRow(id: string, name: string, state: AddonState): AddonRecord {
+  const changed = state === "disabled" ? { at: null, by: null } : { at: EARLIER, by: ADMIN };
+  dedup.getDb()
+    .prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at, state_changed_at, state_changed_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(id, name, state, EARLIER, EARLIER, changed.at, changed.by);
+  return { id, name, state, firstSeenAt: EARLIER, lastSeenAt: EARLIER, stateChangedAt: changed.at, stateChangedBy: changed.by };
+}
+
+function columns(table: string): { name: string; pk: number }[] {
+  return (dedup.getDb().prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[]).map(({ name, pk }) => ({ name, pk }));
+}
+
+describe("initAddonRecordTables", () => {
+  it("creates both tables with their columns, and running it again changes nothing", () => {
+    record.initAddonRecordTables();
+    record.initAddonRecordTables();
+
+    expect(columns("addons")).toEqual([
+      { name: "id", pk: 1 },
+      { name: "name", pk: 0 },
+      { name: "state", pk: 0 },
+      { name: "first_seen_at", pk: 0 },
+      { name: "last_seen_at", pk: 0 },
+      { name: "state_changed_at", pk: 0 },
+      { name: "state_changed_by", pk: 0 },
+    ]);
+    expect(columns("addons_owned")).toEqual([
+      { name: "addon_id", pk: 1 },
+      { name: "kind", pk: 2 },
+      { name: "name", pk: 3 },
+      { name: "created_at", pk: 0 },
+    ]);
+  });
+});
+
+describe("recordFoundAddons", () => {
+  it("records a new add-on as disabled, first and last seen now", () => {
+    const demo = loaded("demo");
+
+    expect(record.recordFoundAddons([demo], NOW)).toEqual([demo]);
+    expect(record.listAddonRecords()).toEqual([
+      { id: demo.manifest.id, name: "demo", state: "disabled", firstSeenAt: NOW, lastSeenAt: NOW, stateChangedAt: null, stateChangedBy: null },
+    ]);
+  });
+
+  it.each<AddonState>(["enabled", "uninstalled"])("keeps a known add-on's %s state and marks it seen now", (state) => {
+    const id = randomUUID();
+    const row = seedRow(id, "demo", state);
+    const demo = loaded("demo", id);
+
+    expect(record.recordFoundAddons([demo], NOW)).toEqual([demo]);
+    expect(record.listAddonRecords()).toEqual([{ ...row, lastSeenAt: NOW }]);
+  });
+
+  it.each<AddonState>(["enabled", "disabled"])("refuses a recorded %s add-on that loads under a new name as renamed, and leaves its row", (state) => {
+    const id = randomUUID();
+    const row = seedRow(id, "release", state);
+
+    expect(record.recordFoundAddons([loaded("releases", id)], NOW)).toEqual([
+      { name: "releases", state: "failed", code: "renamed", error: `it is add-on ${id}, recorded under the name "release", and it loads under its new name once its rename is confirmed`, id },
+    ]);
+    expect(record.listAddonRecords()).toEqual([row]);
+  });
+
+  it("lets an uninstalled add-on come back under a new name, since it owns nothing", () => {
+    const id = randomUUID();
+    const row = seedRow(id, "release", "uninstalled");
+    const releases = loaded("releases", id);
+
+    expect(record.recordFoundAddons([releases], NOW)).toEqual([releases]);
+    expect(record.listAddonRecords()).toEqual([{ ...row, name: "releases", lastSeenAt: NOW }]);
+  });
+
+  it("refuses a new add-on whose name another add-on holds as name-in-use, and writes nothing", () => {
+    const holder = seedRow(randomUUID(), "demo", "disabled");
+    const demo = loaded("demo");
+
+    expect(record.recordFoundAddons([demo], NOW)).toEqual([
+      { name: "demo", state: "failed", code: "name-in-use", error: `its name is in use by add-on ${holder.id}, which is disabled`, id: demo.manifest.id },
+    ]);
+    expect(record.listAddonRecords()).toEqual([holder]);
+  });
+
+  it("refuses a known add-on whose new name another add-on holds as name-in-use, and leaves both rows", () => {
+    const id = randomUUID();
+    const own = seedRow(id, "release", "uninstalled");
+    const holder = seedRow(randomUUID(), "demo", "enabled");
+
+    expect(record.recordFoundAddons([loaded("demo", id)], NOW)).toEqual([
+      { name: "demo", state: "failed", code: "name-in-use", error: `its name is in use by add-on ${holder.id}, which is enabled`, id },
+    ]);
+    const records = record.listAddonRecords();
+    expect(records).toHaveLength(2);
+    expect(records).toEqual(expect.arrayContaining([own, holder]));
+  });
+
+  it("records an add-on whose name only an uninstalled add-on held", () => {
+    const previous = seedRow(randomUUID(), "demo", "uninstalled");
+    const demo = loaded("demo");
+
+    expect(record.recordFoundAddons([demo], NOW)).toEqual([demo]);
+    const records = record.listAddonRecords();
+    expect(records).toHaveLength(2);
+    expect(records).toEqual(expect.arrayContaining([
+      previous,
+      { id: demo.manifest.id, name: "demo", state: "disabled", firstSeenAt: NOW, lastSeenAt: NOW, stateChangedAt: null, stateChangedBy: null },
+    ]));
+  });
+
+  it("writes nothing for an add-on that failed to load, recorded or not", () => {
+    const row = seedRow(randomUUID(), "demo", "enabled");
+    const failures: AddonLoadResult[] = [
+      { name: "demo", state: "failed", code: "invalid-manifest", error: "title: Required" },
+      { name: "other", state: "failed", code: "no-entry", error: "/app/dist/addons/other has no addon.ts or addon.js" },
+    ];
+
+    expect(record.recordFoundAddons(failures, NOW)).toEqual(failures);
+    expect(record.listAddonRecords()).toEqual([row]);
+  });
+
+  it("leaves the row of a recorded add-on whose folder is gone", () => {
+    const row = seedRow(randomUUID(), "gone", "enabled");
+
+    expect(record.recordFoundAddons([], NOW)).toEqual([]);
+    expect(record.listAddonRecords()).toEqual([row]);
+  });
+});
+
+describe("loadAndRecordAddons", () => {
+  it("leaves the load results empty before startup has loaded them", () => {
+    expect(record.getAddonLoadResults()).toEqual([]);
+  });
+
+  it("records an add-on that loads, warns once for one that fails, and keeps both results", async () => {
+    const root = testDir("addons");
+    const valid = loaded("valid");
+    mkdirSync(join(root, "valid"));
+    writeFileSync(join(root, "valid", "addon.ts"), `export default ${JSON.stringify(valid.manifest)};\n`);
+    mkdirSync(join(root, "broken"));
+    writeFileSync(join(root, "broken", "addon.ts"), 'throw new Error("the add-on could not start");\n');
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await record.loadAndRecordAddons({ load: () => loadAddons({ root, orchestratorVersion: "2.0.1" }), now: () => NOW });
+
+    expect(warn.mock.calls).toEqual([["[addons] broken failed to load (import-failed): the add-on could not start"]]);
+    expect(record.getAddonLoadResults()).toEqual([
+      { name: "broken", state: "failed", code: "import-failed", error: "the add-on could not start" },
+      valid,
+    ]);
+    expect(record.listAddonRecords()).toMatchObject([{ name: "valid", state: "disabled", firstSeenAt: NOW }]);
+  });
+
+  it("warns that a recorded add-on was renamed, and keeps its refusal in the results", async () => {
+    const id = randomUUID();
+    seedRow(id, "release", "enabled");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await record.loadAndRecordAddons({ load: async () => [loaded("releases", id)], now: () => NOW });
+
+    const error = `it is add-on ${id}, recorded under the name "release", and it loads under its new name once its rename is confirmed`;
+    expect(warn.mock.calls).toEqual([[`[addons] releases failed to load (renamed): ${error}`]]);
+    expect(record.getAddonLoadResults()).toEqual([{ name: "releases", state: "failed", code: "renamed", error, id }]);
+  });
+});
+
+describe("startup", () => {
+  // That main() calls initAddonRecordTables() at all is harnesses.test.ts' check; this one pins the order.
+  it("loads and records the add-ons after creating the record's tables and before main() reads its configuration", () => {
+    const main = readFileSync(join(import.meta.dirname, "../index.ts"), "utf8").split("async function main(")[1] ?? "";
+    const init = main.search(/^\s*initAddonRecordTables\(\);$/m);
+    const load = main.search(/^\s*await loadAndRecordAddons\(\);$/m);
+    const config = main.search(/^\s*const config = loadConfig\(\);$/m);
+
+    expect(init, "the pattern found initAddonRecordTables() in main()").toBeGreaterThan(-1);
+    expect(load, "main() awaits loadAndRecordAddons() after creating the record's tables").toBeGreaterThan(init);
+    expect(config, "main() reads its configuration after the add-ons are recorded").toBeGreaterThan(load);
+  });
+});

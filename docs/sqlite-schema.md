@@ -24,7 +24,8 @@ Other modules own their tables and run their own `CREATE TABLE IF NOT EXISTS` an
 `key_binding_operations`), `initReconciliationTable()`,
 `initStepLogTable()` (`src/step-log.ts`), `initMcpOAuthTables()` (`src/mcp-oauth.ts`),
 `initAccessAuditTable()`, `initAccessPageGrantsTable()`, `initAuthEventsTable()`
-(`src/mcp-auth-events.ts`) and `initReviewFixEvidenceTable()` (`src/review-fix-evidence.ts`).
+(`src/mcp-auth-events.ts`), `initReviewFixEvidenceTable()` (`src/review-fix-evidence.ts`) and
+`initAddonRecordTables()` (`src/addon-record.ts`).
 To change a table, find the module that creates it: search for `CREATE TABLE IF NOT EXISTS <name>`.
 The rest of this page describes `dispatch_log` and `review_fix_attempts`.
 
