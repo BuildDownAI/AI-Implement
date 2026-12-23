@@ -69,6 +69,18 @@ describe("initAddonRecordTables", () => {
       { name: "created_at", pk: 0 },
     ]);
   });
+
+  it("keeps the rows of both tables when it runs again", () => {
+    const row = seedRow(randomUUID(), "demo", "enabled");
+    dedup.getDb().prepare("INSERT INTO addons_owned (addon_id, kind, name, created_at) VALUES (?, ?, ?, ?)").run(row.id, "table", "addon_demo_settings", EARLIER);
+
+    record.initAddonRecordTables();
+
+    expect(record.listAddonRecords()).toEqual([row]);
+    expect(dedup.getDb().prepare("SELECT addon_id, kind, name, created_at FROM addons_owned").all()).toEqual([
+      { addon_id: row.id, kind: "table", name: "addon_demo_settings", created_at: EARLIER },
+    ]);
+  });
 });
 
 describe("recordFoundAddons", () => {
@@ -81,7 +93,7 @@ describe("recordFoundAddons", () => {
     ]);
   });
 
-  it.each<AddonState>(["enabled", "uninstalled"])("keeps a known add-on's %s state and marks it seen now", (state) => {
+  it.each<AddonState>(["disabled", "enabled", "uninstalled"])("keeps a known add-on's %s state and marks it seen now", (state) => {
     const id = randomUUID();
     const row = seedRow(id, "demo", state);
     const demo = loaded("demo", id);
@@ -132,6 +144,19 @@ describe("recordFoundAddons", () => {
     expect(records).toEqual(expect.arrayContaining([own, holder]));
   });
 
+  it("refuses a third add-on whose name a current add-on holds after an uninstalled one held it, naming the current one", () => {
+    const former = seedRow(randomUUID(), "demo", "uninstalled");
+    const current = seedRow(randomUUID(), "demo", "enabled");
+    const demo = loaded("demo");
+
+    expect(record.recordFoundAddons([demo], NOW)).toEqual([
+      { name: "demo", state: "failed", code: "name-in-use", error: `its name is in use by add-on ${current.id}, which is enabled`, id: demo.manifest.id },
+    ]);
+    const records = record.listAddonRecords();
+    expect(records).toHaveLength(2);
+    expect(records).toEqual(expect.arrayContaining([former, current]));
+  });
+
   it("records an add-on whose name only an uninstalled add-on held", () => {
     const previous = seedRow(randomUUID(), "demo", "uninstalled");
     const demo = loaded("demo");
@@ -150,6 +175,16 @@ describe("recordFoundAddons", () => {
     const failures: AddonLoadResult[] = [
       { name: "demo", state: "failed", code: "invalid-manifest", error: "title: Required" },
       { name: "other", state: "failed", code: "no-entry", error: "/app/dist/addons/other has no addon.ts or addon.js" },
+    ];
+
+    expect(record.recordFoundAddons(failures, NOW)).toEqual(failures);
+    expect(record.listAddonRecords()).toEqual([row]);
+  });
+
+  it("writes nothing for a recorded add-on whose failure carries its id", () => {
+    const row = seedRow(randomUUID(), "demo", "enabled");
+    const failures: AddonLoadResult[] = [
+      { name: "demo", state: "failed", code: "wrong-major", error: "built for orchestrator major 1, and this orchestrator is major 2", id: row.id },
     ];
 
     expect(record.recordFoundAddons(failures, NOW)).toEqual(failures);
@@ -186,6 +221,16 @@ describe("loadAndRecordAddons", () => {
       valid,
     ]);
     expect(record.listAddonRecords()).toMatchObject([{ name: "valid", state: "disabled", firstSeenAt: NOW }]);
+  });
+
+  it("warns on one line for a failure whose error spans lines, and keeps the error whole in the results", async () => {
+    const broken: AddonLoadResult = { name: "broken", state: "failed", code: "import-failed", error: "missing dependency\nrequired by release\r\nat line 3\rcolumn 7" };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await record.loadAndRecordAddons({ load: async () => [broken], now: () => NOW });
+
+    expect(warn.mock.calls).toEqual([["[addons] broken failed to load (import-failed): missing dependency\\nrequired by release\\nat line 3\\ncolumn 7"]]);
+    expect(record.getAddonLoadResults()).toEqual([broken]);
   });
 
   it("warns that a recorded add-on was renamed, and keeps its refusal in the results", async () => {

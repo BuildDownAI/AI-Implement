@@ -109,7 +109,9 @@ export function getAddonLoadResults(): readonly AddonLoadResult[] {
 export async function loadAndRecordAddons(deps: { load?: () => Promise<AddonLoadResult[]>; now?: () => number } = {}): Promise<void> {
   const found = await (deps.load ?? loadAddons)();
   loadResults = recordFoundAddons(found, (deps.now ?? Date.now)());
+  // Every line break is written as `\n`, so a warning stays one line, tied to its add-on by the prefix. The result keeps the error as it was.
+  const oneLine = (text: string): string => text.replace(/\r\n|\r|\n/g, "\\n");
   for (const result of loadResults) {
-    if (result.state === "failed") console.warn(`[addons] ${result.name} failed to load (${result.code}): ${result.error}`);
+    if (result.state === "failed") console.warn(`[addons] ${result.name} failed to load (${result.code}): ${oneLine(result.error)}`);
   }
 }
