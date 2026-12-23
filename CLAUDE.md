@@ -96,7 +96,7 @@ Entry points for areas that are easy to miss. Each names the module to start fro
 | Subsystem | Start at | Reference |
 |---|---|---|
 | Pipeline, steps, custom overrides | `src/pipeline/` | [docs/pipeline-architecture.md](docs/pipeline-architecture.md) |
-| Add-ons: the loader, the manifest, the add-on record, and the import rule that keeps an add-on removable | `src/addon-loader.ts`, `src/addon-record.ts`, `src/addons/` | [docs/addons.md](docs/addons.md) |
+| Add-ons: the loader, the manifest, the add-on record, add-on tools, and the import rules that keep an add-on removable | `src/addon-loader.ts`, `src/addon-record.ts`, `addonTool` in `src/restate/tools.ts`, `src/addons/` | [docs/addons.md](docs/addons.md) |
 | Stored issue and pull request links | `src/pr-links.ts` | [docs/pull-request-links.md](docs/pull-request-links.md) |
 | GitHub reads for a project's unreleased changes (request budget, paged stops, conditional ETags) | `src/github.ts` | [docs/github-reads.md](docs/github-reads.md) |
 | Spotter PR and issue status read tools | `src/open-pulls.ts`, `src/issue-statuses.ts` | [docs/spotter-status-tools.md](docs/spotter-status-tools.md) |

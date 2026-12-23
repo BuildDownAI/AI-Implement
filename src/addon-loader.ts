@@ -18,13 +18,15 @@ export const AddonManifestSchema = z.object({
   description: z.string().min(1),
   /** The orchestrator major version the add-on was built for. */
   orchestratorMajor: z.number().int().nonnegative(),
+  /** The add-on's tools by their full names, each built by `addonTool()`, which the loader checks by shape since it cannot import Restate code. */
+  tools: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 /** The schema is the manifest's one definition, so a field added to it is added here too. */
 export type AddonManifest = z.infer<typeof AddonManifestSchema>;
 
 /** `name-in-use` and `renamed` are set by the add-on record at startup, never by the loader. */
-export type AddonLoadFailure = "no-entry" | "import-failed" | "invalid-manifest" | "name-mismatch" | "duplicate-id" | "wrong-major" | "name-in-use" | "renamed";
+export type AddonLoadFailure = "no-entry" | "import-failed" | "invalid-manifest" | "name-mismatch" | "duplicate-id" | "wrong-major" | "tool-conflict" | "name-in-use" | "renamed";
 
 /**
  * `name` is the name of the add-on's folder, known even when its manifest cannot be read.
@@ -43,6 +45,11 @@ export interface LoadAddonsOptions {
   importFn?: (url: string) => Promise<unknown>;
   /** How long one add-on's import may wait, counting only time the thread is free, before it fails. */
   importTimeLimitMs?: number;
+  /**
+   * Whether the tool doors already answer a tool name. The caller builds it from the doors' own rules, which the loader cannot import.
+   * Without it, an add-on that has tools fails, since its names cannot be checked.
+   */
+  isReservedToolName?: (name: string) => boolean;
 }
 
 /** Long enough for any real import, and short enough that a hung add-on fails instead of stalling startup. */
@@ -108,8 +115,45 @@ function withinTimeLimit<T>(work: Promise<T>, ms: number, message: string): Prom
   });
 }
 
-async function loadOne(root: string, name: string, major: number, importFn: (url: string) => Promise<unknown>, timeLimitMs: number): Promise<AddonLoadResult> {
-  const dir = join(root, name);
+/** A parse's faults as one message, each as `field: message`. Zod keeps a record key's own fault one level down in its issue, so it is read from there. */
+function faultText(issues: readonly z.core.$ZodIssue[], under: readonly PropertyKey[] = []): string {
+  return issues.map((issue) => {
+    const field = [...under, ...issue.path].map(String).join(".") || "manifest";
+    const message = issue.code === "invalid_key" ? issue.issues.map((inner) => inner.message).join(", ") : issue.message;
+    return `${field}: ${message}`;
+  }).join("; ");
+}
+
+/**
+ * A manifest's tools: each named after its add-on, at most 64 characters so it fits `TOOL_NAME_SHAPE` (`src/mcp.ts`), and built by `addonTool()` for this add-on.
+ * It needs the manifest's name and id, so it is built for each manifest after the base parse, which keeps the id on its faults.
+ * The name holds only lowercase letters and digits by then, so it is safe inside the pattern.
+ */
+function toolsSchema(manifest: AddonManifest) {
+  return z.record(
+    z.string()
+      .max(64, "is longer than 64 characters")
+      .regex(new RegExp(`^${manifest.name}_[a-z0-9_]+$`), `is not named ${manifest.name}_ followed by lowercase letters, digits and underscores`),
+    z.object({
+      addonId: z.literal(manifest.id, `must be this add-on's id, ${manifest.id}`),
+      handler: z.custom<object>((value) => typeof value === "function", "must be the handler addonTool() builds"),
+    }, { error: "must be built by addonTool()" }),
+  );
+}
+
+/** Why a manifest's tools conflict with the names the tool doors answer, or `null` when none does. Without the doors' rules, none can be checked, so every tool conflicts. */
+function toolConflict(toolNames: readonly string[], isReservedToolName: ((name: string) => boolean) | undefined): string | null {
+  if (toolNames.length === 0) return null;
+  if (isReservedToolName === undefined) return "tools: cannot be checked against the names the tool doors answer, since the loader was not given them";
+  const taken = toolNames.filter((toolName) => isReservedToolName(toolName));
+  return taken.length === 0 ? null : taken.map((toolName) => `tools.${toolName}: is a name the tool doors already answer`).join("; ");
+}
+
+/** `loadAddons`' options with each default applied, as every add-on's load reads them. */
+type LoadSettings = Required<Pick<LoadAddonsOptions, "root" | "importFn" | "importTimeLimitMs">> & Pick<LoadAddonsOptions, "isReservedToolName"> & { major: number };
+
+async function loadOne(name: string, settings: LoadSettings): Promise<AddonLoadResult> {
+  const dir = join(settings.root, name);
   // Checked before the import, since a missing module inside an existing entry throws the same ERR_MODULE_NOT_FOUND.
   if (!existsSync(join(dir, "addon.ts")) && !existsSync(join(dir, "addon.js"))) {
     return failed(name, "no-entry", `${dir} has no addon.ts or addon.js`);
@@ -117,23 +161,29 @@ async function loadOne(root: string, name: string, major: number, importFn: (url
   let mod: unknown;
   try {
     // Always the .js URL: tsx serves addon.ts for it, and the image holds the compiled addon.js.
-    mod = await withinTimeLimit(importFn(pathToFileURL(join(dir, "addon.js")).href), timeLimitMs, `did not finish importing within ${timeLimitMs} ms`);
+    mod = await withinTimeLimit(
+      settings.importFn(pathToFileURL(join(dir, "addon.js")).href),
+      settings.importTimeLimitMs,
+      `did not finish importing within ${settings.importTimeLimitMs} ms`,
+    );
   } catch (err) {
     return failed(name, "import-failed", errorText(err));
   }
   const exported = (mod as { default?: unknown } | null)?.default;
   if (exported === undefined) return failed(name, "invalid-manifest", "its entry, addon.ts (addon.js once built), has no default export");
   const parsed = AddonManifestSchema.safeParse(exported);
-  if (!parsed.success) {
-    return failed(name, "invalid-manifest", parsed.error.issues.map((issue) => `${issue.path.join(".") || "manifest"}: ${issue.message}`).join("; "));
-  }
+  if (!parsed.success) return failed(name, "invalid-manifest", faultText(parsed.error.issues));
   const manifest = parsed.data;
   if (manifest.name !== name) {
     return failed(name, "name-mismatch", `the manifest's name is "${manifest.name}" and its folder is "${name}"`, manifest.id);
   }
-  if (manifest.orchestratorMajor !== major) {
-    return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${major}`, manifest.id);
+  if (manifest.orchestratorMajor !== settings.major) {
+    return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${settings.major}`, manifest.id);
   }
+  const tools = toolsSchema(manifest).safeParse(manifest.tools ?? {});
+  if (!tools.success) return failed(name, "invalid-manifest", faultText(tools.error.issues, ["tools"]), manifest.id);
+  const conflict = toolConflict(Object.keys(manifest.tools ?? {}), settings.isReservedToolName);
+  if (conflict !== null) return failed(name, "tool-conflict", conflict, manifest.id);
   return { name, state: "loaded", manifest };
 }
 
@@ -146,14 +196,18 @@ async function loadOne(root: string, name: string, major: number, importFn: (url
 export async function loadAddons(options: LoadAddonsOptions = {}): Promise<AddonLoadResult[]> {
   const root = options.root ?? DEFAULT_ROOT;
   if (!existsSync(root)) return [];
-  const major = majorOf(options.orchestratorVersion ?? packageVersion());
-  const importFn = options.importFn ?? ((url: string) => import(url));
-  const timeLimitMs = options.importTimeLimitMs ?? ADDON_IMPORT_TIME_LIMIT_MS;
+  const settings: LoadSettings = {
+    root,
+    major: majorOf(options.orchestratorVersion ?? packageVersion()),
+    importFn: options.importFn ?? ((url: string) => import(url)),
+    importTimeLimitMs: options.importTimeLimitMs ?? ADDON_IMPORT_TIME_LIMIT_MS,
+    isReservedToolName: options.isReservedToolName,
+  };
   const names = readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
-  const settled = await Promise.allSettled(names.map((name) => loadOne(root, name, major, importFn, timeLimitMs)));
+  const settled = await Promise.allSettled(names.map((name) => loadOne(name, settings)));
   const results = settled.map((outcome, index): AddonLoadResult => outcome.status === "fulfilled"
     ? outcome.value
     : failed(names[index], "import-failed", errorText(outcome.reason)));

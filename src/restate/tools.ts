@@ -7,6 +7,7 @@ import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { unpark } from "../dispatch-breaker.js";
+import { getAddonRecord } from "../addon-record.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
 import { STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
@@ -210,6 +211,15 @@ export function tool<I extends z.ZodType>(
   opts: ToolOptions<I>,
   handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>,
 ) {
+  return defineTool(opts, {}, handler);
+}
+
+/** `tool()`'s handler, publishing `metadata` beside the wrapper's own keys, which it cannot replace. Only `addonTool()` passes any. */
+function defineTool<I extends z.ZodType>(
+  opts: ToolOptions<I>,
+  metadata: Readonly<Record<string, string>>,
+  handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>,
+) {
   const wireInput = wireInputSchema(opts.input);
   return restate.handlers.handler(
     {
@@ -217,6 +227,7 @@ export function tool<I extends z.ZodType>(
       input: serde.zod(wireInput),
       output: serde.zod(ToolResponse),
       metadata: {
+        ...metadata,
         "mcp.type": "tool", "mcp.role": opts.role, "mcp.operation": opts.operation,
         ...(opts.grant ? { "mcp.grant": opts.grant } : {}),
         ...(opts.grantOnly ? { "mcp.grantOnly": "true" } : {}),
@@ -283,6 +294,31 @@ export function tool<I extends z.ZodType>(
       }
     },
   );
+}
+
+/**
+ * An add-on's tool, returned as `{ addonId, handler }`. Its handler is built as `tool()` builds a built-in one, and publishes the add-on's id as `mcp.addon`.
+ * It runs only while the add-on's recorded state is `enabled`. The state is read after `tool()`'s caller checks, so a caller who may not call the tool learns nothing about the add-on.
+ */
+export function addonTool<I extends z.ZodType>(
+  addonId: string,
+  opts: ToolOptions<I>,
+  handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>,
+) {
+  return {
+    addonId,
+    handler: defineTool(opts, { "mcp.addon": addonId }, async (ctx, input) => {
+      // Journaled, so a replayed call sees the state its first attempt saw.
+      const record = await ctx.run("addon-state", () => getAddonRecord(addonId) ?? null);
+      if (record?.state !== "enabled") {
+        const name = ctx.request().target.handler;
+        return toolError(record === null
+          ? `${name} is not available because its add-on ${addonId} is not recorded`
+          : `${name} is not available because its add-on ${record.name} (${addonId}) is ${record.state}`);
+      }
+      return handler(ctx, input);
+    }),
+  };
 }
 
 export const GET_TENANT_HEALTH_DESCRIPTION =
@@ -2867,74 +2903,77 @@ export const createAdminSignInLinkTool = tool(
   },
 );
 
+/** Every built-in tool that `orchestratorTools` serves, by its name. */
+export const BUILTIN_TOOL_HANDLERS = {
+  get_tenant_health: getTenantHealth,
+  list_orchestrator_warnings: listOrchestratorWarnings,
+  get_runner_mode: getRunnerModeTool,
+  list_projects: listProjects,
+  get_project_binding: getProjectBinding,
+  list_in_flight_jobs: listInFlightJobs,
+  get_session_machine: getSessionMachine,
+  list_session_machines: listSessionMachines,
+  get_fly_setup: getFlySetup,
+  get_run_details: getRunDetailsTool,
+  deliver_github_webhook: deliverGithubWebhookTool,
+  set_builddown_access: setBuilddownAccessTool,
+  get_issue_dispatch_status: getIssueDispatchStatus,
+  get_issue_report_card: getIssueReportCardTool,
+  get_fleet_report: getFleetReportTool,
+  check_openrouter_costs: checkOpenRouterCostsTool,
+  get_reviewer_scorecard: getReviewerScorecardTool,
+  get_deploy_posture: getDeployPostureTool,
+  get_kg_status: getKgStatusTool,
+  get_kg_graph_counts: getKgGraphCountsTool,
+  get_review_fix_attempt: getReviewFixAttemptTool,
+  get_review_fix_activity: getReviewFixActivityTool,
+  list_job_accounting: listJobAccountingTool,
+  list_open_pulls: listOpenPullsTool,
+  list_issue_statuses: listIssueStatusesTool,
+  kg_hybrid_search: kgHybridSearch,
+  kg_search: kgSearch,
+  kg_semantic_search: kgSemanticSearch,
+  kg_neighbors: kgNeighbors,
+  kg_path: kgPath,
+  kg_provenance: kgProvenance,
+  kg_repo_history: kgRepoHistory,
+  trigger_kg_refresh: triggerKgRefreshTool,
+  decide_kg_refresh: decideKgRefreshTool,
+  set_kg_base_settings: setKgBaseSettingsTool,
+  set_kg_graph_source: setKgGraphSourceTool,
+  set_runner_mode: setRunnerModeTool,
+  set_fly_machine_profile: setFlyMachineProfileTool,
+  set_run_profile: setRunProfileTool,
+  get_model_settings: getModelSettingsTool,
+  set_model_settings: setModelSettingsTool,
+  get_ab_test_share: getAbTestShareTool,
+  set_ab_test_share: setAbTestShareTool,
+  set_runner_backend: setRunnerBackendTool,
+  get_runner_backend: getRunnerBackendTool,
+  set_pipeline_schedule: setPipelineScheduleTool,
+  get_pipeline_schedule: getPipelineScheduleTool,
+  import_environment_credential: importEnvironmentCredentialTool,
+  pause_project: pauseProjectTool,
+  set_project_run_limit: setProjectRunLimitTool,
+  start_deploy: startDeployTool,
+  add_project: addProjectTool,
+  update_project_settings: updateProjectSettingsTool,
+  add_model_account: addModelAccountTool,
+  get_project_stage_settings: getProjectStageSettingsTool,
+  set_project_stage: setProjectStageTool,
+  set_project_agent_mode: setProjectAgentModeTool,
+  apply_creation_settings: applyCreationSettingsTool,
+  set_project_execution_mode: setProjectExecutionModeTool,
+  trigger_workflow_sync: triggerWorkflowSyncTool,
+  clear_dispatch_dedup: clearDispatchDedupTool,
+  list_dispatch_reservations: listDispatchReservationsTool,
+  release_dispatch_reservation: releaseDispatchReservationTool,
+  unpark_issue: unparkIssueTool,
+  list_parked_issues: listParkedIssuesTool,
+  create_admin_sign_in_link: createAdminSignInLinkTool,
+};
+
 export const orchestratorTools = restate.service({
   name: "orchestratorTools",
-  handlers: {
-    get_tenant_health: getTenantHealth,
-    list_orchestrator_warnings: listOrchestratorWarnings,
-    get_runner_mode: getRunnerModeTool,
-    list_projects: listProjects,
-    get_project_binding: getProjectBinding,
-    list_in_flight_jobs: listInFlightJobs,
-    get_session_machine: getSessionMachine,
-    list_session_machines: listSessionMachines,
-    get_fly_setup: getFlySetup,
-    get_run_details: getRunDetailsTool,
-    deliver_github_webhook: deliverGithubWebhookTool,
-    set_builddown_access: setBuilddownAccessTool,
-    get_issue_dispatch_status: getIssueDispatchStatus,
-    get_issue_report_card: getIssueReportCardTool,
-    get_fleet_report: getFleetReportTool,
-    check_openrouter_costs: checkOpenRouterCostsTool,
-    get_reviewer_scorecard: getReviewerScorecardTool,
-    get_deploy_posture: getDeployPostureTool,
-    get_kg_status: getKgStatusTool,
-    get_kg_graph_counts: getKgGraphCountsTool,
-    get_review_fix_attempt: getReviewFixAttemptTool,
-    get_review_fix_activity: getReviewFixActivityTool,
-    list_job_accounting: listJobAccountingTool,
-    list_open_pulls: listOpenPullsTool,
-    list_issue_statuses: listIssueStatusesTool,
-    kg_hybrid_search: kgHybridSearch,
-    kg_search: kgSearch,
-    kg_semantic_search: kgSemanticSearch,
-    kg_neighbors: kgNeighbors,
-    kg_path: kgPath,
-    kg_provenance: kgProvenance,
-    kg_repo_history: kgRepoHistory,
-    trigger_kg_refresh: triggerKgRefreshTool,
-    decide_kg_refresh: decideKgRefreshTool,
-    set_kg_base_settings: setKgBaseSettingsTool,
-    set_kg_graph_source: setKgGraphSourceTool,
-    set_runner_mode: setRunnerModeTool,
-    set_fly_machine_profile: setFlyMachineProfileTool,
-    set_run_profile: setRunProfileTool,
-    get_model_settings: getModelSettingsTool,
-    set_model_settings: setModelSettingsTool,
-    get_ab_test_share: getAbTestShareTool,
-    set_ab_test_share: setAbTestShareTool,
-    set_runner_backend: setRunnerBackendTool,
-    get_runner_backend: getRunnerBackendTool,
-    set_pipeline_schedule: setPipelineScheduleTool,
-    get_pipeline_schedule: getPipelineScheduleTool,
-    import_environment_credential: importEnvironmentCredentialTool,
-    pause_project: pauseProjectTool,
-    set_project_run_limit: setProjectRunLimitTool,
-    start_deploy: startDeployTool,
-    add_project: addProjectTool,
-    update_project_settings: updateProjectSettingsTool,
-    add_model_account: addModelAccountTool,
-    get_project_stage_settings: getProjectStageSettingsTool,
-    set_project_stage: setProjectStageTool,
-    set_project_agent_mode: setProjectAgentModeTool,
-    apply_creation_settings: applyCreationSettingsTool,
-    set_project_execution_mode: setProjectExecutionModeTool,
-    trigger_workflow_sync: triggerWorkflowSyncTool,
-    clear_dispatch_dedup: clearDispatchDedupTool,
-    list_dispatch_reservations: listDispatchReservationsTool,
-    release_dispatch_reservation: releaseDispatchReservationTool,
-    unpark_issue: unparkIssueTool,
-    list_parked_issues: listParkedIssuesTool,
-    create_admin_sign_in_link: createAdminSignInLinkTool,
-  },
+  handlers: BUILTIN_TOOL_HANDLERS,
 });

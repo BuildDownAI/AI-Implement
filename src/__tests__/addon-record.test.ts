@@ -83,6 +83,21 @@ describe("initAddonRecordTables", () => {
   });
 });
 
+describe("getAddonRecord", () => {
+  it("returns the recorded add-on with the id asked for, an uninstalled one included", () => {
+    seedRow(randomUUID(), "other", "enabled");
+    const row = seedRow(randomUUID(), "demo", "uninstalled");
+
+    expect(record.getAddonRecord(row.id)).toEqual(row);
+  });
+
+  it("returns undefined for an id no add-on has loaded with", () => {
+    seedRow(randomUUID(), "demo", "enabled");
+
+    expect(record.getAddonRecord(randomUUID())).toBeUndefined();
+  });
+});
+
 describe("recordFoundAddons", () => {
   it("records a new add-on as disabled, first and last seen now", () => {
     const demo = loaded("demo");

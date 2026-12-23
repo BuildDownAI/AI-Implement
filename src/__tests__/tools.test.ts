@@ -4,7 +4,8 @@
 // returns directly (it's a plain callable, per HandlerWrapper.transpose in the SDK), and
 // discoverTools/callTool are exercised against a faked fetch. Docker-backed round-trip
 // coverage through a real ingress/admin API lives in tools.restate.test.ts.
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as restate from "@restatedev/restate-sdk";
@@ -98,6 +99,8 @@ import type { SetupCheckId, SetupCheckResult } from "../setup-checks/contract.js
 import type { SetupCheckRun } from "../setup-checks/index.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
+import { testDir } from "./helpers/test-dir.js";
+import { loadAddons } from "../addon-loader.js";
 import { readDiskSpace } from "../disk-space.js";
 import { sidecarHealth } from "../kg-provider.js";
 
@@ -471,6 +474,129 @@ describe("tool()", () => {
       expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
       expect(handlerBody).toHaveBeenCalledOnce();
     });
+  });
+});
+
+// ---- AII-2376: an add-on's tool runs only while its add-on is enabled.
+// It reads that state after tool()'s caller checks, so a caller who may not call it learns nothing about the add-on.
+describe("addonTool()", () => {
+  const ADDON_ID = "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c";
+  const HUMAN_ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] };
+  let tools: typeof ToolsModule;
+  let dedup: typeof import("../dedup.js");
+
+  beforeEach(async () => {
+    ({ tools, dedup } = (await testDb({ modules: { tools: () => import("../restate/tools.js"), dedup: () => import("../dedup.js") } })).modules);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function recordAddon(state: "disabled" | "enabled" | "uninstalled"): void {
+    dedup.getDb()
+      .prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)")
+      .run(ADDON_ID, "demo", state, 1_000, 1_000);
+  }
+
+  function demoTool(operation: "read" | "write", role: "user" | "admin" = "user") {
+    const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+    return { ...tools.addonTool(ADDON_ID, { description: "d", input: z.object({}), role, operation }, handlerBody), handlerBody };
+  }
+
+  it("returns its add-on's id, and publishes it as mcp.addon beside the metadata and single attempt tool() gives", () => {
+    const { addonId, handler } = demoTool("write");
+    const wrapper = Object.getOwnPropertySymbols(handler)
+      .map((symbol) => (handler as unknown as Record<symbol, unknown>)[symbol])
+      .find((value) => typeof value === "object" && value !== null && "options" in value) as { options: { metadata: Record<string, string>; retryPolicy: unknown } };
+
+    expect(addonId).toBe(ADDON_ID);
+    expect(wrapper.options.metadata).toEqual({ "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "write", "mcp.addon": ADDON_ID });
+    expect(wrapper.options.retryPolicy).toEqual({ maxAttempts: 1, onMaxAttempts: "kill" });
+  });
+
+  it("builds a tool the loader accepts in an add-on's manifest", async () => {
+    const root = testDir("addons");
+    mkdirSync(join(root, "demo"), { recursive: true });
+    writeFileSync(join(root, "demo", "addon.ts"), "");
+    const manifest = {
+      id: ADDON_ID, name: "demo", title: "Demo", description: "Does one thing.", orchestratorMajor: 2,
+      tools: { demo_status: tools.addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] })) },
+    };
+
+    const results = await loadAddons({ root, orchestratorVersion: "2.0.1", importFn: async () => ({ default: manifest }), isReservedToolName: () => false });
+
+    expect(results).toEqual([{ name: "demo", state: "loaded", manifest }]);
+  });
+
+  it("runs while its add-on is enabled, with the state read in a ctx.run step", async () => {
+    recordAddon("enabled");
+    const { handler, handlerBody } = demoTool("read");
+    const runCalls: RunCall[] = [];
+
+    const result = await handler(fakeContext("demo_status", runCalls), { caller: HUMAN_USER, args: {} });
+
+    expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+    expect(handlerBody).toHaveBeenCalledOnce();
+    expect(runCalls).toEqual([{
+      name: "addon-state",
+      options: undefined,
+      result: { id: ADDON_ID, name: "demo", state: "enabled", firstSeenAt: 1_000, lastSeenAt: 1_000, stateChangedAt: null, stateChangedBy: null },
+    }]);
+  });
+
+  it.each(["disabled", "uninstalled"] as const)("refuses while its add-on is %s, naming the tool and the add-on, without running the handler", async (state) => {
+    recordAddon(state);
+    const { handler, handlerBody } = demoTool("read");
+
+    const result = await handler(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
+
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on demo (${ADDON_ID}) is ${state}` }] });
+    expect(handlerBody).not.toHaveBeenCalled();
+  });
+
+  it("refuses while its add-on has no record", async () => {
+    const { handler, handlerBody } = demoTool("read");
+
+    const result = await handler(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
+
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on ${ADDON_ID} is not recorded` }] });
+    expect(handlerBody).not.toHaveBeenCalled();
+  });
+
+  it("gives a user calling an admin tool tool()'s refusal, and never reads the add-on's state", async () => {
+    recordAddon("disabled");
+    const { handler, handlerBody } = demoTool("read", "admin");
+    const runCalls: RunCall[] = [];
+
+    const result = await handler(fakeContext("demo_status", runCalls), { caller: HUMAN_USER, args: {} });
+
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: demo_status requires the admin role" }] });
+    expect(runCalls).toEqual([]);
+    expect(handlerBody).not.toHaveBeenCalled();
+  });
+
+  it("audits a write it refuses while its add-on is not enabled as result=error", async () => {
+    recordAddon("disabled");
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { handler, handlerBody } = demoTool("write", "admin");
+
+    await handler(fakeContext("demo_start"), { caller: HUMAN_ADMIN, args: {} });
+
+    expect(handlerBody).not.toHaveBeenCalled();
+    expect(logSpy).toHaveBeenCalledWith("[mcp] write tool=demo_start actor=admin@example.com role=admin result=error kind=human");
+  });
+
+  it("gives a grantless machine caller tool()'s write refusal, and never reads the add-on's state", async () => {
+    recordAddon("disabled");
+    const { handler, handlerBody } = demoTool("write");
+    const runCalls: RunCall[] = [];
+
+    const result = await handler(fakeContext("demo_write", runCalls), { caller: serviceCaller(), args: {} });
+
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: demo_write is not available to a machine caller" }] });
+    expect(runCalls).toEqual([]);
+    expect(handlerBody).not.toHaveBeenCalled();
   });
 });
 
