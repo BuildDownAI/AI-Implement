@@ -425,17 +425,19 @@ excludes `test-org/%` repos. The response has:
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
-  Each group also has `selections`, one entry per stored provider and model among its
+  Each group also has `selections`, one entry per stored model among its
   unmoved runs, with the keys `provider`, `model`, `jobs` (the number of those runs
-  with that selection) and `results`. A run with no stored selection adds no entry.
+  with that model) and `results`. A run with no stored selection adds no entry.
   Entries are distinct after the same normalization as the labels and sort by `jobs`
-  high to low, then by `provider`, then by `model`, each as text. When every unmoved
+  high to low, then by `provider`, then by `model`, each as text. A model that ran on
+  two providers is one entry: its `provider` names every provider it ran on, joined
+  with `, `, and its figures cover both. When every unmoved
   run has a stored selection, the entries' `jobs` add up to `stageJobs`; when some
   have none, the sum is smaller. For a planning entry these are planning jobs, while
-  the group's `jobs` is the implementation result count. `provider` and `model` stay
-  `null` when the eligible stored values differ; they are computed independently, so a
-  group whose runs share a model but differ in provider keeps its model and has a null
-  provider.
+  the group's `jobs` is the implementation result count. The group's `provider` and
+  `model` stay `null` when the eligible stored values differ; they are computed
+  independently, so a group whose runs share a model but differ in provider keeps its
+  model and has a null provider.
   `results` gives that selection its own figures over its own rows, with the keys
   `issues`, `stageJobs`, `stageAvgDurationMs`, `jobs`, `oneShotPct`, `approvedJobs`,
   `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`, `costUsd`,
@@ -562,6 +564,9 @@ copies the regenerated recordings that carry the `byRepo` cost fields.
 Control-Plane issue
 [CON-307](https://linear.app/eudoxus/issue/CON-307/copy-the-get-fleet-report-contract-files-with-the-datastartsat-key)
 copies the regenerated recordings that carry the `dataStartsAt` key.
+Control-Plane issue
+[CON-315](https://linear.app/eudoxus/issue/CON-315/copy-the-get-fleet-report-contract-files-with-the-results-key)
+copies the regenerated recordings that carry the `results` key in `selections`.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.

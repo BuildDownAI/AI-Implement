@@ -442,9 +442,12 @@ export const reportsScript = `
           }
           if (m.provider == null && selections.length > 0) {
             const providers = [];
+            // A selection's provider label can name several providers for one model,
+            // joined with ', '; split it so the group row names each provider once.
             for (const s of selections) {
-              const provider = String(s.provider);
-              if (!providers.includes(provider)) providers.push(provider);
+              for (const provider of String(s.provider).split(', ')) {
+                if (!providers.includes(provider)) providers.push(provider);
+              }
             }
             providerValue = providers.join(', ');
           }
