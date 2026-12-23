@@ -1,0 +1,115 @@
+/**
+ * The orchestrator's record of each add-on that has loaded, by its id, and of what each add-on owns.
+ * It outlives the add-on's folder, so an uninstall can still drop what the add-on owned after its code is gone.
+ */
+
+import { loadAddons, type AddonLoadResult } from "./addon-loader.js";
+import { getDb } from "./dedup.js";
+
+/** A new add-on starts `disabled`, and only an admin's action changes its state. */
+export type AddonState = "disabled" | "enabled" | "uninstalled";
+
+export interface AddonRecord {
+  id: string;
+  name: string;
+  state: AddonState;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  stateChangedAt: number | null;
+  stateChangedBy: string | null;
+}
+
+interface AddonRow {
+  id: string;
+  name: string;
+  state: AddonState;
+  first_seen_at: number;
+  last_seen_at: number;
+  state_changed_at: number | null;
+  state_changed_by: string | null;
+}
+
+let loadResults: readonly AddonLoadResult[] = [];
+
+export function initAddonRecordTables(): void {
+  // No CHECK on state or kind, since widening a CHECK list later rebuilds the table: this module writes only the values its types allow.
+  getDb().exec(`
+    CREATE TABLE IF NOT EXISTS addons (
+      id               TEXT PRIMARY KEY,
+      name             TEXT NOT NULL,
+      state            TEXT NOT NULL,
+      first_seen_at    INTEGER NOT NULL,
+      last_seen_at     INTEGER NOT NULL,
+      state_changed_at INTEGER,
+      state_changed_by TEXT
+    );
+    CREATE TABLE IF NOT EXISTS addons_owned (
+      addon_id   TEXT NOT NULL,
+      kind       TEXT NOT NULL,
+      name       TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (addon_id, kind, name)
+    );
+  `);
+}
+
+/** Every recorded add-on, uninstalled ones included. */
+export function listAddonRecords(): AddonRecord[] {
+  const rows = getDb()
+    .prepare("SELECT id, name, state, first_seen_at, last_seen_at, state_changed_at, state_changed_by FROM addons ORDER BY name, id")
+    .all() as AddonRow[];
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    state: row.state,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    stateChangedAt: row.state_changed_at,
+    stateChangedBy: row.state_changed_by,
+  }));
+}
+
+/**
+ * Records each add-on that loaded: a new one as `disabled`, and a known one by the time it was seen, its state kept.
+ * Returns the results with a failure in place of each add-on it refuses: `renamed` when the add-on's own row holds another name and is not uninstalled,
+ * and `name-in-use` when another add-on's row that is not uninstalled holds its name.
+ * An add-on that failed to load, or whose folder is gone, leaves its row as it was.
+ */
+export function recordFoundAddons(results: readonly AddonLoadResult[], now: number): AddonLoadResult[] {
+  const db = getDb();
+  return db.transaction(() => {
+    const before = db.prepare("SELECT id, name, state FROM addons").all() as Pick<AddonRow, "id" | "name" | "state">[];
+    const insert = db.prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)");
+    const seen = db.prepare("UPDATE addons SET name = ?, last_seen_at = ? WHERE id = ?");
+    return results.map((result): AddonLoadResult => {
+      if (result.state !== "loaded") return result;
+      const { id } = result.manifest;
+      const recorded = before.find((row) => row.id === id);
+      // A rename waits for an admin, since everything the add-on owns is named under its recorded name. An uninstalled add-on owns nothing.
+      if (recorded !== undefined && recorded.name !== result.name && recorded.state !== "uninstalled") {
+        return { name: result.name, state: "failed", code: "renamed", error: `it is add-on ${id}, recorded under the name "${recorded.name}", and it loads under its new name once its rename is confirmed`, id };
+      }
+      const namesake = before.find((row) => row.id !== id && row.name === result.name && row.state !== "uninstalled");
+      if (namesake !== undefined) {
+        return { name: result.name, state: "failed", code: "name-in-use", error: `its name is in use by add-on ${namesake.id}, which is ${namesake.state}`, id };
+      }
+      if (recorded !== undefined) seen.run(result.name, now, id);
+      else insert.run(id, result.name, "disabled" satisfies AddonState, now, now);
+      return result;
+    });
+  })();
+}
+
+/** This process's load results, as recorded at startup, and empty before startup has loaded them. */
+export function getAddonLoadResults(): readonly AddonLoadResult[] {
+  return loadResults;
+}
+
+/** Loads the add-ons, records them, and logs one line per add-on that fails. It never throws for an add-on's own fault. */
+export async function loadAndRecordAddons(deps: { load?: () => Promise<AddonLoadResult[]>; now?: () => number } = {}): Promise<void> {
+  const found = await (deps.load ?? loadAddons)();
+  loadResults = recordFoundAddons(found, (deps.now ?? Date.now)());
+  for (const result of loadResults) {
+    if (result.state === "failed") console.warn(`[addons] ${result.name} failed to load (${result.code}): ${result.error}`);
+  }
+}

@@ -23,13 +23,16 @@ export const AddonManifestSchema = z.object({
 /** The schema is the manifest's one definition, so a field added to it is added here too. */
 export type AddonManifest = z.infer<typeof AddonManifestSchema>;
 
-/** `name-in-use` is set by the add-on record at startup, never by the loader. */
-export type AddonLoadFailure = "no-entry" | "import-failed" | "invalid-manifest" | "name-mismatch" | "duplicate-id" | "wrong-major" | "name-in-use";
+/** `name-in-use` and `renamed` are set by the add-on record at startup, never by the loader. */
+export type AddonLoadFailure = "no-entry" | "import-failed" | "invalid-manifest" | "name-mismatch" | "duplicate-id" | "wrong-major" | "name-in-use" | "renamed";
 
-/** `name` is the name of the add-on's folder, known even when its manifest cannot be read. */
+/**
+ * `name` is the name of the add-on's folder, known even when its manifest cannot be read.
+ * A failed result's `id` is the manifest's, given whenever its manifest was read, so the add-on record can be matched to it.
+ */
 export type AddonLoadResult =
   | { name: string; state: "loaded"; manifest: AddonManifest }
-  | { name: string; state: "failed"; code: AddonLoadFailure; error: string };
+  | { name: string; state: "failed"; code: AddonLoadFailure; error: string; id?: string };
 
 export interface LoadAddonsOptions {
   /** The folder that holds one folder per add-on. */
@@ -61,8 +64,8 @@ function majorOf(version: string): number {
   return major;
 }
 
-function failed(name: string, code: AddonLoadFailure, error: string): AddonLoadResult {
-  return { name, state: "failed", code, error };
+function failed(name: string, code: AddonLoadFailure, error: string, id?: string): AddonLoadResult {
+  return id === undefined ? { name, state: "failed", code, error } : { name, state: "failed", code, error, id };
 }
 
 /** The text of a thrown value, whatever was thrown: `String()` itself throws on an object with no prototype. */
@@ -126,10 +129,10 @@ async function loadOne(root: string, name: string, major: number, importFn: (url
   }
   const manifest = parsed.data;
   if (manifest.name !== name) {
-    return failed(name, "name-mismatch", `the manifest's name is "${manifest.name}" and its folder is "${name}"`);
+    return failed(name, "name-mismatch", `the manifest's name is "${manifest.name}" and its folder is "${name}"`, manifest.id);
   }
   if (manifest.orchestratorMajor !== major) {
-    return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${major}`);
+    return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${major}`, manifest.id);
   }
   return { name, state: "loaded", manifest };
 }
@@ -162,6 +165,6 @@ export async function loadAddons(options: LoadAddonsOptions = {}): Promise<Addon
   return results.map((result) => {
     if (result.state !== "loaded") return result;
     const others = (namesById.get(result.manifest.id) ?? []).filter((name) => name !== result.name);
-    return others.length === 0 ? result : failed(result.name, "duplicate-id", `its id ${result.manifest.id} is also the id of ${others.join(", ")}`);
+    return others.length === 0 ? result : failed(result.name, "duplicate-id", `its id ${result.manifest.id} is also the id of ${others.join(", ")}`, result.manifest.id);
   });
 }

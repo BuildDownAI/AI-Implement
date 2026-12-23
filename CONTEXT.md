@@ -226,7 +226,7 @@ The pull request link is the stored record that a pull request belongs to one is
 
 ## Add-on
 
-An add-on is a feature that runs inside the orchestrator from its own folder, `src/addons/<name>/`. The add-on loader finds it by its folder, and deleting the folder removes it.
+An add-on is a feature that runs inside the orchestrator from its own folder, `src/addons/<name>/`. The add-on loader finds it by its folder, and deleting the folder removes its code, while the add-on record keeps the add-on until it is uninstalled.
 
 **Not to be confused with:** A `custom/` file, which a fork uses to override a built-in or add to one.
 
@@ -240,4 +240,10 @@ The add-on manifest is the default export of an add-on's `addon.ts`. It describe
 
 The add-on id is the UUID in an add-on's manifest, written once when the add-on is created, which identifies the add-on for good.
 
-**Not to be confused with:** The add-on's name, the name of its folder and the prefix of the names it adds, which a later add-on can use again.
+**Not to be confused with:** The add-on's name, the name of its folder and the prefix of the names it adds, which a later add-on can use again once this one is uninstalled.
+
+## Add-on record
+
+The add-on record is the orchestrator's record of each add-on that has loaded, kept by its id, with its state and what it owns. It outlives the add-on's folder.
+
+**Not to be confused with:** The add-on manifest, which the add-on's own code declares and which a deleted folder takes with it.

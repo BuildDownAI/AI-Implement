@@ -97,19 +97,21 @@ describe("loadAddons", () => {
 
   it("fails a manifest whose name differs from its folder as name-mismatch, naming both", async () => {
     const root = testDir("addons");
-    addAddon(root, "demo", exportManifest(manifest("other")));
+    const other = manifest("other");
+    addAddon(root, "demo", exportManifest(other));
 
     expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
-      { name: "demo", state: "failed", code: "name-mismatch", error: 'the manifest\'s name is "other" and its folder is "demo"' },
+      { name: "demo", state: "failed", code: "name-mismatch", error: 'the manifest\'s name is "other" and its folder is "demo"', id: other.id },
     ]);
   });
 
   it("fails a manifest built for another major as wrong-major, naming both majors", async () => {
     const root = testDir("addons");
-    addAddon(root, "oldmajor", exportManifest(manifest("oldmajor", { orchestratorMajor: 1 })));
+    const oldmajor = manifest("oldmajor", { orchestratorMajor: 1 });
+    addAddon(root, "oldmajor", exportManifest(oldmajor));
 
     expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
-      { name: "oldmajor", state: "failed", code: "wrong-major", error: "built for orchestrator major 1, and this orchestrator is major 2" },
+      { name: "oldmajor", state: "failed", code: "wrong-major", error: "built for orchestrator major 1, and this orchestrator is major 2", id: oldmajor.id },
     ]);
   });
 
@@ -120,8 +122,8 @@ describe("loadAddons", () => {
     addAddon(root, "demo", exportManifest(manifest("demo", { id })));
 
     expect(await loadAddons({ root, orchestratorVersion: VERSION })).toEqual([
-      { name: "copy", state: "failed", code: "duplicate-id", error: `its id ${id} is also the id of demo` },
-      { name: "demo", state: "failed", code: "duplicate-id", error: `its id ${id} is also the id of copy` },
+      { name: "copy", state: "failed", code: "duplicate-id", error: `its id ${id} is also the id of demo`, id },
+      { name: "demo", state: "failed", code: "duplicate-id", error: `its id ${id} is also the id of copy`, id },
     ]);
   });
 
@@ -319,11 +321,12 @@ describe("loadAddons", () => {
     const root = testDir("addons");
     const current = manifest("current", { orchestratorMajor: major });
     addAddon(root, "current", exportManifest(current));
-    addAddon(root, "next", exportManifest(manifest("next", { orchestratorMajor: major + 1 })));
+    const next = manifest("next", { orchestratorMajor: major + 1 });
+    addAddon(root, "next", exportManifest(next));
 
     expect(await loadAddons({ root })).toEqual([
       { name: "current", state: "loaded", manifest: current },
-      { name: "next", state: "failed", code: "wrong-major", error: `built for orchestrator major ${major + 1}, and this orchestrator is major ${major}` },
+      { name: "next", state: "failed", code: "wrong-major", error: `built for orchestrator major ${major + 1}, and this orchestrator is major ${major}`, id: next.id },
     ]);
   });
 

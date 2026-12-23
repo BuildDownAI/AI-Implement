@@ -26,6 +26,7 @@ const BOOT_TABLE_INITS: ReadonlyArray<() => Promise<void>> = [
   async () => (await vi.importActual<typeof import("../../access-page-grants.js")>("../../access-page-grants.js")).initAccessPageGrantsTable(),
   async () => (await vi.importActual<typeof import("../../mcp-auth-events.js")>("../../mcp-auth-events.js")).initAuthEventsTable(),
   async () => (await vi.importActual<typeof import("../../review-fix-evidence.js")>("../../review-fix-evidence.js")).initReviewFixEvidenceTable(),
+  async () => (await vi.importActual<typeof import("../../addon-record.js")>("../../addon-record.js")).initAddonRecordTables(),
 ];
 
 const TEMPLATE_KEY = Symbol.for("ai-implement.testDbSchemaTemplate");
