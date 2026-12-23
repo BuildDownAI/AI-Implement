@@ -185,12 +185,15 @@ const emptySizePart = {
 const emptyBySize = {
   small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
 };
-// A selection's figures; the page renders only its labels and job count.
-function selectionResults(): FleetReport["abTest"][number]["first"]["selections"][number]["results"] {
+type SelectionResults = FleetReport["abTest"][number]["first"]["selections"][number]["results"];
+
+// A selection's own figures, shown in its model row.
+function selectionResults(overrides: Partial<SelectionResults> = {}): SelectionResults {
   return {
     issues: 0, stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null,
     approvedJobs: 0, approvedPct: null, avgPasses: null, avgDurationMs: null,
     stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null,
+    ...overrides,
   };
 }
 
@@ -804,25 +807,25 @@ it("names each model of a changed group with its job count and notices it once",
   const { win, doc } = mountPage(report);
   await win.loadReports();
   const rows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
-  expect(rows).toHaveLength(8);
+  expect(rows).toHaveLength(15);
   const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
   // Planning rows put the stage columns first: provider and model are cells 4 and 5.
   expect(cells(rows[0]!).slice(4, 6)).toEqual(["openai, anthropic", "<model-a> (2 jobs), model-b (1 jobs)"]);
   expect(rows[0]!.querySelector("model-a")).toBeNull();
-  expect(cells(rows[1]!).slice(4, 6)).toEqual(["openai", "only-model (3 jobs)"]);
+  expect(cells(rows[3]!).slice(4, 6)).toEqual(["openai", "only-model (3 jobs)"]);
   // Implementation rows: provider and model are cells 2 and 3.
-  expect(cells(rows[2]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 jobs), c (1 jobs)"]);
+  expect(cells(rows[4]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 jobs), c (1 jobs)"]);
   // Non-null labels keep their cells even when selections differ.
-  expect(cells(rows[3]!).slice(2, 4)).toEqual(["kept-provider", "kept-model"]);
+  expect(cells(rows[8]!).slice(2, 4)).toEqual(["kept-provider", "kept-model"]);
   // An older report without selections renders as before.
-  expect(cells(rows[4]!).slice(2, 4)).toEqual(["—", "—"]);
-  expect(cells(rows[5]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[11]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[12]!).slice(2, 4)).toEqual(["—", "—"]);
   // One selection shows that entry; an empty group keeps its em dashes.
-  expect(cells(rows[6]!).slice(2, 4)).toEqual(["openai", "only-model (3 jobs)"]);
-  expect(cells(rows[7]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[13]!).slice(2, 4)).toEqual(["openai", "only-model (3 jobs)"]);
+  expect(cells(rows[14]!).slice(2, 4)).toEqual(["—", "—"]);
   const headingCells = doc.querySelectorAll('#reports-ab-test-body th[colspan]');
   expect(headingCells).toHaveLength(4);
-  const notice = "The model of a group changed in this period. The numbers of that group include all of its models.";
+  const notice = "The model of a group changed in this period. The group row is the total. Each model has its own row below; models of one group ran at different times, so compare them with care.";
   // One notice per project and stage, after the stage paragraph.
   expect(Array.from(headingCells[0]!.querySelectorAll("p"), p => p.textContent)).toEqual([
     "Result columns are the implementation results of the issues of each group.", notice,
@@ -907,4 +910,82 @@ it("names one model once with the sum of its jobs across providers", async () =>
   const { win, doc } = mountPage(report);
   await win.loadReports();
   expect(abCells(doc, 0)).toEqual(["openai, anthropic", "only-model (3 jobs)"]);
+});
+
+function abRows(doc: Document): (string | null)[][] {
+  return Array.from(doc.querySelectorAll('#reports-ab-test-body tr:has(td)'),
+    row => Array.from(row.querySelectorAll("td"), cell => cell.textContent));
+}
+
+it("adds one row for each model below its group row in an implementation entry", async () => {
+  const selections = (first: string, second: string) => [
+    { provider: "openai", model: first, jobs: 2, results: selectionResults({
+      issues: 2, jobs: 2, oneShotPct: 0.5, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1.5,
+      avgDurationMs: 750000, stoppedJobs: 1, costUsd: 3, estimatedCostUsd: 1, tokensIn: 668800000, tokensOut: 1500,
+    }) },
+    { provider: "anthropic", model: second, jobs: 1, results: selectionResults() },
+  ];
+  const report: FleetReport = { ...baseReport, abTest: [{
+    projectKey: "p", stage: "implementation",
+    first: abGroup({ selections: selections("<model-a>", "model-b"), movedIssues: 1 }),
+    second: abGroup({ selections: selections("model-c", "model-d") }),
+  }] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows.map(row => row[1])).toEqual([
+    "first", "first \u00b7 <model-a>", "first \u00b7 model-b",
+    "second", "second \u00b7 model-c", "second \u00b7 model-d",
+  ]);
+  expect(rows[4]).toEqual([
+    "p", "second \u00b7 model-c", "openai", "model-c", "2", "\u2014", "2", "50.0%", "1", "50.0%", "1.5",
+    "12m 30s", "1", "$4.00 ($1.00 estimate)", "668.8M", "1.5K",
+  ]);
+  // Zero stays zero; only absent figures and Moved issues show the em dash.
+  expect(rows[5]).toEqual([
+    "p", "second \u00b7 model-d", "anthropic", "model-d", "0", "\u2014", "0", "\u2014", "0", "\u2014", "\u2014",
+    "\u2014", "0", "\u2014", "\u2014", "\u2014",
+  ]);
+  expect(rows[1]![3]).toBe("<model-a>");
+  expect(doc.querySelector("#reports-ab-test-body model-a")).toBeNull();
+});
+
+it("starts each model row of a planning entry with its own stage figures", async () => {
+  // selection.jobs counts planning runs; the Jobs column shows results.jobs.
+  const group = abGroup({ selections: [
+    { provider: "openai", model: "model-a", jobs: 7, results: selectionResults({ stageJobs: 7, stageAvgDurationMs: 90000, jobs: 4, issues: 3 }) },
+    { provider: "anthropic", model: "model-b", jobs: 5, results: selectionResults({ stageJobs: 5, stageAvgDurationMs: 0, jobs: 2, issues: 1 }) },
+  ] });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "planning", first: abGroup(), second: group },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows).toHaveLength(4);
+  expect(rows[2]).toEqual([
+    "7", "1m 30s", "p", "second \u00b7 model-a", "openai", "model-a", "3", "\u2014", "4", "\u2014", "0", "\u2014", "\u2014",
+    "\u2014", "0", "\u2014", "\u2014", "\u2014",
+  ]);
+  expect(rows[3]).toEqual([
+    "5", "0s", "p", "second \u00b7 model-b", "anthropic", "model-b", "1", "\u2014", "2", "\u2014", "0", "\u2014", "\u2014",
+    "\u2014", "0", "\u2014", "\u2014", "\u2014",
+  ]);
+});
+
+it("adds no model rows for one selection or for selections without results", async () => {
+  // An older report has selections with no results field.
+  const bare = (model: string) => ({ provider: "openai", model, jobs: 1 }) as FleetReport["abTest"][number]["first"]["selections"][number];
+  const withResults = (model: string) => ({ ...bare(model), results: selectionResults() });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation",
+      first: abGroup({ selections: [withResults("only")] }),
+      second: abGroup({ selections: [bare("a"), bare("b")] }) },
+    { projectKey: "q", stage: "implementation",
+      first: abGroup({ selections: [withResults("c"), bare("d")] }),
+      second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  expect(abRows(doc).map(row => row[1])).toEqual(["first", "second", "first", "second"]);
 });
