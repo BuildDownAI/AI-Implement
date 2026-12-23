@@ -109,6 +109,48 @@ describe("runMergeUps", () => {
     expect(vi.mocked(mergeBranch)).not.toHaveBeenCalled();
   });
 
+  // AII-2570: a nested parent whose work reached its own parent's branch must carry the
+  // marker the fleet report reads, so it is counted as merged and left out of Runaways.
+  it("marks a nested roll-up handled after a direct merge", async () => {
+    vi.mocked(compareBranches).mockResolvedValue(2);
+    await runMergeUps([rollUp()], deps(() => mapping()));
+    expect(isRollUpHandled("jodwyer", "alpacaWheel", "ai-implement/feature/ool-107")).toBe(true);
+  });
+
+  it("marks a nested roll-up handled when the branch is already fully merged (0 ahead)", async () => {
+    vi.mocked(compareBranches).mockResolvedValue(0);
+    await runMergeUps([rollUp()], deps(() => mapping()));
+    expect(isRollUpHandled("jodwyer", "alpacaWheel", "ai-implement/feature/ool-107")).toBe(true);
+  });
+
+  it("marks a nested roll-up handled when the merge is a noop", async () => {
+    vi.mocked(compareBranches).mockResolvedValue(1);
+    vi.mocked(mergeBranch).mockResolvedValue("noop");
+    await runMergeUps([rollUp()], deps(() => mapping()));
+    expect(isRollUpHandled("jodwyer", "alpacaWheel", "ai-implement/feature/ool-107")).toBe(true);
+  });
+
+  it("does not mark a nested roll-up handled when the branch is missing", async () => {
+    vi.mocked(compareBranches).mockResolvedValue(null);
+    await runMergeUps([rollUp()], deps(() => mapping()));
+    expect(isRollUpHandled("jodwyer", "alpacaWheel", "ai-implement/feature/ool-107")).toBe(false);
+  });
+
+  it("does not mark a nested roll-up handled when the merge conflicts", async () => {
+    vi.mocked(compareBranches).mockResolvedValue(1);
+    vi.mocked(mergeBranch).mockResolvedValue("conflict");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await runMergeUps([rollUp()], deps(() => mapping()));
+    expect(isRollUpHandled("jodwyer", "alpacaWheel", "ai-implement/feature/ool-107")).toBe(false);
+  });
+
+  it("still merges a nested branch that has a marker and gains new commits", async () => {
+    markRollUpHandled("jodwyer", "alpacaWheel", "ai-implement/feature/ool-107");
+    vi.mocked(compareBranches).mockResolvedValue(1);
+    await runMergeUps([rollUp()], deps(() => mapping()));
+    expect(vi.mocked(mergeBranch)).toHaveBeenCalledTimes(1);
+  });
+
   it("opens a human PR (no direct merge) for the top-level feature→base roll-up", async () => {
     vi.mocked(findPullRequestByBranches).mockResolvedValue(null);
     vi.mocked(compareBranches).mockResolvedValue(3);

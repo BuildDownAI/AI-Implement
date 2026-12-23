@@ -2823,6 +2823,75 @@ describe("fleet A/B comparison", () => {
     ]);
   });
 
+  it("gives one model used on two providers one part with figures over both", () => {
+    const db = dedup.getDb();
+    const call = db.prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES (?, ?, 'implementation', 'test', 1, 'codex', ?, ?, 'test', 'succeeded', 1, ?)`);
+    const fixtures: Array<{
+      id: string; provider: string; model: string; issueId: string;
+      approved: boolean; passes: number; duration: number;
+      costUsd: number; tokensIn: number; tokensOut: number;
+    }> = [
+      // The same issue ran on two providers, so the model's distinct issue count must
+      // not add the two rows; and one row is not a one-shot, so its rate is not 1.
+      { id: "shared-openai-1", provider: "openai", model: "shared", issueId: "shared-1",
+        approved: true, passes: 1, duration: 100, costUsd: 2, tokensIn: 10, tokensOut: 2 },
+      { id: "shared-anthropic-1", provider: "anthropic", model: "shared", issueId: "shared-1",
+        approved: false, passes: 3, duration: 300, costUsd: 5, tokensIn: 20, tokensOut: 4 },
+      { id: "shared-anthropic-2", provider: "anthropic", model: "shared", issueId: "shared-2",
+        approved: true, passes: 1, duration: 200, costUsd: 7, tokensIn: 30, tokensOut: 6 },
+      { id: "other-openai-1", provider: "openai", model: "other", issueId: "other-1",
+        approved: true, passes: 1, duration: 400, costUsd: 11, tokensIn: 40, tokensOut: 8 },
+    ];
+    for (const fixture of fixtures) {
+      const job = insertDispatch({ repo: "acme/repo", dispatchId: fixture.id });
+      db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + ? WHERE id = ?").run(fixture.duration, job);
+      insertFeedbackLoopStep(job, { approved: fixture.approved, iterations: fixture.passes, terminationReason: "done",
+        passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: fixture.approved }] });
+      storeSnapshot(fixture.id, fixture.model, false,
+        { row: "second", issueId: fixture.issueId }, fixture.provider);
+      call.run(`${fixture.id}-call`, fixture.id, fixture.provider, fixture.model,
+        JSON.stringify({ costUsd: fixture.costUsd, tokensIn: fixture.tokensIn, tokensOut: fixture.tokensOut, costStatus: "reported" }));
+    }
+    // A row whose snapshot carries no valid selection is in the group total only.
+    const unselected = insertDispatch({ repo: "acme/repo", dispatchId: "unselected" });
+    db.prepare("UPDATE dispatch_log SET completed_at = dispatched_at + 500 WHERE id = ?").run(unselected);
+    insertFeedbackLoopStep(unselected, { approved: true, iterations: 1, terminationReason: "done",
+      passes: [{ iteration: 1, costUsd: 0, implementOutcome: "success", reviewApproved: true }] });
+    db.prepare(`INSERT INTO run_agent_config_snapshots
+      (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1)`).run("unselected-snapshot", "unselected", "project",
+      JSON.stringify({ abTests: [{ row: "second", issueId: "unselected-issue" }], selection: { implementation: { chosen: 1 } } }),
+      "{}", "{}");
+    call.run("unselected-call", "unselected", "openai", "unselected-model",
+      JSON.stringify({ costUsd: 13, tokensIn: 50, tokensOut: 10, costStatus: "reported" }));
+
+    const group = rc.getFleetReport().abTest[0]!.second;
+    // One part per model: the shared model is one entry naming both providers, not two.
+    expect(group.selections).toEqual([
+      { provider: "anthropic, openai", model: "shared", jobs: 3, results: selectionResults({
+        // Two distinct issues, not three rows; the overlapping issue counts once.
+        issues: 2, stageJobs: 3, stageAvgDurationMs: 200, jobs: 3, oneShotPct: 2 / 3, approvedJobs: 2,
+        approvedPct: 2 / 3, avgPasses: 5 / 3, avgDurationMs: 200, stoppedJobs: 0, costUsd: 14,
+        tokensIn: 60, tokensOut: 12,
+      }) },
+      { provider: "openai", model: "other", jobs: 1, results: selectionResults({
+        issues: 1, stageJobs: 1, stageAvgDurationMs: 400, jobs: 1, oneShotPct: 1, approvedJobs: 1,
+        approvedPct: 1, avgPasses: 1, avgDurationMs: 400, stoppedJobs: 0, costUsd: 11,
+        tokensIn: 40, tokensOut: 8,
+      }) },
+    ]);
+    expect(group).toMatchObject({
+      stageJobs: 5, jobs: 5, issues: 4, movedIssues: 0, approvedJobs: 4, approvedPct: 0.8,
+      oneShotPct: 0.8, avgPasses: 1.4, avgDurationMs: 300, stoppedJobs: 0,
+      costUsd: 38, tokensIn: 150, tokensOut: 30,
+    });
+    // The unselected row stays in the group total, so the parts add up to less.
+    expect(group.selections.reduce((sum, entry) => sum + entry.results.jobs, 0)).toBe(4);
+    expect(group.selections.reduce((sum, entry) => sum + entry.results.stageJobs, 0)).toBe(4);
+  });
+
   it("excludes moved issues from selections and reconciles to stageJobs", () => {
     for (const dispatchId of ["sel-stable", "sel-fallback", "sel-retry"]) {
       insertDispatch({ repo: "acme/repo", dispatchId });

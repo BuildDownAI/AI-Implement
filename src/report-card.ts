@@ -147,7 +147,7 @@ export interface AbTestSize {
   tierUnknownCalls: number;
 }
 
-/** The figures of one stored selection of an A/B group, over that selection's own rows. */
+/** The figures of one stored model of an A/B group, over that model's own rows. */
 export type AbTestSelectionResults = Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "tokensIn" | "tokensOut"> & {
   issues: number;
   stageJobs: number;
@@ -157,6 +157,7 @@ export type AbTestSelectionResults = Pick<ModelAggregate, "jobs" | "oneShotPct" 
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
+  /** One entry per stored model; `provider` names every provider that model ran on, joined with ", ". */
   selections: Array<{ provider: string; model: string; jobs: number; results: AbTestSelectionResults }>;
   issues: number;
   movedIssues: number;
@@ -1150,23 +1151,25 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
-      // Every stored selection among the eligible rows, distinct after the same
-      // normalization the labels use, with the rows, stage jobs and result jobs
-      // that belong to it. A row with no stored selection belongs to no part.
+      // Every stored selection among the eligible rows, distinct by the normalized model
+      // alone, with the providers it ran on, the rows, stage jobs and result jobs that
+      // belong to it. Keying by model gives one part per model even when that model ran on
+      // two providers; a row with no stored selection belongs to no part.
       const selectionBuckets = new Map<string, {
-        provider: string; model: string; jobs: number;
+        model: string; providers: Set<string>; jobs: number;
         issueIds: Set<string>; stageJobs: FleetDispatchRow[]; resultJobs: FleetDispatchRow[];
       }>();
       for (const row of eligibleRows) {
         if (!row.selection) continue;
         const provider = cut(row.selection.provider);
         const model = cut(row.selection.model);
-        const key = JSON.stringify([provider, model]);
+        const key = model;
         let entry = selectionBuckets.get(key);
         if (!entry) {
-          entry = { provider, model, jobs: 0, issueIds: new Set(), stageJobs: [], resultJobs: [] };
+          entry = { model, providers: new Set(), jobs: 0, issueIds: new Set(), stageJobs: [], resultJobs: [] };
           selectionBuckets.set(key, entry);
         }
+        entry.providers.add(provider);
         entry.jobs++;
         entry.issueIds.add(row.issueId);
         entry.stageJobs.push(row.job);
@@ -1195,18 +1198,17 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
           }
           if (!governing) governing = candidates.reduce((a, b) => (b.job.dispatched_at < a.job.dispatched_at ? b : a));
           if (!governing.selection) continue;
-          const key = JSON.stringify([cut(governing.selection.provider), cut(governing.selection.model)]);
-          selectionBuckets.get(key)?.resultJobs.push(job);
+          selectionBuckets.get(cut(governing.selection.model))?.resultJobs.push(job);
         }
       } else {
         for (const row of eligibleRows) {
           if (!row.selection) continue;
-          const key = JSON.stringify([cut(row.selection.provider), cut(row.selection.model)]);
-          selectionBuckets.get(key)?.resultJobs.push(row.job);
+          selectionBuckets.get(cut(row.selection.model))?.resultJobs.push(row.job);
         }
       }
+      const providerLabel = (providers: Set<string>) => [...providers].sort(compareText).join(", ");
       const selections = [...selectionBuckets.values()].sort((a, b) =>
-        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model)).map(bucket => {
+        b.jobs - a.jobs || compareText(providerLabel(a.providers), providerLabel(b.providers)) || compareText(a.model, b.model)).map(bucket => {
         const metrics = implementationMetrics(db, bucket.resultJobs);
         const partTotals: CallTotals = {
           costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
@@ -1216,7 +1218,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, toInvocationWithUsage(row), prices);
         const partCompleted = bucket.stageJobs.filter(job => job.completed_at !== null);
         return {
-          provider: bucket.provider, model: bucket.model, jobs: bucket.jobs,
+          provider: providerLabel(bucket.providers), model: bucket.model, jobs: bucket.jobs,
           results: {
             issues: bucket.issueIds.size,
             stageJobs: bucket.stageJobs.length,
