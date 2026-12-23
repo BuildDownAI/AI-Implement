@@ -15,6 +15,9 @@ import type { KgRailDeps } from "../../kg-refresh-rail.js";
 import { GHA_RUN_PROFILE_DEFAULTS } from "../../restate/gha-run-profile.js";
 import { FLY_MACHINE_PROFILE_DEFAULTS, mergeProfile, type FlyMachineProfileConfig } from "../../restate/fly-machine-profile.js";
 import { createKgRepo, type KgRepoTriggerResult } from "../../restate/kg-repo.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { kgRefreshReportFrom } from "../../runner-callback.js";
+import { recordUsage } from "../../agent-usage.js";
 import {
   createKgRefreshWorkflow,
   type KgDispatchInput,
@@ -117,6 +120,8 @@ export interface RunScenario {
   jobIdUnknown?: boolean;
   /** AII-1246: a Fly create, as the sender reports it; `app` is the app the machine was created in. */
   flyCreate?: { machineId: string; app?: string; reused?: boolean };
+  /** AII-2546: the Fly guest the sender reports, so a scenario can prove it reaches `recordDispatchDetails`. */
+  machineSize?: { cpuKind: string; cpus: number; memoryMb: number };
   runStatusSequence: Array<{ status: string; conclusion: string | null }>;
   findByTitleResult: { runId: number } | null;
   /** Title lookups that throw, by 1-based call number. */
@@ -132,6 +137,25 @@ export interface RunScenario {
   /** Parks the first title lookup after the tick gate has been passed, which is the cancel phase's bounded wait. */
   cancelPhaseGate?: Gate;
   cancelPhaseGateReachedAt?: number;
+  /** Served-runner contract state (AII-2532): the dispatch result carries the serve mark. */
+  serve?: boolean;
+  /** The URI the registration reads; null means no address yet. */
+  runnerUri?: string | null;
+  /** The runner state the registration reads after an unreachable attempt. */
+  runnerState?: "started" | "ended" | "unknown";
+  /** The registration answers `rejected`. */
+  registrationRejected?: boolean;
+  /** The Restate admin URL the registration and removal use. */
+  adminUrl?: string;
+  /** The deployment the registration accepted, so removal can find this scenario. */
+  deploymentId?: string;
+  /** Parks `runner-started`; the deadline scenario releases it. */
+  startedGate?: Gate;
+  startedGateReachedAt?: number;
+  /** The intake's usage write fails on every attempt. */
+  intakeFails?: boolean;
+  /** The launch → runner credential handoff scenario 10 exercises. */
+  credentials?: import("./served-runner-contract.js").ServedRunnerCredentialHandoff;
 }
 
 /** Parks the first tick of a scenario that carries a tick gate; later ticks pass through. */
@@ -245,7 +269,14 @@ export function createKgRefreshFixture() {
     heldRowPark: null as { jobId: string; gate: ReturnType<typeof gate>; dropped?: boolean } | null,
     contractCalls: null as string[] | null,
     lastContractCalls: [] as string[],
+    contractLogs: new Map<string, string[]>(),
     pendingContractScenario: null as ((triggerId: string) => RunScenario) | null,
+    /** The served dispatch carries the mark only when the scenario asks for it (AII-2532). */
+    serveDispatch: false,
+    /** A sentinel token set the served contract's journal check can look for (scenario 10). */
+    contractTokenSentinel: null as string | null,
+    /** Dispatch ids running the served contract; only those record the served call log entries. */
+    servedKeys: new Set<string>(),
     profileGets: 0,
     profileReleases: [] as string[],
     ghaProfileGets: 0,
@@ -351,6 +382,11 @@ export function createKgRefreshFixture() {
       state.persistHold = null;
       state.forceReserveFailure = false;
       state.forcePersistFailure = false;
+      state.serveDispatch = false;
+      state.contractTokenSentinel = null;
+      state.servedKeys.clear();
+      state.contractCalls = null;
+      state.contractLogs.clear();
 
       mergePullRequestFn.mockClear();
       closePullRequestFn.mockReset();
@@ -393,6 +429,7 @@ export function createKgRefreshFixture() {
   const closeRowFake = (jobId: string, status: string, conclusion?: string): void => {
     closeRowCalls.push({ jobId, status, conclusion });
     rowState.set(jobId, { status, conclusion });
+    if (state.servedKeys.has(jobId)) state.contractCalls?.push("finish");
   };
   const markJobHeldFake = async (jobId: string): Promise<void> => {
     const park = state.heldRowPark?.jobId === jobId ? state.heldRowPark : null;
@@ -468,7 +505,17 @@ export function createKgRefreshFixture() {
         return { machineId: null };
       }),
       attach: restate.handlers.object.exclusive(async (_ctx: restate.ObjectContext, req: { dispatchId: string }): Promise<void> => { attachCalls.push(req.dispatchId); attachRequests.push(req); }),
-      release: restate.handlers.object.exclusive(async (_ctx: restate.ObjectContext, req: { dispatchId: string }): Promise<void> => { state.profileReleases.push(req.dispatchId); }),
+      release: restate.handlers.object.exclusive(async (_ctx: restate.ObjectContext, req: { dispatchId: string }): Promise<void> => {
+        state.profileReleases.push(req.dispatchId);
+        if (!state.servedKeys.has(req.dispatchId)) return;
+        // The contract's release reasons, mapped from the row's conclusion.
+        const conclusion = rowState.get(req.dispatchId)?.conclusion;
+        const reason = conclusion === "operator_cancelled" ? "cancelled"
+          : conclusion === "dispatch_rejected" ? "launch_rejected"
+          : conclusion === "bootstrap_timeout" || conclusion === "timed_out" ? "deadline_exceeded"
+          : "finalized";
+        state.contractCalls?.push(`release:${reason}`);
+      }),
     },
   });
 
@@ -514,6 +561,8 @@ export function createKgRefreshFixture() {
     expect(input.envelope.runnerPhase).toBe("kg-refresh");
     dispatchedEnvelopes.push({ dispatchId: input.dispatchId, envelope: input.envelope });
     state.contractCalls?.push("launch");
+    // The launch hands the credential over out of band; the suite's runner consumes it (scenario 10).
+    scenario.credentials?.handOff();
     scenario.dispatchCalls++;
     dispatchedIds.push(input.dispatchId);
     dispatchedMachines.push(input.machine);
@@ -534,6 +583,8 @@ export function createKgRefreshFixture() {
       jobId: scenario.jobIdUnknown ? null : `job-${triggerId}`, executionMode: scenario.executionMode,
       ...(scenario.runId !== undefined ? { runUrl: `https://example.test/runs/${scenario.runId}` } : {}),
       ...(scenario.flyCreate ? { machineId: scenario.flyCreate.machineId, created: scenario.flyCreate.reused !== true, ...(scenario.flyCreate.app !== undefined && { app: scenario.flyCreate.app }) } : {}),
+      ...(scenario.machineSize !== undefined && { machineSize: scenario.machineSize }),
+      ...(scenario.serve === true && { serve: true as const }),
     };
     dispatchResults.push(result);
     return result;
@@ -658,7 +709,10 @@ export function createKgRefreshFixture() {
     kgSourceRepo: KG_SOURCE_REPO,
     mintRunTokens: (input) => {
       mintedDispatchIds.push(input.dispatchId);
-      return { runToken: "run-token", progressToken: "progress-token", publicationToken: "publication-token" };
+      const sentinel = state.contractTokenSentinel;
+      return sentinel
+        ? { runToken: sentinel, progressToken: `${sentinel}-progress`, publicationToken: `${sentinel}-publication` }
+        : { runToken: "run-token", progressToken: "progress-token", publicationToken: "publication-token" };
     },
     dispatch: dispatchFn,
     buildEnvelope: buildEnvelopeFn,
@@ -685,6 +739,42 @@ export function createKgRefreshFixture() {
     cancelWorkflowRun: cancelWorkflowRunFn,
     readMachineRun: readMachineRunFn,
     stopMachineRun: stopMachineRunFn,
+    // The served path (AII-2532). A scenario carries the readers and faults; the mark is opt-in.
+    runnerRegistration: (_executionMode, jobId) => {
+      const sc = scenarios.get(jobId.replace(/^job-/, ""));
+      return {
+        readUri: () => sc?.runnerUri ?? null,
+        readContainerState: () => sc?.runnerState ?? "unknown",
+        register: async (uri, name) => {
+          state.contractCalls?.push("register");
+          if (sc?.registrationRejected) return { ok: false as const, reason: "rejected" as const, status: 400 };
+          const result = await registerRunnerDeployment(uri, name, { adminBaseUrl: sc!.adminUrl });
+          if (result.ok) sc!.deploymentId = result.deploymentId;
+          return result;
+        },
+      };
+    },
+    removeRunnerDeployment: async (deploymentId) => {
+      const sc = [...scenarios.values()].find((candidate) => candidate.deploymentId === deploymentId);
+      if (!sc) throw new Error("missing registered served runner");
+      state.contractCalls?.push("remove-deployment");
+      await removeDeployment(deploymentId, { adminBaseUrl: sc.adminUrl });
+    },
+    kgRefreshReportFrom,
+    markStarted: async (dispatchId) => {
+      state.contractCalls?.push("mark-started");
+      rowState.set(dispatchId, { status: "running" });
+      const sc = scenarios.get(dispatchId);
+      if (!sc?.startedGate) return;
+      sc.startedGateReachedAt = Date.now();
+      await sc.startedGate.wait();
+    },
+    recordUsage: (dispatchId, usage) => {
+      state.contractCalls?.push("accept-result");
+      if (scenarios.get(dispatchId)?.intakeFails) throw new Error("injected intake write failure");
+      recordUsage(dispatchId, usage);
+    },
+    servedRegistrationTickMs: 50,
     persistLastRefresh: async (outcome) => {
       if (state.persistHold) {
         const held = state.persistHold;
@@ -700,6 +790,7 @@ export function createKgRefreshFixture() {
 
   const workflow = createKgRefreshWorkflow({
     ...workflowDeps,
+    get serve() { return state.serveDispatch ? { identityKey: "test-identity" } : undefined; },
     get stardog() { return state.stardogMissing ? undefined : stardog; },
     get stardogReadyBudgetMs() { return state.stardogReadyBudgetMs; },
     get stardogWaitBudgetMs() { return state.stardogWaitBudgetMs; },
@@ -710,12 +801,14 @@ export function createKgRefreshFixture() {
     ...workflowDeps,
     bootstrapDeadlineMs: BOOTSTRAP_DEADLINE_MS,
     totalDeadlineMs: TOTAL_DEADLINE_MS,
+    get serve() { return state.serveDispatch ? { identityKey: "test-identity" } : undefined; },
   });
   const BOOTSTRAP_ONLY_TOTAL_DEADLINE_MS = 30_000;
   const bootstrapOnlyWorkflow = createKgRefreshWorkflow({
     ...workflowDeps,
     bootstrapDeadlineMs: BOOTSTRAP_DEADLINE_MS,
     totalDeadlineMs: BOOTSTRAP_ONLY_TOTAL_DEADLINE_MS,
+    get serve() { return state.serveDispatch ? { identityKey: "test-identity" } : undefined; },
   });
 
   const productionKgRepo = createKgRepo({ workflowName: "KgRefresh", get baseMode() { return state.baseMode; } });

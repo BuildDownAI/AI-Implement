@@ -143,7 +143,7 @@ const levelLabel = (level: string) => (level === "write" ? "read and write" : "r
 /** Why a project's GitHub Actions checks do not apply, or null when its runs dispatch a workflow. */
 function notOnGitHubActions(ctx: Pick<SetupCheckContext, "runnerMode">, { owner, repo, executionMode }: RepoMapping, needs: string): SetupCheckOutcome | null {
   const path = resolveExecutionPath(ctx.runnerMode().mode, executionMode);
-  if (path === "github-actions" || path === "both") return null;
+  if (path === "github-actions") return null;
   return { state: "not-applicable", detail: `${owner}/${repo} runs on ${EXECUTION_PATH_LABEL[path] ?? path}, not GitHub Actions, so it needs no ${needs}` };
 }
 

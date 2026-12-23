@@ -1,5 +1,5 @@
 import { sendStardogPackage } from "./kg-stardog-package.js";
-import { spawnSync } from "node:child_process";
+import { runGit, type GitResult } from "../git-run.js";
 import { parseSourceResults } from "../../kg-source-results.js";
 import type { SourceResult } from "../../kg-source-results.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -230,22 +230,16 @@ interface KgStats {
   notes?: string[];
 }
 
-function runGit(workspaceDir: string, args: string[], githubToken: string, label: string): void {
-  const result = spawnSync("git", args, {
-    cwd: workspaceDir,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+async function runGitOrThrow(workspaceDir: string, args: string[], githubToken: string, label: string): Promise<void> {
+  const result = await runGit(args, { cwd: workspaceDir });
   if (result.status !== 0) {
     const stderr = (result.stderr?.toString() ?? "").replaceAll(githubToken, "***");
     throw new Error(`${label} failed (exit ${result.status ?? "null"}): ${stderr}`);
   }
 }
 
-function resolveHeadSha(workspaceDir: string): string | null {
-  const r = spawnSync("git", ["rev-parse", "HEAD"], {
-    cwd: workspaceDir,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+async function resolveHeadSha(workspaceDir: string): Promise<string | null> {
+  const r = await runGit(["rev-parse", "HEAD"], { cwd: workspaceDir });
   if (r.status !== 0) return null;
   return r.stdout.toString().trim() || null;
 }
@@ -279,20 +273,14 @@ function readCurrentStamp(workspaceDir: string): string | null {
 }
 
 /** Read the stamp from the cloned HEAD via git-show, same precedence. Returns null if absent in that ref. */
-function readPreviousStamp(workspaceDir: string, clonedRef: string): string | null {
+async function readPreviousStamp(workspaceDir: string, clonedRef: string): Promise<string | null> {
   if (!clonedRef || clonedRef === "unknown") return null;
-  const meta = spawnSync("git", ["show", `${clonedRef}:snapshot/embeddings.meta.json`], {
-    cwd: workspaceDir,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const meta = await runGit(["show", `${clonedRef}:snapshot/embeddings.meta.json`], { cwd: workspaceDir });
   if (meta.status === 0) {
     const fromMeta = stampFromMeta(meta.stdout.toString());
     if (fromMeta) return fromMeta;
   }
-  const r = spawnSync("git", ["show", `${clonedRef}:snapshot/embeddings.stamp`], {
-    cwd: workspaceDir,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const r = await runGit(["show", `${clonedRef}:snapshot/embeddings.stamp`], { cwd: workspaceDir });
   if (r.status !== 0) return null;
   return r.stdout.toString().trim() || null;
 }
@@ -313,14 +301,14 @@ function readIngestWarnings(workspaceDir: string): string[] {
 }
 
 /** Branch + commit for each secondary repo cloned under repos/<name> by clone-secondary-repos. */
-function readSecondaryRepoOutcomes(workspaceDir: string): Array<{ slug: string; branch: string; commit: string }> {
+async function readSecondaryRepoOutcomes(workspaceDir: string): Promise<Array<{ slug: string; branch: string; commit: string }>> {
   const entries = readSecondaryReposFromSourcesYml(workspaceDir);
   const results: Array<{ slug: string; branch: string; commit: string }> = [];
   for (const entry of entries) {
     const dir = join(workspaceDir, "repos", basename(entry.slug));
     if (!existsSync(dir)) continue;
-    const branchResult = spawnSync("git", ["branch", "--show-current"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
-    const commitResult = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+    const branchResult = await runGit(["branch", "--show-current"], { cwd: dir });
+    const commitResult = await runGit(["rev-parse", "HEAD"], { cwd: dir });
     results.push({
       slug: entry.slug,
       branch: branchResult.status === 0 ? (branchResult.stdout.toString().trim() || "unknown") : "unknown",
@@ -670,9 +658,9 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
       ]),
     ];
     if (!baseMode && (!trackerFetched || affectedTeams.length > 0) && clonedRef && clonedRef !== "unknown") {
-      const lsTreeResult = spawnSync(
-        "git", ["ls-tree", "--name-only", clonedRef, "--", "snapshot/parts/"],
-        { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"] },
+      const lsTreeResult = await runGit(
+        ["ls-tree", "--name-only", clonedRef, "--", "snapshot/parts/"],
+        { cwd: workspaceDir },
       );
       const previousTrackerFiles = lsTreeResult.status === 0
         ? lsTreeResult.stdout.toString().split("\n").filter((f) => {
@@ -689,16 +677,12 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
         // Count from the clone: the working tree already holds the new, reduced issue.nt.
         // The served issue part may be split into pieces (issue.nt or issue.NN.nt); read them all.
         const issuePieces = previousTrackerFiles.map((f) => f.trim()).filter((f) => logicalPartName(f) === "issue.nt");
-        const issueShows = issuePieces.map((f) =>
-          spawnSync(
-            "git",
-            ["show", `${clonedRef}:${f}`],
-            { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1024 * 1024 * 1024 },
-          ),
-        );
+        const issueShows = await Promise.all(issuePieces.map((f) =>
+          runGit(["show", `${clonedRef}:${f}`], { cwd: workspaceDir }),
+        ));
         // Only a clone that carries issue.nt can serve issues; a failed read of any piece is unknown, and unknown counts as lost.
         const hasServedIssueNt = issuePieces.length > 0;
-        const readFailed = hasServedIssueNt && issueShows.some((r) => r.status !== 0 || r.error != null);
+        const readFailed = hasServedIssueNt && issueShows.some((r) => r.status !== 0);
         const servedIssueNt = hasServedIssueNt && !readFailed ? issueShows.map((r) => r.stdout.toString()).join("\n") : "";
         // A snapshot written by an older ingest holds the identifier prefix, not the sources.yml key. A zero
         // count is then unreliable: with any served literal that is no tracker key, an empty team is unknown.
@@ -736,10 +720,9 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     // below PART_SHRINK_THRESHOLD of its previous count, or if a tracker part
     // (issue.nt / comment.nt) shrinks at all when the tracker reported a non-zero issue count.
     if ((baseMode && baseline) || (!baseMode && clonedRef && clonedRef !== "unknown")) {
-      const lsAllResult = baseMode ? { status: 0, stdout: Buffer.from(Object.keys(baseline!.parts).join("\n")), stderr: Buffer.from("") } : spawnSync(
-        "git",
+      const lsAllResult: GitResult = baseMode ? { status: 0, stdout: Buffer.from(Object.keys(baseline!.parts).join("\n")), stderr: Buffer.from("") } : await runGit(
         ["ls-tree", "--name-only", "-r", clonedRef, "--", "snapshot/parts/"],
-        { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"] },
+        { cwd: workspaceDir },
       );
       if (lsAllResult.status !== 0) {
         throw new Error(
@@ -774,15 +757,14 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
           // Customer git show buffers the entire file; base mode uses the envelope count.
           // Switch to git cat-file --batch streaming if parts grow beyond tens of MB.
           let prevLines = baseMode ? baseline!.parts[partName] : 0;
-          let prevFailure: ReturnType<typeof spawnSync> | null = null;
+          let prevFailure: GitResult | null = null;
           let failedPath = "";
           for (const partPath of baseMode ? [] : partPaths) {
-            const prevShowResult = spawnSync(
-              "git",
+            const prevShowResult = await runGit(
               ["show", `${clonedRef}:${partPath}`],
-              { cwd: workspaceDir, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1024 * 1024 * 1024 },
+              { cwd: workspaceDir },
             );
-            if (prevShowResult.status !== 0 || prevShowResult.error != null) {
+            if (prevShowResult.status !== 0) {
               prevFailure = prevShowResult;
               failedPath = partPath;
               break;
@@ -931,7 +913,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
         `snapshot age stamp has unrecognised format "${currentStamp}" — expected YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DDTHH:MM:SS+HH:MM`,
       );
     }
-    const previousStamp = baseMode ? null : readPreviousStamp(workspaceDir, clonedRef);
+    const previousStamp = baseMode ? null : await readPreviousStamp(workspaceDir, clonedRef);
     // previousStamp null means no prior snapshot exists: any new stamp is accepted.
     if (previousStamp !== null) {
       if (!ISO_STAMP_RE.test(previousStamp)) {
@@ -964,7 +946,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     const teamCounts = Array.isArray(rawTeamCounts) ? (rawTeamCounts as Array<{ team: string; count: number }>) : [];
     // Read once and reuse for both the report and the learnings classification below,
     // so the two can never disagree about counts.
-    const secondaryRepoOutcomes = baseMode ? [] : readSecondaryRepoOutcomes(workspaceDir);
+    const secondaryRepoOutcomes = baseMode ? [] : await readSecondaryRepoOutcomes(workspaceDir);
     const ingestWarnings = readIngestWarnings(workspaceDir);
     const sources = mergeSources(
       parseSourceResults(trackerOutputs.teamResults),
@@ -1061,24 +1043,21 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     }
 
     // ── 5. Commit snapshot/ ──────────────────────────────────────────────────
-    runGit(workspaceDir, ["config", "user.name", "ai-implement[bot]"], githubToken, "git config user.name");
-    runGit(
+    await runGitOrThrow(workspaceDir, ["config", "user.name", "ai-implement[bot]"], githubToken, "git config user.name");
+    await runGitOrThrow(
       workspaceDir,
       ["config", "user.email", "ai-implement[bot]@users.noreply.github.com"],
       githubToken,
       "git config user.email",
     );
-    runGit(workspaceDir, ["add", "snapshot/"], githubToken, "git add snapshot/");
+    await runGitOrThrow(workspaceDir, ["add", "snapshot/"], githubToken, "git add snapshot/");
     if (context.data.kgSourcesYml || scope.addedRepos.length > 0 || scope.addedTeams.length > 0) {
       // kg-scope-reconcile already wrote sources.yml earlier in this run; stage it
       // alongside the snapshot so a scope-only refresh still counts as staged below.
-      runGit(workspaceDir, ["add", "sources.yml"], githubToken, "git add sources.yml");
+      await runGitOrThrow(workspaceDir, ["add", "sources.yml"], githubToken, "git add sources.yml");
     }
 
-    const staged = spawnSync("git", ["diff", "--cached", "--quiet"], {
-      cwd: workspaceDir,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const staged = await runGit(["diff", "--cached", "--quiet"], { cwd: workspaceDir });
     if (staged.status === 0) {
       // Nothing staged: snapshot/ unchanged since clone — treat as stale.
       throw new KgSnapshotStaleError(
@@ -1087,8 +1066,8 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     }
 
     const commitMessage = buildCommitMessage(stats);
-    runGit(workspaceDir, ["commit", "-m", commitMessage], githubToken, "git commit");
-    const commitSha = resolveHeadSha(workspaceDir);
+    await runGitOrThrow(workspaceDir, ["commit", "-m", commitMessage], githubToken, "git commit");
+    const commitSha = await resolveHeadSha(workspaceDir);
 
     // ── 6. Push to a per-refresh branch and open the refresh PR ──────────────
     // Refresh the dispatch-time token immediately before the push — the same
@@ -1116,7 +1095,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     // that was dependency-auth's read-only token (403). Set through git config,
     // never printed; runGit redacts the token.
     if (repoOwner && repoRepo) {
-      runGit(
+      await runGitOrThrow(
         workspaceDir,
         ["remote", "set-url", "origin", `https://x-access-token:${activeGithubToken}@github.com/${repoOwner}/${repoRepo}.git`],
         activeGithubToken,
@@ -1126,7 +1105,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     // The branch is new per refresh (stamped), so the lease's expected value is
     // "ref must not currently exist" — an explicit empty expected-sha, not the
     // ambiguous bare form, since there is no local tracking ref for a brand-new branch.
-    runGit(
+    await runGitOrThrow(
       workspaceDir,
       ["push", "origin", `HEAD:refs/heads/${branchName}`, `--force-with-lease=refs/heads/${branchName}:`],
       activeGithubToken,

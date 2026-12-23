@@ -16,6 +16,16 @@ import {
 } from "../../restate/kg-refresh-workflow.js";
 import { registerOwnedRunContract } from "./owned-run-contract.js";
 import {
+  registerServedRunnerContract,
+  type ServedRunnerAdapter,
+  type ServedRunnerHandle,
+} from "./served-runner-contract.js";
+import { recordUsage } from "../../agent-usage.js";
+import { appendLogIfAbsent } from "../../log.js";
+import * as http2 from "node:http2";
+import { createEndpointHandler } from "@restatedev/restate-sdk/node";
+import { createRunnerService } from "../../runner-service.js";
+import {
   VARIANTS, callObject, cancelInvocation, attachWorkflow, callService, callWorkflow, eventually, gate, queryInvocations, settle,
   startRetryEnabled, startVariants, stopAll,
   journalEntries, journalEntryNames, journalText, journaledRunResult,
@@ -31,7 +41,7 @@ describe("KgRefresh durable workflow", () => {
   const f = createKgRefreshFixture();
   f.installHooks();
   const {
-    baseVariants, startBaseVariants, frozenTarget, buildEnvelopeInputs, stardogTokensUsed, stardog, packageFixture, readBaseline, baseExternalEffects, state, rail, mergePullRequestFn, deleteBranchFn, postOrUpdateStickyCommentFn, setCommitStatusFn, persistSnapshotShaFn, scenarios, appendJobLogCalls, resolveExecutionModeCalls, recordedDetails, armedNonces, dispatchedNonces, dispatchTimes, dispatchResults, fakeNonce, dispatchedIds, dispatchThrowAfterCommit, dispatchThrowOnce, dispatchedTokens, dispatchedEnvelopes, mintedDispatchIds, persistCalls, onOutcomeCalls, closeRowFake, markJobHeldFake, reopenHeldJobFake, closeRowsFor, closeRowFor, outcomesFor, newTriggerId, makeScenario, claimCalls, attachCalls, attachRequests, flyMachineProfile, ghaRunProfile, projectionFakes, stopCalls, machineReads, machineReadCalls, machineReadGates, dispatchFn, buildEnvelopeFn, resolveDispatchRecordFn, getWorkflowRunStatusFn, findRunByTitleFn, cancelWorkflowRunFn, readMachineRunFn, stopMachineRunFn, workflow, deadlineWorkflow, bootstrapOnlyWorkflow, kgRepo, starter, triggerViaKgRepo, kgRepoStatus, workflowDispatched, runWorkflow,
+    baseVariants, startBaseVariants, frozenTarget, buildEnvelopeInputs, stardogTokensUsed, stardog, packageFixture, readBaseline, baseExternalEffects, state, rail, mergePullRequestFn, deleteBranchFn, postOrUpdateStickyCommentFn, setCommitStatusFn, persistSnapshotShaFn, scenarios, appendJobLogCalls, resolveExecutionModeCalls, recordedDetails, armedNonces, dispatchedNonces, dispatchTimes, dispatchResults, fakeNonce, dispatchedIds, dispatchThrowAfterCommit, dispatchThrowOnce, dispatchedTokens, dispatchedEnvelopes, mintedDispatchIds, persistCalls, onOutcomeCalls, rowState, closeRowFake, markJobHeldFake, reopenHeldJobFake, closeRowsFor, closeRowFor, outcomesFor, newTriggerId, makeScenario, claimCalls, attachCalls, attachRequests, flyMachineProfile, ghaRunProfile, projectionFakes, stopCalls, machineReads, machineReadCalls, machineReadGates, dispatchFn, buildEnvelopeFn, resolveDispatchRecordFn, getWorkflowRunStatusFn, findRunByTitleFn, cancelWorkflowRunFn, readMachineRunFn, stopMachineRunFn, workflow, deadlineWorkflow, bootstrapOnlyWorkflow, kgRepo, starter, triggerViaKgRepo, kgRepoStatus, workflowDispatched, runWorkflow,
   } = f;
 
   let baseEnvs: Awaited<ReturnType<typeof startBaseVariants>>;
@@ -1226,6 +1236,21 @@ describe("KgRefresh durable workflow", () => {
         { dispatchId: triggerId, details: { logsUrl: `https://example.test/runs/${runId}`, workflowRunId: runId } },
       ]);
     }, 30_000);
+
+    it.each(VARIANTS.map(([label]) => label))("AII-2546: a Fly run passes the sender's machine size to recordDispatchDetails (%s)", async (label) => {
+      const env = envFor(label);
+      const triggerId = newTriggerId();
+      const runId = state.runIdCounter++;
+      const machineSize = { cpuKind: "performance", cpus: 7, memoryMb: 14336 };
+      makeScenario(triggerId, { dispatchOutcome: "accepted", runId, executionMode: "fly-machines", machineSize });
+      const done = runWorkflow(env.baseUrl(), triggerId);
+      await eventually(() => scenarios.get(triggerId)!.dispatchCalls >= 1, (ok) => ok, { label: "dispatch" });
+      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", SUCCESS_REPORT);
+      await done;
+      expect(recordedDetails.filter((d) => d.dispatchId === triggerId)).toEqual([
+        { dispatchId: triggerId, details: { machineId: `job-${triggerId}`, logsUrl: `https://example.test/runs/${runId}`, workflowRunId: runId, machineSize } },
+      ]);
+    }, 30_000);
   });
 
   // ---- AII-1066: bounded reads (watch-N, reconcile-N, watch-cancel-N, reconcile-cancel-N) ----
@@ -1361,6 +1386,259 @@ describe("KgRefresh durable workflow", () => {
     },
     deadlineEnvFor,
   );
+
+  // The served-runner contract (AII-2480/2532): the KgRefresh workflow on Fly and local Docker.
+  // Its one stop is also its cleanup (`endServedRunner`), and a cancelled refresh sends no outcome
+  // notice. The intake is the real `acceptOwnedRunReport`; its usage write is the fixture's seam.
+  function servedReason(outcome: RefreshOutcome): string {
+    const conclusion = outcome.conclusion;
+    if (conclusion === "operator_cancelled") return "cancelled";
+    if (conclusion === "dispatch_rejected") return "launch_rejected";
+    if (conclusion === "bootstrap_timeout" || conclusion === "timed_out") return "deadline_exceeded";
+    return "finalized";
+  }
+
+  const servedAdapter: ServedRunnerAdapter = {
+    name: "KgRefresh",
+    service: "KgRefresh",
+    intakePolicy: "release",
+    cancelResolves: true,
+    stopIsCleanup: true,
+    cancelOutcomeNotice: false,
+    tokenSentinels: ["served-token", "served-token-progress", "served-token-publication"],
+    resultBody: (ctx) => ({
+      phase: "kg-refresh", outcome: "success", comments: [],
+      snapshotPr: 42, snapshotCommit: "deadbeef1234", snapshotBranch: "kg-refresh/snapshot-42",
+      usage: reportedUsage(ctx.key),
+    }),
+    start(ctx) {
+      const { key, backend, scenario, env } = ctx;
+      state.serveDispatch = true;
+      state.contractTokenSentinel = "served-token";
+      state.servedKeys.add(key);
+      const startedGate = scenario === "deadline" ? gate("served kg-refresh started") : undefined;
+      makeScenario(key, {
+        executionMode: backend,
+        serve: true,
+        runnerUri: scenario === "exited" || scenario === "bootstrap-timeout" ? null : ctx.runnerUri,
+        runnerState: scenario === "exited" ? "ended" : "started",
+        registrationRejected: scenario === "rejected",
+        adminUrl: env.adminAPIBaseUrl(),
+        startedGate,
+        intakeFails: scenario === "intake-failure",
+        credentials: ctx.credentials,
+      });
+      const recorded: string[] = [];
+      state.contractCalls = recorded;
+      state.contractLogs.set(key, recorded);
+      const done = runWorkflow(env.baseUrl(), key).then((outcome) => ({ reason: servedReason(outcome) }));
+      done.catch(() => undefined);
+      return {
+        runId: `job-${key}`,
+        done,
+        attach: () => attachWorkflow<RefreshOutcome>(env.baseUrl(), "KgRefresh", key),
+        read: async () => {
+          const status = await callWorkflow<{ step: string | null }>(env.baseUrl(), "KgRefresh", key, "status");
+          return { step: status.step };
+        },
+        totalDeadlineMs: scenario === "deadline" ? TOTAL_DEADLINE_MS : 0,
+        startedStepReachedAt: () => scenarios.get(key)?.startedGateReachedAt ?? 0,
+        awaitStartedStep: async () => { await startedGate!.reached(); },
+        releaseStartedStep: () => { startedGate!.release(); },
+        tickMs: WATCH_INTERVAL_MS,
+        longWaitThresholdMs: 300,
+        // The refresh pipeline reports no model call; the unresponsive scenario seeds one directly.
+        // The row is what makes `recordUsage` keep an unconfigured dispatch's calls.
+        seedModelCall: async () => {
+          appendLogIfAbsent({ issueId: "kg-refresh", phase: "kg-refresh", dispatchId: key, executionMode: backend, repo: KG_SOURCE_REPO });
+          recordUsage(key, reportedUsage(key, 12, 1, [1]));
+        },
+        storedModelCalls: () => storedRows(key).length,
+        // KgRefresh has no recovery object, so a failed intake keeps no stored result.
+        storedResult: () => false,
+      } satisfies ServedRunnerHandle;
+    },
+    calls: (key) => [...(state.contractLogs.get(key) ?? [])],
+  };
+
+  registerServedRunnerContract(servedAdapter, (label, scenario) => {
+    const envsForScenario = scenario === "deadline" ? deadlineEnvs
+      : scenario === "bootstrap-timeout" ? bootstrapEnvs
+      : envs;
+    const env = envsForScenario.get(label);
+    if (!env) throw new Error(`missing Restate variant ${label}`);
+    return env;
+  });
+
+  /** A real `Runner_<key>` endpoint with the real runner service and a fake kg-refresh pipeline. */
+  async function startKgRunner(
+    key: string,
+    pipeline: NonNullable<Parameters<typeof createRunnerService>[0]["runKgRefresh"]>,
+  ): Promise<{ uri: string; close: () => Promise<void> }> {
+    const service = createRunnerService({
+      runId: key,
+      env: { RUNNER_PHASE: "kg-refresh" } as NodeJS.ProcessEnv,
+      runKgRefresh: pipeline,
+    });
+    const sessions = new Set<http2.ServerHttp2Session>();
+    const server = http2.createServer(createEndpointHandler({ services: [service] }));
+    server.on("session", (session) => { sessions.add(session); session.on("close", () => sessions.delete(session)); });
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    const port = (server.address() as { port: number }).port;
+    return {
+      uri: `http://127.0.0.1:${port}`,
+      close: async () => { await new Promise<void>((resolve) => { server.close(() => resolve()); for (const session of sessions) session.destroy(); }); },
+    };
+  }
+
+  // A served runner that dies: the call fails, the workflow reads the machine once and names its exit.
+  it.each(["fly-machines", "local-docker"] as const)(
+    "AII-2532: a served runner that dies ends dispatch_lost naming the machine exit (%s)",
+    async (backend) => {
+      const env = envFor("strict");
+      const triggerId = newTriggerId();
+      state.serveDispatch = true;
+      state.servedKeys.add(triggerId);
+      const sc = makeScenario(triggerId, {
+        executionMode: backend, serve: true, runnerState: "started", adminUrl: env.adminAPIBaseUrl(),
+      });
+      machineReads.set(triggerId, [{ state: "ended", exit: { exitCode: 137, signal: 9, oomKilled: true, timestamp: 1 } }]);
+      const runner = await startKgRunner(triggerId, async () => { throw new Error("the kg pipeline died"); });
+      sc.runnerUri = runner.uri;
+      stopCalls.length = 0;
+      try {
+        const outcome = await runWorkflow(env.baseUrl(), triggerId);
+        expect(outcome.conclusion).toBe("dispatch_lost");
+        if (backend === "fly-machines") expect(outcome.detail).toBe("machine stopped with no report (exit 137, signal 9, oomKilled)");
+        expect(stopCalls.filter((call) => call.jobId === `job-${triggerId}`)).toHaveLength(1);
+      } finally {
+        await runner.close();
+      }
+    }, 30_000);
+
+  // A Restate cancel while the registration is still retrying: it is seen when registration ends,
+  // at the latest at the bootstrap deadline, and the machine is stopped once.
+  it("AII-2532: a Restate cancel during the served registration ends operator_cancelled and stops the machine", async () => {
+    const env = bootstrapEnvFor("strict");
+    const triggerId = newTriggerId();
+    state.serveDispatch = true;
+    state.servedKeys.add(triggerId);
+    makeScenario(triggerId, {
+      executionMode: "fly-machines", serve: true, runnerUri: null, runnerState: "started", adminUrl: env.adminAPIBaseUrl(),
+    });
+    stopCalls.length = 0;
+    const done = runWorkflow(env.baseUrl(), triggerId);
+    done.catch(() => undefined);
+    await workflowDispatched(triggerId);
+    const rows = await eventually(
+      () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'KgRefresh' AND target_service_key = '${triggerId}' AND target_handler_name = 'run'`),
+      (found) => found.length === 1,
+      { label: "the run invocation" },
+    );
+    await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    await done.catch(() => undefined);
+    const row = await closeRowFor(triggerId);
+    expect(row.conclusion).toBe("operator_cancelled");
+    expect(stopCalls.filter((call) => call.jobId === `job-${triggerId}`)).toHaveLength(1);
+  }, 30_000);
+
+  // An operator Stop while the registration is still retrying: the cancel signal is seen when
+  // registration ends, and the machine is stopped once.
+  it("AII-2532: an operator Stop during the served registration ends operator_cancelled and stops the machine", async () => {
+    const env = bootstrapEnvFor("strict");
+    const triggerId = newTriggerId();
+    state.serveDispatch = true;
+    state.servedKeys.add(triggerId);
+    makeScenario(triggerId, {
+      executionMode: "fly-machines", serve: true, runnerUri: null, runnerState: "started", adminUrl: env.adminAPIBaseUrl(),
+    });
+    stopCalls.length = 0;
+    const done = runWorkflow(env.baseUrl(), triggerId);
+    done.catch(() => undefined);
+    await workflowDispatched(triggerId);
+    await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "cancel", { reason: "operator" });
+    await done.catch(() => undefined);
+    const row = await closeRowFor(triggerId);
+    expect(row.conclusion).toBe("operator_cancelled");
+    expect(stopCalls.filter((call) => call.jobId === `job-${triggerId}`)).toHaveLength(1);
+  }, 30_000);
+
+  // An operator Stop during the served call: the cancel signal ends the run, the runner call is
+  // cancelled and the machine stopped once.
+  it("AII-2532: an operator Stop during the served call ends operator_cancelled and stops the machine", async () => {
+    const env = envFor("strict");
+    const triggerId = newTriggerId();
+    state.serveDispatch = true;
+    state.servedKeys.add(triggerId);
+    const sc = makeScenario(triggerId, {
+      executionMode: "fly-machines", serve: true, runnerState: "started", adminUrl: env.adminAPIBaseUrl(),
+    });
+    const held = gate("served operator stop");
+    const runner = await startKgRunner(triggerId, async (options) => {
+      await held.wait();
+      await options.resultSink?.({ phase: "kg-refresh", outcome: "failure", comments: [], ...GENERIC_FAILURE_REPORT } as never);
+      return { exitCode: 1 };
+    });
+    sc.runnerUri = runner.uri;
+    stopCalls.length = 0;
+    try {
+      const done = runWorkflow(env.baseUrl(), triggerId);
+      done.catch(() => undefined);
+      await workflowDispatched(triggerId);
+      await eventually(async () => (await callWorkflow<{ step: string | null }>(env.baseUrl(), "KgRefresh", triggerId, "status")).step,
+        (step) => step === "wait", { label: "the served wait" });
+      expect(closeRowsFor(triggerId)).toEqual([]);
+      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "cancel", { reason: "operator" });
+      await done.catch(() => undefined);
+      const row = await closeRowFor(triggerId);
+      expect(row.conclusion).toBe("operator_cancelled");
+      expect(stopCalls.filter((call) => call.jobId === `job-${triggerId}`)).toHaveLength(1);
+    } finally {
+      held.release();
+      await runner.close();
+    }
+  }, 30_000);
+
+  // A served held refresh on Fly: the runner ends before the gate, and the row becomes awaiting_decision.
+  it("AII-2532: a served held refresh on Fly stops the runner and moves the row to awaiting_decision", async () => {
+    const env = envFor("strict");
+    state.serveDispatch = true;
+    let runner: { uri: string; close: () => Promise<void> } | undefined;
+    let servedTriggerId: string | undefined;
+    state.pendingContractScenario = (triggerId) => {
+      servedTriggerId = triggerId;
+      const sc = makeScenario(triggerId, {
+        executionMode: "fly-machines", serve: true, runnerUri: null, runnerState: "started", adminUrl: env.adminAPIBaseUrl(),
+      });
+      state.servedKeys.add(triggerId);
+      void startKgRunner(triggerId, async (options) => {
+        await options.resultSink?.({
+          phase: "kg-refresh", outcome: "failure", comments: [],
+          failureCode: "KG_SNAPSHOT_HELD", failureReason: "held for a decision",
+          snapshotPr: 77, snapshotBranch: "kg-refresh/held-77",
+        });
+        return { exitCode: 0 };
+      }).then((started) => { runner = started; sc.runnerUri = started.uri; });
+      return sc;
+    };
+    stopCalls.length = 0;
+    try {
+      const triggered = await triggerViaKgRepo(env.baseUrl());
+      if (!("triggerId" in triggered) || "status" in triggered) throw new Error("a KgRepo marker was already held");
+      await eventually(() => rowState.get(triggered.triggerId), (row) => row?.conclusion === "awaiting_decision",
+        { label: "the row awaiting_decision", timeoutMs: 20_000 });
+      expect(rowState.get(triggered.triggerId)).toMatchObject({ status: "completed", conclusion: "awaiting_decision" });
+      expect(stopCalls.filter((call) => call.jobId === `job-${triggered.triggerId}`)).toHaveLength(1);
+      expect(servedTriggerId).toBe(triggered.triggerId);
+      // Clear the hold, so a later scenario in this file does not find the marker held.
+      await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "decide", { triggerId: triggered.triggerId, action: "cancel" });
+      await eventually(() => kgRepoStatus(env.baseUrl()), (marker) => marker === null,
+        { label: "the held marker cleared", timeoutMs: 20_000 });
+    } finally {
+      state.pendingContractScenario = null;
+      await runner?.close();
+    }
+  }, 30_000);
 
   it.each(VARIANTS.map(([label]) => label))("AII-1046: a GitHub Actions timeout never calls stopMachineRun (%s)", async (label) => {
     const env = deadlineEnvFor(label);

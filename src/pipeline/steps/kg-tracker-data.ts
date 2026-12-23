@@ -58,6 +58,8 @@ interface TrackerIssue {
   title: string;
   description: string;
   branchName: string | null;
+  /** When the issue was created, UTC ISO-8601, or null/absent when the tracker gave no usable date. */
+  createdAt?: string | null;
   state: { name: string; type: string };
   labels: { nodes: Array<{ name: string }> };
   project: { name: string } | null;

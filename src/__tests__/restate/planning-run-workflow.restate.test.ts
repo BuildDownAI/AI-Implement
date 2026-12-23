@@ -1274,15 +1274,22 @@ describe("PlanningRun durable workflow", () => {
   }, 60_000);
 
   it.each(labels)("a cancel while the intake retries closes the row one time and releases one time (%s)", async (label) => {
-    const w = await beginServed(label, { resultIntakeThrows: true });
+    const intakeGate = gate("intake attempt");
+    const w = await beginServed(label, { resultIntakeThrows: true, intakeGate });
     await waitForStep(w.read, "wait");
     w.runner.finish();
     const env = serveRuns.get(label)!;
-    await eventually(() => w.sc.contractLog, (log) => log.includes("accept-result"), { label: "the first intake attempt" });
-    const rows = await eventually(
-      () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'PlanningRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`),
-      (found) => found.length === 1, { label: "the run invocation" });
-    await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    try {
+      // The gate proves the cancel lands while the intake is in flight, never after the run
+      // already closed (which would make `cancelInvocation` answer 409 on a slow CI shard).
+      await intakeGate.reached();
+      const rows = await eventually(
+        () => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'PlanningRun' AND target_service_key = '${w.dispatchId}' AND target_handler_name = 'run'`),
+        (found) => found.length === 1, { label: "the run invocation" });
+      await cancelInvocation(env.adminAPIBaseUrl(), String(rows[0].id));
+    } finally {
+      intakeGate.release();
+    }
     await eventually(() => releasesOf(w.dispatchId), (reasons) => reasons.length === 1, { label: "the release after the cancel" });
     expect(w.sc.finishCalls).toHaveLength(1);
     expect(w.sc.contractLog.some((call) => call.startsWith("cleanup:"))).toBe(true);

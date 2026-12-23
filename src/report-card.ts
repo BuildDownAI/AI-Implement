@@ -81,6 +81,7 @@ export interface RepoAggregate {
   merged: number;
   avgPasses: number | null;
   costUsd: number | null;
+  estimatedCostUsd: number | null;
 }
 
 export interface PlanningCohort {
@@ -148,6 +149,7 @@ export interface AbTestSize {
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
+  selections: Array<{ provider: string; model: string; jobs: number }>;
   issues: number;
   movedIssues: number;
   cacheReadTokens: number | null;
@@ -189,6 +191,7 @@ export interface FleetReport {
     dispatches: number;
     consecutiveFailures: number;
   }>;
+  dataStartsAt: number | null;
 }
 
 // ---- Internal types ----
@@ -1138,7 +1141,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
-      return { provider: labels("provider"), model: labels("model"),
+      // Every stored selection among the eligible rows, distinct after the same
+      // normalization the labels use, with the number of rows that used it.
+      const selectionCounts = new Map<string, { provider: string; model: string; jobs: number }>();
+      for (const row of eligibleRows) {
+        if (!row.selection) continue;
+        const provider = cut(row.selection.provider);
+        const model = cut(row.selection.model);
+        const key = JSON.stringify([provider, model]);
+        const entry = selectionCounts.get(key);
+        if (entry) entry.jobs++;
+        else selectionCounts.set(key, { provider, model, jobs: 1 });
+      }
+      const selections = [...selectionCounts.values()].sort((a, b) =>
+        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model));
+      return { provider: labels("provider"), model: labels("model"), selections,
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
         ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,
         stageAvgDurationMs: completed.length ? completed.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / completed.length : null };
@@ -1157,7 +1174,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       failed: number;
       totalPasses: number;
       passCount: number;
-      costUsd: number | null;
+      totals: CallTotals;
     }
   >();
 
@@ -1172,7 +1189,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         failed: 0,
         totalPasses: 0,
         passCount: 0,
-        costUsd: null,
+        totals: { tokensIn: null, tokensOut: null, costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0 },
       });
     }
     const agg = repoMap.get(d.repo)!;
@@ -1194,8 +1211,21 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         agg.totalPasses += stats.passes;
         agg.passCount++;
       }
-      if (stats.costUsd != null) agg.costUsd = (agg.costUsd ?? 0) + stats.costUsd;
     }
+  }
+
+  // The repo cost uses the same call rows as byModel, so both tables agree. Every
+  // phase counts, planning included; the window above guarantees each call has one repo.
+  const repoByDispatchId = new Map<string, string>();
+  for (const d of dispatches) {
+    if (d.dispatch_id !== null) repoByDispatchId.set(d.dispatch_id, d.repo);
+  }
+  for (const row of calls) {
+    const repo = repoByDispatchId.get(row.dispatch_id);
+    if (repo === undefined) continue;
+    const agg = repoMap.get(repo);
+    if (!agg) continue;
+    addCallTotals(agg.totals, toInvocationWithUsage(row), prices);
   }
 
   // Merged count per repo
@@ -1203,7 +1233,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
   try {
     mergedByRepoRows = db
       .prepare(
-        `SELECT dl.repo, COUNT(*) as cnt
+        `SELECT dl.repo, COUNT(DISTINCT dl.issue_identifier) as cnt
          FROM dispatch_log dl
          WHERE dl.dispatched_at >= ?
            AND dl.repo IS NOT NULL AND dl.repo NOT LIKE 'test-org/%'
@@ -1233,7 +1263,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       failed: agg.failed,
       merged: mergedByRepo.get(repo) ?? 0,
       avgPasses: agg.passCount > 0 ? agg.totalPasses / agg.passCount : null,
-      costUsd: agg.costUsd,
+      costUsd: agg.totals.costUsd,
+      estimatedCostUsd: agg.totals.estimatedCostUsd,
     });
   }
 
@@ -1421,6 +1452,7 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     planning: { planned: cohortFor(true), unplanned: cohortFor(false) },
     escapeRate,
     runaways,
+    dataStartsAt: dispatches[0]?.dispatched_at ?? null,
   };
 }
 

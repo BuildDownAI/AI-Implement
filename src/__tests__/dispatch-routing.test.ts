@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi, onTestFinished } from "vitest";
+import crypto from "node:crypto";
 import { resolveExecutionPath, resolveExecutionBackend } from "../runner-mode.js";
 import type * as DedupModule from "../dedup.js";
 import type * as GateModule from "../dispatch-gate.js";
@@ -162,16 +163,6 @@ describe("shouldReleaseAdmissionOnDispatchError", () => {
 });
 
 describe("resolveExecutionPath", () => {
-  describe("shadow mode", () => {
-    it("returns both for shadow + github-actions mapping", () => {
-      expect(resolveExecutionPath("shadow", "github-actions")).toBe("both");
-    });
-
-    it("returns both for shadow + fly-machines mapping", () => {
-      expect(resolveExecutionPath("shadow", "fly-machines")).toBe("both");
-    });
-  });
-
   describe("gha override", () => {
     it("returns github-actions for gha + github-actions mapping", () => {
       expect(resolveExecutionPath("gha", "github-actions")).toBe("github-actions");
@@ -214,14 +205,10 @@ describe("resolveExecutionPath", () => {
 });
 
 describe("resolveExecutionBackend", () => {
-  describe("shadow mode — collapses to GHA-only (no double-posting Linear comments)", () => {
-    it("returns github-actions for shadow + github-actions mapping", () => {
-      expect(resolveExecutionBackend("shadow", "github-actions")).toBe("github-actions");
-    });
-
-    it("returns github-actions for shadow + fly-machines mapping", () => {
-      expect(resolveExecutionBackend("shadow", "fly-machines")).toBe("github-actions");
-    });
+  it.each(["default", "gha", "fly", "local"] as const)("equals resolveExecutionPath under %s", (mode) => {
+    for (const mapping of ["github-actions", "fly-machines"] as const) {
+      expect(resolveExecutionBackend(mode, mapping)).toBe(resolveExecutionPath(mode, mapping));
+    }
   });
 
   describe("gha override", () => {
@@ -266,8 +253,8 @@ describe("resolveExecutionBackend", () => {
 });
 
 // AII-783: acquireDispatch (src/dispatch-gate.ts) is the transactional final authority
-// called by dispatchGitHubActions, PlanningRun reservation, and
-// dispatchSession (shared by the Fly/local-docker paths for both phases). These tests
+// called by the ImplementationRun reservation, PlanningRun reservation, and
+// dispatchSession (shared by the Fly/local-docker planning path). These tests
 // exercise it the way two genuinely different dispatch entry points would — one team,
 // one shared SQLite connection, concurrent-in-a-tick candidates — to show a single free
 // slot cannot be spent twice regardless of which entry point claims it first.
@@ -279,7 +266,7 @@ describe("acquireDispatch — cross-entry-point admission (poll loop vs. another
   });
 
   it("an implementation (GHA) dispatch and a planning (GHA) dispatch for the same team cannot both claim the last slot", () => {
-    // Simulates dispatchGitHubActions (implementation) racing PlanningRun reservation for two different candidates in the same poll tick, with the team at its
+    // Simulates the ImplementationRun reservation racing the PlanningRun reservation for two different candidates in the same poll tick, with the team at its
     // last free slot.
     const implementation = gate.acquireDispatch({
       dispatchId: "impl-1",
@@ -306,8 +293,7 @@ describe("acquireDispatch — cross-entry-point admission (poll loop vs. another
   });
 
   it("a Fly-Machines dispatch and a local-Docker dispatch for the same team cannot both claim the last slot", () => {
-    // Simulates dispatchFlyMachine racing dispatchLocalDocker — both flow through the
-    // shared dispatchSession core, but are distinct call sites in src/index.ts.
+    // Simulates two session backends racing through the shared dispatchSession core.
     const fly = gate.acquireDispatch({
       dispatchId: "fly-1",
       issueId: "AII-200",
@@ -386,8 +372,8 @@ describe("acquireDispatch — cross-entry-point admission (poll loop vs. another
 // post-launch, verified-terminal-via-monitor release half. Nothing previously exercised
 // the *other* half the review named explicitly: a throw between acquire and the real
 // launch call (e.g. an installation-token mint failure) must be classified as a
-// definitive non-launch and release the reservation, via the real dispatchGitHubActions /
-// dispatchLocalDocker entry points rather than a stub. Only the external launch call
+// definitive non-launch and release the reservation, via the real dispatchSession /
+// launchImplementationLocalSession entry points rather than a stub. Only the external launch call
 // (getInstallationToken, startLocalRunnerContainer) is mocked; dedup/log/dispatch-breaker/
 // dispatch-admission/dispatch-gate all run for real against a test database, so a
 // regression that silently swallowed-without-releasing (or double-released) the
@@ -400,6 +386,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
     githubAppAuth: () => import("../github-app-auth.js"),
     localDocker: () => import("../local-docker.js"),
     planningLaunch: () => import("../planning-launch.js"),
+    implementationLaunch: () => import("../implementation-launch.js"),
     indexModule: () => import("../index.js"),
   };
   let dedup: typeof DedupModule;
@@ -409,6 +396,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
   let githubAppAuth: typeof import("../github-app-auth.js");
   let localDocker: typeof import("../local-docker.js");
   let planningLaunch: typeof import("../planning-launch.js");
+  let implementationLaunch: typeof import("../implementation-launch.js");
 
   const issue = makeIssue();
   // The poll loop dispatches planning only for a mapping with planning on.
@@ -417,37 +405,34 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
   const prior = { count: 0, lastDispatchedAt: null };
 
   beforeEach(async () => {
-    ({ dedup, gate, admission, githubAppAuth, localDocker, planningLaunch, indexModule } = (await testDb({ modules: loaders })).modules);
+    ({ dedup, gate, admission, githubAppAuth, localDocker, planningLaunch, implementationLaunch, indexModule } = (await testDb({ modules: loaders })).modules);
   });
 
-  it("dispatchGitHubActions: an installation-token mint failure after acquire releases the reservation", async () => {
-    vi.mocked(githubAppAuth.getInstallationToken).mockRejectedValue(new Error("mint failed"));
-
-    await expect(
-      indexModule.dispatchGitHubActions(makeAppConfig(), provider, issue, mapping, prior, "default", mapping.defaultBranch, null),
-    ).rejects.toThrow("mint failed");
-
-    // The exact reservation (same issue, same team) is free again, not just the count —
-    // proving occupancy was released, not only capacity.
-    const retry = gate.acquireDispatch({
-      dispatchId: "retry-gha",
-      issueId: issue.id,
-      issueIdentifier: issue.identifier,
-      kind: "implementation",
-      teamKey: issue.scopeKey,
-      maxInProgressAiIssues: 1,
-      backend: "github-actions",
+  /** The local implementation launch through the live functions: dispatchSession owns admission, the launcher owns the launch. */
+  function dispatchLocal(cfg = makeAppConfig()) {
+    return indexModule.dispatchSession(cfg, provider, issue, mapping, prior, "default", {
+      phase: "implementation",
+      tokenTtlSeconds: 60,
+      doMarkDispatched: true,
+      backendKind: "local-docker",
+      managedAuth: { runtime: undefined as never, workflowFile: mapping.workflowFile },
+      isDefinitiveLaunchFailure: () => false,
+      branchInfo: { fieldValue: null, defaultBranch: mapping.defaultBranch },
+      backend: async (input) => {
+        const launched = await implementationLaunch.launchImplementationLocalSession({
+          config: cfg, issue, mapping, baseBranch: mapping.defaultBranch, input,
+          isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+        });
+        return { ...launched, ghToken: "" };
+      },
     });
-    expect(retry.ok).toBe(true);
-  });
+  }
 
-  it("dispatchLocalDocker: a throw before markLaunchAttempted (installation-token mint failure) releases the reservation", async () => {
+  it("dispatchSession: a throw before markLaunchAttempted (installation-token mint failure) releases the reservation", async () => {
     vi.mocked(githubAppAuth.getScopedInstallationToken).mockRejectedValue(new Error("mint failed"));
     const config = makeAppConfig({ anthropicApiKey: "sk-test" });
 
-    await expect(
-      indexModule.dispatchLocalDocker(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null),
-    ).rejects.toThrow("mint failed");
+    await expect(dispatchLocal(config)).rejects.toThrow("mint failed");
 
     expect(localDocker.startLocalRunnerContainer).not.toHaveBeenCalled();
     expect(githubAppAuth.getScopedInstallationToken).toHaveBeenCalledWith("id", "key", mapping.owner, { repositories: [mapping.repo] });
@@ -464,7 +449,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
     expect(retry.ok).toBe(true);
   });
 
-  it("dispatchLocalDocker: a run-token mint failure releases the reservation and never calls the backend", async () => {
+  it("dispatchSession: a run-token mint failure releases the reservation and never calls the backend", async () => {
     vi.mocked(githubAppAuth.getInstallationToken).mockResolvedValue("gh-token");
     const config = makeAppConfig({
       anthropicApiKey: "sk-test",
@@ -474,9 +459,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
     // Make every mint throw without touching the code under test.
     dedup.getDb().exec("DROP TABLE runner_tokens");
 
-    await expect(
-      indexModule.dispatchLocalDocker(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null),
-    ).rejects.toThrow(/runner_tokens/);
+    await expect(dispatchLocal(config)).rejects.toThrow(/runner_tokens/);
 
     expect(localDocker.startLocalRunnerContainer).not.toHaveBeenCalled();
 
@@ -492,7 +475,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
     expect(retry.ok).toBe(true);
   });
 
-  it("dispatchLocalDocker: a throw after markLaunchAttempted (container launch failure) holds the reservation — docker's CLI response can be lost after the container was actually created (AII-783 review, second round, on PR #681)", async () => {
+  it("dispatchSession: a throw after markLaunchAttempted (container launch failure) holds the reservation — docker's CLI response can be lost after the container was actually created (AII-783 review, second round, on PR #681)", async () => {
     vi.mocked(githubAppAuth.getScopedInstallationToken).mockResolvedValue(makeScopedInstallationToken({ token: "gh-token" }));
     vi.mocked(localDocker.startLocalRunnerContainer).mockImplementation(async (input) => {
       input.onBeforeLaunch?.();
@@ -500,9 +483,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
     });
     const config = makeAppConfig({ anthropicApiKey: "sk-test" });
 
-    await expect(
-      indexModule.dispatchLocalDocker(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null),
-    ).rejects.toThrow("docker run failed");
+    await expect(dispatchLocal(config)).rejects.toThrow("docker run failed");
 
     expect(localDocker.startLocalRunnerContainer).toHaveBeenCalledOnce();
     expect(githubAppAuth.getScopedInstallationToken).toHaveBeenCalledWith("id", "key", mapping.owner, { repositories: [mapping.repo] });
@@ -583,7 +564,7 @@ describe("dispatch entry points — pre-launch failure releases the reservation 
 });
 
 // AII-853: Fly and local children boot with a token scoped to the target repository
-// alone, for implementation, shadow and planning dispatches. A narrow-mint failure
+// alone, for implementation and planning dispatches. A narrow-mint failure
 // launches nothing and never substitutes the installation-wide token.
 describe("Fly and local boot tokens are scoped to the target repository (AII-853)", () => {
   let gate: typeof GateModule;
@@ -592,6 +573,7 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
   let localDocker: typeof import("../local-docker.js");
   let flyMachines: typeof import("../fly-machines.js");
   let repoImage: typeof import("../repo-image.js");
+  let implementationLaunch: typeof import("../implementation-launch.js");
 
   // A Jira issue in the AII project, in the snapshot's Ready bucket.
   const issue = makeIssue({ identifier: "AII-853", scopeKey: "AII", nativeStatus: "Ready" });
@@ -625,13 +607,14 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
   const SCOPED_REQUEST = { repositories: ["AI-Implement"] };
 
   beforeEach(async () => {
-    ({ gate, githubAppAuth, localDocker, flyMachines, repoImage, indexModule } = (await testDb({
+    ({ gate, githubAppAuth, localDocker, flyMachines, repoImage, implementationLaunch, indexModule } = (await testDb({
       modules: {
         gate: () => import("../dispatch-gate.js"),
         githubAppAuth: () => import("../github-app-auth.js"),
         localDocker: () => import("../local-docker.js"),
         flyMachines: () => import("../fly-machines.js"),
         repoImage: () => import("../repo-image.js"),
+        implementationLaunch: () => import("../implementation-launch.js"),
         indexModule: () => import("../index.js"),
       },
     })).modules);
@@ -667,8 +650,46 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
     expect(retry.ok).toBe(true);
   }
 
+  function dispatchFlyImpl() {
+    return indexModule.dispatchSession(config, provider, issue, mapping, prior, "default", {
+      phase: "implementation",
+      tokenTtlSeconds: 60,
+      doMarkDispatched: true,
+      backendKind: "fly-machines",
+      managedAuth: { runtime: undefined as never, workflowFile: mapping.workflowFile },
+      isDefinitiveLaunchFailure: () => false,
+      branchInfo: { fieldValue: null, defaultBranch: mapping.defaultBranch },
+      backend: async (input) => {
+        const launched = await implementationLaunch.launchImplementationFlySession({
+          config, issue, mapping, baseBranch: mapping.defaultBranch, input,
+          isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+        });
+        return { ...launched, ghToken: "" };
+      },
+    });
+  }
+
+  function dispatchLocalImpl() {
+    return indexModule.dispatchSession(config, provider, issue, mapping, prior, "default", {
+      phase: "implementation",
+      tokenTtlSeconds: 60,
+      doMarkDispatched: true,
+      backendKind: "local-docker",
+      managedAuth: { runtime: undefined as never, workflowFile: mapping.workflowFile },
+      isDefinitiveLaunchFailure: () => false,
+      branchInfo: { fieldValue: null, defaultBranch: mapping.defaultBranch },
+      backend: async (input) => {
+        const launched = await implementationLaunch.launchImplementationLocalSession({
+          config, issue, mapping, baseBranch: mapping.defaultBranch, input,
+          isGroupingParentDispatch: () => false, dispatchId: input.dispatchId,
+        });
+        return { ...launched, ghToken: "" };
+      },
+    });
+  }
+
   it("Fly implementation boots with the scoped token", async () => {
-    await indexModule.dispatchFlyMachine(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+    await dispatchFlyImpl();
 
     expectScopedOnly();
     const json = flyConfigJson();
@@ -683,7 +704,7 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
     try {
       vi.mocked(repoImage.resolveSessionImage).mockImplementation(async ({ defaultImage }) => ({ image: defaultImage, source: "default" }) as never);
 
-      await indexModule.dispatchFlyMachine(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+      await dispatchFlyImpl();
 
       expect(repoImage.resolveSessionImage).toHaveBeenCalledWith(expect.objectContaining({ defaultImage: STAMP }));
       expect(JSON.parse(flyConfigJson()).config.image).toBe(STAMP);
@@ -692,17 +713,8 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
     }
   });
 
-  it("Fly shadow implementation boots with the scoped token", async () => {
-    await indexModule.dispatchFlyMachine(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null, true);
-
-    expectScopedOnly();
-    const json = flyConfigJson();
-    expect(json).toContain("scoped-token");
-    expect(json).not.toContain("broad-token");
-  });
-
   it("local implementation boots with the scoped token", async () => {
-    await indexModule.dispatchLocalDocker(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+    await dispatchLocalImpl();
 
     expectScopedOnly();
     expect(vi.mocked(localDocker.startLocalRunnerContainer).mock.calls[0]![0]).toEqual(
@@ -713,9 +725,7 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
   it("Fly implementation: a narrow-mint failure launches nothing, falls back to nothing and frees the slot", async () => {
     vi.mocked(githubAppAuth.getScopedInstallationToken).mockRejectedValue(new Error("mint failed"));
 
-    await expect(
-      indexModule.dispatchFlyMachine(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null),
-    ).rejects.toThrow("mint failed");
+    await expect(dispatchFlyImpl()).rejects.toThrow("mint failed");
 
     expect(flyMachines.createMachine).not.toHaveBeenCalled();
     expect(githubAppAuth.getInstallationToken).not.toHaveBeenCalled();
@@ -740,27 +750,29 @@ describe("Fly and local boot tokens are scoped to the target repository (AII-853
 
 // AII-783 review on PR #681 (finding 2): the non-thrown, result.outcome-based release/hold
 // branch — `if (result.outcome === "rejected") admission.release(...)` — had zero coverage
-// in dispatchGitHubActions. This exercises its check: "rejected" (a 4xx GitHub
+// in the launch path. This exercises its check: "rejected" (a 4xx GitHub
 // itself refused) must free the reservation, while "unknown" (e.g. a 5xx or a lost response)
 // must leave it held, since the run may have actually started. Only postWorkflowDispatch and
 // the image/workflow-contract probes are mocked; dedup/log/dispatch-breaker/dispatch-admission/
 // dispatch-gate all run for real against a test database, so the assertions below check the
 // actual reservation state, not a stub's call count.
-describe("dispatchGitHubActions — result.outcome admission release/hold (AII-783 review on PR #681)", () => {
+describe("implementation launch — result.outcome admission release/hold (AII-783 review on PR #681)", () => {
   const loaders = {
     gate: () => import("../dispatch-gate.js"),
     githubAppAuth: () => import("../github-app-auth.js"),
     repoImage: () => import("../repo-image.js"),
     workflowProbe: () => import("../workflow-probe.js"),
     github: () => import("../github.js"),
-    indexModule: () => import("../index.js"),
+    managed: () => import("../managed-dispatch-auth.js"),
+    implementationLaunch: () => import("../implementation-launch.js"),
   };
   let gate: typeof GateModule;
-  let indexModule: typeof import("../index.js");
   let githubAppAuth: typeof import("../github-app-auth.js");
   let repoImage: typeof import("../repo-image.js");
   let workflowProbe: typeof import("../workflow-probe.js");
   let github: typeof import("../github.js");
+  let managed: typeof import("../managed-dispatch-auth.js");
+  let implementationLaunch: typeof import("../implementation-launch.js");
 
   // A Jira issue is dispatched for implementation once its status reads "Plan Approved", and for planning while it reads "Ready".
   const issue = makeIssue({ nativeStatus: "Plan Approved" });
@@ -771,11 +783,10 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
   // keeps this test independent of whether Linear auth env vars happen to be set.
   const provider = jiraProvider();
 
-  const prior = { count: 0, lastDispatchedAt: null };
   const config = makeAppConfig(CALLBACK_CONFIG);
 
   beforeEach(async () => {
-    ({ gate, githubAppAuth, repoImage, workflowProbe, github, indexModule } = (await testDb({ modules: loaders })).modules);
+    ({ gate, githubAppAuth, repoImage, workflowProbe, github, managed, implementationLaunch } = (await testDb({ modules: loaders })).modules);
 
     vi.mocked(githubAppAuth.getInstallationToken).mockResolvedValue("gh-token");
     vi.mocked(repoImage.resolveRunnerImageForDispatch).mockResolvedValue(undefined);
@@ -787,7 +798,54 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
     vi.mocked(workflowProbe.resolveWorkflowContract).mockResolvedValue("legacy");
   });
 
-  it("dispatchGitHubActions: outcome 'rejected' releases the reservation", async () => {
+  /** The GitHub Actions implementation launch through the live functions: the caller owns admission. */
+  function dispatchGha(cfg = config, trustedCredentials?: unknown) {
+    return (async () => {
+      const dispatchId = crypto.randomUUID();
+      const admission = gate.acquireDispatch({
+        dispatchId, issueId: issue.id, issueIdentifier: issue.identifier, kind: "implementation",
+        teamKey: issue.scopeKey, maxInProgressAiIssues: mapping.maxInProgressAiIssues, backend: "github-actions",
+      });
+      if (!admission.ok) return;
+      const managedRuntime = {} as never;
+      let managedDecision: Extract<import("../managed-dispatch-auth.js").ManagedDispatchDecision, { kind: "legacy" | "launch" }> = { kind: "legacy" };
+      if (issue.issueModels !== undefined || managed.isManagedProject(issue.scopeKey, dispatchId)) {
+        let decision: import("../managed-dispatch-auth.js").ManagedDispatchDecision;
+        try {
+          decision = await managed.prepareManagedDispatch(
+            { dispatchId, projectKey: issue.scopeKey, issueModels: issue.issueModels, backend: "github-actions", owner: mapping.owner, repo: mapping.repo, workflowFile: mapping.workflowFile },
+            managedRuntime,
+          );
+        } catch (err) {
+          admission.release("launch_rejected");
+          throw err;
+        }
+        if (decision.kind === "legacy" || decision.kind === "launch") managedDecision = decision;
+        else {
+          admission.release("launch_rejected");
+          if (decision.kind === "refuse") await provider.markImplementationFailed(issue.id, issue.scopeKey, managed.refusalText(decision));
+          return;
+        }
+      }
+      const launch = await implementationLaunch.prepareImplementationLaunch({
+        config: cfg, issue, mapping, dispatchId, baseBranch: mapping.defaultBranch, managedDecision, managedRuntime,
+        trustedCredentials: trustedCredentials as never,
+        resolveRunnerImage: (c, mm, t) => repoImage.resolveRunnerImageForDispatch({
+          owner: mm.owner, repo: mm.repo, token: t, defaultImage: c.sessionImage, runnerImageExplicit: c.runnerImageExplicit,
+        }),
+        isGroupingParentDispatch: () => false,
+      }).catch((err) => {
+        admission.release("launch_rejected");
+        throw err;
+      });
+      return implementationLaunch.launchImplementationRun({
+        config: cfg, provider, issue, mapping, launch, implSentBaseBranch: false, managedDecision, managedRuntime,
+        fireBreakerTrip: async () => {}, onRejected: () => admission.release("launch_rejected"),
+      });
+    })();
+  }
+
+  it("dispatchSession/launchImplementationRun: outcome 'rejected' releases the reservation", async () => {
     vi.mocked(github.postWorkflowDispatch).mockResolvedValue({
       success: false,
       status: 422,
@@ -795,7 +853,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
       outcome: "rejected",
     });
 
-    await indexModule.dispatchGitHubActions(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+    await dispatchGha();
 
     // The exact reservation is free again — a definitive GitHub-side refusal never launched.
     const retry = gate.acquireDispatch({
@@ -810,27 +868,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
     expect(retry.ok).toBe(true);
   });
 
-  it("dispatchGitHubActions keeps the GitHub image default even when a Fly stamp exists", async () => {
-    vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", "registry.fly.io/ai-implement-sessions:deployment-abc");
-    try {
-      vi.mocked(github.postWorkflowDispatch).mockResolvedValue({
-        success: false,
-        status: 422,
-        error: "unexpected inputs",
-        outcome: "rejected",
-      });
-
-      await indexModule.dispatchGitHubActions(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
-
-      expect(repoImage.resolveRunnerImageForDispatch).toHaveBeenCalledWith(
-        expect.objectContaining({ defaultImage: config.sessionImage }),
-      );
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
-  it("dispatchGitHubActions: outcome 'unknown' holds the reservation", async () => {
+  it("dispatchSession/launchImplementationRun: outcome 'unknown' holds the reservation", async () => {
     vi.mocked(github.postWorkflowDispatch).mockResolvedValue({
       success: false,
       status: 503,
@@ -838,7 +876,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
       outcome: "unknown",
     });
 
-    await indexModule.dispatchGitHubActions(config, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+    await dispatchGha();
 
     // An ambiguous failure (the run may have actually started) must not free the slot.
     const retry = gate.acquireDispatch({
@@ -874,7 +912,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
     it("implementation: capable reader gets bearers only in credentials", async () => {
       const { decodeTrustedRunConfig, decodeRunConfig } = await import("../run-config.js");
       vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockResolvedValue(envelopeCaps(true));
-      await indexModule.dispatchGitHubActions(tokenConfig, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+      await dispatchGha(tokenConfig);
       const inputs = sent().inputs;
       const creds = decodeTrustedRunConfig(inputs.run_config!).credentials;
       expect(creds?.resultToken).toBeTruthy();
@@ -888,7 +926,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
     it("implementation: envelope reader without the private marker keeps masked top-level tokens", async () => {
       const { decodeTrustedRunConfig } = await import("../run-config.js");
       vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockResolvedValue(envelopeCaps(undefined));
-      await indexModule.dispatchGitHubActions(tokenConfig, provider, issue, mapping, prior, "default", mapping.defaultBranch, null);
+      await dispatchGha(tokenConfig);
       const inputs = sent().inputs;
       expect(decodeTrustedRunConfig(inputs.run_config!).credentials).toBeUndefined();
       expect(inputs.run_token).toBeTruthy();
@@ -924,7 +962,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
     it.each(failures)("implementation: supplied credentials on %s throw before launch and release admission", async (_n, impl) => {
       vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockImplementation(impl as never);
       await expect(
-        indexModule.dispatchGitHubActions(tokenConfig, provider, issue, mapping, prior, "default", mapping.defaultBranch, null, priv),
+        dispatchGha(tokenConfig, priv),
       ).rejects.toThrow();
       expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
       expect(api.calls).toEqual([]);
@@ -938,7 +976,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
     it("implementation: capable reader carries supplied credentials alongside the bearers", async () => {
       const { decodeTrustedRunConfig } = await import("../run-config.js");
       vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockResolvedValue(caps({ supportsPrivateRunConfig: true }));
-      await indexModule.dispatchGitHubActions(tokenConfig, provider, issue, mapping, prior, "default", mapping.defaultBranch, null, priv);
+      await dispatchGha(tokenConfig, priv);
       const inputs = vi.mocked(github.postWorkflowDispatch).mock.calls[0]![0].inputs;
       const creds = decodeTrustedRunConfig(inputs.run_config!).credentials!;
       expect(creds.attemptToken).toBe("private-attempt-secret");
@@ -948,7 +986,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
 
 
     it.each([
-      ["implementation", () => indexModule.dispatchGitHubActions(tokenConfig, provider, issue, mapping, prior, "default", mapping.defaultBranch, null)],
+      ["implementation", () => dispatchGha(tokenConfig)],
     ])("%s: legacy-contract reader with no protected input still dispatches with legacy inputs", async (_k, call) => {
       vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockResolvedValue(
         { contract: "legacy", supportsRunPublicationToken: false, supportsAttemptCorrelation: false } as never,
@@ -968,7 +1006,7 @@ describe("dispatchGitHubActions — result.outcome admission release/hold (AII-7
         [DISPATCHES]: [githubError(422, 'Unexpected inputs provided: ["issue_identifier"]'), { status: 204 }],
         [RUNS]: { json: { total_count: 0, workflow_runs: [] } },
       }).install();
-      await indexModule.dispatchGitHubActions(tokenConfig, provider, issue, mapping, prior, "default", mapping.defaultBranch, null, priv);
+      await dispatchGha(tokenConfig, priv);
       const dispatchCalls = github422.calls.filter((c) => c.path.endsWith("/dispatches"));
       expect(dispatchCalls).toHaveLength(2);
       const bodies = dispatchCalls.map((c) => JSON.parse(c.body).inputs as Record<string, string>);
@@ -1215,7 +1253,6 @@ describe("preparePlanningDispatch — feature-branch chain resolution (AII-898)"
   // The context's backend is the one dispatchPlanning submits, so a forced runner mode reaches planning only through it.
   it.each([
     ["local", "github-actions", "local-docker"],
-    ["shadow", "fly-machines", "github-actions"],
   ] as const)("under runner mode %s, sends a %s project's planning to %s", async (runnerMode, executionMode, backend) => {
     (await import("../runner-mode.js")).setRunnerMode(runnerMode);
     const flatIssue = makeIssue({ identifier: "AII-935", scopeKey: "AII", nativeStatus: "Ready" });
@@ -1386,85 +1423,63 @@ describe("reconcileTerminalCallbackAdmissions — per-poll reconciliation for te
 
 // AII-1023: the run lookup that follows an implementation dispatch must send the issue key,
 // so a run titled for another issue is never linked to this job. Only the GitHub run listing
-// (a fake fetch) and postWorkflowDispatch are stubbed; findWorkflowRunId, dedup and the job
-// table are real.
-describe("dispatchGitHubActions — run lookup is keyed by issue identifier (AII-1023)", () => {
+// (a fake fetch) and the ticket provider are stubbed; findWorkflowRunId, the database and the
+// job table are real.
+describe("postDispatch — a GitHub Actions launch links only its own issue's run (AII-1023)", () => {
   const loaders = {
-    log: () => import("../log.js"),
-    githubAppAuth: () => import("../github-app-auth.js"),
-    repoImage: () => import("../repo-image.js"),
-    workflowProbe: () => import("../workflow-probe.js"),
-    github: () => import("../github.js"),
     indexModule: () => import("../index.js"),
+    log: () => import("../log.js"),
   };
-  let log: typeof import("../log.js");
   let indexModule: typeof import("../index.js");
-  let githubAppAuth: typeof import("../github-app-auth.js");
-  let repoImage: typeof import("../repo-image.js");
-  let workflowProbe: typeof import("../workflow-probe.js");
-  let github: typeof import("../github.js");
+  let log: typeof import("../log.js");
 
-  const issueA = "ENG-2";
-  const issueB = makeIssue({ nativeStatus: "Plan Approved" });
-  const mapping = jiraMapping("ENG");
-  const provider = jiraProvider();
-  const prior = { count: 0, lastDispatchedAt: null };
+  const issue = makeIssue({ identifier: "AII-743", scopeKey: "AII" });
+  const mapping = makeMapping();
+  const provider = makeProvider();
   const config = makeAppConfig();
-
-  type ListedRun = { id: number; display_title: string };
-  function listRuns(runs: ListedRun[]): FakeFetch {
-    const created_at = new Date().toISOString();
-    return fakeFetch({
-      [`GET /repos/${mapping.owner}/${mapping.repo}/actions/workflows/${mapping.workflowFile}/runs`]: {
-        json: { total_count: runs.length, workflow_runs: runs.map((r) => ({ ...r, created_at })) },
-      },
-    }).install();
-  }
-
-  async function dispatchB(): Promise<number | null> {
-    await indexModule.dispatchGitHubActions(config, provider, issueB, mapping, prior, "default", mapping.defaultBranch, null);
-    const job = log.getInFlightJobs().find((j) => j.issueIdentifier === issueB.identifier);
-    expect(job).toBeTruthy();
-    return job!.runId ?? null;
-  }
+  const RUNS = `GET /repos/${mapping.owner}/${mapping.repo}/actions/workflows/${mapping.workflowFile}/runs` as const;
 
   beforeEach(async () => {
-    ({ log, githubAppAuth, repoImage, workflowProbe, github, indexModule } = (await testDb({ modules: loaders })).modules);
+    ({ indexModule, log } = (await testDb({ modules: loaders })).modules);
+  });
 
-    vi.mocked(githubAppAuth.getInstallationToken).mockResolvedValue("gh-token");
-    vi.mocked(repoImage.resolveRunnerImageForDispatch).mockResolvedValue(undefined);
-    // Runs titled with the issue key come from the envelope template (its run-name names the issue).
-    vi.mocked(workflowProbe.resolveWorkflowCapabilities).mockResolvedValue({
-      contract: "envelope",
-      supportsRunPublicationToken: false,
-      supportsAttemptCorrelation: false,
-    });
-    vi.mocked(workflowProbe.resolveWorkflowContract).mockResolvedValue("envelope");
-    vi.mocked(github.postWorkflowDispatch).mockResolvedValue({ success: true, status: 204, outcome: "accepted" });
+  /** A job row as appendLog writes it, then the real postDispatch for that row. */
+  async function postDispatchFor(runs: unknown[]): Promise<number | null> {
+    fakeFetch({ [RUNS]: { json: { workflow_runs: runs } } }).install();
+    const jobId = log.appendLog(makeAppendLogEntry({
+      issueId: issue.id,
+      issueIdentifier: issue.identifier,
+      repo: `${mapping.owner}/${mapping.repo}`,
+    }));
+    await indexModule.postDispatch(config, provider, issue, mapping, "gh-token", jobId, "github-actions");
+    return log.getJobById(jobId)?.runId ?? null;
+  }
+
+  // Timestamps are generated at call time: postDispatch only considers runs created within
+  // 30 seconds of its invocation, so a collection-time fixture would expire before the test runs.
+  const titled = (id: number, identifier: string, createdAt = new Date()) => ({
+    id,
+    created_at: createdAt.toISOString(),
+    display_title: `Claude AI Implementation — ${identifier}`,
   });
 
   it("does not link a run titled for another issue", async () => {
-    listRuns([{ id: 111, display_title: `Claude AI Implementation — ${issueA}` }]);
-    expect(await dispatchB()).toBeNull();
+    expect(await postDispatchFor([titled(999, "OTHER-1")])).toBeNull();
   });
 
   it("links the run titled for this issue", async () => {
-    listRuns([{ id: 222, display_title: `Claude AI Implementation — ${issueB.identifier}` }]);
-    expect(await dispatchB()).toBe(222);
+    expect(await postDispatchFor([titled(998, issue.identifier)])).toBe(998);
   });
 
-  it("falls back to an untitled run (old template)", async () => {
-    // A template without run-name leaves GitHub to title the run; here, the workflow's own name.
-    listRuns([{ id: 333, display_title: "Claude AI Implementation" }]);
-    expect(await dispatchB()).toBe(333);
+  it("links an untitled run of an old template when no other run fits", async () => {
+    expect(await postDispatchFor([{ id: 997, created_at: new Date().toISOString() }])).toBe(997);
   });
 
-  it("prefers its own run over another issue's run listed first", async () => {
-    listRuns([
-      { id: 111, display_title: `Claude AI Implementation — ${issueA}` },
-      { id: 222, display_title: `Claude AI Implementation — ${issueB.identifier}` },
-    ]);
-    expect(await dispatchB()).toBe(222);
+  it("links its own run when another issue's run is first in the list", async () => {
+    expect(await postDispatchFor([
+      titled(999, "OTHER-1"),
+      titled(998, issue.identifier, new Date(Date.now() - 10_000)),
+    ])).toBe(998);
   });
 });
 
@@ -1639,11 +1654,11 @@ describe("dispatchPlanning — PlanningRun for every project", () => {
     expect(github.postWorkflowDispatch).not.toHaveBeenCalled();
   });
 
-  it.each(["github-actions", "fly-machines"] as const)("shadow resolves %s to GitHub Actions", async (executionMode) => {
+  it.each(["github-actions", "fly-machines"] as const)("gha resolves %s to GitHub Actions", async (executionMode) => {
     const mapping = { ...legacyMapping, executionMode };
-    const backend = resolveExecutionBackend("shadow", executionMode);
+    const backend = resolveExecutionBackend("gha", executionMode);
     expect(backend).toBe("github-actions");
-    await indexModule.dispatchPlanning(config, provider, issue, mapping, { ...ctxFor(backend), runnerMode: "shadow" });
+    await indexModule.dispatchPlanning(config, provider, issue, mapping, { ...ctxFor(backend), runnerMode: "gha" });
     expect(planningIngress.submit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ backend: "github-actions" }));
     expect(activeRows()).toEqual([]);
   });
@@ -1683,7 +1698,6 @@ describe("poll implementation submission — ImplementationRun for every project
     expect(implementationIngress.submit.mock.calls[0]![1].launchContext.hasIssueModels).toBe("true");
   });
 
-  // Shadow reaches here already resolved to GitHub Actions (resolveExecutionBackend, above), since the field takes only a backend.
   it.each(["github-actions", "fly-machines", "local-docker"] as const)("submits %s with a schema-valid credential-free input", async (backend) => {
     const { implementationRunInputSchema } = await import("../restate/implementation-run-workflow.js");
     const { normalizeGithubActionsJobTimeoutMinutes } = await import("../github-actions-watchdog.js");
@@ -1723,9 +1737,6 @@ describe("poll implementation submission — ImplementationRun for every project
         needsPlanning: [], readyForImplementation: [issue], inProgressCountsByScope: {}, parentsToFinalize: [],
       });
       vi.mocked(auth.getInstallationToken).mockResolvedValue("TOKEN_SENTINEL");
-      const legacyCalls = (["dispatchGitHubActions", "dispatchFlyMachine", "dispatchLocalDocker", "dispatchBothMode"] as const)
-        .map((name) => vi.spyOn(indexModule, name));
-      // Same-module calls can bypass export spies; the launch API spies also catch those calls.
       const launchCalls = [github.postWorkflowDispatch, fly.createMachine, docker.startLocalRunnerContainer];
       for (const call of launchCalls) vi.mocked(call).mockClear();
 
@@ -1742,19 +1753,19 @@ describe("poll implementation submission — ImplementationRun for every project
       const { implementationRunInputSchema } = await import("../restate/implementation-run-workflow.js");
       expect(implementationRunInputSchema.parse(input)).toEqual(input);
       expect(JSON.stringify(input)).not.toContain("TOKEN_SENTINEL");
-      for (const call of [...legacyCalls, ...launchCalls]) expect(call).not.toHaveBeenCalled();
+      for (const call of launchCalls) expect(call).not.toHaveBeenCalled();
       expect(rows()).toEqual([]);
       expect(dedup.isAlreadyDispatched(issue.id)).toBe(false);
     });
   });
 
-  // Shadow mode runs every run kind on GitHub Actions alone, so the poll resolves the backend from the runner mode, not the project's own mode.
-  it("submits a Fly project's implementation through ImplementationRun on GitHub Actions under shadow mode", async () => {
+  // The poll resolves the backend from the runner mode, not the project's own mode.
+  it("submits a Fly project's implementation through ImplementationRun on GitHub Actions under gha mode", async () => {
     fakeFetch(POLL_CYCLE_ROUTES).install();
     const store = await import("../config.js");
     const auth = await import("../github-app-auth.js");
     const docker = await import("../local-docker.js");
-    (await import("../runner-mode.js")).setRunnerMode("shadow");
+    (await import("../runner-mode.js")).setRunnerMode("gha");
     vi.mocked(docker.sweepExitedLocalContainers).mockResolvedValue([]);
     store.upsertMapping("AII", jiraMapping("AII", { executionMode: "fly-machines", defaultBranch: "release/poll", maxJobMinutes: 42 }));
     const provider = jiraProvider();
@@ -1766,7 +1777,7 @@ describe("poll implementation submission — ImplementationRun for every project
     await indexModule.poll(config, makeRegistry({ provider, mappings: store.getMappings() }));
 
     expect(implementationIngress.submit).toHaveBeenCalledTimes(1);
-    expect(implementationIngress.submit.mock.calls[0][1]).toMatchObject({ backend: "github-actions", launchContext: { runnerMode: "shadow" } });
+    expect(implementationIngress.submit.mock.calls[0][1]).toMatchObject({ backend: "github-actions", launchContext: { runnerMode: "gha" } });
   });
 
   it("skips a project the forced runner mode cannot run, naming the check and asking for it to run again for the project", async () => {
@@ -2085,10 +2096,10 @@ describe("poll implementation submission — ImplementationRun for every project
     store.setOrchestratorDefaults({ version: 1, mode: "configured", stages: { planning: stage, implementation: stage, review: stage } });
     store.setProjectConfigured("AII", true);
     await indexModule.submitImplementationRun(config, issue, jiraMapping("AII"), {
-      ...ctx, runnerMode: "shadow", baseBranch: "release", baseBranchFieldValue: "release",
+      ...ctx, runnerMode: "gha", baseBranch: "release", baseBranchFieldValue: "release",
     });
     expect(implementationIngress.submit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
-      launchContext: { baseBranch: "release", baseBranchFieldValue: "release", runnerMode: "shadow", groupingParent: "false" },
+      launchContext: { baseBranch: "release", baseBranchFieldValue: "release", runnerMode: "gha", groupingParent: "false" },
     }));
     expect(prepare).not.toHaveBeenCalled();
   });

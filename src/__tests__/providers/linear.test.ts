@@ -1571,6 +1571,7 @@ describe("LinearProvider.listIssuesPage", () => {
     issues: {
       nodes: [{
         id: "u1", identifier: "ENG-1", title: "T", description: "D", branchName: "eng-1",
+        createdAt: "2026-12-01T10:00:00.000Z",
         state: { name: "Todo", type: "unstarted" }, labels: { nodes: [{ name: "AI-Implement" }] },
         project: { name: "P" }, parent: { identifier: "ENG-0" },
         comments: { nodes: [{ body: "hi", user: { name: "A" }, createdAt: "2026-01-01T00:00:00Z" }] },
@@ -1603,6 +1604,13 @@ describe("LinearProvider.listIssuesPage", () => {
     const result = await new LinearProvider({}).listIssuesPage(mapping, null);
     expect(result.issues[0]).not.toHaveProperty("sourceSystem");
     expect(result.issues[0]).not.toHaveProperty("team");
+  });
+
+  it("selects createdAt and carries it from the GraphQL node", async () => {
+    const fake = linear(data(page));
+    const result = await new LinearProvider({}).listIssuesPage(mapping, null);
+    expect(JSON.parse(fake.calls[0].body).query).toContain("createdAt");
+    expect(result.issues[0].createdAt).toBe("2026-12-01T10:00:00.000Z");
   });
 
   it("sends first 50 and the cursor", async () => {

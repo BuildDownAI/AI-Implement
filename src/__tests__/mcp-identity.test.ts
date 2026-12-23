@@ -5,17 +5,17 @@ import { handleMcpTokenRequest, setRefreshAuthority } from "../mcp-oauth.js";
 
 describe("systemCaller", () => {
   it("returns kind system, no email, and the admin role", () => {
-    expect(systemCaller()).toEqual({ kind: "system", email: null, role: "admin", grants: [] });
+    expect(systemCaller()).toEqual({ kind: "system", email: null, sub: null, provider: null, role: "admin", grants: [] });
   });
 });
 
 describe("serviceCaller", () => {
   it.each(["deploy", "projects", "secrets"] as const)("keeps %s authority separate from the service role", (grant) => {
-    expect(serviceCaller({ grants: [grant] })).toEqual({ kind: "service", email: null, role: "user", grants: [grant] });
+    expect(serviceCaller({ grants: [grant] })).toEqual({ kind: "service", email: null, sub: null, provider: null, role: "user", grants: [grant] });
   });
 
   it("returns kind service, no email, and the read-only user role", () => {
-    expect(serviceCaller()).toEqual({ kind: "service", email: null, role: "user", grants: [] });
+    expect(serviceCaller()).toEqual({ kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] });
   });
 });
 

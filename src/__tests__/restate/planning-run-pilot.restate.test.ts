@@ -295,7 +295,7 @@ const simRunners = {
   /** The model calls the fake executor served. */
   modelCalls: [] as string[],
   /** A configured run (a Codex planning snapshot, fake model calls) that studies the issue before it plans (AII-2491). */
-  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; profiles: string[]; holdCheck?: Gate; corrects?: boolean },
+  study: undefined as undefined | { answers: string[]; calls: InvokeParams[]; profiles: string[]; holdCheck?: Gate; corrects?: boolean; failProfile?: string },
   async start(dispatchId: string, backendId: string): Promise<void> {
     const resultGate = gate(`runner ${dispatchId}`);
     this.gates.set(dispatchId, resultGate);
@@ -320,7 +320,7 @@ const simRunners = {
           // The study and the plan keep the planner's row; only the check selects this entry, for its one call.
           const otherRow = {
             accountProfileId: "p-check", profileRevision: 1, agent: "codex" as const, provider: "openai" as const,
-            authMode: "openai-api-key" as const, model: "gpt-check",
+            authMode: "openai-api-key" as const, model: "gpt-check", otherRow: true as const,
           };
           const bindings = [
             ...makeGrant(snapshot).bindings,
@@ -354,6 +354,13 @@ const simRunners = {
                   invoke: async (p: InvokeParams): Promise<LLMResult> => {
                     study.calls.push(p);
                     study.profiles.push(profileId);
+                    // A new failure object for every call: the executor writes `accountFallback` on the object it gets.
+                    if (profileId === study.failProfile) {
+                      return {
+                        stdout: "", exitCode: 1, tokensUsed: 0,
+                        failure: { category: "auth", code: "ACCOUNT_USAGE_LIMIT", stage: "planning", attempt: 1, retryable: false, message: "usage limit", evidence: { truncated: false } },
+                      };
+                    }
                     if (p.callKind === "plan") {
                       mkdirSync(join(workspaceDir, "ai-output", "comments"), { recursive: true });
                       writeFileSync(join(workspaceDir, "ai-output", "comments", "01-plan.md"), `The plan for ${dispatchId}`);
@@ -1212,6 +1219,23 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
     });
   }, 60_000);
 
+  // AII-2549: a planner account at its limit moves the run to its next account, inside the one run.
+  it.each(["fly-machines", "local-docker"] as const)("a planner account at its limit moves the run to the next account and the plan is posted once (%s)", async (backend) => {
+    orchestratorToolsFake.reset();
+    // The failed first study call uses answer 0; the repeat on the next account uses answer 1.
+    simRunners.study = { answers: ["unused", "LIST"], calls: [], profiles: [], failProfile: "p-plan" };
+    const w = await dispatch(labels[0], "PLT-MOVE", backend);
+    await waitForStep(w.read, "wait");
+    simRunners.finish(w.dispatchId);
+    await untilReleased(w.dispatchId);
+    expect(launches).toEqual(["PLT-MOVE"]);
+    expect(simRunners.study!.calls.map((c) => c.callKind)).toEqual(["plan-study", "plan-study", "plan", "plan-check"]);
+    expect(simRunners.study!.profiles).toEqual(["p-plan", "p-check", "p-check", "p-check"]);
+    expect(comments).toEqual([`The plan for ${w.dispatchId}`]);
+    expect(planningFailedCalls).toEqual([]);
+    expect(readAdmission(w.dispatchId)).toMatchObject({ releaseReason: "finalized" });
+  }, 60_000);
+
   // AII-2478: a runner that dies during the check must not lose the plan. The check invocation is killed while
   // it is in flight, the workflow's `call_failed` arm falls back to the first plan, and that plan is posted once.
   it("a runner that dies during the check posts the planner's plan", async () => {
@@ -1636,7 +1660,7 @@ describe("Restate PlanningRun pilot: production-composition proof", () => {
         // The real dispatchSession mints for the container backends; only the launch call is simulated.
         launchPlanningSession: (async (args: { issue: { id: string; identifier: string; title: string; scopeKey: string; nativeStatus: string }; execPath: "fly-machines" | "local-docker"; mapping: never; reservation: { dispatchId: string } }) => {
           const session = await dispatchSession(config, provider as never, args.issue as never, args.mapping, { count: 0, lastDispatchedAt: null }, "default", {
-            phase: "planning", tokenTtlSeconds: 1800, doMarkDispatched: false, shadow: false, backendKind: args.execPath,
+            phase: "planning", tokenTtlSeconds: 1800, doMarkDispatched: false, backendKind: args.execPath,
             onPostDispatch: async () => {},
             backend: async ({ runToken, runProgressToken, runPublicationToken, markLaunchAttempted }) => {
               seen({ result: runToken, progress: runProgressToken, publication: runPublicationToken });

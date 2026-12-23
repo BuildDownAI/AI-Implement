@@ -195,8 +195,8 @@ describe("recorded get_fleet_report exchanges", () => {
     expect(implementationFirst.bySize.unknown).toMatchObject({ issues: 0, jobs: 0 });
     expect(payload(recorded).byRepo).toEqual([{
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
-      merged: 0, avgPasses: null, costUsd: null,
-    }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: null }]);
+      merged: 0, avgPasses: null, costUsd: jobs === 2 ? 1 : 0.5, estimatedCostUsd: null,
+    }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: 3, estimatedCostUsd: 0.024 }]);
     checkExchange("get_fleet_report", scenario, recorded);
   });
 

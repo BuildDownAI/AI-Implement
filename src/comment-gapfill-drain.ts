@@ -428,7 +428,9 @@ export async function drainCommentGapfillQueue(opts: DrainCommentGapfillsInput):
       }
 
       const prBudget = resolvePrDispatchBudget(mapping);
-      const humanRequested = item.commentId > 0 && item.commenter !== ROLLUP_REVIEW_COMMENTER;
+      // The roll-up review is read-only and has its own bound (one row per head plus one
+      // retry, and at most two children per PR), so it passes the run limit and the park.
+      const humanRequested = item.commentId > 0 || item.commenter === ROLLUP_REVIEW_COMMENTER;
       const gateDecision = canDispatch({
         issueId: prLog.issueId,
         kind: "gap-fill",

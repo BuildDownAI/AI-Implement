@@ -123,6 +123,36 @@ function matchSignature(table: SignatureRow[], text: string): { category: Failur
 }
 
 /**
+ * The failure code a structured provider fault gives (AII-2548), or null when the record
+ * does not decide. A reached account limit wins over the accompanying status (a plan limit
+ * answers 429). Any other status falls through to the text table.
+ */
+function providerErrorCode(pe: LLMResult["providerError"] | undefined): string | null {
+  if (!pe) return null;
+  if (pe.limitReached) return "ACCOUNT_USAGE_LIMIT";
+  if (pe.httpStatus === 402) return "ACCOUNT_USAGE_LIMIT";
+  if (pe.httpStatus === 401 || pe.httpStatus === 403) return "PROVIDER_AUTH";
+  if (pe.httpStatus === 404) return "PROVIDER_CONFIG";
+  if (pe.httpStatus === 429) return "PROVIDER_RATE_LIMITED";
+  return null;
+}
+
+/** The category of a code, taken from its `PROVIDER_SIGNATURES` row so the two never drift. */
+function categoryOfCode(code: string): FailureCategory | null {
+  return PROVIDER_SIGNATURES.find((row) => row.code === code)?.category ?? null;
+}
+
+/** The code and category a structured provider fault decides, or null to fall through to text. */
+function providerErrorMatch(
+  pe: LLMResult["providerError"] | undefined,
+): { category: FailureCategory; code: string } | null {
+  const code = providerErrorCode(pe);
+  if (!code) return null;
+  const category = categoryOfCode(code);
+  return category ? { category, code } : null;
+}
+
+/**
  * Provider/transport signatures. Text-derived only — `invalid_output` (needs
  * `structuredOutput === undefined`), `cancelled` (needs a signal) and `crash`/
  * `unknown` (structural fallbacks) are not text patterns and are applied by
@@ -133,7 +163,7 @@ export const PROVIDER_SIGNATURES: SignatureRow[] = [
   {
     category: "auth",
     code: "ACCOUNT_USAGE_LIMIT",
-    test: /usage limit reached|reached your weekly usage limit|hit your usage limit|usage_limit_reached|workspace_member_usage_limit_reached|reached their Subscription Sharing usage limit/i,
+    test: /usage limit reached|reached your weekly usage limit|hit your usage limit|usage_limit_reached|workspace_member_usage_limit_reached|reached their Subscription Sharing usage limit|credit balance is too low|quota exceeded\. check your plan/i,
   },
   {
     category: "transient",
@@ -582,8 +612,17 @@ export function classifyLlmResult(
         result.terminalStatus?.isError === true ||
         (ctx.expectsStructuredOutput && result.terminalStatus != null && result.terminalStatus.subtype !== "success")
       ) {
+        // The structured record is read first, but this branch keeps only the three terminal
+        // codes it allowed before, so a 429 record cannot become a retryable rate limit here.
+        const recordMatch = result.terminalStatus?.isError === true
+          ? providerErrorMatch(result.providerError)
+          : null;
+        const permittedRecord = recordMatch && EXIT_ZERO_TERMINAL_ERROR_CODES.has(recordMatch.code)
+          ? recordMatch
+          : null;
         const providerError = result.terminalStatus?.isError === true
-          ? matchSignature(PROVIDER_SIGNATURES.filter(row => EXIT_ZERO_TERMINAL_ERROR_CODES.has(row.code)), errorMessage)
+          ? permittedRecord
+            ?? matchSignature(PROVIDER_SIGNATURES.filter(row => EXIT_ZERO_TERMINAL_ERROR_CODES.has(row.code)), errorMessage)
           : null;
         category = providerError?.category ?? "invalid_output";
         code = providerError?.code ?? "LLM_TERMINAL_ERROR";
@@ -606,7 +645,9 @@ export function classifyLlmResult(
         code = "UNKNOWN";
       }
     } else {
-      const matched = matchSignature(PROVIDER_SIGNATURES, [errorMessage, signatureMatchText(stdout, stderr)].filter(Boolean).join("\n"));
+      // The tool's own event stream decides first; the text table is the fallback.
+      const matched = providerErrorMatch(result.providerError)
+        ?? matchSignature(PROVIDER_SIGNATURES, [errorMessage, signatureMatchText(stdout, stderr)].filter(Boolean).join("\n"));
       if (matched) {
         category = matched.category;
         code = matched.code;

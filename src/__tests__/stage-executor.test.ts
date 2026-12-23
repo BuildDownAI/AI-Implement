@@ -8,7 +8,7 @@ import type { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CODEX_SKILLS_SUBDIR } from "../pipeline/steps/install-skills.js";
-import { AgentRecoveryRequiredError, AgentStageError, createLegacyRecordingExecutor, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel } from "../pipeline/stage-executor.js";
+import { AgentRecoveryRequiredError, AgentStageError, createLegacyRecordingExecutor, createStageExecutor, nextAccount, safeLimitLabel, safeModelLabel, selectOtherRowAccount } from "../pipeline/stage-executor.js";
 import { ClaudeCliExecutor } from "../pipeline/executor.js";
 import { CodexRecoveryRequiredError } from "../pipeline/codex-executor.js";
 import { collectedInvocations, collectedTimedOutInvocations, collectedOpenRouterGenerations, resetJobAccounting } from "../pipeline/job-accounting.js";
@@ -2376,10 +2376,12 @@ describe("other-row call and per-call effort (AII-2525)", () => {
   const OTHER = {
     accountProfileId: "p-other", profileRevision: 3, agent: "claude" as const,
     provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-other",
+    otherRow: true as const,
   };
   const B = {
     accountProfileId: "B", profileRevision: 2, agent: "claude" as const,
     provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "claude-next",
+    otherRow: true as const,
   };
   const overload = (stage: string) => ({
     category: "transient" as const, code: "PROVIDER_OVERLOADED", stage, attempt: 1, retryable: false,
@@ -2389,7 +2391,7 @@ describe("other-row call and per-call effort (AII-2525)", () => {
   beforeEach(() => resetJobAccounting());
   afterEach(() => resetJobAccounting());
 
-  it("runs the call with entry 0's agent, provider, model and profile and records plan-check", async () => {
+  it("runs the call with the marked entry's agent, provider, model and profile and records plan-check", async () => {
     const claude = fakeExec();
     const codex = fakeExec();
     const ex = createStageExecutor({
@@ -2410,6 +2412,21 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
   });
 
+  it("uses the first different-model entry even when a marked entry comes later", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const unmarked = { ...OTHER, accountProfileId: "p-unmarked", model: "claude-unmarked", otherRow: undefined };
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [unmarked, OTHER] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke.mock.calls[0][0]).toMatchObject({ model: "claude-unmarked" });
+    expect(codex.invoke).not.toHaveBeenCalled();
+    expect(result.attribution).toMatchObject({ model: "claude-unmarked", profileId: "p-unmarked" });
+  });
+
   it("uses the stage's own selection when no entry exists", async () => {
     const claude = fakeExec();
     const codex = fakeExec();
@@ -2420,6 +2437,21 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
     expect(claude.invoke).not.toHaveBeenCalled();
     expect(codex.invoke.mock.calls[0][0]).toMatchObject({ model: "gpt-plan" });
+    expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it("uses the stage's own account and model when no entry is marked, even with a different-model entry", async () => {
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const unmarked = { ...OTHER, accountProfileId: "p-unmarked", model: "claude-unmarked", otherRow: undefined };
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [unmarked] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0]![0]).toMatchObject({ model: "gpt-plan" });
     expect(result.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
   });
 
@@ -2466,6 +2498,38 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     const next = await ex.invoke({ ...base, agentStage: "implementation" });
     expect(next.attribution).toMatchObject({ profileId: "p-impl", model: "claude-impl" });
     expect(auth.invoke.mock.calls.map(call => call[0])).toEqual(["B", "p-impl"]);
+  });
+
+  it("keeps the planning account after a usage-limited planning other-row call", async () => {
+    const failure = { ...overload("planning"), code: "ACCOUNT_USAGE_LIMIT", category: "auth" as const };
+    const claude = fakeExec();
+    claude.invoke.mockResolvedValueOnce({ ...ok, failure });
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(result.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "gpt-plan", profileId: "p-plan" });
+  });
+
+  it.each(["ACCOUNT_USAGE_LIMIT", "PROVIDER_AUTH", "PROVIDER_CONFIG"])("moves planning to the next account after %s", async (code) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const failure = { ...overload("planning"), code, category: "auth" as const };
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce({ ...ok, exitCode: 1, failure });
+    const claude = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [OTHER] }, createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-other" });
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ model: "claude-other", profileId: "p-other" });
+    log.mockRestore();
   });
 
   it("replaces a saved Claude effort for one call and keeps the other saved settings", async () => {
@@ -2528,6 +2592,7 @@ describe("other-row call and per-call effort (AII-2525)", () => {
     const otherCodex = {
       accountProfileId: "p-other-codex", profileRevision: 4, agent: "codex" as const,
       provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-other",
+      otherRow: true as const,
     };
     const settings: ModelSettings = {
       "gpt-other": { codexConfig: { model_reasoning_effort: "low", model_reasoning_summary: "concise" } },
@@ -2543,5 +2608,228 @@ describe("other-row call and per-call effort (AII-2525)", () => {
       codexConfig: { model_reasoning_effort: "high", model_reasoning_summary: "concise" },
     });
     expect(settings["gpt-other"]!.codexConfig).toEqual({ model_reasoning_effort: "low", model_reasoning_summary: "concise" });
+  });
+});
+
+describe("other-row call after a move to the marked entry (AII-2562)", () => {
+  const MARKED = {
+    accountProfileId: "p-marked", profileRevision: 3, agent: "codex" as const,
+    provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-marked",
+    otherRow: true as const,
+  };
+  const SAME_MODEL = { ...MARKED, accountProfileId: "p-same", otherRow: undefined };
+  const ELIGIBLE = { ...MARKED, accountProfileId: "p-eligible", model: "gpt-alt", otherRow: undefined };
+  const C = { ...MARKED, accountProfileId: "p-c", model: "gpt-c", otherRow: undefined };
+  const usageLimit = (stage = "planning") => ({
+    category: "auth" as const, code: "ACCOUNT_USAGE_LIMIT", stage, attempt: 1, retryable: false,
+    message: "usage limit", evidence: { truncated: false },
+  });
+  const failed = (stage = "planning") => ({ ...ok, exitCode: 1, failure: usageLimit(stage) });
+
+  beforeEach(() => resetJobAccounting());
+  afterEach(() => resetJobAccounting());
+
+  it("skips a marked entry with the planner's model through another provider", async () => {
+    const sameModelOtherProvider = {
+      accountProfileId: "p-marked-anthropic", profileRevision: 3, agent: "claude" as const,
+      provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "gpt-plan",
+      otherRow: true as const,
+    };
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [sameModelOtherProvider] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0]![0]).toMatchObject({ model: "gpt-plan" });
+    expect(result.attribution).toMatchObject({ profileId: "p-plan", provider: "openai", model: "gpt-plan" });
+  });
+
+  it("skips a marked same-model entry and uses the first different-model entry", async () => {
+    const sameModelOtherProvider = {
+      accountProfileId: "p-marked-anthropic", profileRevision: 3, agent: "claude" as const,
+      provider: "anthropic" as const, authMode: "anthropic-api-key" as const, model: "gpt-plan",
+      otherRow: true as const,
+    };
+    const claude = fakeExec();
+    const codex = fakeExec();
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [sameModelOtherProvider, ELIGIBLE] },
+      createClaude: () => claude as never, createCodex: () => codex,
+    });
+    const result = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(claude.invoke).not.toHaveBeenCalled();
+    expect(codex.invoke.mock.calls[0]![0]).toMatchObject({ model: "gpt-alt" });
+    expect(result.attribution).toMatchObject({ profileId: "p-eligible", provider: "openai", model: "gpt-alt" });
+  });
+
+  it("after a move to the marked entry, uses the first different-model entry", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED, SAME_MODEL, ELIGIBLE] },
+      createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-marked" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-eligible", model: "gpt-alt", provider: "openai" });
+    expect(codex.invoke.mock.calls[1]![0]).toMatchObject({ model: "gpt-alt" });
+    // The transient choice never enters the stage's own state.
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(codex.invoke.mock.calls[2]![0]).toMatchObject({ model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it.each([
+    ["only the marked entry", [MARKED]],
+    ["only same-model entries", [MARKED, SAME_MODEL]],
+  ] as const)("after a move to the marked entry with %s, uses the moved-to account and model", async (_label, fallbacks) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [...fallbacks] }, createCodex: () => codex,
+    });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(codex.invoke.mock.calls[1]![0]).toMatchObject({ model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it("after an overload fallback with no account move, skips entries with the fallback model", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const fallbackModel = { ...MARKED, accountProfileId: "p-fallback", model: "gpt-fallback", otherRow: undefined };
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce({ ...ok, failure: {
+      category: "transient", code: "PROVIDER_OVERLOADED", stage: "planning",
+      attempt: 1, retryable: false, message: "overloaded", evidence: { truncated: false },
+    } }).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [fallbackModel, ELIGIBLE, MARKED] },
+      fallbackModels: { planning: "gpt-fallback" },
+      createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.modelFallback).toEqual({ stage: "planning", from: "gpt-plan", to: "gpt-fallback" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-eligible", model: "gpt-alt" });
+    expect(codex.invoke.mock.calls[1]![0]).toMatchObject({ model: "gpt-alt" });
+    log.mockRestore();
+  });
+
+  it("after a move to an unmarked fallback with the marked entry's model, skips it and uses the first different model", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const unmarkedSame = { ...MARKED, accountProfileId: "p-unmarked", otherRow: undefined };
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED, unmarkedSame, ELIGIBLE] }, createCodex: () => codex,
+    });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    const second = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(second.failure?.accountFallback).toEqual({ stage: "planning", from: "p-marked", to: "p-unmarked" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-eligible", model: "gpt-alt" });
+    expect(codex.invoke.mock.calls[2]![0]).toMatchObject({ model: "gpt-alt" });
+    log.mockRestore();
+  });
+
+  it("after a second move away from the marked entry, uses the marked entry again", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED, C] }, createCodex: () => codex,
+    });
+    await ex.invoke({ ...base, agentStage: "planning" });
+    const second = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(second.failure?.accountFallback).toEqual({ stage: "planning", from: "p-marked", to: "p-c" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it("never moves the stage's account when an other-row call fails after a move", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(failed()).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED] }, createCodex: () => codex,
+    });
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-marked" });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(check.failure?.accountFallback).toBeUndefined();
+    const next = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(next.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    expect(codex.invoke.mock.calls[2]![0]).toMatchObject({ model: "gpt-marked" });
+    log.mockRestore();
+  });
+
+  it("does not mark the other-row entry as used when no move has happened", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const codex = fakeExec();
+    codex.invoke.mockResolvedValueOnce(ok).mockResolvedValueOnce(failed()).mockResolvedValue(ok);
+    const ex = createStageExecutor({
+      workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { planning: [MARKED] }, createCodex: () => codex,
+    });
+    const check = await ex.invoke({ ...base, agentStage: "planning", otherRow: true, callKind: "plan-check" });
+    expect(check.attribution).toMatchObject({ profileId: "p-marked", model: "gpt-marked" });
+    // A used marked entry would leave the planner with no fallback; it must still move there first.
+    const first = await ex.invoke({ ...base, agentStage: "planning" });
+    expect(first.failure?.accountFallback).toEqual({ stage: "planning", from: "p-plan", to: "p-marked" });
+    log.mockRestore();
+  });
+});
+
+describe("selectOtherRowAccount (AII-2562)", () => {
+  const MARKED = {
+    accountProfileId: "p-marked", profileRevision: 3, agent: "codex" as const,
+    provider: "openai" as const, authMode: "openai-api-key" as const, model: "gpt-marked",
+    otherRow: true as const,
+  };
+  const SAME_MODEL = { ...MARKED, accountProfileId: "p-same", otherRow: undefined };
+  const FIRST_DIFFERENT = { ...MARKED, accountProfileId: "p-first", model: "gpt-alt", otherRow: undefined };
+  const LATER = { ...MARKED, accountProfileId: "p-later", model: "gpt-later", otherRow: undefined };
+
+  it("returns undefined without a fallback list", () => {
+    expect(selectOtherRowAccount(undefined, "gpt-plan")).toBeUndefined();
+  });
+
+  it("uses the stage's own selection when no entry is marked, even when an unmarked entry has a different model", () => {
+    expect(selectOtherRowAccount([FIRST_DIFFERENT, LATER], "gpt-plan")).toBeUndefined();
+  });
+
+  it("uses the first entry whose model differs from a marked list", () => {
+    expect(selectOtherRowAccount([SAME_MODEL, FIRST_DIFFERENT, LATER, MARKED], "gpt-marked")).toBe(FIRST_DIFFERENT);
+  });
+
+  it("uses the first different-model entry even when the marked entry comes later", () => {
+    expect(selectOtherRowAccount([FIRST_DIFFERENT, MARKED], "gpt-plan")).toBe(FIRST_DIFFERENT);
+  });
+
+  it("returns undefined from a marked list with no different model", () => {
+    expect(selectOtherRowAccount([MARKED, SAME_MODEL], "gpt-marked")).toBeUndefined();
+  });
+
+  it("selects by model alone, so an account the planner has already used stays eligible", () => {
+    // No used-account input exists: the first different-model entry wins even if it is a used one.
+    expect(selectOtherRowAccount([MARKED, FIRST_DIFFERENT, LATER], "gpt-marked")).toBe(FIRST_DIFFERENT);
   });
 });

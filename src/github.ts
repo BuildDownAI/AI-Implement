@@ -1797,6 +1797,325 @@ export async function listRepoBranchesAndTags(
   return { branches, tags };
 }
 
+/** How far a paged read may go: its page cap, and the installation budget floor it must leave behind. */
+export interface GitHubReadBudget {
+  /** The most pages one read requests. */
+  maxPages: number;
+  /** Stop before the next page when x-ratelimit-remaining falls below this share of x-ratelimit-limit (0 to 1). */
+  minRemainingShare: number;
+}
+
+/** What one GitHub response's rate-limit headers say, as the caller plans its next request. */
+export interface GitHubRateLimitSeen {
+  remaining: number;
+  limit: number;
+  /** x-ratelimit-reset, in epoch milliseconds. */
+  resetAt: number;
+}
+
+/** Why a paged read stopped before its last page. */
+export type PagedReadStop = "complete" | "page-cap" | "budget" | "rate-limited";
+
+export interface PagedRead<T> {
+  items: T[];
+  stop: PagedReadStop;
+  /** From the last response's headers; null when GitHub sent none. */
+  rateLimit: GitHubRateLimitSeen | null;
+  /** When stop is "rate-limited": the time a read may start again, in epoch milliseconds. */
+  rateLimitedUntil?: number;
+}
+
+export interface ConditionalRead<T> {
+  /** Null when GitHub answers 404 (no such branch, or no Release), and on a 304. */
+  value: T | null;
+  /** True when GitHub answered 304 to the ETag sent: nothing changed, and the caller keeps its last value. */
+  notModified: boolean;
+  /** The ETag to send next time; null when GitHub sent none. */
+  etag: string | null;
+  rateLimit: GitHubRateLimitSeen | null;
+  /** When GitHub refused the read for its rate limit: the time a read may start again, in epoch milliseconds. */
+  rateLimitedUntil?: number;
+}
+
+export interface CompareCommit { sha: string; message: string; authorLogin: string | null; committedAt: string }
+
+export interface MergedPullRequest { number: number; title: string; mergeCommitSha: string; mergedAt: string; authorLogin: string | null; labels: string[] }
+
+export interface TagRef { name: string; commitSha: string }
+
+export interface LatestRelease { tagName: string; createdAt: string }
+
+/** Reads x-ratelimit-remaining, -limit and -reset, converting the reset from epoch seconds; null when any is absent. */
+function readGitHubRateLimit(res: Response): GitHubRateLimitSeen | null {
+  const remainingHeader = res.headers.get("x-ratelimit-remaining");
+  const limitHeader = res.headers.get("x-ratelimit-limit");
+  const resetHeader = res.headers.get("x-ratelimit-reset");
+  if (remainingHeader === null || limitHeader === null || resetHeader === null) return null;
+  const remaining = Number(remainingHeader);
+  const limit = Number(limitHeader);
+  const reset = Number(resetHeader);
+  if (!Number.isFinite(remaining) || !Number.isFinite(limit) || !Number.isFinite(reset)) return null;
+  return { remaining, limit, resetAt: reset * 1000 };
+}
+
+/** Whether the response leaves the installation below the caller's floor. Absent or unparseable headers never do. */
+function belowReadBudgetFloor(res: Response, minRemainingShare: number): boolean {
+  const remainingHeader = res.headers.get("x-ratelimit-remaining");
+  const limitHeader = res.headers.get("x-ratelimit-limit");
+  if (remainingHeader === null || limitHeader === null) return false;
+  const remaining = Number(remainingHeader);
+  const limit = Number(limitHeader);
+  if (!Number.isFinite(remaining) || !Number.isFinite(limit)) return false;
+  return remaining < minRemainingShare * limit;
+}
+
+interface PageOutcome<T> {
+  items: T[];
+  /** True when this page proves no later page can add anything, as the pull-request cutoff does. */
+  done?: boolean;
+}
+
+/**
+ * Reads a GitHub list one page at a time, following `Link` rel="next".
+ * Stops complete, at the caller's page cap, below its budget floor, or at a rate-limit refusal,
+ * keeping the items read so far. Any other non-2xx response throws `GitHubApiError`.
+ */
+async function pagedGitHubRead<T>(
+  token: string,
+  initialUrl: string,
+  path: string,
+  budget: GitHubReadBudget,
+  parsePage: (body: unknown) => PageOutcome<T>,
+): Promise<PagedRead<T>> {
+  const items: T[] = [];
+  let url: string | null = initialUrl;
+  let pages = 0;
+  let rateLimit: GitHubRateLimitSeen | null = null;
+
+  // A cap below one page stops the read before its first request. Nothing established that the
+  // repository has no more results, so the answer is a page cap, never a complete read.
+  if (!(budget.maxPages >= 1)) return { items, stop: "page-cap", rateLimit };
+
+  while (url !== null && pages < budget.maxPages) {
+    const res = await fetch(url, { headers: srcHeaders(token), signal: defaultFetchSignal() });
+    const limitedUntil = gitHubRateLimitedUntil(res);
+    if (limitedUntil !== null) {
+      return { items, stop: "rate-limited", rateLimit: readGitHubRateLimit(res), rateLimitedUntil: limitedUntil };
+    }
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new GitHubApiError({ status: res.status, path, bodyText: body });
+    }
+    pages += 1;
+    rateLimit = readGitHubRateLimit(res);
+    const outcome = parsePage(await res.json());
+    items.push(...outcome.items);
+
+    const next = parseLinkNext(res.headers.get("link"));
+    // No next page, or a page that proves no later one can add anything, is complete even at the cap.
+    if (next === null || outcome.done === true) return { items, stop: "complete", rateLimit };
+    if (pages >= budget.maxPages) return { items, stop: "page-cap", rateLimit };
+    if (belowReadBudgetFloor(res, budget.minRemainingShare)) return { items, stop: "budget", rateLimit };
+    url = next;
+  }
+  return { items, stop: "complete", rateLimit };
+}
+
+/** Reads one conditional GitHub resource, sending `If-None-Match` only when given an ETag. */
+async function conditionalGitHubRead<T>(
+  token: string,
+  url: string,
+  path: string,
+  etag: string | null,
+  parseValue: (body: unknown) => T,
+): Promise<ConditionalRead<T>> {
+  const headers = srcHeaders(token);
+  if (etag !== null) headers["If-None-Match"] = etag;
+  const res = await fetch(url, { headers, signal: defaultFetchSignal() });
+  const rateLimit = readGitHubRateLimit(res);
+  const responseEtag = res.headers.get("etag");
+
+  const limitedUntil = gitHubRateLimitedUntil(res);
+  if (limitedUntil !== null) {
+    return { value: null, notModified: false, etag: responseEtag, rateLimit, rateLimitedUntil: limitedUntil };
+  }
+  if (res.status === 304) {
+    // A 304 answers a conditional request; one to a read that sent no ETag is not an answer.
+    if (etag === null) throw new GitHubApiError({ status: 304, path, bodyText: "" });
+    return { value: null, notModified: true, etag: responseEtag, rateLimit };
+  }
+  if (res.status === 404) return { value: null, notModified: false, etag: responseEtag, rateLimit };
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new GitHubApiError({ status: res.status, path, bodyText: body });
+  }
+  return { value: parseValue(await res.json()), notModified: false, etag: responseEtag, rateLimit };
+}
+
+function parseComparePage(body: unknown): PageOutcome<CompareCommit> & { totalCommits: number | null } {
+  if (body === null || typeof body !== "object") throw new Error("listCommitsBetween: GitHub answered without a compare body");
+  const data = body as { total_commits?: unknown; commits?: unknown };
+  if (!Array.isArray(data.commits)) throw new Error("listCommitsBetween: GitHub answered without a commits array");
+  const items = data.commits.flatMap((raw): CompareCommit[] => {
+    if (raw === null || typeof raw !== "object") return [];
+    const commit = raw as {
+      sha?: unknown;
+      commit?: { message?: unknown; committer?: { date?: unknown } | null } | null;
+      author?: { login?: unknown } | null;
+    };
+    const { sha } = commit;
+    const message = commit.commit?.message;
+    const committedAt = commit.commit?.committer?.date;
+    if (typeof sha !== "string" || typeof message !== "string" || typeof committedAt !== "string") return [];
+    const authorLogin = typeof commit.author?.login === "string" ? commit.author.login : null;
+    return [{ sha, message, authorLogin, committedAt }];
+  });
+  return { items, totalCommits: typeof data.total_commits === "number" ? data.total_commits : null };
+}
+
+/**
+ * Reads the commits between two refs, oldest first as GitHub orders them.
+ * The compare endpoint caps a reply at 250 commits without a paging parameter, so every request sends `per_page=100`.
+ */
+export async function listCommitsBetween(
+  token: string,
+  owner: string,
+  repo: string,
+  base: string,
+  head: string,
+  budget: GitHubReadBudget,
+): Promise<PagedRead<CompareCommit> & { totalCommits: number | null }> {
+  const enc = (ref: string) => ref.split("/").map(encodeURIComponent).join("/");
+  const url = `https://api.github.com/repos/${owner}/${repo}/compare/${enc(base)}...${enc(head)}?per_page=100`;
+  let totalCommits: number | null = null;
+  const result = await pagedGitHubRead(token, url, `/repos/${owner}/${repo}/compare/${enc(base)}...${enc(head)}`, budget, (body) => {
+    const page = parseComparePage(body);
+    if (page.totalCommits !== null) totalCommits = page.totalCommits;
+    return { items: page.items };
+  });
+  return { ...result, totalCommits };
+}
+
+function parsePullsPage(body: unknown, mergedAfter: string | null): PageOutcome<MergedPullRequest> {
+  if (!Array.isArray(body)) throw new Error("listMergedPullRequests: GitHub answered without a pull request array");
+  const mergedAfterMs = mergedAfter === null ? null : Date.parse(mergedAfter);
+
+  // A pull request merged after `mergedAfter` was also updated after it, so a page whose last
+  // (raw) pull request was updated strictly before the cutoff proves no later page holds a merge.
+  const last = body[body.length - 1];
+  const lastUpdatedAt = last !== null && typeof last === "object" && typeof (last as { updated_at?: unknown }).updated_at === "string"
+    ? (last as { updated_at: string }).updated_at
+    : null;
+  const done = mergedAfterMs !== null && lastUpdatedAt !== null && Date.parse(lastUpdatedAt) < mergedAfterMs;
+
+  const items = body.flatMap((raw): MergedPullRequest[] => {
+    if (raw === null || typeof raw !== "object") return [];
+    const pr = raw as {
+      number?: unknown;
+      title?: unknown;
+      merge_commit_sha?: unknown;
+      merged_at?: unknown;
+      user?: { login?: unknown } | null;
+      labels?: unknown;
+    };
+    const { number, title, merge_commit_sha: mergeCommitSha, merged_at: mergedAt } = pr;
+    if (typeof number !== "number" || typeof title !== "string") return [];
+    if (typeof mergeCommitSha !== "string" || typeof mergedAt !== "string") return [];
+    if (mergedAfterMs !== null && !(Date.parse(mergedAt) > mergedAfterMs)) return [];
+    const labels = Array.isArray(pr.labels)
+      ? pr.labels.flatMap((label) => (label !== null && typeof label === "object" && typeof (label as { name?: unknown }).name === "string" ? [(label as { name: string }).name] : []))
+      : [];
+    const authorLogin = typeof pr.user?.login === "string" ? pr.user.login : null;
+    return [{ number, title, mergeCommitSha, mergedAt, authorLogin, labels }];
+  });
+  return { items, done };
+}
+
+/** Reads the pull requests merged into `baseBranch`, newest-updated first, keeping only merges after `mergedAfter` when given. */
+export async function listMergedPullRequests(
+  token: string,
+  owner: string,
+  repo: string,
+  baseBranch: string,
+  mergedAfter: string | null,
+  budget: GitHubReadBudget,
+): Promise<PagedRead<MergedPullRequest>> {
+  const url = `https://api.github.com/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(baseBranch)}&sort=updated&direction=desc&per_page=100`;
+  return pagedGitHubRead(token, url, `/repos/${owner}/${repo}/pulls`, budget, (body) => parsePullsPage(body, mergedAfter));
+}
+
+function parseTagsPage(body: unknown): PageOutcome<TagRef> {
+  if (!Array.isArray(body)) throw new Error("listTags: GitHub answered without a tag array");
+  const items = body.flatMap((raw): TagRef[] => {
+    if (raw === null || typeof raw !== "object") return [];
+    const tag = raw as { name?: unknown; commit?: { sha?: unknown } | null };
+    if (typeof tag.name !== "string" || typeof tag.commit?.sha !== "string") return [];
+    return [{ name: tag.name, commitSha: tag.commit.sha }];
+  });
+  return { items };
+}
+
+/**
+ * Reads every tag page, keeping GitHub's order, which its docs do not define:
+ * a caller that needs the newest tag reads them all.
+ */
+export async function listTags(
+  token: string,
+  owner: string,
+  repo: string,
+  budget: GitHubReadBudget,
+): Promise<PagedRead<TagRef>> {
+  return pagedGitHubRead(token, `https://api.github.com/repos/${owner}/${repo}/tags?per_page=100`, `/repos/${owner}/${repo}/tags`, budget, parseTagsPage);
+}
+
+/**
+ * Reads the repository's most recent non-prerelease, non-draft Release, sending the caller's ETag when it has one.
+ * A Release's `target_commitish` may be a branch name, so a caller finds its commit through the Release's tag.
+ */
+export async function getLatestRelease(
+  token: string,
+  owner: string,
+  repo: string,
+  etag: string | null,
+): Promise<ConditionalRead<LatestRelease>> {
+  return conditionalGitHubRead(
+    token,
+    `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
+    `/repos/${owner}/${repo}/releases/latest`,
+    etag,
+    (body) => {
+      if (body === null || typeof body !== "object") throw new Error("getLatestRelease: GitHub answered without a release body");
+      const release = body as { tag_name?: unknown; created_at?: unknown };
+      if (typeof release.tag_name !== "string" || typeof release.created_at !== "string") {
+        throw new Error("getLatestRelease: GitHub answered without tag_name and created_at");
+      }
+      return { tagName: release.tag_name, createdAt: release.created_at };
+    },
+  );
+}
+
+/** Reads a branch's head commit, sending the caller's ETag when it has one. */
+export async function getBranchHead(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+  etag: string | null,
+): Promise<ConditionalRead<string>> {
+  return conditionalGitHubRead(
+    token,
+    `https://api.github.com/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=1`,
+    `/repos/${owner}/${repo}/commits`,
+    etag,
+    (body) => {
+      if (!Array.isArray(body)) throw new Error("getBranchHead: GitHub answered without a commit list");
+      const first = body[0] as { sha?: unknown } | undefined;
+      if (typeof first?.sha !== "string") throw new Error("getBranchHead: GitHub answered without a commit sha");
+      return first.sha;
+    },
+  );
+}
+
 /**
  * Returns the default branch for a repository, or null if the request fails.
  */

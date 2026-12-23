@@ -181,7 +181,7 @@ describe("processReviewFixQueue — owner selection", () => {
       repo: "acme/billing", prNumber: 42, reason: "changes_requested", sourceEventId: "event-pilot" });
   }
 
-  it.each(["gha", "shadow", "fly", "local"].flatMap((mode) => [null, "legacy", "restate"].map((lifecycle) => [mode, lifecycle] as const)))("nudges Restate in %s mode for lifecycle %s without dispatch", async (mode, lifecycle) => {
+  it.each(["gha", "fly", "local"].flatMap((mode) => [null, "legacy", "restate"].map((lifecycle) => [mode, lifecycle] as const)))("nudges Restate in %s mode for lifecycle %s without dispatch", async (mode, lifecycle) => {
     vi.stubEnv("RUNNER_MODE", mode);
     const warnings = vi.spyOn(console, "warn");
     const launch = vi.spyOn(github, "dispatchWorkflow");

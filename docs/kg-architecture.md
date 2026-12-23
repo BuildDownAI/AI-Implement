@@ -844,9 +844,16 @@ runner-callback endpoints that give this run kind its privileged access without 
 long-lived credential to the runner. AII-495 wires `POST /api/kg/refresh` to dispatch the runner
 when the source repo has no newer snapshot: the orchestrator mints a run token, encodes a
 `RunConfigV1` with `runnerPhase: "kg-refresh"`, and dispatches via Fly Machines or local Docker. A KG refresh goes to Fly Machines in every runner mode except `local` (local Docker); with no Fly sessions app configured the dispatch step fails and the run ends `dispatch_rejected` (the GitHub Actions fallback is AII-1110). The machine size comes from the `FlyMachineProfile` object under key `kg-refresh`, which the `KgRefresh` workflow reads once, journaled, before its `dispatch` step, so a replay reuses the same size. The default is 2 performance CPUs / 8192 MB; an admin changes it with `set_fly_machine_profile` or from the KG Pipelines page (the same `kg-refresh` profile), and `get_kg_status` reports it as `flyMachine` (`{ ...config, source }`, `source` `profile` or `default`). The mapping's `machineCpus` / `machineMemoryMb` size issue runs only, not a KG run.
-When the runner completes, it calls `POST /api/runner/result` which routes to `onRunnerComplete` in
-`src/kg-refresh.ts`. If a `snapshotCommit` SHA is included, the orchestrator verifies the commit is
-visible via the GitHub API (one retry for git-cache lag) before starting the local staging rail.
+On Fly Machines and local Docker the runner is now **served** (AII-2532): the launch carries the
+Restate sidecar's identity key, the dispatch result keeps `serve: true`, and `KgRefresh` calls
+`Runner_<dispatchId>.run`. The call's return body is the report; its steps arrive at the workflow's
+`step` handler. `endServedRunner` stops the kept machine on every exit that had a runner (a Fly
+machine is stopped, never destroyed) and removes the deployment before
+`FlyMachineProfile.release`, which scrubs the stopped machine and stamps `durable_until`. A GitHub
+Actions refresh, and a knowledge graph repository that pins its own runner image, still call
+`POST /api/runner/result`; that path routes to `onRunnerComplete` in `src/kg-refresh.ts`. If a
+`snapshotCommit` SHA is included, the orchestrator verifies the commit is visible via the GitHub API
+(one retry for git-cache lag) before starting the local staging rail.
 
 The tracker-data callback endpoint requires a `kg-refresh`-phase progress token (multi-use, `consume: false`);
 any other phase or a missing/invalid token receives `403 Unauthorized` with no distinguishing body.
@@ -870,7 +877,10 @@ GitHub token; it never pushes.
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/runner/kg-tracker-data` | POST | Returns one paginated page (50 issues) of Linear issues for the run's team, including comments. The orchestrator performs the read; no Linear credential ever leaves the orchestrator. |
+| `/api/runner/kg-tracker-data` | POST | Returns one paginated page (50 issues) of the run's team's issues — Linear or Jira, whichever the mapping uses — including comments and each issue's `createdAt` (UTC ISO-8601, or `null` when the tracker gave no usable date). The orchestrator performs the read through `TrackerExport`; no tracker credential ever leaves the orchestrator. |
+| `/api/runner/kg-pr-cache` | GET, PUT | GET returns the stored pull request cache (`application/gzip`), or 404 when there is none. PUT replaces it (64 MB limit; a partial or oversized body never replaces the stored copy). Both require a `kg-refresh` progress token and serve base mode and KG-repo mode alike. |
+
+The pull request cache lives at `/data/kg/pr-cache.json.gz`, outside the per-dispatch `stardog/` directory the `KgRefresh` workflow removes when a run ends. The `kg-ingest` step downloads it before `python -m kg_ingest refresh` and uploads `ai-output/pr-cache.json.gz` back after the ingest, whatever the exit code, so the next refresh fetches details only for pull requests that changed. The file is safe to delete: the next refresh then fetches every pull request's details once and rewrites the cache. Delete it before rolling the runner image back to a KGB CLI that predates `--pr-cache`, since that CLI rejects the flag.
 
 The snapshot push step (`src/pipeline/steps/kg-snapshot-push.ts`) calls `refreshRunnerGithubCredentials`
 immediately before the push — the same pattern as `push.ts`. In Fly/local-docker mode this re-mints

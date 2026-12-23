@@ -106,6 +106,14 @@ export interface ReviewFixPendingFeedback {
 export interface PreparedReviewFixAttempt {
   /** Fixed at admission; absent on older snapshots means GitHub Actions. */
   readonly executionBackend?: ExecutionBackend;
+  /**
+   * Journal-only mark: `true` when the attempt runs on Fly Machines or local Docker and its
+   * runner is a Restate service the workflow calls (AII-2498). The store never persists it; the
+   * workflow's first journaled `load-prepared-attempt` step adds it, so an attempt whose step
+   * was recorded before the deploy replays without it and keeps the polling path. Never stored
+   * anywhere else.
+   */
+  readonly serve?: boolean;
   readonly attemptId: AttemptId;
   readonly scope: ScopedPrIdentity;
   readonly taskText: string;
@@ -267,6 +275,8 @@ export interface ReviewFixAttemptStorePort {
 export interface WorkerLaunchPlan {
   /** Absent on older plans means GitHub Actions. */
   readonly executionBackend?: ExecutionBackend;
+  /** Journal-only mark copied from the prepared attempt's `load-prepared-attempt` result (AII-2498). */
+  readonly serve?: boolean;
   readonly attemptId: AttemptId;
   readonly scope: ScopedPrIdentity;
   readonly taskText: string;

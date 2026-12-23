@@ -100,9 +100,17 @@ describe("env.runner-mode", () => {
     expect(await run("env.runner-mode", { env })).toMatchObject([{ state: "pass" }]);
   });
 
+  it("warns that the removed shadow value works as gha", async () => {
+    expect(await run("env.runner-mode", { env: { RUNNER_MODE: "shadow" } })).toEqual([{
+      state: "warn",
+      detail: "RUNNER_MODE=shadow was removed and works as gha",
+      fix: "Set RUNNER_MODE to one of default, gha, fly, local, or unset it.",
+    }]);
+  });
+
   it.each(["Fly", "github", " fly"])("warns that %j is ignored, naming the valid modes", async (mode) => {
     expect(await run("env.runner-mode", { env: { RUNNER_MODE: mode } })).toMatchObject([
-      { state: "warn", fix: "Set RUNNER_MODE to one of default, gha, fly, local, shadow, or unset it." },
+      { state: "warn", fix: "Set RUNNER_MODE to one of default, gha, fly, local, or unset it." },
     ]);
   });
 });
@@ -476,8 +484,6 @@ describe("runner.fly-sessions", () => {
     ["only GitHub Actions projects", "default", onGha],
     ["a Fly project under runner mode gha", "gha", onFly],
     ["a Fly project under runner mode local", "local", onFly],
-    // Shadow mode runs every run kind on GitHub Actions alone.
-    ["a Fly project under runner mode shadow", "shadow", onFly],
   ] as const)("does not apply with %s", async (_name, mode, mappings) => {
     expect(await run("runner.fly-sessions", { mappings, runnerMode: () => ({ mode, source: "db" }), flySessions: unconfigured })).toMatchObject([
       { state: "not-applicable" },
@@ -546,7 +552,7 @@ describe("runner.project-backend", () => {
     OPT: makeMapping({ extraEnv: OPT_IN, executionMode }),
     ENG: makeMapping({ executionMode }),
   });
-  const under = (mode: "default" | "gha" | "fly" | "local" | "shadow", mappings: SetupCheckContext["mappings"]) =>
+  const under = (mode: "default" | "gha" | "fly" | "local", mappings: SetupCheckContext["mappings"]) =>
     run("runner.project-backend", { mappings, runnerMode: () => ({ mode, source: "db" }) });
 
   it("does not apply with no project saved", async () => {
@@ -557,9 +563,6 @@ describe("runner.project-backend", () => {
     ["projects on GitHub Actions under runner mode default", "default", projects("github-actions")],
     ["projects on GitHub Actions under runner mode gha", "gha", projects("github-actions")],
     ["projects forced to GitHub Actions from Fly Machines", "gha", projects("fly-machines")],
-    // Shadow mode runs every run kind on GitHub Actions alone, so neither setting is refused there.
-    ["projects on GitHub Actions under runner mode shadow", "shadow", projects("github-actions")],
-    ["projects on Fly Machines under runner mode shadow", "shadow", projects("fly-machines")],
   ] as const)("passes with %s", async (_name, mode, mappings) => {
     expect(await under(mode, mappings)).toMatchObject([{ state: "pass" }]);
   });
@@ -675,6 +678,33 @@ describe("admin.allowlist", () => {
   });
 });
 
+
+describe("admin.sign-in-link", () => {
+  it("is a feature-tier, non-admin-path, per-orchestrator check that reads only env", () => {
+    const check = ORCHESTRATOR_CONFIG_CHECKS.find((c) => c.id === "admin.sign-in-link");
+    expect(check).toMatchObject({ tier: "feature", onAdminPath: false, perProject: false, contextReaders: ["env"] });
+  });
+
+  it("leaves the eight admin-path checks unchanged", () => {
+    expect(ORCHESTRATOR_CONFIG_CHECKS.filter((c) => c.onAdminPath).map((c) => c.id)).toEqual([
+      "env.github-app", "env.admin-access-code", "volume.database", "restate",
+      "admin.path", "admin.providers", "admin.redirect-url", "admin.allowlist",
+    ]);
+  });
+
+  it.each([undefined, "false", "TRUE", "1", "yes", ""])("is not applicable for %s", async (value) => {
+    const env = value === undefined ? {} : { ADMIN_SIGN_IN_LINK_ENABLED: value };
+    expect(await run("admin.sign-in-link", { env })).toEqual([
+      { state: "not-applicable", detail: "The one-time admin sign-in link is off" },
+    ]);
+  });
+
+  it("warns that the link is for a test orchestrator only when it is exactly true", async () => {
+    expect(await run("admin.sign-in-link", { env: { ADMIN_SIGN_IN_LINK_ENABLED: "true" } })).toMatchObject([
+      { state: "warn", detail: expect.stringContaining("test orchestrator only"), fix: expect.stringContaining("Unset ADMIN_SIGN_IN_LINK_ENABLED") },
+    ]);
+  });
+});
 
 describe("isAdminPathConfigured", () => {
   const redirect = { OAUTH_REDIRECT_BASE_URL: "https://orchestrator.example.com" };

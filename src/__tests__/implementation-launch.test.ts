@@ -218,7 +218,7 @@ describe("implementation session launches", () => {
     vi.mocked(getRepoPromptFiles).mockReturnValue(setting);
     vi.mocked(createMachine).mockResolvedValue({ id: "m", name: "n" } as never);
     vi.mocked(startLocalRunnerContainer).mockResolvedValue({ containerId: "c", containerName: "n" } as never);
-    await launchImplementationFlySession({ ...args, shadow: false });
+    await launchImplementationFlySession({ ...args });
     await launchImplementationLocalSession(args);
     for (const encoded of [
       vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].extraEnv!.AI_IMPLEMENT_RUN_CONFIG,
@@ -238,7 +238,7 @@ describe("implementation session launches", () => {
       for (const implementationSandbox of [undefined, { sandbox: "agent-default", reason: "unprotected" }, { sandbox: "agent-default", reason: "process-secrets-off" }] as const) {
         vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);
         vi.mocked(createMachine).mockResolvedValueOnce({ id: "m-default", name: "default" } as never);
-        await launchImplementationFlySession({ ...args, shadow: false, implementationSandbox });
+        await launchImplementationFlySession({ ...args, implementationSandbox });
         const machine = vi.mocked(createMachine).mock.calls.at(-1)![2];
         expect(machine.config.metadata?.implementation_sandbox).toBe(`agent-default:${implementationSandbox?.reason ?? "unprotected"}`);
         expect(log).toHaveBeenLastCalledWith(expect.stringContaining(`implementation_sandbox: agent-default:${implementationSandbox?.reason ?? "unprotected"}`));
@@ -300,7 +300,7 @@ describe("implementation session launches", () => {
       expect(markLaunchAttempted).toHaveBeenCalledTimes(1);
       return { id: "m-1", name: "machine-one" } as never;
     });
-    const result = await launchImplementationFlySession({ ...args, shadow: false });
+    const result = await launchImplementationFlySession({ ...args });
     expect(result).toEqual({
       machineId: "m-1", sessionImage: "default-img", executionMode: "fly-machines",
       statusComment: { machineName: "machine-one", logsUrl: "https://fly.io/apps/fly-app/machines/m-1" },
@@ -314,7 +314,7 @@ describe("implementation session launches", () => {
       config: { guest: { cpu_kind: "shared", cpus: 4, memory_mb: 8192 } },
     }) as never);
     vi.mocked(createMachine).mockResolvedValue({ id: "m-4", name: "machine-four" } as never);
-    const result = await launchImplementationFlySession({ ...args, mapping: { ...mapping, machineCpus: 4, machineMemoryMb: 8192 }, shadow: false });
+    const result = await launchImplementationFlySession({ ...args, mapping: { ...mapping, machineCpus: 4, machineMemoryMb: 8192 } });
     expect(result.machineSize).toEqual({ cpuKind: "shared", cpus: 4, memoryMb: 8192 });
     expect(vi.mocked(buildSessionMachineConfig).mock.calls[0][0]).toMatchObject({ cpus: 4, memoryMb: 8192 });
   });
@@ -324,7 +324,7 @@ describe("implementation session launches", () => {
     vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);
     vi.mocked(createMachine).mockResolvedValue({ id: "m-kind", name: "kind" } as never);
     const result = await launchImplementationFlySession({
-      ...args, mapping: { ...mapping, machineCpuKind, machineCpus: 4, machineMemoryMb: 8192 }, shadow: false,
+      ...args, mapping: { ...mapping, machineCpuKind, machineCpus: 4, machineMemoryMb: 8192 },
     });
     expect(vi.mocked(createMachine).mock.calls[0][2].config.guest).toEqual({
       cpu_kind: machineCpuKind, cpus: 4, memory_mb: 8192,
@@ -336,17 +336,8 @@ describe("implementation session launches", () => {
     const actual = await vi.importActual<typeof import("../fly-machines.js")>("../fly-machines.js");
     vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actual.buildSessionMachineConfig);
     vi.mocked(createMachine).mockResolvedValueOnce({ id: "m-tag", name: "tag" } as never);
-    await launchImplementationFlySession({ ...args, shadow: false });
+    await launchImplementationFlySession({ ...args });
     expect(vi.mocked(createMachine).mock.calls.at(-1)![2].config.metadata?.dispatch_id).toBe(args.dispatchId);
-  });
-
-  it("fly shadow: posts no status comment", async () => {
-    vi.mocked(createMachine).mockResolvedValue({ id: "m-2", name: "machine-two" } as never);
-    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const result = await launchImplementationFlySession({ ...args, shadow: true });
-    expect(result.statusComment).toBeNull();
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("(shadow fly-machines, machine: m-2"));
-    log.mockRestore();
   });
 
   describe("Fly runner image stamp", () => {
@@ -362,7 +353,7 @@ describe("implementation session launches", () => {
       vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actualFly.buildSessionMachineConfig);
       vi.mocked(createMachine).mockResolvedValue({ id: "m-stamp", name: "stamp" } as never);
 
-      const result = await launchImplementationFlySession({ ...args, shadow: false });
+      const result = await launchImplementationFlySession({ ...args });
 
       expect(resolveSessionImage).toHaveBeenCalledWith(expect.objectContaining({ defaultImage: STAMP }));
       expect(vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].image).toBe(STAMP);
@@ -378,7 +369,7 @@ describe("implementation session launches", () => {
       vi.mocked(buildSessionMachineConfig).mockImplementationOnce(actualFly.buildSessionMachineConfig);
       vi.mocked(createMachine).mockResolvedValue({ id: "m-override", name: "override" } as never);
 
-      const result = await launchImplementationFlySession({ ...args, shadow: false });
+      const result = await launchImplementationFlySession({ ...args });
 
       expect(vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0].image).toBe("ghcr.io/acme/my-runner:v3");
       expect(vi.mocked(createMachine).mock.calls.at(-1)![2].config.image).toBe("ghcr.io/acme/my-runner:v3");
@@ -388,14 +379,14 @@ describe("implementation session launches", () => {
 
   it("fly: a throw before the launch leaves markLaunchAttempted uncalled", async () => {
     vi.mocked(getScopedInstallationToken).mockRejectedValue(new Error("scoped mint failed"));
-    await expect(launchImplementationFlySession({ ...args, shadow: false })).rejects.toThrow("scoped mint failed");
+    await expect(launchImplementationFlySession({ ...args })).rejects.toThrow("scoped mint failed");
     expect(markLaunchAttempted).not.toHaveBeenCalled();
     expect(createMachine).not.toHaveBeenCalled();
   });
 
   it("fly: a throw from createMachine happens after markLaunchAttempted", async () => {
     vi.mocked(createMachine).mockRejectedValue(new Error("fly down"));
-    await expect(launchImplementationFlySession({ ...args, shadow: false })).rejects.toThrow("fly down");
+    await expect(launchImplementationFlySession({ ...args })).rejects.toThrow("fly down");
     expect(markLaunchAttempted).toHaveBeenCalledTimes(1);
   });
 
@@ -409,7 +400,7 @@ describe("implementation session launches", () => {
       takeBootstrap: () => ({ bearer: "private" }) } as never;
     vi.mocked(buildProtectedFlyBootstrap).mockImplementationOnce(async input => ({ runConfig: input.runConfig }) as never);
     vi.mocked(createMachine).mockResolvedValueOnce({ id: "m", name: "m" } as never);
-    await launchImplementationFlySession({ ...args, shadow: false, implementationSandbox: { sandbox: "runner-isolated" }, input: { ...input, managedAuth: managed } });
+    await launchImplementationFlySession({ ...args, implementationSandbox: { sandbox: "runner-isolated" }, input: { ...input, managedAuth: managed } });
     expect(log).toHaveBeenLastCalledWith(expect.stringContaining("implementation_sandbox: runner-isolated"));
     log.mockRestore();
     const bootstrap = vi.mocked(buildProtectedFlyBootstrap).mock.calls.at(-1)![0];
@@ -419,7 +410,7 @@ describe("implementation session launches", () => {
 
   it("fly: a managed launch with no bootstrap is refused before the launch", async () => {
     const managed = { kind: "launch", snapshot: makeSnapshot(), dispatchId: "d", takeBootstrap: () => null } as never;
-    await expect(launchImplementationFlySession({ ...args, shadow: false, input: { ...input, managedAuth: managed } }))
+    await expect(launchImplementationFlySession({ ...args, input: { ...input, managedAuth: managed } }))
       .rejects.toThrow("managed dispatch refused: bootstrap unavailable");
     expect(markLaunchAttempted).not.toHaveBeenCalled();
   });
@@ -441,7 +432,7 @@ describe("implementation session launches", () => {
   it.each([false, true])("fly: forwards serve only when supplied (%s)", async (enabled) => {
     vi.mocked(createMachine).mockResolvedValueOnce({ id: "m", name: "m" } as never);
     const serve = { identityKey: "publickeyv1_abc" };
-    await launchImplementationFlySession({ ...args, shadow: false, ...(enabled ? { serve } : {}) });
+    await launchImplementationFlySession({ ...args, ...(enabled ? { serve } : {}) });
     const machineInput = vi.mocked(buildSessionMachineConfig).mock.calls.at(-1)![0];
     if (enabled) expect(machineInput.serve).toEqual(serve);
     else expect(machineInput).not.toHaveProperty("serve");

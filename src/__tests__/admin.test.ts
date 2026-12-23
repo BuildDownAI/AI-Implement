@@ -2080,15 +2080,25 @@ describe("admin runner-mode", () => {
 
   it("POST /api/runner-mode persists a valid mode and returns 200", async () => {
     const token = await login("secret");
-    const res = await request("/api/runner-mode", "POST", "secret", { mode: "shadow" }, token);
+    const res = await request("/api/runner-mode", "POST", "secret", { mode: "local" }, token);
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
-    expect(body.mode).toBe("shadow");
+    expect(body.mode).toBe("local");
     expect(body.source).toBe("db");
 
     // Confirm it survives a fresh GET
     const get = await request("/api/runner-mode", "GET", "secret", undefined, token);
-    expect(JSON.parse(get.body).mode).toBe("shadow");
+    expect(JSON.parse(get.body).mode).toBe("local");
+  });
+
+  it("POST /api/runner-mode refuses the removed shadow mode and leaves the row alone", async () => {
+    const token = await login("secret");
+    await request("/api/runner-mode", "POST", "secret", { mode: "fly" }, token);
+    const res = await request("/api/runner-mode", "POST", "secret", { mode: "shadow" }, token);
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toBe("mode must be one of: default, gha, fly, local");
+    const get = await request("/api/runner-mode", "GET", "secret", undefined, token);
+    expect(JSON.parse(get.body).mode).toBe("fly");
   });
 
   it("GET /api/runner-mode lists ineligible mappings when a force is active (AII-306)", async () => {
@@ -2338,7 +2348,7 @@ describe("admin kg refresh options removed (AII-1263)", () => {
     const res = await kgRequest("/api/kg/refresh", "POST", token);
     expect(res.statusCode).toBe(202);
     expect(kgRefreshDeps.trigger).toHaveBeenCalledTimes(1);
-    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, role: "admin", grants: [] });
+    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] });
     expect(JSON.parse(res.body)).toMatchObject({ refreshing: true });
   });
 
@@ -2346,7 +2356,7 @@ describe("admin kg refresh options removed (AII-1263)", () => {
     const token = await login("secret");
     const res = await kgRequest("/api/kg/refresh", "POST", token, { dryRun: false });
     expect(res.statusCode).toBe(202);
-    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, role: "admin", grants: [] });
+    expect(kgRefreshDeps.trigger).toHaveBeenCalledWith(undefined, { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] });
     expect(JSON.parse(res.body)).toEqual({ refreshing: true, triggerId: "t-0" });
   });
 
@@ -4341,6 +4351,175 @@ describe("classifyTemplate", () => {
   });
 });
 
+describe("updateProjectSettingsAction (AII-2508)", () => {
+  const TEAM = "UPDATE-ONLY";
+  // Every column carries a non-default value, so a reset by the builder shows up in the row diff.
+  const FULL = makeMapping({
+    owner: "BuildDownAI",
+    repo: "skills",
+    workflowFile: "custom.yml",
+    defaultBranch: "testing",
+    maxInProgressAiIssues: 7,
+    executionMode: "fly-machines",
+    sessionMode: "hybrid",
+    machineCpuKind: "performance",
+    machineCpus: 4,
+    machineMemoryMb: 8192,
+    planningEnabled: true,
+    planningWorkflowFile: "plan-custom.yml",
+    autoApprovePlans: false,
+    autoMerge: true,
+    extraEnv: { SUPER_SECRET: "leak-me", OTHER: "kept" },
+    provider: "anthropic",
+    ticketingProvider: "linear",
+    ticketingConfig: { kind: "linear" },
+    awsRegion: "us-east-1",
+    paused: true,
+    maxTurns: 12,
+    maxIterations: 3,
+    maxJobMinutes: 45,
+    branchPrefix: "pr",
+    skillsRepo: "https://github.com/BuildDownAI/skills",
+    referenceRepos: [{ repo: "https://github.com/BuildDownAI/ref", path: "ref" }],
+    sensitiveAddPatterns: ["secrets/**"],
+    sensitiveAllowPatterns: ["public/**"],
+    dependencyTokenScope: "installation",
+    memoryProviderId: "sidecar",
+    reviewers: [{ id: "gap-analysis", gates: true, maxTurns: 5 }],
+    prDispatchBudget: 2,
+    reviewFixLifecycle: "restate",
+    trustedReviewAuthors: ["trusted"],
+    reviewProcess: "claude-code-review",
+  });
+  const row = (team = TEAM) => dedup.getDb().prepare("SELECT * FROM mappings WHERE team_key = ?").get(team) as Record<string, unknown> | undefined;
+
+  function registry(): ProviderRegistry {
+    return { forMapping: async () => provider, forAllMappings: async () => [provider], invalidate: vi.fn() } as unknown as ProviderRegistry;
+  }
+
+  it("changes only the named column, leaving every other column (Extra Env included) as stored", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const reg = registry();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, false, adminConfig("secret"), reg);
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: false, changed: { maxTurns: { from: 12, to: 30 } } });
+    expect(row()).toEqual({ ...before, max_turns: 30 });
+    expect(reg.invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a non-default provider and awsRegion when another setting changes", () => {
+    // bedrock requires github-actions, so provider and executionMode cannot both be non-default at once.
+    config.upsertMapping(TEAM, makeMapping({ provider: "bedrock", awsRegion: "us-east-1", maxTurns: null }));
+    const before = row();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: false, changed: { maxTurns: { from: null, to: 30 } } });
+    expect(row()).toEqual({ ...before, max_turns: 30 });
+  });
+
+  it("refuses an empty settings object before reading the mapping", () => {
+    const result = admin.updateProjectSettingsAction("NO-SUCH-TEAM", {}, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: false, code: "no-settings" });
+  });
+
+  it("refuses an unknown team key and writes nothing", () => {
+    const result = admin.updateProjectSettingsAction("NO-SUCH-TEAM", { maxTurns: 5 }, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: false, code: "mapping-not-found" });
+    expect(row("NO-SUCH-TEAM")).toBeUndefined();
+  });
+
+  it("returns the save's own message for a value buildMappingFromBody refuses, and writes nothing", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const result = admin.updateProjectSettingsAction(TEAM, { machineCpus: 0 }, false, adminConfig("secret"), registry());
+    expect(result).toEqual({ ok: false, code: "invalid", error: "CPUs must be a whole number of 1 or more." });
+    expect(row()).toEqual(before);
+  });
+
+  it("dryRun reports the changes but writes nothing, starts no sync and does not invalidate the registry", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const reg = registry();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, true, adminConfig("secret"), reg);
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: true, changed: { maxTurns: { from: 12, to: 30 } } });
+    expect(row()).toEqual(before);
+    expect(queue.getWorkflowSyncByTeam(TEAM)).toBeNull();
+    expect(reg.invalidate).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing when every sent value equals the stored value", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const reg = registry();
+    const result = admin.updateProjectSettingsAction(TEAM, { maxTurns: 12, autoMerge: true }, false, adminConfig("secret"), reg);
+    expect(result).toEqual({ ok: true, teamKey: TEAM, dryRun: false, changed: {} });
+    expect(row()).toEqual(before);
+    expect(queue.getWorkflowSyncByTeam(TEAM)).toBeNull();
+    expect(reg.invalidate).not.toHaveBeenCalled();
+  });
+
+  it("refuses a change to fly-machines when the project cannot use Fly, including under dryRun", () => {
+    const gha = makeMapping({ provider: "anthropic", executionMode: "github-actions" });
+    config.upsertMapping(TEAM, gha);
+    const before = row();
+    for (const dryRun of [false, true]) {
+      const result = admin.updateProjectSettingsAction(TEAM, { executionMode: "fly-machines" }, dryRun, adminConfig("secret"), registry());
+      expect(result).toEqual({ ok: false, code: "fly-not-eligible", reason: "no Fly sessions app configured (FLY_SESSIONS_APP)" });
+      expect(row()).toEqual(before);
+    }
+  });
+
+  it("null clears a nullable setting and resets reviewers to the default", () => {
+    config.upsertMapping(TEAM, FULL);
+    const cleared = admin.updateProjectSettingsAction(TEAM, { awsRegion: null }, false, adminConfig("secret"), registry());
+    expect(cleared).toMatchObject({ ok: true, changed: { awsRegion: { from: "us-east-1", to: null } } });
+    expect(row()?.aws_region).toBeNull();
+
+    const repos = admin.updateProjectSettingsAction(TEAM, { referenceRepos: null }, false, adminConfig("secret"), registry());
+    expect(repos).toMatchObject({ ok: true, changed: { referenceRepos: { from: FULL.referenceRepos, to: null } } });
+    expect(row()?.reference_repos).toBeNull();
+
+    const reviewers = admin.updateProjectSettingsAction(TEAM, { reviewers: null }, false, adminConfig("secret"), registry());
+    expect(reviewers).toMatchObject({ ok: true, changed: { reviewers: { from: FULL.reviewers, to: null } } });
+    expect(row()?.reviewers).toBeNull();
+  });
+
+  it("keeps Extra Env, the repository and the tracker configuration from the stored mapping, and never reports Extra Env", () => {
+    config.upsertMapping(TEAM, FULL);
+    const before = row();
+    const result = admin.updateProjectSettingsAction(
+      TEAM,
+      {
+        maxTurns: 30,
+        owner: "evil-org",
+        repo: "evil-repo",
+        extraEnv: { LEAKED: "value" },
+        ticketingProvider: "jira",
+        ticketingConfig: { kind: "jira", jql: "project = EVIL", repoFieldValue: "evil" },
+      } as unknown as AdminModule.UpdateProjectSettingsPatch,
+      false,
+      adminConfig("secret"),
+      registry(),
+    );
+    expect(result).toMatchObject({ ok: true, changed: { maxTurns: { from: 12, to: 30 } } });
+    expect(JSON.stringify(result)).not.toContain("SUPER_SECRET");
+    expect(JSON.stringify(result)).not.toContain("leak-me");
+    expect(JSON.stringify(result)).not.toContain("LEAKED");
+    expect(row()).toEqual({ ...before, max_turns: 30 });
+  });
+
+  it("starts no workflow sync for a maxTurns change, and starts one with a syncJobId for a workflowFile change", () => {
+    config.upsertMapping(TEAM, FULL);
+    const turns = admin.updateProjectSettingsAction(TEAM, { maxTurns: 30 }, false, adminConfig("secret"), registry());
+    expect(turns).toMatchObject({ ok: true });
+    expect(queue.getWorkflowSyncByTeam(TEAM)).toBeNull();
+
+    const sync = admin.updateProjectSettingsAction(TEAM, { workflowFile: "other.yml" }, false, adminConfig("secret"), registry());
+    expect(sync).toMatchObject({ ok: true, changed: { workflowFile: { from: "custom.yml", to: "other.yml" } } });
+    if (!sync.ok || sync.syncJobId === undefined) throw new Error("expected a sync job id");
+    expect(queue.getWorkflowSyncById(sync.syncJobId)?.teamKey).toBe(TEAM);
+  });
+});
+
 describe("async sync on mapping upsert", () => {
   it("returns 202 with a syncJobId, no inline sync field, and persists the mapping", async () => {
     const token = await login("secret");
@@ -4738,7 +4917,7 @@ describe("POST /api/tools/<name>", () => {
     expect(captured).toEqual({
       name: "get_tenant_health",
       args: { foo: "bar" },
-      caller: { kind: "human", email: null, role: "admin", grants: [] },
+      caller: { kind: "human", email: null, sub: null, provider: null, role: "admin", grants: [] },
     });
   });
 
@@ -4764,7 +4943,7 @@ describe("POST /api/tools/<name>", () => {
       },
     }, "some_write_tool");
     expect(res.statusCode).toBe(200);
-    expect(capturedCaller).toEqual({ kind: "human", email: "reader@eudoxus.ai", role: "user", grants: [] });
+    expect(capturedCaller).toEqual({ kind: "human", email: "reader@eudoxus.ai", sub: "google|reader", provider: "google", role: "user", grants: [] });
     expect(JSON.parse(res.body)).toEqual({
       content: [{ type: "text", text: "forbidden: some_write_tool requires the admin role" }],
       isError: true,
@@ -5000,13 +5179,13 @@ describe("control-plane token on /api (AII-1514)", () => {
     const callTool = vi.fn<NonNullable<AdminModule.AdminDeps["callTool"]>>(async () => ({ status: "ok" as const, content: [] }));
     const res = await call("/api/tools/get_tenant_health", "POST", await cpToken(), { callTool });
     expect(res.statusCode).toBe(200);
-    expect(callTool).toHaveBeenCalledWith("get_tenant_health", {}, { kind: "service", email: null, role: "user", grants: [] }, undefined);
+    expect(callTool).toHaveBeenCalledWith("get_tenant_health", {}, { kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] }, undefined);
   });
 
   it("hands a write tool the user-role service caller, which the tool() wrapper refuses", async () => {
     const callTool = vi.fn<NonNullable<AdminModule.AdminDeps["callTool"]>>(async () => ({ status: "ok" as const, content: [] }));
     await call("/api/tools/set_runner_mode", "POST", await cpToken(), { callTool });
-    expect(callTool.mock.calls[0]?.[2]).toEqual({ kind: "service", email: null, role: "user", grants: [] });
+    expect(callTool.mock.calls[0]?.[2]).toEqual({ kind: "service", email: null, sub: null, provider: null, role: "user", grants: [] });
   });
 
   it("answers 401 for a token for another orchestrator, without running the tool", async () => {
@@ -6050,8 +6229,8 @@ describe("per-page grants", () => {
 
     // A grant is matched on the path alone, so a query string must not defeat it.
     it("matches the path with its query string stripped", async () => {
-      accessGrants.savePageGrants(["reports"], "ada@eudoxus.ai");
-      const res = await request("/api/report?days=30", "GET", "secret", undefined, userSession());
+      accessGrants.savePageGrants(["jobs"], "ada@eudoxus.ai");
+      const res = await request("/api/log?since=1", "GET", "secret", undefined, userSession());
       expect(res.statusCode).toBe(200);
     });
 
@@ -6638,7 +6817,7 @@ describe("GET /api/kg/tracker-data", () => {
   it("returns the flat array of issues for a single-page team — the shape the kg-refresh dev harness's --tracker-data file expects", async () => {
     const token = await login("secret");
     await request("/api/mappings", "POST", "secret", { teamKey: "AII", owner: "org", repo: "aii" }, token);
-    const issues = [{ id: "1", identifier: "AII-1", title: "Test issue" }];
+    const issues = [{ id: "1", identifier: "AII-1", title: "Test issue", createdAt: "2026-12-01T10:00:00.000Z" }];
     page.mockResolvedValueOnce(trackerOk(issues));
 
     const res = await trackerDataRequest("?team=AII", token);
@@ -6726,8 +6905,8 @@ describe("GET /api/kg/tracker-data — no team (default all-teams scope)", () =>
     const token = await login("secret");
     await request("/api/mappings", "POST", "secret", { teamKey: "AII", owner: "org", repo: "aii" }, token);
     await request("/api/mappings", "POST", "secret", { teamKey: "BUI", owner: "org", repo: "bui" }, token);
-    const aiiIssues = [{ id: "1", identifier: "AII-1" }];
-    const buiIssues = [{ id: "2", identifier: "BUI-1" }];
+    const aiiIssues = [{ id: "1", identifier: "AII-1", createdAt: "2026-12-01T10:00:00.000Z" }];
+    const buiIssues = [{ id: "2", identifier: "BUI-1", createdAt: null }];
     page.mockResolvedValueOnce(trackerOk(aiiIssues)).mockResolvedValueOnce(trackerOk(buiIssues));
 
     const res = await trackerDataRequest("", token);
@@ -6759,8 +6938,8 @@ describe("GET /api/kg/tracker-data — no team (default all-teams scope)", () =>
       ticketingProvider: "jira",
       ticketingConfig: { kind: "jira", jql: "project = ACME", repoFieldValue: "org/jira-app" },
     }, token);
-    const aiiIssues = [{ id: "1", identifier: "AII-1" }];
-    const jiraIssues = [{ id: "10001", identifier: "ACME-1" }];
+    const aiiIssues = [{ id: "1", identifier: "AII-1", createdAt: "2026-12-01T10:00:00.000Z" }];
+    const jiraIssues = [{ id: "10001", identifier: "ACME-1", createdAt: "2026-11-15T08:30:00.000Z" }];
     page.mockResolvedValueOnce(trackerOk(aiiIssues)).mockResolvedValueOnce(trackerOk(jiraIssues));
 
     const res = await trackerDataRequest("", token);
