@@ -180,7 +180,13 @@ async function loadOne(name: string, settings: LoadSettings): Promise<AddonLoadR
   if (manifest.orchestratorMajor !== settings.major) {
     return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${settings.major}`, manifest.id);
   }
-  const tools = toolsSchema(manifest).safeParse(manifest.tools ?? {});
+  // safeParse reports only the schema's own faults, so a tool's getter that throws is caught here, where the failure can keep the manifest's id.
+  let tools: z.ZodSafeParseResult<unknown>;
+  try {
+    tools = toolsSchema(manifest).safeParse(manifest.tools ?? {});
+  } catch (err) {
+    return failed(name, "import-failed", errorText(err), manifest.id);
+  }
   if (!tools.success) return failed(name, "invalid-manifest", faultText(tools.error.issues, ["tools"]), manifest.id);
   const conflict = toolConflict(Object.keys(manifest.tools ?? {}), settings.isReservedToolName);
   if (conflict !== null) return failed(name, "tool-conflict", conflict, manifest.id);

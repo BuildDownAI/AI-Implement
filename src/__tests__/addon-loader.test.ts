@@ -397,6 +397,16 @@ describe("an add-on's tools", () => {
     expect(TOOL_NAME_SHAPE.test(`${sixtyFour}a`)).toBe(false);
   });
 
+  it("fails a tool that throws while it is checked as import-failed, with the add-on's id", async () => {
+    const root = testDir("addons");
+    const demo = manifest("demo");
+    addAddon(root, "demo", exportManifestWithTools(demo, { demo_status: `{ addonId: ${JSON.stringify(demo.id)}, get handler() { throw new Error("getter boom"); } }` }));
+
+    expect(await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: () => false })).toEqual([
+      { name: "demo", state: "failed", code: "import-failed", error: "getter boom", id: demo.id },
+    ]);
+  });
+
   it("fails an add-on with tools as tool-conflict when the loader is not told which names the tool doors answer", async () => {
     const root = testDir("addons");
     const demo = manifest("demo");
