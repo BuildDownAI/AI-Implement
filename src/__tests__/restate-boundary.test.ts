@@ -19,8 +19,17 @@ function gitGrepFiles(pattern: string, paths: string[]): string[] {
   }
 }
 
+/** An expression without the parentheses, `as`, `satisfies` and type assertions around it, which leave a literal path a literal. */
+function unwrapped(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isSatisfiesExpression(current) || ts.isTypeAssertionExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
 /**
- * Every module specifier in `content`, and whether it is type-only, read from its syntax tree: imports and re-exports of every kind, `import()` calls and types, and `require` calls.
+ * Every module specifier in `content`, and whether it is type-only, read from its syntax tree: imports and re-exports of every kind, `import()` calls and types, and `require` calls, with a literal path read through parentheses, `as` and `satisfies`.
  * A regular expression misses re-exports and `import()` calls, so this reads the tree as `addon-boundary.test.ts` does.
  */
 function extractImportSpecifiers(content: string): Array<{ isTypeOnly: boolean; source: string }> {
@@ -36,7 +45,7 @@ function extractImportSpecifiers(content: string): Array<{ isTypeOnly: boolean; 
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteralLike(node.argument.literal)) {
       results.push({ isTypeOnly: true, source: node.argument.literal.text });
     } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))) {
-      const [argument] = node.arguments;
+      const argument = node.arguments[0] === undefined ? undefined : unwrapped(node.arguments[0]);
       if (argument !== undefined && ts.isStringLiteralLike(argument)) results.push({ isTypeOnly: false, source: argument.text });
     }
     ts.forEachChild(node, visit);
@@ -140,6 +149,7 @@ describe("import allowlist: only the door adapters may import Restate from outsi
       'const d = await import("./restate/d.js");',
       'type E = import("./restate/e.js").E;',
       'import "./restate/f.js";',
+      'const g = await import(("./restate/g.js") as string);',
     ].join("\n");
 
     expect(extractImportSpecifiers(source)).toEqual([
@@ -151,6 +161,7 @@ describe("import allowlist: only the door adapters may import Restate from outsi
       { isTypeOnly: false, source: "./restate/d.js" },
       { isTypeOnly: true, source: "./restate/e.js" },
       { isTypeOnly: false, source: "./restate/f.js" },
+      { isTypeOnly: false, source: "./restate/g.js" },
     ]);
   });
 
@@ -384,6 +395,11 @@ function addonToolViolations({ name, addon, tools, doc }: AddonSources): string[
     }
     if (!documented.has(toolName)) violations.push(`${name}: ${toolName} has no row in docs/addons/${name}.md's ## Tools table`);
     const block = definitionBlockFor(identifier, tools);
+    // The checks below read the operation and role from the source, so each must be written where they can read it.
+    if (!/operation:\s*"(?:read|write)"/.test(block) || !/role:\s*"(?:user|admin)"/.test(block)) {
+      violations.push(`${name}: ${toolName} does not state its operation and role as quoted literals ("read" or "write", "user" or "admin"), which these checks read`);
+      continue;
+    }
     const isWrite = /operation:\s*"write"/.test(block);
     if (isWrite && !/ctx\.run\(|ctx\.objectClient\(/.test(block)) {
       violations.push(`${name}: ${toolName} is a write tool whose definition journals no side effect (ctx.run( or an object client call)`);
@@ -480,6 +496,18 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
 
     expect(addonToolViolations({ ...SOUND, tools })).toEqual([
       "demo: demo_status (demoStatus) is not declared with addonTool() in src/addons/demo/restate/tools.ts",
+    ]);
+  });
+
+  it.each([
+    ["an operation in single quotes", 'role: "admin", operation: "write"', "role: \"admin\", operation: 'write'"],
+    ["an operation from a constant", 'role: "admin", operation: "write"', 'role: "admin", operation: WRITE'],
+    ["a role from a constant", 'role: "admin", operation: "write"', 'role: ADMIN, operation: "write"'],
+  ])("names a tool whose %s the checks cannot read", (_label, from, to) => {
+    const tools = SOUND.tools.replace(from, to);
+
+    expect(addonToolViolations({ ...SOUND, tools })).toEqual([
+      'demo: demo_start does not state its operation and role as quoted literals ("read" or "write", "user" or "admin"), which these checks read',
     ]);
   });
 

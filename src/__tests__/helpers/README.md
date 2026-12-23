@@ -29,6 +29,7 @@ Some defaults are not fixed literals. They change with each build, or they follo
 | `makeChatGptPlanRecord` | `savedAt` | The clock when the object is built |
 | `makeChatGptPlanRecord` | `accessTokenExpiresAt` | An hour after `savedAt`, as sign-in sets it from the token's lifetime |
 | `makeAccessEntry` | `addedAt` | The clock when the object is built, as a save at `/admin#access` stamps it |
+| `makeAddonManifest` | `id` | Fresh for each build, as each add-on's author writes its own when it is created |
 | `makeFeedbackLoopOutputs` | `passes`, `finalFeedback`, `terminationReason`, `failure` | `approved`, `iterations` and `terminationReason`: one pass per iteration, the last ending the way the step ends that kind of run (a `max_turns` pass is never reviewed, and a `provider_unavailable` run carries its `failure`) |
 
 One builder answers the same value every call: `makeAppPrivateKey(format?)`, a GitHub App private key that signs, so the App's JWT mints and the request after it is made, as PKCS#8 or, with `"pkcs1"`, as GitHub's download is. Both forms are one RSA key, generated on first use and kept for the test file, since generating one is slow.

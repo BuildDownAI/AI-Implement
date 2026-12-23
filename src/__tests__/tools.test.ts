@@ -94,7 +94,7 @@ import type * as AdmissionModule from "../dispatch-admission.js";
 import type * as InFlightModule from "../in-flight-work.js";
 import type * as LogModule from "../log.js";
 import type * as ToolsModule from "../restate/tools.js";
-import { makeAppendLogEntry, makeMapping, makeProvider, makeRegistry, makeStageAgentDefaults, makeStageAgentProfile } from "./helpers/builders.js";
+import { makeAddonManifest, makeAppendLogEntry, makeMapping, makeProvider, makeRegistry, makeStageAgentDefaults, makeStageAgentProfile } from "./helpers/builders.js";
 import type { SetupCheckId, SetupCheckResult } from "../setup-checks/contract.js";
 import type { SetupCheckRun } from "../setup-checks/index.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
@@ -211,6 +211,7 @@ function kgToolDeps(overrides: Partial<KgRefreshToolDeps> = {}): KgRefreshToolDe
 
 const SYSTEM_ADMIN: Caller = { kind: "system", email: null, role: "admin", grants: [] };
 const HUMAN_USER: Caller = { kind: "human", email: "user@example.com", role: "user", grants: [] };
+const HUMAN_ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] };
 const NO_ROLE: Caller = { kind: "human", email: "user@example.com", role: null, grants: [] };
 
 describe("tool()", () => {
@@ -301,8 +302,6 @@ describe("tool()", () => {
   // written for every entry point (POST /api/tools/<name>, callToolAsSystem) a role: "admin"
   // tool is reached through, not only a call that happens to go through /mcp.
   describe("audit logging (AII-713)", () => {
-    const ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] };
-
     afterEach(() => {
       vi.restoreAllMocks();
     });
@@ -312,7 +311,7 @@ describe("tool()", () => {
       const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "done" }] }));
       const myWrite = tool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, handlerBody);
 
-      await myWrite(fakeContext("my_write"), { caller: ADMIN, args: {} });
+      await myWrite(fakeContext("my_write"), { caller: HUMAN_ADMIN, args: {} });
 
       expect(logSpy).toHaveBeenCalledWith(
         "[mcp] write tool=my_write actor=admin@example.com role=admin result=ok kind=human",
@@ -481,7 +480,6 @@ describe("tool()", () => {
 // It reads that state after tool()'s caller checks, so a caller who may not call it learns nothing about the add-on.
 describe("addonTool()", () => {
   const ADDON_ID = "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c";
-  const HUMAN_ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] };
   let tools: typeof ToolsModule;
   let dedup: typeof import("../dedup.js");
 
@@ -493,10 +491,15 @@ describe("addonTool()", () => {
     vi.restoreAllMocks();
   });
 
-  function recordAddon(state: "disabled" | "enabled" | "uninstalled"): void {
+  /**
+   * A row as startup leaves it, or, when its state is not `disabled`, as an admin's action left it after that.
+   * The state is a string, since a hand-edited row can hold one no change has written, which the table's missing CHECK allows.
+   */
+  function recordAddon(state: string): void {
+    const changed = state === "disabled" ? { at: null, by: null } : { at: 1_000, by: "admin@example.com" };
     dedup.getDb()
-      .prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)")
-      .run(ADDON_ID, "demo", state, 1_000, 1_000);
+      .prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at, state_changed_at, state_changed_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(ADDON_ID, "demo", state, 1_000, 1_000, changed.at, changed.by);
   }
 
   function demoTool(operation: "read" | "write", role: "user" | "admin" = "user") {
@@ -519,10 +522,11 @@ describe("addonTool()", () => {
     const root = testDir("addons");
     mkdirSync(join(root, "demo"), { recursive: true });
     writeFileSync(join(root, "demo", "addon.ts"), "");
-    const manifest = {
-      id: ADDON_ID, name: "demo", title: "Demo", description: "Does one thing.", orchestratorMajor: 2,
+    const manifest = makeAddonManifest({
+      id: ADDON_ID,
+      name: "demo",
       tools: { demo_status: tools.addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] })) },
-    };
+    });
 
     const results = await loadAddons({ root, orchestratorVersion: "2.0.1", importFn: async () => ({ default: manifest }), isReservedToolName: () => false });
 
@@ -541,7 +545,7 @@ describe("addonTool()", () => {
     expect(runCalls).toEqual([{
       name: "addon-state",
       options: undefined,
-      result: { id: ADDON_ID, name: "demo", state: "enabled", firstSeenAt: 1_000, lastSeenAt: 1_000, stateChangedAt: null, stateChangedBy: null },
+      result: { id: ADDON_ID, name: "demo", state: "enabled", firstSeenAt: 1_000, lastSeenAt: 1_000, stateChangedAt: 1_000, stateChangedBy: "admin@example.com" },
     }]);
   });
 
@@ -562,6 +566,42 @@ describe("addonTool()", () => {
 
     expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on ${ADDON_ID} is not recorded` }] });
     expect(handlerBody).not.toHaveBeenCalled();
+  });
+
+  it("refuses in any state but enabled, one no change has written yet included", async () => {
+    recordAddon("uninstalling");
+    const { handler, handlerBody } = demoTool("read");
+
+    const result = await handler(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
+
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on demo (${ADDON_ID}) is uninstalling` }] });
+    expect(handlerBody).not.toHaveBeenCalled();
+  });
+
+  it("decides on the state its first attempt recorded, not the current row, when the step is replayed", async () => {
+    recordAddon("disabled");
+    const { handler, handlerBody } = demoTool("read");
+    const recorded = { id: ADDON_ID, name: "demo", state: "enabled", firstSeenAt: 1_000, lastSeenAt: 1_000, stateChangedAt: 1_000, stateChangedBy: "admin@example.com" };
+    const run = vi.fn(async () => recorded);
+    const ctx = { ...fakeContext("demo_status"), run } as unknown as restate.Context;
+
+    const result = await handler(ctx, { caller: HUMAN_USER, args: {} });
+
+    expect(result).toEqual({ content: [{ type: "text", text: "ran" }] });
+    expect(run).toHaveBeenCalledWith("addon-state", expect.any(Function));
+    expect(handlerBody).toHaveBeenCalledOnce();
+  });
+
+  it("passes the call's caller and arguments to the add-on's handler", async () => {
+    recordAddon("enabled");
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "started" }] }));
+    const { handler } = tools.addonTool(ADDON_ID, { description: "d", input: z.object({ version: z.string() }), role: "admin", operation: "write" }, handlerBody);
+    const ctx = fakeContext("demo_start");
+
+    await handler(ctx, { caller: HUMAN_ADMIN, args: { version: "1.2.0" } });
+
+    expect(handlerBody).toHaveBeenCalledWith(ctx, { caller: HUMAN_ADMIN, args: { version: "1.2.0" } });
   });
 
   it("gives a user calling an admin tool tool()'s refusal, and never reads the add-on's state", async () => {

@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadAddons, type AddonLoadResult, type AddonManifest } from "../addon-loader.js";
+import { loadAddons, type AddonLoadResult } from "../addon-loader.js";
 import type { AddonRecord, AddonState } from "../addon-record.js";
+import { makeAddonManifest } from "./helpers/builders.js";
 import { testDb } from "./helpers/test-db.js";
 import { testDir } from "./helpers/test-dir.js";
 
@@ -31,8 +32,7 @@ const ADMIN = "admin@example.com";
 
 /** A loaded result as the loader returns it: the manifest's name is its folder's. */
 function loaded(name: string, id: string = randomUUID()): Extract<AddonLoadResult, { state: "loaded" }> {
-  const manifest: AddonManifest = { id, name, title: `The ${name} add-on`, description: "Does one thing.", orchestratorMajor: 2 };
-  return { name, state: "loaded", manifest };
+  return { name, state: "loaded", manifest: makeAddonManifest({ id, name }) };
 }
 
 /** A row as an earlier startup left it, or, when its state is not `disabled`, as an admin's action left it after that. */

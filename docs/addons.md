@@ -135,6 +135,7 @@ Tools are the first of an add-on's contribution points, the kinds of thing an ad
 **Its docs row.** Each tool has a row in a `## Tools` table in `docs/addons/<name>.md`, in the row format of `docs/mcp-server.md`'s tables (`` | `<tool>` | user | … | ``, with `admin` for an admin tool). `restate-boundary.test.ts` gives each add-on's tools the built-in tools' checks that hold for any tool:
 - the manifest lists every tool the loader finds, in the layout above;
 - each tool is declared with `addonTool(` and has its row, and the table has no row for a tool the add-on lacks;
+- each tool states its `operation` and `role` as quoted literals, which the checks below read from its source;
 - a write journals its side effect with `ctx.run(` or an object client call;
 - a write a user may call fails until an operator decides on it, recorded in ADR 015 as `unpark_issue` was, and it is added to the test's `ADDON_USER_WRITES`;
 - the tool file never imports `addon.ts`.

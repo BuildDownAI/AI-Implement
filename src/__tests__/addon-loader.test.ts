@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult, type AddonManifest } from "../addon-loader.js";
+import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult } from "../addon-loader.js";
 import { TOOL_NAME_SHAPE } from "../mcp.js";
+import { makeAddonManifest } from "./helpers/builders.js";
 import { testDir } from "./helpers/test-dir.js";
 
 const VERSION = "2.0.1";
@@ -14,8 +15,7 @@ afterEach(() => {
 
 /** A manifest as an add-on's author writes it, with a fresh id unless the test gives one. Overrides may make it invalid, so they are not typed. */
 function manifest(name: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  const valid: AddonManifest = { id: randomUUID(), name, title: `The ${name} add-on`, description: "Does one thing.", orchestratorMajor: 2 };
-  return { ...valid, ...overrides };
+  return { ...makeAddonManifest({ name }), ...overrides };
 }
 
 function addAddon(root: string, folder: string, source: string, file = "addon.ts"): void {
@@ -384,16 +384,17 @@ describe("an add-on's tools", () => {
     }]);
   });
 
-  it("loads a tool name of exactly 64 characters, the longest the tool doors accept", async () => {
+  it("loads names the tool doors accept: up to 64 characters, of lowercase letters, digits and underscores", async () => {
     const root = testDir("addons");
     const demo = manifest("demo");
     const sixtyFour = `demo_${"a".repeat(59)}`;
-    addAddon(root, "demo", exportManifestWithTools(demo, { [sixtyFour]: toolSource(demo.id) }));
+    addAddon(root, "demo", exportManifestWithTools(demo, { [sixtyFour]: toolSource(demo.id), demo_az_09: toolSource(demo.id) }));
 
     const [result] = await loadAddons({ root, orchestratorVersion: VERSION, isReservedToolName: () => false });
 
-    expect(result.state === "loaded" && Object.keys(result.manifest.tools ?? {})).toEqual([sixtyFour]);
+    expect(result.state === "loaded" && Object.keys(result.manifest.tools ?? {})).toEqual([sixtyFour, "demo_az_09"]);
     expect(TOOL_NAME_SHAPE.test(sixtyFour)).toBe(true);
+    expect(TOOL_NAME_SHAPE.test("demo_az_09")).toBe(true);
     expect(TOOL_NAME_SHAPE.test(`${sixtyFour}a`)).toBe(false);
   });
 

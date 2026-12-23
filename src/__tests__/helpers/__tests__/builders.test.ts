@@ -13,8 +13,10 @@ import { decodeRunConfig, encodeRunConfig } from "../../../run-config.js";
 import { FakeProvider } from "../../providers/fake.js";
 import { fakeFetch } from "../fake-fetch.js";
 import { testDb } from "../test-db.js";
+import { AddonManifestSchema } from "../../../addon-loader.js";
 import {
   makeAccessEntry,
+  makeAddonManifest,
   makeAppConfig,
   makeAppendLogEntry,
   makeAppPrivateKey,
@@ -55,6 +57,22 @@ describe("makeMapping", () => {
     const first = makeMapping();
     first.extraEnv.LEAKED = "1";
     expect(makeMapping().extraEnv).toEqual({});
+  });
+});
+
+describe("makeAddonManifest", () => {
+  it("builds a manifest the loader's strict schema accepts unchanged", () => {
+    const manifest = makeAddonManifest();
+    expect(AddonManifestSchema.parse(manifest)).toEqual(manifest);
+  });
+
+  it("replaces only the overridden field", () => {
+    const manifest = makeAddonManifest({ name: "release" });
+    expect(manifest).toEqual({ ...makeAddonManifest({ id: manifest.id }), name: "release" });
+  });
+
+  it("gives each build its own id", () => {
+    expect(makeAddonManifest().id).not.toBe(makeAddonManifest().id);
   });
 });
 

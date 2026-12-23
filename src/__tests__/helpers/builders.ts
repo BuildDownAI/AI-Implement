@@ -3,9 +3,10 @@
 // instead of passing silently through a per-file copy. Overrides are spread last.
 // Defaults are neutral literals, not the production DEFAULT_* constants, so a changed product default
 // never quietly changes every test that builds a mapping.
-import { generateKeyPairSync, type KeyObject } from "node:crypto";
+import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { vi } from "vitest";
 import type { AccessEntry } from "../../access-entries.js";
+import type { AddonManifest } from "../../addon-loader.js";
 import type { RepoMapping } from "../../config.js";
 import type { ChatGptPlanRecordV1 } from "../../chatgpt-plan-token.js";
 import type { ScopedInstallationToken } from "../../github-app-auth.js";
@@ -426,6 +427,18 @@ export function makeAccessEntry(overrides: Partial<AccessEntry> = {}): AccessEnt
     bindings: [],
     addedAt: Date.now(),
     addedBy: "admin@example.com",
+    ...overrides,
+  };
+}
+
+// An add-on's manifest as its author writes it, for orchestrator major 2, with no tools and a fresh id, as each add-on is created with its own.
+export function makeAddonManifest(overrides: Partial<AddonManifest> = {}): AddonManifest {
+  return {
+    id: randomUUID(),
+    name: "demo",
+    title: "Demo",
+    description: "Does one thing.",
+    orchestratorMajor: 2,
     ...overrides,
   };
 }
