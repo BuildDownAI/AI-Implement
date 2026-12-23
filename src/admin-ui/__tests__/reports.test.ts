@@ -782,19 +782,19 @@ it("names each model of a changed group with its job count and notices it once",
     avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
     listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
   const changed = { ...empty, selections: [
-    { provider: "openai", model: "<model-a>", jobs: 2, results: selectionResults() },
-    { provider: "anthropic", model: "model-b", jobs: 1, results: selectionResults() },
+    { provider: "openai", providers: ["openai"], model: "<model-a>", jobs: 2, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 1, results: selectionResults() },
   ], issues: 3, stageJobs: 3, jobs: 3 };
-  const single = { ...empty, selections: [{ provider: "openai", model: "only-model", jobs: 3, results: selectionResults() }],
+  const single = { ...empty, selections: [{ provider: "openai", providers: ["openai"], model: "only-model", jobs: 3, results: selectionResults() }],
     issues: 3, stageJobs: 3, jobs: 3 };
   const repeated = { ...empty, selections: [
-    { provider: "openai", model: "a", jobs: 2, results: selectionResults() },
-    { provider: "anthropic", model: "b", jobs: 1, results: selectionResults() },
-    { provider: "openai", model: "c", jobs: 1, results: selectionResults() },
+    { provider: "openai", providers: ["openai"], model: "a", jobs: 2, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: "b", jobs: 1, results: selectionResults() },
+    { provider: "openai", providers: ["openai"], model: "c", jobs: 1, results: selectionResults() },
   ], issues: 4, stageJobs: 4, jobs: 4 };
   const labelled = { ...empty, provider: "kept-provider", model: "kept-model", selections: [
-    { provider: "openai", model: "x", jobs: 1, results: selectionResults() },
-    { provider: "anthropic", model: "y", jobs: 1, results: selectionResults() },
+    { provider: "openai", providers: ["openai"], model: "x", jobs: 1, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: "y", jobs: 1, results: selectionResults() },
   ], issues: 2, stageJobs: 2, jobs: 2 };
   const { selections: _omitted, ...legacy } = single;
   const legacyGroup = legacy as unknown as FleetReport["abTest"][number]["first"];
@@ -861,7 +861,7 @@ it("names both providers once for one model that ran on two providers", async ()
     provider: null,
     model: "shared-model",
     selections: [
-      { provider: "anthropic, openai", model: "shared-model", jobs: 3, results: selectionResults() },
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "shared-model", jobs: 3, results: selectionResults() },
     ],
     issues: 3, stageJobs: 3, jobs: 3,
   });
@@ -882,8 +882,8 @@ it("keeps a non-null provider while naming each model of a changed group", async
     provider: "openai",
     model: null,
     selections: [
-      { provider: "openai", model: "model-a", jobs: 2, results: selectionResults() },
-      { provider: "openai", model: "model-b", jobs: 1, results: selectionResults() },
+      { provider: "openai", providers: ["openai"], model: "model-a", jobs: 2, results: selectionResults() },
+      { provider: "openai", providers: ["openai"], model: "model-b", jobs: 1, results: selectionResults() },
     ],
     issues: 3, stageJobs: 3, jobs: 3,
   });
@@ -901,7 +901,7 @@ it("names one model once with the sum of its jobs across providers", async () =>
     provider: null,
     model: null,
     selections: [
-      { provider: "anthropic, openai", model: "only-model", jobs: 3, results: selectionResults() },
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "only-model", jobs: 3, results: selectionResults() },
     ],
     issues: 4, stageJobs: 4, jobs: 4,
   });
@@ -922,11 +922,11 @@ function abRows(doc: Document): (string | null)[][] {
 
 it("adds one row for each model below its group row in an implementation entry", async () => {
   const selections = (first: string, second: string) => [
-    { provider: "openai", model: first, jobs: 2, results: selectionResults({
+    { provider: "openai", providers: ["openai"], model: first, jobs: 2, results: selectionResults({
       issues: 2, jobs: 2, oneShotPct: 0.5, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1.5,
       avgDurationMs: 750000, stoppedJobs: 1, costUsd: 3, estimatedCostUsd: 1, tokensIn: 668800000, tokensOut: 1500,
     }) },
-    { provider: "anthropic", model: second, jobs: 1, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: second, jobs: 1, results: selectionResults() },
   ];
   const report: FleetReport = { ...baseReport, abTest: [{
     projectKey: "p", stage: "implementation",
@@ -968,8 +968,8 @@ it("names each provider once and adds one row for each model of a mixed group", 
   const group = abGroup({
     provider: null, model: null,
     selections: [
-      { provider: "anthropic, openai", model: "shared", jobs: 3, results: shared },
-      { provider: "openai", model: "other", jobs: 1, results: other },
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "shared", jobs: 3, results: shared },
+      { provider: "openai", providers: ["openai"], model: "other", jobs: 1, results: other },
     ],
     issues: 4, stageJobs: 4, jobs: 4,
   });
@@ -989,11 +989,33 @@ it("names each provider once and adds one row for each model of a mixed group", 
   expect(rows[2]!.slice(4, 6)).toEqual(["1", "—"]);
 });
 
+it("uses an older report's provider text as one name each, with no split", async () => {
+  // A report served before `providers` existed has only the joined display text. With no
+  // list to read, each entry's text is one name — the split is gone, so overlapping texts
+  // repeat. The old split would have produced "anthropic, openai" here.
+  type Selection = FleetReport["abTest"][number]["first"]["selections"][number];
+  const older = (provider: string, model: string) =>
+    ({ provider, model, jobs: 1, results: selectionResults() }) as unknown as Selection;
+  const group = abGroup({
+    provider: null,
+    model: null,
+    selections: [older("anthropic, openai", "shared"), older("openai", "other")],
+    issues: 2, stageJobs: 2, jobs: 2,
+  });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation", first: group, second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai, openai", "shared (1 jobs), other (1 jobs)"]);
+});
+
 it("starts each model row of a planning entry with its own stage figures", async () => {
   // selection.jobs counts planning runs; the Jobs column shows results.jobs.
   const group = abGroup({ selections: [
-    { provider: "openai", model: "model-a", jobs: 7, results: selectionResults({ stageJobs: 7, stageAvgDurationMs: 90000, jobs: 4, issues: 3 }) },
-    { provider: "anthropic", model: "model-b", jobs: 5, results: selectionResults({ stageJobs: 5, stageAvgDurationMs: 0, jobs: 2, issues: 1 }) },
+    { provider: "openai", providers: ["openai"], model: "model-a", jobs: 7, results: selectionResults({ stageJobs: 7, stageAvgDurationMs: 90000, jobs: 4, issues: 3 }) },
+    { provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 5, results: selectionResults({ stageJobs: 5, stageAvgDurationMs: 0, jobs: 2, issues: 1 }) },
   ] });
   const report: FleetReport = { ...baseReport, abTest: [
     { projectKey: "p", stage: "planning", first: abGroup(), second: group },

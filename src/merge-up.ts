@@ -69,12 +69,19 @@ export function isRollUpHandled(owner: string, repo: string, branch: string): bo
  * finished feature-node parent carries instead of a `reconciliation_queue` row, whether it is
  * top of the tree or was merged into its own parent's branch. `repository` is `owner/name`. A
  * malformed repository answers false rather than throwing.
+ *
+ * The report tools call this on a read path, so it reads the marker with `SELECT` only and
+ * never creates the `settings` table. When the table does not exist there is no marker and the
+ * answer is false; any other database error propagates.
  */
 export function hasHandledRollUp(repository: string, identifier: string): boolean {
   const [owner, repo, ...rest] = repository.split("/");
   if (!owner || !repo || rest.length > 0) return false;
+  const db = getDb();
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get()) return false;
+  const stmt = db.prepare("SELECT 1 FROM settings WHERE key = ?");
   return (["feature", "multi-issue"] as const).some((mode) =>
-    isRollUpHandled(owner, repo, buildGroupingBranchName(identifier, mode)));
+    stmt.get(handledKey(owner, repo, buildGroupingBranchName(identifier, mode))) !== undefined);
 }
 
 export function markRollUpHandled(owner: string, repo: string, branch: string): void {

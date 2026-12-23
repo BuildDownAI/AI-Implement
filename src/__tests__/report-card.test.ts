@@ -998,6 +998,55 @@ describe("getIssueReportCard", () => {
     });
   });
 
+  describe("report reads do not create the settings table (AII-2574)", () => {
+    const settingsTable = () => dedup.getDb()
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get();
+
+    it("getIssueReportCard answers and leaves a missing settings table absent", () => {
+      insertDispatch({ issueId: "issue-noset", issueIdentifier: "AII-NOSET", repo: "org/repo" });
+      // Drop immediately before the call: the template creates `settings`, so without this
+      // the test would prove nothing.
+      dedup.getDb().exec("DROP TABLE settings");
+      expect(settingsTable()).toBeUndefined();
+
+      const card = rc.getIssueReportCard("AII-NOSET");
+
+      expect(card).not.toBeNull();
+      // With no marker table there is no roll-up marker, so the issue is unmerged.
+      expect(card!.merged).toBe(false);
+      expect(settingsTable()).toBeUndefined();
+    });
+
+    it("getFleetReport answers and leaves a missing settings table absent", () => {
+      const now = Date.now();
+      // Three unmerged implementation jobs for one issue reach every fleet marker read: the
+      // byRepo merged count, the planning cohort and the runaways filter.
+      for (let i = 0; i < 3; i++) {
+        insertDispatch({
+          issueId: "issue-noset-fleet", issueIdentifier: "AII-NOSET-FLEET", repo: "org/repo",
+          status: "completed", dispatchedAt: now - (3 - i) * 1000,
+        });
+      }
+      dedup.getDb().exec("DROP TABLE settings");
+      expect(settingsTable()).toBeUndefined();
+
+      const report = rc.getFleetReport({ days: 365 });
+
+      // The issue has no marker, so it stays in runaways — the read answered, unmerged.
+      expect(report.runaways.map((r) => r.issueIdentifier)).toContain("AII-NOSET-FLEET");
+      expect(settingsTable()).toBeUndefined();
+    });
+
+    it("throws on a settings table with no key column rather than hiding the error", () => {
+      dedup.getDb().exec("DROP TABLE settings");
+      // A table of the right name but the wrong shape is a different database error, not an
+      // absent marker table, so the read must not swallow it.
+      dedup.getDb().exec("CREATE TABLE settings (value TEXT)");
+
+      expect(() => mergeUp.hasHandledRollUp("org/repo", "AII-BADSHAPE")).toThrow(/no such column/);
+    });
+  });
+
   describe("gapfillRounds", () => {
     it("counts comment_gapfill_queue entries linked to the issue PR", () => {
       insertDispatch({
@@ -2548,7 +2597,7 @@ describe("fleet A/B comparison", () => {
       const prices = [{ model: "excluded-planner", inputUsd: "1", outputUsd: "2", cacheReadUsd: "0", cacheWriteUsd: "0" }];
       expect(rc.getFleetReport({}, prices).abTest).toEqual([{ projectKey: "project", stage: "planning",
         first: empty, second: { provider: "openai", model: "planner",
-          selections: [{ provider: "openai", model: "planner", jobs: 1, results: selectionResults({
+          selections: [{ provider: "openai", providers: ["openai"], model: "planner", jobs: 1, results: selectionResults({
             issues: 1, stageJobs: 1, stageAvgDurationMs: 50, jobs: 1, oneShotPct: 1,
             approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 100,
             costUsd: 3, tokensIn: 10, tokensOut: 2,
@@ -2627,8 +2676,8 @@ describe("fleet A/B comparison", () => {
     expect(group.model).toBeNull();
     expect(group.stageJobs).toBe(3);
     expect(group.selections).toEqual([
-      { provider: "openai", model: "model-a", jobs: 2, results: selectionResults({ issues: 2, stageJobs: 2, jobs: 2 }) },
-      { provider: "anthropic", model: "model-b", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
+      { provider: "openai", providers: ["openai"], model: "model-a", jobs: 2, results: selectionResults({ issues: 2, stageJobs: 2, jobs: 2 }) },
+      { provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
     ]);
   });
 
@@ -2640,7 +2689,7 @@ describe("fleet A/B comparison", () => {
     expect(report.second.model).toBe("only-model");
     expect(report.second.stageJobs).toBe(1);
     expect(report.second.selections).toEqual([
-      { provider: "openai", model: "only-model", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
+      { provider: "openai", providers: ["openai"], model: "only-model", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
     ]);
     expect(report.first.provider).toBeNull();
     expect(report.first.model).toBeNull();
@@ -2679,7 +2728,7 @@ describe("fleet A/B comparison", () => {
     expect(group.provider).toBeNull();
     expect(group.model).toBeNull();
     expect(group.selections).toEqual([
-      { provider: "openai", model: "real-model", jobs: 1, results: selectionResults({
+      { provider: "openai", providers: ["openai"], model: "real-model", jobs: 1, results: selectionResults({
         issues: 1, stageJobs: 1, stageAvgDurationMs: 100, jobs: 1, oneShotPct: 1, approvedJobs: 1,
         approvedPct: 1, avgPasses: 1, avgDurationMs: 100, costUsd: 2, tokensIn: 10, tokensOut: 2,
       }) },
@@ -2729,12 +2778,12 @@ describe("fleet A/B comparison", () => {
     const group = rc.getFleetReport({}, prices).abTest[0]!.second;
     // Equal job counts sort by provider, so anthropic's model-b comes first.
     expect(group.selections).toEqual([
-      { provider: "anthropic", model: "model-b", jobs: 2, results: selectionResults({
+      { provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 2, results: selectionResults({
         issues: 2, stageJobs: 2, stageAvgDurationMs: 300, jobs: 2, oneShotPct: 0.5, approvedJobs: 1,
         approvedPct: 0.5, avgPasses: 1.5, avgDurationMs: 300, stoppedJobs: 1, costUsd: 10,
         tokensIn: 70, tokensOut: 14,
       }) },
-      { provider: "openai", model: "model-a", jobs: 2, results: selectionResults({
+      { provider: "openai", providers: ["openai"], model: "model-a", jobs: 2, results: selectionResults({
         issues: 2, stageJobs: 2, stageAvgDurationMs: 200, jobs: 2, oneShotPct: 0.5, approvedJobs: 1,
         approvedPct: 0.5, avgPasses: 2, avgDurationMs: 200, stoppedJobs: 0, costUsd: 2, estimatedCostUsd: 0.28,
         tokensIn: 30, tokensOut: 6,
@@ -2789,11 +2838,11 @@ describe("fleet A/B comparison", () => {
     impl("impl-after", "issue-1", base + 4000, true, 1, 70);
     const group = rc.getFleetReport().abTest[0]!.second;
     const byModel = Object.fromEntries(group.selections.map(entry => [entry.model, entry]));
-    expect(byModel["model-a"]).toEqual({ provider: "openai", model: "model-a", jobs: 2, results: selectionResults({
+    expect(byModel["model-a"]).toEqual({ provider: "openai", providers: ["openai"], model: "model-a", jobs: 2, results: selectionResults({
       issues: 2, stageJobs: 2, stageAvgDurationMs: 100, jobs: 1, oneShotPct: 0, approvedJobs: 0,
       approvedPct: 0, avgPasses: 2, avgDurationMs: 50, costUsd: 2, tokensIn: 20, tokensOut: 2,
     }) });
-    expect(byModel["model-b"]).toEqual({ provider: "anthropic", model: "model-b", jobs: 2, results: selectionResults({
+    expect(byModel["model-b"]).toEqual({ provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 2, results: selectionResults({
       issues: 2, stageJobs: 2, stageAvgDurationMs: 200, jobs: 3, oneShotPct: 1, approvedJobs: 3,
       approvedPct: 1, avgPasses: 1, avgDurationMs: 70, costUsd: 4, tokensIn: 20, tokensOut: 2,
     }) });
@@ -2816,10 +2865,10 @@ describe("fleet A/B comparison", () => {
       storeSnapshot(dispatchId, model, false, { row: "second", issueId: dispatchId }, provider);
     }
     expect(rc.getFleetReport().abTest[0]!.second.selections).toEqual([
-      { provider: "openai", model: "coalesced", jobs: 2, results: selectionResults({ issues: 2, stageJobs: 2, jobs: 2 }) },
-      { provider: "anthropic", model: "zeta", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
-      { provider: "openai", model: "alpha", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
-      { provider: "openai", model: "beta", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
+      { provider: "openai", providers: ["openai"], model: "coalesced", jobs: 2, results: selectionResults({ issues: 2, stageJobs: 2, jobs: 2 }) },
+      { provider: "anthropic", providers: ["anthropic"], model: "zeta", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
+      { provider: "openai", providers: ["openai"], model: "alpha", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
+      { provider: "openai", providers: ["openai"], model: "beta", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
     ]);
   });
 
@@ -2870,13 +2919,13 @@ describe("fleet A/B comparison", () => {
     const group = rc.getFleetReport().abTest[0]!.second;
     // One part per model: the shared model is one entry naming both providers, not two.
     expect(group.selections).toEqual([
-      { provider: "anthropic, openai", model: "shared", jobs: 3, results: selectionResults({
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "shared", jobs: 3, results: selectionResults({
         // Two distinct issues, not three rows; the overlapping issue counts once.
         issues: 2, stageJobs: 3, stageAvgDurationMs: 200, jobs: 3, oneShotPct: 2 / 3, approvedJobs: 2,
         approvedPct: 2 / 3, avgPasses: 5 / 3, avgDurationMs: 200, stoppedJobs: 0, costUsd: 14,
         tokensIn: 60, tokensOut: 12,
       }) },
-      { provider: "openai", model: "other", jobs: 1, results: selectionResults({
+      { provider: "openai", providers: ["openai"], model: "other", jobs: 1, results: selectionResults({
         issues: 1, stageJobs: 1, stageAvgDurationMs: 400, jobs: 1, oneShotPct: 1, approvedJobs: 1,
         approvedPct: 1, avgPasses: 1, avgDurationMs: 400, stoppedJobs: 0, costUsd: 11,
         tokensIn: 40, tokensOut: 8,
@@ -2902,7 +2951,7 @@ describe("fleet A/B comparison", () => {
     storeSnapshot("sel-retry", "other-model", false, { row: "second", issueId: "moved" }, "anthropic");
     const group = rc.getFleetReport().abTest[0]!.second;
     expect(group.selections).toEqual([
-      { provider: "openai", model: "second-model", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
+      { provider: "openai", providers: ["openai"], model: "second-model", jobs: 1, results: selectionResults({ issues: 1, stageJobs: 1, jobs: 1 }) },
     ]);
     expect(group.selections.reduce((sum, entry) => sum + entry.jobs, 0)).toBe(group.stageJobs);
   });
@@ -2937,7 +2986,7 @@ describe("fleet A/B comparison", () => {
       const group = baseline.abTest[0]![row];
       expect(baseline.abTest[0]!.stage).toBe("implementation");
       expect(group).toEqual({ cacheReadTokens: null, cacheCreationTokens: null, byKind: [{ kind: null, jobs: eligible.length, calls: eligible.length, failedCalls: 0, timedOutCalls: 0, cacheReadTokens: null, cacheCreationTokens: null, requests: null, durationMs: null, tokensIn: eligible.reduce((n, f) => n + f.tokens, 0), tokensOut: eligible.length * 2, costUsd: eligible.filter(f => f.issue !== 3).reduce((n, f) => n + f.cost, 0), listPriceCostUsd: eligible.reduce((n, f) => n + (f.tokens + 2 * 2) / 100, 0), listPriceMissingCalls: 0, tierUnknownCalls: 0 }], stageJobs: eligible.length, stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length, provider: "openai", model: row,
-        selections: [{ provider: "openai", model: row, jobs: eligible.length, results: {
+        selections: [{ provider: "openai", providers: ["openai"], model: row, jobs: eligible.length, results: {
           issues: 3, stageJobs: eligible.length,
           stageAvgDurationMs: eligible.reduce((n, f) => n + f.duration, 0) / eligible.length,
           jobs: eligible.length,
@@ -3030,7 +3079,7 @@ describe("fleet A/B comparison", () => {
       kind: "plan-check", jobs: 1, calls: 1, costUsd: 5, tokensIn: 10, tokensOut: 2,
     }]);
     // The deliberate other-model check stays in the selection of the row that planned.
-    expect(group.selections).toEqual([{ provider: "openai", model: "planner", jobs: 1, results: selectionResults({
+    expect(group.selections).toEqual([{ provider: "openai", providers: ["openai"], model: "planner", jobs: 1, results: selectionResults({
       issues: 1, stageJobs: 1, costUsd: 5, tokensIn: 10, tokensOut: 2,
     }) }]);
   });
