@@ -2,7 +2,7 @@ import { initDispatchBreakerTable, isParked } from "../dispatch-breaker.js";
 import { findLinkByPr, deleteLinksForMapping } from "../pr-links.js";
 import { getDb } from "../dedup.js";
 import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
-import { resetClosedVetoLogGuard, resetRollUpHandledMarkers, isRollUpHandled, markRollUpHandled, clearRollUpHandledMarkersByIdentifier, runMergeUps } from "../merge-up.js";
+import { resetClosedVetoLogGuard, resetRollUpHandledMarkers, isRollUpHandled, hasHandledRollUp, markRollUpHandled, clearRollUpHandledMarkersByIdentifier, runMergeUps } from "../merge-up.js";
 import type { RepoMapping } from "../config.js";
 import type { FeatureNodeRollUp } from "../providers/types.js";
 import { LinearProvider } from "../providers/linear.js";
@@ -505,6 +505,44 @@ describe("clearRollUpHandledMarkersByIdentifier (AII-349 reopen re-arm)", () => 
 
     expect(isRollUpHandled("owner", "repo", "ai-implement/feature/ool-78")).toBe(false);
     expect(isRollUpHandled("owner", "repo", "ai-implement/feature/ool-79")).toBe(true);
+  });
+});
+
+describe("hasHandledRollUp (report read path, AII-2574)", () => {
+  const settingsTable = () => getDb()
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get();
+
+  it("answers false and creates no settings table when the table is absent", () => {
+    // Drop immediately before the call: the file's beforeEach recreates the table, so a
+    // test that skipped the drop would prove nothing.
+    getDb().exec("DROP TABLE IF EXISTS settings");
+    expect(settingsTable()).toBeUndefined();
+
+    expect(hasHandledRollUp("owner/repo", "OOL-78")).toBe(false);
+
+    // The report read must not run CREATE TABLE IF NOT EXISTS settings.
+    expect(settingsTable()).toBeUndefined();
+  });
+
+  it("answers true for a feature-mode marker", () => {
+    markRollUpHandled("owner", "repo", "ai-implement/feature/ool-78");
+    expect(hasHandledRollUp("owner/repo", "OOL-78")).toBe(true);
+  });
+
+  it("answers true for a multi-issue-mode marker", () => {
+    markRollUpHandled("owner", "repo", "ai-implement/multi-issue/ool-78");
+    expect(hasHandledRollUp("owner/repo", "OOL-78")).toBe(true);
+  });
+
+  it("answers false when no marker exists", () => {
+    expect(hasHandledRollUp("owner/repo", "OOL-78")).toBe(false);
+  });
+
+  it("answers false for a malformed repository", () => {
+    markRollUpHandled("owner", "repo", "ai-implement/feature/ool-78");
+    expect(hasHandledRollUp("owner", "OOL-78")).toBe(false);
+    expect(hasHandledRollUp("owner/repo/extra", "OOL-78")).toBe(false);
+    expect(hasHandledRollUp("/repo", "OOL-78")).toBe(false);
   });
 });
 

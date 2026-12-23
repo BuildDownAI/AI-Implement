@@ -346,7 +346,11 @@ excludes `test-org/%` repos. The response has:
   distinct merged issues of the repo, not the number of dispatch jobs (a merged issue
   is one with a `dispatched` `reconciliation_queue` row, or a parent issue whose
   roll-up is merged — recorded by its roll-up marker, in `feature` or `multi-issue`
-  mode). Both cost fields come from the
+  mode). The marker is read with a `SELECT` only: these tools never create the
+  `settings` table, and a database without it finds no handled roll-up marker. The
+  `reconciliation_queue` rule is unaffected, so a merged issue still counts as merged
+  whether or not the table exists. Both
+  cost fields come from the
   same calls as `byModel`, planning included: `costUsd` is the reported cost and
   `estimatedCostUsd` the estimate of the calls that report none.
 * `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
@@ -426,12 +430,12 @@ excludes `test-org/%` repos. The response has:
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
   Each group also has `selections`, one entry per stored model among its
-  unmoved runs, with the keys `provider`, `model`, `jobs` (the number of those runs
+  unmoved runs, with the keys `provider`, `providers`, `model`, `jobs` (the number of those runs
   with that model) and `results`. A run with no stored selection adds no entry.
   Entries are distinct after the same normalization as the labels and sort by `jobs`
   high to low, then by `provider`, then by `model`, each as text. A model that ran on
-  two providers is one entry: its `provider` names every provider it ran on, joined
-  with `, `, and its figures cover both. When every unmoved
+  two providers is one entry: its `providers` lists each provider once in text order,
+  its `provider` is the same names joined with `, `, and its figures cover both. When every unmoved
   run has a stored selection, the entries' `jobs` add up to `stageJobs`; when some
   have none, the sum is smaller. For a planning entry these are planning jobs, while
   the group's `jobs` is the implementation result count. The group's `provider` and

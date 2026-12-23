@@ -157,8 +157,9 @@ export type AbTestSelectionResults = Pick<ModelAggregate, "jobs" | "oneShotPct" 
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
-  /** One entry per stored model; `provider` names every provider that model ran on, joined with ", ". */
-  selections: Array<{ provider: string; model: string; jobs: number; results: AbTestSelectionResults }>;
+  /** One entry per stored model; `providers` lists each provider that model ran on, once,
+   *  in text order, and `provider` is those names joined with ", " for display. */
+  selections: Array<{ provider: string; providers: string[]; model: string; jobs: number; results: AbTestSelectionResults }>;
   issues: number;
   movedIssues: number;
   cacheReadTokens: number | null;
@@ -1217,8 +1218,9 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         const partIds = new Set(bucket.stageJobs.map(job => job.dispatch_id));
         for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, toInvocationWithUsage(row), prices);
         const partCompleted = bucket.stageJobs.filter(job => job.completed_at !== null);
+        const providers = [...bucket.providers].sort(compareText);
         return {
-          provider: providerLabel(bucket.providers), model: bucket.model, jobs: bucket.jobs,
+          provider: providerLabel(bucket.providers), providers, model: bucket.model, jobs: bucket.jobs,
           results: {
             issues: bucket.issueIds.size,
             stageJobs: bucket.stageJobs.length,
