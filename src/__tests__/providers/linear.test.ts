@@ -1609,7 +1609,7 @@ describe("LinearProvider.listIssuesPage", () => {
   it("selects createdAt and carries it from the GraphQL node", async () => {
     const fake = linear(data(page));
     const result = await new LinearProvider({}).listIssuesPage(mapping, null);
-    expect(JSON.parse(fake.calls[0].body).query).toContain("createdAt");
+    expect(JSON.parse(fake.calls[0].body).query.split("comments(")[0]).toContain("createdAt");
     expect(result.issues[0].createdAt).toBe("2026-12-01T10:00:00.000Z");
   });
 
