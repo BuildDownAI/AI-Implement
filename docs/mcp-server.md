@@ -388,7 +388,13 @@ excludes `test-org/%` repos. The response has:
 * `byRepo`: per-repo `repo`, `jobs`, `issues`, `completed`, `failed`, `merged`,
   `avgPasses`, `costUsd` and `estimatedCostUsd` (USD). `merged` is the number of
   distinct merged issues of the repo, not the number of dispatch jobs (a merged issue
-  is one with a `dispatched` `reconciliation_queue` row). Both cost fields come from the
+  is one with a `dispatched` `reconciliation_queue` row, or a parent issue whose
+  roll-up is merged — recorded by its roll-up marker, in `feature` or `multi-issue`
+  mode). The marker is read with a `SELECT` only: these tools never create the
+  `settings` table, and a database without it finds no handled roll-up marker. The
+  `reconciliation_queue` rule is unaffected, so a merged issue still counts as merged
+  whether or not the table exists. Both
+  cost fields come from the
   same calls as `byModel`, planning included: `costUsd` is the reported cost and
   `estimatedCostUsd` the estimate of the calls that report none.
 * `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
@@ -467,16 +473,38 @@ excludes `test-org/%` repos. The response has:
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
-  Each group also has `selections`, one entry per stored provider and model among its
-  unmoved runs, with the keys `provider`, `model` and `jobs` (the number of those runs
-  with that selection). A run with no stored selection adds no entry. Entries are
-  distinct after the same normalization as the labels and sort by `jobs` high to low,
-  then by `provider`, then by `model`, each as text. When every unmoved run has a
-  stored selection, the entries' `jobs` add up to `stageJobs`; when some have none,
-  the sum is smaller. For a planning entry these are planning jobs, while the group's
-  `jobs` is the implementation result count. `provider` and `model` stay `null` when
-  the eligible stored values differ; they are computed independently, so a group whose
-  runs share a model but differ in provider keeps its model and has a null provider.
+  Each group also has `selections`, one entry per stored model among its
+  unmoved runs, with the keys `provider`, `providers`, `model`, `jobs` (the number of those runs
+  with that model) and `results`. A run with no stored selection adds no entry.
+  Entries are distinct after the same normalization as the labels and sort by `jobs`
+  high to low, then by `provider`, then by `model`, each as text. A model that ran on
+  two providers is one entry: its `providers` lists each provider once in text order,
+  its `provider` is the same names joined with `, `, and its figures cover both. When every unmoved
+  run has a stored selection, the entries' `jobs` add up to `stageJobs`; when some
+  have none, the sum is smaller. For a planning entry these are planning jobs, while
+  the group's `jobs` is the implementation result count. The group's `provider` and
+  `model` stay `null` when the eligible stored values differ; they are computed
+  independently, so a group whose runs share a model but differ in provider keeps its
+  model and has a null provider.
+  `results` gives that selection its own figures over its own rows, with the keys
+  `issues`, `stageJobs`, `stageAvgDurationMs`, `jobs`, `oneShotPct`, `approvedJobs`,
+  `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`, `costUsd`,
+  `estimatedCostUsd`, `tokensIn` and `tokensOut`, each with the meaning of the group
+  key of the same name. Four rules place a row in a part. A row belongs to the
+  selection stored for its run. A planning result job of an issue that was planned on
+  two selections goes to the newest plan row of that issue and repository that started
+  at or before the job; with no such row it goes to the earliest plan row. A row with
+  no stored selection is in no part, and its figures are in the group total only.
+  `results.issues` counts the distinct unmoved issues of the part, while the group's
+  `issues` includes moved issues, so one issue planned on two selections counts in
+  both parts and issue counts are not additive. The parts' `jobs` add up to the
+  group's `jobs`, and their `stageJobs`, `costUsd`, `estimatedCostUsd`, `tokensIn` and
+  `tokensOut` add up to the group's, only when every row has a stored selection; a
+  missing selection leaves its work in the group total, so the sum is then smaller or,
+  for an unused plan row, the same. `results.costUsd` and the token fields come from
+  the stage calls of the part's stage jobs, so a planning part includes the cost of a
+  `plan-check` call on the other row's model. Percentages, averages and issue counts
+  are not summed.
   Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.
@@ -500,11 +528,14 @@ summed from these sorted entries, preserving null when all entries are null.
 * `oneShotPct` and `eventualPct`: first-pass approval per eligible implementation
   dispatch and eventual approval per distinct implementation issue.
 * `planning`: `planned` and `unplanned` cohorts, each with `jobs`, `oneShotPct`,
-  `avgPasses`, `avgCostUsd`, and `mergedPct`.
+  `avgPasses`, `avgCostUsd`, and `mergedPct`. `mergedPct` counts a parent issue whose
+  roll-up is merged as merged, on the same rule as `byRepo.merged`.
 * `escapeRate`: review escapes among measured merges — only rows captured under
   rule 2 or later (`capture_rule >= 2`) with an approval (`approval_ts` set) count;
-  `null` when no measured row is in the window; `runaways`: ranked entries
-  with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
+  `null` when no measured row is in the window.
+* `runaways`: ranked entries with `issueIdentifier`, `repo`, `dispatches`, and
+  `consecutiveFailures`. A parent issue whose roll-up is merged is left out, on the
+  same rule as `byRepo.merged`.
 * `dataStartsAt`: the dispatch time of the oldest job in the look-back window, in
   epoch milliseconds, or `null` when the window has no job. `dispatch_log` keeps each
   job for 30 days and at least the newest 500 rows, so a window of 30 days or less is
@@ -581,6 +612,9 @@ copies the regenerated recordings that carry the `byRepo` cost fields.
 Control-Plane issue
 [CON-307](https://linear.app/eudoxus/issue/CON-307/copy-the-get-fleet-report-contract-files-with-the-datastartsat-key)
 copies the regenerated recordings that carry the `dataStartsAt` key.
+Control-Plane issue
+[CON-315](https://linear.app/eudoxus/issue/CON-315/copy-the-get-fleet-report-contract-files-with-the-results-key)
+copies the regenerated recordings that carry the `results` key in `selections`.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.

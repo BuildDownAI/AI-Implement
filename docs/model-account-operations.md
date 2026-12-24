@@ -325,7 +325,7 @@ stage or saving a new share does not move a row that was already assigned.
 `get_fleet_report` returns one `abTest` entry per stored project and stage under test
 (`planning`, `implementation` or `review`). A project testing multiple stages has entries
 with the same `projectKey` and different `stage` values. The entry shape does not change; the additional stage is another entry, and the
-Reports page renders each as its own heading and pair of `first`/`second` rows.
+Reports page renders each as its own heading and pair of `first`/`second` rows. A group with two or more models renders one row for each model below its group row; the group row is the total.
 The list-price fields (`listPriceCostUsd`, `listPriceMissingCalls` and
 `tierUnknownCalls`) and `byKind` breakdown are served only through the
 `get_fleet_report` and `get_issue_report_card` MCP tools for the control plane
