@@ -26,6 +26,10 @@ const modelAbTestPrivateCaller = restate.service({
 });
 
 interface ToolResult { content: Array<{ type: string; text: string }>; isError?: boolean }
+interface ShareAnswer {
+  every: number;
+  stages: { planning: number; implementation: number; review: number };
+}
 const USER = { kind: "human", email: "user@example.com", role: "user" };
 const ADMIN = { ...USER, role: "admin" };
 
@@ -155,7 +159,7 @@ describe("ModelAbTest project assignments", () => {
       expect(requests.every(url => url.startsWith(`${deps.baseUrl}/ModelAbTest/`))).toBe(true);
     });
 
-    it("saves every 3 mid-sequence, keeps assigned rows, and gives the next three issues one second each", async () => {
+    it("saves every 3 mid-sequence, keeps assigned rows, and gives the next four issues one second each", async () => {
       const project = randomUUID();
       map(project);
       const active: StageName[] = ["implementation", "planning", "review"];
@@ -169,28 +173,34 @@ describe("ModelAbTest project assignments", () => {
 
       const saved = await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 3 });
       expect(saved.isError).not.toBe(true);
-      expect(JSON.parse(saved.content[0].text)).toEqual({ teamKey: project, every: 3 });
+      expect(JSON.parse(saved.content[0].text)).toEqual({
+        teamKey: project,
+        every: 3,
+        stages: { planning: 3, implementation: 3, review: 3 },
+      });
 
       // Issues that already have rows keep them after the save.
       expect(await assignAll("i0")).toEqual(["first", "first", "first"]);
       expect(await assignAll("i1")).toEqual(["second", "first", "first"]);
 
-      // The next three new issues take mixes 2, 3 and 4: each issue has one second, and
-      // each stage has one second across the three. The turn advances once per issue.
+      // The next four new issues take mixes 2, 3, 4 and 5: each issue has one second, and
+      // each stage has one second across turns 3 to 5. The turn advances once per issue.
       const next: ModelAbTestRow[][] = [];
-      for (const issueId of ["n0", "n1", "n2"]) next.push(await assignAll(issueId));
+      for (const issueId of ["n0", "n1", "n2", "n3"]) next.push(await assignAll(issueId));
       expect(next).toEqual([
+        ["second", "first", "first"],
         ["second", "first", "first"],
         ["first", "first", "second"],
         ["first", "second", "first"],
       ]);
       for (const rows of next) expect(rows.filter(row => row === "second")).toHaveLength(1);
       for (const index of [0, 1, 2]) {
-        expect(next.map(rows => rows[index]).filter(row => row === "second")).toHaveLength(1);
+        expect(next.slice(1).map(rows => rows[index]).filter(row => row === "second")).toHaveLength(1);
       }
       // Repeat calls stay on their stored rows.
-      expect(await assignAll("n1")).toEqual(["first", "first", "second"]);
-      expect(await assignAll("n2")).toEqual(["first", "second", "first"]);
+      expect(await assignAll("n1")).toEqual(["second", "first", "first"]);
+      expect(await assignAll("n2")).toEqual(["first", "first", "second"]);
+      expect(await assignAll("n3")).toEqual(["first", "second", "first"]);
     });
 
     it("ignores every for a frozen mix and a legacy row", async () => {
@@ -200,12 +210,16 @@ describe("ModelAbTest project assignments", () => {
         "mix:existing": 6, turn: 7, "issue:legacy": "second",
       });
       const saved = await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 10 });
-      expect(JSON.parse(saved.content[0].text)).toEqual({ teamKey: project, every: 10 });
+      expect(JSON.parse(saved.content[0].text)).toEqual({
+        teamKey: project,
+        every: 10,
+        stages: { planning: 10, implementation: 10, review: 10 },
+      });
       expect(await assign(project, "existing", "implementation", ["implementation", "planning"])).toBe("first");
       expect(await assign(project, "existing", "planning", ["planning"])).toBe("second");
       expect(await assign(project, "existing", "review", ["planning", "review"])).toBe("second");
       expect(await assign(project, "legacy", "planning", ["planning"])).toBe("second");
-      // A later new issue takes turn 7 under the new rule: 7 % 10 is not 9, so first.
+      // A later new issue takes turn 7 under the new rule: (7 + 0 - 0) % 10 is 7, not 9, so first.
       expect(await assign(project, "next", "planning", ["planning"])).toBe("first");
     });
 
@@ -214,19 +228,32 @@ describe("ModelAbTest project assignments", () => {
       map(teamKey);
       const share = async () => JSON.parse((await invoke("get_ab_test_share", USER, { teamKey })).content[0].text);
       const getEvery = () => callObject<number>(env().baseUrl(), "ModelAbTest", teamKey, "getEvery", undefined);
-      expect(await share()).toEqual({ teamKey, every: 2 });
+      expect(await share()).toEqual({ teamKey, every: 2, stages: { planning: 2, implementation: 2, review: 2 } });
       expect(await getEvery()).toBe(2);
 
       const saved = await invoke("set_ab_test_share", ADMIN, { teamKey, every: 4 });
       expect(saved.isError).not.toBe(true);
-      expect(JSON.parse(saved.content[0].text)).toEqual({ teamKey, every: 4 });
-      expect(await share()).toEqual({ teamKey, every: 4 });
+      expect(JSON.parse(saved.content[0].text)).toEqual({
+        teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 4 },
+      });
+      expect(await share()).toEqual({ teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 4 } });
+      expect(await getEvery()).toBe(4);
+
+      // A save with a stage keeps the project number as `every` and changes only that stage.
+      const staged = await invoke("set_ab_test_share", ADMIN, { teamKey, every: 5, stage: "review" });
+      expect(staged.isError).not.toBe(true);
+      expect(JSON.parse(staged.content[0].text)).toEqual({
+        teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 5 },
+      });
+      expect(await share()).toEqual({ teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 5 } });
       expect(await getEvery()).toBe(4);
 
       for (const every of [1, 11, 2.5]) {
         await expect(invoke("set_ab_test_share", ADMIN, { teamKey, every })).rejects.toThrow(/400/);
-        expect(await share()).toEqual({ teamKey, every: 4 });
+        expect(await share()).toEqual({ teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 5 } });
       }
+      await expect(invoke("set_ab_test_share", ADMIN, { teamKey, every: 4, stage: "unknown" })).rejects.toThrow(/400/);
+      expect(await share()).toEqual({ teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 5 } });
 
       const unknown = `unknown-${randomUUID()}`;
       expect(await invoke("get_ab_test_share", USER, { teamKey: unknown }))
@@ -244,29 +271,88 @@ describe("ModelAbTest project assignments", () => {
 
       const refused = await invoke("set_ab_test_share", USER, { teamKey, every: 3 });
       expect(refused.isError).toBe(true);
-      expect(await share()).toEqual({ teamKey, every: 4 });
+      expect(await share()).toEqual({ teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 5 } });
+    });
+
+    it("answers the project number for each stage, and 2 when nothing is stored", async () => {
+      const shares = (project: string) =>
+        callObject<ShareAnswer>(env().baseUrl(), "ModelAbTest", project, "getShares", undefined);
+      expect(await shares(randomUUID()))
+        .toEqual({ every: 2, stages: { planning: 2, implementation: 2, review: 2 } });
+      const stored = randomUUID();
+      await setObjectStates(env().adminAPIBaseUrl(), "ModelAbTest", stored, { every: 7 });
+      expect(await shares(stored))
+        .toEqual({ every: 7, stages: { planning: 7, implementation: 7, review: 7 } });
+    });
+
+    it("a stage save changes only that stage and a save with no stage sets all three", async () => {
+      const project = randomUUID();
+      map(project);
+      const share = async () => JSON.parse((await invoke("get_ab_test_share", USER, { teamKey: project })).content[0].text);
+      await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 4 });
+      // A second stage save keeps the first stage's number and the project number.
+      await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 6, stage: "planning" });
+      expect(await share()).toEqual({
+        teamKey: project, every: 4, stages: { planning: 6, implementation: 4, review: 4 },
+      });
+      await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 8, stage: "implementation" });
+      expect(await share()).toEqual({
+        teamKey: project, every: 4, stages: { planning: 6, implementation: 8, review: 4 },
+      });
+      // A save with no stage clears the per-stage numbers and sets all three to the project number.
+      const all = await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 3 });
+      expect(JSON.parse(all.content[0].text)).toEqual({
+        teamKey: project, every: 3, stages: { planning: 3, implementation: 3, review: 3 },
+      });
+      expect(await share()).toEqual({
+        teamKey: project, every: 3, stages: { planning: 3, implementation: 3, review: 3 },
+      });
+    });
+
+    it("a stage save moves no issue that has a row and the next new issue uses the new number", async () => {
+      const project = randomUUID();
+      map(project);
+      const active: StageName[] = ["implementation", "planning"];
+      // Turn 0 under the default number 2: planning's bit 1 is first.
+      expect(await assign(project, "old", "planning", active)).toBe("first");
+      await invoke("set_ab_test_share", ADMIN, { teamKey: project, every: 10, stage: "planning" });
+      // The issue that already has a row keeps it.
+      expect(await assign(project, "old", "planning", active)).toBe("first");
+      // Advance the counter to turn 8, where planning's number 2 is first and 10 is second.
+      for (let i = 1; i <= 7; i++) await assign(project, `filler-${i}`, "implementation");
+      expect(await assign(project, "new", "planning", active)).toBe("second");
     });
 
     it("refuses invalid values in the object and blocks direct ingress to setEvery", async () => {
       const project = randomUUID();
       const getEvery = () => callObject<number>(env().baseUrl(), "ModelAbTest", project, "getEvery", undefined);
+      const shares = () => callObject<ShareAnswer>(env().baseUrl(), "ModelAbTest", project, "getShares", undefined);
       const setEvery = (value: unknown) =>
-        callService<number>(env().baseUrl(), "ModelAbTestPrivateCaller", "setEvery", { project, value });
+        callService<ShareAnswer>(env().baseUrl(), "ModelAbTestPrivateCaller", "setEvery", { project, value });
 
+      // A valid body still cannot reach the handler directly: it stays ingress-private.
       const direct = await fetch(`${env().baseUrl()}/ModelAbTest/${project}/setEvery`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(3),
+        body: JSON.stringify({ every: 3 }),
       });
       expect(direct.status).toBe(400);
       expect(await getEvery()).toBe(2);
 
-      expect(await setEvery(5)).toBe(5);
-      expect(await callObject<number>(env().baseUrl(), "ModelAbTest", project, "getEvery", undefined)).toBe(5);
-      for (const value of [1, 11, 2.5, "3"]) {
-        await expect(setEvery(value)).rejects.toThrow(/400/);
-        expect(await getEvery()).toBe(5);
+      expect(await setEvery({ every: 5 }))
+        .toEqual({ every: 5, stages: { planning: 5, implementation: 5, review: 5 } });
+      expect(await getEvery()).toBe(5);
+      for (const every of [1, 11, 2.5, "3"]) {
+        await expect(setEvery({ every })).rejects.toThrow(/400.*Expected a whole number from 2 to 10/);
+        expect(await shares()).toEqual({ every: 5, stages: { planning: 5, implementation: 5, review: 5 } });
       }
+      // An old bare-number call is refused too, with the same text, and changes nothing.
+      await expect(setEvery(3)).rejects.toThrow(/400.*Expected a whole number from 2 to 10/);
+      // An unknown stage is refused, and changes nothing.
+      await expect(setEvery({ every: 4, stage: "unknown" }))
+        .rejects.toThrow(/400.*Expected a stage of planning, implementation or review/);
+      expect(await shares()).toEqual({ every: 5, stages: { planning: 5, implementation: 5, review: 5 } });
+      expect(await getEvery()).toBe(5);
     });
   });
 });

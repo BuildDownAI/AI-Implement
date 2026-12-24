@@ -35,14 +35,50 @@ describe("abTestRowFor", () => {
       .toEqual(["000", "000", "000", "000", "000", "000", "000", "001", "010", "100"]);
   });
 
-  it.each([3, 4, 5, 6, 7, 8, 9, 10])("gives each stage exactly one second in every %i consecutive issues", every => {
+  it.each([3, 4, 5, 6, 7, 8, 9, 10])("gives each stage exactly one second in every %i-turn block", every => {
     const active: StageName[] = ["implementation", "planning", "review"];
     for (const stage of active) {
-      for (let start = 0; start <= every * 2; start++) {
+      for (let block = 0; block <= 3; block++) {
         const seconds = Array.from({ length: every }, (_, offset) =>
-          abTestRowFor({ mix: start + offset }, stage, active, every))
+          abTestRowFor({ mix: block * every + offset }, stage, active, every))
           .filter(row => row === "second");
-        expect(seconds, `${stage} from mix ${start} with every ${every}`).toHaveLength(1);
+        expect(seconds, `${stage} block ${block} with every ${every}`).toHaveLength(1);
+      }
+    }
+  });
+
+  it("gives the documented turns for implementation 2, planning 10 and review 10", () => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    const shares = { implementation: 2, planning: 10, review: 10 };
+    const secondTurns = (stage: StageName) =>
+      Array.from({ length: 100 }, (_, mix) => mix)
+        .filter(mix => abTestRowFor({ mix }, stage, active, shares[stage]) === "second");
+    const implementation = secondTurns("implementation");
+    expect(implementation).toHaveLength(50);
+    expect(implementation.every(mix => mix % 2 === 1)).toBe(true);
+    const planning = secondTurns("planning");
+    expect(planning).toEqual([8, 19, 20, 31, 42, 53, 64, 75, 86, 97]);
+    const review = secondTurns("review");
+    expect(review).toEqual([7, 18, 29, 30, 41, 52, 63, 74, 85, 96]);
+    // Implementation is second on 5 of each stage's 10 second turns.
+    const implementationSecond = (mix: number) => abTestRowFor({ mix }, "implementation", active, 2) === "second";
+    expect(planning.filter(implementationSecond)).toHaveLength(5);
+    expect(review.filter(implementationSecond)).toHaveLength(5);
+  });
+
+  it("shows both rows of the other stage for each pair of stages with different numbers", () => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    for (const a of active) for (const b of active) {
+      if (a === b) continue;
+      for (let everyA = 2; everyA <= 10; everyA++) for (let everyB = 2; everyB <= 10; everyB++) {
+        if (everyA === everyB) continue;
+        const otherRows = new Set<string>();
+        for (let mix = 0; mix < 150; mix++) {
+          if (abTestRowFor({ mix }, a, active, everyA) === "second") {
+            otherRows.add(abTestRowFor({ mix }, b, active, everyB));
+          }
+        }
+        expect(otherRows, `${a}@${everyA} vs ${b}@${everyB}`).toEqual(new Set(["first", "second"]));
       }
     }
   });
@@ -116,12 +152,33 @@ describe("resolveAbTestAssignment", () => {
 
   it("uses the stored every for a new issue and for a stage enabled later", () => {
     const active: StageName[] = ["implementation", "planning", "review"];
-    const first = resolveAbTestAssignment({}, 0, "implementation", active, 3);
+    const shares = { implementation: 3, planning: 3, review: 3 };
+    const first = resolveAbTestAssignment({}, 0, "implementation", active, shares);
     expect(first).toMatchObject({ mix: 0, allocate: true });
     expect(first.rows).toEqual({ implementation: "first", planning: "first", review: "second" });
 
     const later = resolveAbTestAssignment(
-      { mix: 0, rows: { implementation: "first", planning: "first" } }, 0, "review", active, 3);
+      { mix: 0, rows: { implementation: "first", planning: "first" } }, 0, "review", active, shares);
     expect(later).toMatchObject({ row: "second", allocate: false });
+  });
+
+  it("gives a new issue each stage's own number, whichever stage calls first", () => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    const shares = { implementation: 2, planning: 10, review: 10 };
+    for (const caller of active) {
+      const assignment = resolveAbTestAssignment({}, 8, caller, active, shares);
+      expect(assignment.allocate).toBe(true);
+      // Turn 8: implementation's bit 0 is first, planning is second, review is first.
+      expect(assignment.rows).toEqual({ implementation: "first", planning: "second", review: "first" });
+    }
+  });
+
+  it("gives a stage enabled later its own number, not the project number", () => {
+    const active: StageName[] = ["implementation", "planning", "review"];
+    // Turn 4: review's number 10 makes it first; the project number 2 would make it second.
+    const later = resolveAbTestAssignment(
+      { mix: 4, rows: { implementation: "first", planning: "first" } }, 4, "review", active, { review: 10 });
+    expect(later).toMatchObject({ row: "first", allocate: false });
+    expect(later.rows).toEqual({ implementation: "first", planning: "first", review: "first" });
   });
 });

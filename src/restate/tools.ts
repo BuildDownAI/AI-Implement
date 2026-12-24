@@ -70,7 +70,7 @@ import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
-import { ModelAbTestObject } from "./model-ab-test.js";
+import { ModelAbTestObject, type AbTestShares } from "./model-ab-test.js";
 import { MODEL_SETTING_KEYS, checkModelSettings, type StoredModelSettings } from "../model-settings.js";
 import type {
   AbTestShareAnswer,
@@ -1874,7 +1874,7 @@ export const setModelSettingsTool = tool(
 );
 
 export const GET_AB_TEST_SHARE_DESCRIPTION =
-  "Read a project's A/B test share: how often row 2 gets a new issue. Returns { teamKey, every }; 2 is 50/50 and 10 is 90/10. An unknown project answers mapping-not-found.";
+  "Read a project's A/B test share: how often row 2 gets a new issue, and the number each stage uses. Returns { teamKey, every, stages: { planning, implementation, review } }; 2 is 50/50 and 10 is 90/10. Each `stages` entry is that stage's number; a save with `stage` changes one stage, and a save with no `stage` sets all three. An unknown project answers mapping-not-found.";
 
 export const GetAbTestShareArgsSchema = z.object({ teamKey: z.string() }).strict();
 
@@ -1895,20 +1895,22 @@ export const getAbTestShareTool = tool(
         content: [{ type: "text", text: "mapping-not-found" }],
       };
     }
-    const every = await ctx.objectClient(ModelAbTestObject, teamKey).getEvery();
+    const shares = await ctx.objectClient(ModelAbTestObject, teamKey).getShares();
+    const answer = { teamKey, ...shares };
     return {
-      structuredContent: { teamKey, every } satisfies AbTestShareAnswer,
-      content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }],
+      structuredContent: answer satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify(answer, null, 2) }],
     };
   },
 );
 
 export const SET_AB_TEST_SHARE_DESCRIPTION =
-  "Set a project's A/B test share: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
+  "Set a project's A/B test share. `every` is the project number: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. With `stage`, sets the number of that stage only; without `stage`, sets the project number and all three stages. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
 
 export const SetAbTestShareArgsSchema = z.object({
   teamKey: z.string(),
   every: z.number().int().min(2).max(10),
+  stage: z.enum(STAGE_NAMES).optional(),
 }).strict();
 
 export const setAbTestShareTool = tool(
@@ -1918,10 +1920,11 @@ export const setAbTestShareTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} every=${input.args.every}`,
+    auditDetail: (input) =>
+      `teamKey=${auditValue(input.args.teamKey)} every=${input.args.every}${input.args.stage === undefined ? "" : ` stage=${input.args.stage}`}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
-    const { teamKey, every } = input.args;
+    const { teamKey, every, stage } = input.args;
     const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
     if (!known) {
       return {
@@ -1930,9 +1933,10 @@ export const setAbTestShareTool = tool(
         content: [{ type: "text", text: "mapping-not-found" }],
       };
     }
-    let saved: number;
+    let shares: AbTestShares;
     try {
-      saved = await ctx.objectClient(ModelAbTestObject, teamKey).setEvery(every);
+      shares = await ctx.objectClient(ModelAbTestObject, teamKey)
+        .setEvery(stage === undefined ? { every } : { every, stage });
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) {
         return {
@@ -1942,9 +1946,10 @@ export const setAbTestShareTool = tool(
       }
       throw err;
     }
+    const answer = { teamKey, ...shares };
     return {
-      structuredContent: { teamKey, every: saved } satisfies AbTestShareAnswer,
-      content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }],
+      structuredContent: answer satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify(answer, null, 2) }],
     };
   },
 );

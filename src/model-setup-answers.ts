@@ -26,6 +26,11 @@ export const SetModelSettingsAnswerSchema = z.object({
 export const AbTestShareAnswerSchema = z.object({
   teamKey: z.string(),
   every: z.number(),
+  stages: z.object({
+    planning: z.number(),
+    implementation: z.number(),
+    review: z.number(),
+  }),
 });
 
 /** `get_project_stage_settings`: the same fields as the text today. */
