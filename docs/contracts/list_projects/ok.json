@@ -1,0 +1,82 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "[\n  {\n    \"teamKey\": \"LIST-A\",\n    \"repo\": \"BuildDownAI/skills\",\n    \"executionMode\": \"github-actions\",\n    \"provider\": \"anthropic\",\n    \"paused\": false,\n    \"planningEnabled\": false,\n    \"maxInProgressAiIssues\": 3,\n    \"defaultBranch\": \"main\",\n    \"workflowFile\": \"claude-implement.yml\",\n    \"sessionMode\": \"autonomous\",\n    \"autoMerge\": false,\n    \"maxTurns\": null,\n    \"maxIterations\": null,\n    \"prDispatchBudget\": null,\n    \"maxJobMinutes\": null,\n    \"branchPrefix\": null,\n    \"skillsRepo\": null,\n    \"referenceRepos\": null,\n    \"dependencyTokenScope\": null,\n    \"sensitiveAddPatterns\": null,\n    \"sensitiveAllowPatterns\": null,\n    \"machineCpuKind\": \"shared\",\n    \"machineCpus\": 2,\n    \"machineMemoryMb\": 4096,\n    \"awsRegion\": null,\n    \"planningWorkflowFile\": \"claude-plan.yml\",\n    \"autoApprovePlans\": true,\n    \"reviewers\": null,\n    \"trustedReviewAuthors\": null,\n    \"reviewProcess\": \"ai-implement\"\n  },\n  {\n    \"teamKey\": \"LIST-B\",\n    \"repo\": \"BuildDownAI/ai-implement\",\n    \"executionMode\": \"fly-machines\",\n    \"provider\": \"anthropic\",\n    \"paused\": true,\n    \"planningEnabled\": false,\n    \"maxInProgressAiIssues\": 3,\n    \"defaultBranch\": \"trunk\",\n    \"workflowFile\": \"claude-implement.yml\",\n    \"sessionMode\": \"autonomous\",\n    \"autoMerge\": false,\n    \"maxTurns\": null,\n    \"maxIterations\": null,\n    \"prDispatchBudget\": null,\n    \"maxJobMinutes\": null,\n    \"branchPrefix\": null,\n    \"skillsRepo\": null,\n    \"referenceRepos\": null,\n    \"dependencyTokenScope\": null,\n    \"sensitiveAddPatterns\": null,\n    \"sensitiveAllowPatterns\": null,\n    \"machineCpuKind\": \"shared\",\n    \"machineCpus\": 2,\n    \"machineMemoryMb\": 4096,\n    \"awsRegion\": null,\n    \"planningWorkflowFile\": \"claude-plan.yml\",\n    \"autoApprovePlans\": true,\n    \"reviewers\": null,\n    \"trustedReviewAuthors\": null,\n    \"reviewProcess\": \"ai-implement\"\n  }\n]"
+      }
+    ],
+    "structuredContent": {
+      "projects": [
+        {
+          "teamKey": "LIST-A",
+          "repo": "BuildDownAI/skills",
+          "executionMode": "github-actions",
+          "provider": "anthropic",
+          "paused": false,
+          "planningEnabled": false,
+          "maxInProgressAiIssues": 3,
+          "defaultBranch": "main",
+          "workflowFile": "claude-implement.yml",
+          "sessionMode": "autonomous",
+          "autoMerge": false,
+          "maxTurns": null,
+          "maxIterations": null,
+          "prDispatchBudget": null,
+          "maxJobMinutes": null,
+          "branchPrefix": null,
+          "skillsRepo": null,
+          "referenceRepos": null,
+          "dependencyTokenScope": null,
+          "sensitiveAddPatterns": null,
+          "sensitiveAllowPatterns": null,
+          "machineCpuKind": "shared",
+          "machineCpus": 2,
+          "machineMemoryMb": 4096,
+          "awsRegion": null,
+          "planningWorkflowFile": "claude-plan.yml",
+          "autoApprovePlans": true,
+          "reviewers": null,
+          "trustedReviewAuthors": null,
+          "reviewProcess": "ai-implement"
+        },
+        {
+          "teamKey": "LIST-B",
+          "repo": "BuildDownAI/ai-implement",
+          "executionMode": "fly-machines",
+          "provider": "anthropic",
+          "paused": true,
+          "planningEnabled": false,
+          "maxInProgressAiIssues": 3,
+          "defaultBranch": "trunk",
+          "workflowFile": "claude-implement.yml",
+          "sessionMode": "autonomous",
+          "autoMerge": false,
+          "maxTurns": null,
+          "maxIterations": null,
+          "prDispatchBudget": null,
+          "maxJobMinutes": null,
+          "branchPrefix": null,
+          "skillsRepo": null,
+          "referenceRepos": null,
+          "dependencyTokenScope": null,
+          "sensitiveAddPatterns": null,
+          "sensitiveAllowPatterns": null,
+          "machineCpuKind": "shared",
+          "machineCpus": 2,
+          "machineMemoryMb": 4096,
+          "awsRegion": null,
+          "planningWorkflowFile": "claude-plan.yml",
+          "autoApprovePlans": true,
+          "reviewers": null,
+          "trustedReviewAuthors": null,
+          "reviewProcess": "ai-implement"
+        }
+      ]
+    }
+  }
+}

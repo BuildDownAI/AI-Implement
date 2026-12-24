@@ -79,6 +79,7 @@ import type {
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
+import type { AddProjectAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -396,8 +397,10 @@ export const getRunnerModeTool = tool(
 export const LIST_PROJECTS_DESCRIPTION =
   "Lists all configured project mappings: team key, repo, execution mode, provider, paused state, and per-project capacity cap.";
 
+export const ListProjectsArgsSchema = z.object({});
+
 export const listProjects = tool(
-  { description: LIST_PROJECTS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
+  { description: LIST_PROJECTS_DESCRIPTION, input: ListProjectsArgsSchema, role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     const mappings = getMappings();
     // Named fields only, deliberately excluding extraEnv — a mapping row carries runner
@@ -435,7 +438,12 @@ export const listProjects = tool(
       trustedReviewAuthors: m.trustedReviewAuthors,
       reviewProcess: resolveReviewProcessId(m),
     }));
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    // The code caller reads only `structuredContent`; the array is wrapped because that
+    // field is a record. Both answers carry the same entries, and neither carries extraEnv.
+    return {
+      structuredContent: { projects: result } satisfies ListProjectsAnswer,
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+    };
   },
 );
 
@@ -2409,10 +2417,24 @@ export const addProjectTool = tool(
   {
     description: ADD_PROJECT_DESCRIPTION,
     input: addProjectArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey ?? "-")}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
+    // A `service` caller must not send extraEnv: the ingress journals the request before the
+    // handler runs, so the value would land in this orchestrator's own journal, and the
+    // control plane must never write a runner environment value there. Refuse before the
+    // `upsert-mapping` step, so nothing is saved and no workflow sync starts. A human or
+    // system caller keeps extraEnv, as before.
+    if (input.caller.kind === "service" && input.args.extraEnv !== undefined) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(400, { error: "extra-env-not-allowed" }),
+        content: [{ type: "text", text: "extra-env-not-allowed" }],
+      };
+    }
     // teamKey/owner/repo/defaultBranch are validated by upsertMappingAction itself (the same
     // 400 text) — no separate pre-check here, unlike the other four writes, whose actions
     // don't validate their own required fields.
@@ -2429,8 +2451,36 @@ export const addProjectTool = tool(
       if (typeof teamKey === "string" && teamKey && mappingRowExists(teamKey)) return null;
       return upsertMappingAction(args, config, registry);
     }, { maxRetryAttempts: 1 });
-    if (result === null) return toolError(`project-exists: ${teamKey}. Use update_project_settings to change it.`);
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    if (result === null) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(409, { error: "project-exists" }),
+        content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
+      };
+    }
+    if (result.status >= 400) {
+      // A save's own 400 stays a plain answer (no isError), as before; the structured
+      // refusal is additive.
+      return {
+        structuredContent: refusalDetail(result.status, result.body),
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    }
+    // Take the five fields by name; the body also holds extraEnv, which must not leave
+    // through the structured answer.
+    const body = result.body;
+    const answer = {
+      teamKey: body.teamKey as string,
+      owner: body.owner as string,
+      repo: body.repo as string,
+      defaultBranch: body.defaultBranch as string,
+      syncJobId: body.syncJobId as number,
+      ...(body.warnings === undefined ? {} : { warnings: body.warnings as string[] }),
+    } satisfies AddProjectAnswer;
+    return {
+      structuredContent: answer,
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+    };
   },
 );
 

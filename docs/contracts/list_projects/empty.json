@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "[]"
+      }
+    ],
+    "structuredContent": {
+      "projects": []
+    }
+  }
+}

@@ -159,6 +159,8 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   set_ab_test_share: "src/__tests__/model-setup-contract.test.ts",
   get_model_settings: "src/__tests__/model-setup-contract.test.ts",
   set_model_settings: "src/__tests__/model-setup-contract.test.ts",
+  add_project: "src/__tests__/project-tools-contract.test.ts",
+  list_projects: "src/__tests__/project-tools-contract.test.ts",
 };
 
 export function checkExchange(tool: string, scenario: string, recorded: Exchange): void {

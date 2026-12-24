@@ -1085,6 +1085,10 @@ describe("migrated read handlers (AII-711)", () => {
     expect(rows[0].reviewProcess).toBe("claude-code-review");
     expect(result.content[0].text).not.toContain("extraEnv");
     expect(result.content[0].text).not.toContain("leak-me");
+    // The code caller reads structuredContent; it carries the same entries, and no extraEnv.
+    expect(result.structuredContent).toEqual({ projects: rows });
+    expect(JSON.stringify(result.structuredContent)).not.toContain("extraEnv");
+    expect(JSON.stringify(result.structuredContent)).not.toContain("leak-me");
   });
 
   it("a kg_* handler with no provider answers isError with the pre-migration wording and never calls the sidecar", async () => {
@@ -2413,6 +2417,11 @@ describe("migrated write handlers (AII-713)", () => {
       const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
       expect(upsertMappingAction).toHaveBeenCalledWith({ teamKey: "AII" }, expect.any(Object), expect.any(Object));
       expect(JSON.parse(result.content[0].text)).toEqual({ status: 400, body: { error: "teamKey, owner, and repo are required" } });
+      // The structured refusal is additive; a save's 400 stays a plain answer (no isError).
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toEqual({
+        refused: { status: 400, error: "teamKey, owner, and repo are required" },
+      });
       expect(runCalls).toEqual([{
         name: "upsert-mapping",
         options: { maxRetryAttempts: 1 },
@@ -2422,17 +2431,87 @@ describe("migrated write handlers (AII-713)", () => {
 
     it("on a full args set, calls upsertMappingAction and returns its success body verbatim", async () => {
       vi.mocked(getMappings).mockReturnValue({});
-      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body: { teamKey: "AII", syncJobId: 5 } });
+      const body = {
+        teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5,
+        extraEnv: { SUPER_SECRET: "leak-me" },
+      };
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body });
       const args = { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main" };
       const runCalls: RunCall[] = [];
       const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args });
       expect(upsertMappingAction).toHaveBeenCalledWith(args, expect.any(Object), expect.any(Object));
-      expect(JSON.parse(result.content[0].text)).toEqual({ status: 202, body: { teamKey: "AII", syncJobId: 5 } });
+      expect(JSON.parse(result.content[0].text)).toEqual({ status: 202, body });
+      // Exactly the five fields: the body's extraEnv must not leave through the answer.
+      expect(result.structuredContent).toEqual({
+        teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5,
+      });
+      expect(Object.keys(result.structuredContent!)).toEqual(["teamKey", "owner", "repo", "defaultBranch", "syncJobId"]);
+      expect(JSON.stringify(result.structuredContent)).not.toContain("leak-me");
       expect(runCalls).toEqual([{
         name: "upsert-mapping",
         options: { maxRetryAttempts: 1 },
-        result: { status: 202, body: { teamKey: "AII", syncJobId: 5 } },
+        result: { status: 202, body },
       }]);
+    });
+
+    it("passes the save's warnings through when the body has them", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
+      const body = {
+        teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5,
+        warnings: ["Project saved in legacy mode: resolution-failed"],
+      };
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body });
+      const result = await addProjectTool(fakeContext("add_project"), {
+        caller: admin, args: { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main" },
+      });
+      expect(result.structuredContent).toEqual({
+        teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5,
+        warnings: ["Project saved in legacy mode: resolution-failed"],
+      });
+    });
+
+    it("refuses a service caller's extraEnv before the step, saving nothing", async () => {
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockClear();
+      const runCalls: RunCall[] = [];
+      const result = await addProjectTool(fakeContext("add_project", runCalls), {
+        caller: serviceCaller({ grants: ["projects"] }),
+        args: { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", extraEnv: { A: "1" } },
+      });
+      expect(result).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 400, error: "extra-env-not-allowed" } },
+        content: [{ type: "text", text: "extra-env-not-allowed" }],
+      });
+      expect(upsertMappingAction).not.toHaveBeenCalled();
+      expect(runCalls).toEqual([]);
+    });
+
+    it("refuses a service caller's empty extraEnv too", async () => {
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockClear();
+      const result = await addProjectTool(fakeContext("add_project"), {
+        caller: serviceCaller({ grants: ["projects"] }),
+        args: { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", extraEnv: {} },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toEqual({ refused: { status: 400, error: "extra-env-not-allowed" } });
+      expect(upsertMappingAction).not.toHaveBeenCalled();
+    });
+
+    it("lets an admin caller keep extraEnv, and keeps it out of the structured answer", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
+      const body = {
+        teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5,
+        extraEnv: { SUPER_SECRET: "leak-me" },
+      };
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 202, body });
+      const args = { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", extraEnv: { SUPER_SECRET: "leak-me" } };
+      const result = await addProjectTool(fakeContext("add_project"), { caller: admin, args });
+      expect(upsertMappingAction).toHaveBeenCalledWith(args, expect.any(Object), expect.any(Object));
+      expect(result.isError).toBeUndefined();
+      expect(result.structuredContent).toEqual({
+        teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5,
+      });
+      expect(JSON.stringify(result.structuredContent)).not.toContain("leak-me");
     });
 
     it("refuses an existing project before the action, journals null, and changes nothing", async () => {
@@ -2442,10 +2521,44 @@ describe("migrated write handlers (AII-713)", () => {
       const result = await addProjectTool(fakeContext("add_project", runCalls), { caller: admin, args: { teamKey: "AII" } });
       expect(result).toEqual({
         isError: true,
+        structuredContent: { refused: { status: 409, error: "project-exists" } },
         content: [{ type: "text", text: "project-exists: AII. Use update_project_settings to change it." }],
       });
       expect(upsertMappingAction).not.toHaveBeenCalled();
       expect(runCalls).toEqual([{ name: "upsert-mapping", options: { maxRetryAttempts: 1 }, result: null }]);
+    });
+
+    it("audits teamKey only — never another argument value", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(getMappings).mockReturnValue({});
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({
+        status: 202, body: { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", syncJobId: 5 },
+      });
+      await addProjectTool(fakeContext("add_project"), {
+        caller: { kind: "human", email: "admin@example.com", role: "admin", grants: [] },
+        args: { teamKey: "AII", owner: "org", repo: "repo", defaultBranch: "main", extraEnv: { SUPER_SECRET: "leak-me" } },
+      });
+      expect(logSpy).toHaveBeenCalledWith(
+        "[mcp] write tool=add_project actor=admin@example.com role=admin result=ok kind=human teamKey=AII",
+      );
+      const logged = logSpy.mock.calls.flat().join(" ");
+      expect(logged).not.toContain("leak-me");
+      logSpy.mockRestore();
+    });
+
+    it("audits teamKey=- without one, and teamKey=invalid for a value that could forge a line", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(getMappings).mockReturnValue({});
+      (upsertMappingAction as ReturnType<typeof vi.fn>).mockReturnValue({ status: 400, body: { error: "x" } });
+      const caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] } as const;
+      await addProjectTool(fakeContext("add_project"), { caller, args: { owner: "org" } });
+      await addProjectTool(fakeContext("add_project"), { caller, args: { teamKey: "AII\nforged", owner: "org" } });
+      const lines = logSpy.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[mcp] write tool=add_project"));
+      expect(lines).toEqual([
+        "[mcp] write tool=add_project actor=admin@example.com role=admin result=ok kind=human teamKey=-",
+        "[mcp] write tool=add_project actor=admin@example.com role=admin result=ok kind=human teamKey=invalid",
+      ]);
+      logSpy.mockRestore();
     });
 
     it("treats only stored rows as projects, so an inherited name such as constructor reaches the action", async () => {
