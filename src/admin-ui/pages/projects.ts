@@ -1,5 +1,8 @@
 import { stepperHtml } from "../stepper.js";
 
+/** The stages whose A/B test share the Agents tab shows, in the order it shows them. */
+const AG_SHARE_STAGES = ["planning", "implementation", "review"] as const;
+
 export const projectsHtml = `
 <section data-page="projects" hidden>
   <header class="page-header">
@@ -413,22 +416,25 @@ export const projectsHtml = `
           <div id="md-agents-profiles" style="margin:12px 0"></div>
           <div id="md-agents-stages"></div>
           <div style="margin:12px 0">
-            <label class="field-label" for="md-agents-share-every">A/B test share: row 2 gets one new issue in every</label>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <select class="select" id="md-agents-share-every" disabled>
-                <option value="2" selected>2 (50/50)</option>
-                <option value="3">3</option>
-                <option value="4">4</option>
-                <option value="5">5</option>
-                <option value="6">6</option>
-                <option value="7">7</option>
-                <option value="8">8</option>
-                <option value="9">9</option>
-                <option value="10">10 (90/10)</option>
-              </select>
-              <button type="button" id="md-agents-share-save" class="btn" onclick="saveAbTestShare()" disabled>Save share</button>
+            <h4 id="md-agents-share-heading" style="font-size:12px;font-weight:500;color:var(--fg-secondary);margin:0 0 8px">A/B test share: row 2 gets one new issue in every</h4>
+            <div role="group" aria-labelledby="md-agents-share-heading">
+${AG_SHARE_STAGES.map((stage) => `              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+                <label class="field-label" for="md-agents-share-every-${stage}" style="min-width:110px;margin:0">${stage}</label>
+                <select class="select" id="md-agents-share-every-${stage}" disabled>
+                  <option value="2" selected>2 (50/50)</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                  <option value="6">6</option>
+                  <option value="7">7</option>
+                  <option value="8">8</option>
+                  <option value="9">9</option>
+                  <option value="10">10 (90/10)</option>
+                </select>
+                <button type="button" id="md-agents-share-save-${stage}" class="btn" onclick="saveAbTestShare('${stage}')" disabled>Save share</button>
+              </div>`).join("\n")}
             </div>
-            <div class="field-hint">Applies to new issues only, with no deploy. An issue that has a row keeps it. Use 2 or 10 when more than one stage is under test.</div>
+            <div class="field-hint">Applies to new issues only, with no deploy. An issue that has a row keeps it. An issue gets its rows for all stages at its first run. For stages with the same number, use 2 or 10.</div>
             <div id="md-agents-share-status" class="field-hint hidden" role="status"></div>
           </div>
           <div class="field-hint" style="margin-top:12px">Changes apply to the next run only; runs already in flight keep their settings. Prompts and review rules stay in the repository, and there is no per-issue override. Agent settings are saved with their own button, separately from the mapping.</div>
@@ -1132,6 +1138,7 @@ export const projectsScript = `
   }
 
   var AB_SHARE_READ_FAILED = 'The A/B test share could not be read. The other agent settings still load and save.';
+  var AB_SHARE_STAGE_LABELS = { planning: 'Planning', implementation: 'Implementation', review: 'Review' };
   var abShareLoadPromise = Promise.resolve();
 
   function agShareStatus(text, isError) {
@@ -1144,24 +1151,46 @@ export const projectsScript = `
     return typeof every === 'number' && Number.isInteger(every) && every >= 2 && every <= 10;
   }
 
+  function abShareList(stage) {
+    return document.getElementById('md-agents-share-every-' + stage);
+  }
+
+  function abShareSaveButton(stage) {
+    return document.getElementById('md-agents-share-save-' + stage);
+  }
+
+  function abShareDisableAll(disabled) {
+    AG_STAGES.forEach(function (stage) {
+      abShareList(stage).disabled = disabled;
+      abShareSaveButton(stage).disabled = disabled;
+    });
+  }
+
+  function abShareDisableButtons(disabled) {
+    AG_STAGES.forEach(function (stage) { abShareSaveButton(stage).disabled = disabled; });
+  }
+
   async function loadAbTestShare(key) {
-    var sel = document.getElementById('md-agents-share-every');
-    var btn = document.getElementById('md-agents-share-save');
-    sel.disabled = true;
-    btn.disabled = true;
+    AG_STAGES.forEach(function (stage) { abShareList(stage).value = ''; });
+    abShareDisableAll(true);
     agShareStatus('');
     try {
       var res = await window.api('/api/tools/get_ab_test_share', { method: 'POST', body: JSON.stringify({ args: { teamKey: key } }) });
       var out = agUnwrapToolAnswer(res, await res.json().catch(function () { return {}; }));
-      // A late answer for the previous project must not fill this one's list.
+      // A late answer for the previous project must not fill this one's lists.
       if (document.getElementById('md-team-key-orig').value !== key) return;
-      if (!out.ok || !out.body || !agShareValid(out.body.every)) {
+      // Check every stage before filling any list, so one bad number leaves all three empty.
+      var stages = out.body && out.body.stages;
+      var valid = !!stages && AG_STAGES.every(function (stage) { return agShareValid(stages[stage]); });
+      if (!out.ok || !valid) {
         agShareStatus(AB_SHARE_READ_FAILED, true);
         return;
       }
-      sel.value = String(out.body.every);
-      sel.disabled = false;
-      btn.disabled = false;
+      AG_STAGES.forEach(function (stage) {
+        abShareList(stage).value = String(stages[stage]);
+        abShareList(stage).disabled = false;
+        abShareSaveButton(stage).disabled = false;
+      });
     } catch (_) {
       if (document.getElementById('md-team-key-orig').value !== key) return;
       agShareStatus(AB_SHARE_READ_FAILED, true);
@@ -1169,37 +1198,37 @@ export const projectsScript = `
   }
   window.abTestShareLoaded = function () { return abShareLoadPromise; };
 
-  async function saveAbTestShare() {
+  async function saveAbTestShare(stage) {
     var key = document.getElementById('md-team-key-orig').value;
-    var sel = document.getElementById('md-agents-share-every');
-    var btn = document.getElementById('md-agents-share-save');
+    var sel = abShareList(stage);
+    var btn = abShareSaveButton(stage);
     if (!key || btn.disabled) return;
     var every = Number(sel.value);
-    btn.disabled = true;
+    var label = AB_SHARE_STAGE_LABELS[stage] || stage;
+    abShareDisableButtons(true);
     agShareStatus('');
     var res, body = {};
     try {
-      res = await window.api('/api/tools/set_ab_test_share', { method: 'POST', body: JSON.stringify({ args: { teamKey: key, every: every } }) });
+      res = await window.api('/api/tools/set_ab_test_share', { method: 'POST', body: JSON.stringify({ args: { teamKey: key, every: every, stage: stage } }) });
       body = await res.json().catch(function () { return {}; });
     } catch (_) {
       if (document.getElementById('md-team-key-orig').value !== key) return;
-      btn.disabled = false;
+      abShareDisableButtons(false);
       sel.value = String(every);
-      agShareStatus('Could not confirm the share save. Reload and check the project before retrying.', true);
+      agShareStatus('Could not confirm the ' + label + ' share save. Reload and check the project before retrying.', true);
       return;
     }
     if (document.getElementById('md-team-key-orig').value !== key) return;
     var out = agUnwrapToolAnswer(res, body);
-    btn.disabled = false;
-    // The list keeps the chosen number whether or not the save succeeded.
+    abShareDisableButtons(false);
+    // The list keeps the chosen number whether or not the save succeeded, and only this stage's list moves.
     sel.value = String(every);
     if (!out.ok) {
       var why = out.body && out.body.error ? String(out.body.error) : 'HTTP ' + out.status;
-      agShareStatus('Could not save the A/B test share (' + why + '). The list keeps the number you chose.', true);
+      agShareStatus('Could not save the ' + label + ' A/B test share (' + why + '). The list keeps the number you chose.', true);
       return;
     }
-    if (out.body && agShareValid(out.body.every)) sel.value = String(out.body.every);
-    agShareStatus('A/B test share saved. It applies to new issues only.', false);
+    agShareStatus(label + ' A/B test share saved. It applies to new issues only.', false);
   }
   window.saveAbTestShare = saveAbTestShare;
 
@@ -1304,9 +1333,8 @@ export const projectsScript = `
     agentState = null;
     // The share is loaded apart from the agent config so a failed read leaves the other settings usable.
     // No selection until this project's share is read, so another project's number never shows.
-    document.getElementById('md-agents-share-every').value = '';
-    document.getElementById('md-agents-share-every').disabled = true;
-    document.getElementById('md-agents-share-save').disabled = true;
+    AG_STAGES.forEach(function (stage) { abShareList(stage).value = ''; });
+    abShareDisableAll(true);
     agShareStatus('');
     agentLoadPromise = isNew ? Promise.resolve() : loadAgentConfig(key);
     abShareLoadPromise = isNew ? Promise.resolve() : loadAbTestShare(key);
