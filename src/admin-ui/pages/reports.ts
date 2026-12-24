@@ -225,6 +225,12 @@ export const reportsScript = `
     return String(Math.round(n));
   }
 
+  // A count and its noun, singular at 1 and plural otherwise, so a label never reads
+  // "1 jobs". An ordinary space, as the labels around it use.
+  function plural(count, noun) {
+    return count + ' ' + noun + (count === 1 ? '' : 's');
+  }
+
   function fmtLimit(l) {
     if (!l) return '\u2014';
     if (l.kind === 'timeout_ms') return window.esc(window.fmtDuration(Number(l.value)) + ' timeout');
@@ -287,7 +293,7 @@ export const reportsScript = `
       return;
     }
     empty.classList.add('hidden');
-    if (countEl) countEl.textContent = '(' + jobs.length + ' jobs)';
+    if (countEl) countEl.textContent = '(' + plural(jobs.length, 'job') + ')';
     for (const j of jobs.slice(0, ATTR_FIRST_ROWS)) appendAttrRow(body, j);
     if (moreBtn && jobs.length > ATTR_FIRST_ROWS) {
       moreBtn.textContent = 'Show all ' + jobs.length + ' jobs';
@@ -362,7 +368,7 @@ export const reportsScript = `
         if (countEl) countEl.textContent = '(0 repos)';
       } else {
         fleetEmpty.classList.add('hidden');
-        if (countEl) countEl.textContent = '(' + data.byRepo.length + ' repos)';
+        if (countEl) countEl.textContent = '(' + plural(data.byRepo.length, 'repo') + ')';
         for (const r of data.byRepo) {
           const tr = document.createElement('tr');
           tr.innerHTML = '<td><span class="mono">' + window.esc(r.repo) + '</span></td>'
@@ -438,7 +444,7 @@ export const reportsScript = `
               if (entry) entry.jobs += s.jobs;
               else models.push({ model, jobs: s.jobs });
             }
-            modelValue = models.map(entry => entry.model + ' (' + entry.jobs + ' jobs)').join(', ');
+            modelValue = models.map(entry => entry.model + ' (' + plural(entry.jobs, 'job') + ')').join(', ');
           }
           if (m.provider == null && selections.length > 0) {
             const providers = [];
