@@ -79,7 +79,7 @@ import type {
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
-import type { AddProjectAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
+import type { AddProjectAnswer, CreateIssueAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -1606,17 +1606,19 @@ function mcpAdminConfig(): AdminConfig {
   };
 }
 
-// One registry for add_project's upsertMappingAction call, built the same way the orchestrator's
-// own boot-time registry is (src/index.ts) — env config plus a live getMappings() closure — and
-// kept as a module singleton so its per-provider caching (src/providers/registry.ts) isn't
-// discarded between calls.
+// One registry for the tools that resolve a project's provider (`add_project`'s
+// upsertMappingAction call and `create_issue`'s create call), built the same way the
+// orchestrator's own boot-time registry is (src/index.ts) — env config plus a live getMappings()
+// closure — and kept as a module singleton so its per-provider caching
+// (src/providers/registry.ts) isn't discarded between calls.
 let sharedProviderRegistry: ProviderRegistry | null = null;
 
 /**
  * Set once at boot (src/index.ts's main()) to the same `ProviderRegistry` the poll loop, the
  * reconciler and the admin HTTP routes share, so `add_project` over MCP invalidates the
  * registry the orchestrator actually reads — the "same as POST /api/mappings" claim in the
- * tool's description holds only when it is the same instance. Restate handlers have no
+ * tool's description holds only when it is the same instance — and `create_issue` resolves
+ * providers from that same instance. Restate handlers have no
  * per-request injection, hence the setter (same pattern as setKgMemoryProvider). A process
  * that never calls it (tests, a boot that failed before the registry existed) falls back to a
  * local instance so the handler still answers.
@@ -2484,6 +2486,60 @@ export const addProjectTool = tool(
   },
 );
 
+export const CreateIssueArgsSchema = z.object({
+  teamKey: z.string().min(1).max(64),
+  title: z.string().min(1).max(200),
+  body: z.string().min(0).max(20000),
+}).strict();
+
+export const CREATE_ISSUE_DESCRIPTION =
+  "Create one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it (admin role; Linear projects only). Refusals: `mapping-not-found` (unknown teamKey, 404) and `tracker-not-supported` (a Jira or filesystem project, 400). Answers `{ identifier, url }` as `structuredContent` and as JSON text. A failed create is 'not confirmed': Linear can create the issue and then fail to answer.";
+
+export const createIssueTool = tool(
+  {
+    description: CREATE_ISSUE_DESCRIPTION,
+    input: CreateIssueArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { teamKey, title, body } = input.args;
+    // Read the mappings once, and refuse before resolving a provider or making any tracker call.
+    const mappings = getMappings();
+    if (!Object.hasOwn(mappings, teamKey)) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
+    const mapping = mappings[teamKey];
+    if (mapping.ticketingProvider !== "linear") {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(400, { error: "tracker-not-supported" }),
+        content: [{ type: "text", text: "tracker-not-supported" }],
+      };
+    }
+    // The side effect is journaled so a replay does not create a second issue. A throw leaves the
+    // step; the wrapper turns it into `isError` text with no structured answer.
+    const created = await ctx.run("create-issue", async () => {
+      const provider = await providerRegistryForTools().forMapping(mapping);
+      if (!provider.createIssue) throw new Error("The project's ticketing provider cannot create an issue");
+      const issue = await provider.createIssue(teamKey, { title, body });
+      // Only these two fields leave the step: `id` is internal.
+      return { identifier: issue.identifier, url: issue.url };
+    }, { maxRetryAttempts: 1 });
+    const answer = { identifier: created.identifier, url: created.url } satisfies CreateIssueAnswer;
+    return {
+      structuredContent: answer,
+      content: [{ type: "text", text: JSON.stringify(answer) }],
+    };
+  },
+);
+
 export const UPDATE_PROJECT_SETTINGS_DESCRIPTION =
   "Change only the named settings of a project mapping (admin role). Every setting the call does not name keeps its stored value; null resets a nullable setting to its default. dryRun: true validates the settings and reports the changes with no write. Extra Env, the repository (owner/repo) and the tracker configuration change only on the admin Projects page; read current values with list_projects. Answers { teamKey, dryRun, changed: { <field>: { from, to } } }, plus syncJobId when the change starts a workflow sync. Refusals: no-settings; mapping-not-found; the save's own message for a value it refuses; fly-not-eligible: <reason> when the change would put a project that cannot use Fly on fly-machines.";
 
@@ -2972,6 +3028,7 @@ export const orchestratorTools = restate.service({
     set_project_run_limit: setProjectRunLimitTool,
     start_deploy: startDeployTool,
     add_project: addProjectTool,
+    create_issue: createIssueTool,
     update_project_settings: updateProjectSettingsTool,
     add_model_account: addModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,

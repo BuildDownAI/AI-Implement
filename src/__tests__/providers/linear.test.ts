@@ -1845,6 +1845,85 @@ describe("LinearProvider.createChildIssue", () => {
   });
 });
 
+describe("LinearProvider.createIssue", () => {
+  it("creates one top-level issue with the pickup label and no parent", async () => {
+    vi.spyOn(settings, "getLinearPickupLabel").mockReturnValue("Pickup");
+    const fake = linear(
+      data({ teams: { nodes: [{ id: "team-t", key: "T" }] } }),
+      data({ issueLabels: { nodes: [{ id: "pickup", name: "Pickup", team: null }] } }),
+      data({ issueCreate: { success: true, issue: { id: "i1", identifier: "T-1" } } }),
+    );
+    const created = await new LinearProvider({}).createIssue("T", { title: "Title", body: "Body" });
+    expect(fake.calls).toHaveLength(3);
+    expect(variables(fake, 0)).toEqual({ key: "T" });
+    expect(variables(fake, 2)).toEqual({
+      input: { teamId: "team-t", title: "Title", description: "Body", labelIds: ["pickup"] },
+    });
+    expect(variables(fake, 2).input).not.toHaveProperty("parentId");
+    expect(created).toEqual({ id: "i1", identifier: "T-1", url: "https://linear.app/issue/T-1" });
+  });
+
+  it("creates the pickup label before the issue when the team has none", async () => {
+    vi.spyOn(settings, "getLinearPickupLabel").mockReturnValue("Pickup");
+    const fake = linear(
+      data({ teams: { nodes: [{ id: "team-t", key: "T" }] } }),
+      data({ issueLabels: { nodes: [] } }),
+      data({ issueLabelCreate: { issueLabel: { id: "new-label" } } }),
+      data({ issueCreate: { success: true, issue: { id: "i1", identifier: "T-1" } } }),
+    );
+    await new LinearProvider({}).createIssue("T", { title: "Title", body: "Body" });
+    expect(fake.calls).toHaveLength(4);
+    expect(variables(fake, 2)).toEqual({ teamId: "team-t", name: "Pickup", color: "#5E6AD2" });
+    expect(variables(fake, 3).input.labelIds).toEqual(["new-label"]);
+  });
+
+  it("reads the pickup label setting on every call", async () => {
+    const setting = vi.spyOn(settings, "getLinearPickupLabel").mockReturnValue("First");
+    const fake = linear(
+      data({ teams: { nodes: [{ id: "team-t", key: "T" }] } }),
+      data({ issueLabels: { nodes: [{ id: "one", name: "First", team: null }] } }),
+      data({ issueCreate: { success: true, issue: { id: "i1", identifier: "T-1" } } }),
+      data({ issueLabels: { nodes: [{ id: "two", name: "Second", team: null }] } }),
+      data({ issueCreate: { success: true, issue: { id: "i2", identifier: "T-2" } } }),
+    );
+    const p = new LinearProvider({});
+    await p.createIssue("T", { title: "Title", body: "Body" });
+    setting.mockReturnValue("Second");
+    await p.createIssue("T", { title: "Title", body: "Body" });
+    expect(variables(fake, 1)).toEqual({ name: "First" });
+    expect(variables(fake, 3)).toEqual({ name: "Second" });
+    expect(variables(fake, 2).input.labelIds).toEqual(["one"]);
+    expect(variables(fake, 4).input.labelIds).toEqual(["two"]);
+  });
+
+  it("throws on an unknown team with no issueCreate", async () => {
+    const fake = linear(data({ teams: { nodes: [] } }));
+    await expect(new LinearProvider({}).createIssue("NOPE", { title: "T", body: "B" })).rejects.toThrow(/not found/);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("throws when the pickup label cannot be created, before any issueCreate", async () => {
+    vi.spyOn(settings, "getLinearPickupLabel").mockReturnValue("Pickup");
+    const fake = linear(
+      data({ teams: { nodes: [{ id: "team-t", key: "T" }] } }),
+      data({ issueLabels: { nodes: [] } }),
+      { json: { errors: [{ message: "not allowed", extensions: { code: "unknown" } }] } },
+    );
+    await expect(new LinearProvider({}).createIssue("T", { title: "T", body: "B" })).rejects.toBeInstanceOf(LinearLabelWriteError);
+    expect(fake.calls).toHaveLength(3);
+  });
+
+  it("throws when Linear refuses the creation or returns no issue", async () => {
+    vi.spyOn(settings, "getLinearPickupLabel").mockReturnValue("Pickup");
+    linear(
+      data({ teams: { nodes: [{ id: "team-t", key: "T" }] } }),
+      data({ issueLabels: { nodes: [{ id: "pickup", name: "Pickup", team: null }] } }),
+      data({ issueCreate: { success: false, issue: null } }),
+    );
+    await expect(new LinearProvider({}).createIssue("T", { title: "T", body: "B" })).rejects.toThrow(/creation failed/);
+  });
+});
+
 
 describe("LinearProvider.listIssueStatuses", () => {
   beforeEach(() => {

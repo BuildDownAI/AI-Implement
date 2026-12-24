@@ -291,6 +291,9 @@ export interface TicketingProvider {
 
   /** Create a native child in the parent's team/project, ready for pickup. */
   createChildIssue(parentId: string, scopeKey: string, content: { title: string; body: string }): Promise<{ id: string; identifier: string }>;
+  /** Create one top-level issue in the scope's team, carrying the pickup label so the next poll
+   *  dispatches it. Only Linear has it: a custom provider may omit it. */
+  createIssue?(scopeKey: string, content: { title: string; body: string }): Promise<{ id: string; identifier: string; url: string }>;
 
   // Communication
   postComment(issueId: string, body: string): Promise<void>;

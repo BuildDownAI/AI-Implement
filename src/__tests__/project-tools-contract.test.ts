@@ -7,8 +7,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { addProjectArgsSchema, ListProjectsArgsSchema } from "../restate/tools.js";
-import { AddProjectAnswerSchema, ListProjectsAnswerSchema } from "../project-tool-answers.js";
+import { addProjectArgsSchema, CreateIssueArgsSchema, ListProjectsArgsSchema } from "../restate/tools.js";
+import { AddProjectAnswerSchema, CreateIssueAnswerSchema, ListProjectsAnswerSchema } from "../project-tool-answers.js";
 import { ModelSetupRefusalSchema } from "../model-setup-answers.js";
 import { makeMapping } from "./helpers/builders.js";
 import { testDb } from "./helpers/test-db.js";
@@ -16,6 +16,7 @@ import { checkExchange, recordExchange, type Exchange } from "./contract-recorde
 
 const ARG_SCHEMAS = {
   add_project: addProjectArgsSchema,
+  create_issue: CreateIssueArgsSchema,
   list_projects: ListProjectsArgsSchema,
 } as const;
 
@@ -33,6 +34,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function expectAnswer(recorded: Exchange, schema: z.ZodType): Record<string, unknown> {
@@ -69,7 +71,7 @@ describe("regenerate hints", () => {
     request: { method: "POST", path: "/api/tools/x", body: { args: {} } },
     response: { status: 200, body: { content: [{ type: "text", text: "" }] } },
   };
-  it.each(["add_project", "list_projects"])("names this contract test for %s", (tool) => {
+  it.each(["add_project", "create_issue", "list_projects"])("names this contract test for %s", (tool) => {
     if (process.env.UPDATE_CONTRACT_FIXTURES === "1") return;
     expect(() => checkExchange(tool, "missing-scenario-for-hint", absent)).toThrow(
       "src/__tests__/project-tools-contract.test.ts",
@@ -145,6 +147,88 @@ describe("add_project", () => {
     expect(config.getMappings().ENVREFUSED).toBeUndefined();
     expect(queue.getWorkflowSyncByTeam("ENVREFUSED")).toBeNull();
     checkExchange("add_project", "extra-env-refused", recorded);
+  });
+});
+
+describe("create_issue", () => {
+  const created = { identifier: "CREATETEAM-1", url: "https://linear.app/issue/CREATETEAM-1" };
+  const args = { teamKey: "CREATETEAM", title: "Create one issue", body: "Body text." };
+
+  /** Configure the Linear app auth on the module instance recordExchange's fresh imports read. */
+  async function configureLinear(): Promise<void> {
+    const auth = await import("../linear-app-auth.js");
+    auth.configureLinearAuth("client-id", "client-secret");
+    auth.__setLinearTokenForTest("test-token");
+  }
+
+  it("records a created issue's identifier and url", async () => {
+    config.upsertMapping("CREATETEAM", makeMapping({
+      teamKey: "CREATETEAM", owner: "BuildDownAI", repo: "create-issue-fixture",
+      ticketingProvider: "linear", ticketingConfig: { kind: "linear" },
+    }));
+    await configureLinear();
+    // Keep the recorded url independent of the machine's workspace URL.
+    vi.stubEnv("LINEAR_WORKSPACE_URL", undefined);
+    const recorded = await recordExchange("create_issue", { args }, {
+      scope: "orchestrator:projects",
+      routes: {
+        "POST /graphql": [
+          { json: { data: { teams: { nodes: [{ id: "team-create", key: "CREATETEAM" }] } } } },
+          { json: { data: { issueLabels: { nodes: [{ id: "label-pickup", team: null }] } } } },
+          { json: { data: { issueCreate: { success: true, issue: { id: "issue-uuid", identifier: "CREATETEAM-1" } } } } },
+        ],
+      },
+    });
+    expect(recorded.response.body.isError).toBeUndefined();
+    const answer = expectAnswer(recorded, CreateIssueAnswerSchema);
+    expect(Object.keys(answer)).toEqual(["identifier", "url"]);
+    expect(answer).toEqual(created);
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(created));
+    checkExchange("create_issue", "ok", recorded);
+  });
+
+  it("records an unknown project as refused, with no Linear route", async () => {
+    const recorded = await recordExchange("create_issue", { args: { ...args, teamKey: "ABSENT" } }, {
+      scope: "orchestrator:projects",
+    });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe("mapping-not-found");
+    expectStructuredRefusal(recorded, 404, "mapping-not-found");
+    checkExchange("create_issue", "mapping-not-found", recorded);
+  });
+
+  it("records a Jira project as refused, with no Linear route", async () => {
+    config.upsertMapping("JIRAPROJ", makeMapping({
+      ticketingProvider: "jira",
+      ticketingConfig: { kind: "jira", jql: "project = JIRAPROJ", repoFieldValue: null },
+    }));
+    const recorded = await recordExchange("create_issue", { args: { ...args, teamKey: "JIRAPROJ" } }, {
+      scope: "orchestrator:projects",
+    });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe("tracker-not-supported");
+    expectStructuredRefusal(recorded, 400, "tracker-not-supported");
+    checkExchange("create_issue", "tracker-not-supported", recorded);
+  });
+
+  it("records an extra argument the ingress refuses", async () => {
+    const recorded = await recordExchange("create_issue", { args: { ...args, extra: true } }, {
+      scope: "orchestrator:projects",
+    });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("create_issue", "invalid-args", recorded);
+  });
+
+  it("records a read-scoped token as forbidden", async () => {
+    const recorded = await recordExchange("create_issue", { args }, { scope: "orchestrator:read" });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: create_issue requires the admin role" }],
+    });
+    checkExchange("create_issue", "read-scope-refused", recorded);
   });
 });
 

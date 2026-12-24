@@ -97,7 +97,7 @@ A Linear mapping's key is its team's key ("Mapping keys", above). The poll is on
 
 ### The pickup label
 
-The poll matches the pickup label by its exact name (`labels: { name: { eq } }`), as a workspace label or one of the team's own. The orchestrator never creates it, and reads its name from the `linear_pickup_label` setting at the start of each poll ([ADR 022](adr/022-pickup-label-is-a-settings-row-seeded-once-from-the-environment.md)). A label that differs only in case is never matched.
+The poll matches the pickup label by its exact name (`labels: { name: { eq } }`), as a workspace label or one of the team's own. The poll never creates it, and reads its name from the `linear_pickup_label` setting at the start of each poll ([ADR 022](adr/022-pickup-label-is-a-settings-row-seeded-once-from-the-environment.md)). A label that differs only in case is never matched. The `create_issue` tool (below) is the one path that creates the label: `ensureTeamLabel` finds the team's own or a workspace label, ignoring case, and otherwise creates one in the team, so a team with no pickup label can still take a new issue.
 
 ### Lifecycle labels
 
@@ -232,6 +232,18 @@ remain invisible to polling, and failed writes remove temporary files and state.
 Parent metadata is stored in provider-owned state
 and survives restart; pickup follows the mapping's planning setting. The fake
 provider records the parent association and puts children in planning pickup.
+
+### Creating a top-level pickup-ready issue
+
+`createIssue(scopeKey, { title, body })` returns
+`Promise<{ id: string; identifier: string; url: string }>` and creates one **top-level**
+issue in the team named by `scopeKey` (Linear only; Jira and filesystem providers omit the
+verb). It ensures the pickup label first — `ensureTeamLabel` reuses the team's own or a
+workspace label (ignoring case) and creates one in the team when neither exists — then sends
+one `issueCreate` with `teamId`, `title`, `description` and the label id, and no parent. A
+refused or missing result throws, so the caller never reports an issue that was not
+confirmed. The `url` is the same form `issueUrl` gives. The `create_issue` tool calls it; the
+poll then picks the issue up under the usual dispatch checks.
 
 ## Aggregated issue statuses
 
