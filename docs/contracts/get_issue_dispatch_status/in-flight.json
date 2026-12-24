@@ -1,0 +1,30 @@
+{
+  "request": {
+    "args": {
+      "identifier": "STATUS-RUN"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"identifier\": \"STATUS-RUN\",\n  \"inFlight\": true,\n  \"inDedupWindow\": false,\n  \"dedupEntry\": null,\n  \"mergeVerdict\": null,\n  \"recentDispatches\": [\n    {\n      \"id\": 1,\n      \"status\": \"running\",\n      \"dispatchedAt\": 1700000000000,\n      \"repo\": \"test-org/test-repo\",\n      \"phase\": \"implementation\",\n      \"prUrl\": null,\n      \"conclusion\": null,\n      \"failureMessage\": null\n    }\n  ],\n  \"breakers\": [],\n  \"projectSetupChecks\": null\n}"
+      }
+    ],
+    "structuredContent": {
+      "identifier": "STATUS-RUN",
+      "inFlight": true,
+      "recentDispatches": [
+        {
+          "dispatchedAt": 1700000000000,
+          "phase": "implementation",
+          "status": "running",
+          "conclusion": null,
+          "prUrl": null,
+          "failureMessage": null
+        }
+      ]
+    }
+  }
+}

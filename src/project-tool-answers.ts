@@ -34,6 +34,24 @@ export const CreateIssueAnswerSchema = z.object({
   url: z.string(),
 });
 
+/** One entry of `get_issue_dispatch_status`'s `recentDispatches`, as the text answer carries it. */
+const DispatchSummarySchema = z.object({
+  dispatchedAt: z.number(),
+  phase: z.string().nullable(),
+  status: z.string().nullable(),
+  conclusion: z.string().nullable(),
+  prUrl: z.string().nullable(),
+  failureMessage: z.string().nullable(),
+});
+
+/** `get_issue_dispatch_status`: the fields the control plane reads, newest dispatch first. */
+export const IssueDispatchStatusAnswerSchema = z.object({
+  identifier: z.string(),
+  inFlight: z.boolean(),
+  recentDispatches: z.array(DispatchSummarySchema),
+});
+
 export type AddProjectAnswer = z.infer<typeof AddProjectAnswerSchema>;
 export type ListProjectsAnswer = z.infer<typeof ListProjectsAnswerSchema>;
 export type CreateIssueAnswer = z.infer<typeof CreateIssueAnswerSchema>;
+export type IssueDispatchStatusAnswer = z.infer<typeof IssueDispatchStatusAnswerSchema>;

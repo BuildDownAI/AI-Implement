@@ -162,6 +162,7 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   add_project: "src/__tests__/project-tools-contract.test.ts",
   create_issue: "src/__tests__/project-tools-contract.test.ts",
   list_projects: "src/__tests__/project-tools-contract.test.ts",
+  get_issue_dispatch_status: "src/__tests__/project-tools-contract.test.ts",
 };
 
 export function checkExchange(tool: string, scenario: string, recorded: Exchange): void {

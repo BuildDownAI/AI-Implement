@@ -7,16 +7,17 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { addProjectArgsSchema, CreateIssueArgsSchema, ListProjectsArgsSchema } from "../restate/tools.js";
-import { AddProjectAnswerSchema, CreateIssueAnswerSchema, ListProjectsAnswerSchema } from "../project-tool-answers.js";
+import { addProjectArgsSchema, CreateIssueArgsSchema, GetIssueDispatchStatusArgsSchema, ListProjectsArgsSchema } from "../restate/tools.js";
+import { AddProjectAnswerSchema, CreateIssueAnswerSchema, IssueDispatchStatusAnswerSchema, ListProjectsAnswerSchema } from "../project-tool-answers.js";
 import { ModelSetupRefusalSchema } from "../model-setup-answers.js";
-import { makeMapping } from "./helpers/builders.js";
+import { makeAppendLogEntry, makeMapping } from "./helpers/builders.js";
 import { testDb } from "./helpers/test-db.js";
 import { checkExchange, recordExchange, type Exchange } from "./contract-recorder.js";
 
 const ARG_SCHEMAS = {
   add_project: addProjectArgsSchema,
   create_issue: CreateIssueArgsSchema,
+  get_issue_dispatch_status: GetIssueDispatchStatusArgsSchema,
   list_projects: ListProjectsArgsSchema,
 } as const;
 
@@ -71,7 +72,7 @@ describe("regenerate hints", () => {
     request: { method: "POST", path: "/api/tools/x", body: { args: {} } },
     response: { status: 200, body: { content: [{ type: "text", text: "" }] } },
   };
-  it.each(["add_project", "create_issue", "list_projects"])("names this contract test for %s", (tool) => {
+  it.each(["add_project", "create_issue", "get_issue_dispatch_status", "list_projects"])("names this contract test for %s", (tool) => {
     if (process.env.UPDATE_CONTRACT_FIXTURES === "1") return;
     expect(() => checkExchange(tool, "missing-scenario-for-hint", absent)).toThrow(
       "src/__tests__/project-tools-contract.test.ts",
@@ -254,5 +255,105 @@ describe("list_projects", () => {
     expect(expectAnswer(recorded, ListProjectsAnswerSchema)).toEqual({ projects: [] });
     expect(recorded.response.body.content[0].text).toBe("[]");
     checkExchange("list_projects", "empty", recorded);
+  });
+});
+
+describe("get_issue_dispatch_status", () => {
+  // A fixed time keeps each recorded file equal on every run.
+  const DISPATCHED_AT = 1_700_000_000_000;
+  // The handler reads the setup-check run through a Restate object; a null run is the "never checked" case.
+  const objectClient = () => ({ get: async () => null });
+
+  /** The structured fields, taken by name from the text answer, as the control plane reads them. */
+  function structuredFromText(text: Record<string, unknown>): Record<string, unknown> {
+    const rows = text.recentDispatches as Array<Record<string, unknown>>;
+    return {
+      identifier: text.identifier,
+      inFlight: text.inFlight,
+      recentDispatches: rows.map((dispatch) => ({
+        dispatchedAt: dispatch.dispatchedAt,
+        phase: dispatch.phase,
+        status: dispatch.status,
+        conclusion: dispatch.conclusion,
+        prUrl: dispatch.prUrl,
+        failureMessage: dispatch.failureMessage,
+      })),
+    };
+  }
+
+  it("records a finished dispatch with its pull request", async () => {
+    const log = await import("../log.js");
+    const prUrl = "https://github.com/BuildDownAI/AI-Implement/pull/42";
+    const id = log.appendLog(makeAppendLogEntry({ issueId: "issue-ok", issueIdentifier: "STATUS-OK", teamKey: "STATUS", dispatchedAt: DISPATCHED_AT }));
+    log.updateJobStatus(id, "completed", "success", prUrl);
+    const recorded = await recordExchange("get_issue_dispatch_status", { args: { identifier: "STATUS-OK" } }, {
+      scope: "orchestrator:read", objectClient,
+    });
+    expect(recorded.response.body.isError).toBeUndefined();
+    const answer = expectAnswer(recorded, IssueDispatchStatusAnswerSchema);
+    expect(Object.keys(answer)).toEqual(["identifier", "inFlight", "recentDispatches"]);
+    expect(answer).toEqual({
+      identifier: "STATUS-OK",
+      inFlight: false,
+      recentDispatches: [{
+        dispatchedAt: DISPATCHED_AT,
+        phase: "implementation",
+        status: "completed",
+        conclusion: "success",
+        prUrl,
+        failureMessage: null,
+      }],
+    });
+    // The values equal the object the text holds.
+    expect(answer).toEqual(structuredFromText(JSON.parse(recorded.response.body.content[0].text)));
+    checkExchange("get_issue_dispatch_status", "ok", recorded);
+  });
+
+  it("records a running dispatch with no pull request as in flight", async () => {
+    const log = await import("../log.js");
+    log.appendLog(makeAppendLogEntry({
+      issueId: "issue-in-flight", issueIdentifier: "STATUS-RUN", teamKey: "STATUS", status: "running", dispatchedAt: DISPATCHED_AT,
+    }));
+    const recorded = await recordExchange("get_issue_dispatch_status", { args: { identifier: "STATUS-RUN" } }, {
+      scope: "orchestrator:read", objectClient,
+    });
+    expect(recorded.response.body.isError).toBeUndefined();
+    const answer = expectAnswer(recorded, IssueDispatchStatusAnswerSchema);
+    expect(answer.inFlight).toBe(true);
+    expect(answer.recentDispatches).toEqual([{
+      dispatchedAt: DISPATCHED_AT,
+      phase: "implementation",
+      status: "running",
+      conclusion: null,
+      prUrl: null,
+      failureMessage: null,
+    }]);
+    expect(answer).toEqual(structuredFromText(JSON.parse(recorded.response.body.content[0].text)));
+    checkExchange("get_issue_dispatch_status", "in-flight", recorded);
+  });
+
+  it("records an unknown identifier as an empty answer", async () => {
+    const recorded = await recordExchange("get_issue_dispatch_status", { args: { identifier: "STATUS-NONE" } }, {
+      scope: "orchestrator:read", objectClient,
+    });
+    expect(recorded.response.body.isError).toBeUndefined();
+    expect(expectAnswer(recorded, IssueDispatchStatusAnswerSchema)).toEqual({
+      identifier: "STATUS-NONE",
+      inFlight: false,
+      recentDispatches: [],
+    });
+    checkExchange("get_issue_dispatch_status", "unknown", recorded);
+  });
+
+  it("records a missing identifier as a plain refusal", async () => {
+    const recorded = await recordExchange("get_issue_dispatch_status", { args: {} }, {
+      scope: "orchestrator:read", objectClient,
+    });
+    expect(recorded.response.body.isError).toBeUndefined();
+    expect(JSON.parse(recorded.response.body.content[0].text)).toEqual({
+      error: "identifier is required and must be a non-empty string",
+    });
+    expectStructuredRefusal(recorded, 400, "identifier is required and must be a non-empty string");
+    checkExchange("get_issue_dispatch_status", "missing-identifier", recorded);
   });
 });

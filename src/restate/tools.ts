@@ -79,7 +79,7 @@ import type {
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
-import type { AddProjectAnswer, CreateIssueAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
+import type { AddProjectAnswer, CreateIssueAnswer, IssueDispatchStatusAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -798,10 +798,12 @@ export const GET_ISSUE_DISPATCH_STATUS_DESCRIPTION =
   + "A breaker whose last conclusion a setup fault explains, such as a 404 from the workflow dispatch, has configurationProblem true and names its setupChecks: "
   + "the ones failing for the project, otherwise every check that can cause it. Use this to diagnose why a ticket is not being picked up.";
 
+export const GetIssueDispatchStatusArgsSchema = z.object({ identifier: z.string().optional() });
+
 export const getIssueDispatchStatus = tool(
   {
     description: GET_ISSUE_DISPATCH_STATUS_DESCRIPTION,
-    input: z.object({ identifier: z.string().optional() }),
+    input: GetIssueDispatchStatusArgsSchema,
     role: "user",
     operation: "read",
   },
@@ -809,7 +811,10 @@ export const getIssueDispatchStatus = tool(
     const identifier = input.args.identifier;
     if (typeof identifier !== "string" || !identifier) {
       const result = { error: "identifier is required and must be a non-empty string" };
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: refusalDetail(400, result),
+      };
     }
     const db = getDb();
     const recentRows = db
@@ -878,7 +883,21 @@ export const getIssueDispatchStatus = tool(
           .map(({ id, title, state }) => ({ id, title, state })),
       },
     };
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      structuredContent: {
+        identifier: result.identifier,
+        inFlight: result.inFlight,
+        recentDispatches: result.recentDispatches.map((dispatch) => ({
+          dispatchedAt: dispatch.dispatchedAt,
+          phase: dispatch.phase,
+          status: dispatch.status,
+          conclusion: dispatch.conclusion,
+          prUrl: dispatch.prUrl,
+          failureMessage: dispatch.failureMessage,
+        })),
+      } satisfies IssueDispatchStatusAnswer,
+    };
   },
 );
 

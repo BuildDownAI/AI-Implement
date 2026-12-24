@@ -225,6 +225,7 @@ const selfDeployStub = restate.object({
 interface ToolCallResult {
   content?: Array<{ type: string; text: string }>;
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
 }
 
 const SYSTEM = { kind: "system", email: null, role: "admin" } as const;
@@ -1293,6 +1294,8 @@ describe("orchestratorTools (Restate)", () => {
       // An issue with no dispatch rows has no breaker and no project to read setup checks for.
       expect(shape.breakers).toEqual([]);
       expect(shape.projectSetupChecks).toBeNull();
+      // The control plane reads the structured answer; it carries the three fields it uses.
+      expect(ok?.structuredContent).toEqual({ identifier: "AII-1", inFlight: false, recentDispatches: [] });
 
       // zod rejects a number before the handler body runs: the ingress answers 4xx, which
       // callService surfaces as a thrown error carrying the status.
