@@ -898,10 +898,11 @@ describe("projects page agents tab", () => {
       expect(label.getAttribute("for")).toBe(`md-agents-share-every-${stage}`);
       expect(label.textContent).toBe(stage);
       expect(select.id).toBe(`md-agents-share-every-${stage}`);
+      expect(select.style.width).toBe("auto");
       expect(button.id).toBe(`md-agents-share-save-${stage}`);
       expect(button.textContent).toBe("Save share");
     }
-    expect(group.parentElement!.querySelector(".field-hint")!.textContent).toBe("Applies to new issues only, with no deploy. An issue that has a row keeps it. An issue gets its rows for all stages at its first run. For stages with the same number, use 2 or 10.");
+    expect(group.parentElement!.querySelector(".field-hint")!.textContent).toBe("Applies to new issues only, with no deploy. An issue that has a row keeps it. An issue gets its rows for all stages at its first run. When more than one stage is under test, use 2 or 10 for each stage.");
     expect(m.doc.querySelectorAll("#md-agents-share-status")).toHaveLength(1);
   });
 

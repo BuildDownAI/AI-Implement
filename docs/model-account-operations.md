@@ -320,12 +320,12 @@ mixes. With a stage's number 3 to 10, it gets row 2 when
 `(mix + position - Math.floor(mix / every)) % every === every - 1`, where `every` is that
 stage's number: exactly one turn in each block of `every` turns. Without the subtraction, two
 stages with different numbers can line up — with implementation at 2 and review at 10, each
-row 2 review is on a row 2 build; the subtraction moves row 2 back by one in each block so
-both cases occur, and the accepted effect is that two issues that follow each other can both
-get row 2 at the edge of a block. The advice to use 2 or 10 is for stages that have the same
-number: at 3 or 4 an issue with row 1 in one stage often has row 2 in another, so the
-comparison is less clean, while at 10 that is at most 2 issues in 9. Stages with different
-numbers can use any number from 2 to 10. A new number applies to new issues, with no deploy:
+row 2 review is on a row 2 build; the subtraction moves the place of row 2 by one in each
+block so both cases occur, and the accepted effect is that two issues that follow each other
+can both get row 2 at the edge of a block. When more than one stage is under test, use 2 or 10
+for each stage: at 3 or 4 for two stages, row 1 in one stage often has row 2 in the other, so
+the comparison is less clean, and with one stage at 2 and another at an odd number, row 2 stays
+on one row of the other stage for many issues. A new number applies to new issues, with no deploy:
 an issue gets the rows of all stages under test at its first run and keeps them, and a stage
 put under test later gets its row at its own first run, with the number saved at that time.
 
@@ -373,9 +373,11 @@ those rows use their base rates.
 A group is selected only by its own stage's row, so the row an issue holds in the other stage
 never decides which group it falls in. That other row can still affect the outcome figures: a
 planning entry, for example, counts the downstream implementation jobs. The stages can have
-different shares of row 2; the rule above then puts both rows of the other stage in each group,
-so one stage's row 2 is not always tested with the other stage's row 2. For stages with the
-same number, use 2 or 10.
+different shares of row 2; at 2 and 10 the rule above puts both rows of the other stage in each
+group, so one stage's row 2 is not always tested with the other stage's row 2. When more than
+one stage is under test, use 2 or 10 for each stage: at 3 or 4 row 1 in one stage often has
+row 2 in the other, and one stage at 2 with another at an odd number leaves row 2 on one row
+of the other stage for many issues.
 
 A run whose stored account or model differs from its row, or that fell back to row 1 with
 `reason: "no-second-row"`, is counted in `movedIssues` and excluded from the comparison

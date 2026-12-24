@@ -28,7 +28,7 @@ function rowAtBit(mix: number, bit: number): ModelAbTestRow {
  * that many turns, when `(mix + position - Math.floor(mix / every)) % every === every - 1`.
  * All stages read the same turn. Without the subtraction, two stages with different numbers
  * can line up: with implementation at 2 and review at 10, each row 2 review is on a row 2
- * build. The subtraction moves the place of row 2 back by one in each block, so both cases
+ * build. The subtraction moves the place of row 2 by one in each block, so both cases
  * occur. Each block still has exactly one `second`; the accepted effect is that two issues
  * that follow each other can both get row 2 at the edge of a block.
  */
@@ -131,6 +131,7 @@ export function resolveAbTestShares(every: number | undefined, stageEvery: Stage
 export const modelAbTest = restate.object({
   name: "ModelAbTest",
   handlers: {
+    // No production caller: kept so a tool call that was open during the deploy can finish.
     getEvery: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<number> => {
       return (await ctx.get<number>("every")) ?? 2;
     }),

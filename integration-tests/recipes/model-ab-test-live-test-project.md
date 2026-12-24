@@ -141,16 +141,18 @@ them the same way.
 This section proves that a stage's own number is used, independently of the project
 number.
 
-1. Save implementation 2 and planning 10, each with `set_ab_test_share` and its `stage`.
-   Read them back with `get_ab_test_share` and assert `stages.implementation` is 2 and
+1. First save the project number 10 with `set_ab_test_share` and no `stage`, then save
+   implementation 2 with `set_ab_test_share` and its `stage`. Read them back with
+   `get_ab_test_share` and assert `every` is 10, `stages.implementation` is 2 and
    `stages.planning` is 10.
 2. Put both stages under test with `set_project_stage` and `abTest: true`. File and label
    two new issues as in steps 5–6, one after the other, with no other new TEST issue
    started between them: the project's one turn counter gives each new issue the next
    turn, so the two issues must be consecutive.
-3. Read `get_issue_report_card` for each issue. With implementation at 2 its row
-   alternates, so the two issues have different implementation rows; assert they differ.
-   Assert nothing about the planning rows: at 10 both issues are usually `first`.
+3. Read `get_issue_report_card` for each issue. At the project number 10 two issues in a
+   row usually have the same implementation row, so different implementation rows show
+   that the number of the stage is used; assert they differ. Assert nothing about the
+   planning rows: at 10 both issues are usually `first`.
 4. Restore the numbers recorded in step 1 in the order above: save the project number
    `every` first with no `stage`, then each stage whose recorded number differs from it.
    Read back `every` and `stages`. Set `abTest: false` on both stages, cancel the issues

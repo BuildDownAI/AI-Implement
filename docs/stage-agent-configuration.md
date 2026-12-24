@@ -104,8 +104,8 @@ stage's place among the stages under test and `every` is that stage's number: ro
 new issue in every block of `every` turns that starts at a multiple of `every`, so 2 is
 50/50 and 10 is 90/10. All stages read the same turn, so without the subtraction two
 stages with different numbers can line up — with implementation at 2 and review at 10,
-each row 2 review is on a row 2 build; the subtraction moves row 2 back by one in each
-block so both cases occur. Each block still has exactly one, and the accepted effect is
+each row 2 review is on a row 2 build; the subtraction moves the place of row 2 by one in
+each block so both cases occur. Each block still has exactly one, and the accepted effect is
 that two issues that follow each other can both get row 2 at the edge of a block. A
 project at 3 to 10 keeps its share after the deploy, but row 2 can go to a different new
 issue than with the old formula.
@@ -114,10 +114,10 @@ number `every` and a per-stage `stageEvery` map, saved with the admin-only
 `set_ab_test_share` tool (also reachable with the control plane's `projects` grant), or
 `ModelAbTest.setEvery`. A save with a `stage` changes only that stage; a save with no
 `stage` sets the project number and all three stages. A saved number takes effect at the
-next new issue, with no deploy. The advice to use 2 or 10 is for stages that have the same
-number: at 3 or 4 an issue with row 1 in one stage often has row 2 in another stage, so the
-comparison is less clean, while at 10 that is at most 2 issues in 9. Two stages with
-different numbers can use any number from 2 to 10.
+next new issue, with no deploy. When more than one stage is under test, use 2 or 10 for
+each stage: at 3 or 4 for two stages, row 1 in one stage often has row 2 in the other, so
+the comparison is less clean, and with one stage at 2 and another at an odd number, row 2
+stays on one row of the other stage for many issues.
 The counter never resets,
 so which row comes first depends on where it stands.
 The assigned rows are stored per issue and stage and reused on every later call, so

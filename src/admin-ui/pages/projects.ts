@@ -420,7 +420,7 @@ export const projectsHtml = `
             <div role="group" aria-labelledby="md-agents-share-heading">
 ${AG_SHARE_STAGES.map((stage) => `              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
                 <label class="field-label" for="md-agents-share-every-${stage}" style="min-width:110px;margin:0">${stage}</label>
-                <select class="select" id="md-agents-share-every-${stage}" disabled>
+                <select class="select" id="md-agents-share-every-${stage}" style="flex:1;width:auto" disabled>
                   <option value="2" selected>2 (50/50)</option>
                   <option value="3">3</option>
                   <option value="4">4</option>
@@ -434,7 +434,7 @@ ${AG_SHARE_STAGES.map((stage) => `              <div style="display:flex;gap:8px
                 <button type="button" id="md-agents-share-save-${stage}" class="btn" onclick="saveAbTestShare('${stage}')" disabled>Save share</button>
               </div>`).join("\n")}
             </div>
-            <div class="field-hint">Applies to new issues only, with no deploy. An issue that has a row keeps it. An issue gets its rows for all stages at its first run. For stages with the same number, use 2 or 10.</div>
+            <div class="field-hint">Applies to new issues only, with no deploy. An issue that has a row keeps it. An issue gets its rows for all stages at its first run. When more than one stage is under test, use 2 or 10 for each stage.</div>
             <div id="md-agents-share-status" class="field-hint hidden" role="status"></div>
           </div>
           <div class="field-hint" style="margin-top:12px">Changes apply to the next run only; runs already in flight keep their settings. Prompts and review rules stay in the repository, and there is no per-issue override. Agent settings are saved with their own button, separately from the mapping.</div>
