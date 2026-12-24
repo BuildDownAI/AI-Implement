@@ -62,8 +62,6 @@ export const LINEAR_LABELS = {
   readyForReview: { name: "Ready for Review", color: "#4ecdc4" },
 } as const;
 
-type LinearLabel = (typeof LINEAR_LABELS)[keyof typeof LINEAR_LABELS];
-
 /** The label `ensureTeamLabel` reuses among case-insensitive matches: the team's own, else a workspace label. */
 export function reusableLabel<T>(matches: T[], teamOf: (label: T) => string | null, team: string): T | undefined {
   return matches.find((label) => teamOf(label) === team) ?? matches.find((label) => teamOf(label) === null);
@@ -187,6 +185,23 @@ export class LinearProvider implements TicketingProvider {
     );
     if (!result.issueCreate.success || !result.issueCreate.issue) throw new Error("Linear child issue creation failed");
     return result.issueCreate.issue;
+  }
+
+  async createIssue(scopeKey: string, content: { title: string; body: string }): Promise<{ id: string; identifier: string; url: string }> {
+    const teamId = await this.getTeamIdByKey(scopeKey);
+    // A fresh cache on every call: the pickup label name is a setting that can change between calls.
+    const labelId = await this.ensureTeamLabel(scopeKey, { name: getLinearPickupLabel(), color: "#5E6AD2" }, new Map());
+    const result = await this.linearMutation<{ issueCreate: { success: boolean; issue: { id: string; identifier: string } | null } }>(
+      `mutation($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier } } }`,
+      { input: { teamId, title: content.title, description: content.body, labelIds: [labelId] } },
+    );
+    if (!result.issueCreate.success || !result.issueCreate.issue) throw new Error("Linear issue creation failed");
+    const issue = result.issueCreate.issue;
+    return {
+      id: issue.id,
+      identifier: issue.identifier,
+      url: this.issueUrl({ id: issue.id, identifier: issue.identifier, title: content.title, description: content.body, scopeKey, nativeStatus: "" }),
+    };
   }
 
   async findByKey(key: string): Promise<TicketIssue | null> {
@@ -800,7 +815,7 @@ export class LinearProvider implements TicketingProvider {
     return team.id;
   }
 
-  private async ensureTeamLabel(teamKey: string, label: LinearLabel, cache: Map<string, string>): Promise<string> {
+  private async ensureTeamLabel(teamKey: string, label: { name: string; color: string }, cache: Map<string, string>): Promise<string> {
     const cached = cache.get(teamKey);
     if (cached) return cached;
     const teamId = await this.getTeamIdByKey(teamKey);

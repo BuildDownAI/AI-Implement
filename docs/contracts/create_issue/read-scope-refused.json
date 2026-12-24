@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "CREATETEAM",
+      "title": "Create one issue",
+      "body": "Body text."
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: create_issue requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

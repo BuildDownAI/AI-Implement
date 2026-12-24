@@ -36,6 +36,8 @@ import {
   setProjectRunLimitTool,
   addProjectTool,
   ADD_PROJECT_DESCRIPTION,
+  createIssueTool,
+  CreateIssueArgsSchema,
   updateProjectSettingsTool,
   UpdateProjectSettingsArgsSchema,
   setProjectAgentModeTool,
@@ -2636,6 +2638,130 @@ describe("migrated write handlers (AII-713)", () => {
     });
   });
 
+  describe("create_issue", () => {
+    const team = makeMapping({ teamKey: "TEAM" });
+    const answer = { identifier: "TEAM-1", url: "https://linear.app/issue/TEAM-1" };
+    const success = () => vi.fn(async () => ({ id: "internal-id", ...answer }));
+
+    afterEach(() => setProviderRegistry(null));
+
+    function useProvider(provider: ReturnType<typeof makeProvider>): void {
+      vi.mocked(getMappings).mockReturnValue({ TEAM: team });
+      setProviderRegistry(makeRegistry({ provider }));
+    }
+
+    it("calls the provider once inside create-issue and answers only identifier and url", async () => {
+      const createIssue = success();
+      useProvider(makeProvider({ createIssue }));
+      const runCalls: RunCall[] = [];
+      const result = await createIssueTool(fakeContext("create_issue", runCalls), {
+        caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
+      });
+      expect(createIssue).toHaveBeenCalledTimes(1);
+      expect(createIssue).toHaveBeenCalledWith("TEAM", { title: "Title", body: "Body" });
+      expect(runCalls).toHaveLength(1);
+      expect(runCalls[0].name).toBe("create-issue");
+      expect(runCalls[0].options).toEqual({ maxRetryAttempts: 1 });
+      // The step holds only these two fields, never the internal id.
+      expect(runCalls[0].result).toEqual(answer);
+      expect(Object.keys(runCalls[0].result as object)).toEqual(["identifier", "url"]);
+      expect(result).toEqual({
+        structuredContent: answer,
+        content: [{ type: "text", text: JSON.stringify(answer) }],
+      });
+    });
+
+    it("refuses an unknown teamKey before any step or provider call", async () => {
+      vi.mocked(getMappings).mockReturnValue({});
+      const provider = makeProvider({ createIssue: success() });
+      setProviderRegistry(makeRegistry({ provider }));
+      const runCalls: RunCall[] = [];
+      const result = await createIssueTool(fakeContext("create_issue", runCalls), {
+        caller: admin, args: { teamKey: "NOPE", title: "Title", body: "Body" },
+      });
+      expect(result).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 404, error: "mapping-not-found" } },
+        content: [{ type: "text", text: "mapping-not-found" }],
+      });
+      expect(runCalls).toEqual([]);
+      expect(provider.createIssue).not.toHaveBeenCalled();
+    });
+
+    it("refuses a Jira project before any step or provider call", async () => {
+      vi.mocked(getMappings).mockReturnValue({
+        JIRA: makeMapping({
+          ticketingProvider: "jira",
+          ticketingConfig: { kind: "jira", jql: "", repoFieldValue: null },
+        }),
+      });
+      const provider = makeProvider({ createIssue: success() });
+      setProviderRegistry(makeRegistry({ provider }));
+      const runCalls: RunCall[] = [];
+      const result = await createIssueTool(fakeContext("create_issue", runCalls), {
+        caller: admin, args: { teamKey: "JIRA", title: "Title", body: "Body" },
+      });
+      expect(result).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 400, error: "tracker-not-supported" } },
+        content: [{ type: "text", text: "tracker-not-supported" }],
+      });
+      expect(runCalls).toEqual([]);
+      expect(provider.createIssue).not.toHaveBeenCalled();
+    });
+
+    it("answers isError with no structuredContent when the provider throws", async () => {
+      useProvider(makeProvider({ createIssue: vi.fn(async () => { throw new Error("Linear issue creation failed"); }) }));
+      const result = await createIssueTool(fakeContext("create_issue"), {
+        caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe("create_issue failed: Linear issue creation failed");
+      expect(result.structuredContent).toBeUndefined();
+    });
+
+    it("answers isError when the project's provider has no createIssue", async () => {
+      useProvider(makeProvider());
+      const result = await createIssueTool(fakeContext("create_issue"), {
+        caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/cannot create an issue/);
+      expect(result.structuredContent).toBeUndefined();
+    });
+
+    it("audits the team key only, never the title or body, and writes a line break as invalid", async () => {
+      useProvider(makeProvider({ createIssue: success() }));
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      await createIssueTool(fakeContext("create_issue"), {
+        caller: admin, args: { teamKey: "TEAM", title: "secret title", body: "secret body" },
+      });
+      vi.mocked(getMappings).mockReturnValue({});
+      await createIssueTool(fakeContext("create_issue"), {
+        caller: admin, args: { teamKey: "TEAM\nforged", title: "t", body: "" },
+      });
+      const lines = logSpy.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[mcp] write tool=create_issue"));
+      logSpy.mockRestore();
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toContain("teamKey=TEAM");
+      expect(lines[0]).not.toContain("secret title");
+      expect(lines[0]).not.toContain("secret body");
+      expect(lines[1]).toContain("teamKey=invalid");
+    });
+
+    it("strictly bounds its arguments", () => {
+      const base = { teamKey: "TEAM", title: "Title", body: "" };
+      expect(CreateIssueArgsSchema.safeParse(base).success).toBe(true);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, body: "x".repeat(20000) }).success).toBe(true);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, extra: 1 }).success).toBe(false);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, teamKey: "" }).success).toBe(false);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, teamKey: "x".repeat(65) }).success).toBe(false);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, title: "" }).success).toBe(false);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, title: "x".repeat(201) }).success).toBe(false);
+      expect(CreateIssueArgsSchema.safeParse({ ...base, body: "x".repeat(20001) }).success).toBe(false);
+    });
+  });
+
   describe("update_project_settings", () => {
     it("journals one ctx.run with the team key, settings and dryRun, and returns the action's reply", async () => {
       vi.mocked(updateProjectSettingsAction).mockReturnValue({
@@ -3701,8 +3827,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(29);
-    expect(docs).toContain("twenty-nine declared write handlers");
+    expect(writes).toBe(30);
+    expect(docs).toContain("thirty declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });

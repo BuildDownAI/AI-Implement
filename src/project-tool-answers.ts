@@ -28,5 +28,12 @@ export const ListProjectsAnswerSchema = z.object({
   projects: z.array(ProjectSummarySchema),
 });
 
+/** `create_issue`: the created issue's human-readable key and its tracker URL. */
+export const CreateIssueAnswerSchema = z.object({
+  identifier: z.string(),
+  url: z.string(),
+});
+
 export type AddProjectAnswer = z.infer<typeof AddProjectAnswerSchema>;
 export type ListProjectsAnswer = z.infer<typeof ListProjectsAnswerSchema>;
+export type CreateIssueAnswer = z.infer<typeof CreateIssueAnswerSchema>;

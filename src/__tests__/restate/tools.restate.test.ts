@@ -10,7 +10,7 @@ import { createModelAuthRuntime } from "../../model-auth-runtime.js";
 import { discoverTools, toolAllowsCaller, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
-import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
+import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping, makeProvider, makeRegistry } from "../helpers/builders.js";
 import { getProjectStageConfig, listAccountProfiles, getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
 import { createSession } from "../../admin-session.js";
 import { handleAdminRequest } from "../../admin.js";
@@ -29,7 +29,7 @@ import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
+import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, setProviderRegistry, type ToolResponse } from "../../restate/tools.js";
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
@@ -54,6 +54,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
   switch (name) {
     case "set_model_settings": return { backend: "fly-machines", model: "test", entry: {} };
     case "set_ab_test_share": return { teamKey: "BDS", every: 3 };
+    case "create_issue": return { teamKey: "BDS", title: "Grant test", body: "" };
     case "get_fly_setup": return {};
     case "get_run_details": return { jobId: 1 };
     case "check_openrouter_costs": return { dispatchId: "cost-check" };
@@ -634,12 +635,40 @@ describe("orchestratorTools (Restate)", () => {
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
     // Only the project tools are reachable with the projects grant.
     for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings",
-      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share", "add_project"].includes(handler.name))) {
+      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share", "add_project", "create_issue"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
       expect(result.content?.[0]?.text).toBe(forbiddenText(name));
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("create_issue creates one issue through the journaled step, also on replay (%s)", async (label) => {
+    const env = environments.get(label)!;
+    let creates = 0;
+    const provider = makeProvider({
+      createIssue: async () => {
+        creates += 1;
+        return { id: "created-id", identifier: "BDS-1", url: "https://linear.app/issue/BDS-1" };
+      },
+    });
+    setProviderRegistry(makeRegistry({ provider }));
+    try {
+      const body = {
+        caller: serviceCaller({ grants: ["projects"] }),
+        args: { teamKey: "BDS", title: "Replay test", body: "" },
+      };
+      const headers = { "idempotency-key": `create-issue-${label}` };
+      const first = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(first.isError).not.toBe(true);
+      expect(first.content?.[0]?.text).toBe(JSON.stringify({ identifier: "BDS-1", url: "https://linear.app/issue/BDS-1" }));
+      // The same key gets the first answer back, with no second provider call.
+      const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(second).toEqual(first);
+      expect(creates).toBe(1);
+    } finally {
+      setProviderRegistry(null);
     }
   });
 
