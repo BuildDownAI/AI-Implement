@@ -222,6 +222,39 @@ describe("LinearProvider.fetchAIImplementSnapshot — pickup label", () => {
   });
 });
 
+describe("LinearProvider.createIssue — pickup label matches the poll", () => {
+  const team = { teams: { nodes: [{ id: "team-id", key: "ENG" }] } };
+
+  it("attaches a label whose name equals the one the poll then searches for", async () => {
+    settings.setOrchestratorSetting("linearPickupLabel", "AI Implement - New");
+    const labels = [
+      { id: "wrong", name: "ai implement - new", team: { id: "team-id" } },
+      { id: "exact", name: "AI Implement - New", team: null },
+    ];
+    linearAnswers(
+      team,
+      { issueLabels: { nodes: labels } },
+      { issueCreate: { success: true, issue: { id: "i1", identifier: "ENG-1" } } },
+      { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+    );
+    const p = new LinearProvider({});
+    await p.createIssue("ENG", { title: "Title", body: "Body" });
+    const attached = JSON.parse(fake.calls[2].body).variables.input.labelIds;
+    await p.fetchAIImplementSnapshot();
+
+    expect(attached).toHaveLength(1);
+    expect(labels.find((label) => label.id === attached[0])?.name).toBe(lastCallBody().variables.label);
+  });
+
+  it("refuses to create an issue the poll would not match", async () => {
+    linearAnswers(team, { issueLabels: { nodes: [{ id: "wrong", name: "ai-implement", team: null }] } });
+
+    await expect(new LinearProvider({}).createIssue("ENG", { title: "Title", body: "Body" }))
+      .rejects.toThrow(/differs from the pickup label "AI-Implement" in case/);
+    expect(fake.calls).toHaveLength(2);
+  });
+});
+
 describe("LinearProvider.fetchFeatureNodeRollUps — pickup label", () => {
   it("sends the label as a GraphQL variable, never inlined in the query", async () => {
     linearAnswers({ issues: { nodes: [] } });
