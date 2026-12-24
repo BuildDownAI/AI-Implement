@@ -248,7 +248,20 @@ describe("reports page render", () => {
     expect(fleetBody.textContent).toContain("1.5");
     expect(fleetBody.textContent).toContain("$12.34");
     expect(doc.getElementById("reports-fleet-empty")!.classList.contains("hidden")).toBe(true);
-    expect(doc.getElementById("reports-repo-count")!.textContent).toBe("(1 repos)");
+    expect(doc.getElementById("reports-repo-count")!.textContent).toBe("(1 repo)");
+  });
+
+  it("keeps the repo count plural for two repos", async () => {
+    const report: FleetReport = {
+      ...baseReport,
+      byRepo: [
+        baseReport.byRepo[0]!,
+        { repo: "org/repo-b", jobs: 2, issues: 2, completed: 1, failed: 1, merged: 1, avgPasses: 1, costUsd: 1.5, estimatedCostUsd: null },
+      ],
+    };
+    const { win, doc } = mountPage(report);
+    await win.loadReports();
+    expect(doc.getElementById("reports-repo-count")!.textContent).toBe("(2 repos)");
   });
 
   it("fills the outcome KPI spans", async () => {
@@ -393,6 +406,12 @@ describe("reports page render", () => {
       const { win, doc } = mountPage(baseReport, [job("A-1", attr({})), job("A-2", attr({}))]);
       await win.loadReports();
       expect(doc.getElementById("reports-attr-count")!.textContent).toBe("(2 jobs)");
+    });
+
+    it("writes a singular noun for a single job", async () => {
+      const { win, doc } = mountPage(baseReport, [job("A-1", attr({}))]);
+      await win.loadReports();
+      expect(doc.getElementById("reports-attr-count")!.textContent).toBe("(1 job)");
     });
 
     // Jobs arrive newest first from GET /api/log; A-1 is the first, A-25 the last.
@@ -810,11 +829,11 @@ it("names each model of a changed group with its job count and notices it once",
   expect(rows).toHaveLength(15);
   const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
   // Planning rows put the stage columns first: provider and model are cells 4 and 5.
-  expect(cells(rows[0]!).slice(4, 6)).toEqual(["openai, anthropic", "<model-a> (2 jobs), model-b (1 jobs)"]);
+  expect(cells(rows[0]!).slice(4, 6)).toEqual(["openai, anthropic", "<model-a> (2 jobs), model-b (1 job)"]);
   expect(rows[0]!.querySelector("model-a")).toBeNull();
   expect(cells(rows[3]!).slice(4, 6)).toEqual(["openai", "only-model (3 jobs)"]);
   // Implementation rows: provider and model are cells 2 and 3.
-  expect(cells(rows[4]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 jobs), c (1 jobs)"]);
+  expect(cells(rows[4]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 job), c (1 job)"]);
   // Non-null labels keep their cells even when selections differ.
   expect(cells(rows[8]!).slice(2, 4)).toEqual(["kept-provider", "kept-model"]);
   // An older report without selections renders as before.
@@ -892,7 +911,7 @@ it("keeps a non-null provider while naming each model of a changed group", async
   ] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
-  expect(abCells(doc, 0)).toEqual(["openai", "model-a (2 jobs), model-b (1 jobs)"]);
+  expect(abCells(doc, 0)).toEqual(["openai", "model-a (2 jobs), model-b (1 job)"]);
 });
 
 it("names one model once with the sum of its jobs across providers", async () => {
@@ -981,7 +1000,7 @@ it("names each provider once and adds one row for each model of a mixed group", 
   const rows = abRows(doc);
   expect(rows.map(row => row[1])).toEqual(["first", "first · shared", "first · other", "second"]);
   // The combined selection label must not repeat a provider in the group row.
-  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai", "shared (3 jobs), other (1 jobs)"]);
+  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai", "shared (3 jobs), other (1 job)"]);
   // Exactly one row per model, each with its own figures.
   expect(rows[1]!.slice(2, 4)).toEqual(["anthropic, openai", "shared"]);
   expect(rows[1]!.slice(4, 6)).toEqual(["2", "—"]);
@@ -1008,7 +1027,7 @@ it("uses an older report's provider text as one name each, with no split", async
   const { win, doc } = mountPage(report);
   await win.loadReports();
   const rows = abRows(doc);
-  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai, openai", "shared (1 jobs), other (1 jobs)"]);
+  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai, openai", "shared (1 job), other (1 job)"]);
 });
 
 it("starts each model row of a planning entry with its own stage figures", async () => {
