@@ -1,0 +1,27 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ABSTAGE",
+      "every": 4,
+      "stage": "review"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"teamKey\": \"ABSTAGE\",\n  \"every\": 2,\n  \"stages\": {\n    \"planning\": 2,\n    \"implementation\": 2,\n    \"review\": 4\n  }\n}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "ABSTAGE",
+      "every": 2,
+      "stages": {
+        "planning": 2,
+        "implementation": 2,
+        "review": 4
+      }
+    }
+  }
+}

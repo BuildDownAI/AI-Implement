@@ -51,6 +51,7 @@ import {
   SET_PROJECT_STAGE_DESCRIPTION,
   AddModelAccountArgsSchema,
   SetProjectStageArgsSchema,
+  SetAbTestShareArgsSchema,
   addProjectArgsSchema,
   triggerWorkflowSyncTool,
   clearDispatchDedupTool,
@@ -3467,6 +3468,13 @@ describe("model administration tools", () => {
     expect(SetProjectStageArgsSchema.safeParse({ teamKey: "AII", stage: "implementation", fallbackAccountProfileId: 1 }).success).toBe(false);
   });
 
+  it("accepts an optional stage on the A/B test share and refuses an unknown one", () => {
+    expect(SetAbTestShareArgsSchema.safeParse({ teamKey: "AII", every: 4 }).success).toBe(true);
+    expect(SetAbTestShareArgsSchema.safeParse({ teamKey: "AII", every: 4, stage: "review" }).success).toBe(true);
+    expect(SetAbTestShareArgsSchema.safeParse({ teamKey: "AII", every: 4, stage: "unknown" }).success).toBe(false);
+    expect(SetAbTestShareArgsSchema.safeParse({ teamKey: "AII", every: 4, extra: true }).success).toBe(false);
+  });
+
   it("forbids user callers before journaling", async () => {
     const calls: RunCall[] = [];
     const results = [
@@ -3555,12 +3563,18 @@ describe("model tools shared action dispatch", () => {
       await setAbTestShareTool(fakeContext("set_ab_test_share"), {
         caller: HUMAN_USER, args: { teamKey: "AII", every: 4 },
       });
+      await setAbTestShareTool(fakeContext("set_ab_test_share"), {
+        caller: HUMAN_USER, args: { teamKey: "AII", every: 5, stage: "review" },
+      });
       await setModelSettingsTool(fakeContext("set_model_settings"), {
         caller: HUMAN_USER, args: { backend: "fly-machines", model: "open/model", entry },
       });
       const lines = log.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[mcp] write"));
       expect(lines.some((line) => line.includes("tool=set_project_stage") && line.includes("teamKey=AII stage=implementation"))).toBe(true);
-      expect(lines.some((line) => line.includes("tool=set_ab_test_share") && line.includes("teamKey=AII every=4"))).toBe(true);
+      const shareLines = lines.filter((line) => line.includes("tool=set_ab_test_share"));
+      // A save with no stage has no ` stage=`; a save with a stage names it.
+      expect(shareLines.some((line) => line.includes("teamKey=AII every=4") && !line.includes(" stage="))).toBe(true);
+      expect(shareLines.some((line) => line.includes("teamKey=AII every=5 stage=review"))).toBe(true);
       expect(lines.some((line) => line.includes("tool=set_model_settings") && line.includes("backend=fly-machines model=open/model"))).toBe(true);
       for (const line of lines) {
         expect(line).not.toContain("contextTokens");

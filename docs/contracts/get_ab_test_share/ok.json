@@ -9,12 +9,17 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"teamKey\": \"ABREAD\",\n  \"every\": 2\n}"
+        "text": "{\n  \"teamKey\": \"ABREAD\",\n  \"every\": 2,\n  \"stages\": {\n    \"planning\": 2,\n    \"implementation\": 2,\n    \"review\": 2\n  }\n}"
       }
     ],
     "structuredContent": {
       "teamKey": "ABREAD",
-      "every": 2
+      "every": 2,
+      "stages": {
+        "planning": 2,
+        "implementation": 2,
+        "review": 2
+      }
     }
   }
 }
