@@ -140,7 +140,7 @@ Writes, declared:
 | `set_project_execution_mode` | admin | Arguments: `{ teamKey: string, mode: "fly-machines" \| "github-actions" }` (strict). Changes only the project's `execution_mode`; every other mapping field, Extra Env included, is left as stored. Success text: JSON `{ teamKey, executionMode }`. Refusals: `isError: true` with bare text `mapping-not-found`, or `fly-not-eligible: <reason>` when Fly cannot run the project (no sessions app, a bedrock provider, or the GitHub-Actions-only full-access opt-in). Runs in flight keep their backend; the next dispatch uses the new mode. |
 | `apply_creation_settings` | admin | Arguments: `{ settings: { "<name>": "<value>" } }` (strict; 1 to 32 names, each matching `^[a-zA-Z][a-zA-Z0-9]{0,63}$`, each value 1 to 64 characters). Applies the creation settings the control plane sends when it creates an orchestrator, and again when an admin presses Apply. Success text: JSON `{ results: { "<name>": { status, reason? } } }`, one entry per sent name, `status` one of `applied`, `unchanged`, `skipped`, `unsupported`, and `reason` at most 64 characters. An unknown name or a bad value is `unsupported` for that name only; the call does not fail as a whole. Idempotent: a second call with the same settings reports `unchanged` where the first reported `applied`. |
 | `add_project` | admin | Same as `POST /api/mappings`, the upsert behind the admin UI's New project stepper, but creates only. An existing `teamKey` is refused with `isError: true` and the exact text `project-exists: <teamKey>. Use update_project_settings to change it.`; nothing is saved and no workflow sync starts. Use `update_project_settings` to change an existing project. Also reachable with the control plane's `projects` grant (`orchestrator:projects`); a `service` caller must not send `extraEnv`. Recorded exchanges and the argument schema are in [contracts/add_project/](contracts/add_project/), described under [Project tools](#project-tools). |
-| `create_issue` | admin | Creates one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it. Strict args: `{ teamKey: string, title: string, body: string }` (1–64, 1–200, 0–20000 characters). Also reachable with the control plane's `projects` grant (`orchestrator:projects`). Answers `structuredContent` `{ identifier, url }` and the same object as JSON text. Refusals: `isError: true` with `mapping-not-found` (unknown teamKey, 404) or `tracker-not-supported` (a Jira or filesystem project, 400); neither makes a Linear call. A failed create is **not confirmed** — Linear can create the issue and then fail to answer. The write runs in one journaled `create-issue` step under the one-attempt policy; repeating a call needs the same `Idempotency-Key` (and a new key once an `isError` answer is kept for the old one). Recorded exchanges and the argument schema are in [contracts/create_issue/](contracts/create_issue/), described under [Project tools](#project-tools). |
+| `create_issue` | admin | Creates one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it. Strict args: `{ teamKey: string, title: string, body: string }` (1–64, 1–200, 0–20000 characters). Also reachable with the control plane's `projects` grant (`orchestrator:projects`). Answers `structuredContent` `{ identifier, url }` and the same object as JSON text. Refusals: `isError: true` with `mapping-not-found` (unknown teamKey, 404) or `tracker-not-supported` (a Jira or filesystem project, 400), neither of which makes a Linear call, or `pickup-label-case-mismatch` (409: the only usable pickup label differs in case, so no issue is created). A failed create is **not confirmed** — Linear can create the issue and then fail to answer. The write runs in one journaled `create-issue` step under the one-attempt policy; repeating a call needs the same `Idempotency-Key` (and a new key once an `isError` answer is kept for the old one). Recorded exchanges and the argument schema are in [contracts/create_issue/](contracts/create_issue/), described under [Project tools](#project-tools). |
 | `update_project_settings` | admin | Arguments: `{ teamKey: string, settings: object, dryRun?: boolean }` (strict at both levels; `settings` takes every `add_project` setting except `teamKey`, `owner`, `repo`, `extraEnv`, `ticketingProvider` and `ticketingConfig`, derived from the same schema, with `awsRegion` and `referenceRepos` also accepting null to clear). Changes only the named settings and keeps every other stored value; null resets a nullable setting to its default. Runs the admin save's own `buildMappingFromBody` validation, so both doors refuse the same values. `dryRun: true` validates and reports the changes with no write and no sync. Success text: JSON `{ teamKey, dryRun, changed: { <field>: { from, to } } }`, plus `syncJobId` when `defaultBranch`, `workflowFile` or `planningWorkflowFile` changed and a workflow sync started. Refusals: `isError: true` with bare text `no-settings` or `mapping-not-found`, the save's message for a refused value, or `fly-not-eligible: <reason>` when the change would put a project that cannot use Fly on `fly-machines`. Extra Env never appears in the reply or the audit line. |
 | `trigger_workflow_sync` | admin | Same as `POST /api/mappings/<teamKey>/sync-workflows`: re-sync the workflow templates for one project. |
 | `clear_dispatch_dedup` | admin | Same as `DELETE /api/dedup/<issueId>`: clear a dedup entry so the issue can be re-dispatched. |
@@ -348,8 +348,8 @@ carries `structuredContent` for a code caller.
   projects are supported: a Jira or filesystem mapping gives `isError: true`, the text
   `tracker-not-supported`, and `{ refused: { status: 400, error: "tracker-not-supported" } }`;
   an unknown `teamKey` gives `isError: true`, the text `mapping-not-found`, and
-  `{ refused: { status: 404, error: "mapping-not-found" } }`. Neither refusal makes a Linear
-  call. The create runs in one journaled `create-issue` step under the one-attempt policy, so
+  `{ refused: { status: 404, error: "mapping-not-found" } }`. Neither of these two refusals
+  makes a Linear call. The create runs in one journaled `create-issue` step under the one-attempt policy, so
   a replay of the invocation does not create a second issue.
 - **A failed `create_issue` is "not confirmed".** Linear can create the issue and then fail to
   answer, so the caller cannot tell whether it exists. Repeat a 503 or a lost connection with
@@ -357,10 +357,14 @@ carries `structuredContent` for a code caller.
   answer from the create step is kept for its key, so repeating with that key cannot recover:
   look in Linear for the issue first, then use a **new** key. There is no exactly-once promise
   across a restart between Linear's write and the stored answer.
-- **Label case.** `ensureTeamLabel` finds a label with `eqIgnoreCase`, while the poll compares
-  the pickup label name exactly. When the team or the workspace already has the pickup label
-  in a different case, `create_issue` reuses that label and the poll does not pick up the
-  issue. This tool does not change that behavior.
+- **Label case.** The poll compares the pickup label name exactly, so `create_issue` attaches
+  only a label with that exact name, the team's own before a workspace one. When the only
+  usable label (team or workspace) differs in case, it gives `isError: true`, a text that
+  starts `pickup-label-case-mismatch:` and names both labels and the remedy, and
+  `{ refused: { status: 409, error: "pickup-label-case-mismatch" } }`. This refusal is
+  certain: no label and no issue was created. Rename the label to the exact name, or change
+  the pickup label on `/admin#settings`, then retry with a **new** `Idempotency-Key`, because
+  the old key keeps the refusal. With no usable label in any case, the exact one is created.
 - `list_projects`: args `{}`. `structuredContent` is `{ projects }`, the same array the
   text holds, with the same entries. It never carries `extraEnv`.
 - `get_issue_dispatch_status`: args `{ identifier }`. For a non-empty `identifier`,
@@ -389,7 +393,8 @@ control plane must handle a missing `structuredContent`.
 Recorded argument schemas and exchanges live in [contracts/add_project/](contracts/add_project/)
 (`ok`, `refused`, `project-exists`, `invalid-args`, `read-scope-refused`,
 `extra-env-refused`), [contracts/create_issue/](contracts/create_issue/) (`ok`,
-`mapping-not-found`, `tracker-not-supported`, `invalid-args`, `read-scope-refused`) and
+`mapping-not-found`, `tracker-not-supported`, `pickup-label-case-mismatch`, `invalid-args`,
+`read-scope-refused`) and
 [contracts/list_projects/](contracts/list_projects/) (`ok`, `empty`) and
 [contracts/get_issue_dispatch_status/](contracts/get_issue_dispatch_status/) (`ok`,
 `in-flight`, `unknown`, `missing-identifier`).

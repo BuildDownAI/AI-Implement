@@ -292,7 +292,8 @@ export interface TicketingProvider {
   /** Create a native child in the parent's team/project, ready for pickup. */
   createChildIssue(parentId: string, scopeKey: string, content: { title: string; body: string }): Promise<{ id: string; identifier: string }>;
   /** Create one top-level issue in the scope's team, carrying the pickup label so the next poll
-   *  dispatches it. Only Linear has it: a custom provider may omit it. */
+   *  dispatches it. Throws `PickupLabelCaseError`, with no write, when the only usable pickup label
+   *  differs from the configured name in case. Only Linear has it: a custom provider may omit it. */
   createIssue?(scopeKey: string, content: { title: string; body: string }): Promise<{ id: string; identifier: string; url: string }>;
 
   // Communication
@@ -341,6 +342,14 @@ export class UnknownProviderError extends Error {
   constructor(id: string) {
     super(`Unknown ticketing provider: ${id}`);
     this.name = "UnknownProviderError";
+  }
+}
+
+/** The only usable pickup label differs in case from the configured name, so the poll would never match it. */
+export class PickupLabelCaseError extends Error {
+  constructor(wanted: string, found: string) {
+    super(`Linear label "${found}" differs from the pickup label "${wanted}" in case, so the poll would not pick the issue up. Rename the label to exactly ${wanted}, or set the pickup label on /admin#settings to match it. No issue was created.`);
+    this.name = "PickupLabelCaseError";
   }
 }
 

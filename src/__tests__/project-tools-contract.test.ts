@@ -175,7 +175,7 @@ describe("create_issue", () => {
       routes: {
         "POST /graphql": [
           { json: { data: { teams: { nodes: [{ id: "team-create", key: "CREATETEAM" }] } } } },
-          { json: { data: { issueLabels: { nodes: [{ id: "label-pickup", team: null }] } } } },
+          { json: { data: { issueLabels: { nodes: [{ id: "label-pickup", name: "AI-Implement", team: null }] } } } },
           { json: { data: { issueCreate: { success: true, issue: { id: "issue-uuid", identifier: "CREATETEAM-1" } } } } },
         ],
       },
@@ -186,6 +186,27 @@ describe("create_issue", () => {
     expect(answer).toEqual(created);
     expect(recorded.response.body.content[0].text).toBe(JSON.stringify(created));
     checkExchange("create_issue", "ok", recorded);
+  });
+
+  it("records a wrong-case pickup label as refused, with no mutation route", async () => {
+    config.upsertMapping("CREATETEAM", makeMapping({
+      teamKey: "CREATETEAM", owner: "BuildDownAI", repo: "create-issue-fixture",
+      ticketingProvider: "linear", ticketingConfig: { kind: "linear" },
+    }));
+    await configureLinear();
+    const recorded = await recordExchange("create_issue", { args }, {
+      scope: "orchestrator:projects",
+      routes: {
+        "POST /graphql": [
+          { json: { data: { teams: { nodes: [{ id: "team-create", key: "CREATETEAM" }] } } } },
+          { json: { data: { issueLabels: { nodes: [{ id: "label-pickup", name: "ai-implement", team: null }] } } } },
+        ],
+      },
+    });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^pickup-label-case-mismatch: .*"ai-implement".*"AI-Implement"/);
+    expectStructuredRefusal(recorded, 409, "pickup-label-case-mismatch");
+    checkExchange("create_issue", "pickup-label-case-mismatch", recorded);
   });
 
   it("records an unknown project as refused, with no Linear route", async () => {

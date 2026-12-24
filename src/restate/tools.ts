@@ -106,6 +106,7 @@ import {
   type UpdateProjectSettingsPatch,
 } from "../admin.js";
 import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
+import { PickupLabelCaseError } from "../providers/types.js";
 import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
 
 const CallerSchema = z.object({
@@ -2512,7 +2513,7 @@ export const CreateIssueArgsSchema = z.object({
 }).strict();
 
 export const CREATE_ISSUE_DESCRIPTION =
-  "Create one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it (admin role; Linear projects only). Refusals: `mapping-not-found` (unknown teamKey, 404) and `tracker-not-supported` (a Jira or filesystem project, 400). Answers `{ identifier, url }` as `structuredContent` and as JSON text. A failed create is 'not confirmed': Linear can create the issue and then fail to answer.";
+  "Create one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it (admin role; Linear projects only). Refusals: `mapping-not-found` (unknown teamKey, 404) and `tracker-not-supported` (a Jira or filesystem project, 400). Answers `{ identifier, url }` as `structuredContent` and as JSON text. `pickup-label-case-mismatch` (409): the only usable pickup label differs in case, so no issue is created; fix the label, then retry with a new Idempotency-Key. A failed create is 'not confirmed': Linear can create the issue and then fail to answer.";
 
 export const createIssueTool = tool(
   {
@@ -2542,15 +2543,28 @@ export const createIssueTool = tool(
         content: [{ type: "text", text: "tracker-not-supported" }],
       };
     }
-    // The side effect is journaled so a replay does not create a second issue. A throw leaves the
-    // step; the wrapper turns it into `isError` text with no structured answer.
+    // The side effect is journaled so a replay does not create a second issue. The label-case
+    // refusal is returned as a value; any other throw leaves the step, and the wrapper turns it
+    // into `isError` text with no structured answer.
     const created = await ctx.run("create-issue", async () => {
       const provider = await providerRegistryForTools().forMapping(mapping);
       if (!provider.createIssue) throw new Error("The project's ticketing provider cannot create an issue");
-      const issue = await provider.createIssue(teamKey, { title, body });
-      // Only these two fields leave the step: `id` is internal.
-      return { identifier: issue.identifier, url: issue.url };
+      try {
+        const issue = await provider.createIssue(teamKey, { title, body });
+        // Only these two fields leave the step: `id` is internal.
+        return { identifier: issue.identifier, url: issue.url };
+      } catch (error) {
+        if (error instanceof PickupLabelCaseError) return { refused: error.message };
+        throw error;
+      }
     }, { maxRetryAttempts: 1 });
+    if ("refused" in created) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(409, { error: "pickup-label-case-mismatch" }),
+        content: [{ type: "text", text: `pickup-label-case-mismatch: ${created.refused}` }],
+      };
+    }
     const answer = { identifier: created.identifier, url: created.url } satisfies CreateIssueAnswer;
     return {
       structuredContent: answer,

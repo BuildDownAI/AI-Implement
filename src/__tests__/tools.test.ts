@@ -67,6 +67,7 @@ import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
 import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
 import { setDeployHold, clearDeployHold } from "../deploy-hold.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
+import { PickupLabelCaseError } from "../providers/types.js";
 import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
 import type { PreflightCheckResult, RefreshOutcome } from "../kg-refresh.js";
@@ -2772,6 +2773,22 @@ describe("migrated write handlers (AII-713)", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toBe("create_issue failed: Linear issue creation failed");
       expect(result.structuredContent).toBeUndefined();
+    });
+
+    it("answers a label-case mismatch as a structured refusal returned from the step", async () => {
+      const error = new PickupLabelCaseError("AI-Implement", "ai-implement");
+      useProvider(makeProvider({ createIssue: vi.fn(async () => { throw error; }) }));
+      const runCalls: RunCall[] = [];
+      const result = await createIssueTool(fakeContext("create_issue", runCalls), {
+        caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
+      });
+      expect(runCalls).toHaveLength(1);
+      expect(runCalls[0].result).toEqual({ refused: error.message });
+      expect(result).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 409, error: "pickup-label-case-mismatch" } },
+        content: [{ type: "text", text: `pickup-label-case-mismatch: ${error.message}` }],
+      });
     });
 
     it("answers isError when the project's provider has no createIssue", async () => {
