@@ -1431,9 +1431,12 @@ describe("get_issue_dispatch_status on the real tables", () => {
     row("github.app-identity", "warn"),
     row("github.permissions", "pass", "SAN"),
   ] };
-  async function status(identifier: string, stored: SetupCheckRun | null) {
+  async function answer(args: { identifier?: string }, stored: SetupCheckRun | null) {
     const ctx = { ...fakeContext("get_issue_dispatch_status"), objectClient: () => ({ get: async () => stored }) } as unknown as restate.Context;
-    return JSON.parse((await tools.getIssueDispatchStatus(ctx, { caller: SYSTEM_ADMIN, args: { identifier } })).content[0].text);
+    return tools.getIssueDispatchStatus(ctx, { caller: SYSTEM_ADMIN, args });
+  }
+  async function status(identifier: string, stored: SetupCheckRun | null) {
+    return JSON.parse((await answer({ identifier }, stored)).content[0].text);
   }
   const dispatchRow = (overrides: Partial<Parameters<typeof log.appendLog>[0]> = {}) =>
     log.appendLog(makeAppendLogEntry({ issueId: "issue-7", issueIdentifier: "SAN-7", teamKey: "SAN", repo: "acme/app", ...overrides }));
@@ -1509,6 +1512,57 @@ describe("get_issue_dispatch_status on the real tables", () => {
     const data = await status("SAN-7", null);
     expect(data.inFlight).toBe(false);
     expect(data.recentDispatches.map((d: { failureMessage: string | null }) => d.failureMessage)).toEqual(["Jira answered 400: bad option", null]);
+  });
+
+  it("carries exactly the control plane's fields in structuredContent, equal to the text", async () => {
+    const failed = dispatchRow({ phase: "planning", dispatchedAt: 1_700_000_000_000 });
+    log.updateJobFailure(failed, { category: "config", code: "PLAN_STATUS_WRITE_FAILED", stage: "planning-callback", attempt: 1, retryable: false, message: "Jira answered 400: bad option", evidence: { truncated: false } });
+    log.updateJobStatus(failed, "failed", "plan_status_write_failed");
+    const prUrl = "https://github.com/acme/app/pull/9";
+    log.updateJobStatus(dispatchRow({ phase: "implementation", dispatchedAt: 1_700_000_001_000 }), "completed", "success", prUrl);
+    const response = await answer({ identifier: "SAN-7" }, null);
+    const text = JSON.parse(response.content[0].text);
+    const structured = response.structuredContent as {
+      identifier: string;
+      inFlight: boolean;
+      recentDispatches: Array<Record<string, unknown>>;
+    };
+    expect(Object.keys(structured)).toEqual(["identifier", "inFlight", "recentDispatches"]);
+    for (const entry of structured.recentDispatches) {
+      expect(Object.keys(entry)).toEqual(["dispatchedAt", "phase", "status", "conclusion", "prUrl", "failureMessage"]);
+    }
+    // Newest first: the completed implementation run, then the failed planning run.
+    expect(structured.recentDispatches.map((entry) => entry.dispatchedAt)).toEqual([1_700_000_001_000, 1_700_000_000_000]);
+    expect(structured.recentDispatches.map((entry) => entry.failureMessage)).toEqual([null, "Jira answered 400: bad option"]);
+    expect(structured.recentDispatches[0].prUrl).toBe(prUrl);
+    // Every structured value equals the same-named value in the text answer.
+    expect(structured).toEqual({
+      identifier: text.identifier,
+      inFlight: text.inFlight,
+      recentDispatches: text.recentDispatches.map((entry: Record<string, unknown>) => ({
+        dispatchedAt: entry.dispatchedAt,
+        phase: entry.phase,
+        status: entry.status,
+        conclusion: entry.conclusion,
+        prUrl: entry.prUrl,
+        failureMessage: entry.failureMessage,
+      })),
+    });
+  });
+
+  it("an unknown identifier is an empty answer, not a refusal", async () => {
+    const response = await answer({ identifier: "NONE-1" }, null);
+    expect(response.isError).toBeUndefined();
+    expect(response.structuredContent).toEqual({ identifier: "NONE-1", inFlight: false, recentDispatches: [] });
+  });
+
+  it.each([{}, { identifier: "" }])("answers %j with the unchanged text and a structured refusal", async (args) => {
+    const response = await answer(args, null);
+    expect(response.isError).toBeUndefined();
+    expect(JSON.parse(response.content[0].text)).toEqual({ error: "identifier is required and must be a non-empty string" });
+    expect(response.structuredContent).toEqual({
+      refused: { status: 400, error: "identifier is required and must be a non-empty string" },
+    });
   });
 });
 

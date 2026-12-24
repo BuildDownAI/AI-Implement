@@ -309,14 +309,15 @@ the provider-merge scenarios replace `body.provider` of `test/merge-model` and k
 
 ### Project tools
 
-Three tools let the control plane add a project to an orchestrator, create an issue in one,
-and list its projects. Their exchanges were recorded on 2026-12-24. Each is
-`POST /api/tools/<name>` with its arguments inside `args`; nothing outside `args` is read.
-`add_project` and `create_issue` declare the `projects` grant, so a control-plane token with
-`orchestrator:projects` may call them; a token with only `orchestrator:read` is refused with
-`forbidden: add_project requires the admin role` (or `create_issue` in place of the name).
-`list_projects` is a read that any valid token may call. The existing text answers are
-unchanged; each answer also carries `structuredContent` for a code caller.
+Four tools let the control plane add a project to an orchestrator, create an issue in one,
+read an issue's dispatch status, and list its projects. Their exchanges were recorded on
+2026-12-24. Each is `POST /api/tools/<name>` with its arguments inside `args`; nothing outside
+`args` is read. `add_project` and `create_issue` declare the `projects` grant, so a
+control-plane token with `orchestrator:projects` may call them; a token with only
+`orchestrator:read` is refused with `forbidden: add_project requires the admin role` (or
+`create_issue` in place of the name). `list_projects` and `get_issue_dispatch_status` are
+reads that any valid token may call. The existing text answers are unchanged; each answer also
+carries `structuredContent` for a code caller.
 
 ```json
 { "args": { "teamKey": "BDS", "owner": "BuildDownAI", "repo": "skills", "defaultBranch": "main" } }
@@ -362,6 +363,24 @@ unchanged; each answer also carries `structuredContent` for a code caller.
   issue. This tool does not change that behavior.
 - `list_projects`: args `{}`. `structuredContent` is `{ projects }`, the same array the
   text holds, with the same entries. It never carries `extraEnv`.
+- `get_issue_dispatch_status`: args `{ identifier }`. For a non-empty `identifier`,
+  `structuredContent` is `{ identifier, inFlight, recentDispatches }`, taken by name from the
+  same object the text holds. Each `recentDispatches` entry is
+  `{ dispatchedAt, phase, status, conclusion, prUrl, failureMessage }`, newest first, at most
+  five entries. `inDedupWindow`, `dedupEntry`, `mergeVerdict`, `breakers` and
+  `projectSetupChecks`, and each entry's `id` and `repo`, stay in the text only. `prUrl` is
+  the URL stored on that dispatch, or `null`; `null` does not prove that no pull request
+  exists, because the row can get its URL after the pull request opens, and a set `prUrl`
+  does not mean success, because a failed run can have a draft pull request.
+  `failureMessage` can be `null` on a failed dispatch; use `conclusion` then. `inFlight` is
+  true only when one of the newest five dispatches is `dispatched` or `running`; false does
+  not mean finished — it is also false before the first dispatch and between phases, so read
+  `recentDispatches` too. Every field can change until the job ends; after that, a late
+  review can still change `conclusion`, and a new dispatch adds an entry. An absent or empty
+  `identifier` gives the unchanged text `{ "error": "identifier is required and must be a
+  non-empty string" }` with no `isError`, and `structuredContent`
+  `{ refused: { status: 400, error } }`, where `error` is that same message. An unknown
+  identifier is not a refusal: it answers `inFlight: false` and an empty `recentDispatches`.
 
 A wrapper `forbidden` answer, an ingress 400 (an argument of the wrong type), and a
 thrown handler error carry text and `isError` only, with no `structuredContent`; the
@@ -371,7 +390,9 @@ Recorded argument schemas and exchanges live in [contracts/add_project/](contrac
 (`ok`, `refused`, `project-exists`, `invalid-args`, `read-scope-refused`,
 `extra-env-refused`), [contracts/create_issue/](contracts/create_issue/) (`ok`,
 `mapping-not-found`, `tracker-not-supported`, `invalid-args`, `read-scope-refused`) and
-[contracts/list_projects/](contracts/list_projects/) (`ok`, `empty`).
+[contracts/list_projects/](contracts/list_projects/) (`ok`, `empty`) and
+[contracts/get_issue_dispatch_status/](contracts/get_issue_dispatch_status/) (`ok`,
+`in-flight`, `unknown`, `missing-identifier`).
 `src/__tests__/project-tools-contract.test.ts` fails when an answer differs, and
 `UPDATE_CONTRACT_FIXTURES=1` rewrites them.
 
