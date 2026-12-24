@@ -38,12 +38,17 @@ export interface MergeUpDeps {
   finalizeMerged: (issueId: string, scopeKey: string) => Promise<void>;
 }
 
-// AII-286: persisted handled-marker for merged top-of-tree roll-ups. fetchFeatureNodeRollUps
-// keeps a completed feature node in the candidate set for the full 14-day lookback, so
-// without a marker the merged path re-ran its PR lookup + deleteBranch (4xx on the gone
+// AII-286: persisted handled-marker for merged roll-ups. fetchFeatureNodeRollUps keeps a
+// completed feature node in the candidate set for the full 14-day lookback, so without a
+// marker the merged top-of-tree path re-ran its PR lookup + deleteBranch (4xx on the gone
 // branch) + Linear read per candidate per poll — and re-logged "merged; deleted branch +
 // finalized" forever. Persisted (not in-memory log-once) because this path performs actions;
 // the marker short-circuits BEFORE any GitHub/Linear call and survives restarts.
+//
+// The same marker also records an internal (nested-parent) roll-up whose branch is fully
+// merged into its parent's branch. That path never reads it — late commits must still be
+// merged on a later poll — but the fleet report reads it through `hasHandledRollUp` to count
+// the finished parent as merged and keep it out of Runaways (AII-2570).
 const HANDLED_KEY_PREFIX = "mergeup:handled:";
 
 function handledKey(owner: string, repo: string, branch: string): string {
@@ -57,6 +62,26 @@ function ensureSettingsTable(): void {
 export function isRollUpHandled(owner: string, repo: string, branch: string): boolean {
   ensureSettingsTable();
   return getDb().prepare("SELECT 1 FROM settings WHERE key = ?").get(handledKey(owner, repo, branch)) !== undefined;
+}
+
+/**
+ * True when this issue's roll-up is merged, in either grouping mode — the persisted marker a
+ * finished feature-node parent carries instead of a `reconciliation_queue` row, whether it is
+ * top of the tree or was merged into its own parent's branch. `repository` is `owner/name`. A
+ * malformed repository answers false rather than throwing.
+ *
+ * The report tools call this on a read path, so it reads the marker with `SELECT` only and
+ * never creates the `settings` table. When the table does not exist there is no marker and the
+ * answer is false; any other database error propagates.
+ */
+export function hasHandledRollUp(repository: string, identifier: string): boolean {
+  const [owner, repo, ...rest] = repository.split("/");
+  if (!owner || !repo || rest.length > 0) return false;
+  const db = getDb();
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get()) return false;
+  const stmt = db.prepare("SELECT 1 FROM settings WHERE key = ?");
+  return (["feature", "multi-issue"] as const).some((mode) =>
+    stmt.get(handledKey(owner, repo, buildGroupingBranchName(identifier, mode))) !== undefined);
 }
 
 export function markRollUpHandled(owner: string, repo: string, branch: string): void {
@@ -122,7 +147,13 @@ async function rollUpOne(rollUp: FeatureNodeRollUp, deps: MergeUpDeps): Promise<
     // Internal roll-up → direct merge, no PR (avoids Linear linking the roll-up to the
     // parent issue). Commit message is intentionally free of issue identifiers / magic words.
     const ahead = await compareBranches(ghToken, owner, repo, target, branch);
-    if (ahead === null || ahead === 0) return; // branch missing, or already fully merged
+    if (ahead === null) return; // branch missing — nothing to merge, nothing to mark
+    if (ahead === 0) {
+      // Already fully merged. Record it so the report counts this parent as merged, but do
+      // not short-circuit on the marker: late commits must still be merged on a later poll.
+      markRollUpHandled(owner, repo, branch);
+      return;
+    }
     const result = await mergeBranch(
       ghToken,
       owner,
@@ -135,8 +166,12 @@ async function rollUpOne(rollUp: FeatureNodeRollUp, deps: MergeUpDeps): Promise<
       console.warn(
         `[merge-up] Conflict rolling up ${branch} → ${target} (${rollUp.identifier}) — needs a manual merge`,
       );
-    } else if (result === "merged") {
-      console.log(`[merge-up] Rolled up ${branch} → ${target} (${rollUp.identifier})`);
+    } else {
+      if (result === "merged") {
+        console.log(`[merge-up] Rolled up ${branch} → ${target} (${rollUp.identifier})`);
+      }
+      // "merged" or "noop" (already up to date): the branch's work is in the parent.
+      markRollUpHandled(owner, repo, branch);
     }
     return;
   }

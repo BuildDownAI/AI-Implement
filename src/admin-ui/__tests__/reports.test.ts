@@ -185,6 +185,17 @@ const emptySizePart = {
 const emptyBySize = {
   small: emptySizePart, medium: emptySizePart, large: emptySizePart, unknown: emptySizePart,
 };
+type SelectionResults = FleetReport["abTest"][number]["first"]["selections"][number]["results"];
+
+// A selection's own figures, shown in its model row.
+function selectionResults(overrides: Partial<SelectionResults> = {}): SelectionResults {
+  return {
+    issues: 0, stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null,
+    approvedJobs: 0, approvedPct: null, avgPasses: null, avgDurationMs: null,
+    stoppedJobs: 0, costUsd: null, estimatedCostUsd: null, tokensIn: null, tokensOut: null,
+    ...overrides,
+  };
+}
 
 const baseReport: FleetReport = {
   byModel: [],
@@ -765,25 +776,25 @@ it("names the stage in planning values and shows absent ones as em dashes", asyn
 });
 
 it("names each model of a changed group with its job count and notices it once", async () => {
-  const empty = { provider: null, model: null, selections: [] as Array<{ provider: string; model: string; jobs: number }>,
+  const empty = { provider: null, model: null, selections: [] as FleetReport["abTest"][number]["first"]["selections"],
     issues: 0, movedIssues: 0, byKind: [], bySize: emptyBySize, cacheReadTokens: null, cacheCreationTokens: null,
     stageJobs: 0, stageAvgDurationMs: null, jobs: 0, oneShotPct: null, approvedJobs: 0, approvedPct: null,
     avgPasses: null, avgDurationMs: null, stoppedJobs: 0, costUsd: null, estimatedCostUsd: null,
     listPriceCostUsd: null, listPriceMissingCalls: 0, tierUnknownCalls: 0, tokensIn: null, tokensOut: null };
   const changed = { ...empty, selections: [
-    { provider: "openai", model: "<model-a>", jobs: 2 },
-    { provider: "anthropic", model: "model-b", jobs: 1 },
+    { provider: "openai", providers: ["openai"], model: "<model-a>", jobs: 2, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 1, results: selectionResults() },
   ], issues: 3, stageJobs: 3, jobs: 3 };
-  const single = { ...empty, selections: [{ provider: "openai", model: "only-model", jobs: 3 }],
+  const single = { ...empty, selections: [{ provider: "openai", providers: ["openai"], model: "only-model", jobs: 3, results: selectionResults() }],
     issues: 3, stageJobs: 3, jobs: 3 };
   const repeated = { ...empty, selections: [
-    { provider: "openai", model: "a", jobs: 2 },
-    { provider: "anthropic", model: "b", jobs: 1 },
-    { provider: "openai", model: "c", jobs: 1 },
+    { provider: "openai", providers: ["openai"], model: "a", jobs: 2, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: "b", jobs: 1, results: selectionResults() },
+    { provider: "openai", providers: ["openai"], model: "c", jobs: 1, results: selectionResults() },
   ], issues: 4, stageJobs: 4, jobs: 4 };
   const labelled = { ...empty, provider: "kept-provider", model: "kept-model", selections: [
-    { provider: "openai", model: "x", jobs: 1 },
-    { provider: "anthropic", model: "y", jobs: 1 },
+    { provider: "openai", providers: ["openai"], model: "x", jobs: 1, results: selectionResults() },
+    { provider: "anthropic", providers: ["anthropic"], model: "y", jobs: 1, results: selectionResults() },
   ], issues: 2, stageJobs: 2, jobs: 2 };
   const { selections: _omitted, ...legacy } = single;
   const legacyGroup = legacy as unknown as FleetReport["abTest"][number]["first"];
@@ -796,25 +807,25 @@ it("names each model of a changed group with its job count and notices it once",
   const { win, doc } = mountPage(report);
   await win.loadReports();
   const rows = doc.querySelectorAll('#reports-ab-test-body tr:has(td)');
-  expect(rows).toHaveLength(8);
+  expect(rows).toHaveLength(15);
   const cells = (row: Element) => Array.from(row.querySelectorAll("td"), cell => cell.textContent);
   // Planning rows put the stage columns first: provider and model are cells 4 and 5.
   expect(cells(rows[0]!).slice(4, 6)).toEqual(["openai, anthropic", "<model-a> (2 jobs), model-b (1 jobs)"]);
   expect(rows[0]!.querySelector("model-a")).toBeNull();
-  expect(cells(rows[1]!).slice(4, 6)).toEqual(["openai", "only-model (3 jobs)"]);
+  expect(cells(rows[3]!).slice(4, 6)).toEqual(["openai", "only-model (3 jobs)"]);
   // Implementation rows: provider and model are cells 2 and 3.
-  expect(cells(rows[2]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 jobs), c (1 jobs)"]);
+  expect(cells(rows[4]!).slice(2, 4)).toEqual(["openai, anthropic", "a (2 jobs), b (1 jobs), c (1 jobs)"]);
   // Non-null labels keep their cells even when selections differ.
-  expect(cells(rows[3]!).slice(2, 4)).toEqual(["kept-provider", "kept-model"]);
+  expect(cells(rows[8]!).slice(2, 4)).toEqual(["kept-provider", "kept-model"]);
   // An older report without selections renders as before.
-  expect(cells(rows[4]!).slice(2, 4)).toEqual(["—", "—"]);
-  expect(cells(rows[5]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[11]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[12]!).slice(2, 4)).toEqual(["—", "—"]);
   // One selection shows that entry; an empty group keeps its em dashes.
-  expect(cells(rows[6]!).slice(2, 4)).toEqual(["openai", "only-model (3 jobs)"]);
-  expect(cells(rows[7]!).slice(2, 4)).toEqual(["—", "—"]);
+  expect(cells(rows[13]!).slice(2, 4)).toEqual(["openai", "only-model (3 jobs)"]);
+  expect(cells(rows[14]!).slice(2, 4)).toEqual(["—", "—"]);
   const headingCells = doc.querySelectorAll('#reports-ab-test-body th[colspan]');
   expect(headingCells).toHaveLength(4);
-  const notice = "The model of a group changed in this period. The numbers of that group include all of its models.";
+  const notice = "The model of a group changed in this period. The group row is the total. Each model has its own row below; models of one group ran at different times, so compare them with care.";
   // One notice per project and stage, after the stage paragraph.
   expect(Array.from(headingCells[0]!.querySelectorAll("p"), p => p.textContent)).toEqual([
     "Result columns are the implementation results of the issues of each group.", notice,
@@ -844,14 +855,13 @@ function abCells(doc: Document, index: number): string[] {
   return Array.from(row.querySelectorAll("td"), cell => cell.textContent).slice(2, 4);
 }
 
-it("keeps a non-null model while naming the providers of a changed group", async () => {
-  // One model on two providers: the model label is known and stays as it is.
+it("names both providers once for one model that ran on two providers", async () => {
+  // The report serves one selection per model; its provider label names both providers.
   const group = abGroup({
     provider: null,
     model: "shared-model",
     selections: [
-      { provider: "openai", model: "shared-model", jobs: 2 },
-      { provider: "anthropic", model: "shared-model", jobs: 1 },
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "shared-model", jobs: 3, results: selectionResults() },
     ],
     issues: 3, stageJobs: 3, jobs: 3,
   });
@@ -860,7 +870,10 @@ it("keeps a non-null model while naming the providers of a changed group", async
   ] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
-  expect(abCells(doc, 0)).toEqual(["openai, anthropic", "shared-model"]);
+  expect(abCells(doc, 0)).toEqual(["anthropic, openai", "shared-model"]);
+  // One model adds no model row: only the first and second group rows render.
+  expect(abRows(doc).map(row => row[1])).toEqual(["first", "second"]);
+  expect(doc.querySelector("#reports-ab-test-body th[colspan] p")).toBeNull();
 });
 
 it("keeps a non-null provider while naming each model of a changed group", async () => {
@@ -869,8 +882,8 @@ it("keeps a non-null provider while naming each model of a changed group", async
     provider: "openai",
     model: null,
     selections: [
-      { provider: "openai", model: "model-a", jobs: 2 },
-      { provider: "openai", model: "model-b", jobs: 1 },
+      { provider: "openai", providers: ["openai"], model: "model-a", jobs: 2, results: selectionResults() },
+      { provider: "openai", providers: ["openai"], model: "model-b", jobs: 1, results: selectionResults() },
     ],
     issues: 3, stageJobs: 3, jobs: 3,
   });
@@ -883,13 +896,12 @@ it("keeps a non-null provider while naming each model of a changed group", async
 });
 
 it("names one model once with the sum of its jobs across providers", async () => {
-  // One row of the group had no stored selection, so the counts sum to fewer than stageJobs.
+  // One row of the group had no stored selection, so the count sums to fewer than stageJobs.
   const group = abGroup({
     provider: null,
     model: null,
     selections: [
-      { provider: "openai", model: "only-model", jobs: 2 },
-      { provider: "anthropic", model: "only-model", jobs: 1 },
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "only-model", jobs: 3, results: selectionResults() },
     ],
     issues: 4, stageJobs: 4, jobs: 4,
   });
@@ -898,5 +910,143 @@ it("names one model once with the sum of its jobs across providers", async () =>
   ] };
   const { win, doc } = mountPage(report);
   await win.loadReports();
-  expect(abCells(doc, 0)).toEqual(["openai, anthropic", "only-model (3 jobs)"]);
+  expect(abCells(doc, 0)).toEqual(["anthropic, openai", "only-model (3 jobs)"]);
+  // One model adds no model row: only the first and second group rows render.
+  expect(abRows(doc).map(row => row[1])).toEqual(["first", "second"]);
+});
+
+function abRows(doc: Document): (string | null)[][] {
+  return Array.from(doc.querySelectorAll('#reports-ab-test-body tr:has(td)'),
+    row => Array.from(row.querySelectorAll("td"), cell => cell.textContent));
+}
+
+it("adds one row for each model below its group row in an implementation entry", async () => {
+  const selections = (first: string, second: string) => [
+    { provider: "openai", providers: ["openai"], model: first, jobs: 2, results: selectionResults({
+      issues: 2, jobs: 2, oneShotPct: 0.5, approvedJobs: 1, approvedPct: 0.5, avgPasses: 1.5,
+      avgDurationMs: 750000, stoppedJobs: 1, costUsd: 3, estimatedCostUsd: 1, tokensIn: 668800000, tokensOut: 1500,
+    }) },
+    { provider: "anthropic", providers: ["anthropic"], model: second, jobs: 1, results: selectionResults() },
+  ];
+  const report: FleetReport = { ...baseReport, abTest: [{
+    projectKey: "p", stage: "implementation",
+    first: abGroup({ selections: selections("<model-a>", "model-b"), movedIssues: 1 }),
+    second: abGroup({ selections: selections("model-c", "model-d") }),
+  }] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows.map(row => row[1])).toEqual([
+    "first", "first \u00b7 <model-a>", "first \u00b7 model-b",
+    "second", "second \u00b7 model-c", "second \u00b7 model-d",
+  ]);
+  expect(rows[4]).toEqual([
+    "p", "second \u00b7 model-c", "openai", "model-c", "2", "\u2014", "2", "50.0%", "1", "50.0%", "1.5",
+    "12m 30s", "1", "$4.00 ($1.00 estimate)", "668.8M", "1.5K",
+  ]);
+  // Zero stays zero; only absent figures and Moved issues show the em dash.
+  expect(rows[5]).toEqual([
+    "p", "second \u00b7 model-d", "anthropic", "model-d", "0", "\u2014", "0", "\u2014", "0", "\u2014", "\u2014",
+    "\u2014", "0", "\u2014", "\u2014", "\u2014",
+  ]);
+  expect(rows[1]![3]).toBe("<model-a>");
+  expect(doc.querySelector("#reports-ab-test-body model-a")).toBeNull();
+});
+
+it("names each provider once and adds one row for each model of a mixed group", async () => {
+  // One model ran on two providers; another ran on one. The group row is the total.
+  const shared = selectionResults({
+    issues: 2, stageJobs: 3, stageAvgDurationMs: 200, jobs: 3, oneShotPct: 2 / 3,
+    approvedJobs: 2, approvedPct: 2 / 3, avgPasses: 5 / 3, avgDurationMs: 200, stoppedJobs: 0,
+    costUsd: 14, tokensIn: 60, tokensOut: 12,
+  });
+  const other = selectionResults({
+    issues: 1, stageJobs: 1, stageAvgDurationMs: 400, jobs: 1, oneShotPct: 1,
+    approvedJobs: 1, approvedPct: 1, avgPasses: 1, avgDurationMs: 400, stoppedJobs: 0,
+    costUsd: 11, tokensIn: 40, tokensOut: 8,
+  });
+  const group = abGroup({
+    provider: null, model: null,
+    selections: [
+      { provider: "anthropic, openai", providers: ["anthropic", "openai"], model: "shared", jobs: 3, results: shared },
+      { provider: "openai", providers: ["openai"], model: "other", jobs: 1, results: other },
+    ],
+    issues: 4, stageJobs: 4, jobs: 4,
+  });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation", first: group, second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows.map(row => row[1])).toEqual(["first", "first · shared", "first · other", "second"]);
+  // The combined selection label must not repeat a provider in the group row.
+  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai", "shared (3 jobs), other (1 jobs)"]);
+  // Exactly one row per model, each with its own figures.
+  expect(rows[1]!.slice(2, 4)).toEqual(["anthropic, openai", "shared"]);
+  expect(rows[1]!.slice(4, 6)).toEqual(["2", "—"]);
+  expect(rows[2]!.slice(2, 4)).toEqual(["openai", "other"]);
+  expect(rows[2]!.slice(4, 6)).toEqual(["1", "—"]);
+});
+
+it("uses an older report's provider text as one name each, with no split", async () => {
+  // A report served before `providers` existed has only the joined display text. With no
+  // list to read, each entry's text is one name — the split is gone, so overlapping texts
+  // repeat. The old split would have produced "anthropic, openai" here.
+  type Selection = FleetReport["abTest"][number]["first"]["selections"][number];
+  const older = (provider: string, model: string) =>
+    ({ provider, model, jobs: 1, results: selectionResults() }) as unknown as Selection;
+  const group = abGroup({
+    provider: null,
+    model: null,
+    selections: [older("anthropic, openai", "shared"), older("openai", "other")],
+    issues: 2, stageJobs: 2, jobs: 2,
+  });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation", first: group, second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows[0]!.slice(2, 4)).toEqual(["anthropic, openai, openai", "shared (1 jobs), other (1 jobs)"]);
+});
+
+it("starts each model row of a planning entry with its own stage figures", async () => {
+  // selection.jobs counts planning runs; the Jobs column shows results.jobs.
+  const group = abGroup({ selections: [
+    { provider: "openai", providers: ["openai"], model: "model-a", jobs: 7, results: selectionResults({ stageJobs: 7, stageAvgDurationMs: 90000, jobs: 4, issues: 3 }) },
+    { provider: "anthropic", providers: ["anthropic"], model: "model-b", jobs: 5, results: selectionResults({ stageJobs: 5, stageAvgDurationMs: 0, jobs: 2, issues: 1 }) },
+  ] });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "planning", first: abGroup(), second: group },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  const rows = abRows(doc);
+  expect(rows).toHaveLength(4);
+  expect(rows[2]).toEqual([
+    "7", "1m 30s", "p", "second \u00b7 model-a", "openai", "model-a", "3", "\u2014", "4", "\u2014", "0", "\u2014", "\u2014",
+    "\u2014", "0", "\u2014", "\u2014", "\u2014",
+  ]);
+  expect(rows[3]).toEqual([
+    "5", "0s", "p", "second \u00b7 model-b", "anthropic", "model-b", "1", "\u2014", "2", "\u2014", "0", "\u2014", "\u2014",
+    "\u2014", "0", "\u2014", "\u2014", "\u2014",
+  ]);
+});
+
+it("adds no model rows for one selection or for selections without results", async () => {
+  // An older report has selections with no results field.
+  const bare = (model: string) => ({ provider: "openai", model, jobs: 1 }) as FleetReport["abTest"][number]["first"]["selections"][number];
+  const withResults = (model: string) => ({ ...bare(model), results: selectionResults() });
+  const report: FleetReport = { ...baseReport, abTest: [
+    { projectKey: "p", stage: "implementation",
+      first: abGroup({ selections: [withResults("only")] }),
+      second: abGroup({ selections: [bare("a"), bare("b")] }) },
+    { projectKey: "q", stage: "implementation",
+      first: abGroup({ selections: [withResults("c"), bare("d")] }),
+      second: abGroup() },
+  ] };
+  const { win, doc } = mountPage(report);
+  await win.loadReports();
+  expect(abRows(doc).map(row => row[1])).toEqual(["first", "second", "first", "second"]);
 });

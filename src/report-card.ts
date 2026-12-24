@@ -4,6 +4,7 @@ import type { ProviderUseRow } from "./pipeline/types.js";
 import { cut, toInvocation, toInvocationWithUsage, type ParsedInvocationUsage } from "./job-accounting.js";
 import { getDb } from "./dedup.js";
 import { read as readAdmission } from "./dispatch-admission.js";
+import { hasHandledRollUp } from "./merge-up.js";
 import { findLinkByPr } from "./pr-links.js";
 import type { AbTestStageName } from "./agent-config.js";
 
@@ -146,10 +147,19 @@ export interface AbTestSize {
   tierUnknownCalls: number;
 }
 
+/** The figures of one stored model of an A/B group, over that model's own rows. */
+export type AbTestSelectionResults = Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "tokensIn" | "tokensOut"> & {
+  issues: number;
+  stageJobs: number;
+  stageAvgDurationMs: number | null;
+};
+
 export interface AbTestGroup extends Pick<ModelAggregate, "jobs" | "oneShotPct" | "approvedJobs" | "approvedPct" | "avgPasses" | "avgDurationMs" | "stoppedJobs" | "costUsd" | "estimatedCostUsd" | "listPriceCostUsd" | "listPriceMissingCalls" | "tierUnknownCalls" | "tokensIn" | "tokensOut"> {
   provider: string | null;
   model: string | null;
-  selections: Array<{ provider: string; model: string; jobs: number }>;
+  /** One entry per stored model; `providers` lists each provider that model ran on, once,
+   *  in text order, and `provider` is those names joined with ", " for display. */
+  selections: Array<{ provider: string; providers: string[]; model: string; jobs: number; results: AbTestSelectionResults }>;
   issues: number;
   movedIssues: number;
   cacheReadTokens: number | null;
@@ -540,7 +550,8 @@ export function getIssueReportCard(identifier: string, prices: readonly ModelPri
   const mergedRow = db
     .prepare(`SELECT 1 FROM reconciliation_queue WHERE issue_identifier = ? AND status = 'dispatched' LIMIT 1`)
     .get(identifier);
-  const merged = mergedRow !== undefined;
+  // A finished feature-node parent carries a roll-up marker instead of a queue row.
+  const merged = mergedRow !== undefined || (repo !== null && hasHandledRollUp(repo, identifier));
 
   // Merge metadata includes unmeasured captures, independently of escape eligibility.
   let merge: IssueReportCard["merge"] = null;
@@ -1141,20 +1152,95 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         const values = new Set(eligibleRows.map(row => row.selection?.[field] ?? null));
         return values.size === 1 ? cut([...values][0] ?? "") || null : null;
       };
-      // Every stored selection among the eligible rows, distinct after the same
-      // normalization the labels use, with the number of rows that used it.
-      const selectionCounts = new Map<string, { provider: string; model: string; jobs: number }>();
+      // Every stored selection among the eligible rows, distinct by the normalized model
+      // alone, with the providers it ran on, the rows, stage jobs and result jobs that
+      // belong to it. Keying by model gives one part per model even when that model ran on
+      // two providers; a row with no stored selection belongs to no part.
+      const selectionBuckets = new Map<string, {
+        model: string; providers: Set<string>; jobs: number;
+        issueIds: Set<string>; stageJobs: FleetDispatchRow[]; resultJobs: FleetDispatchRow[];
+      }>();
       for (const row of eligibleRows) {
         if (!row.selection) continue;
         const provider = cut(row.selection.provider);
         const model = cut(row.selection.model);
-        const key = JSON.stringify([provider, model]);
-        const entry = selectionCounts.get(key);
-        if (entry) entry.jobs++;
-        else selectionCounts.set(key, { provider, model, jobs: 1 });
+        const key = model;
+        let entry = selectionBuckets.get(key);
+        if (!entry) {
+          entry = { model, providers: new Set(), jobs: 0, issueIds: new Set(), stageJobs: [], resultJobs: [] };
+          selectionBuckets.set(key, entry);
+        }
+        entry.providers.add(provider);
+        entry.jobs++;
+        entry.issueIds.add(row.issueId);
+        entry.stageJobs.push(row.job);
       }
-      const selections = [...selectionCounts.values()].sort((a, b) =>
-        b.jobs - a.jobs || compareText(a.provider, b.provider) || compareText(a.model, b.model));
+      // Split the group's own result jobs into the same buckets. Implementation and
+      // review result jobs are their row's job; a planning result job belongs to the
+      // plan row that governed it: the newest plan for its issue and repository at or
+      // before it, or the earliest such plan when none precedes it. A governing row
+      // with no stored selection leaves the job in the group total only.
+      if (stage === "planning") {
+        const planRows = new Map<string, typeof eligibleRows>();
+        for (const row of eligibleRows) {
+          if (row.job.phase !== "planning") continue;
+          const key = JSON.stringify([row.issueId, row.job.repo]);
+          const list = planRows.get(key) ?? [];
+          list.push(row);
+          planRows.set(key, list);
+        }
+        for (const job of jobs) {
+          const candidates = planRows.get(JSON.stringify([issueIdForJob(job), job.repo]));
+          if (!candidates || candidates.length === 0) continue;
+          let governing: (typeof eligibleRows)[number] | undefined;
+          for (const candidate of candidates) {
+            if (candidate.job.dispatched_at <= job.dispatched_at
+              && (!governing || candidate.job.dispatched_at > governing.job.dispatched_at)) governing = candidate;
+          }
+          if (!governing) governing = candidates.reduce((a, b) => (b.job.dispatched_at < a.job.dispatched_at ? b : a));
+          if (!governing.selection) continue;
+          selectionBuckets.get(cut(governing.selection.model))?.resultJobs.push(job);
+        }
+      } else {
+        for (const row of eligibleRows) {
+          if (!row.selection) continue;
+          selectionBuckets.get(cut(row.selection.model))?.resultJobs.push(row.job);
+        }
+      }
+      const providerLabel = (providers: Set<string>) => [...providers].sort(compareText).join(", ");
+      const selections = [...selectionBuckets.values()].sort((a, b) =>
+        b.jobs - a.jobs || compareText(providerLabel(a.providers), providerLabel(b.providers)) || compareText(a.model, b.model)).map(bucket => {
+        const metrics = implementationMetrics(db, bucket.resultJobs);
+        const partTotals: CallTotals = {
+          costUsd: null, estimatedCostUsd: null, listPriceCostUsd: null, listPriceMissingCalls: 0,
+          tierUnknownCalls: 0, tokensIn: null, tokensOut: null,
+        };
+        const partIds = new Set(bucket.stageJobs.map(job => job.dispatch_id));
+        for (const id of partIds) for (const row of stageCalls(id!)) addCallTotals(partTotals, toInvocationWithUsage(row), prices);
+        const partCompleted = bucket.stageJobs.filter(job => job.completed_at !== null);
+        const providers = [...bucket.providers].sort(compareText);
+        return {
+          provider: providerLabel(bucket.providers), providers, model: bucket.model, jobs: bucket.jobs,
+          results: {
+            issues: bucket.issueIds.size,
+            stageJobs: bucket.stageJobs.length,
+            stageAvgDurationMs: partCompleted.length
+              ? partCompleted.reduce((sum, job) => sum + job.completed_at! - job.dispatched_at, 0) / partCompleted.length
+              : null,
+            jobs: metrics.jobs,
+            oneShotPct: metrics.oneShotPct,
+            approvedJobs: metrics.approvedJobs,
+            approvedPct: metrics.approvedPct,
+            avgPasses: metrics.avgPasses,
+            avgDurationMs: metrics.avgDurationMs,
+            stoppedJobs: metrics.stoppedJobs,
+            costUsd: partTotals.costUsd,
+            estimatedCostUsd: partTotals.estimatedCostUsd,
+            tokensIn: partTotals.tokensIn,
+            tokensOut: partTotals.tokensOut,
+          },
+        };
+      });
       return { provider: labels("provider"), model: labels("model"), selections,
         issues: new Set(rows.map(row => row.issueId)).size, movedIssues: moved.size,
         ...implementationMetrics(db, jobs), ...totals, ...caches, byKind, bySize, stageJobs: stageJobs.length,
@@ -1250,8 +1336,36 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
       .all(since, repoFilter, repoFilter) as typeof mergedByRepoRows;
   } catch { /* table absent */ }
 
+  // Finished feature-node parents have no queue row: they carry a roll-up marker. Take the
+  // distinct issues of the window with no `dispatched` row (so one that has one is not counted
+  // twice) and add each whose marker exists.
+  let unmergedPairs: Array<{ repo: string; issue_identifier: string }> = [];
+  try {
+    unmergedPairs = db
+      .prepare(
+        `SELECT DISTINCT dl.repo, dl.issue_identifier
+         FROM dispatch_log dl
+         WHERE dl.dispatched_at >= ?
+           AND dl.repo IS NOT NULL AND dl.repo NOT LIKE 'test-org/%'
+           AND (? IS NULL OR dl.repo = ?)
+           AND dl.issue_identifier IS NOT NULL
+           AND dl.phase != 'planning'
+           AND NOT EXISTS (
+             SELECT 1 FROM reconciliation_queue rq
+             WHERE rq.issue_identifier = dl.issue_identifier
+               AND rq.status = 'dispatched'
+           )`,
+      )
+      .all(since, repoFilter, repoFilter) as typeof unmergedPairs;
+  } catch { /* reconciliation_queue absent */ }
+
   const mergedByRepo = new Map<string, number>();
   for (const r of mergedByRepoRows) mergedByRepo.set(r.repo, r.cnt);
+  for (const p of unmergedPairs) {
+    if (hasHandledRollUp(p.repo, p.issue_identifier)) {
+      mergedByRepo.set(p.repo, (mergedByRepo.get(p.repo) ?? 0) + 1);
+    }
+  }
 
   const byRepo: RepoAggregate[] = [];
   for (const [repo, agg] of repoMap) {
@@ -1315,14 +1429,15 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     let oneShotC = 0;
     let totalPassesC = 0;
     let totalCostC: number | null = null;
-    const cohortIssues = new Set<string>();
+    // Issue key → the repo of its dispatch, so a roll-up marker can be looked up per issue.
+    const cohortIssues = new Map<string, string>();
 
     for (const d of implDispatches) {
       const key = d.issue_identifier ?? d.issue_id;
       const planAt = planningByIssue.get(key);
       if ((planAt !== undefined && planAt <= d.dispatched_at) !== planned) continue;
       jobs++;
-      cohortIssues.add(key);
+      cohortIssues.set(key, d.repo);
 
       const stats = jobPassStats(db, d.id);
       if (stats) {
@@ -1345,13 +1460,16 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     }
 
     let mergedC = 0;
-    for (const key of cohortIssues) {
+    for (const [key, issueRepo] of cohortIssues) {
+      let hasRow = false;
       try {
         const row = db
           .prepare(`SELECT 1 FROM reconciliation_queue WHERE issue_identifier = ? AND status = 'dispatched' LIMIT 1`)
           .get(key);
-        if (row !== undefined) mergedC++;
+        hasRow = row !== undefined;
       } catch { /* absent */ }
+      // Outside the catch, so a marker read error is not mistaken for an absent table.
+      if (hasRow || hasHandledRollUp(issueRepo, key)) mergedC++;
     }
 
     return {
@@ -1433,6 +1551,8 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
     }
 
     if (r.dispatches >= 3 || consecutive >= 3) {
+      // A finished feature-node parent's roll-up marker counts as merged, so it is not a runaway.
+      if (hasHandledRollUp(r.repo, r.issue_identifier)) continue;
       runaways.push({
         issueIdentifier: r.issue_identifier,
         repo: r.repo,
