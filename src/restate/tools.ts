@@ -1874,7 +1874,7 @@ export const setModelSettingsTool = tool(
 );
 
 export const GET_AB_TEST_SHARE_DESCRIPTION =
-  "Read a project's A/B test share: how often row 2 gets a new issue, and the number each stage uses. Returns { teamKey, every, stages: { planning, implementation, review } }; 2 is 50/50 and 10 is 90/10. Each `stages` entry is that stage's number; a save with `stage` changes one stage, and a save with no `stage` sets all three. An unknown project answers mapping-not-found.";
+  "Read a project's A/B test share: how often row 2 gets a new issue, and the number each stage uses. Returns { teamKey, every, stages: { planning, implementation, review } }; `every` is the project number, and each `stages` entry is that stage's number; 2 is 50/50 and 10 is 90/10. A save with `stage` changes one stage, and a save with no `stage` sets all three. An unknown project answers mapping-not-found.";
 
 export const GetAbTestShareArgsSchema = z.object({ teamKey: z.string() }).strict();
 
@@ -1905,7 +1905,7 @@ export const getAbTestShareTool = tool(
 );
 
 export const SET_AB_TEST_SHARE_DESCRIPTION =
-  "Set a project's A/B test share. `every` is the project number: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. With `stage`, sets the number of that stage only; without `stage`, sets the project number and all three stages. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
+  "Set a project's A/B test share. With `stage`, `every` is the number of that stage; without `stage`, `every` is the project number and the call sets all three stages. Row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. In the answer, `every` is always the project number, and `stages` has the number of each stage. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
 
 export const SetAbTestShareArgsSchema = z.object({
   teamKey: z.string(),

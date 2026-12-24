@@ -373,8 +373,10 @@ those rows use their base rates.
 A group is selected only by its own stage's row, so the row an issue holds in the other stage
 never decides which group it falls in. That other row can still affect the outcome figures: a
 planning entry, for example, counts the downstream implementation jobs. The stages can have
-different shares of row 2; at 2 and 10 the rule above puts both rows of the other stage in each
-group, so one stage's row 2 is not always tested with the other stage's row 2. When more than
+different shares of row 2. With both stages at 2, or with one at 2 and the other at 10, both
+rows of the other stage occur in each group, so one stage's row 2 is not always tested with the
+other stage's row 2. Two stages that are both at 10 never have row 2 on the same issue, so each
+row 2 is always compared with row 1 of the other stage. When more than
 one stage is under test, use 2 or 10 for each stage: at 3 or 4 row 1 in one stage often has
 row 2 in the other, and one stage at 2 with another at an odd number leaves row 2 on one row
 of the other stage for many issues.

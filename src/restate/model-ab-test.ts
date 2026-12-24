@@ -131,7 +131,7 @@ export function resolveAbTestShares(every: number | undefined, stageEvery: Stage
 export const modelAbTest = restate.object({
   name: "ModelAbTest",
   handlers: {
-    // No production caller: kept so a tool call that was open during the deploy can finish.
+    // No production caller: kept so a getEvery call that was open during the deploy can finish and does not block the object's deployment.
     getEvery: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<number> => {
       return (await ctx.get<number>("every")) ?? 2;
     }),
