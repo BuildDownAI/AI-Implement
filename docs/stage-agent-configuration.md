@@ -86,18 +86,26 @@ outcome measure counts it, and it has no review usage.
 Issue admission scopes supply the tracker issue id directly. PR scopes use the stored
 pull request link’s tracker issue id; a pull request with no stored link is not in the test.
 ModelAbTest alone assigns the row for the project and issue. A new issue gets a row for
-every stage currently under test. With the default share `every` 2, each row is one bit of
+every stage currently under test. Each stage has a number: its own `stageEvery` entry, then
+the project number `every`, then 2, so a stage keeps the same share until somebody saves
+one. With a stage's number 2, its row is one bit of
 the issue's mix, taken at the stage's position among the stages under test in
 `AB_TEST_STAGE_NAMES` order: a single stage under test reads the lowest bit and alternates
 every issue, and two stages under test use two bits and the counter cycles all four mixes.
-With `every` 3 to 10, a stage's row is `second` when
-`(mix + position) % every === every - 1`, where `position` is the stage's place among the
-stages under test: row 2 gets one new issue in every `every`, so 2 is 50/50 and 10 is
-90/10. The share is stored on the project's `ModelAbTest` object (absent means 2) and is
-saved with the admin-only `set_ab_test_share` tool (also reachable with the control plane's `projects` grant), or `ModelAbTest.setEvery`; a saved
-number takes effect at the next new issue, with no deploy. With more than one stage under
-test, use 2 or 10: at 3 or 4 an issue with row 1 in one stage often has row 2 in another
-stage, so the comparison is less clean, while at 10 that is at most 2 issues in 9.
+With a stage's number 3 to 10, its row is `second` when
+`(mix + position - Math.floor(mix / every)) % every === every - 1`, where `position` is the
+stage's place among the stages under test and `every` is that stage's number: row 2 gets one
+new issue in every block of `every` turns that starts at a multiple of `every`, so 2 is
+50/50 and 10 is 90/10, and a stage's row never depends on another stage's number.
+The share is stored on the project's `ModelAbTest` object (absent means 2): the project
+number `every` and a per-stage `stageEvery` map, saved with the admin-only
+`set_ab_test_share` tool (also reachable with the control plane's `projects` grant), or
+`ModelAbTest.setEvery`. A save with a `stage` changes only that stage; a save with no
+`stage` sets the project number and all three stages. A saved number takes effect at the
+next new issue, with no deploy. The advice to use 2 or 10 is for stages that have the same
+number: at 3 or 4 an issue with row 1 in one stage often has row 2 in another stage, so the
+comparison is less clean, while at 10 that is at most 2 issues in 9. Two stages with
+different numbers can use any number from 2 to 10.
 The counter never resets,
 so which row comes first depends on where it stands.
 The assigned rows are stored per issue and stage and reused on every later call, so
