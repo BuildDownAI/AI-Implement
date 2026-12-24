@@ -20,9 +20,11 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
   `set_project_execution_mode`, `set_project_stage`, `get_issue_report_card`,
   `get_fleet_report`, `get_ab_test_share`, `set_ab_test_share`.
 - Share: the steps and asserts below need the share 2 (50/50, its default). Read it
-  with `get_ab_test_share` as part of step 1 and, if it is not 2, save 2 with
-  `set_ab_test_share` before step 5. The stored number is restored at the end of the
-  test; the "Share of row 2" section below proves the share itself.
+  with `get_ab_test_share` as part of step 1, recording both `every` and the number of
+  each stage in `stages`; if `every` or the number of any stage is not 2, save 2 with
+  `set_ab_test_share` and no `stage` (which sets the project number and all three
+  stages) before step 5. The recorded numbers are restored at the end of the test; the
+  "Share of row 2" section below proves the share itself.
 - Tracker connector to file, label and cancel issues; `gh` for the pull request
   request comment and closing test pull requests.
 
@@ -30,7 +32,9 @@ Source: AII-2175's **Proved procedure**, copied from the results of AII-2171.
 
 1. Record the TEST project settings: `get_project_stage_settings` for stages,
    agent mode and revision; `list_projects` for execution mode; `get_ab_test_share`
-   for the stored share, which the "Share of row 2" section restores.
+   for the stored share — both `every` and the number of each stage in `stages` — which
+   the "Share of row 2" section restores. If `every` or the number of any stage is not
+   2, save 2 with `set_ab_test_share` and no `stage`.
 2. If the backend changes for the test, call `set_project_execution_mode`.
 3. Set the test in one `set_project_stage` call with the stage under test, the
    four row 1 values and `abTest: true`.
@@ -112,21 +116,45 @@ It needs implementation under test (`abTest: true`) and the share recorded in st
    `every: 2`). File and label two new issues as in steps 5–6. Each issue gets one
    row, first and second, in label order (or second and first when the counter
    starts odd); assert the two differ with `get_issue_report_card`.
-2. Save the share 3 with `set_ab_test_share`. File and label three new issues. With
-   three issues in a row and `every: 3`, exactly one of them has the row `second`;
-   assert the three rows with `get_issue_report_card`. No deploy is necessary: the
-   saved share takes effect at the next new issue.
+2. Save the share 3 with `set_ab_test_share` and no `stage`. File and label four new
+   issues. With `every: 3`, row `second` falls on turns 2, 3 and 7 of each block of 9,
+   so any four turns in a row hold at least one and at most two `second`; assert at
+   least one row is `second` and at least two are `first` with `get_issue_report_card`.
+   No deploy is necessary: the saved share takes effect at the next new issue.
 3. Start one more run of one issue from step 1 with a request comment on its pull
    request using `gh`. Assert with `get_issue_report_card` that the new run has the
    same row as the issue's first run, although the share changed since.
-4. Save the share that was stored before the test, the number recorded in step 1, with
-   `set_ab_test_share`. Read it back with `get_ab_test_share` and assert it is that
-   number. Cancel the issues and close their pull requests as in step 11.
+4. Restore the share recorded in step 1 in this order: save the project number `every`
+   first with `set_ab_test_share` and no `stage` (which sets all three stages), then save
+   each stage whose recorded number differs from it with `stage`. Read back with
+   `get_ab_test_share` and assert `every` and each number in `stages` match what was
+   recorded. Cancel the issues and close their pull requests as in step 11.
 
 The orchestrator's MCP connector can show the tool list from before a deploy: after a
 deploy, `get_ab_test_share` and `set_ab_test_share` may be missing from the connector
-until it refreshes. In that case the operator saves the share on the project's Agents
-tab, whose **Save share** button calls the same tools, and restores it the same way.
+until it refreshes. In that case the operator saves each stage on the project's Agents
+tab, where the **Save share** button of each stage calls the same tools, and restores
+them the same way.
+
+## A share for each stage
+
+This section proves that a stage's own number is used, independently of the project
+number.
+
+1. Save implementation 2 and planning 10, each with `set_ab_test_share` and its `stage`.
+   Read them back with `get_ab_test_share` and assert `stages.implementation` is 2 and
+   `stages.planning` is 10.
+2. Put both stages under test with `set_project_stage` and `abTest: true`. File and label
+   two new issues as in steps 5–6, one after the other, with no other new TEST issue
+   started between them: the project's one turn counter gives each new issue the next
+   turn, so the two issues must be consecutive.
+3. Read `get_issue_report_card` for each issue. With implementation at 2 its row
+   alternates, so the two issues have different implementation rows; assert they differ.
+   Assert nothing about the planning rows: at 10 both issues are usually `first`.
+4. Restore the numbers recorded in step 1 in the order above: save the project number
+   `every` first with no `stage`, then each stage whose recorded number differs from it.
+   Read back `every` and `stages`. Set `abTest: false` on both stages, cancel the issues
+   and close their pull requests.
 
 ## Restore and cleanup
 
@@ -135,9 +163,11 @@ tab, whose **Save share** button calls the same tools, and restores it the same 
     `set_project_execution_mode` to restore the recorded mode. Check with
     `get_project_stage_settings`. The expected end state is the values recorded
     in step 1, except that `abTest: false` stays in the stored stage: no tool
-    removes the key, and the behavior is the same. Also call `set_ab_test_share`
-    with the share recorded in step 1, and check it with `get_ab_test_share`, so
-    it is restored even when the section "Share of row 2" did not run. This restore matches the
-    proved TEST baseline; nulling overrides does not restore arbitrary overrides.
+    removes the key, and the behavior is the same. Also restore the share recorded in
+    step 1, so it is restored even when the section "Share of row 2" did not run: save
+    the project number `every` first with `set_ab_test_share` and no `stage`, then save
+    each stage whose recorded number differs from it with `stage`, and check `every` and
+    `stages` with `get_ab_test_share`. This restore matches the proved TEST baseline;
+    nulling overrides does not restore arbitrary overrides.
 11. Close the test pull requests with `gh pr close`, and cancel the test issues
     with the pickup label removed.
