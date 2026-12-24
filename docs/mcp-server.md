@@ -16,11 +16,11 @@ Every caller `/mcp` sees is resolved to one `Caller` (`src/mcp-identity.ts`): `{
 
 A handler declares its required role separately from its mutability. Most reads are `role: "user"` and every allowlisted identity can see and call them. Every handler states its own operation — there is no role-derived default; privileged reads are `role: "admin"` with `operation: "read"`, so they are admin-only reads and opt out of write audit and idempotency behavior. The wrapper publishes that choice as `mcp.operation` next to `mcp.role`. `list_projects` and `get_project_binding` both select their fields explicitly and omit `extraEnv`, so runner environment values never leave through a read.
 
-A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` Restate service that publishes `operation: "write"` in its `mcp.operation` metadata — the door keeps no tool list, it reads each handler's published operation. Both doors ask `toolOperation()` (`src/restate/tools-client.ts`) for that operation only when the caller supplies an idempotency key, and attach the key only for a write. Write handlers declare their role in their `mcp.role` metadata (`tool()`, `src/restate/tools.ts`): every write declares `role: "admin"` except `unpark_issue`, which declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). The role is asserted inside that wrapper, not by the adapter, so the check holds regardless of which entry point reaches the handler. The twenty-nine write handlers are the whole write surface: there is no tool that calls an arbitrary admin route, and every mutation not among them — allowlist edits, secret writes, deploys, page grants — stays on the admin API and its UI.
+A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` Restate service that publishes `operation: "write"` in its `mcp.operation` metadata — the door keeps no tool list, it reads each handler's published operation. Both doors ask `toolOperation()` (`src/restate/tools-client.ts`) for that operation only when the caller supplies an idempotency key, and attach the key only for a write. Write handlers declare their role in their `mcp.role` metadata (`tool()`, `src/restate/tools.ts`): every write declares `role: "admin"` except `unpark_issue`, which declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). The role is asserted inside that wrapper, not by the adapter, so the check holds regardless of which entry point reaches the handler. The thirty write handlers are the whole write surface: there is no tool that calls an arbitrary admin route, and every mutation not among them — allowlist edits, secret writes, deploys, page grants — stays on the admin API and its UI.
 
 A caller's role satisfies a handler's declared role when it equals that role or is `admin` (the same superset rule `docs/access-model.md` § Roles uses). A caller whose role does not satisfy it gets a tool result with `isError: true` and the text `forbidden: <tool> requires the <role> role`; a grant-only tool instead requires `forbidden: <tool> requires the <grant> grant`, so even an admin is refused when `grantOnly` is declared and the grant is absent. A `service` caller is refused on every write when the role alone would have admitted it but it holds no matching declared grant — its `user` role is never enough — with the text `forbidden: <tool> is not available to a machine caller`; a write that declares a grant is open to a service caller that holds it. `tools/list` also omits the tools the caller's role and grants cannot use, but the check inside `tool()` is the boundary. Each write call, allowed or refused, is logged as one line with the actor's email, the tool, the role, and the result — written by the wrapper itself, so a call that reaches a handler through `POST /api/tools/<name>` or `callToolAsSystem` (see "Entry points" below) is audited too, not just a call through `/mcp`. (Mechanism: [AII-381](https://linear.app/eudoxus/issue/AII-381/mcp-write-tier-admin-role-tools-add-project-set-runner-mode-pause), moved onto the tools service by [AII-713](https://linear.app/eudoxus/issue/AII-713/migrate-the-declared-mcp-writes-into-the-tools-service-as-durable); the machine rule is [AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out); decision record: ADR 015.)
 
-`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant; for a `service` caller on a write, only the grant admits it, because the role alone (always `user`) is not enough. Eleven production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings` and `set_ab_test_share` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other nine grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings` and `set_ab_test_share` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
+`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant; for a `service` caller on a write, only the grant admits it, because the role alone (always `user`) is not enough. Thirteen production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project` and `create_issue` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other eleven grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project` and `create_issue` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
 
 ## Which client holds which token
 
@@ -54,7 +54,7 @@ An identity's ability to keep using its current or next token:
 Tools come from two places and are merged into one list:
 
 * **`get_session_identity`**, the one tool the door itself serves, because it reports the door's own state for this request.
-* **Every other tool** is a handler on the `orchestratorTools` Restate service (`src/restate/tools.ts`, `docs/restate.md` § "The tools service"), discovered from Restate's admin API on each `tools/list` and called through the ingress on `tools/call`. Ordinary reads (`get_*`, `list_*`, and the seven `kg_*` tools) are `role: "user"`; privileged reads are `role: "admin"` with explicit read operation semantics; all twenty-nine declared write handlers publish `operation: "write"`, `import_environment_credential` included, and twenty-eight of them declare `role: "admin"` — `unpark_issue` declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). Every tool's role and operation live on the handler's own `mcp.role`/`mcp.operation` metadata; alternate grants and grant-only admission are published as `mcp.grant`/`mcp.grantOnly` and discovery applies the same admission rule as the handler, asserted inside the shared `tool()` wrapper; neither door keeps a tool list. A `service` caller is hidden from every write it does not hold a declared grant for, even when its `user` role matches.
+* **Every other tool** is a handler on the `orchestratorTools` Restate service (`src/restate/tools.ts`, `docs/restate.md` § "The tools service"), discovered from Restate's admin API on each `tools/list` and called through the ingress on `tools/call`. Ordinary reads (`get_*`, `list_*`, and the seven `kg_*` tools) are `role: "user"`; privileged reads are `role: "admin"` with explicit read operation semantics; all thirty declared write handlers publish `operation: "write"`, `import_environment_credential` included, and twenty-nine of them declare `role: "admin"` — `unpark_issue` declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). Every tool's role and operation live on the handler's own `mcp.role`/`mcp.operation` metadata; alternate grants and grant-only admission are published as `mcp.grant`/`mcp.grantOnly` and discovery applies the same admission rule as the handler, asserted inside the shared `tool()` wrapper; neither door keeps a tool list. A `service` caller is hidden from every write it does not hold a declared grant for, even when its `user` role matches.
 
 The `kg_*` handlers call the KG sidecar through `MemoryProvider.callKgTool` (`src/kg-provider.ts`) rather than proxying the HTTP request; absent a provider, or when the provider lacks the tool's capability, the handler answers a tool result with `isError: true` and the same text `/mcp` always used, and `tools/list` omits those tools. When Restate itself is unreachable, a handler call — read or write — answers `503 restate-unavailable` and the discovered tools drop out of `tools/list` until it recovers. A write carries a Restate idempotency key only when the caller supplies one explicitly via the MCP `_meta` extension point — `params._meta.idempotencyKey` on `tools/call`, validated against `^[A-Za-z0-9._:-]{1,128}$` (a key outside that shape answers `-32602` and the tool never runs; the shape is shared with `src/admin.ts` via `IDEMPOTENCY_KEY_SHAPE`, `src/mcp.ts`) — prefixed with the caller's identity (`scopeIdempotencyKey`, `src/mcp.ts`, so two callers that reuse one literal key cannot collide; the caller's own key stays the suffix) and forwarded as `deps.idempotencyKey` to `callTool` (`src/mcp.ts`). Whether the call is a write comes from the handler's published `mcp.operation` through `toolOperation()`; a read, an unknown handler, or a failed discovery ignores the key and the call is still sent. `/mcp` never derives one: it is stateless (no session id, and an MCP client restarts its JSON-RPC ids on every connection), so nothing in the request names "one connection's attempt at this call" except what the caller states. Omitting `_meta.idempotencyKey` means no key at all — the write runs every time, which is correct for a stateless door where a repeat is ordinarily a new intent, not a lost-response retry. Reads ignore the field entirely, valid or not. `POST /api/tools/<name>` (`src/admin.ts`) honours the same contract via an `Idempotency-Key` request header, for a caller such as CI with no MCP client.
 
@@ -139,7 +139,8 @@ Writes, declared:
 | `set_project_agent_mode` | admin | Arguments: `{ teamKey: string, mode: "configured" \| "legacy" }` (strict). Changes the project mode without inspection. Success text: JSON `{ teamKey, agentMode }`. Refusals: `isError: true` with bare text `mapping-not-found` or `resolution-failed`. |
 | `set_project_execution_mode` | admin | Arguments: `{ teamKey: string, mode: "fly-machines" \| "github-actions" }` (strict). Changes only the project's `execution_mode`; every other mapping field, Extra Env included, is left as stored. Success text: JSON `{ teamKey, executionMode }`. Refusals: `isError: true` with bare text `mapping-not-found`, or `fly-not-eligible: <reason>` when Fly cannot run the project (no sessions app, a bedrock provider, or the GitHub-Actions-only full-access opt-in). Runs in flight keep their backend; the next dispatch uses the new mode. |
 | `apply_creation_settings` | admin | Arguments: `{ settings: { "<name>": "<value>" } }` (strict; 1 to 32 names, each matching `^[a-zA-Z][a-zA-Z0-9]{0,63}$`, each value 1 to 64 characters). Applies the creation settings the control plane sends when it creates an orchestrator, and again when an admin presses Apply. Success text: JSON `{ results: { "<name>": { status, reason? } } }`, one entry per sent name, `status` one of `applied`, `unchanged`, `skipped`, `unsupported`, and `reason` at most 64 characters. An unknown name or a bad value is `unsupported` for that name only; the call does not fail as a whole. Idempotent: a second call with the same settings reports `unchanged` where the first reported `applied`. |
-| `add_project` | admin | Same as `POST /api/mappings`, the upsert behind the admin UI's New project stepper, but creates only. An existing `teamKey` is refused with `isError: true` and the exact text `project-exists: <teamKey>. Use update_project_settings to change it.`; nothing is saved and no workflow sync starts. Use `update_project_settings` to change an existing project. |
+| `add_project` | admin | Same as `POST /api/mappings`, the upsert behind the admin UI's New project stepper, but creates only. An existing `teamKey` is refused with `isError: true` and the exact text `project-exists: <teamKey>. Use update_project_settings to change it.`; nothing is saved and no workflow sync starts. Use `update_project_settings` to change an existing project. Also reachable with the control plane's `projects` grant (`orchestrator:projects`); a `service` caller must not send `extraEnv`. Recorded exchanges and the argument schema are in [contracts/add_project/](contracts/add_project/), described under [Project tools](#project-tools). |
+| `create_issue` | admin | Creates one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it. Strict args: `{ teamKey: string, title: string, body: string }` (1–64, 1–200, 0–20000 characters). Also reachable with the control plane's `projects` grant (`orchestrator:projects`). Answers `structuredContent` `{ identifier, url }` and the same object as JSON text. Refusals: `isError: true` with `mapping-not-found` (unknown teamKey, 404) or `tracker-not-supported` (a Jira or filesystem project, 400), neither of which makes a Linear call, or `pickup-label-case-mismatch` (409: the only usable pickup label differs in case, so no issue is created). A failed create is **not confirmed** — Linear can create the issue and then fail to answer. The write runs in one journaled `create-issue` step under the one-attempt policy; repeating a call needs the same `Idempotency-Key` (and a new key once an `isError` answer is kept for the old one). Recorded exchanges and the argument schema are in [contracts/create_issue/](contracts/create_issue/), described under [Project tools](#project-tools). |
 | `update_project_settings` | admin | Arguments: `{ teamKey: string, settings: object, dryRun?: boolean }` (strict at both levels; `settings` takes every `add_project` setting except `teamKey`, `owner`, `repo`, `extraEnv`, `ticketingProvider` and `ticketingConfig`, derived from the same schema, with `awsRegion` and `referenceRepos` also accepting null to clear). Changes only the named settings and keeps every other stored value; null resets a nullable setting to its default. Runs the admin save's own `buildMappingFromBody` validation, so both doors refuse the same values. `dryRun: true` validates and reports the changes with no write and no sync. Success text: JSON `{ teamKey, dryRun, changed: { <field>: { from, to } } }`, plus `syncJobId` when `defaultBranch`, `workflowFile` or `planningWorkflowFile` changed and a workflow sync started. Refusals: `isError: true` with bare text `no-settings` or `mapping-not-found`, the save's message for a refused value, or `fly-not-eligible: <reason>` when the change would put a project that cannot use Fly on `fly-machines`. Extra Env never appears in the reply or the audit line. |
 | `trigger_workflow_sync` | admin | Same as `POST /api/mappings/<teamKey>/sync-workflows`: re-sync the workflow templates for one project. |
 | `clear_dispatch_dedup` | admin | Same as `DELETE /api/dedup/<issueId>`: clear a dedup entry so the issue can be re-dispatched. |
@@ -185,8 +186,8 @@ The control plane uses `set_project_agent_mode` for [CON-137](https://linear.app
 A token with `orchestrator:projects` receives the `projects` grant and keeps the
 `service` identity's `user` role. This grant authorizes the project tools —
 `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`,
-`get_project_stage_settings`, `set_project_stage`, `set_model_settings` and
-`set_ab_test_share` — and nothing else; it cannot start a deploy. A
+`get_project_stage_settings`, `set_project_stage`, `set_model_settings`,
+`set_ab_test_share`, `add_project` and `create_issue` — and nothing else; it cannot start a deploy. A
 deploy-only or read-only token cannot change project modes or model setup.
 
 A token with `orchestrator:secrets` receives the `secrets` grant and keeps the
@@ -305,6 +306,100 @@ Recorded argument schemas and exchanges live in
 `provider-merge-<backend>` recordings use literal maps, never the built-in defaults;
 the provider-merge scenarios replace `body.provider` of `test/merge-model` and keep
 `test/current-model`.
+
+### Project tools
+
+Four tools let the control plane add a project to an orchestrator, create an issue in one,
+read an issue's dispatch status, and list its projects. Their exchanges were recorded on
+2026-12-24. Each is `POST /api/tools/<name>` with its arguments inside `args`; nothing outside
+`args` is read. `add_project` and `create_issue` declare the `projects` grant, so a
+control-plane token with `orchestrator:projects` may call them; a token with only
+`orchestrator:read` is refused with `forbidden: add_project requires the admin role` (or
+`create_issue` in place of the name). `list_projects` and `get_issue_dispatch_status` are
+reads that any valid token may call. The existing text answers are unchanged; each answer also
+carries `structuredContent` for a code caller.
+
+```json
+{ "args": { "teamKey": "BDS", "owner": "BuildDownAI", "repo": "skills", "defaultBranch": "main" } }
+```
+
+- `add_project`: args are the upsert body's fields — `teamKey`, `owner`, `repo`,
+  `defaultBranch` and every optional project setting. On success `structuredContent` is
+  `{ teamKey, owner, repo, defaultBranch, syncJobId }`, plus `warnings` when the save
+  supplies them. Only these fields leave: the save body also holds `extraEnv`, and a
+  runner environment value must never leave through an answer. A save's own 400 gives
+  `structuredContent` `{ refused: { status, error?, code? } }` and stays a plain answer
+  with no `isError`. An existing project gives `isError: true`, the text
+  `project-exists: <teamKey>. Use update_project_settings to change it.`, and
+  `{ refused: { status: 409, error: "project-exists" } }`.
+- **`extraEnv` from a `service` caller is refused.** A `service` caller (the control
+  plane) that sends `extraEnv` — including `{}` — gets `isError: true`, the text
+  `extra-env-not-allowed`, and `{ refused: { status: 400, error: "extra-env-not-allowed" } }`.
+  The check runs first, before the save: nothing is stored and no workflow sync starts.
+  The value has already reached this orchestrator's journal, because the ingress journals
+  the request; the refusal prevents its use, not its recording, so the control plane must
+  never send it. A human or system caller keeps `extraEnv`, as before, and it is still
+  absent from the structured answer.
+- `create_issue`: strict args `{ teamKey, title, body }` — `teamKey` 1 to 64 characters,
+  `title` 1 to 200, `body` 0 to 20000. It creates one **top-level** issue in the Linear
+  project's team (the mapping key is the team key), carrying the pickup label, and adds no
+  parent, project, assignee, state or priority. Success `structuredContent` is
+  `{ identifier, url }`, and the text is the same object as compact JSON. Only Linear
+  projects are supported: a Jira or filesystem mapping gives `isError: true`, the text
+  `tracker-not-supported`, and `{ refused: { status: 400, error: "tracker-not-supported" } }`;
+  an unknown `teamKey` gives `isError: true`, the text `mapping-not-found`, and
+  `{ refused: { status: 404, error: "mapping-not-found" } }`. Neither of these two refusals
+  makes a Linear call. The create runs in one journaled `create-issue` step under the one-attempt policy, so
+  a replay of the invocation does not create a second issue.
+- **A failed `create_issue` is "not confirmed".** Linear can create the issue and then fail to
+  answer, so the caller cannot tell whether it exists. Repeat a 503 or a lost connection with
+  the **same** `Idempotency-Key`: the route gives a repeated key the first answer. An `isError`
+  answer from the create step is kept for its key, so repeating with that key cannot recover:
+  look in Linear for the issue first, then use a **new** key. There is no exactly-once promise
+  across a restart between Linear's write and the stored answer.
+- **Label case.** The poll compares the pickup label name exactly, so `create_issue` attaches
+  only a label with that exact name, the team's own before a workspace one. When the only
+  usable label (team or workspace) differs in case, it gives `isError: true`, a text that
+  starts `pickup-label-case-mismatch:` and names both labels and the remedy, and
+  `{ refused: { status: 409, error: "pickup-label-case-mismatch" } }`. This refusal is
+  certain: no label and no issue was created. Rename the label to the exact name, or change
+  the pickup label on `/admin#settings`, then retry with a **new** `Idempotency-Key`, because
+  the old key keeps the refusal. With no usable label in any case, the exact one is created.
+- `list_projects`: args `{}`. `structuredContent` is `{ projects }`, the same array the
+  text holds, with the same entries. It never carries `extraEnv`.
+- `get_issue_dispatch_status`: args `{ identifier }`. For a non-empty `identifier`,
+  `structuredContent` is `{ identifier, inFlight, recentDispatches }`, taken by name from the
+  same object the text holds. Each `recentDispatches` entry is
+  `{ dispatchedAt, phase, status, conclusion, prUrl, failureMessage }`, newest first, at most
+  five entries. `inDedupWindow`, `dedupEntry`, `mergeVerdict`, `breakers` and
+  `projectSetupChecks`, and each entry's `id` and `repo`, stay in the text only. `prUrl` is
+  the URL stored on that dispatch, or `null`; `null` does not prove that no pull request
+  exists, because the row can get its URL after the pull request opens, and a set `prUrl`
+  does not mean success, because a failed run can have a draft pull request.
+  `failureMessage` can be `null` on a failed dispatch; use `conclusion` then. `inFlight` is
+  true only when one of the newest five dispatches is `dispatched` or `running`; false does
+  not mean finished — it is also false before the first dispatch and between phases, so read
+  `recentDispatches` too. Every field can change until the job ends; after that, a late
+  review can still change `conclusion`, and a new dispatch adds an entry. An absent or empty
+  `identifier` gives the unchanged text `{ "error": "identifier is required and must be a
+  non-empty string" }` with no `isError`, and `structuredContent`
+  `{ refused: { status: 400, error } }`, where `error` is that same message. An unknown
+  identifier is not a refusal: it answers `inFlight: false` and an empty `recentDispatches`.
+
+A wrapper `forbidden` answer, an ingress 400 (an argument of the wrong type), and a
+thrown handler error carry text and `isError` only, with no `structuredContent`; the
+control plane must handle a missing `structuredContent`.
+
+Recorded argument schemas and exchanges live in [contracts/add_project/](contracts/add_project/)
+(`ok`, `refused`, `project-exists`, `invalid-args`, `read-scope-refused`,
+`extra-env-refused`), [contracts/create_issue/](contracts/create_issue/) (`ok`,
+`mapping-not-found`, `tracker-not-supported`, `pickup-label-case-mismatch`, `invalid-args`,
+`read-scope-refused`) and
+[contracts/list_projects/](contracts/list_projects/) (`ok`, `empty`) and
+[contracts/get_issue_dispatch_status/](contracts/get_issue_dispatch_status/) (`ok`,
+`in-flight`, `unknown`, `missing-identifier`).
+`src/__tests__/project-tools-contract.test.ts` fails when an answer differs, and
+`UPDATE_CONTRACT_FIXTURES=1` rewrites them.
 
 ### Monitor tools: health and fleet
 

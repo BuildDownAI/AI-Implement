@@ -1,0 +1,21 @@
+{
+  "request": {
+    "args": {
+      "identifier": "STATUS-NONE"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"identifier\": \"STATUS-NONE\",\n  \"inFlight\": false,\n  \"inDedupWindow\": false,\n  \"dedupEntry\": null,\n  \"mergeVerdict\": null,\n  \"recentDispatches\": [],\n  \"breakers\": [],\n  \"projectSetupChecks\": null\n}"
+      }
+    ],
+    "structuredContent": {
+      "identifier": "STATUS-NONE",
+      "inFlight": false,
+      "recentDispatches": []
+    }
+  }
+}

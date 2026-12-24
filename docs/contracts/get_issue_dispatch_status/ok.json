@@ -1,0 +1,30 @@
+{
+  "request": {
+    "args": {
+      "identifier": "STATUS-OK"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"identifier\": \"STATUS-OK\",\n  \"inFlight\": false,\n  \"inDedupWindow\": false,\n  \"dedupEntry\": null,\n  \"mergeVerdict\": {\n    \"verdict\": \"hold\",\n    \"prUrl\": \"https://github.com/BuildDownAI/AI-Implement/pull/42\"\n  },\n  \"recentDispatches\": [\n    {\n      \"id\": 1,\n      \"status\": \"completed\",\n      \"dispatchedAt\": 1700000000000,\n      \"repo\": \"test-org/test-repo\",\n      \"phase\": \"implementation\",\n      \"prUrl\": \"https://github.com/BuildDownAI/AI-Implement/pull/42\",\n      \"conclusion\": \"success\",\n      \"failureMessage\": null\n    }\n  ],\n  \"breakers\": [],\n  \"projectSetupChecks\": null\n}"
+      }
+    ],
+    "structuredContent": {
+      "identifier": "STATUS-OK",
+      "inFlight": false,
+      "recentDispatches": [
+        {
+          "dispatchedAt": 1700000000000,
+          "phase": "implementation",
+          "status": "completed",
+          "conclusion": "success",
+          "prUrl": "https://github.com/BuildDownAI/AI-Implement/pull/42",
+          "failureMessage": null
+        }
+      ]
+    }
+  }
+}

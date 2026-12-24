@@ -13,7 +13,7 @@ import type {
   TrackerIssuePage,
 } from "./types.js";
 import { getMappings, type RepoMapping } from "../config.js";
-import { ISSUE_STATUS_RECENT_MS, MissingProviderConfigError, TrackerUnavailableError } from "./types.js";
+import { ISSUE_STATUS_RECENT_MS, MissingProviderConfigError, PickupLabelCaseError, TrackerUnavailableError } from "./types.js";
 import { fetchPlanningContext as fetchLinearPlanningContext } from "../linear-planning-fetch.js";
 import { getLinearToken, isLinearAuthConfigured, LinearApiError, withLinearToken } from "../linear-app-auth.js";
 import { defaultFetchSignal } from "../github.js";
@@ -62,9 +62,7 @@ export const LINEAR_LABELS = {
   readyForReview: { name: "Ready for Review", color: "#4ecdc4" },
 } as const;
 
-type LinearLabel = (typeof LINEAR_LABELS)[keyof typeof LINEAR_LABELS];
-
-/** The label `ensureTeamLabel` reuses among case-insensitive matches: the team's own, else a workspace label. */
+/** The label to use among same-named matches: the team's own, else a workspace label. */
 export function reusableLabel<T>(matches: T[], teamOf: (label: T) => string | null, team: string): T | undefined {
   return matches.find((label) => teamOf(label) === team) ?? matches.find((label) => teamOf(label) === null);
 }
@@ -187,6 +185,23 @@ export class LinearProvider implements TicketingProvider {
     );
     if (!result.issueCreate.success || !result.issueCreate.issue) throw new Error("Linear child issue creation failed");
     return result.issueCreate.issue;
+  }
+
+  async createIssue(scopeKey: string, content: { title: string; body: string }): Promise<{ id: string; identifier: string; url: string }> {
+    const teamId = await this.getTeamIdByKey(scopeKey);
+    // A fresh cache on every call: the pickup label name is a setting that can change between calls.
+    const labelId = await this.ensureTeamLabel(scopeKey, { name: getLinearPickupLabel(), color: "#5E6AD2" }, new Map(), { exactName: true });
+    const result = await this.linearMutation<{ issueCreate: { success: boolean; issue: { id: string; identifier: string } | null } }>(
+      `mutation($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier } } }`,
+      { input: { teamId, title: content.title, description: content.body, labelIds: [labelId] } },
+    );
+    if (!result.issueCreate.success || !result.issueCreate.issue) throw new Error("Linear issue creation failed");
+    const issue = result.issueCreate.issue;
+    return {
+      id: issue.id,
+      identifier: issue.identifier,
+      url: this.issueUrl({ id: issue.id, identifier: issue.identifier, title: content.title, description: content.body, scopeKey, nativeStatus: "" }),
+    };
   }
 
   async findByKey(key: string): Promise<TicketIssue | null> {
@@ -800,7 +815,7 @@ export class LinearProvider implements TicketingProvider {
     return team.id;
   }
 
-  private async ensureTeamLabel(teamKey: string, label: LinearLabel, cache: Map<string, string>): Promise<string> {
+  private async ensureTeamLabel(teamKey: string, label: { name: string; color: string }, cache: Map<string, string>, options?: { exactName: boolean }): Promise<string> {
     const cached = cache.get(teamKey);
     if (cached) return cached;
     const teamId = await this.getTeamIdByKey(teamKey);
@@ -810,19 +825,26 @@ export class LinearProvider implements TicketingProvider {
     // as conflicting with a team-level label of the same name. Prefer the
     // requested team's label, otherwise reuse only a workspace-level label. A
     // label scoped to a different team cannot be applied to this issue.
+    // `exactName` refuses a wrong-case match instead of reusing it: the poll compares exactly.
     const searchData = await this.linearMutation<{
       issueLabels: {
-        nodes: Array<{ id: string; team: { id: string } | null }>;
+        nodes: Array<{ id: string; name: string; team: { id: string } | null }>;
       };
     }>(
       `query($name: String!) {
         issueLabels(filter: { name: { eqIgnoreCase: $name } }) {
-          nodes { id team { id } }
+          nodes { id name team { id } }
         }
       }`,
       { name: label.name },
     );
-    const reusableMatch = reusableLabel(searchData.issueLabels.nodes, (n) => n.team?.id ?? null, teamId);
+    const matches = searchData.issueLabels.nodes;
+    const candidates = options?.exactName ? matches.filter((n) => n.name === label.name) : matches;
+    const reusableMatch = reusableLabel(candidates, (n) => n.team?.id ?? null, teamId);
+    if (options?.exactName && !reusableMatch) {
+      const wrongCase = reusableLabel(matches, (n) => n.team?.id ?? null, teamId);
+      if (wrongCase) throw new PickupLabelCaseError(label.name, wrongCase.name);
+    }
     if (reusableMatch) {
       cache.set(teamKey, reusableMatch.id);
       return reusableMatch.id;

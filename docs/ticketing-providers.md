@@ -97,7 +97,7 @@ A Linear mapping's key is its team's key ("Mapping keys", above). The poll is on
 
 ### The pickup label
 
-The poll matches the pickup label by its exact name (`labels: { name: { eq } }`), as a workspace label or one of the team's own. The orchestrator never creates it, and reads its name from the `linear_pickup_label` setting at the start of each poll ([ADR 022](adr/022-pickup-label-is-a-settings-row-seeded-once-from-the-environment.md)). A label that differs only in case is never matched.
+The poll matches the pickup label by its exact name (`labels: { name: { eq } }`), as a workspace label or one of the team's own. The poll never creates it, and reads its name from the `linear_pickup_label` setting at the start of each poll ([ADR 022](adr/022-pickup-label-is-a-settings-row-seeded-once-from-the-environment.md)). A label that differs only in case is never matched. The `create_issue` tool (below) is the one path that creates the label: it attaches the team's own or a workspace label with the exact name, and otherwise creates one in the team, so a team with no pickup label can still take a new issue. When the only usable label differs in case, it refuses and creates nothing.
 
 ### Lifecycle labels
 
@@ -105,7 +105,7 @@ The optional `ensureLifecycleLabels(scopeKey)` provider verb prepares every life
 
 A transient refusal or thrown error skips dispatch, logs the failure, and retries on the next poll without parking. A permanent refusal skips dispatch and parks the issue for its dispatch phase with conclusion `tracker_setup_refused`. Only a new park posts an issue comment naming the refused label, team, error, and remedy; comment failures are logged without undoing the park. Create the label manually or allow the app to create labels, then Unpark the issue at `/admin#runners` so the next poll can dispatch. Providers omitting the verb dispatch without a preparation request. Setup checks remain read-only.
 
-The lifecycle verbs apply `AI-Planning`, `Plan-Complete`, `AI-Working`, once a PR opens `Ready for Review`, with parking held solely by the orchestrator park record. Every label write sends only the labels it adds or removes (`addedLabelIds` and `removedLabelIds` on `issueUpdate`), never the full label set, so a stale label read cannot restore a label another write removed. A swap, such as `AI-Planning` to `Plan-Complete`, is one write. `markMerged` removes `Ready for Review` and `Plan-Complete`, including from an issue already in a terminal (completed or canceled) state; terminal issues keep their state, and already-clean terminal issues need no update. The poll skips issues with a park record before counting capacity, even if active labels remain. Operators unpark at `/admin#runners`; legacy parking labels have no effect. Each label's name and color are defined once (`LINEAR_LABELS`, `src/providers/linear.ts`), and each label is created at first use. Before creating one, `ensureTeamLabel` searches the workspace for the name ignoring case and reuses the team's own match, else a workspace match (`reusableLabel`); another team's label is never reused, since this team's issues cannot carry it. With neither, it creates the label in the issue's team, which needs no workspace admin rights. The poll's label tests, `removeLabelsByName` and `markMerged` compare exact names, so a reused label in a different case, such as `ai-working`, is applied but never recognized by the poll, and never removed.
+The lifecycle verbs apply `AI-Planning`, `Plan-Complete`, `AI-Working`, once a PR opens `Ready for Review`, with parking held solely by the orchestrator park record. Every label write sends only the labels it adds or removes (`addedLabelIds` and `removedLabelIds` on `issueUpdate`), never the full label set, so a stale label read cannot restore a label another write removed. A swap, such as `AI-Planning` to `Plan-Complete`, is one write. `markMerged` removes `Ready for Review` and `Plan-Complete`, including from an issue already in a terminal (completed or canceled) state; terminal issues keep their state, and already-clean terminal issues need no update. The poll skips issues with a park record before counting capacity, even if active labels remain. Operators unpark at `/admin#runners`; legacy parking labels have no effect. Each label's name and color are defined once (`LINEAR_LABELS`, `src/providers/linear.ts`), and each label is created at first use. Before creating one, `ensureTeamLabel` searches the workspace for the name ignoring case and reuses the team's own match, else a workspace match (`reusableLabel`); another team's label is never reused, since this team's issues cannot carry it. With neither, it creates the label in the issue's team, which needs no workspace admin rights. This reuse ignoring case applies to lifecycle labels only; `createIssue` needs the pickup label's exact name. The poll's label tests, `removeLabelsByName` and `markMerged` compare exact names, so a reused label in a different case, such as `ai-working`, is applied but never recognized by the poll, and never removed.
 
 ### Workflow states
 
@@ -232,6 +232,19 @@ remain invisible to polling, and failed writes remove temporary files and state.
 Parent metadata is stored in provider-owned state
 and survives restart; pickup follows the mapping's planning setting. The fake
 provider records the parent association and puts children in planning pickup.
+
+### Creating a top-level pickup-ready issue
+
+`createIssue(scopeKey, { title, body })` returns
+`Promise<{ id: string; identifier: string; url: string }>` and creates one **top-level**
+issue in the team named by `scopeKey` (Linear only; Jira and filesystem providers omit the
+verb). It ensures the pickup label first — `ensureTeamLabel` reuses the team's own or a
+workspace label with the exact name and creates one in the team when neither exists in any
+case — then sends one `issueCreate` with `teamId`, `title`, `description` and the label id,
+and no parent. When the only usable label differs in case, it throws `PickupLabelCaseError`
+before any write. A refused or missing result throws, so the caller never reports an issue that was not
+confirmed. The `url` is the same form `issueUrl` gives. The `create_issue` tool calls it; the
+poll then picks the issue up under the usual dispatch checks.
 
 ## Aggregated issue statuses
 

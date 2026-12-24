@@ -1,0 +1,20 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"error\": \"identifier is required and must be a non-empty string\"\n}"
+      }
+    ],
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "identifier is required and must be a non-empty string"
+      }
+    }
+  }
+}
