@@ -52,7 +52,7 @@ An admin path is configured when any of these holds:
 
 The test reads configuration only. When the stored allowlist cannot be read, the path counts as configured, so the mode stays off.
 
-Project, tracker and repository checks are never named on `GET /`. Projects are created only by an admin (`POST /api/mappings`, the `add_project` tool), so a new orchestrator has none to name.
+Project, tracker and repository checks are never named on `GET /`. Projects are created only by an admin, or by the control plane through the `projects` grant (`POST /api/mappings`, the `add_project` tool), so a new orchestrator has none to name.
 
 **4. Existing health surfaces change only by addition.** Current fields keep their names and meanings, so existing consumers keep working.
 
@@ -109,3 +109,7 @@ Project, tracker and repository checks are never named on `GET /`. Projects are 
 ## Amendment (2026-12-15): the MCP tool `list_orchestrator_warnings`
 
 **`list_orchestrator_warnings` gives every allowlisted identity the stored rows in state `warn` or `fail`, with `id`, `title`, `state`, `project` and `checkedAt` only, after the live disk and knowledge graph warnings.** It picks fields by name, so `detail`, `fix`, `fixUrl` and `cause` stay with admins under decision 2, as in the summary of 2026-11-13.
+
+## Amendment (2026-12-24): the control plane can add a project
+
+**Decision 3's "projects are created only by an admin" no longer holds.** `add_project` now declares the `projects` grant ([AII-2576](https://linear.app/eudoxus/issue/AII-2576)), so a control-plane token with `orchestrator:projects` creates a project, as the admin UI and `POST /api/mappings` do. The decision does not change: the checks still only read, and a project a machine creates is checked the same way.

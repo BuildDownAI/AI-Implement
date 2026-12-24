@@ -1,0 +1,174 @@
+// The recorded exchanges of the project tools the control plane calls (AII-2576): each
+// docs/contracts/<tool>/<scenario>.json holds one `{ request, status, response }` made through
+// the real route as the control-plane `service` caller — the request body, the HTTP status, and
+// the exact response body the route returns (the MCP envelope included). The control plane
+// copies these files, so a change to an answer must change them on purpose:
+// regenerate with UPDATE_CONTRACT_FIXTURES=1 npx vitest run src/__tests__/project-tools-contract.test.ts
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { addProjectArgsSchema, ListProjectsArgsSchema } from "../restate/tools.js";
+import { AddProjectAnswerSchema, ListProjectsAnswerSchema } from "../project-tool-answers.js";
+import { ModelSetupRefusalSchema } from "../model-setup-answers.js";
+import { makeMapping } from "./helpers/builders.js";
+import { testDb } from "./helpers/test-db.js";
+import { checkExchange, recordExchange, type Exchange } from "./contract-recorder.js";
+
+const ARG_SCHEMAS = {
+  add_project: addProjectArgsSchema,
+  list_projects: ListProjectsArgsSchema,
+} as const;
+
+let config: typeof import("../config.js");
+let queue: typeof import("../workflow-sync-queue.js");
+
+beforeEach(async () => {
+  const loaded = await testDb({ modules: { config: () => import("../config.js") } });
+  config = loaded.modules.config;
+  // upsertMappingAction starts the sync without awaiting it; an unmocked sync would make a
+  // network call. The spy is installed on the module instance admin.ts imports.
+  queue = await import("../workflow-sync-queue.js");
+  vi.spyOn(queue, "runWorkflowSync").mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+function expectAnswer(recorded: Exchange, schema: z.ZodType): Record<string, unknown> {
+  const value = recorded.response.body.structuredContent;
+  expect(value, "the answer carries structuredContent").toBeDefined();
+  const parsed = schema.safeParse(value);
+  expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
+  return value!;
+}
+
+/** A structured refusal. Unlike the model setup helper this does not demand `isError`: a save's 400 is not one. */
+function expectStructuredRefusal(recorded: Exchange, status: number, error: string): void {
+  expect(expectAnswer(recorded, ModelSetupRefusalSchema)).toEqual({ refused: { status, error } });
+}
+
+describe("published argument schemas", () => {
+  for (const [tool, schema] of Object.entries(ARG_SCHEMAS)) {
+    it(`records ${tool}'s argument schema`, () => {
+      const dir = new URL(`../../docs/contracts/${tool}/`, import.meta.url);
+      const file = new URL("args.schema.json", dir);
+      const text = `${JSON.stringify(z.toJSONSchema(schema), null, 2)}\n`;
+      if (process.env.UPDATE_CONTRACT_FIXTURES === "1") {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(file, text);
+      }
+      expect(readFileSync(file, "utf8")).toBe(text);
+    });
+  }
+});
+
+describe("regenerate hints", () => {
+  // A missing scenario forces checkExchange to throw its hint; the hint must name this file.
+  const absent: Exchange = {
+    request: { method: "POST", path: "/api/tools/x", body: { args: {} } },
+    response: { status: 200, body: { content: [{ type: "text", text: "" }] } },
+  };
+  it.each(["add_project", "list_projects"])("names this contract test for %s", (tool) => {
+    if (process.env.UPDATE_CONTRACT_FIXTURES === "1") return;
+    expect(() => checkExchange(tool, "missing-scenario-for-hint", absent)).toThrow(
+      "src/__tests__/project-tools-contract.test.ts",
+    );
+  });
+});
+
+describe("add_project", () => {
+  const created = { teamKey: "NEWPROJ", owner: "BuildDownAI", repo: "new-fixture", defaultBranch: "main" };
+
+  it("records a created project's five fields", async () => {
+    const recorded = await recordExchange("add_project", { args: created }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeUndefined();
+    const answer = expectAnswer(recorded, AddProjectAnswerSchema);
+    // Exactly the five fields: the body's extraEnv must not leave through the answer.
+    expect(Object.keys(answer)).toEqual(["teamKey", "owner", "repo", "defaultBranch", "syncJobId"]);
+    expect(answer).toEqual({ ...created, syncJobId: 1 });
+    // The text is unchanged: the whole upsert result, pretty-printed.
+    const text = JSON.parse(recorded.response.body.content[0].text) as { status: number; body: Record<string, unknown> };
+    expect(text.status).toBe(202);
+    expect(text.body).toMatchObject({ ...created, syncJobId: 1 });
+    checkExchange("add_project", "ok", recorded);
+  });
+
+  it("records a save's own 400 without isError", async () => {
+    const recorded = await recordExchange("add_project", { args: { teamKey: "REFUSED" } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeUndefined();
+    expect(JSON.parse(recorded.response.body.content[0].text)).toEqual({
+      status: 400,
+      body: { error: "GitHub Repository is required.", field: "owner" },
+    });
+    expectStructuredRefusal(recorded, 400, "GitHub Repository is required.");
+    checkExchange("add_project", "refused", recorded);
+  });
+
+  it("records an existing project as refused", async () => {
+    config.upsertMapping("EXISTSPROJ", makeMapping({ owner: "BuildDownAI", repo: "exists-fixture" }));
+    const recorded = await recordExchange("add_project", { args: { teamKey: "EXISTSPROJ" } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe(
+      "project-exists: EXISTSPROJ. Use update_project_settings to change it.",
+    );
+    expectStructuredRefusal(recorded, 409, "project-exists");
+    checkExchange("add_project", "project-exists", recorded);
+  });
+
+  it("records an argument the ingress refuses", async () => {
+    const recorded = await recordExchange("add_project", { args: { teamKey: 7 } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("add_project", "invalid-args", recorded);
+  });
+
+  it("records a read-scoped token as forbidden", async () => {
+    const recorded = await recordExchange("add_project", { args: created }, { scope: "orchestrator:read" });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: add_project requires the admin role" }],
+    });
+    checkExchange("add_project", "read-scope-refused", recorded);
+  });
+
+  it("records a service caller's extraEnv as refused before the save", async () => {
+    // The recording holds its own request, so the value is obviously harmless.
+    const recorded = await recordExchange("add_project", {
+      args: { ...created, teamKey: "ENVREFUSED", extraEnv: { HARMLESS: "recorded-not-a-secret" } },
+    }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe("extra-env-not-allowed");
+    expectStructuredRefusal(recorded, 400, "extra-env-not-allowed");
+    expect(config.getMappings().ENVREFUSED).toBeUndefined();
+    expect(queue.getWorkflowSyncByTeam("ENVREFUSED")).toBeNull();
+    checkExchange("add_project", "extra-env-refused", recorded);
+  });
+});
+
+describe("list_projects", () => {
+  it("records two projects, hiding a secret-looking extraEnv", async () => {
+    config.upsertMapping("LIST-A", makeMapping({
+      owner: "BuildDownAI", repo: "skills", extraEnv: { SUPER_SECRET: "leak-me" },
+    }));
+    config.upsertMapping("LIST-B", makeMapping({
+      owner: "BuildDownAI", repo: "ai-implement", defaultBranch: "trunk", executionMode: "fly-machines", paused: true,
+    }));
+    const recorded = await recordExchange("list_projects", { args: {} }, { scope: "orchestrator:read" });
+    expect(recorded.response.body.isError).toBeUndefined();
+    const answer = expectAnswer(recorded, ListProjectsAnswerSchema);
+    const text = JSON.parse(recorded.response.body.content[0].text) as unknown;
+    expect(answer.projects).toEqual(text);
+    expect(JSON.stringify(recorded)).not.toContain("leak-me");
+    checkExchange("list_projects", "ok", recorded);
+  });
+
+  it("records an empty list", async () => {
+    const recorded = await recordExchange("list_projects", { args: {} }, { scope: "orchestrator:read" });
+    expect(expectAnswer(recorded, ListProjectsAnswerSchema)).toEqual({ projects: [] });
+    expect(recorded.response.body.content[0].text).toBe("[]");
+    checkExchange("list_projects", "empty", recorded);
+  });
+});

@@ -1,0 +1,23 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "EXISTSPROJ"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "project-exists: EXISTSPROJ. Use update_project_settings to change it."
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 409,
+        "error": "project-exists"
+      }
+    }
+  }
+}
