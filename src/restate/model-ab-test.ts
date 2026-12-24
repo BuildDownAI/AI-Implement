@@ -26,8 +26,11 @@ function rowAtBit(mix: number, bit: number): ModelAbTestRow {
  * the bit at that position, so one active stage alternates every issue and two use two bits
  * for all four mixes. With a number 3 to 10 the stage is `second` once in every block of
  * that many turns, when `(mix + position - Math.floor(mix / every)) % every === every - 1`.
- * Subtracting the block number keeps one `second` in each block that starts at a multiple
- * of `every`, and makes a stage's row independent of the number of another stage.
+ * All stages read the same turn. Without the subtraction, two stages with different numbers
+ * can line up: with implementation at 2 and review at 10, each row 2 review is on a row 2
+ * build. The subtraction moves the place of row 2 back by one in each block, so both cases
+ * occur. Each block still has exactly one `second`; the accepted effect is that two issues
+ * that follow each other can both get row 2 at the edge of a block.
  */
 export function abTestRowFor(
   stored: { mix?: number; legacy?: ModelAbTestRow },

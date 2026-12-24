@@ -96,7 +96,13 @@ With a stage's number 3 to 10, its row is `second` when
 `(mix + position - Math.floor(mix / every)) % every === every - 1`, where `position` is the
 stage's place among the stages under test and `every` is that stage's number: row 2 gets one
 new issue in every block of `every` turns that starts at a multiple of `every`, so 2 is
-50/50 and 10 is 90/10, and a stage's row never depends on another stage's number.
+50/50 and 10 is 90/10. All stages read the same turn, so without the subtraction two
+stages with different numbers can line up — with implementation at 2 and review at 10,
+each row 2 review is on a row 2 build; the subtraction moves row 2 back by one in each
+block so both cases occur. Each block still has exactly one, and the accepted effect is
+that two issues that follow each other can both get row 2 at the edge of a block. A
+project at 3 to 10 keeps its share after the deploy, but row 2 can go to a different new
+issue than with the old formula.
 The share is stored on the project's `ModelAbTest` object (absent means 2): the project
 number `every` and a per-stage `stageEvery` map, saved with the admin-only
 `set_ab_test_share` tool (also reachable with the control plane's `projects` grant), or

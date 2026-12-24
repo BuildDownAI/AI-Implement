@@ -66,7 +66,7 @@ describe("abTestRowFor", () => {
     expect(review.filter(implementationSecond)).toHaveLength(5);
   });
 
-  it("keeps each pair of stages with different numbers off each other's rows at some point", () => {
+  it("shows both rows of the other stage for each pair of stages with different numbers", () => {
     const active: StageName[] = ["implementation", "planning", "review"];
     for (const a of active) for (const b of active) {
       if (a === b) continue;
