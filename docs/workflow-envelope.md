@@ -480,7 +480,7 @@ fallback credentials are issued only on checkout. The model-auth server authoriz
 fallbacks from the frozen row's provider, revision and auth mode after checking the
 grant binding. No credential values or credential references enter this list.
 The runner forwards it to stage executor options. Implement, review and planning switch to
-the next account on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG` (planning repeats the failed study or plan call there; the plan check never moves); exhausted accounts stop
+the next account on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG` (planning repeats the failed study or plan call there; the plan check and the `review-check` reviewer call never move); exhausted accounts stop
 the stage, preserving partial work for a draft PR when available.
 
 
