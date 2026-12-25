@@ -492,11 +492,12 @@ excludes `test-org/%` repos. The response has:
   (0 for first, 1 for second), or a call of the stage under test on another model or
   provider than the stored selection marks its issue moved within that group.
   The calls of the kinds `plan-check`, `post-push:review-check` and `roll-up:review-check`
-  are the exceptions: when the stage's list carries an `otherRow` mark such a call
-  deliberately uses a different model (the first fallback entry whose model differs from
-  the stage's current model); otherwise it uses the stage's own account and model. Either
-  way it does not move the issue, and its cost and tokens stay in the row that planned or
-  reviewed the issue under that kind.
+  are the exceptions: when the stage's list carries an `otherRow` mark such a call's
+  first attempt deliberately uses a different model (the first fallback entry whose model
+  differs from the stage's current model); otherwise, and on the review check's one
+  account-fallback retry, it uses the stage's own account and model. Either way it does
+  not move the issue, and its cost and tokens stay in the row that planned or reviewed the
+  issue under that kind.
   This includes a change to the stored stage fallback model on the same account.
   A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
