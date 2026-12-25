@@ -294,6 +294,12 @@ function extraCostUsd(db: Db, jobId: number): number | null {
   return costUsd;
 }
 
+// Call kinds that use the other A/B row on purpose. Exact kinds: the other reviewers' calls
+// on another model are real moves.
+const OTHER_ROW_CHECK_KINDS: ReadonlySet<string> = new Set([
+  "plan-check", "post-push:review-check", "roll-up:review-check",
+]);
+
 function addCost(a: number | null, b: number | null): number | null {
   if (a == null && b == null) return null;
   return (a ?? 0) + (b ?? 0);
@@ -1045,10 +1051,12 @@ export function getFleetReport(opts: { days?: number; repo?: string } = {}, pric
         if (reason === "no-second-row" || chosen !== expectedChosen) return true;
         if (!selection) return false;
         // A call on another model or provider moves the issue, except the deliberate
-        // other-row plan check. Check the mismatch first, so a matching call is not parsed.
-        return stageCalls(job.dispatch_id!).some(call =>
-          (call.model !== selection.model || call.provider !== selection.provider)
-          && toInvocationWithUsage(call).invocation.kind !== "plan-check");
+        // other-row checks. Check the mismatch first, so a matching call is not parsed.
+        return stageCalls(job.dispatch_id!).some(call => {
+          if (call.model === selection.model && call.provider === selection.provider) return false;
+          const { kind } = toInvocationWithUsage(call).invocation;
+          return kind === null || !OTHER_ROW_CHECK_KINDS.has(kind);
+        });
       }).map(row => row.issueId));
       const eligibleRows = rows.filter(row => !moved.has(row.issueId));
       const stageJobs = eligibleRows.map(row => row.job);
