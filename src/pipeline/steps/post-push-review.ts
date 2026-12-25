@@ -527,9 +527,10 @@ function reviewLedgerFindingKeys(finding: PostPushReviewLedgerFinding): string[]
 }
 
 function reviewLedgerOrderRank(finding: PostPushReviewLedgerFinding): number {
-  if (finding.source !== "ai-implement-internal") return 4;
+  if (finding.source !== "ai-implement-internal") return 5;
   if (finding.reviewerId === "gap-analysis") return 0;
   if (finding.reviewerId === "code-review") return 1;
+  if (finding.reviewerId === "review-check") return 4;
   if (finding.reviewerId) return 2;
   return 3;
 }
@@ -1351,6 +1352,8 @@ interface SelectedReviewerPassResult {
 function reviewerSortRank(id: string): number {
   if (id === "gap-analysis") return 0;
   if (id === "code-review") return 1;
+  // The review check reads the other reviewers' findings, so it runs after every other selected reviewer.
+  if (id === "review-check") return 3;
   return 2;
 }
 
@@ -1786,6 +1789,11 @@ async function runSelectedInternalReviewers(params: {
         prNumber: params.prNumber,
         diff: params.diff,
         previousFindings: params.previousFindings,
+        // A snapshot of this pass's findings so far, computed per reviewer at prompt-build time.
+        // The severity label is needed because formatReviewFindingsAsIssueList drops it.
+        currentFindings: findings.length > 0
+          ? formatReviewFindingsAsIssueList(findings.map((finding) => ({ ...finding, body: `[${finding.severity}] ${finding.body}` })))
+          : "None.",
         humanComments: params.humanComments,
         pastLessons: params.context.data.pastLessons,
       });
@@ -1814,6 +1822,7 @@ async function runSelectedInternalReviewers(params: {
       agentStage: "review",
       callKind: `${params.context.data.reviewOnly ? "roll-up" : "post-push"}:${selection.id}`,
       expectsStructuredOutput: true,
+      ...(definition.otherRow === true ? { otherRow: true as const } : {}),
     });
     let reviewResult: LLMResult;
     try {
