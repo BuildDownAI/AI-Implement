@@ -179,10 +179,11 @@ list, and GitHub Actions carries none, where no plan check runs. The list uses t
 row in use, not the record's row, so a record that says
 `second` with reason `no-second-row` is treated as row 1. An ordinary planning call reads the list
 when its account reaches a limit or fails to sign in, and moves to the next entry; a call that
-passes `InvokeParams.otherRow: true` (kind `plan-check`) uses the first entry whose model differs
-from the planner's current model — the overload fallback when one is active, otherwise the
-moved-to account's model, otherwise the stage model — as a fixed account, so it never reviews the
-planner's own model. An account the planner has already used stays eligible; with a marked entry
+passes `InvokeParams.otherRow: true` (kind `plan-check`, `post-push:review-check` or
+`roll-up:review-check`) uses the first entry whose model differs from the stage's current model —
+the overload fallback when one is active, otherwise the moved-to account's model, otherwise the
+stage model — as a fixed account, so it never reviews the stage's own model. An account the stage
+has already used stays eligible; with a marked entry
 but no entry whose model differs, the check uses the stage's own (possibly moved-to) account
 (AII-2562). The implementation list carries no mark. GitHub Actions keeps the review list, with its
 mark.
@@ -198,9 +199,10 @@ the stored records; `loadStoredAbTests` reads them
 with the stage, project key and stored selection for that stage's `chosen` index
 (defaulting to 0 without a stored selection). A run is moved if that index differs
 from its row (0 for first, 1 for second), or a call for the stage under test differs
-from its stored model or provider. A call of the kind `plan-check` is the exception: it
-deliberately uses the other row, so it does not move the issue, and its cost and tokens
-stay in the row that planned the issue under that kind. Fleet comparisons exclude every
+from its stored model or provider. The calls of the kinds `plan-check`,
+`post-push:review-check` and `roll-up:review-check` are the exceptions: they use the other
+row on purpose, so they do not move the issue, and their cost and tokens stay in the row
+that planned or reviewed the issue under their own kind. Fleet comparisons exclude every
 run of a moved issue from that row’s figures, and a run with more than one record
 contributes once per record under its stage. Planning comparisons use linked implementation and review-fix
 jobs for outcomes, while usage and stage duration come from planning runs. Without an

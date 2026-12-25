@@ -383,7 +383,8 @@ of the other stage for many issues.
 
 A run whose stored account or model differs from its row, or that fell back to row 1 with
 `reason: "no-second-row"`, is counted in `movedIssues` and excluded from the comparison
-figures. Per-run detail is in `get_issue_report_card`; the exact response shape and counting
+figures. The plan check and the `review-check` reviewer use another model on purpose: their
+calls (`plan-check`, `post-push:review-check`, `roll-up:review-check`) do not move an issue. Per-run detail is in `get_issue_report_card`; the exact response shape and counting
 rules are in [Monitor tools](mcp-server.md#monitor-tools-health-and-fleet). The manual live
 procedure on TEST is the [live A/B test recipe](../integration-tests/recipes/model-ab-test-live-test-project.md).
 
