@@ -47,7 +47,7 @@ export type StageSelectionPatch = {
 export interface AccountEntry { accountProfileId: string; model: string }
 export interface StageAccount extends AccountEntry {
   profileRevision: number; agent: StageAgent; provider: ModelProvider; authMode: AccountAuthMode;
-  /** Planning only: this entry is the other A/B row, and the plan check uses it for its one call. */
+  /** Planning and review only: this entry is the other A/B row, for the plan check or review check call. */
   otherRow?: true;
 }
 export type AccountFailure = "resolution_failed" | "unsupported_combination";
@@ -552,10 +552,11 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
         });
       }
     }
-    // Only the plan check reads the mark, and only planning carries it. The other A/B row
-    // is entry 2 on row 1 and entry 1 on row 2. Mark it only while it is in the list,
-    // differs from the run's account, and can supply a different model or provider.
-    if (stage === "planning" && input.abTestRows?.planning !== undefined) {
+    // Planning and review carry the mark, for the plan check and the review check;
+    // implementation never does. The other A/B row is entry 2 on row 1 and entry 1 on row 2.
+    // Mark it only while it is in the list, differs from the run's account, and can supply a
+    // different model or provider.
+    if ((stage === "planning" || stage === "review") && input.abTestRows?.[stage] !== undefined) {
       const other = entries[secondRow ? 0 : 1];
       const marked = other && choice.fallbacks.find(entry => entry.accountProfileId === other.accountProfileId);
       if (marked && marked.accountProfileId !== choice.chosen.accountProfileId
