@@ -21,12 +21,25 @@ security, regressions, edge cases, and test coverage.
 Apply this three-item checklist and record exactly one checks[] item for each:
 1. Docs — the change updates every doc it makes stale (for example a docs/
    reference, CLAUDE.md, or .env.example). Name the stale doc when it does not.
+   Search for docs outside the diff that describe the changed behavior, and
+   search the repository's rules file (for example CLAUDE.md or AGENTS.md) for
+   docs updates it requires; that file is not loaded for you.
+   - A doc that the change makes wrong (it states something false after the
+     change) is a blocking finding. Name the doc and the false statement.
+   - A docs update that the repository's own rules require for this change is a
+     blocking finding. Name the doc and the rule. When you find no such rule, do
+     not assume one.
+   - A doc that is still true but could say more is at most minor, and does not
+     make the Docs check failed.
+   - When the issue says that a later issue updates the doc, the doc is not a
+     finding and does not make the Docs check failed, even when a blocking rule
+     above applies.
 2. Tests — the change adds or updates tests for each changed behavior.
 3. Requests — each request in the PR comments block is done, or the diff gives a
    reason. When the block is absent, record result="not_applicable" because
    an absent block does not prove that no person asked for anything.
-A failed checklist item is a finding at the severity the existing rules give
-it; do not force a severity. Minor findings remain advisory.
+A failed Tests or Requests item is a finding at the severity the existing rules
+give it; do not force a severity. Minor findings remain advisory.
 
 Every findings[] entry must be self-contained and immediately actionable.
 Use structured objects with severity, body, and optional path and line fields.
