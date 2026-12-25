@@ -15,7 +15,7 @@ import { prepareScratchExclusion } from "../pipeline/scratch-exclude.js";
 import { EXTERNAL_REVIEW_PENDING_NEXT_STEP, isReviewLedgerFindingGating, postPushReviewStep, reportReviewerSelectionFailure, runReviewOnly } from "../pipeline/steps/post-push-review.js";
 import { RUN_LEARNINGS_INSTRUCTION } from "../pipeline/run-learnings.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
-import type { InvokeParams, LLMExecutor, PipelineContextData } from "../pipeline/types.js";
+import type { InvokeParams, LLMExecutor, LLMResult, PipelineContextData } from "../pipeline/types.js";
 import { OperatorCancelledError, PrMergedError } from "../pipeline/operator-cancelled.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { classifyThrown } from "../pipeline/failure-classification.js";
@@ -9286,6 +9286,245 @@ describe("review-check reviewer", () => {
       expect(call[0].otherRow).toBe(true);
       expect(call[0].agentStage).toBe("review");
     }
+  });
+
+  /** A reviewer call that failed on an account fallback code; `switchTo` adds the executor's recorded move. */
+  function accountFailure(
+    code: "ACCOUNT_USAGE_LIMIT" | "PROVIDER_AUTH" | "PROVIDER_CONFIG",
+    options: { costUsd?: number | null; switchTo?: string } = {},
+  ): LLMResult {
+    return {
+      stdout: "", stderr: `${code} on the other row`, exitCode: 1, tokensUsed: 0,
+      terminalStatus: { subtype: "error_during_execution", isError: true },
+      telemetry: { ...NO_RESULT_TELEMETRY, costUsd: options.costUsd ?? null },
+      failure: {
+        category: "auth", code, stage: "post-push-review/review-check-review-1", attempt: 1,
+        retryable: false, message: `${code}`,
+        evidence: { llmErrorMessage: `${code}`, truncated: false },
+        ...(options.switchTo
+          ? { accountFallback: { stage: "review" as const, from: "p-other", to: options.switchTo } }
+          : {}),
+      },
+    };
+  }
+
+  const cleanVerdict = {
+    approved: true, findings: [], summary: "nothing missed",
+    checks: [{ check: "Omissions", result: "passed", evidence: "diff" }],
+  };
+  const diffGh = () => vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 }));
+
+  it("moves a failed otherRow review-check to the review account once and uses its verdict", async () => {
+    const report = vi.fn(async () => undefined);
+    const success = structuredReviewResult(cleanVerdict);
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT", { costUsd: 2 }))
+      .mockResolvedValueOnce({ ...success, telemetry: { ...success.telemetry!, costUsd: 3 } });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report });
+
+    // Exactly one extra call, and that call is an ordinary review call on the stage's own selection.
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(invokeArg(invoke, 1)).toMatchObject({ callKind: "post-push:review-check", agentStage: "review" });
+    // The second call's verdict is used, so the pass is complete and approved.
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+    // The failed attempt is reported as a retry step with its code, and its cost is counted once.
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      id: "post-push-review.1.reviewer.0.trusted.review-check.retry1",
+      status: "failed",
+      outputs: expect.objectContaining({ failure: expect.objectContaining({ code: "ACCOUNT_USAGE_LIMIT" }) }),
+    }));
+    expect(out.costUsd).toBe(5);
+  });
+
+  it.each(["PROVIDER_AUTH", "PROVIDER_CONFIG"] as const)("moves a failed otherRow review-check on %s", async (code) => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure(code))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(out.approved).toBe(true);
+  });
+
+  it("never repeats a reviewer without otherRow on the review account", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => accountFailure("ACCOUNT_USAGE_LIMIT"));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(Object.hasOwn(invokeArg(invoke, 0), "otherRow")).toBe(false);
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("review_failed");
+  });
+
+  it("ends review_failed with no third call when the moved call also fails without a switch", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => accountFailure("ACCOUNT_USAGE_LIMIT"));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("review_failed");
+  });
+
+  it("continues to the next account when the moved call records a switch", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT"))
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT", { switchTo: "p-next" }))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(Object.hasOwn(invokeArg(invoke, 2), "otherRow")).toBe(false);
+    expect(out.approved).toBe(true);
+  });
+
+  it("moves with stageRetries 0 and does not wait", async () => {
+    const sleep = vi.fn(async () => undefined);
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT"))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 } }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep,
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(out.approved).toBe(true);
+  });
+
+  it("gives an otherRow reviewer on a Codex stage its one turn-cap retry", async () => {
+    const codex = makeSnapshot();
+    codex.stages.review = { ...codex.stages.review, agent: "codex", provider: "openai", model: "gpt-rev", invocationTimeoutMs: 90_000 };
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(turnCapResult(undefined, 7))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke, { agentConfig: codex }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    // The turn-cap retry is not an account move, so it keeps the other-row request.
+    expect(invokeArg(invoke, 1).otherRow).toBe(true);
+    const retryPrompt = invokePrompt(invoke, 1);
+    expect(retryPrompt).toContain("Your previous attempt reached its limit and returned no report.");
+    expect(retryPrompt).not.toMatch(/\d+ turns/);
+    expect(retryPrompt).not.toContain("90s");
+    expect(out.approved).toBe(true);
+  });
+
+  it.each(["codex", "claude"] as const)("states no turn count or time value for an otherRow reviewer on a %s stage", async (agent) => {
+    const config = makeSnapshot();
+    if (agent === "codex") {
+      config.stages.review = { ...config.stages.review, agent: "codex", provider: "openai", model: "gpt-rev", invocationTimeoutMs: 90_000 };
+    }
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => structuredReviewResult(cleanVerdict));
+
+    await runReview(makeCtx(invoke, { agentConfig: config }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    const prompt = invokePrompt(invoke, 0);
+    expect(prompt).toContain("Finish within your limit and reserve the end for the structured report.");
+    expect(prompt).not.toMatch(/\d+ turns/);
+    expect(prompt).not.toContain("90s");
+    expect(prompt).not.toContain("time budget of");
+    expect(prompt).not.toContain("final turn");
+  });
+
+  it("moves a failed otherRow review-check once in a roll-up review", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT"))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+    const gh = vi.fn((args: string[]) => ({
+      stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "https://github.com/org/repo/pull/42#issuecomment-99",
+      exitCode: 0,
+    }));
+    const ctx = makeContext(
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 20 }, reviewOnly: { reviewers: [{ id: "review-check", gates: true }] } },
+      { invoke },
+    );
+
+    const out = await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+  });
+
+  it("keeps the roll-up transient failure code with stageRetries 0", async () => {
+    const transient: LLMResult = {
+      stdout: "", stderr: "upstream returned 529 overloaded_error", exitCode: 1, tokensUsed: 0,
+      terminalStatus: { subtype: "error_during_execution", isError: true },
+      telemetry: { ...NO_RESULT_TELEMETRY, outcome: "error" },
+      failure: {
+        category: "transient", code: "PROVIDER_OVERLOADED", stage: "post-push-review/review-check-review-1",
+        attempt: 1, retryable: true, message: "overloaded",
+        evidence: { llmErrorMessage: "overloaded", truncated: false },
+      },
+    };
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => transient);
+    const gh = vi.fn((args: string[]) => ({
+      stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "https://github.com/org/repo/pull/42#issuecomment-99",
+      exitCode: 0,
+    }));
+    const ctx = makeContext(
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 }, reviewOnly: { reviewers: [{ id: "review-check", gates: true }] } },
+      { invoke },
+    );
+
+    const out = await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    // A roll-up review gets no transient retry, and the original failure code is reported.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(out.terminationReason).toBe("review_error");
+    expect((out.rollupReview as any).incompleteReviews).toEqual([
+      expect.objectContaining({ reviewerId: "review-check", failure: { category: "transient", code: "PROVIDER_OVERLOADED" } }),
+    ]);
   });
 
   it("resets the current-pass findings for each post-push pass", async () => {

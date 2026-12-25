@@ -349,11 +349,12 @@ describe("review-check built-in", () => {
     const prompt = (await resolve())!.buildPrompt(input);
     const flowing = prompt.replace(/\s+/g, " ");
 
-    // Rule 1: only omissions, no repeats, one severity correction allowed.
+    // Rule 1: only omissions, no repeats, one severity correction upward only.
     expect(flowing).toContain("Other reviewers have already reviewed this diff");
     expect(flowing).toContain("Find only what they missed");
     expect(flowing).toContain("Do not repeat a listed finding");
-    expect(flowing).toContain("a listed finding with a wrong severity may be restated once, at the right severity");
+    expect(flowing).toContain("a listed finding that is rated too low may be restated once, at a higher severity");
+    expect(flowing).toContain("Do not restate a finding to lower its severity");
     // Rule 2: the prioritized omission classes, with both doc cases blocking.
     expect(flowing).toContain(
       "a doc that the change makes wrong, or a docs update that the repository's rules require (for example CLAUDE.md)",

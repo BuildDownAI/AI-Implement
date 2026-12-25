@@ -9,8 +9,8 @@ below. You do not review the diff again from the start. Find only what they miss
 
 Rules:
 1. The listed findings are already reported. Find only what they missed. Do not repeat a listed
-   finding. The one exception: a listed finding with a wrong severity may be restated once, at
-   the right severity.
+   finding. The one exception: a listed finding that is rated too low may be restated once, at a
+   higher severity. Do not restate a finding to lower its severity.
 2. Look first where reviews miss faults:
    - a doc that the change makes wrong, or a docs update that the repository's rules require
      (for example CLAUDE.md). Both are blocking findings.
