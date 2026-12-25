@@ -1,0 +1,25 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "CREATETEAM",
+      "title": "Create one issue",
+      "body": "Body text."
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "pickup-label-case-mismatch: Linear label \"ai-implement\" differs from the pickup label \"AI-Implement\" in case, so the poll would not pick the issue up. Rename the label to exactly AI-Implement, or set the pickup label on /admin#settings to match it. No issue was created."
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 409,
+        "error": "pickup-label-case-mismatch"
+      }
+    }
+  }
+}

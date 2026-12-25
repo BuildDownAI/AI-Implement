@@ -1045,24 +1045,22 @@ describe("one fallback order for every stage", () => {
     if (result.mode !== "configured") throw new Error("expected configured");
     const first = result.accountFallbacks[stage]![0]!;
     const six = ["accountProfileId", "agent", "authMode", "model", "profileRevision", "provider"];
-    expect(Object.keys(first).sort()).toEqual(stage === "planning" ? [...six, "otherRow"].sort() : six);
+    expect(Object.keys(first).sort()).toEqual(stage === "implementation" ? six : [...six, "otherRow"].sort());
     expect(first).not.toHaveProperty("invocationTimeoutMs");
     // The stored list must survive the runner's strict copier for every stage.
     expect(() => copyAccountFallbacks(result.accountFallbacks)).not.toThrow();
   });
 
-  it("marks exactly the other A/B row for planning on row 1 and row 2", () => {
-    const input = inputFor("planning");
-    const row1 = resolveStageAgentConfig({ ...input, abTestRows: { planning: "first" } });
-    const row2 = resolveStageAgentConfig({ ...input, abTestRows: { planning: "second" } });
+  it.each(["planning", "review"] as const)("marks exactly the other A/B row for %s on row 1 and row 2", stage => {
+    const input = inputFor(stage);
+    const row1 = resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "first" } });
+    const row2 = resolveStageAgentConfig({ ...input, abTestRows: { [stage]: "second" } });
     if (row1.mode !== "configured" || row2.mode !== "configured") throw new Error("expected configured");
-    expect(row1.accountFallbacks.planning!.map(entry => [entry.accountProfileId, entry.otherRow === true])).toEqual([["B", true], ["C", false]]);
-    expect(row2.accountFallbacks.planning!.map(entry => [entry.accountProfileId, entry.otherRow === true])).toEqual([["A", true], ["C", false]]);
-    expect(row1.accountFallbacks.planning!.filter(entry => entry.otherRow).length).toBe(1);
-    expect(row2.accountFallbacks.planning!.filter(entry => entry.otherRow).length).toBe(1);
+    expect(row1.accountFallbacks[stage]!.map(entry => [entry.accountProfileId, entry.otherRow === true])).toEqual([["B", true], ["C", false]]);
+    expect(row2.accountFallbacks[stage]!.map(entry => [entry.accountProfileId, entry.otherRow === true])).toEqual([["A", true], ["C", false]]);
   });
 
-  it.each(["implementation", "review"] as const)("never marks a %s entry even under its own A/B row", stage => {
+  it.each(["implementation"] as const)("never marks a %s entry even under its own A/B row", stage => {
     const input = inputFor(stage);
     for (const row of ["first", "second"] as const) {
       const result = resolveStageAgentConfig({ ...input, abTestRows: { [stage]: row } });
@@ -1071,20 +1069,23 @@ describe("one fallback order for every stage", () => {
     }
   });
 
-  it("sets no mark without a planning A/B row", () => {
-    const result = resolveStageAgentConfig({ ...inputFor("planning"), abTestRows: undefined });
+  it.each(["planning", "review"] as const)("sets no mark without a %s A/B row", stage => {
+    const result = resolveStageAgentConfig({ ...inputFor(stage), abTestRows: undefined });
     if (result.mode !== "configured") throw new Error("expected configured");
-    expect(result.accountFallbacks.planning?.some(entry => entry.otherRow)).toBe(false);
+    expect(result.accountFallbacks[stage]?.map(entry => [entry.accountProfileId, entry.otherRow === true]))
+      .toEqual([["B", false], ["C", false]]);
   });
 
-  it.each(["first", "second"] as const)("keeps the other row but does not mark it when it matches the run on row %s", row => {
+  it.each([
+    ["planning", "first"], ["planning", "second"], ["review", "first"], ["review", "second"],
+  ] as const)("keeps the %s other row but does not mark it when it matches the run on row %s", (stage, row) => {
     const list = row === "first"
       ? [{ accountProfileId: "A", model: "model-a" }, { accountProfileId: "B", model: "model-a" }, { accountProfileId: "C", model: "model-c" }]
       : [{ accountProfileId: "A", model: "model-b" }, { accountProfileId: "B", model: "model-b" }, { accountProfileId: "C", model: "model-c" }];
-    const result = resolveStageAgentConfig({ ...inputFor("planning", list), abTestRows: { planning: row } });
+    const result = resolveStageAgentConfig({ ...inputFor(stage, list), abTestRows: { [stage]: row } });
     if (result.mode !== "configured") throw new Error("expected configured");
     const other = row === "first" ? "B" : "A";
-    expect(result.accountFallbacks.planning?.map(entry => entry.accountProfileId)).toContain(other);
-    expect(result.accountFallbacks.planning?.some(entry => entry.otherRow)).toBe(false);
+    expect(result.accountFallbacks[stage]?.map(entry => entry.accountProfileId)).toContain(other);
+    expect(result.accountFallbacks[stage]?.some(entry => entry.otherRow)).toBe(false);
   });
 });

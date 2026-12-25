@@ -1,0 +1,22 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "REFUSED"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"status\": 400,\n  \"body\": {\n    \"error\": \"GitHub Repository is required.\",\n    \"field\": \"owner\"\n  }\n}"
+      }
+    ],
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "GitHub Repository is required."
+      }
+    }
+  }
+}

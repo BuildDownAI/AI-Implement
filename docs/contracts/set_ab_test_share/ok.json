@@ -10,12 +10,17 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"teamKey\": \"ABWRITE\",\n  \"every\": 4\n}"
+        "text": "{\n  \"teamKey\": \"ABWRITE\",\n  \"every\": 4,\n  \"stages\": {\n    \"planning\": 4,\n    \"implementation\": 4,\n    \"review\": 4\n  }\n}"
       }
     ],
     "structuredContent": {
       "teamKey": "ABWRITE",
-      "every": 4
+      "every": 4,
+      "stages": {
+        "planning": 4,
+        "implementation": 4,
+        "review": 4
+      }
     }
   }
 }

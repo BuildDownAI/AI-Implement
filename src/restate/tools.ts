@@ -71,7 +71,7 @@ import type { StepStatus } from "../pipeline/types.js";
 import { FlyMachineProfile } from "./fly-machine-profile.js";
 import { RUN_PROFILE_OBJECTS, isRunProfileBackend, type RunProfileBackend } from "./run-profile.js";
 import { ModelSettingsObject, modelSettingsBackendSchema } from "./model-settings.js";
-import { ModelAbTestObject } from "./model-ab-test.js";
+import { ModelAbTestObject, type AbTestShares } from "./model-ab-test.js";
 import { MODEL_SETTING_KEYS, checkModelSettings, type StoredModelSettings } from "../model-settings.js";
 import type {
   AbTestShareAnswer,
@@ -80,6 +80,7 @@ import type {
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
+import type { AddProjectAnswer, CreateIssueAnswer, IssueDispatchStatusAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -106,6 +107,7 @@ import {
   type UpdateProjectSettingsPatch,
 } from "../admin.js";
 import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
+import { PickupLabelCaseError } from "../providers/types.js";
 import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
 
 const CallerSchema = z.object({
@@ -432,8 +434,10 @@ export const getRunnerModeTool = tool(
 export const LIST_PROJECTS_DESCRIPTION =
   "Lists all configured project mappings: team key, repo, execution mode, provider, paused state, and per-project capacity cap.";
 
+export const ListProjectsArgsSchema = z.object({});
+
 export const listProjects = tool(
-  { description: LIST_PROJECTS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
+  { description: LIST_PROJECTS_DESCRIPTION, input: ListProjectsArgsSchema, role: "user", operation: "read" },
   async (): Promise<ToolResponse> => {
     const mappings = getMappings();
     // Named fields only, deliberately excluding extraEnv — a mapping row carries runner
@@ -471,7 +475,12 @@ export const listProjects = tool(
       trustedReviewAuthors: m.trustedReviewAuthors,
       reviewProcess: resolveReviewProcessId(m),
     }));
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    // The code caller reads only `structuredContent`; the array is wrapped because that
+    // field is a record. Both answers carry the same entries, and neither carries extraEnv.
+    return {
+      structuredContent: { projects: result } satisfies ListProjectsAnswer,
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+    };
   },
 );
 
@@ -826,10 +835,12 @@ export const GET_ISSUE_DISPATCH_STATUS_DESCRIPTION =
   + "A breaker whose last conclusion a setup fault explains, such as a 404 from the workflow dispatch, has configurationProblem true and names its setupChecks: "
   + "the ones failing for the project, otherwise every check that can cause it. Use this to diagnose why a ticket is not being picked up.";
 
+export const GetIssueDispatchStatusArgsSchema = z.object({ identifier: z.string().optional() });
+
 export const getIssueDispatchStatus = tool(
   {
     description: GET_ISSUE_DISPATCH_STATUS_DESCRIPTION,
-    input: z.object({ identifier: z.string().optional() }),
+    input: GetIssueDispatchStatusArgsSchema,
     role: "user",
     operation: "read",
   },
@@ -837,7 +848,10 @@ export const getIssueDispatchStatus = tool(
     const identifier = input.args.identifier;
     if (typeof identifier !== "string" || !identifier) {
       const result = { error: "identifier is required and must be a non-empty string" };
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: refusalDetail(400, result),
+      };
     }
     const db = getDb();
     const recentRows = db
@@ -906,7 +920,21 @@ export const getIssueDispatchStatus = tool(
           .map(({ id, title, state }) => ({ id, title, state })),
       },
     };
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    return {
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      structuredContent: {
+        identifier: result.identifier,
+        inFlight: result.inFlight,
+        recentDispatches: result.recentDispatches.map((dispatch) => ({
+          dispatchedAt: dispatch.dispatchedAt,
+          phase: dispatch.phase,
+          status: dispatch.status,
+          conclusion: dispatch.conclusion,
+          prUrl: dispatch.prUrl,
+          failureMessage: dispatch.failureMessage,
+        })),
+      } satisfies IssueDispatchStatusAnswer,
+    };
   },
 );
 
@@ -934,7 +962,7 @@ export const getIssueReportCardTool = tool(
 );
 
 export const GET_FLEET_REPORT_DESCRIPTION =
-  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts (each byRepo entry has costUsd and estimatedCostUsd over the same calls as byModel, planning included), byModel call usage, byProvider (one entry per model and OpenRouter provider, sorted by model, then calls high to low, then provider with null last: calls, failedCalls for a status other than 200, recoveredCalls, tokensIn, tokensOut, costUsd and generationMs; a sum is null without a value), reported, estimated and list-price costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning, implementation or review) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. For a review entry, result jobs are its issues' implementation and review-fix jobs carrying the review record; usage, tokens and cost come only from review calls. Review has no job of its own, so stageJobs and stageAvgDurationMs repeat jobs and avgDurationMs. Each abTest group includes selections, one entry per stored provider and model of its unmoved runs with the job count of that selection. Each abTest group includes cacheReadTokens, cacheCreationTokens and byKind, sorted by kind with null last (missing or invalid stored kind). byKind splits the same stage calls into distinct dispatch jobs, calls, failedCalls, timedOutCalls, input/cache/output tokens, reported costUsd, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls, requests (request-usage row count; null without rows), and durationMs (null without values). Kinds include plan, plan-study, plan-check, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> and roll-up:<reviewer id>; jobs may overlap between kinds. Each abTest group also includes bySize, keyed exactly small, medium, large and unknown; each part has that size's distinct unmoved issues, result jobs, approvedJobs, approvedPct, oneShotPct, avgPasses, reported costUsd, listPriceCostUsd, listPriceMissingCalls and tierUnknownCalls. An issue's size comes from its own newest pr_merge_capture row by merged_at: small when lines (additions + deletions) <= 90 and changed files <= 4, large when lines > 260 or files > 8, and medium otherwise; an issue with no capture, or with a null size input, is unknown. Part issues are the group's distinct unmoved issues, part jobs are the group's result jobs for those issues (a planning entry resolves a downstream job's issue through its stored record or PR link), and part costs come only from the stage's calls of those issues' stage jobs. byModel and every abTest group carry listPriceCostUsd (the estimate of every call, reported or not, at the current price list, applying a price tier per request when request usage is recorded), listPriceMissingCalls (calls with no price row or no token totals) and tierUnknownCalls (calls whose token total may reach a tier whose per-request usage is absent). The list-price estimate uses base rates until a price row has a tier. costUsd stays the reported total and is complete only when estimatedCostUsd is null and both listPriceMissingCalls and tierUnknownCalls are 0. dataStartsAt is the dispatch time of the oldest job in the look-back window, in epoch milliseconds, or null when the window has no job. Optional `days` parameter (default 30) controls the look-back window.";
+  "Returns an aggregated fleet report: per-repo job/issue/cost/pass counts (each byRepo entry has costUsd and estimatedCostUsd over the same calls as byModel, planning included), byModel call usage, byProvider (one entry per model and OpenRouter provider, sorted by model, then calls high to low, then provider with null last: calls, failedCalls for a status other than 200, recoveredCalls, tokensIn, tokensOut, costUsd and generationMs; a sum is null without a value), reported, estimated and list-price costs and implementation outcomes grouped by stage/agent/provider/model, abTest first/second groups per stored project and stage (planning, implementation or review) with issue counts and moved issues excluded from outcome and cost comparisons, stageJobs and stageAvgDurationMs for the stage under test, one-shot and eventual approval rates, planning A/B cohort comparison, review escape rate, and a ranked list of runaway issues. For a planning entry, result jobs are implementation jobs of the group's issues in the same stored project and repository, dispatched at or after the issue's first planning dispatch that has the entry's stored A/B record, excluding dispatch-failed rows; implementation entry values are unchanged. For a review entry, result jobs are its issues' implementation and review-fix jobs carrying the review record; usage, tokens and cost come only from review calls. Review has no job of its own, so stageJobs and stageAvgDurationMs repeat jobs and avgDurationMs. Each abTest group includes selections, one entry per stored model of its unmoved runs with the job count of that model and its own results figures over its runs (a model that ran on two providers is one entry whose providers lists each provider once in text order, whose provider is the same names joined with `, `, and whose figures cover both): issues, stageJobs, stageAvgDurationMs, jobs, oneShotPct, approvedJobs, approvedPct, avgPasses, avgDurationMs, stoppedJobs, costUsd, estimatedCostUsd, tokensIn and tokensOut; a run with no stored selection adds to the group only. Each abTest group includes cacheReadTokens, cacheCreationTokens and byKind, sorted by kind with null last (missing or invalid stored kind). byKind splits the same stage calls into distinct dispatch jobs, calls, failedCalls, timedOutCalls, input/cache/output tokens, reported costUsd, listPriceCostUsd, listPriceMissingCalls, tierUnknownCalls, requests (request-usage row count; null without rows), and durationMs (null without values). Kinds include plan, plan-study, plan-check, implement, post-push-fix, in-loop-review, post-mortem, post-push:<reviewer id> and roll-up:<reviewer id>; jobs may overlap between kinds. Each abTest group also includes bySize, keyed exactly small, medium, large and unknown; each part has that size's distinct unmoved issues, result jobs, approvedJobs, approvedPct, oneShotPct, avgPasses, reported costUsd, listPriceCostUsd, listPriceMissingCalls and tierUnknownCalls. An issue's size comes from its own newest pr_merge_capture row by merged_at: small when lines (additions + deletions) <= 90 and changed files <= 4, large when lines > 260 or files > 8, and medium otherwise; an issue with no capture, or with a null size input, is unknown. Part issues are the group's distinct unmoved issues, part jobs are the group's result jobs for those issues (a planning entry resolves a downstream job's issue through its stored record or PR link), and part costs come only from the stage's calls of those issues' stage jobs. byModel and every abTest group carry listPriceCostUsd (the estimate of every call, reported or not, at the current price list, applying a price tier per request when request usage is recorded), listPriceMissingCalls (calls with no price row or no token totals) and tierUnknownCalls (calls whose token total may reach a tier whose per-request usage is absent). The list-price estimate uses base rates until a price row has a tier. costUsd stays the reported total and is complete only when estimatedCostUsd is null and both listPriceMissingCalls and tierUnknownCalls are 0. dataStartsAt is the dispatch time of the oldest job in the look-back window, in epoch milliseconds, or null when the window has no job. Optional `days` parameter (default 30) controls the look-back window.";
 
 export const GetFleetReportArgsSchema = z.object({ days: z.number().optional() });
 
@@ -1634,17 +1662,19 @@ function mcpAdminConfig(): AdminConfig {
   };
 }
 
-// One registry for add_project's upsertMappingAction call, built the same way the orchestrator's
-// own boot-time registry is (src/index.ts) — env config plus a live getMappings() closure — and
-// kept as a module singleton so its per-provider caching (src/providers/registry.ts) isn't
-// discarded between calls.
+// One registry for the tools that resolve a project's provider (`add_project`'s
+// upsertMappingAction call and `create_issue`'s create call), built the same way the
+// orchestrator's own boot-time registry is (src/index.ts) — env config plus a live getMappings()
+// closure — and kept as a module singleton so its per-provider caching
+// (src/providers/registry.ts) isn't discarded between calls.
 let sharedProviderRegistry: ProviderRegistry | null = null;
 
 /**
  * Set once at boot (src/index.ts's main()) to the same `ProviderRegistry` the poll loop, the
  * reconciler and the admin HTTP routes share, so `add_project` over MCP invalidates the
  * registry the orchestrator actually reads — the "same as POST /api/mappings" claim in the
- * tool's description holds only when it is the same instance. Restate handlers have no
+ * tool's description holds only when it is the same instance — and `create_issue` resolves
+ * providers from that same instance. Restate handlers have no
  * per-request injection, hence the setter (same pattern as setKgMemoryProvider). A process
  * that never calls it (tests, a boot that failed before the registry existed) falls back to a
  * local instance so the handler still answers.
@@ -1910,7 +1940,7 @@ export const setModelSettingsTool = tool(
 );
 
 export const GET_AB_TEST_SHARE_DESCRIPTION =
-  "Read a project's A/B test share: how often row 2 gets a new issue. Returns { teamKey, every }; 2 is 50/50 and 10 is 90/10. An unknown project answers mapping-not-found.";
+  "Read a project's A/B test share: how often row 2 gets a new issue, and the number each stage uses. Returns { teamKey, every, stages: { planning, implementation, review } }; `every` is the project number, and each `stages` entry is that stage's number; 2 is 50/50 and 10 is 90/10. A save with `stage` changes one stage, and a save with no `stage` sets all three. An unknown project answers mapping-not-found.";
 
 export const GetAbTestShareArgsSchema = z.object({ teamKey: z.string() }).strict();
 
@@ -1931,20 +1961,22 @@ export const getAbTestShareTool = tool(
         content: [{ type: "text", text: "mapping-not-found" }],
       };
     }
-    const every = await ctx.objectClient(ModelAbTestObject, teamKey).getEvery();
+    const shares = await ctx.objectClient(ModelAbTestObject, teamKey).getShares();
+    const answer = { teamKey, ...shares };
     return {
-      structuredContent: { teamKey, every } satisfies AbTestShareAnswer,
-      content: [{ type: "text", text: JSON.stringify({ teamKey, every }, null, 2) }],
+      structuredContent: answer satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify(answer, null, 2) }],
     };
   },
 );
 
 export const SET_AB_TEST_SHARE_DESCRIPTION =
-  "Set a project's A/B test share: row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
+  "Set a project's A/B test share. With `stage`, `every` is the number of that stage; without `stage`, `every` is the project number and the call sets all three stages. Row 2 gets one new issue in every `every` new issues; 2 is 50/50 and 10 is 90/10. In the answer, `every` is always the project number, and `stages` has the number of each stage. Applies to new issues only; issues that already have a row keep it. An unknown project answers mapping-not-found.";
 
 export const SetAbTestShareArgsSchema = z.object({
   teamKey: z.string(),
   every: z.number().int().min(2).max(10),
+  stage: z.enum(STAGE_NAMES).optional(),
 }).strict();
 
 export const setAbTestShareTool = tool(
@@ -1954,10 +1986,11 @@ export const setAbTestShareTool = tool(
     grant: "projects",
     role: "admin",
     operation: "write",
-    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)} every=${input.args.every}`,
+    auditDetail: (input) =>
+      `teamKey=${auditValue(input.args.teamKey)} every=${input.args.every}${input.args.stage === undefined ? "" : ` stage=${input.args.stage}`}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
-    const { teamKey, every } = input.args;
+    const { teamKey, every, stage } = input.args;
     const known = await ctx.run("ab-test-share-mapping", () => Object.hasOwn(getMappings(), teamKey));
     if (!known) {
       return {
@@ -1966,9 +1999,10 @@ export const setAbTestShareTool = tool(
         content: [{ type: "text", text: "mapping-not-found" }],
       };
     }
-    let saved: number;
+    let shares: AbTestShares;
     try {
-      saved = await ctx.objectClient(ModelAbTestObject, teamKey).setEvery(every);
+      shares = await ctx.objectClient(ModelAbTestObject, teamKey)
+        .setEvery(stage === undefined ? { every } : { every, stage });
     } catch (err) {
       if (err instanceof restate.TerminalError && err.code === 400) {
         return {
@@ -1978,9 +2012,10 @@ export const setAbTestShareTool = tool(
       }
       throw err;
     }
+    const answer = { teamKey, ...shares };
     return {
-      structuredContent: { teamKey, every: saved } satisfies AbTestShareAnswer,
-      content: [{ type: "text", text: JSON.stringify({ teamKey, every: saved }, null, 2) }],
+      structuredContent: answer satisfies AbTestShareAnswer,
+      content: [{ type: "text", text: JSON.stringify(answer, null, 2) }],
     };
   },
 );
@@ -2445,10 +2480,24 @@ export const addProjectTool = tool(
   {
     description: ADD_PROJECT_DESCRIPTION,
     input: addProjectArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey ?? "-")}`,
   },
   async (ctx, input): Promise<ToolResponse> => {
+    // A `service` caller must not send extraEnv: the ingress journals the request before the
+    // handler runs, so the value would land in this orchestrator's own journal, and the
+    // control plane must never write a runner environment value there. Refuse before the
+    // `upsert-mapping` step, so nothing is saved and no workflow sync starts. A human or
+    // system caller keeps extraEnv, as before.
+    if (input.caller.kind === "service" && input.args.extraEnv !== undefined) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(400, { error: "extra-env-not-allowed" }),
+        content: [{ type: "text", text: "extra-env-not-allowed" }],
+      };
+    }
     // teamKey/owner/repo/defaultBranch are validated by upsertMappingAction itself (the same
     // 400 text) — no separate pre-check here, unlike the other four writes, whose actions
     // don't validate their own required fields.
@@ -2465,8 +2514,103 @@ export const addProjectTool = tool(
       if (typeof teamKey === "string" && teamKey && mappingRowExists(teamKey)) return null;
       return upsertMappingAction(args, config, registry);
     }, { maxRetryAttempts: 1 });
-    if (result === null) return toolError(`project-exists: ${teamKey}. Use update_project_settings to change it.`);
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    if (result === null) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(409, { error: "project-exists" }),
+        content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
+      };
+    }
+    if (result.status >= 400) {
+      // A save's own 400 stays a plain answer (no isError), as before; the structured
+      // refusal is additive.
+      return {
+        structuredContent: refusalDetail(result.status, result.body),
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    }
+    // Take the five fields by name; the body also holds extraEnv, which must not leave
+    // through the structured answer.
+    const body = result.body;
+    const answer = {
+      teamKey: body.teamKey as string,
+      owner: body.owner as string,
+      repo: body.repo as string,
+      defaultBranch: body.defaultBranch as string,
+      syncJobId: body.syncJobId as number,
+      ...(body.warnings === undefined ? {} : { warnings: body.warnings as string[] }),
+    } satisfies AddProjectAnswer;
+    return {
+      structuredContent: answer,
+      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+    };
+  },
+);
+
+export const CreateIssueArgsSchema = z.object({
+  teamKey: z.string().min(1).max(64),
+  title: z.string().min(1).max(200),
+  body: z.string().min(0).max(20000),
+}).strict();
+
+export const CREATE_ISSUE_DESCRIPTION =
+  "Create one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it (admin role; Linear projects only). Refusals: `mapping-not-found` (unknown teamKey, 404) and `tracker-not-supported` (a Jira or filesystem project, 400). Answers `{ identifier, url }` as `structuredContent` and as JSON text. `pickup-label-case-mismatch` (409): the only usable pickup label differs in case, so no issue is created; fix the label, then retry with a new Idempotency-Key. A failed create is 'not confirmed': Linear can create the issue and then fail to answer.";
+
+export const createIssueTool = tool(
+  {
+    description: CREATE_ISSUE_DESCRIPTION,
+    input: CreateIssueArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "write",
+    auditDetail: (input) => `teamKey=${auditValue(input.args.teamKey)}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { teamKey, title, body } = input.args;
+    // Read the mappings once, and refuse before resolving a provider or making any tracker call.
+    const mappings = getMappings();
+    if (!Object.hasOwn(mappings, teamKey)) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(404, { error: "mapping-not-found" }),
+        content: [{ type: "text", text: "mapping-not-found" }],
+      };
+    }
+    const mapping = mappings[teamKey];
+    if (mapping.ticketingProvider !== "linear") {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(400, { error: "tracker-not-supported" }),
+        content: [{ type: "text", text: "tracker-not-supported" }],
+      };
+    }
+    // The side effect is journaled so a replay does not create a second issue. The label-case
+    // refusal is returned as a value; any other throw leaves the step, and the wrapper turns it
+    // into `isError` text with no structured answer.
+    const created = await ctx.run("create-issue", async () => {
+      const provider = await providerRegistryForTools().forMapping(mapping);
+      if (!provider.createIssue) throw new Error("The project's ticketing provider cannot create an issue");
+      try {
+        const issue = await provider.createIssue(teamKey, { title, body });
+        // Only these two fields leave the step: `id` is internal.
+        return { identifier: issue.identifier, url: issue.url };
+      } catch (error) {
+        if (error instanceof PickupLabelCaseError) return { refused: error.message };
+        throw error;
+      }
+    }, { maxRetryAttempts: 1 });
+    if ("refused" in created) {
+      return {
+        isError: true,
+        structuredContent: refusalDetail(409, { error: "pickup-label-case-mismatch" }),
+        content: [{ type: "text", text: `pickup-label-case-mismatch: ${created.refused}` }],
+      };
+    }
+    const answer = { identifier: created.identifier, url: created.url } satisfies CreateIssueAnswer;
+    return {
+      structuredContent: answer,
+      content: [{ type: "text", text: JSON.stringify(answer) }],
+    };
   },
 );
 
@@ -2957,6 +3101,7 @@ export const BUILTIN_TOOL_HANDLERS = {
   set_project_run_limit: setProjectRunLimitTool,
   start_deploy: startDeployTool,
   add_project: addProjectTool,
+  create_issue: createIssueTool,
   update_project_settings: updateProjectSettingsTool,
   add_model_account: addModelAccountTool,
   get_project_stage_settings: getProjectStageSettingsTool,

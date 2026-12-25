@@ -1,0 +1,20 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "NEWPROJ",
+      "owner": "BuildDownAI",
+      "repo": "new-fixture",
+      "defaultBranch": "main"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: add_project requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

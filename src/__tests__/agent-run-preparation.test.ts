@@ -1848,8 +1848,8 @@ describe("planning other-row fallback", () => {
     }), deps));
     const stored = prep.loadStoredAccountFallbacks("d1")!;
     expect(stored[stage]?.map(e => e.accountProfileId)).toEqual(["api", "sub2"]);
-    if (stage === "planning") expect(stored[stage]![0]).toMatchObject({ otherRow: true });
-    else expect(stored[stage]!.every(e => e.otherRow === undefined)).toBe(true);
+    if (stage === "implementation") expect(stored[stage]!.every(e => e.otherRow === undefined)).toBe(true);
+    else expect(stored[stage]!.map(e => e.otherRow)).toEqual([true, undefined]);
   });
 
   it("drops an other-row entry with an unusable credential and logs it", async () => {

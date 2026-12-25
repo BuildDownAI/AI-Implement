@@ -16,11 +16,11 @@ Every caller `/mcp` sees is resolved to one `Caller` (`src/mcp-identity.ts`): `{
 
 A handler declares its required role separately from its mutability. Most reads are `role: "user"` and every allowlisted identity can see and call them. Every handler states its own operation — there is no role-derived default; privileged reads are `role: "admin"` with `operation: "read"`, so they are admin-only reads and opt out of write audit and idempotency behavior. The wrapper publishes that choice as `mcp.operation` next to `mcp.role`. `list_projects` and `get_project_binding` both select their fields explicitly and omit `extraEnv`, so runner environment values never leave through a read.
 
-A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` Restate service that publishes `operation: "write"` in its `mcp.operation` metadata — the door keeps no tool list, it reads each handler's published operation. Both doors ask `toolOperation()` (`src/restate/tools-client.ts`) for that operation only when the caller supplies an idempotency key, and attach the key only for a write. Write handlers declare their role in their `mcp.role` metadata (`tool()`, `src/restate/tools.ts`): every write declares `role: "admin"` except `unpark_issue`, which declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). The role is asserted inside that wrapper, not by the adapter, so the check holds regardless of which entry point reaches the handler. The twenty-nine write handlers are the whole write surface: there is no tool that calls an arbitrary admin route, and every mutation not among them — allowlist edits, secret writes, deploys, page grants — stays on the admin API and its UI.
+A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` Restate service that publishes `operation: "write"` in its `mcp.operation` metadata — the door keeps no tool list, it reads each handler's published operation. Both doors ask `toolOperation()` (`src/restate/tools-client.ts`) for that operation only when the caller supplies an idempotency key, and attach the key only for a write. Write handlers declare their role in their `mcp.role` metadata (`tool()`, `src/restate/tools.ts`): every write declares `role: "admin"` except `unpark_issue`, which declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). The role is asserted inside that wrapper, not by the adapter, so the check holds regardless of which entry point reaches the handler. The thirty write handlers are the whole write surface: there is no tool that calls an arbitrary admin route, and every mutation not among them — allowlist edits, secret writes, deploys, page grants — stays on the admin API and its UI.
 
 A caller's role satisfies a handler's declared role when it equals that role or is `admin` (the same superset rule `docs/access-model.md` § Roles uses). A caller whose role does not satisfy it gets a tool result with `isError: true` and the text `forbidden: <tool> requires the <role> role`; a grant-only tool instead requires `forbidden: <tool> requires the <grant> grant`, so even an admin is refused when `grantOnly` is declared and the grant is absent. A `service` caller is refused on every write when the role alone would have admitted it but it holds no matching declared grant — its `user` role is never enough — with the text `forbidden: <tool> is not available to a machine caller`; a write that declares a grant is open to a service caller that holds it. `tools/list` also omits the tools the caller's role and grants cannot use, but the check inside `tool()` is the boundary. Each write call, allowed or refused, is logged as one line with the actor's email, the tool, the role, and the result — written by the wrapper itself, so a call that reaches a handler through `POST /api/tools/<name>` or `callToolAsSystem` (see "Entry points" below) is audited too, not just a call through `/mcp`. (Mechanism: [AII-381](https://linear.app/eudoxus/issue/AII-381/mcp-write-tier-admin-role-tools-add-project-set-runner-mode-pause), moved onto the tools service by [AII-713](https://linear.app/eudoxus/issue/AII-713/migrate-the-declared-mcp-writes-into-the-tools-service-as-durable); the machine rule is [AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out); decision record: ADR 015.)
 
-`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant; for a `service` caller on a write, only the grant admits it, because the role alone (always `user`) is not enough. Eleven production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings` and `set_ab_test_share` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other nine grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings` and `set_ab_test_share` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
+`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant; for a `service` caller on a write, only the grant admits it, because the role alone (always `user`) is not enough. Thirteen production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project` and `create_issue` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other eleven grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project` and `create_issue` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
 
 ## Which client holds which token
 
@@ -54,7 +54,7 @@ An identity's ability to keep using its current or next token:
 Tools come from two places and are merged into one list:
 
 * **`get_session_identity`**, the one tool the door itself serves, because it reports the door's own state for this request.
-* **Every other tool** is a handler on the `orchestratorTools` Restate service (`src/restate/tools.ts`, `docs/restate.md` § "The tools service"), discovered from Restate's admin API on each `tools/list` and called through the ingress on `tools/call`. Ordinary reads (`get_*`, `list_*`, and the seven `kg_*` tools) are `role: "user"`; privileged reads are `role: "admin"` with explicit read operation semantics; all twenty-nine declared write handlers publish `operation: "write"`, `import_environment_credential` included, and twenty-eight of them declare `role: "admin"` — `unpark_issue` declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). Every tool's role and operation live on the handler's own `mcp.role`/`mcp.operation` metadata; alternate grants and grant-only admission are published as `mcp.grant`/`mcp.grantOnly` and discovery applies the same admission rule as the handler, asserted inside the shared `tool()` wrapper; neither door keeps a tool list. A `service` caller is hidden from every write it does not hold a declared grant for, even when its `user` role matches.
+* **Every other tool** is a handler on the `orchestratorTools` Restate service (`src/restate/tools.ts`, `docs/restate.md` § "The tools service"), discovered from Restate's admin API on each `tools/list` and called through the ingress on `tools/call`. Ordinary reads (`get_*`, `list_*`, and the seven `kg_*` tools) are `role: "user"`; privileged reads are `role: "admin"` with explicit read operation semantics; all thirty declared write handlers publish `operation: "write"`, `import_environment_credential` included, and twenty-nine of them declare `role: "admin"` — `unpark_issue` declares `role: "user"` ([AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out)). Every tool's role and operation live on the handler's own `mcp.role`/`mcp.operation` metadata; alternate grants and grant-only admission are published as `mcp.grant`/`mcp.grantOnly` and discovery applies the same admission rule as the handler, asserted inside the shared `tool()` wrapper; neither door keeps a tool list. A `service` caller is hidden from every write it does not hold a declared grant for, even when its `user` role matches.
 
 The `kg_*` handlers call the KG sidecar through `MemoryProvider.callKgTool` (`src/kg-provider.ts`) rather than proxying the HTTP request; absent a provider, or when the provider lacks the tool's capability, the handler answers a tool result with `isError: true` and the same text `/mcp` always used, and `tools/list` omits those tools. When Restate itself is unreachable, a handler call — read or write — answers `503 restate-unavailable` and the discovered tools drop out of `tools/list` until it recovers. A write carries a Restate idempotency key only when the caller supplies one explicitly via the MCP `_meta` extension point — `params._meta.idempotencyKey` on `tools/call`, validated against `^[A-Za-z0-9._:-]{1,128}$` (a key outside that shape answers `-32602` and the tool never runs; the shape is shared with `src/admin.ts` via `IDEMPOTENCY_KEY_SHAPE`, `src/mcp.ts`) — prefixed with the caller's identity (`scopeIdempotencyKey`, `src/mcp.ts`, so two callers that reuse one literal key cannot collide; the caller's own key stays the suffix) and forwarded as `deps.idempotencyKey` to `callTool` (`src/mcp.ts`). Whether the call is a write comes from the handler's published `mcp.operation` through `toolOperation()`; a read, an unknown handler, or a failed discovery ignores the key and the call is still sent. `/mcp` never derives one: it is stateless (no session id, and an MCP client restarts its JSON-RPC ids on every connection), so nothing in the request names "one connection's attempt at this call" except what the caller states. Omitting `_meta.idempotencyKey` means no key at all — the write runs every time, which is correct for a stateless door where a repeat is ordinarily a new intent, not a lost-response retry. Reads ignore the field entirely, valid or not. `POST /api/tools/<name>` (`src/admin.ts`) honours the same contract via an `Idempotency-Key` request header, for a caller such as CI with no MCP client.
 
@@ -87,7 +87,7 @@ Reads, orchestrator-native:
 | `get_kg_status` | user | KG refresh rail state: stage, served stamp, materialize path, last refresh outcome and gate, plus `kgUnavailable` + `sidecar` (same shape as `get_tenant_health`). `stage` is derived, not stored: with no in-flight marker on the `KgRepo` object it comes from `lastRefresh` (none → `idle`; `ok` → `serving`; a failed `answers`, `vectors`, `canary`, or `stamp` gate → `reverted`; gate `ingest-needed` → `idle`; any other failure → `failed`); with a marker it comes from the `KgRefresh` workflow's `step` (a null `step` — the workflow has not journaled one yet — `reserve`, `dispatch` → `checking`, as `kgStageForStep` in `src/restate/tools.ts` maps it; `await-progress`, `cancelling`, `dry-run-report`, and the `watch-*` and `reconcile-*` polling steps → `ingest-running`; `merge`, `delete-branch` → `snapshot-landed`; every later step → `staging`). When the workflow's `status()` names a `runnerStep`, the result gains `runnerStep: { id, status }` and `stage` comes from `kgStageForRunnerStep` instead: `clone`, `kg-scope-reconcile`, `dependency-auth`, `clone-code-repo`, `clone-secondary-repos`, `kg-tracker-data` → `checking`; `kg-ingest` → `ingest-running`; `kg-snapshot-push` → `snapshot-landed` once `passed`, else `ingest-running`. After a refresh ends, `lastRefresh.steps` holds the table of every runner step the workflow saw (`id`, `status`, `startedAt`, `endedAt`, `durationMs`), in pipeline order; a step the runner never reported is absent. When `lastRefresh.held` is true, a `kg-snapshot-push` step stored as `failed` reads `held` in this answer (also used by `GET /api/kg/status`); the stored record stays unchanged. `currentRun: { triggerId, step, decisions, held } | null` is filled from the in-flight run's `KgRefresh.status()` (no extra call) and is `null` with no run in flight or when the workflow cannot be read. At step `decision` with the `decide` promise unresolved, `decisions` is `["accept", "cancel"]`, `held` is `{ snapshotPr, partTable, decideBy }`, and `stage` is `awaiting-decision` ahead of the `runnerStep` rule; once decided `decisions` is `[]` and `stage` reads `staging`. When the workflow cannot be read, the marker alone is the truth and `stage` reads `ingest-running`. `running` is true exactly when the marker is present. `restate: { service: "KgRefresh", key } | null` names the workflow to look up in the journal, the key of the Restate UI link `/ui/workflows/KgRefresh/<key>`: the in-flight marker's `triggerId`, else the last refresh's `dispatchId`, else `null` (records written before this field carry none). `flyMachine` is the `kg-refresh` Fly machine profile the next refresh will use: `{ cpuKind, cpus, memoryMb, idleTimeoutMs, source }`, with `source` `profile` or `default`. |
 | `get_runner_mode` | user | Global runner mode and its source |
 | `get_model_settings` | user | Requires `backend` (fly-machines, github-actions, local-docker); returns that runner’s full map as JSON text in the first text item, or defaults before its first save. A second text item holds `{ "allowedKeys": [...] }`: every key an entry may carry, each with its `name`, `description`, `valueType` and `harness`. |
-| `get_ab_test_share` | user | Requires `teamKey`. Returns `{ teamKey, every }`, the project's A/B test share: row 2 gets one new issue in every `every` new issues (2 is 50/50, 10 is 90/10; absent means 2). Unknown project: `isError: true`, `mapping-not-found`. |
+| `get_ab_test_share` | user | Requires `teamKey`. Returns `{ teamKey, every, stages: { planning, implementation, review } }`: the project's A/B test share, where `every` is the project number and each `stages` entry is the number that stage uses (a stage with no number of its own uses the project number). Row 2 gets one new issue in every `every` new issues (2 is 50/50, 10 is 90/10; absent means 2). Unknown project: `isError: true`, `mapping-not-found`. |
 | `get_runner_backend` | user | A backend's deployment-wide settings from the `RunnerBackend` object: `backend` (`fly-machines` gives `{ app, region }`; `github-actions` gives `{}`), or `null` before anything was stored |
 | `get_pipeline_schedule` | user | A pipeline's schedule from the `PipelineSchedule` object: `pipeline` (`kg-refresh`) gives `{ pipeline, schedule, nextOccurrence }`. `schedule` is `null` when none was set, which means off; `nextOccurrence` is `null` when the schedule is off. With no KG composition bound (no KG source repo) it answers without calling the object, adding `available: false` |
 | `list_projects` | user | Every project mapping with its settings, minus `extraEnv` |
@@ -125,7 +125,7 @@ Writes, declared:
 | `set_fly_machine_profile` | admin | Sets a pipeline's Fly machine profile on the `FlyMachineProfile` Restate object: `pipeline` (required, e.g. `kg-refresh`), plus `cpuKind` (`shared`, `performance`), `cpus` (1, 2, 4, 8, 16), `memoryMb` (256-65536), `idleTimeoutMs` (at least 60000). Given fields merge into the stored profile and the merged result is validated (`performance` needs 2048 MB per CPU); an invalid value answers 400 naming the field. Returns `{ config, source }`, where `source` is `profile` (set by an admin) or `default` (the built-in default). Applies to the next run, not one in flight. The old `set_kg_fly_machine` settings row is seeded into the object once at boot, then deleted. |
 | `set_run_profile` | admin | Sets a pipeline's run profile on one backend: `pipeline` (required, e.g. `kg-refresh`), `backend` (`fly-machines` writes `FlyMachineProfile`, `github-actions` writes `GhaRunProfile`), and `patch`, a partial config merged into the stored profile. `fly-machines` takes the fields of `set_fly_machine_profile`; `github-actions` takes `jobTimeoutMinutes` (an integer 10 to 360, sent as the `job_timeout_minutes` dispatch input). An unknown field or invalid value answers 400. Returns `{ config, source }`. Applies to the next run, not one in flight. `set_fly_machine_profile` is a thin alias for the `fly-machines` backend. |
 | `set_model_settings` | admin | Requires `backend`, nonempty `model`, and object or null `entry`; saves or removes one model and returns the runner’s full map as JSON text. Missing or unknown backend, empty model, and extra arguments (including the old settings argument) are refused before the handler runs with Restate ingress 400; the doors show that error as an isError envelope. Entries that fail checkModelSettings return the JSON 400 envelope. `entry` also accepts JSON text that parses to an object or null; invalid JSON or any other parsed type returns a JSON 400 envelope without saving. A successful save adds a second text item, `{ "results": { "<key>": { "status": ..., "reason"?: ... } } }`, with one result per key of the saved entry and one dotted result `<key>.<name>` for each nested name of `codexConfig` or `turnLimits` (unknown keys read `unsupported` with reason `unknown_setting`); a top-level key that contains a dot is refused with a 400 envelope because dotted names are reserved for nested results; a removal (`entry: null`) and every 400 envelope answer with one text item. Also reachable with the control plane's `projects` grant (`orchestrator:projects`). |
-| `set_ab_test_share` | admin | Requires `teamKey` and `every`, a whole number from 2 to 10. Saves the project's A/B test share and returns `{ teamKey, every }`. Row 2 gets one new issue in every `every`; 2 is 50/50 and 10 is 90/10; it applies to new issues only. Values outside 2 to 10, non-integers and extra arguments are refused before the handler runs with Restate ingress 400. Unknown project: `isError: true`, `mapping-not-found`. Also reachable with the control plane's `projects` grant (`orchestrator:projects`). |
+| `set_ab_test_share` | admin | Requires `teamKey` and `every`, a whole number from 2 to 10, and an optional `stage` (planning, implementation, review). Saves the project's A/B test share and returns `{ teamKey, every, stages: { planning, implementation, review } }`. With `stage`, it saves that stage's number only; with no `stage`, it saves the project number and sets all three stages. `every` in the answer is the project number, not the number in the call. Row 2 gets one new issue in every `every`; 2 is 50/50 and 10 is 90/10; it applies to new issues only. Values outside 2 to 10, non-integers, an unknown `stage` and extra arguments are refused before the handler runs with Restate ingress 400. Unknown project: `isError: true`, `mapping-not-found`. Also reachable with the control plane's `projects` grant (`orchestrator:projects`). |
 | `set_runner_backend` | admin | Sets a backend's deployment-wide settings on the `RunnerBackend` Restate object: `backend` (`fly-machines`, `github-actions`) and `patch` (`app`, `region` for `fly-machines`; no fields for `github-actions`). Given fields merge into the stored state; an unknown backend or field answers 400. No secret is accepted. The Settings page writes through this tool. |
 | `set_pipeline_schedule` | admin | Sets a pipeline's daily schedule on the `PipelineSchedule` Restate object: `pipeline` and `patch` (`enabled`, `time` as `HH:MM`, `zone` as an IANA name). Given fields merge into the stored schedule; a bad time or zone, an unknown pipeline, or an unknown field answers 400 naming the field, and nothing is stored. The Knowledge Graph Pipelines page writes through this tool. |
 | `start_deploy` | admin | Starts a self-deploy of this orchestrator through `SelfDeploy.start`; also reachable with the control plane's `orchestrator:deploy` token ([AII-1612](https://linear.app/eudoxus/issue/AII-1612)). Request: `POST /api/tools/start_deploy` with body `{ "args": { "branch": "testing" \| "main", "requestedBy": string (1..200 characters) } }`; no other argument is accepted (an unknown key or another `branch` is the route's 400 `isError`). Success: `{ deployId, commit, image, alreadyActive }`. **Reads shared `SelfDeploy.status` first: during `draining`, `applying` or `verifying`, returns the active deploy immediately with `alreadyActive: true`, without calling or queueing `SelfDeploy.start`.** When no deploy is active, calls `SelfDeploy.start`, which retains its own `alreadyActive` check for concurrent callers that pass the status pre-check together. `SelfDeploy.start` sets the self-deploy hold, except with the option `buildOnFly` on, where the images build first with no hold and the hold is set when the build ends (`selfDeploy.phase` is `draining` throughout); a retry during a drain reads shared status and answers `alreadyActive: true` with the same `deployId`. A refusal is one fixed code as the error text (`isError: true`, not JSON): `image-not-published` (never with `buildOnFly` on), `head-unknown` or `not-configured`; a caller without the admin role or the deploy grant gets `forbidden: start_deploy requires the admin role`. A human `user` and a token with only `orchestrator:read` are refused. It is a write: it carries an idempotency key, so two calls with one key and no active deploy run `SelfDeploy.start` once. Progress is `get_deploy_posture`'s `selfDeploy`, which also answers during a hold (`selfDeploy.phase` is `draining` while the deploy drains). Recorded exchanges (`started`, `already-active`, `image-not-published`, `read-scope-refused`, `invalid-args`) are in [contracts/start_deploy/](contracts/start_deploy/), the request rules in [contracts/start_deploy/args.schema.json](contracts/start_deploy/args.schema.json); `src/__tests__/deploy-tools-contract.test.ts` fails when a response differs and `UPDATE_CONTRACT_FIXTURES=1` rewrites them. |
@@ -139,7 +139,8 @@ Writes, declared:
 | `set_project_agent_mode` | admin | Arguments: `{ teamKey: string, mode: "configured" \| "legacy" }` (strict). Changes the project mode without inspection. Success text: JSON `{ teamKey, agentMode }`. Refusals: `isError: true` with bare text `mapping-not-found` or `resolution-failed`. |
 | `set_project_execution_mode` | admin | Arguments: `{ teamKey: string, mode: "fly-machines" \| "github-actions" }` (strict). Changes only the project's `execution_mode`; every other mapping field, Extra Env included, is left as stored. Success text: JSON `{ teamKey, executionMode }`. Refusals: `isError: true` with bare text `mapping-not-found`, or `fly-not-eligible: <reason>` when Fly cannot run the project (no sessions app, a bedrock provider, or the GitHub-Actions-only full-access opt-in). Runs in flight keep their backend; the next dispatch uses the new mode. |
 | `apply_creation_settings` | admin | Arguments: `{ settings: { "<name>": "<value>" } }` (strict; 1 to 32 names, each matching `^[a-zA-Z][a-zA-Z0-9]{0,63}$`, each value 1 to 64 characters). Applies the creation settings the control plane sends when it creates an orchestrator, and again when an admin presses Apply. Success text: JSON `{ results: { "<name>": { status, reason? } } }`, one entry per sent name, `status` one of `applied`, `unchanged`, `skipped`, `unsupported`, and `reason` at most 64 characters. An unknown name or a bad value is `unsupported` for that name only; the call does not fail as a whole. Idempotent: a second call with the same settings reports `unchanged` where the first reported `applied`. |
-| `add_project` | admin | Same as `POST /api/mappings`, the upsert behind the admin UI's New project stepper, but creates only. An existing `teamKey` is refused with `isError: true` and the exact text `project-exists: <teamKey>. Use update_project_settings to change it.`; nothing is saved and no workflow sync starts. Use `update_project_settings` to change an existing project. |
+| `add_project` | admin | Same as `POST /api/mappings`, the upsert behind the admin UI's New project stepper, but creates only. An existing `teamKey` is refused with `isError: true` and the exact text `project-exists: <teamKey>. Use update_project_settings to change it.`; nothing is saved and no workflow sync starts. Use `update_project_settings` to change an existing project. Also reachable with the control plane's `projects` grant (`orchestrator:projects`); a `service` caller must not send `extraEnv`. Recorded exchanges and the argument schema are in [contracts/add_project/](contracts/add_project/), described under [Project tools](#project-tools). |
+| `create_issue` | admin | Creates one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it. Strict args: `{ teamKey: string, title: string, body: string }` (1–64, 1–200, 0–20000 characters). Also reachable with the control plane's `projects` grant (`orchestrator:projects`). Answers `structuredContent` `{ identifier, url }` and the same object as JSON text. Refusals: `isError: true` with `mapping-not-found` (unknown teamKey, 404) or `tracker-not-supported` (a Jira or filesystem project, 400), neither of which makes a Linear call, or `pickup-label-case-mismatch` (409: the only usable pickup label differs in case, so no issue is created). A failed create is **not confirmed** — Linear can create the issue and then fail to answer. The write runs in one journaled `create-issue` step under the one-attempt policy; repeating a call needs the same `Idempotency-Key` (and a new key once an `isError` answer is kept for the old one). Recorded exchanges and the argument schema are in [contracts/create_issue/](contracts/create_issue/), described under [Project tools](#project-tools). |
 | `update_project_settings` | admin | Arguments: `{ teamKey: string, settings: object, dryRun?: boolean }` (strict at both levels; `settings` takes every `add_project` setting except `teamKey`, `owner`, `repo`, `extraEnv`, `ticketingProvider` and `ticketingConfig`, derived from the same schema, with `awsRegion` and `referenceRepos` also accepting null to clear). Changes only the named settings and keeps every other stored value; null resets a nullable setting to its default. Runs the admin save's own `buildMappingFromBody` validation, so both doors refuse the same values. `dryRun: true` validates and reports the changes with no write and no sync. Success text: JSON `{ teamKey, dryRun, changed: { <field>: { from, to } } }`, plus `syncJobId` when `defaultBranch`, `workflowFile` or `planningWorkflowFile` changed and a workflow sync started. Refusals: `isError: true` with bare text `no-settings` or `mapping-not-found`, the save's message for a refused value, or `fly-not-eligible: <reason>` when the change would put a project that cannot use Fly on `fly-machines`. Extra Env never appears in the reply or the audit line. |
 | `trigger_workflow_sync` | admin | Same as `POST /api/mappings/<teamKey>/sync-workflows`: re-sync the workflow templates for one project. |
 | `clear_dispatch_dedup` | admin | Same as `DELETE /api/dedup/<issueId>`: clear a dedup entry so the issue can be re-dispatched. |
@@ -185,8 +186,8 @@ The control plane uses `set_project_agent_mode` for [CON-137](https://linear.app
 A token with `orchestrator:projects` receives the `projects` grant and keeps the
 `service` identity's `user` role. This grant authorizes the project tools —
 `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`,
-`get_project_stage_settings`, `set_project_stage`, `set_model_settings` and
-`set_ab_test_share` — and nothing else; it cannot start a deploy. A
+`get_project_stage_settings`, `set_project_stage`, `set_model_settings`,
+`set_ab_test_share`, `add_project` and `create_issue` — and nothing else; it cannot start a deploy. A
 deploy-only or read-only token cannot change project modes or model setup.
 
 A token with `orchestrator:secrets` receives the `secrets` grant and keeps the
@@ -253,15 +254,16 @@ with `UPDATE_CONTRACT_FIXTURES=1`. The control-plane consumer copies these files
 ### Model setup tools
 
 Six tools let the control plane read and change an orchestrator's model setup. Their
-exchanges were recorded on 2026-12-18. Each is `POST /api/tools/<name>` with its
+exchanges were recorded on 2026-12-18, and the two A/B test tools' exchanges again on
+2026-12-24 for the per-stage share. Each is `POST /api/tools/<name>` with its
 arguments inside `args`; nothing outside `args` is read. The four tools that declare
 the `projects` grant — `get_project_stage_settings`, `set_project_stage`,
 `set_model_settings` and `set_ab_test_share` — admit a control-plane token with
 `orchestrator:projects` in addition to the admin role; a token with only
 `orchestrator:read` is refused with `forbidden: <tool> requires the admin role`.
 `get_model_settings` and `get_ab_test_share` stay readable by any valid token.
-The text answers are unchanged; each answer also carries `structuredContent` for a
-code caller.
+The two A/B test tools' text answers now also carry `stages`; every answer carries
+`structuredContent` for a code caller.
 
 - `get_model_settings`: args `{ backend }`, with `backend` one of `fly-machines`,
   `github-actions` and `local-docker`. `structuredContent` is `{ backend, settings }`,
@@ -271,9 +273,13 @@ code caller.
   or JSON text representing one. `structuredContent` is `{ backend, settings, results? }`,
   with `results` only when the text answer has its second item. One entry is replaced
   and every other entry is kept.
-- `get_ab_test_share`: args `{ teamKey }`. `structuredContent` is `{ teamKey, every }`.
-- `set_ab_test_share`: args `{ teamKey, every }`, `every` a whole number from 2 to 10.
-  `structuredContent` is `{ teamKey, every }`.
+- `get_ab_test_share`: args `{ teamKey }`. `structuredContent` is
+  `{ teamKey, every, stages: { planning, implementation, review } }`.
+- `set_ab_test_share`: args `{ teamKey, every, stage? }`, `every` a whole number from 2 to
+  10 and `stage` one of planning, implementation and review. `structuredContent` is
+  `{ teamKey, every, stages: { planning, implementation, review } }`. With `stage`, only
+  that stage's number changes; with no `stage`, the project number and all three stages
+  are set.
 - `get_project_stage_settings`: args `{ teamKey }`. `structuredContent` is
   `{ teamKey, agentMode, revision, stages?, accounts }`, the same fields as the text.
 - `set_project_stage`: args `{ teamKey, stage, ... }`. `structuredContent` is the 200
@@ -305,6 +311,100 @@ Recorded argument schemas and exchanges live in
 `provider-merge-<backend>` recordings use literal maps, never the built-in defaults;
 the provider-merge scenarios replace `body.provider` of `test/merge-model` and keep
 `test/current-model`.
+
+### Project tools
+
+Four tools let the control plane add a project to an orchestrator, create an issue in one,
+read an issue's dispatch status, and list its projects. Their exchanges were recorded on
+2026-12-24. Each is `POST /api/tools/<name>` with its arguments inside `args`; nothing outside
+`args` is read. `add_project` and `create_issue` declare the `projects` grant, so a
+control-plane token with `orchestrator:projects` may call them; a token with only
+`orchestrator:read` is refused with `forbidden: add_project requires the admin role` (or
+`create_issue` in place of the name). `list_projects` and `get_issue_dispatch_status` are
+reads that any valid token may call. The existing text answers are unchanged; each answer also
+carries `structuredContent` for a code caller.
+
+```json
+{ "args": { "teamKey": "BDS", "owner": "BuildDownAI", "repo": "skills", "defaultBranch": "main" } }
+```
+
+- `add_project`: args are the upsert body's fields — `teamKey`, `owner`, `repo`,
+  `defaultBranch` and every optional project setting. On success `structuredContent` is
+  `{ teamKey, owner, repo, defaultBranch, syncJobId }`, plus `warnings` when the save
+  supplies them. Only these fields leave: the save body also holds `extraEnv`, and a
+  runner environment value must never leave through an answer. A save's own 400 gives
+  `structuredContent` `{ refused: { status, error?, code? } }` and stays a plain answer
+  with no `isError`. An existing project gives `isError: true`, the text
+  `project-exists: <teamKey>. Use update_project_settings to change it.`, and
+  `{ refused: { status: 409, error: "project-exists" } }`.
+- **`extraEnv` from a `service` caller is refused.** A `service` caller (the control
+  plane) that sends `extraEnv` — including `{}` — gets `isError: true`, the text
+  `extra-env-not-allowed`, and `{ refused: { status: 400, error: "extra-env-not-allowed" } }`.
+  The check runs first, before the save: nothing is stored and no workflow sync starts.
+  The value has already reached this orchestrator's journal, because the ingress journals
+  the request; the refusal prevents its use, not its recording, so the control plane must
+  never send it. A human or system caller keeps `extraEnv`, as before, and it is still
+  absent from the structured answer.
+- `create_issue`: strict args `{ teamKey, title, body }` — `teamKey` 1 to 64 characters,
+  `title` 1 to 200, `body` 0 to 20000. It creates one **top-level** issue in the Linear
+  project's team (the mapping key is the team key), carrying the pickup label, and adds no
+  parent, project, assignee, state or priority. Success `structuredContent` is
+  `{ identifier, url }`, and the text is the same object as compact JSON. Only Linear
+  projects are supported: a Jira or filesystem mapping gives `isError: true`, the text
+  `tracker-not-supported`, and `{ refused: { status: 400, error: "tracker-not-supported" } }`;
+  an unknown `teamKey` gives `isError: true`, the text `mapping-not-found`, and
+  `{ refused: { status: 404, error: "mapping-not-found" } }`. Neither of these two refusals
+  makes a Linear call. The create runs in one journaled `create-issue` step under the one-attempt policy, so
+  a replay of the invocation does not create a second issue.
+- **A failed `create_issue` is "not confirmed".** Linear can create the issue and then fail to
+  answer, so the caller cannot tell whether it exists. Repeat a 503 or a lost connection with
+  the **same** `Idempotency-Key`: the route gives a repeated key the first answer. An `isError`
+  answer from the create step is kept for its key, so repeating with that key cannot recover:
+  look in Linear for the issue first, then use a **new** key. There is no exactly-once promise
+  across a restart between Linear's write and the stored answer.
+- **Label case.** The poll compares the pickup label name exactly, so `create_issue` attaches
+  only a label with that exact name, the team's own before a workspace one. When the only
+  usable label (team or workspace) differs in case, it gives `isError: true`, a text that
+  starts `pickup-label-case-mismatch:` and names both labels and the remedy, and
+  `{ refused: { status: 409, error: "pickup-label-case-mismatch" } }`. This refusal is
+  certain: no label and no issue was created. Rename the label to the exact name, or change
+  the pickup label on `/admin#settings`, then retry with a **new** `Idempotency-Key`, because
+  the old key keeps the refusal. With no usable label in any case, the exact one is created.
+- `list_projects`: args `{}`. `structuredContent` is `{ projects }`, the same array the
+  text holds, with the same entries. It never carries `extraEnv`.
+- `get_issue_dispatch_status`: args `{ identifier }`. For a non-empty `identifier`,
+  `structuredContent` is `{ identifier, inFlight, recentDispatches }`, taken by name from the
+  same object the text holds. Each `recentDispatches` entry is
+  `{ dispatchedAt, phase, status, conclusion, prUrl, failureMessage }`, newest first, at most
+  five entries. `inDedupWindow`, `dedupEntry`, `mergeVerdict`, `breakers` and
+  `projectSetupChecks`, and each entry's `id` and `repo`, stay in the text only. `prUrl` is
+  the URL stored on that dispatch, or `null`; `null` does not prove that no pull request
+  exists, because the row can get its URL after the pull request opens, and a set `prUrl`
+  does not mean success, because a failed run can have a draft pull request.
+  `failureMessage` can be `null` on a failed dispatch; use `conclusion` then. `inFlight` is
+  true only when one of the newest five dispatches is `dispatched` or `running`; false does
+  not mean finished — it is also false before the first dispatch and between phases, so read
+  `recentDispatches` too. Every field can change until the job ends; after that, a late
+  review can still change `conclusion`, and a new dispatch adds an entry. An absent or empty
+  `identifier` gives the unchanged text `{ "error": "identifier is required and must be a
+  non-empty string" }` with no `isError`, and `structuredContent`
+  `{ refused: { status: 400, error } }`, where `error` is that same message. An unknown
+  identifier is not a refusal: it answers `inFlight: false` and an empty `recentDispatches`.
+
+A wrapper `forbidden` answer, an ingress 400 (an argument of the wrong type), and a
+thrown handler error carry text and `isError` only, with no `structuredContent`; the
+control plane must handle a missing `structuredContent`.
+
+Recorded argument schemas and exchanges live in [contracts/add_project/](contracts/add_project/)
+(`ok`, `refused`, `project-exists`, `invalid-args`, `read-scope-refused`,
+`extra-env-refused`), [contracts/create_issue/](contracts/create_issue/) (`ok`,
+`mapping-not-found`, `tracker-not-supported`, `pickup-label-case-mismatch`, `invalid-args`,
+`read-scope-refused`) and
+[contracts/list_projects/](contracts/list_projects/) (`ok`, `empty`) and
+[contracts/get_issue_dispatch_status/](contracts/get_issue_dispatch_status/) (`ok`,
+`in-flight`, `unknown`, `missing-identifier`).
+`src/__tests__/project-tools-contract.test.ts` fails when an answer differs, and
+`UPDATE_CONTRACT_FIXTURES=1` rewrites them.
 
 ### Monitor tools: health and fleet
 
@@ -344,7 +444,13 @@ excludes `test-org/%` repos. The response has:
 * `byRepo`: per-repo `repo`, `jobs`, `issues`, `completed`, `failed`, `merged`,
   `avgPasses`, `costUsd` and `estimatedCostUsd` (USD). `merged` is the number of
   distinct merged issues of the repo, not the number of dispatch jobs (a merged issue
-  is one with a `dispatched` `reconciliation_queue` row). Both cost fields come from the
+  is one with a `dispatched` `reconciliation_queue` row, or a parent issue whose
+  roll-up is merged — recorded by its roll-up marker, in `feature` or `multi-issue`
+  mode). The marker is read with a `SELECT` only: these tools never create the
+  `settings` table, and a database without it finds no handled roll-up marker. The
+  `reconciliation_queue` rule is unaffected, so a merged issue still counts as merged
+  whether or not the table exists. Both
+  cost fields come from the
   same calls as `byModel`, planning included: `costUsd` is the reported cost and
   `estimatedCostUsd` the estimate of the calls that report none.
 * `byProvider`: one entry for each pair of `model` and OpenRouter `provider`, over the
@@ -385,11 +491,13 @@ excludes `test-org/%` repos. The response has:
   reason of `no-second-row`, a stored chosen entry index differing from the row
   (0 for first, 1 for second), or a call of the stage under test on another model or
   provider than the stored selection marks its issue moved within that group.
-  A call of the kind `plan-check` is the exception: when the planning list carries an
-  `otherRow` mark it deliberately uses a different model (the first fallback entry whose
-  model differs from the planner's current model); otherwise it uses the stage's own
-  account and model. Either way it does not move the issue, and its cost and tokens stay
-  in the row that planned the issue under that kind.
+  The calls of the kinds `plan-check`, `post-push:review-check` and `roll-up:review-check`
+  are the exceptions: when the stage's list carries an `otherRow` mark such a call's
+  first attempt deliberately uses a different model (the first fallback entry whose model
+  differs from the stage's current model); otherwise, and on the review check's one
+  account-fallback retry, it uses the stage's own account and model. Either way it does
+  not move the issue, and its cost and tokens stay in the row that planned or reviewed the
+  issue under that kind.
   This includes a change to the stored stage fallback model on the same account.
   A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
@@ -423,16 +531,38 @@ excludes `test-org/%` repos. The response has:
   `stageJobs` counts jobs of the stage under test and `stageAvgDurationMs` averages
   its completed jobs' durations; for a planning entry they are the planning run's
   values, while for implementation and review entries they repeat `jobs` and `avgDurationMs`.
-  Each group also has `selections`, one entry per stored provider and model among its
-  unmoved runs, with the keys `provider`, `model` and `jobs` (the number of those runs
-  with that selection). A run with no stored selection adds no entry. Entries are
-  distinct after the same normalization as the labels and sort by `jobs` high to low,
-  then by `provider`, then by `model`, each as text. When every unmoved run has a
-  stored selection, the entries' `jobs` add up to `stageJobs`; when some have none,
-  the sum is smaller. For a planning entry these are planning jobs, while the group's
-  `jobs` is the implementation result count. `provider` and `model` stay `null` when
-  the eligible stored values differ; they are computed independently, so a group whose
-  runs share a model but differ in provider keeps its model and has a null provider.
+  Each group also has `selections`, one entry per stored model among its
+  unmoved runs, with the keys `provider`, `providers`, `model`, `jobs` (the number of those runs
+  with that model) and `results`. A run with no stored selection adds no entry.
+  Entries are distinct after the same normalization as the labels and sort by `jobs`
+  high to low, then by `provider`, then by `model`, each as text. A model that ran on
+  two providers is one entry: its `providers` lists each provider once in text order,
+  its `provider` is the same names joined with `, `, and its figures cover both. When every unmoved
+  run has a stored selection, the entries' `jobs` add up to `stageJobs`; when some
+  have none, the sum is smaller. For a planning entry these are planning jobs, while
+  the group's `jobs` is the implementation result count. The group's `provider` and
+  `model` stay `null` when the eligible stored values differ; they are computed
+  independently, so a group whose runs share a model but differ in provider keeps its
+  model and has a null provider.
+  `results` gives that selection its own figures over its own rows, with the keys
+  `issues`, `stageJobs`, `stageAvgDurationMs`, `jobs`, `oneShotPct`, `approvedJobs`,
+  `approvedPct`, `avgPasses`, `avgDurationMs`, `stoppedJobs`, `costUsd`,
+  `estimatedCostUsd`, `tokensIn` and `tokensOut`, each with the meaning of the group
+  key of the same name. Four rules place a row in a part. A row belongs to the
+  selection stored for its run. A planning result job of an issue that was planned on
+  two selections goes to the newest plan row of that issue and repository that started
+  at or before the job; with no such row it goes to the earliest plan row. A row with
+  no stored selection is in no part, and its figures are in the group total only.
+  `results.issues` counts the distinct unmoved issues of the part, while the group's
+  `issues` includes moved issues, so one issue planned on two selections counts in
+  both parts and issue counts are not additive. The parts' `jobs` add up to the
+  group's `jobs`, and their `stageJobs`, `costUsd`, `estimatedCostUsd`, `tokensIn` and
+  `tokensOut` add up to the group's, only when every row has a stored selection; a
+  missing selection leaves its work in the group total, so the sum is then smaller or,
+  for an unused plan row, the same. `results.costUsd` and the token fields come from
+  the stage calls of the part's stage jobs, so a planning part includes the cost of a
+  `plan-check` call on the other row's model, and a review part likewise includes the cost
+  of a `review-check` call. Percentages, averages and issue counts are not summed.
   Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.
@@ -456,11 +586,14 @@ summed from these sorted entries, preserving null when all entries are null.
 * `oneShotPct` and `eventualPct`: first-pass approval per eligible implementation
   dispatch and eventual approval per distinct implementation issue.
 * `planning`: `planned` and `unplanned` cohorts, each with `jobs`, `oneShotPct`,
-  `avgPasses`, `avgCostUsd`, and `mergedPct`.
+  `avgPasses`, `avgCostUsd`, and `mergedPct`. `mergedPct` counts a parent issue whose
+  roll-up is merged as merged, on the same rule as `byRepo.merged`.
 * `escapeRate`: review escapes among measured merges — only rows captured under
   rule 2 or later (`capture_rule >= 2`) with an approval (`approval_ts` set) count;
-  `null` when no measured row is in the window; `runaways`: ranked entries
-  with `issueIdentifier`, `repo`, `dispatches`, and `consecutiveFailures`.
+  `null` when no measured row is in the window.
+* `runaways`: ranked entries with `issueIdentifier`, `repo`, `dispatches`, and
+  `consecutiveFailures`. A parent issue whose roll-up is merged is left out, on the
+  same rule as `byRepo.merged`.
 * `dataStartsAt`: the dispatch time of the oldest job in the look-back window, in
   epoch milliseconds, or `null` when the window has no job. `dispatch_log` keeps each
   job for 30 days and at least the newest 500 rows, so a window of 30 days or less is
@@ -537,6 +670,9 @@ copies the regenerated recordings that carry the `byRepo` cost fields.
 Control-Plane issue
 [CON-307](https://linear.app/eudoxus/issue/CON-307/copy-the-get-fleet-report-contract-files-with-the-datastartsat-key)
 copies the regenerated recordings that carry the `dataStartsAt` key.
+Control-Plane issue
+[CON-315](https://linear.app/eudoxus/issue/CON-315/copy-the-get-fleet-report-contract-files-with-the-results-key)
+copies the regenerated recordings that carry the `results` key in `selections`.
 A string `days` fails ingress deserialization: the route preserves its actual
 HTTP status in the recording and returns MCP `isError: true` with the ingress
 400 error in the text.

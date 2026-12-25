@@ -1,0 +1,25 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "JIRAPROJ",
+      "title": "Create one issue",
+      "body": "Body text."
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "tracker-not-supported"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "tracker-not-supported"
+      }
+    }
+  }
+}

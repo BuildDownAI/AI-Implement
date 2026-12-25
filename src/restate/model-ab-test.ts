@@ -22,10 +22,15 @@ function rowAtBit(mix: number, bit: number): ModelAbTestRow {
 
 /**
  * Legacy issues keep their row for every stage. A new issue's row reads its mix at the
- * stage's position among the stages currently under test: with `every` 2 it is the bit
- * at that position, so one active stage alternates every issue and two use two bits for
- * all four mixes. With `every` 3 to 10 the stage is `second` once in every `every` issues
- * at `(mix + position) % every === every - 1`.
+ * stage's position among the stages currently under test. With the stage's number 2 it is
+ * the bit at that position, so one active stage alternates every issue and two use two bits
+ * for all four mixes. With a number 3 to 10 the stage is `second` once in every block of
+ * that many turns, when `(mix + position - Math.floor(mix / every)) % every === every - 1`.
+ * All stages read the same turn. Without the subtraction, two stages with different numbers
+ * can line up: with implementation at 2 and review at 10, each row 2 review is on a row 2
+ * build. The subtraction moves the place of row 2 by one in each block, so both cases
+ * occur. Each block still has exactly one `second`; the accepted effect is that two issues
+ * that follow each other can both get row 2 at the edge of a block.
  */
 export function abTestRowFor(
   stored: { mix?: number; legacy?: ModelAbTestRow },
@@ -37,7 +42,7 @@ export function abTestRowFor(
   const mix = stored.mix ?? 0;
   const position = Math.max(0, stagesUnderTest.indexOf(stage));
   if (every === 2) return rowAtBit(mix, position);
-  return (mix + position) % every === every - 1 ? "second" : "first";
+  return (mix + position - Math.floor(mix / every)) % every === every - 1 ? "second" : "first";
 }
 
 export interface StoredAbTestAssignment {
@@ -66,7 +71,7 @@ export function resolveAbTestAssignment(
   nextTurn: number,
   stage: StageName,
   stagesUnderTest: readonly StageName[] = [stage],
-  every = 2,
+  shares: Partial<Record<StageName, number>> = {},
 ): AbTestAssignment {
   if (stored.legacy !== undefined) return { row: stored.legacy, allocate: false };
 
@@ -79,7 +84,9 @@ export function resolveAbTestAssignment(
     mix = nextTurn;
     allocate = true;
     rows = {};
-    for (const activeStage of active) rows[activeStage] = abTestRowFor({ mix }, activeStage, active, every);
+    for (const activeStage of active) {
+      rows[activeStage] = abTestRowFor({ mix }, activeStage, active, shares[activeStage] ?? 2);
+    }
   } else if (rows === undefined) {
     rows = {};
     for (const stageName of STAGE_NAMES) rows[stageName] = rowAtBit(mix, PRE_PERSISTENCE_STAGE_BITS[stageName]);
@@ -88,27 +95,72 @@ export function resolveAbTestAssignment(
   const assigned = rows![stage];
   if (assigned !== undefined) return { row: assigned, mix, rows, allocate };
 
-  const row = abTestRowFor({ mix }, stage, active, every);
+  const row = abTestRowFor({ mix }, stage, active, shares[stage] ?? 2);
   rows![stage] = row;
   return { row, mix, rows, allocate };
 }
 
 const everySchema = z.number().int().min(2).max(10);
 
-/** One project owns its next turn, each issue's permanent mix and stage rows, and its A/B share. */
+/** A project's A/B test share: the project number and the number each stage uses. */
+export interface AbTestShares {
+  every: number;
+  stages: Record<StageName, number>;
+}
+
+/** A per-stage number a save with a `stage` stored; a stage absent from it uses the project number. */
+export type StageEvery = Partial<Record<StageName, number>>;
+
+/**
+ * Resolve the number each stage uses: its own `stageEvery` entry, then the project number,
+ * then 2. `every` stays the project number, not any stage's number.
+ */
+export function resolveAbTestShares(every: number | undefined, stageEvery: StageEvery | undefined): AbTestShares {
+  const projectEvery = every ?? 2;
+  return {
+    every: projectEvery,
+    stages: {
+      planning: stageEvery?.planning ?? projectEvery,
+      implementation: stageEvery?.implementation ?? projectEvery,
+      review: stageEvery?.review ?? projectEvery,
+    },
+  };
+}
+
+/** One project owns its next turn, each issue's permanent mix and stage rows, and its per-stage A/B share. */
 export const modelAbTest = restate.object({
   name: "ModelAbTest",
   handlers: {
+    // No production caller: kept so a getEvery call that was open during the deploy can finish and does not block the object's deployment.
     getEvery: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<number> => {
       return (await ctx.get<number>("every")) ?? 2;
     }),
+    getShares: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext): Promise<AbTestShares> => {
+      const every = (await ctx.get<number>("every")) ?? undefined;
+      const stageEvery = (await ctx.get<StageEvery>("stageEvery")) ?? undefined;
+      return resolveAbTestShares(every, stageEvery);
+    }),
     setEvery: restate.handlers.object.exclusive(
       { input: serde.zod(z.unknown()), ingressPrivate: true },
-      async (ctx: restate.ObjectContext, value: unknown): Promise<number> => {
-        const parsed = everySchema.safeParse(value);
+      async (ctx: restate.ObjectContext, value: unknown): Promise<AbTestShares> => {
+        const input = typeof value === "object" && value !== null ? value as { every?: unknown; stage?: unknown } : {};
+        const parsed = everySchema.safeParse(input.every);
         if (!parsed.success) throw new restate.TerminalError("Expected a whole number from 2 to 10.", { errorCode: 400 });
-        ctx.set("every", parsed.data);
-        return parsed.data;
+        const stage = input.stage;
+        if (stage !== undefined && !STAGE_NAMES.includes(stage as StageName)) {
+          throw new restate.TerminalError("Expected a stage of planning, implementation or review.", { errorCode: 400 });
+        }
+        const every = parsed.data;
+        if (stage === undefined) {
+          ctx.set("every", every);
+          ctx.clear("stageEvery");
+          return resolveAbTestShares(every, undefined);
+        }
+        const projectEvery = (await ctx.get<number>("every")) ?? undefined;
+        const stored = (await ctx.get<StageEvery>("stageEvery")) ?? undefined;
+        const stageEvery = { ...(stored ?? {}), [stage as StageName]: every };
+        ctx.set("stageEvery", stageEvery);
+        return resolveAbTestShares(projectEvery, stageEvery);
       },
     ),
     assign: restate.handlers.object.exclusive(
@@ -131,13 +183,14 @@ export const modelAbTest = restate.object({
         const nextTurn = stored.mix === undefined && stored.legacy === undefined
           ? (await ctx.get<number>("turn")) ?? 0
           : 0;
-        const every = (await ctx.get<number>("every")) ?? 2;
+        const every = (await ctx.get<number>("every")) ?? undefined;
+        const stageEvery = (await ctx.get<StageEvery>("stageEvery")) ?? undefined;
         const assignment = resolveAbTestAssignment(
           stored,
           nextTurn,
           stage,
           stagesUnderTest?.length ? stagesUnderTest : [stage],
-          every,
+          resolveAbTestShares(every, stageEvery).stages,
         );
         if (assignment.allocate) {
           ctx.set(mixKey, assignment.mix!);

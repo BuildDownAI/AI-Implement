@@ -1,0 +1,22 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "CREATETEAM",
+      "title": "Create one issue",
+      "body": "Body text."
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"identifier\":\"CREATETEAM-1\",\"url\":\"https://linear.app/issue/CREATETEAM-1\"}"
+      }
+    ],
+    "structuredContent": {
+      "identifier": "CREATETEAM-1",
+      "url": "https://linear.app/issue/CREATETEAM-1"
+    }
+  }
+}
