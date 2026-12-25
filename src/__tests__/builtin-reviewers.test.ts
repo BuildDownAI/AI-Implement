@@ -26,7 +26,7 @@ describe("built-in reviewers", () => {
   const pastLessons = "<past_lessons>\nKnown error, guarded as context.\n</past_lessons>";
 
   it.each([
-    ["code-review", "8a359a1f53c59801382d40470d784ef2f25eaed7b9d2c2e06925b9798b89ce2a"],
+    ["code-review", "1e723535d4ce819e0cff9d4078c18a1c2c8f784dae6e25b8743c2f05eef9e662"],
     ["gap-analysis", "bae797860e15bf6a8768040d1c0303ee8de29b75126bc229c278af425ad7b8d9"],
     ["integration-review", "f9fd27629a5e691d8c0361312c1df3923023f838e022ef20ff813ab362934a1a"],
   ])("preserves the pre-change %s prompt without lessons", async (id, hash) => {
@@ -242,10 +242,39 @@ describe("built-in reviewers", () => {
     expect(prompt).toContain("each request in the PR comments block is done");
     expect(flowing).toContain("the diff gives a reason");
     expect(prompt).toContain('When the block is absent, record result="not_applicable"');
-    expect(flowing).toContain("A failed checklist item is a finding at the severity the existing rules give it");
+    expect(flowing).toContain("A failed Tests or Requests item is a finding at the severity the existing rules give it");
+    expect(flowing).toContain("do not force a severity");
+    expect(prompt).toContain("Minor findings remain advisory");
     expect(prompt).not.toContain("missing requirement");
     expect(prompt).not.toContain("check requirements coverage");
     expect(prompt).not.toContain("acceptance criteria");
+  });
+
+  it("code-review prompt makes a wrong doc and a rule-required docs update blocking", async () => {
+    const code = await resolveReviewer("code-review", { customRoot: "/workspace", existsSyncImpl: () => false });
+    const prompt = code!.buildPrompt(input);
+    const flowing = prompt.replace(/\s+/g, " ");
+
+    // A doc the change makes wrong is blocking, and the finding names it.
+    expect(flowing).toContain(
+      "A doc that the change makes wrong (it states something false after the change) is a blocking finding",
+    );
+    expect(flowing).toContain("Name the doc and the false statement");
+    // A docs update the repository's own rules require is blocking, and the finding names the rule.
+    expect(flowing).toContain(
+      "A docs update that the repository's own rules require for this change is a blocking finding",
+    );
+    expect(flowing).toContain("Name the doc and the rule");
+    expect(flowing).toContain("When you find no such rule, do not assume one");
+    // The reviewer must look for the rules itself; the file is not loaded for it.
+    expect(flowing).toContain("search the repository's rules file (for example CLAUDE.md or AGENTS.md) for docs updates it requires");
+    expect(flowing).toContain("that file is not loaded for you");
+    // A doc that only could say more stays minor and does not fail the check.
+    expect(flowing).toContain("A doc that is still true but could say more is at most minor");
+    expect(flowing).toContain("does not make the Docs check failed");
+    // A doc the issue gives to a later issue is not a finding, even under a blocking rule.
+    expect(flowing).toContain("When the issue says that a later issue updates the doc, the doc is not a finding");
+    expect(flowing).toContain("even when a blocking rule above applies");
   });
 
   it("code-review prompt carries trusted people's comments as one JSON block before the diff", async () => {
