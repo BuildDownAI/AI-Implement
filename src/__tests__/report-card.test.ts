@@ -3084,6 +3084,28 @@ describe("fleet A/B comparison", () => {
     }) }]);
   });
 
+  const insertReviewCall = (kind: string) => {
+    insertDispatch({ repo: "acme/repo", dispatchId: "reviewed", issueId: "issue" });
+    storeSnapshot("reviewed", "reviewer", false, { row: "second", issueId: "issue", stage: "review" });
+    dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('check', 'reviewed', 'review', 'other', 1, 'claude', 'anthropic', 'other-model', 'anthropic-api-key', 'succeeded', 1, ?)`)
+      .run(JSON.stringify({ kind, tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" }));
+    return rc.getFleetReport().abTest[0]!.second;
+  };
+
+  it.each(["post-push:review-check", "roll-up:review-check"])("keeps an issue whose other-row call is %s and charges it under that kind", (kind) => {
+    const group = insertReviewCall(kind);
+    expect(group).toMatchObject({ issues: 1, movedIssues: 0, stageJobs: 1, costUsd: 5, tokensIn: 10, tokensOut: 2 });
+    expect(group.byKind).toMatchObject([{ kind, jobs: 1, calls: 1, costUsd: 5, tokensIn: 10, tokensOut: 2 }]);
+  });
+
+  it("still moves an issue with a post-push:code-review call on another model", () => {
+    const group = insertReviewCall("post-push:code-review");
+    expect(group).toMatchObject({ issues: 1, movedIssues: 1, stageJobs: 0, costUsd: null, tokensIn: null, tokensOut: null });
+    expect(group.byKind).toEqual([]);
+  });
+
   it.each([
     ["implement", JSON.stringify({ kind: "implement", tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" })],
     ["a missing kind", JSON.stringify({ tokensIn: 10, tokensOut: 2, costUsd: 5, costStatus: "reported" })],

@@ -15,7 +15,7 @@ import { prepareScratchExclusion } from "../pipeline/scratch-exclude.js";
 import { EXTERNAL_REVIEW_PENDING_NEXT_STEP, isReviewLedgerFindingGating, postPushReviewStep, reportReviewerSelectionFailure, runReviewOnly } from "../pipeline/steps/post-push-review.js";
 import { RUN_LEARNINGS_INSTRUCTION } from "../pipeline/run-learnings.js";
 import { NoopStepReporter } from "../pipeline/reporter.js";
-import type { InvokeParams, LLMExecutor, PipelineContextData } from "../pipeline/types.js";
+import type { InvokeParams, LLMExecutor, LLMResult, PipelineContextData } from "../pipeline/types.js";
 import { OperatorCancelledError, PrMergedError } from "../pipeline/operator-cancelled.js";
 import { DEFAULT_RETRY_POLICY } from "../pipeline/retry-backoff.js";
 import { classifyThrown } from "../pipeline/failure-classification.js";
@@ -9052,5 +9052,535 @@ describe("fix-pass pushed commit accounting (AII-2344)", () => {
       expect(ghSpawn.mock.calls.some(([args]) => args.includes(`repos/:owner/:repo/compare/base-sha...${initialSha}`))).toBe(true);
     }
     expect(collectedPushedCommits()).toEqual(outcome === "success" ? [initialSha, fixSha] : [initialSha]);
+  });
+});
+
+describe("review-check reviewer", () => {
+  /** The current-pass block of a reviewer prompt, isolated from the previous-pass history above it. */
+  function currentFindingsBlock(prompt: string): string {
+    const start = prompt.indexOf("Findings from the other reviewers in this pass:");
+    const end = prompt.indexOf("Review this PR diff:", start);
+    return prompt.slice(start, end);
+  }
+
+  it("runs last and receives the findings of the other reviewers in the same pass", async () => {
+    const report = vi.fn(async () => undefined);
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.callKind === "post-push:gap-analysis") {
+        return structuredReviewResult({
+          approved: true,
+          findings: [{ severity: "medium", body: "Gap coverage concern", path: "src/gap.ts", line: 4 }],
+          summary: "gap",
+          checks: [{ check: "Acceptance criteria", result: "passed", evidence: "diff" }],
+        });
+      }
+      if (params.callKind === "post-push:code-review") {
+        return structuredReviewResult({
+          approved: true,
+          findings: [{ severity: "minor", body: "Code nit concern" }],
+          summary: "code",
+          checks: [{ check: "Diff review", result: "passed", evidence: "diff" }],
+        });
+      }
+      if (params.callKind === "post-push:custom-review") {
+        return structuredReviewResult({
+          approved: true,
+          findings: [{ severity: "minor", body: "Custom reviewer note" }],
+          summary: "custom",
+          checks: [{ check: "Custom area", result: "passed", evidence: "diff" }],
+        });
+      }
+      return structuredReviewResult({
+        approved: true, findings: [], summary: "nothing missed",
+        checks: [{ check: "Omissions", result: "passed", evidence: "diff" }],
+      });
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      // The stored selection names the checker first and a rank-2 reviewer right after it; the
+      // sort must still put the checker after every other selected reviewer.
+      reviewers: [
+        { id: "review-check", gates: true },
+        { id: "custom-review", gates: true },
+        { id: "code-review", gates: true },
+        { id: "gap-analysis", gates: true },
+      ],
+      // review-check is absent, so the real built-in resolves and renders currentFindings/otherRow.
+      trustedReviewerDefinitions: reviewerMap([
+        selectedReviewerDefinition("custom-review"),
+        selectedReviewerDefinition("code-review"),
+        selectedReviewerDefinition("gap-analysis"),
+      ]),
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report });
+
+    expect((invoke.mock.calls as any[][]).map((call) => call[0].callKind)).toEqual([
+      "post-push:gap-analysis",
+      "post-push:code-review",
+      "post-push:custom-review",
+      "post-push:review-check",
+    ]);
+    for (const call of invoke.mock.calls as any[][]) expect(call[0].agentStage).toBe("review");
+    // Only the checker requests the other A/B row, and it does so as an own property.
+    for (const index of [0, 1, 2]) expect(Object.hasOwn(invokeArg(invoke, index), "otherRow")).toBe(false);
+    expect(Object.hasOwn(invokeArg(invoke, 3), "otherRow")).toBe(true);
+    expect(invokeArg(invoke, 3).otherRow).toBe(true);
+
+    // The checker sees the distinct findings emitted earlier in this pass, severity-labelled.
+    const checkerPrompt = invokePrompt(invoke, 3);
+    expect(checkerPrompt).toContain("Findings from the other reviewers in this pass:");
+    expect(checkerPrompt).toContain("1. src/gap.ts:4: [medium] Gap coverage concern");
+    expect(checkerPrompt).toContain("[minor] Code nit concern");
+    expect(checkerPrompt).toContain("[minor] Custom reviewer note");
+    // The other reviewers do not see the current-pass block rendered.
+    expect(invokePrompt(invoke, 0)).not.toContain("[medium] Gap coverage concern");
+    // The severity label is a prompt-only copy; the stored finding keeps its plain body.
+    expect(out.internalFindings).toContainEqual(expect.objectContaining({ reviewerId: "gap-analysis", body: "Gap coverage concern" }));
+
+    const checkerRow = report.mock.calls
+      .map((call: any[]) => call[0])
+      .find((row: any) => row.id === "post-push-review.1.reviewer.3.trusted.review-check");
+    expect(checkerRow).toBeDefined();
+    expect(checkerRow.status).toBe("passed");
+    expect(out.approved).toBe(false);
+  });
+
+  it("gives the checker None. when no earlier reviewer reported a finding", async () => {
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: true, findings: [], summary: "clean",
+      checks: [{ check: "Omissions", result: "passed", evidence: "diff" }],
+    }));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invokePrompt(invoke, 0)).toContain("Findings from the other reviewers in this pass:\nNone.");
+    expect(out.approved).toBe(true);
+  });
+
+  it("gates a blocking checker finding like any other internal finding", async () => {
+    const report = vi.fn(async () => undefined);
+    const invoke = vi.fn(async () => structuredReviewResult({
+      approved: false,
+      findings: [{ severity: "blocking", body: "The change makes docs/foo.md wrong.", path: "docs/foo.md", line: 12 }],
+      summary: "missed a stale doc",
+      checks: [{ check: "Docs", result: "failed", evidence: "docs/foo.md:12 is stale" }],
+    }));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report });
+
+    expect(out.approved).toBe(false);
+    expect(out.internalFindings).toContainEqual(expect.objectContaining({
+      source: "ai-implement-internal",
+      reviewerId: "review-check",
+      severity: "blocking",
+      body: "The change makes docs/foo.md wrong.",
+      path: "docs/foo.md",
+      line: 12,
+    }));
+    const row = report.mock.calls
+      .map((call: any[]) => call[0])
+      .find((r: any) => r.id === "post-push-review.1.reviewer.0.trusted.review-check");
+    expect(row.outputs.findings).toContainEqual(expect.objectContaining({
+      reviewerId: "review-check",
+      severity: "blocking",
+      body: "The change makes docs/foo.md wrong.",
+    }));
+  });
+
+  it("orders a checker finding after a legacy internal finding", async () => {
+    const ghComments: string[] = [];
+    const ghSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      if (args[0] === "pr" && args[1] === "comment") {
+        ghComments.push(args[args.indexOf("--body") + 1]);
+        return { stdout: "", exitCode: 0 };
+      }
+      if (args[0] === "api" && args.some((a) => a === "repos/:owner/:repo/pulls/42")) {
+        return { stdout: JSON.stringify({ head: { sha: "deadbeef" } }), exitCode: 0 };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("commits/deadbeef/check-runs"))) {
+        return {
+          stdout: JSON.stringify({
+            check_runs: [
+              { name: "claude-review", status: "completed", conclusion: "success" },
+              { name: "build", status: "completed", conclusion: "failure" },
+            ],
+          }),
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("repos/:owner/:repo/pulls/42/reviews?per_page=100"))) {
+        return { stdout: "[]", exitCode: 0 };
+      }
+      if (args[0] === "api" && args.some((a) => a.includes("repos/:owner/:repo/issues/42/comments?per_page=100"))) {
+        return { stdout: "[]", exitCode: 0 };
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.callKind === "post-push:code-review") {
+        return structuredReviewResult({
+          approved: false, findings: [{ severity: "blocking", body: "Code blocker" }], summary: "code",
+          checks: [{ check: "Diff review", result: "passed", evidence: "diff" }],
+        });
+      }
+      if (params.callKind === "post-push:review-check") {
+        return structuredReviewResult({
+          approved: false, findings: [{ severity: "blocking", body: "Checker missed doc blocker" }], summary: "check",
+          checks: [{ check: "Docs", result: "failed", evidence: "stale doc" }],
+        });
+      }
+      return { stdout: '{"fixed":[],"testing":[],"notes":""}', exitCode: 0, tokensUsed: 1 };
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", pushedSha: "deadbeef", workspaceDir, maxIterations: 2, ghSpawn,
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+      reviewers: [{ id: "review-check", gates: true }, { id: "code-review", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(out.approved).toBe(false);
+    const fixPrompt = invokePrompt(invoke, 2);
+    const ciIndex = fixPrompt.indexOf("CI check 'build' is failing on the current head");
+    expect(ciIndex).toBeGreaterThan(-1);
+    // gap/code rank 1, legacy internal rank 3, checker rank 4: the checker must follow the CI finding.
+    expect(fixPrompt.indexOf("Code blocker")).toBeLessThan(ciIndex);
+    expect(ciIndex).toBeLessThan(fixPrompt.indexOf("Checker missed doc blocker"));
+    expect(ghComments.some((comment) => comment.includes("Checker missed doc blocker"))).toBe(true);
+  });
+
+  it("keeps the other-row request on a reviewer retry", async () => {
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ stdout: "", stderr: "upstream returned 529 overloaded_error", exitCode: 1, tokensUsed: 0 })
+      .mockResolvedValue(structuredReviewResult({
+        approved: true, findings: [], summary: "ok",
+        checks: [{ check: "Omissions", result: "passed", evidence: "diff" }],
+      }));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 })),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+      sleep: async () => {},
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(out.approved).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    for (const call of invoke.mock.calls as any[][]) {
+      expect(call[0].callKind).toBe("post-push:review-check");
+      expect(call[0].otherRow).toBe(true);
+      expect(call[0].agentStage).toBe("review");
+    }
+  });
+
+  /** A reviewer call that failed on an account fallback code; `switchTo` adds the executor's recorded move. */
+  function accountFailure(
+    code: "ACCOUNT_USAGE_LIMIT" | "PROVIDER_AUTH" | "PROVIDER_CONFIG",
+    options: { costUsd?: number | null; switchTo?: string } = {},
+  ): LLMResult {
+    return {
+      stdout: "", stderr: `${code} on the other row`, exitCode: 1, tokensUsed: 0,
+      terminalStatus: { subtype: "error_during_execution", isError: true },
+      telemetry: { ...NO_RESULT_TELEMETRY, costUsd: options.costUsd ?? null },
+      failure: {
+        category: "auth", code, stage: "post-push-review/review-check-review-1", attempt: 1,
+        retryable: false, message: `${code}`,
+        evidence: { llmErrorMessage: `${code}`, truncated: false },
+        ...(options.switchTo
+          ? { accountFallback: { stage: "review" as const, from: "p-other", to: options.switchTo } }
+          : {}),
+      },
+    };
+  }
+
+  const cleanVerdict = {
+    approved: true, findings: [], summary: "nothing missed",
+    checks: [{ check: "Omissions", result: "passed", evidence: "diff" }],
+  };
+  const diffGh = () => vi.fn((args: string[]) => ({ stdout: args[0] === "pr" && args[1] === "diff" ? "diff" : "", exitCode: 0 }));
+
+  it("moves a failed otherRow review-check to the review account once and uses its verdict", async () => {
+    const report = vi.fn(async () => undefined);
+    const success = structuredReviewResult(cleanVerdict);
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT", { costUsd: 2 }))
+      .mockResolvedValueOnce({ ...success, telemetry: { ...success.telemetry!, costUsd: 3 } });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report });
+
+    // Exactly one extra call, and that call is an ordinary review call on the stage's own selection.
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(invokeArg(invoke, 1)).toMatchObject({ callKind: "post-push:review-check", agentStage: "review" });
+    // The second call's verdict is used, so the pass is complete and approved.
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+    // The failed attempt is reported as a retry step with its code, and its cost is counted once.
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      id: "post-push-review.1.reviewer.0.trusted.review-check.retry1",
+      status: "failed",
+      outputs: expect.objectContaining({ failure: expect.objectContaining({ code: "ACCOUNT_USAGE_LIMIT" }) }),
+    }));
+    expect(out.costUsd).toBe(5);
+  });
+
+  it.each(["PROVIDER_AUTH", "PROVIDER_CONFIG"] as const)("moves a failed otherRow review-check on %s", async (code) => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure(code))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(out.approved).toBe(true);
+  });
+
+  it("never repeats a reviewer without otherRow on the review account", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => accountFailure("ACCOUNT_USAGE_LIMIT"));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(Object.hasOwn(invokeArg(invoke, 0), "otherRow")).toBe(false);
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("review_failed");
+  });
+
+  it("ends review_failed with no third call when the moved call also fails without a switch", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => accountFailure("ACCOUNT_USAGE_LIMIT"));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(out.approved).toBe(false);
+    expect(out.terminationReason).toBe("review_failed");
+  });
+
+  it("continues to the next account when the moved call records a switch", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT"))
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT", { switchTo: "p-next" }))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(Object.hasOwn(invokeArg(invoke, 2), "otherRow")).toBe(false);
+    expect(out.approved).toBe(true);
+  });
+
+  it("moves with stageRetries 0 and does not wait", async () => {
+    const sleep = vi.fn(async () => undefined);
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT"))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke, { retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 } }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })), sleep,
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(out.approved).toBe(true);
+  });
+
+  it("gives an otherRow reviewer on a Codex stage its one turn-cap retry", async () => {
+    const codex = makeSnapshot();
+    codex.stages.review = { ...codex.stages.review, agent: "codex", provider: "openai", model: "gpt-rev", invocationTimeoutMs: 90_000 };
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(turnCapResult(undefined, 7))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+
+    const out = await runReview(makeCtx(invoke, { agentConfig: codex }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    // The turn-cap retry is not an account move, so it keeps the other-row request.
+    expect(invokeArg(invoke, 1).otherRow).toBe(true);
+    const retryPrompt = invokePrompt(invoke, 1);
+    expect(retryPrompt).toContain("Your previous attempt reached its limit and returned no report.");
+    expect(retryPrompt).not.toMatch(/\d+ turns/);
+    expect(retryPrompt).not.toContain("90s");
+    expect(out.approved).toBe(true);
+  });
+
+  it.each(["codex", "claude"] as const)("states no turn count or time value for an otherRow reviewer on a %s stage", async (agent) => {
+    const config = makeSnapshot();
+    if (agent === "codex") {
+      config.stages.review = { ...config.stages.review, agent: "codex", provider: "openai", model: "gpt-rev", invocationTimeoutMs: 90_000 };
+    }
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => structuredReviewResult(cleanVerdict));
+
+    await runReview(makeCtx(invoke, { agentConfig: config }), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "review-check", gates: true }],
+      ghSpawn: diffGh(), gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report: vi.fn(async () => undefined) });
+
+    const prompt = invokePrompt(invoke, 0);
+    expect(prompt).toContain("Finish within your limit and reserve the end for the structured report.");
+    expect(prompt).not.toMatch(/\d+ turns/);
+    expect(prompt).not.toContain("90s");
+    expect(prompt).not.toContain("time budget of");
+    expect(prompt).not.toContain("final turn");
+  });
+
+  it("moves a failed otherRow review-check once in a roll-up review", async () => {
+    const invoke = vi.fn<LLMExecutor["invoke"]>()
+      .mockResolvedValueOnce(accountFailure("ACCOUNT_USAGE_LIMIT"))
+      .mockResolvedValue(structuredReviewResult(cleanVerdict));
+    const gh = vi.fn((args: string[]) => ({
+      stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "https://github.com/org/repo/pull/42#issuecomment-99",
+      exitCode: 0,
+    }));
+    const ctx = makeContext(
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, reviewMaxTurns: 20 }, reviewOnly: { reviewers: [{ id: "review-check", gates: true }] } },
+      { invoke },
+    );
+
+    const out = await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invokeArg(invoke, 0).otherRow).toBe(true);
+    expect(Object.hasOwn(invokeArg(invoke, 1), "otherRow")).toBe(false);
+    expect(out.approved).toBe(true);
+    expect(out.terminationReason).toBe("approved");
+  });
+
+  it("keeps the roll-up transient failure code with stageRetries 0", async () => {
+    const transient: LLMResult = {
+      stdout: "", stderr: "upstream returned 529 overloaded_error", exitCode: 1, tokensUsed: 0,
+      terminalStatus: { subtype: "error_during_execution", isError: true },
+      telemetry: { ...NO_RESULT_TELEMETRY, outcome: "error" },
+      failure: {
+        category: "transient", code: "PROVIDER_OVERLOADED", stage: "post-push-review/review-check-review-1",
+        attempt: 1, retryable: true, message: "overloaded",
+        evidence: { llmErrorMessage: "overloaded", truncated: false },
+      },
+    };
+    const invoke = vi.fn<LLMExecutor["invoke"]>(async () => transient);
+    const gh = vi.fn((args: string[]) => ({
+      stdout: args[1] === "diff" ? "diff" : args[1] === "view" ? "a".repeat(40) : "https://github.com/org/repo/pull/42#issuecomment-99",
+      exitCode: 0,
+    }));
+    const ctx = makeContext(
+      { prNumber: "42", retryPolicy: { ...DEFAULT_RETRY_POLICY, stageRetries: 0 }, reviewOnly: { reviewers: [{ id: "review-check", gates: true }] } },
+      { invoke },
+    );
+
+    const out = await runReviewOnly(ctx, workspaceDir, new NoopStepReporter(), gh);
+
+    // A roll-up review gets no transient retry, and the original failure code is reported.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(out.terminationReason).toBe("review_error");
+    expect((out.rollupReview as any).incompleteReviews).toEqual([
+      expect.objectContaining({ reviewerId: "review-check", failure: { category: "transient", code: "PROVIDER_OVERLOADED" } }),
+    ]);
+  });
+
+  it("resets the current-pass findings for each post-push pass", async () => {
+    const fixSha = "9c3e5a7b1d2f4a6c8e0b2d4f6a8c0e2b4d6f8a1c";
+    let fixPushed = false;
+    const invoke = vi.fn(async (params: InvokeParams) => {
+      if (params.stage?.includes("/fix-")) return { stdout: JSON.stringify({ fixed: ["x"] }), exitCode: 0, tokensUsed: 1 };
+      if (params.stage === "post-push-review/code-review-review-1") {
+        return structuredReviewResult({
+          approved: false, findings: [{ severity: "blocking", body: "Pass one blocker" }], summary: "blocking",
+          checks: [{ check: "Diff review", result: "passed", evidence: "diff" }],
+        });
+      }
+      if (params.stage === "post-push-review/code-review-review-2") {
+        return structuredReviewResult({
+          approved: true, findings: [], summary: "ok",
+          checks: [{ check: "Diff review", result: "passed", evidence: "diff" }],
+        });
+      }
+      return structuredReviewResult({
+        approved: true, findings: [], summary: "nothing missed",
+        checks: [{ check: "Omissions", result: "passed", evidence: "diff" }],
+      });
+    });
+    const gitSpawnBase = vi.fn((args: string[]) => {
+      if (args[0] === "push") fixPushed = true;
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--short") return { stdout: "abc1234\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: `${fixSha}\n`, exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const ghSpawn = vi.fn((args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("repos/")) ?? "";
+      if (fixPushed && /^repos\/:owner\/:repo\/pulls\/42$/.test(path)) {
+        return { stdout: JSON.stringify({ head: { sha: fixSha } }), exitCode: 0 };
+      }
+      if (args[0] === "pr" && args[1] === "diff") return { stdout: "diff", exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }, { id: "review-check", gates: true }],
+      trustedReviewerDefinitions: reviewerMap([selectedReviewerDefinition("code-review")]),
+      ghSpawn,
+      gitSpawn: gitSpawnBase,
+    }, { report: vi.fn(async () => undefined) });
+
+    // Pass 1: the checker sees the pass's own code-review finding.
+    expect(currentFindingsBlock(invokePrompt(invoke, 1))).toContain("Pass one blocker");
+    // Pass 2: the accumulator is fresh, so the checker gets None., not pass 1's finding.
+    const passTwoCheckerPrompt = invokePrompt(invoke, 4);
+    expect(passTwoCheckerPrompt).toContain("Findings from the other reviewers in this pass:");
+    expect(currentFindingsBlock(passTwoCheckerPrompt)).toContain("None.");
+    expect(currentFindingsBlock(passTwoCheckerPrompt)).not.toContain("Pass one blocker");
+    expect(out.approved).toBe(true);
   });
 });

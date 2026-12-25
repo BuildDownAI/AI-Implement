@@ -4,6 +4,7 @@ import { resolveModuleImport, type ImportModuleOptions } from "../resolve-module
 import codeReviewReviewer from "./code-review.js";
 import gapAnalysisReviewer from "./gap-analysis.js";
 import integrationReviewReviewer from "./integration-review.js";
+import reviewCheckReviewer from "./review-check.js";
 export { BUILTIN_REVIEWER_VERDICT_SCHEMA, REVIEWER_VERDICT_SCHEMA } from "./schema.js";
 
 export type ReviewerFindingSeverity = "blocking" | "medium" | "minor";
@@ -54,6 +55,12 @@ export interface ReviewerPromptInput {
   diff: string;
   /** Formatted findings from previous passes, for follow-up review context. */
   previousFindings: string;
+  /**
+   * Formatted findings already emitted earlier in the *current* pass by the other selected
+   * reviewers, each labelled with its severity. Distinct from `previousFindings`, which holds
+   * earlier-pass history. Only a reviewer that checks the other reviewers' work reads it.
+   */
+  currentFindings?: string;
   /** JSON-encoded PR comments from trusted people, or undefined when none were read. */
   humanComments?: string;
   /** Guarded past lessons for context only, not acceptance criteria. */
@@ -79,6 +86,12 @@ export interface ReviewerDefinition {
   model?: string;
   /** Turn cap for this reviewer. Undefined uses retryPolicy.reviewMaxTurns. */
   maxTurns?: number;
+  /**
+   * Requests the stage's other marked A/B row for this reviewer's invocation, so a second
+   * model checks the review. When no usable marked row exists, the call uses the stage's
+   * normal account and model.
+   */
+  otherRow?: true;
 }
 
 // Three levels up from src/pipeline/reviewers/ reaches the package root where image-baked custom/ lives.
@@ -90,6 +103,7 @@ const BUILT_IN_REVIEWERS: Record<string, ReviewerDefinition> = {
   [gapAnalysisReviewer.id]: gapAnalysisReviewer,
   [codeReviewReviewer.id]: codeReviewReviewer,
   [integrationReviewReviewer.id]: integrationReviewReviewer,
+  [reviewCheckReviewer.id]: reviewCheckReviewer,
 };
 
 export interface ResolveReviewerOptions extends ImportModuleOptions {

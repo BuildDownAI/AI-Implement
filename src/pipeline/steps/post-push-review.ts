@@ -527,9 +527,10 @@ function reviewLedgerFindingKeys(finding: PostPushReviewLedgerFinding): string[]
 }
 
 function reviewLedgerOrderRank(finding: PostPushReviewLedgerFinding): number {
-  if (finding.source !== "ai-implement-internal") return 4;
+  if (finding.source !== "ai-implement-internal") return 5;
   if (finding.reviewerId === "gap-analysis") return 0;
   if (finding.reviewerId === "code-review") return 1;
+  if (finding.reviewerId === "review-check") return 4;
   if (finding.reviewerId) return 2;
   return 3;
 }
@@ -1351,6 +1352,8 @@ interface SelectedReviewerPassResult {
 function reviewerSortRank(id: string): number {
   if (id === "gap-analysis") return 0;
   if (id === "code-review") return 1;
+  // The review check reads the other reviewers' findings, so it runs after every other selected reviewer.
+  if (id === "review-check") return 3;
   return 2;
 }
 
@@ -1786,15 +1789,22 @@ async function runSelectedInternalReviewers(params: {
         prNumber: params.prNumber,
         diff: params.diff,
         previousFindings: params.previousFindings,
+        // A snapshot of this pass's findings so far, computed per reviewer at prompt-build time.
+        // The severity label is needed because formatReviewFindingsAsIssueList drops it.
+        currentFindings: findings.length > 0
+          ? formatReviewFindingsAsIssueList(findings.map((finding) => ({ ...finding, body: `[${finding.severity}] ${finding.body}` })))
+          : "None.",
         humanComments: params.humanComments,
         pastLessons: params.context.data.pastLessons,
       });
       if (params.referenceRepoResults && params.referenceRepoResults.length > 0) {
         prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "post-push-review")}`;
       }
-      prompt += isTimeBudget
-        ? `\n\nYou have a time budget of ${reviewBudgetLabel.replace(/^timeout /, "")} for this review. Finish within the time budget and reserve time for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`
-        : `\n\nYou have a maximum of ${reviewBudgetLabel} for this review. Reserve your final turn for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`;
+      prompt += definition.otherRow === true
+        ? `\n\nFinish within your limit and reserve the end for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`
+        : isTimeBudget
+          ? `\n\nYou have a time budget of ${reviewBudgetLabel.replace(/^timeout /, "")} for this review. Finish within the time budget and reserve time for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`
+          : `\n\nYou have a maximum of ${reviewBudgetLabel} for this review. Reserve your final turn for the structured report. Prioritize the required checks, and identify any unverified areas honestly in checks[].`;
     } catch (err) {
       if (err instanceof OperatorCancelledError || err instanceof PrMergedError) throw err;
       const feedback = compactErrorMessage(`Reviewer ${label} could not build its prompt: ${err instanceof Error ? err.message : String(err)}`);
@@ -1803,6 +1813,9 @@ async function runSelectedInternalReviewers(params: {
       continue;
     }
 
+    // The other-row request belongs to this pass's first call only. A failure on a fallback
+    // code moves the check to the stage's own account for the rest of the pass (AII-2589).
+    let useOtherRow = definition.otherRow === true;
     let reviewStartedAt = new Date().toISOString();
     const invokeReviewer = () => params.context.llmExecutor.invoke({
       prompt,
@@ -1814,6 +1827,7 @@ async function runSelectedInternalReviewers(params: {
       agentStage: "review",
       callKind: `${params.context.data.reviewOnly ? "roll-up" : "post-push"}:${selection.id}`,
       expectsStructuredOutput: true,
+      ...(useOtherRow ? { otherRow: true as const } : {}),
     });
     let reviewResult: LLMResult;
     try {
@@ -1839,17 +1853,30 @@ async function runSelectedInternalReviewers(params: {
       retryable: false,
       reviewMaxTurns: maxTurns,
     });
-    while (!params.context.data.reviewOnly && (reviewResult.telemetry?.outcome === "max_turns" || reviewFailureMessage(reviewResult) !== null)) {
+    while (reviewResult.telemetry?.outcome === "max_turns" || reviewFailureMessage(reviewResult) !== null) {
       const exhausted = reviewResult.telemetry?.outcome === "max_turns";
-      if (exhausted && (turnCapRetried || isTimeBudget || !reviewerGates(selection, provenance))) break;
-      reviewStageClassified = exhausted ? turnCapFailure() : reviewResult.failure ?? classifyLlmResult(reviewResult, {
+      // A reviewer that asks for the other A/B row gets its one turn-cap retry whatever the
+      // stage's agent is: a `max_turns` outcome only comes from a turn-limited call, so the
+      // retry is safe even when the stage is Codex with a time budget (AII-2589).
+      if (exhausted && (turnCapRetried || (!definition.otherRow && isTimeBudget) || !reviewerGates(selection, provenance))) break;
+      const classified = exhausted ? turnCapFailure() : reviewResult.failure ?? classifyLlmResult(reviewResult, {
         stage,
         attempt: reviewResult.attempts ?? 1,
         expectsStructuredOutput: true,
         elapsedMs: reviewResult.telemetry?.durationMs ?? undefined,
       });
-      const accountSwitched = reviewStageClassified.accountFallback?.stage === "review";
-      if (!exhausted && !accountSwitched && (reviewStageClassified.category !== "transient" || transientRetries >= params.retryPolicy.stageRetries)) break;
+      reviewStageClassified = classified;
+      const accountSwitched = classified.accountFallback?.stage === "review";
+      // A failed other-row call moves to the stage's own selection once; the executor never
+      // rotates the stage's account for an other-row call, so this is the only recovery.
+      const otherRowFailed = !exhausted && useOtherRow && ACCOUNT_FALLBACK_CODES.has(classified.code);
+      // A roll-up review keeps today's behaviour for every failure except that one move: it gets
+      // no transient, turn-cap or account-switch retry, and the original failure is reported.
+      if (params.context.data.reviewOnly && !otherRowFailed) {
+        reviewStageClassified = undefined;
+        break;
+      }
+      if (!exhausted && !accountSwitched && !otherRowFailed && (classified.category !== "transient" || transientRetries >= params.retryPolicy.stageRetries)) break;
       await params.reporter.report({
         id: `${reportId}.retry${reviewStageAttempt}`,
         type: "custom",
@@ -1864,7 +1891,12 @@ async function runSelectedInternalReviewers(params: {
       costUsd = addExtraCost(costUsd, reviewResult.telemetry?.costUsd);
       if (exhausted) {
         turnCapRetried = true;
-        prompt += `\n\nYour previous attempt used all ${maxTurns} turns and returned no report. Do not open more files than you need. Return the structured report now, from what the diff and the files you read show, and mark what you did not check as not_verified in checks[].`;
+        prompt += definition.otherRow === true
+          ? `\n\nYour previous attempt reached its limit and returned no report. Do not open more files than you need. Return the structured report now, from what the diff and the files you read show, and mark what you did not check as not_verified in checks[].`
+          : `\n\nYour previous attempt used all ${maxTurns} turns and returned no report. Do not open more files than you need. Return the structured report now, from what the diff and the files you read show, and mark what you did not check as not_verified in checks[].`;
+      } else if (otherRowFailed) {
+        // Move to the stage's own selection for the rest of this pass; no wait, no transient count.
+        useOtherRow = false;
       } else if (!accountSwitched) {
         transientRetries++;
         await params.sleep(computeBackoffMs(transientRetries, params.retryPolicy));

@@ -491,11 +491,13 @@ excludes `test-org/%` repos. The response has:
   reason of `no-second-row`, a stored chosen entry index differing from the row
   (0 for first, 1 for second), or a call of the stage under test on another model or
   provider than the stored selection marks its issue moved within that group.
-  A call of the kind `plan-check` is the exception: when the planning list carries an
-  `otherRow` mark it deliberately uses a different model (the first fallback entry whose
-  model differs from the planner's current model); otherwise it uses the stage's own
-  account and model. Either way it does not move the issue, and its cost and tokens stay
-  in the row that planned the issue under that kind.
+  The calls of the kinds `plan-check`, `post-push:review-check` and `roll-up:review-check`
+  are the exceptions: when the stage's list carries an `otherRow` mark such a call's
+  first attempt deliberately uses a different model (the first fallback entry whose model
+  differs from the stage's current model); otherwise, and on the review check's one
+  account-fallback retry, it uses the stage's own account and model. Either way it does
+  not move the issue, and its cost and tokens stay in the row that planned or reviewed the
+  issue under that kind.
   This includes a change to the stored stage fallback model on the same account.
   A `no-second-row` run stays in group `second`. All jobs and calls of
   moved issues are excluded from comparison figures: `jobs`, `oneShotPct`,
@@ -559,8 +561,8 @@ excludes `test-org/%` repos. The response has:
   missing selection leaves its work in the group total, so the sum is then smaller or,
   for an unused plan row, the same. `results.costUsd` and the token fields come from
   the stage calls of the part's stage jobs, so a planning part includes the cost of a
-  `plan-check` call on the other row's model. Percentages, averages and issue counts
-  are not summed.
+  `plan-check` call on the other row's model, and a review part likewise includes the cost
+  of a `review-check` call. Percentages, averages and issue counts are not summed.
   Invalid snapshots
   have null labels; a stored chosen entry mismatch can still establish movement. Empty windows or windows
   without stored A/B metadata return `[]`.

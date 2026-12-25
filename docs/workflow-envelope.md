@@ -447,7 +447,7 @@ lists frozen in `resolved_config_json.accountFallbacks`. Every stage uses one
 order: its own account, then the other A/B row, then the remaining accounts. Each
 stage maps to an array of complete entries: `{accountProfileId, profileRevision,
 agent, provider, authMode, model}`, plus the optional `otherRow: true` on the
-planning entry that is the other A/B row. Preparation returns the stored list
+planning or review entry that is the other A/B row. Preparation returns the stored list
 unchanged on reuse and `managedRunConfigFields` copies it into every managed
 launch envelope. Absent or empty lists mean no fallback accounts; the snapshot
 schema is unchanged. The strict copier rejects unknown stages, missing fields and
@@ -455,28 +455,32 @@ extra keys with the fixed error `invalid run_config.accountFallbacks`, without
 echoing input values; it keeps `otherRow` only when it is exactly `true` and
 refuses every other value. Older runners ignore the new optional field and refuse
 the `otherRow` key, so the runner image of a release is published before the
-orchestrator deploys. For `planning` the entry of the other A/B row is marked
-(row 1 carries entry 2, row 2 carries entry 1) when it is usable and can supply a
-different model or provider. Without a planning A/B record the planning list
+orchestrator deploys. For `planning` and `review` the entry of the other A/B row
+is marked (row 1 carries entry 2, row 2 carries entry 1) when that stage has an
+A/B record and the entry is usable and can supply a different model or provider.
+GitHub Actions envelopes keep the review list, so review marks reach those runners
+too: a runner image that predates `otherRow` refuses the whole run.
+Without a planning A/B record the planning list
 still holds the remaining eligible accounts in order, with no entry marked, so
 the plan check uses the stage's own (possibly moved-to) account and model; an
 issue that names its planning model keeps no planning list, and GitHub Actions
-carries none. A `plan-check` call through `InvokeParams.otherRow` uses the first
-entry whose model differs from the planner's current model when the list carries
-an `otherRow` mark (A/B planning is on); a previously used account stays
+carries no planning list. A call through `InvokeParams.otherRow` uses the first
+entry whose model differs from the stage's current model when the list carries
+an `otherRow` mark (the stage's A/B test is on); a previously used account stays
 eligible. With a marked entry but no entry whose model differs, it uses the
 stage's own account.
 
 The same credential grant binds the chosen profile and every fallback profile for
 each stage, within the 16-binding cap. Preparation trims unmarked fallback tails
 across stages to fit the cap while preserving each chosen account, its fallback
-prefix, and the planning entry marked `otherRow: true` with its binding.
+prefix, and the planning and review entries marked `otherRow: true` with their
+bindings.
 Preparation checks credential readiness only for the chosen profile;
 fallback credentials are issued only on checkout. The model-auth server authorizes
 fallbacks from the frozen row's provider, revision and auth mode after checking the
 grant binding. No credential values or credential references enter this list.
 The runner forwards it to stage executor options. Implement, review and planning switch to
-the next account on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG` (planning repeats the failed study or plan call there; the plan check never moves); exhausted accounts stop
+the next account on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG` (planning repeats the failed study or plan call there; the plan check never moves, and the `review-check` reviewer call repeats a failed first other-row call once on the stage's own selection); exhausted accounts stop
 the stage, preserving partial work for a draft PR when available.
 
 

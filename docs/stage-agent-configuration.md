@@ -162,28 +162,31 @@ fallbacks. Other stages keep their rows. A stored snapshot is never rechecked or
 that fails the capability check remains a configuration error. Operational database failures still
 fail preparation.
 
-For planning, the frozen `accountFallbacks.planning` list follows the same one order: the run's
-own account, then the other A/B row, then the remaining accounts. With a planning A/B row, the
-entry of the other row carries `otherRow: true` — entry 2 on row 1, entry 1 on row 2. It is marked
-only while it is in the list, its account differs from the run's, and its model or provider differs
-from the run's; an entry that cannot supply a different model is not marked. The mark is set only
-for planning; preparation uses it when trimming bindings, and it tells the plan check that A/B
-planning is on; it is absent when the other row's entry does not resolve or when its credential is
-dropped later. Without a planning A/B record (the
-test is off) the list still holds the remaining eligible accounts in the one order, with no entry
-marked, so the plan check uses the stage's own (possibly moved-to) account and model. An issue that
-names its planning model
-keeps no planning list, and GitHub Actions carries none, where no check runs. The list uses the
+The frozen `accountFallbacks.planning` and `accountFallbacks.review` lists follow the same one
+order: the run's own account, then the other A/B row, then the remaining accounts. With an A/B row
+record for that stage, the entry of the other row carries `otherRow: true` — entry 2 on row 1,
+entry 1 on row 2. It is marked only while it is in the list, its account differs from the run's,
+and its model or provider differs from the run's; an entry that cannot supply a different model or
+provider is not marked. The mark is set for planning and review, never for implementation.
+Preparation uses it when trimming bindings. The plan check and the review check use it: it tells
+them that the stage's A/B test is on. It is absent when the other row's entry does not resolve or
+when its credential is dropped later. An ordinary call ignores the mark.
+
+For planning, without a planning A/B record (the test is off) the list still holds the remaining
+eligible accounts in the one order, with no entry marked, so the plan check uses the stage's own
+(possibly moved-to) account and model. An issue that names its planning model keeps no planning
+list, and GitHub Actions carries none, where no plan check runs. The list uses the
 row in use, not the record's row, so a record that says
 `second` with reason `no-second-row` is treated as row 1. An ordinary planning call reads the list
 when its account reaches a limit or fails to sign in, and moves to the next entry; a call that
-passes `InvokeParams.otherRow: true` (kind `plan-check`) uses the first entry whose model differs
-from the planner's current model — the overload fallback when one is active, otherwise the
-moved-to account's model, otherwise the stage model — as a fixed account, so it never reviews the
-planner's own model. An account the planner has already used stays eligible; with a marked entry
+passes `InvokeParams.otherRow: true` (kind `plan-check`, `post-push:review-check` or
+`roll-up:review-check`) uses the first entry whose model differs from the stage's current model —
+the overload fallback when one is active, otherwise the moved-to account's model, otherwise the
+stage model — as a fixed account, so it never reviews the stage's own model. An account the stage
+has already used stays eligible; with a marked entry
 but no entry whose model differs, the check uses the stage's own (possibly moved-to) account
-(AII-2562). The implementation and review lists are
-unchanged apart from the same one order.
+(AII-2562). The implementation list carries no mark. GitHub Actions keeps the review list, with its
+mark.
 
 The immutable `resolved_config_json` writes only the `abTests` array (no `abTest` key), and writes
 neither key when no records remain. Each A/B row is stored as `{ stage, row, issueId }`, always
@@ -196,9 +199,12 @@ the stored records; `loadStoredAbTests` reads them
 with the stage, project key and stored selection for that stage's `chosen` index
 (defaulting to 0 without a stored selection). A run is moved if that index differs
 from its row (0 for first, 1 for second), or a call for the stage under test differs
-from its stored model or provider. A call of the kind `plan-check` is the exception: it
-deliberately uses the other row, so it does not move the issue, and its cost and tokens
-stay in the row that planned the issue under that kind. Fleet comparisons exclude every
+from its stored model or provider. The calls of the kinds `plan-check`,
+`post-push:review-check` and `roll-up:review-check` are the exceptions: a check's first
+attempt deliberately uses the other row when the stage carries an `otherRow` mark (and
+otherwise the stage's own selection; a `review-check` call's one account-fallback retry
+is likewise ordinary), so they do not move the issue, and their cost and tokens stay in
+the row that planned or reviewed the issue under their own kind. Fleet comparisons exclude every
 run of a moved issue from that row’s figures, and a run with more than one record
 contributes once per record under its stage. Planning comparisons use linked implementation and review-fix
 jobs for outcomes, while usage and stage duration come from planning runs. Without an
@@ -213,9 +219,9 @@ unknown key during shape validation.
 
 ## Run preparation and the snapshot
 
-When a run is prepared (`prepareAgentRun`, `src/agent-run-preparation.ts`, called inside the ImplementationRun prelaunch), `chooseStageAccount` takes each stage's first entry that passes the configuration checks (its profile resolves, and its backend is supported) and lists the later passing entries as fallbacks. When a project overrides `accountProfileId`, entry zero must pass its check or resolution fails with its reason; defaults cannot replace a failed project account. Without that override, selection can skip failed defaults. Bedrock is supported only on GitHub Actions. The chosen entries become the run's snapshot, stored once per dispatch in `run_agent_config_snapshots` and never updated; a retried preparation reuses it. Beside it, `resolved_config_json` records per stage the chosen index, each entry passed over with its reason, and the fallback list, including profile revision and auth mode. Before freezing a new dispatch, preparation checks fallback credentials using each entry's own provider, profile revision and auth mode. Unready fallbacks are dropped without refusing the run; `droppedAccountFallbacks` records profile ids and safe reason codes in `resolved_config_json`, and grants include only retained entries. Reserved subscription sessions are verified at checkout under their owner generation. The binding budget may also trim the fallback list, removing only unmarked tails so a planning entry marked `otherRow: true` survives with its mark and binding. Repeated preparation reuses the frozen list and grant. Primary credential failures still stop preparation. When no entry passes, the run fails with the first entry's failure.
+When a run is prepared (`prepareAgentRun`, `src/agent-run-preparation.ts`, called inside the ImplementationRun prelaunch), `chooseStageAccount` takes each stage's first entry that passes the configuration checks (its profile resolves, and its backend is supported) and lists the later passing entries as fallbacks. When a project overrides `accountProfileId`, entry zero must pass its check or resolution fails with its reason; defaults cannot replace a failed project account. Without that override, selection can skip failed defaults. Bedrock is supported only on GitHub Actions. The chosen entries become the run's snapshot, stored once per dispatch in `run_agent_config_snapshots` and never updated; a retried preparation reuses it. Beside it, `resolved_config_json` records per stage the chosen index, each entry passed over with its reason, and the fallback list, including profile revision and auth mode. Before freezing a new dispatch, preparation checks fallback credentials using each entry's own provider, profile revision and auth mode. Unready fallbacks are dropped without refusing the run; `droppedAccountFallbacks` records profile ids and safe reason codes in `resolved_config_json`, and grants include only retained entries. Reserved subscription sessions are verified at checkout under their owner generation. The binding budget may also trim the fallback list, removing only unmarked tails so a planning or review entry marked `otherRow: true` survives with its mark and binding. Repeated preparation reuses the frozen list and grant. Primary credential failures still stop preparation. When no entry passes, the run fails with the first entry's failure.
 
-During implementation and review, `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` and `PROVIDER_CONFIG` move the run to the next unused fallback account, preserving partial work. After exhaustion, the last failure code is reported; auth/config failures retain the provider’s message. Transient provider failures keep their retry and model-fallback behavior. Planning rotates the same way: a failed study or plan call is repeated on the next account after the comment files it left are removed, and the run continues. The plan check (`otherRow`) never moves, and planning keeps its overload model fallback.
+During implementation and review, `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` and `PROVIDER_CONFIG` move the run to the next unused fallback account, preserving partial work. After exhaustion, the last failure code is reported; auth/config failures retain the provider’s message. Transient provider failures keep their retry and model-fallback behavior. Planning rotates the same way: a failed study or plan call is repeated on the next account after the comment files it left are removed, and the run continues. The plan check (`otherRow`) never moves, and neither does the `review-check` reviewer call, which also passes `otherRow`; the review step repeats a failed `review-check` once without `otherRow`, on the stage's own selection, and a second failure follows the ordinary rules. Planning keeps its overload model fallback.
 
 The primary credential is checked after the choice. A missing or unreadable primary credential fails the run as `authentication-required` and never moves the run to the next entry. Runner delivery and switching accounts during a run are separate work.
 
@@ -846,5 +852,7 @@ The review model override is stored in the run's copied
 `retryPolicy.reviewMaxTurns`, so prompts, calls and failure reporting agree.
 A fallback model keeps the original stage's limit. Codex stages ignore saved
 turn limits and receive no turn cap; their existing review budget sentence is
-unchanged. Without saved settings or a configured run, existing limits apply.
+unchanged, except for an `otherRow` reviewer (the review check), whose prompt
+names neither turns nor a time value and whose `max_turns` outcome gets one
+turn-cap retry. Without saved settings or a configured run, existing limits apply.
 The local full loop keeps `opts.maxTurns ?? 50` and no review policy.
