@@ -95,9 +95,27 @@ function modelSettingsClient() {
 /** The fake `ModelAbTest` object: the default share until a save names another. */
 function modelAbTestClient() {
   let every = 2;
+  let stageEvery: Record<string, number> = {};
+  const shares = () => ({
+    every,
+    stages: {
+      planning: stageEvery.planning ?? every,
+      implementation: stageEvery.implementation ?? every,
+      review: stageEvery.review ?? every,
+    },
+  });
   return {
     getEvery: async () => every,
-    setEvery: async (value: number) => (every = value),
+    getShares: async () => shares(),
+    setEvery: async ({ every: next, stage }: { every: number; stage?: string }) => {
+      if (stage === undefined) {
+        every = next;
+        stageEvery = {};
+      } else {
+        stageEvery = { ...stageEvery, [stage]: next };
+      }
+      return shares();
+    },
   };
 }
 
@@ -241,7 +259,8 @@ describe("get_ab_test_share", () => {
     config.upsertMapping(teamKey, makeMapping());
     const recorded = await recordExchange("get_ab_test_share", { args: { teamKey } }, { scope: "orchestrator:projects", objectClient });
     expect(recorded.response.body.isError).toBeFalsy();
-    expect(expectAnswer(recorded, AbTestShareAnswerSchema)).toEqual({ teamKey, every: 2 });
+    expect(expectAnswer(recorded, AbTestShareAnswerSchema))
+      .toEqual({ teamKey, every: 2, stages: { planning: 2, implementation: 2, review: 2 } });
     checkExchange("get_ab_test_share", "ok", recorded);
   });
 
@@ -268,8 +287,22 @@ describe("set_ab_test_share", () => {
     config.upsertMapping(teamKey, makeMapping());
     const recorded = await recordExchange("set_ab_test_share", { args: { teamKey, every: 4 } }, { scope: "orchestrator:projects", objectClient });
     expect(recorded.response.body.isError).toBeFalsy();
-    expect(expectAnswer(recorded, AbTestShareAnswerSchema)).toEqual({ teamKey, every: 4 });
+    expect(expectAnswer(recorded, AbTestShareAnswerSchema))
+      .toEqual({ teamKey, every: 4, stages: { planning: 4, implementation: 4, review: 4 } });
     checkExchange("set_ab_test_share", "ok", recorded);
+  });
+
+  it("records a save with a stage", async () => {
+    const teamKey = "ABSTAGE";
+    config.upsertMapping(teamKey, makeMapping());
+    const recorded = await recordExchange("set_ab_test_share", {
+      args: { teamKey, every: 4, stage: "review" },
+    }, { scope: "orchestrator:projects", objectClient });
+    expect(recorded.response.body.isError).toBeFalsy();
+    // A fresh object has no project number yet, so `every` stays 2 and only review changes.
+    expect(expectAnswer(recorded, AbTestShareAnswerSchema))
+      .toEqual({ teamKey, every: 2, stages: { planning: 2, implementation: 2, review: 4 } });
+    checkExchange("set_ab_test_share", "ok-stage", recorded);
   });
 
   it("records an unknown project", async () => {
@@ -287,6 +320,7 @@ describe("set_ab_test_share", () => {
       if ((definition as { name?: string }).name !== "ModelAbTest") return objectClient(definition);
       return {
         getEvery: async () => 2,
+        getShares: async () => ({ every: 2, stages: { planning: 2, implementation: 2, review: 2 } }),
         setEvery: async () => { throw new TerminalError(error, { errorCode: 400 }); },
       };
     };

@@ -124,6 +124,11 @@ async function seedFleet() {
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES (?, ?, 'implementation', 'profile', 1, 'codex', 'openai', ?, 'test', 'succeeded', ?, ?)`)
       .run(dispatchId, dispatchId, model, NOW - DAY, JSON.stringify({ kind: "implement", tokensIn: 100, tokensOut: 10, costUsd: 1, costStatus: "reported" }));
+    // The review check runs on the other row's model and does not move issue b.
+    if (issue === "b") dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
+      (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
+      VALUES ('ab-b-check', 'ab-b', 'review', 'profile', 1, 'codex', 'openai', 'model-a', 'test', 'succeeded', ?, ?)`)
+      .run(NOW - DAY, JSON.stringify({ kind: "post-push:review-check", tokensIn: 30, tokensOut: 4, costUsd: 0.5, costStatus: "reported" }));
     if (issue === "a") dedup.getDb().prepare(`INSERT INTO model_invocation_attribution
       (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at, usage_json)
       VALUES ('ab-a-fix', 'ab-a', 'implementation', 'profile', 1, 'codex', 'openai', 'model-a', 'test', 'succeeded', ?, ?)`)
@@ -171,7 +176,7 @@ describe("recorded get_fleet_report exchanges", () => {
       }),
     });
     expect(payload(recorded).escapeRate).toBe(escapeRate);
-    expect(payload(recorded).byModel).toHaveLength(3);
+    expect(payload(recorded).byModel).toHaveLength(4);
     const providers = payload(recorded).byProvider as Array<{ model: string; provider: string; calls: number; failedCalls: number; recoveredCalls: number }>;
     const mistral = providers.find(p => p.model === "model-a" && p.provider === "Mistral")!;
     expect(mistral).toMatchObject({ failedCalls: 2, recoveredCalls: 1, calls: jobs === 2 ? 3 : 2 });
@@ -179,24 +184,43 @@ describe("recorded get_fleet_report exchanges", () => {
     expect(payload(recorded).byModel.find((model: { model: string }) => model.model === "model-a").listPriceCostUsd).not.toBeNull();
     expect(payload(recorded).abTest).toMatchObject([{ projectKey: "experiment", stage: "implementation", first: { issues: 2, movedIssues: 1, jobs: 1, costUsd: 1 }, second: { issues: 1, movedIssues: 0, jobs: 1, costUsd: 1 } },
       { projectKey: "experiment", stage: "review", first: { issues: 0, movedIssues: 0, jobs: 0 },
-        second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: null, tokensIn: null, tokensOut: null } }]);
+        second: { issues: 1, movedIssues: 0, jobs: 1, stageJobs: 1, costUsd: 0.5, tokensIn: 30, tokensOut: 4 } }]);
     // Every recorded group carries all four parts, and one part is not unknown.
     const abTests = payload(recorded).abTest as Array<{
       projectKey: string; stage: string;
-      first: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
-      second: { bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }> };
+      first: {
+        bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }>;
+        selections: Array<{ results: Record<string, unknown> }>;
+      };
+      second: {
+        bySize: Record<string, { issues: number; jobs: number; costUsd: number | null }>;
+        selections: Array<{ results: Record<string, unknown> }>;
+      };
     }>;
+    const resultKeys = [
+      "issues", "stageJobs", "stageAvgDurationMs", "jobs", "oneShotPct", "approvedJobs",
+      "approvedPct", "avgPasses", "avgDurationMs", "stoppedJobs", "costUsd",
+      "estimatedCostUsd", "tokensIn", "tokensOut",
+    ].sort();
     for (const entry of abTests) {
       expect(Object.keys(entry.first.bySize)).toEqual(["small", "medium", "large", "unknown"]);
       expect(Object.keys(entry.second.bySize)).toEqual(["small", "medium", "large", "unknown"]);
+      // Every recorded selection carries its own figures with exactly these keys.
+      for (const selection of [...entry.first.selections, ...entry.second.selections]) {
+        expect(Object.keys(selection.results).sort()).toEqual(resultKeys);
+      }
     }
+    // The implementation groups have one selection each; the review group's second has one.
+    expect(abTests[0]!.first.selections).toHaveLength(1);
+    expect(abTests[0]!.second.selections).toHaveLength(1);
+    expect(abTests[1]!.second.selections).toHaveLength(1);
     const implementationFirst = abTests.find(entry => entry.projectKey === "experiment" && entry.stage === "implementation")!.first;
     expect(implementationFirst.bySize.small).toMatchObject({ issues: 1, jobs: 1, costUsd: 1 });
     expect(implementationFirst.bySize.unknown).toMatchObject({ issues: 0, jobs: 0 });
     expect(payload(recorded).byRepo).toEqual([{
       repo: "acme/widgets", jobs, issues: jobs, completed: 1, failed: jobs - 1,
       merged: 0, avgPasses: null, costUsd: jobs === 2 ? 1 : 0.5, estimatedCostUsd: null,
-    }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: 3, estimatedCostUsd: 0.024 }]);
+    }, { repo: "acme/experiment", jobs: 3, issues: 3, completed: 3, failed: 0, merged: 0, avgPasses: null, costUsd: 3.5, estimatedCostUsd: 0.024 }]);
     checkExchange("get_fleet_report", scenario, recorded);
   });
 

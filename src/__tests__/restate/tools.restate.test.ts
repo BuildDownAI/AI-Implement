@@ -10,7 +10,7 @@ import { createModelAuthRuntime } from "../../model-auth-runtime.js";
 import { discoverTools, toolAllowsCaller, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
-import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping } from "../helpers/builders.js";
+import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping, makeProvider, makeRegistry } from "../helpers/builders.js";
 import { getProjectStageConfig, listAccountProfiles, getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
 import { createSession } from "../../admin-session.js";
 import { handleAdminRequest } from "../../admin.js";
@@ -29,10 +29,11 @@ import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, type ToolResponse } from "../../restate/tools.js";
+import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, setProviderRegistry, type ToolResponse } from "../../restate/tools.js";
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
+import { PickupLabelCaseError } from "../../providers/types.js";
 import * as dedup from "../../dedup.js";
 import { initDispatchBreakerTable } from "../../dispatch-breaker.js";
 import { initLogTable } from "../../log.js";
@@ -54,6 +55,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
   switch (name) {
     case "set_model_settings": return { backend: "fly-machines", model: "test", entry: {} };
     case "set_ab_test_share": return { teamKey: "BDS", every: 3 };
+    case "create_issue": return { teamKey: "BDS", title: "Grant test", body: "" };
     case "get_fly_setup": return {};
     case "get_run_details": return { jobId: 1 };
     case "check_openrouter_costs": return { dispatchId: "cost-check" };
@@ -224,6 +226,7 @@ const selfDeployStub = restate.object({
 interface ToolCallResult {
   content?: Array<{ type: string; text: string }>;
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
 }
 
 const SYSTEM = { kind: "system", email: null, role: "admin" } as const;
@@ -634,12 +637,67 @@ describe("orchestratorTools (Restate)", () => {
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
     // Only the project tools are reachable with the projects grant.
     for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings",
-      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share"].includes(handler.name))) {
+      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share", "add_project", "create_issue"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
       expect(result.isError, name).toBe(true);
       expect(result.content?.[0]?.text).toBe(forbiddenText(name));
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("create_issue creates one issue through the journaled step, also on replay (%s)", async (label) => {
+    const env = environments.get(label)!;
+    let creates = 0;
+    const provider = makeProvider({
+      createIssue: async () => {
+        creates += 1;
+        return { id: "created-id", identifier: "BDS-1", url: "https://linear.app/issue/BDS-1" };
+      },
+    });
+    setProviderRegistry(makeRegistry({ provider }));
+    try {
+      const body = {
+        caller: serviceCaller({ grants: ["projects"] }),
+        args: { teamKey: "BDS", title: "Replay test", body: "" },
+      };
+      const headers = { "idempotency-key": `create-issue-${label}` };
+      const first = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(first.isError).not.toBe(true);
+      expect(first.content?.[0]?.text).toBe(JSON.stringify({ identifier: "BDS-1", url: "https://linear.app/issue/BDS-1" }));
+      // The same key gets the first answer back, with no second provider call.
+      const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(second).toEqual(first);
+      expect(creates).toBe(1);
+    } finally {
+      setProviderRegistry(null);
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("create_issue keeps a label-case refusal for its key (%s)", async (label) => {
+    const env = environments.get(label)!;
+    let creates = 0;
+    const provider = makeProvider({
+      createIssue: async () => {
+        creates += 1;
+        throw new PickupLabelCaseError("AI-Implement", "ai-implement");
+      },
+    });
+    setProviderRegistry(makeRegistry({ provider }));
+    try {
+      const body = {
+        caller: serviceCaller({ grants: ["projects"] }),
+        args: { teamKey: "BDS", title: "Refusal test", body: "" },
+      };
+      const headers = { "idempotency-key": `create-issue-label-case-${label}` };
+      const first = await callService<ToolCallResult & { structuredContent?: unknown }>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(first.isError).toBe(true);
+      expect(first.structuredContent).toEqual({ refused: { status: 409, error: "pickup-label-case-mismatch" } });
+      const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(second).toEqual(first);
+      expect(creates).toBe(1);
+    } finally {
+      setProviderRegistry(null);
     }
   });
 
@@ -1264,6 +1322,8 @@ describe("orchestratorTools (Restate)", () => {
       // An issue with no dispatch rows has no breaker and no project to read setup checks for.
       expect(shape.breakers).toEqual([]);
       expect(shape.projectSetupChecks).toBeNull();
+      // The control plane reads the structured answer; it carries the three fields it uses.
+      expect(ok?.structuredContent).toEqual({ identifier: "AII-1", inFlight: false, recentDispatches: [] });
 
       // zod rejects a number before the handler body runs: the ingress answers 4xx, which
       // callService surfaces as a thrown error carrying the status.
@@ -1582,6 +1642,63 @@ describe("orchestratorTools (Restate)", () => {
   );
 
   it.each(VARIANTS.map(([label]) => label))(
+    "add_project lets a projects-grant service caller create a project, answering structuredContent (%s)",
+    async (label) => {
+      const env = environments.get(label)!;
+      const db = dedup.getDb();
+      const teamKey = `SVCADD-${label}`;
+      try {
+        const result = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "add_project", {
+          caller: serviceCaller({ grants: ["projects"] }),
+          args: { teamKey, owner: "BuildDownAI", repo: "svc-fixture", defaultBranch: "main" },
+        });
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toEqual({
+          teamKey, owner: "BuildDownAI", repo: "svc-fixture", defaultBranch: "main", syncJobId: expect.any(Number),
+        });
+        expect(Object.keys(result.structuredContent!)).toEqual(["teamKey", "owner", "repo", "defaultBranch", "syncJobId"]);
+        // The text is the whole upsert result, unchanged.
+        const text = JSON.parse(result.content[0].text) as { status: number; body: Record<string, unknown> };
+        expect(text.status).toBe(202);
+        expect(text.body.teamKey).toBe(teamKey);
+        expect(text.body.syncJobId).toBe(result.structuredContent!.syncJobId);
+      } finally {
+        db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+        db.prepare("DELETE FROM workflow_sync_queue WHERE team_key = ?").run(teamKey);
+      }
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "add_project keeps an admin caller's extraEnv, stores it, and leaves it out of structuredContent (%s)",
+    async (label) => {
+      const env = environments.get(label)!;
+      const db = dedup.getDb();
+      const teamKey = `ADMINENV-${label}`;
+      const row = () => db.prepare("SELECT extra_env FROM mappings WHERE team_key = ?").get(teamKey) as
+        { extra_env: string | null } | undefined;
+      try {
+        const result = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "add_project", {
+          caller: SYSTEM,
+          args: {
+            teamKey, owner: "BuildDownAI", repo: "admin-env-fixture", defaultBranch: "main",
+            extraEnv: { KEEP_ME: "stored-value" },
+          },
+        });
+        expect(result.isError).not.toBe(true);
+        expect(JSON.parse(row()!.extra_env!)).toEqual({ KEEP_ME: "stored-value" });
+        expect(result.structuredContent).toEqual({
+          teamKey, owner: "BuildDownAI", repo: "admin-env-fixture", defaultBranch: "main", syncJobId: expect.any(Number),
+        });
+        expect(JSON.stringify(result.structuredContent)).not.toContain("stored-value");
+      } finally {
+        db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
+        db.prepare("DELETE FROM workflow_sync_queue WHERE team_key = ?").run(teamKey);
+      }
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
     "add_project refuses an existing project, leaves its row untouched and starts no workflow sync (%s)",
     async (label) => {
       const env = environments.get(label)!;
@@ -1601,6 +1718,7 @@ describe("orchestratorTools (Restate)", () => {
 
         expect(result).toEqual({
           isError: true,
+          structuredContent: { refused: { status: 409, error: "project-exists" } },
           content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
         });
         expect(row()).toEqual(before);
@@ -1634,6 +1752,7 @@ describe("orchestratorTools (Restate)", () => {
 
       expect(result).toEqual({
         isError: true,
+        structuredContent: { refused: { status: 409, error: "project-exists" } },
         content: [{ type: "text", text: `project-exists: ${teamKey}. Use update_project_settings to change it.` }],
       });
       expect(row()).toEqual(before);

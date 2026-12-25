@@ -1,0 +1,25 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ABSENT",
+      "title": "Create one issue",
+      "body": "Body text."
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "mapping-not-found"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 404,
+        "error": "mapping-not-found"
+      }
+    }
+  }
+}

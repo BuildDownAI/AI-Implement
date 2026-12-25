@@ -1,0 +1,29 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ENVREFUSED",
+      "owner": "BuildDownAI",
+      "repo": "new-fixture",
+      "defaultBranch": "main",
+      "extraEnv": {
+        "HARMLESS": "recorded-not-a-secret"
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "extra-env-not-allowed"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "extra-env-not-allowed"
+      }
+    }
+  }
+}

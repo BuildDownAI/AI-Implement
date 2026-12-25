@@ -9,6 +9,14 @@
       "type": "integer",
       "minimum": 2,
       "maximum": 10
+    },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "planning",
+        "implementation",
+        "review"
+      ]
     }
   },
   "required": [

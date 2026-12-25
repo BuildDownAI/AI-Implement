@@ -225,6 +225,12 @@ export const reportsScript = `
     return String(Math.round(n));
   }
 
+  // A count and its noun, singular at 1 and plural otherwise, so a label never reads
+  // "1 jobs". An ordinary space, as the labels around it use.
+  function plural(count, noun) {
+    return count + ' ' + noun + (count === 1 ? '' : 's');
+  }
+
   function fmtLimit(l) {
     if (!l) return '\u2014';
     if (l.kind === 'timeout_ms') return window.esc(window.fmtDuration(Number(l.value)) + ' timeout');
@@ -287,7 +293,7 @@ export const reportsScript = `
       return;
     }
     empty.classList.add('hidden');
-    if (countEl) countEl.textContent = '(' + jobs.length + ' jobs)';
+    if (countEl) countEl.textContent = '(' + plural(jobs.length, 'job') + ')';
     for (const j of jobs.slice(0, ATTR_FIRST_ROWS)) appendAttrRow(body, j);
     if (moreBtn && jobs.length > ATTR_FIRST_ROWS) {
       moreBtn.textContent = 'Show all ' + jobs.length + ' jobs';
@@ -362,7 +368,7 @@ export const reportsScript = `
         if (countEl) countEl.textContent = '(0 repos)';
       } else {
         fleetEmpty.classList.add('hidden');
-        if (countEl) countEl.textContent = '(' + data.byRepo.length + ' repos)';
+        if (countEl) countEl.textContent = '(' + plural(data.byRepo.length, 'repo') + ')';
         for (const r of data.byRepo) {
           const tr = document.createElement('tr');
           tr.innerHTML = '<td><span class="mono">' + window.esc(r.repo) + '</span></td>'
@@ -407,14 +413,23 @@ export const reportsScript = `
         const heading = document.createElement('tr');
         heading.innerHTML = '<th colspan="' + colspan + '" title="' + window.escAttr(stageName) + '"><h4>' + window.esc(project.projectKey) + ' — ' + window.esc(stageName) + '</h4>' +
           (stageName === 'planning' ? '<p>Result columns are the implementation results of the issues of each group.</p>' : stageName === 'review' ? '<p>Result columns are the implementation results of the issues of each group; usage and cost come from review calls.</p>' : '') +
-          (changedModel ? '<p>The model of a group changed in this period. The numbers of that group include all of its models.</p>' : '') + '</th>';
+          (changedModel ? '<p>The model of a group changed in this period. The group row is the total. Each model has its own row below; models of one group ran at different times, so compare them with care.</p>' : '') + '</th>';
         abBody.appendChild(heading);
         const columns = document.createElement('tr');
         columns.innerHTML = stageColumns.concat(AB_COLUMN_LABELS).map(cell => '<th scope="col">' + window.esc(cell) + '</th>').join('');
         abBody.appendChild(columns);
+        // A model's results have no movedIssues, so that cell shows the em dash.
+        const appendRow = (groupLabel, provider, model, m) => {
+          const stageValues = hasStageColumns ? [m.stageJobs, fmtDur(m.stageAvgDurationMs)] : [];
+          const values = stageValues.concat([project.projectKey, groupLabel, provider, model, m.issues, m.movedIssues,
+            m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
+            fmtDur(m.avgDurationMs), m.stoppedJobs, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), fmtTokens(m.tokensIn), fmtTokens(m.tokensOut)]);
+          const tr = document.createElement('tr');
+          tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '—' : String(v)) + '</td>').join('');
+          abBody.appendChild(tr);
+        };
         for (const group of ['first', 'second']) {
           const m = project[group];
-          const stageValues = hasStageColumns ? [m.stageJobs, fmtDur(m.stageAvgDurationMs)] : [];
           // An older report has no selections field; fall back to the legacy labels.
           const selections = Array.isArray(m.selections) ? m.selections : [];
           // Each cell is replaced only when its own label is null: provider and model
@@ -429,22 +444,23 @@ export const reportsScript = `
               if (entry) entry.jobs += s.jobs;
               else models.push({ model, jobs: s.jobs });
             }
-            modelValue = models.map(entry => entry.model + ' (' + entry.jobs + ' jobs)').join(', ');
+            modelValue = models.map(entry => entry.model + ' (' + plural(entry.jobs, 'job') + ')').join(', ');
           }
           if (m.provider == null && selections.length > 0) {
             const providers = [];
+            // Each selection lists its providers once. An older report has no such list,
+            // so its provider text names one provider and is used as it is.
             for (const s of selections) {
-              const provider = String(s.provider);
-              if (!providers.includes(provider)) providers.push(provider);
+              for (const provider of Array.isArray(s.providers) ? s.providers : [String(s.provider)]) {
+                if (!providers.includes(provider)) providers.push(provider);
+              }
             }
             providerValue = providers.join(', ');
           }
-          const values = stageValues.concat([project.projectKey, group, providerValue, modelValue, m.issues, m.movedIssues,
-            m.jobs, pct(m.oneShotPct), m.approvedJobs, pct(m.approvedPct), fmtPasses(m.avgPasses),
-            fmtDur(m.avgDurationMs), m.stoppedJobs, fmtCostWithEstimate(m.costUsd, m.estimatedCostUsd), fmtTokens(m.tokensIn), fmtTokens(m.tokensOut)]);
-          const tr = document.createElement('tr');
-          tr.innerHTML = values.map(v => '<td>' + window.esc(v == null ? '\u2014' : String(v)) + '</td>').join('');
-          abBody.appendChild(tr);
+          appendRow(group, providerValue, modelValue, m);
+          if (selections.length >= 2 && selections.every(s => s.results)) {
+            for (const s of selections) appendRow(group + ' \u00b7 ' + s.model, s.provider, s.model, s.results);
+          }
         }
       }
 

@@ -1,0 +1,26 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "NEWPROJ",
+      "owner": "BuildDownAI",
+      "repo": "new-fixture",
+      "defaultBranch": "main"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"status\": 202,\n  \"body\": {\n    \"teamKey\": \"NEWPROJ\",\n    \"owner\": \"BuildDownAI\",\n    \"repo\": \"new-fixture\",\n    \"workflowFile\": \"claude-implement.yml\",\n    \"defaultBranch\": \"main\",\n    \"maxInProgressAiIssues\": 3,\n    \"executionMode\": \"github-actions\",\n    \"sessionMode\": \"autonomous\",\n    \"machineCpuKind\": \"shared\",\n    \"machineCpus\": 2,\n    \"machineMemoryMb\": 4096,\n    \"planningEnabled\": true,\n    \"planningWorkflowFile\": \"claude-plan.yml\",\n    \"autoApprovePlans\": true,\n    \"autoMerge\": false,\n    \"extraEnv\": {},\n    \"provider\": \"anthropic\",\n    \"ticketingProvider\": \"linear\",\n    \"ticketingConfig\": {\n      \"kind\": \"linear\"\n    },\n    \"awsRegion\": null,\n    \"paused\": false,\n    \"maxTurns\": null,\n    \"maxIterations\": null,\n    \"maxJobMinutes\": null,\n    \"branchPrefix\": null,\n    \"skillsRepo\": null,\n    \"referenceRepos\": null,\n    \"sensitiveAddPatterns\": null,\n    \"sensitiveAllowPatterns\": null,\n    \"dependencyTokenScope\": null,\n    \"memoryProviderId\": null,\n    \"reviewers\": null,\n    \"prDispatchBudget\": null,\n    \"reviewFixLifecycle\": null,\n    \"trustedReviewAuthors\": null,\n    \"reviewProcess\": null,\n    \"syncJobId\": 1\n  }\n}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "NEWPROJ",
+      "owner": "BuildDownAI",
+      "repo": "new-fixture",
+      "defaultBranch": "main",
+      "syncJobId": 1
+    }
+  }
+}
