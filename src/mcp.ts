@@ -270,7 +270,7 @@ export async function handleMcpRequest(
     const toolName = typeof rawName === "string" ? rawName : "";
     const toolArgs = (rpc.params?.arguments as Record<string, unknown>) ?? {};
 
-    if (toolName === "get_session_identity") {
+    if (toolName === GET_SESSION_IDENTITY_TOOL.name) {
       const refreshExpiresAt = await getRefreshExpiry(identity.clientId);
       const result = {
         email: identity.email,

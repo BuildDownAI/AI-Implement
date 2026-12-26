@@ -20,9 +20,10 @@
 import * as restate from "@restatedev/restate-sdk";
 import type { WorkflowContext, WorkflowSharedContext } from "@restatedev/restate-sdk";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
-import type {
-  RunnerDeploymentRegistrationOptions,
-  RunnerDeploymentRegistrationResult,
+import {
+  registerRunnerDeploymentWithRetry,
+  type RunnerDeploymentRegistrationOptions,
+  type RunnerDeploymentRegistrationResult,
 } from "./runner-registration.js";
 
 const STEP_ATTEMPTS = 3;
@@ -86,10 +87,6 @@ export async function startServedRunner(
   ctx: WorkflowContext,
   opts: ServedRunnerOptions,
 ): Promise<ServedRunnerStartResult> {
-  // Loaded here, not at module load: `runner-registration` imports `endpoint`, whose service
-  // registry pulls in setup checks. The kit is imported by run kinds other than served runners
-  // (ReviewFixAttempt), and they must not inherit that graph just to use the lifecycle functions.
-  const { registerRunnerDeploymentWithRetry } = await import("./runner-registration.js");
   const registered = await registerRunnerDeploymentWithRetry(ctx, opts);
   if (!registered.ok) return registered;
   // Ownership is taken before the journaled step: a cancel or a failure inside the step must not

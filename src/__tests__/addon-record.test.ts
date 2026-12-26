@@ -294,6 +294,15 @@ describe("contributingAddons", () => {
     ]);
     expect(record.contributingAddons()).toEqual([fresh, on]);
   });
+
+  it("leaves out an add-on in any other state, one no change writes yet included", async () => {
+    const pending = loaded("pending");
+    seedAddonRecord(dedup.getDb(), pending.manifest.id, "pending", "uninstalling");
+
+    await record.loadAndRecordAddons({ load: async () => [pending], now: () => NOW });
+
+    expect(record.contributingAddons()).toEqual([]);
+  });
 });
 
 describe("startup", () => {
