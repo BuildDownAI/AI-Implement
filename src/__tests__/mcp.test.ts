@@ -60,6 +60,7 @@ import {
   unparkIssueTool,
   listParkedIssuesTool,
   createAdminSignInLinkTool,
+  deliverGithubWebhookTool,
   type ToolResponse,
 } from "../restate/tools.js";
 import {
@@ -3389,5 +3390,207 @@ describe("/mcp runner-backend writes (AII-1271)", () => {
     callToolMock.mockResolvedValueOnce({ status: "ok", content: [{ type: "text", text: "{}" }] });
     await callNamed("set_runner_mode", { mode: "fly" });
     expect(refreshRunnerBackendCache).not.toHaveBeenCalled();
+  });
+});
+
+describe("list_orchestrator_tools and call_orchestrator_tool (AII-2590)", () => {
+  type Listed = { name: string; description: string; inputSchema: unknown; annotations?: unknown };
+  type Meta = Record<string, unknown>;
+
+  const rpc = (method: string, params: Record<string, unknown>) =>
+    callMcp({ authorization: "Bearer tok" }, true, null, BASE_URL, "POST", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  const direct = (name: unknown, args?: unknown, meta?: Meta) =>
+    rpc("tools/call", { name, arguments: args, ...(meta ? { _meta: meta } : {}) });
+  const wrapped = (name: unknown, args?: unknown, meta?: Meta) =>
+    direct("call_orchestrator_tool", { name, arguments: args }, meta);
+  const listed = async (): Promise<Listed[]> => JSON.parse((await rpc("tools/list", {})).body).result.tools;
+  const callToolCalls = () => vi.mocked(toolsClientMock.callTool).mock.calls;
+
+  beforeEach(() => {
+    mockRole("admin");
+    vi.mocked(setRunnerModeAction).mockReturnValue({ status: 200, body: { mode: "fly" } } as never);
+  });
+
+  it("pins the names, arguments and annotations of the two tools", async () => {
+    const frozen = (await listed())
+      .filter((t) => t.name === "list_orchestrator_tools" || t.name === "call_orchestrator_tool")
+      .map(({ name, inputSchema, annotations }) => ({ name, inputSchema, annotations }));
+    expect(frozen).toEqual([
+      {
+        name: "list_orchestrator_tools",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: "call_orchestrator_tool",
+        inputSchema: {
+          type: "object",
+          properties: { name: { type: "string" }, arguments: { type: "object", additionalProperties: true } },
+          required: ["name"],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+    ]);
+  });
+
+  it.each(["user", "admin"] as const)("lists for a human %s what tools/list gives, directly and wrapped", async (role) => {
+    mockRole(role);
+    const expected = await listed();
+    for (const answer of [await direct("list_orchestrator_tools"), await wrapped("list_orchestrator_tools")]) {
+      const result = JSON.parse(answer.body).result;
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toEqual({ tools: expected });
+      expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+    }
+    expect(expected.some((t) => t.name === "set_runner_mode")).toBe(role === "admin");
+    expect(expected.filter((t) => t.annotations !== undefined).map((t) => t.name))
+      .toEqual(["list_orchestrator_tools", "call_orchestrator_tool"]);
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it("reads the list at call time, so a new tool appears", async () => {
+    const names = async () =>
+      (JSON.parse((await direct("list_orchestrator_tools")).body).result.structuredContent.tools as Listed[]).map((t) => t.name);
+    expect(await names()).not.toContain("brand_new_tool");
+    vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([
+      { name: "brand_new_tool", description: "new", inputSchema: { type: "object" }, role: "user", operation: "read" },
+    ]);
+    expect(await names()).toContain("brand_new_tool");
+  });
+
+  it("lists both fixed tools when discovery finds nothing", async () => {
+    vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([]);
+    expect((await listed()).map((t) => t.name))
+      .toEqual(["get_session_identity", "list_orchestrator_tools", "call_orchestrator_tool"]);
+  });
+
+  it.each([
+    ["a read", "get_runner_mode", {}],
+    ["a write", "set_runner_mode", { mode: "fly" }],
+  ])("gives the same answer for %s on both paths", async (_label, name, args) => {
+    const a = await direct(name, args);
+    const b = await wrapped(name, args);
+    expect(b.body).toBe(a.body);
+    expect(JSON.parse(a.body).result.isError).toBeFalsy();
+    expect(callToolCalls()).toHaveLength(2);
+    expect(callToolCalls()[1]).toEqual(callToolCalls()[0]);
+  });
+
+  it("passes structuredContent and isError through the wrapper", async () => {
+    vi.mocked(toolsClientMock.callTool).mockResolvedValue({
+      status: "ok", isError: true, content: [{ type: "text", text: "no" }], structuredContent: { reason: "x" },
+    });
+    const b = await wrapped("get_runner_mode");
+    expect(callToolCalls()[0][0]).toBe("get_runner_mode");
+    expect(b.body).toBe((await direct("get_runner_mode")).body);
+    expect(JSON.parse(b.body).result).toEqual({ content: [{ type: "text", text: "no" }], isError: true, structuredContent: { reason: "x" } });
+  });
+
+  it("refuses a user an admin write with the direct refusal", async () => {
+    mockRole("user");
+    const a = await direct("set_runner_mode", { mode: "fly" });
+    const b = await wrapped("set_runner_mode", { mode: "fly" });
+    expect(b.body).toBe(a.body);
+    expect(JSON.parse(b.body).result.content[0].text).toBe("forbidden: set_runner_mode requires the admin role");
+    expect(setRunnerModeAction).not.toHaveBeenCalled();
+  });
+
+  it("refuses an admin a grant-only tool with the direct refusal", async () => {
+    vi.mocked(toolsClientMock.callTool).mockImplementation(async (name, args, caller) => {
+      const result = await (deliverGithubWebhookTool as unknown as FixtureToolHandler)(fakeRestateContext(name), { caller, args });
+      return { status: "ok", content: result.content, isError: result.isError };
+    });
+    const a = await direct("deliver_github_webhook", {});
+    const b = await wrapped("deliver_github_webhook", {});
+    expect(b.body).toBe(a.body);
+    expect(JSON.parse(b.body).result.content[0].text).toBe("forbidden: deliver_github_webhook requires the webhooks grant");
+  });
+
+  it("forwards the same scoped idempotency key for a write on both paths", async () => {
+    await direct("set_runner_mode", { mode: "fly" }, { idempotencyKey: "retry-abc" });
+    await wrapped("set_runner_mode", { mode: "fly" }, { idempotencyKey: "retry-abc" });
+    expect(callToolCalls().map((c) => c[3])).toEqual([
+      { idempotencyKey: "user@example.com:retry-abc" },
+      { idempotencyKey: "user@example.com:retry-abc" },
+    ]);
+    expect(toolsClientMock.toolOperation).toHaveBeenLastCalledWith("set_runner_mode");
+  });
+
+  it("ignores a key on a wrapped read", async () => {
+    const result = await wrapped("get_runner_mode", {}, { idempotencyKey: "has a space" });
+    expect(JSON.parse(result.body).error).toBeUndefined();
+    expect(callToolCalls()[0][3]).toBeUndefined();
+  });
+
+  it("refuses a malformed key on a wrapped write as on the direct path", async () => {
+    const a = await direct("set_runner_mode", { mode: "fly" }, { idempotencyKey: "has a space" });
+    const b = await wrapped("set_runner_mode", { mode: "fly" }, { idempotencyKey: "has a space" });
+    expect(b.body).toBe(a.body);
+    expect(JSON.parse(b.body).error.code).toBe(-32602);
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it("refuses its own name before any other work", async () => {
+    const result = await wrapped("call_orchestrator_tool", { name: "set_runner_mode" }, { idempotencyKey: "k" });
+    expect(JSON.parse(result.body).error).toEqual({ code: -32602, message: "call_orchestrator_tool cannot call itself" });
+    expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["non-string", 42],
+    ["malformed", "../operator"],
+  ])("refuses a %s inner name before any other work", async (_label, name) => {
+    const result = await wrapped(name, {}, { idempotencyKey: "k" });
+    expect(result.body).toBe((await direct(name, {}, { idempotencyKey: "k" })).body);
+    expect(JSON.parse(result.body).error.code).toBe(-32602);
+    expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it.each([[undefined], [null], ["get_runner_mode"]])("refuses outer arguments of %j as an unknown tool", async (args) => {
+    const result = await direct("call_orchestrator_tool", args);
+    expect(JSON.parse(result.body).error).toEqual({ code: -32602, message: "Unknown tool: " });
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it("answers a well-formed unknown name with the direct 404 tool error", async () => {
+    vi.mocked(toolsClientMock.callTool).mockResolvedValue({
+      status: "ok", isError: true, content: [{ type: "text", text: "404 handler not found" }],
+    });
+    const b = await wrapped("no_such_tool", {});
+    expect(callToolCalls()[0][0]).toBe("no_such_tool");
+    expect(b.body).toBe((await direct("no_such_tool", {})).body);
+    expect(JSON.parse(b.body).result.isError).toBe(true);
+  });
+
+  it("logs the inner name with a via mark and no argument value or key", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await wrapped("set_runner_mode", { mode: "arg-marker-value" }, { idempotencyKey: "key-marker-value" });
+    const lines = log.mock.calls.map((c) => c.join(" "));
+    expect(lines.filter((l) => l.includes("via="))).toEqual(["[mcp] call tool=set_runner_mode via=call_orchestrator_tool kind=human"]);
+    expect(lines.join("\n")).not.toContain("marker-value");
+  });
+
+  it("serves a wrapped get_session_identity", async () => {
+    const b = await wrapped("get_session_identity");
+    expect(b.body).toBe((await direct("get_session_identity")).body);
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the runner-backend cache after a wrapped set_runner_backend", async () => {
+    vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({ status: "ok", content: [{ type: "text", text: "{}" }] });
+    await wrapped("set_runner_backend", { backend: "fly-machines", patch: {} });
+    expect(refreshRunnerBackendCache).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers 503 restate-unavailable for a wrapped call during an outage", async () => {
+    vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({ status: "unavailable" });
+    const result = await wrapped("get_runner_mode");
+    expect(callToolCalls()[0][0]).toBe("get_runner_mode");
+    expect(result.statusCode).toBe(503);
+    expect(JSON.parse(result.body)).toEqual({ error: "restate-unavailable" });
   });
 });

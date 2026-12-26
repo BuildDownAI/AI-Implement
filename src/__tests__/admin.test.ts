@@ -5133,6 +5133,7 @@ describe("control-plane token on /api (AII-1514)", () => {
   let signingKey: CryptoKey;
   let cpModule: typeof import("../control-plane-token.js");
   let saved: Record<string, string | undefined>;
+  let oidcRoutes: Parameters<typeof fakeFetch>[0];
 
   beforeEach(async () => {
     cpModule = await import("../control-plane-token.js");
@@ -5140,10 +5141,11 @@ describe("control-plane token on /api (AII-1514)", () => {
     const pair = await generateKeyPair("ES256");
     signingKey = pair.privateKey;
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "ES256", use: "sig" };
-    fakeFetch({
+    oidcRoutes = {
       "GET /.well-known/openid-configuration": { json: { jwks_uri: `${ISSUER}/jwks` } },
       "GET /jwks": { json: { keys: [jwk] } },
-    }).install();
+    };
+    fakeFetch(oidcRoutes).install();
     saved = { i: process.env.BUILDDOWN_OIDC_ISSUER, b: process.env.OAUTH_REDIRECT_BASE_URL };
     process.env.BUILDDOWN_OIDC_ISSUER = ISSUER;
     process.env.OAUTH_REDIRECT_BASE_URL = BASE_URL;
@@ -5156,9 +5158,9 @@ describe("control-plane token on /api (AII-1514)", () => {
     else process.env.OAUTH_REDIRECT_BASE_URL = saved.b;
   });
 
-  async function cpToken(aud = BASE_URL): Promise<string> {
+  async function cpToken(aud = BASE_URL, scope = "orchestrator:read"): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
-    return new SignJWT({ scope: "orchestrator:read" })
+    return new SignJWT({ scope })
       .setProtectedHeader({ alg: "ES256", kid: "k1" })
       .setIssuer(ISSUER)
       .setAudience(aud)
@@ -5228,6 +5230,164 @@ describe("control-plane token on /api (AII-1514)", () => {
     const res = await call("/api/tools/get_tenant_health", "POST", t, { callTool });
     expect(res.statusCode).toBe(401);
     expect(callTool).not.toHaveBeenCalled();
+  });
+
+  describe("the two fixed tools (AII-2590)", () => {
+    type CallTool = NonNullable<AdminModule.AdminDeps["callTool"]>;
+    const handler = (name: string, role: string, operation: string, grant?: string) => ({
+      name,
+      documentation: `${name}.`,
+      metadata: { "mcp.type": "tool", "mcp.role": role, "mcp.operation": operation, ...(grant ? { "mcp.grant": grant } : {}) },
+      input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+    });
+
+    beforeEach(() => {
+      fakeFetch({
+        ...oidcRoutes,
+        "GET /services/orchestratorTools": {
+          json: {
+            handlers: [
+              handler("get_runner_mode", "user", "read"),
+              handler("set_runner_mode", "admin", "write"),
+              handler("set_model_settings", "admin", "write", "projects"),
+            ],
+          },
+        },
+      }).install();
+    });
+
+    /** Runs the real tool() wrapper, so a refusal is the handler's own. */
+    const realHandlers: CallTool = async (name, args, caller) => {
+      const tools = await import("../restate/tools.js");
+      const real = name === "set_runner_mode" ? tools.setRunnerModeTool : tools.getRunnerModeTool;
+      const result = await (real as unknown as (ctx: unknown, input: unknown) => ReturnType<typeof tools.getRunnerModeTool>)(
+        { request: () => ({ target: { handler: name } }) }, { caller, args },
+      );
+      return { status: "ok", content: result.content, isError: result.isError };
+    };
+
+    async function post(tool: string, token: string, body: unknown, deps: AdminModule.AdminDeps, headers: Record<string, string> = {}) {
+      const req = new MockRequest(`/api/tools/${tool}`, "POST", { authorization: `Bearer ${token}`, ...headers }, typeof body === "string" ? body : JSON.stringify(body));
+      const res = new MockResponse();
+      admin.handleAdminRequest(req as never, res as never, adminConfig("secret"), makeFakeRegistry(provider), deps);
+      await res.done;
+      return { statusCode: res.statusCode, body: res.body };
+    }
+    const direct = (name: string, token: string, args: unknown, deps: AdminModule.AdminDeps, headers?: Record<string, string>) =>
+      post(name, token, { args }, deps, headers);
+    const wrapped = (name: unknown, token: string, args: unknown, deps: AdminModule.AdminDeps, headers?: Record<string, string>) =>
+      post("call_orchestrator_tool", token, { args: { name, arguments: args } }, deps, headers);
+
+    const fakeDeps = () => ({
+      callTool: vi.fn<CallTool>(async () => ({ status: "ok" as const, content: [{ type: "text" as const, text: "saved" }], structuredContent: { saved: true } })),
+      toolOperation: vi.fn<NonNullable<AdminModule.AdminDeps["toolOperation"]>>(async (name) => (name === "get_runner_mode" ? "read" : "write")),
+    });
+
+    async function listedNames(token: string, deps: AdminModule.AdminDeps): Promise<string[]> {
+      const a = await direct("list_orchestrator_tools", token, {}, deps);
+      const b = await wrapped("list_orchestrator_tools", token, {}, deps);
+      expect(a.statusCode).toBe(200);
+      expect(b).toEqual(a);
+      return (JSON.parse(a.body).structuredContent.tools as { name: string }[]).map((t) => t.name);
+    }
+
+    it.each([
+      ["a read-only service caller", () => cpToken(), ["get_runner_mode"]],
+      ["a granted service caller", () => cpToken(BASE_URL, "orchestrator:read orchestrator:projects"), ["get_runner_mode", "set_model_settings"]],
+      ["an admin session", () => login("secret"), ["get_runner_mode", "set_runner_mode", "set_model_settings"]],
+    ])("lists what %s may use, without get_session_identity", async (_label, token, expected) => {
+      const deps = fakeDeps();
+      expect(await listedNames(await token(), deps)).toEqual(["list_orchestrator_tools", "call_orchestrator_tool", ...expected]);
+      expect(deps.callTool).not.toHaveBeenCalled();
+    });
+
+    it("gives the same read answer, to a read-scoped service caller, on both paths", async () => {
+      const token = await cpToken();
+      const callTool = vi.fn<CallTool>(realHandlers);
+      const a = await direct("get_runner_mode", token, {}, { callTool });
+      const b = await wrapped("get_runner_mode", token, {}, { callTool });
+      expect(callTool.mock.calls.map((c) => c[0])).toEqual(["get_runner_mode", "get_runner_mode"]);
+      expect(a.statusCode).toBe(200);
+      expect(JSON.parse(a.body).isError).toBeFalsy();
+      expect(b).toEqual(a);
+    });
+
+    it("refuses a read-scoped service caller a write with the direct refusal", async () => {
+      const token = await cpToken();
+      const a = await direct("set_runner_mode", token, { mode: "fly" }, { callTool: realHandlers });
+      const b = await wrapped("set_runner_mode", token, { mode: "fly" }, { callTool: realHandlers });
+      expect(b).toEqual(a);
+      expect(JSON.parse(b.body).isError).toBe(true);
+      expect(JSON.parse(b.body).content[0].text).toMatch(/^forbidden: set_runner_mode requires/);
+    });
+
+    it("gives the same write answer and the same scoped idempotency key on both paths", async () => {
+      const token = await cpToken(BASE_URL, "orchestrator:read orchestrator:projects");
+      const deps = fakeDeps();
+      const headers = { "idempotency-key": "retry-abc" };
+      const a = await direct("set_model_settings", token, { backend: "x" }, deps, headers);
+      const b = await wrapped("set_model_settings", token, { backend: "x" }, deps, headers);
+      expect(b).toEqual(a);
+      expect(deps.callTool.mock.calls[1]).toEqual(deps.callTool.mock.calls[0]);
+      expect(deps.callTool.mock.calls[1]).toEqual(["set_model_settings", { backend: "x" }, expect.objectContaining({ kind: "service" }), { idempotencyKey: "control-plane:retry-abc" }]);
+    });
+
+    it("ignores a key on a wrapped read and refuses a malformed key on a wrapped write", async () => {
+      const token = await cpToken();
+      const deps = fakeDeps();
+      const headers = { "idempotency-key": "has a space" };
+      expect((await wrapped("get_runner_mode", token, {}, deps, headers)).statusCode).toBe(200);
+      expect(deps.callTool.mock.calls[0]?.[3]).toBeUndefined();
+      deps.callTool.mockClear();
+      const a = await direct("set_model_settings", token, {}, deps, headers);
+      const b = await wrapped("set_model_settings", token, {}, deps, headers);
+      expect(b).toEqual(a);
+      expect(b.statusCode).toBe(400);
+      expect(deps.callTool).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["its own name", "call_orchestrator_tool", 400, "call_orchestrator_tool cannot call itself"],
+      ["a missing name", undefined, 404, "unknown tool"],
+      ["a non-string name", 42, 404, "unknown tool"],
+      ["a malformed name", "../operator", 404, "unknown tool"],
+    ])("refuses %s before any other work", async (_label, name, status, error) => {
+      const deps = fakeDeps();
+      const res = await wrapped(name, await cpToken(), {}, deps, { "idempotency-key": "k" });
+      expect(res.statusCode).toBe(status);
+      expect(JSON.parse(res.body)).toEqual({ error });
+      expect(deps.toolOperation).not.toHaveBeenCalled();
+      expect(deps.callTool).not.toHaveBeenCalled();
+    });
+
+    it("answers a well-formed unknown name as the direct path does", async () => {
+      const callTool = vi.fn<CallTool>(async () => ({ status: "ok" as const, isError: true, content: [{ type: "text" as const, text: "404 handler not found" }] }));
+      const token = await cpToken();
+      expect(await wrapped("no_such_tool", token, {}, { callTool })).toEqual(await direct("no_such_tool", token, {}, { callTool }));
+      expect(callTool.mock.calls.map((c) => c[0])).toEqual(["no_such_tool", "no_such_tool"]);
+    });
+
+    it("treats inner arguments that are not an object as empty, and answers 400 to a body that is not JSON", async () => {
+      const token = await cpToken();
+      const deps = fakeDeps();
+      await wrapped("get_runner_mode", token, ["a"], deps);
+      expect(deps.callTool.mock.calls[0]?.[1]).toEqual({});
+      expect((await post("call_orchestrator_tool", token, "{", deps)).statusCode).toBe(400);
+      expect(deps.callTool).toHaveBeenCalledTimes(1);
+    });
+
+    it("logs the inner name with a via mark and no argument value or key", async () => {
+      const token = await cpToken(BASE_URL, "orchestrator:read orchestrator:projects");
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await wrapped("set_model_settings", token, { model: "arg-marker-value" }, fakeDeps(), { "idempotency-key": "key-marker-value" });
+        const lines = log.mock.calls.map((c) => c.join(" "));
+        expect(lines.filter((l) => l.includes("via="))).toEqual(["[mcp] call tool=set_model_settings via=call_orchestrator_tool kind=service"]);
+        expect(lines.join("\n")).not.toContain("marker-value");
+      } finally {
+        log.mockRestore();
+      }
+    });
   });
 });
 

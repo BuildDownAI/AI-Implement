@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "name": "get_runner_mode",
+      "arguments": {}
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"mode\": \"default\",\n  \"source\": \"default\"\n}"
+      }
+    ]
+  }
+}

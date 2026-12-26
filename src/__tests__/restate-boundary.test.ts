@@ -186,11 +186,11 @@ describe("orchestratorTools' handlers carry mcp.type/mcp.role metadata and match
     }
   });
 
-  it("every documented tool name is either an exported handler or get_session_identity", () => {
+  it("every documented tool name is either an exported handler or served by the door", () => {
     const documented = extractDocumentedToolNames(MCP_DOC);
     const handlerNames = new Set(handlerEntries.map((e) => e.toolName));
     for (const name of documented) {
-      if (name === "get_session_identity") continue;
+      if (["get_session_identity", "list_orchestrator_tools", "call_orchestrator_tool"].includes(name)) continue;
       expect(handlerNames.has(name), `docs/mcp-server.md documents "${name}", which is not a handler in orchestratorTools`).toBe(true);
     }
   });
