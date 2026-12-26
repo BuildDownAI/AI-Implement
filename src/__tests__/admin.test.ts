@@ -5375,12 +5375,21 @@ describe("control-plane token on /api (AII-1514)", () => {
       }
     });
 
-    it("takes the direct path when discovery finds nothing", async () => {
+    it.each(["get_runner_mode", "no_such_tool"])("dispatches nothing for %s when the catalogue cannot be read", async (name) => {
       const token = await cpToken();
       fakeFetch({ ...oidcRoutes, "GET /services/orchestratorTools": { status: 503, json: {} } }).install();
-      const callTool = vi.fn<CallTool>(async () => ({ status: "unavailable" as const }));
-      expect((await wrapped("get_runner_mode", token, {}, { callTool })).statusCode).toBe(503);
-      expect(callTool.mock.calls.map((c) => c[0])).toEqual(["get_runner_mode"]);
+      const deps = fakeDeps();
+      const res = await wrapped(name, token, {}, deps, { "idempotency-key": "k" });
+      expect(res.statusCode).toBe(503);
+      expect(JSON.parse(res.body)).toEqual({ error: "restate-unavailable" });
+      expect(deps.toolOperation).not.toHaveBeenCalled();
+      expect(deps.callTool).not.toHaveBeenCalled();
+    });
+
+    it("answers a wrapped list when the catalogue cannot be read", async () => {
+      const token = await cpToken();
+      fakeFetch({ ...oidcRoutes, "GET /services/orchestratorTools": { status: 503, json: {} } }).install();
+      expect(await listedNames(token, fakeDeps())).toEqual(["list_orchestrator_tools", "call_orchestrator_tool"]);
     });
 
     it("treats inner arguments that are not an object as empty, and answers 400 to a body that is not JSON", async () => {

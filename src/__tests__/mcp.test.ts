@@ -278,6 +278,7 @@ vi.mock("../orchestrator-settings.js", async (importOriginal) => ({
 vi.mock("../restate/tools-client.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../restate/tools-client.js")>()),
   discoverTools: vi.fn(),
+  tryDiscoverTools: vi.fn(),
   toolOperation: vi.fn(),
   callTool: vi.fn(),
 }));
@@ -436,6 +437,7 @@ beforeEach(async () => {
   // dispatches to the real handler bodies (TOOL_HANDLERS above) so a test still exercises
   // production logic end to end.
   (toolsClientMock.discoverTools as ReturnType<typeof vi.fn>).mockResolvedValue(DISCOVERED_TOOLS);
+  vi.mocked(toolsClientMock.tryDiscoverTools).mockImplementation(() => toolsClientMock.discoverTools());
   (toolsClientMock.toolOperation as ReturnType<typeof vi.fn>).mockImplementation(
     async (name: string) => DISCOVERED_TOOLS.find((tool) => tool.name === name)?.operation,
   );
@@ -3570,12 +3572,30 @@ describe("list_orchestrator_tools and call_orchestrator_tool (AII-2590)", () => 
     expect(log.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes("via="))).toEqual([]);
   });
 
-  it("takes the direct path when discovery finds nothing", async () => {
+  it.each(["get_runner_mode", "no_such_tool"])("dispatches nothing for %s when the catalogue cannot be read", async (name) => {
+    vi.mocked(toolsClientMock.tryDiscoverTools).mockResolvedValue(undefined);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const result = await wrapped(name, {}, { idempotencyKey: "k" });
+    expect(result.statusCode).toBe(503);
+    expect(JSON.parse(result.body)).toEqual({ error: "restate-unavailable" });
+    expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+    expect(log.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes("via="))).toEqual([]);
+  });
+
+  it("refuses a name as unknown when the catalogue is readable and empty", async () => {
     vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([]);
-    vi.mocked(toolsClientMock.callTool).mockResolvedValue({ status: "unavailable" });
-    const b = await wrapped("get_runner_mode");
-    expect(callToolCalls()[0][0]).toBe("get_runner_mode");
-    expect(b.statusCode).toBe(503);
+    const result = await wrapped("get_runner_mode");
+    expect(JSON.parse(result.body).error).toEqual({ code: -32602, message: "Unknown tool: get_runner_mode" });
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+  });
+
+  it.each(["get_session_identity", "list_orchestrator_tools"])("serves a wrapped %s when the catalogue cannot be read", async (name) => {
+    vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([]);
+    vi.mocked(toolsClientMock.tryDiscoverTools).mockResolvedValue(undefined);
+    const result = await wrapped(name);
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).error).toBeUndefined();
   });
 
   it("logs the inner name with a via mark and no argument value or key", async () => {

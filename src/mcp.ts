@@ -5,7 +5,7 @@ import { recheckIdentity, type AccessRole } from "./access-entries.js";
 import { type MemoryProvider, KG_TOOL_CAPABILITY, getKgMemoryProvider } from "./kg-provider.js";
 import type { Caller, IdentityKind } from "./mcp-identity.js";
 import type { ToolListAnswer } from "./mcp-tool-list.js";
-import { toolAllowsCaller, discoverTools, toolOperation, callTool } from "./restate/tools-client.js";
+import { toolAllowsCaller, discoverTools, tryDiscoverTools, toolOperation, callTool } from "./restate/tools-client.js";
 import { refreshRunnerBackendCache } from "./orchestrator-settings.js";
 
 interface JsonRpcRequest {
@@ -166,12 +166,10 @@ export function toolListResult(tools: ToolListAnswer["tools"]) {
   return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], isError: false, structuredContent };
 }
 
-// An empty discovery means the catalogue could not be read, not that the name is unknown, so the
-// direct path answers then. Discovery is read live, so a new tool is callable at once.
-async function toolExists(name: string, doorTools: string[]): Promise<boolean> {
+// `undefined` when the catalogue cannot be read. Discovery is read live, so a new tool is callable at once.
+async function toolExists(name: string, doorTools: string[]): Promise<boolean | undefined> {
   if (doorTools.includes(name)) return true;
-  const discovered = await discoverTools();
-  return discovered.length === 0 || discovered.some((t) => t.name === name);
+  return (await tryDiscoverTools())?.some((t) => t.name === name);
 }
 
 /**
@@ -183,13 +181,15 @@ export async function unwrapToolCall(
   args: unknown,
   callerKind: IdentityKind,
   doorTools: string[],
-): Promise<{ refusal: string; unknown?: true } | { name: string; arguments: unknown }> {
+): Promise<{ refusal: string; unknown?: true } | { unavailable: true } | { name: string; arguments: unknown }> {
   const outer = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : {};
   const { name } = outer;
   if (name === CALL_ORCHESTRATOR_TOOL) return { refusal: `${CALL_ORCHESTRATOR_TOOL} cannot call itself` };
-  if (typeof name !== "string" || !TOOL_NAME_SHAPE.test(name) || !(await toolExists(name, doorTools))) {
-    return { refusal: `Unknown tool: ${formatUnknownToolName(name)}`, unknown: true };
-  }
+  const unknown = { refusal: `Unknown tool: ${formatUnknownToolName(name)}`, unknown: true as const };
+  if (typeof name !== "string" || !TOOL_NAME_SHAPE.test(name)) return unknown;
+  const exists = await toolExists(name, doorTools);
+  if (exists === undefined) return { unavailable: true };
+  if (!exists) return unknown;
   console.log(`[mcp] call tool=${name} via=${CALL_ORCHESTRATOR_TOOL} kind=${callerKind}`);
   return { name, arguments: outer.arguments };
 }
@@ -311,6 +311,10 @@ export async function handleMcpRequest(
     let rawArgs = rpc.params?.arguments;
     if (rawName === CALL_ORCHESTRATOR_TOOL) {
       const inner = await unwrapToolCall(rawArgs, caller.kind, [LIST_ORCHESTRATOR_TOOLS, GET_SESSION_IDENTITY_TOOL.name]);
+      if ("unavailable" in inner) {
+        json(res, 503, { error: "restate-unavailable" });
+        return;
+      }
       if ("refusal" in inner) {
         json(res, 200, { jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32602, message: inner.refusal } });
         return;

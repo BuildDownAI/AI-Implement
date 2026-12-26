@@ -2708,6 +2708,10 @@ async function handleToolCall(
     const outer = await readToolArgs(req, res);
     if (!outer) return;
     const inner = await unwrapToolCall(outer, caller.kind, [LIST_ORCHESTRATOR_TOOLS]);
+    if ("unavailable" in inner) {
+      json(res, 503, { error: "restate-unavailable" });
+      return;
+    }
     if ("refusal" in inner) {
       json(res, inner.unknown ? 404 : 400, { error: inner.unknown ? "unknown tool" : inner.refusal });
       return;
