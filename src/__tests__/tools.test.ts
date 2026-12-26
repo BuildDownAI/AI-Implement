@@ -65,7 +65,7 @@ import {
   STARDOG_TEST_PAUSE_MS,
 } from "../restate/tools.js";
 import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
-import { discoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
+import { discoverTools, tryDiscoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
 import { setDeployHold, clearDeployHold } from "../deploy-hold.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
 import { PickupLabelCaseError } from "../providers/types.js";
@@ -683,6 +683,13 @@ describe("discoverTools", () => {
     } finally {
       timeoutSpy.mockRestore();
     }
+  });
+
+  it("lets tryDiscoverTools tell an unreadable catalogue from an empty one", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [{ status: 503, json: {} }, { json: { handlers: [] } }] });
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch };
+    expect(await tryDiscoverTools(deps)).toBeUndefined();
+    expect(await tryDiscoverTools(deps)).toEqual([]);
   });
 });
 

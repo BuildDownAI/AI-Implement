@@ -63,6 +63,11 @@ export interface DiscoverToolsDeps {
  * doesn't exist for a session (src/mcp.ts's tools/list).
  */
 export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<DiscoveredTool[]> {
+  return (await tryDiscoverTools(deps)) ?? [];
+}
+
+/** `discoverTools`, but `undefined` when the catalogue cannot be read, so that is not taken as empty. */
+export async function tryDiscoverTools(deps: DiscoverToolsDeps = {}): Promise<DiscoveredTool[] | undefined> {
   const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
   const fetchImpl = deps.fetchImpl ?? fetch;
 
@@ -72,15 +77,15 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
       signal: AbortSignal.timeout(DISCOVER_TOOLS_TIMEOUT_MS),
     });
   } catch {
-    return [];
+    return undefined;
   }
-  if (!response.ok) return [];
+  if (!response.ok) return undefined;
 
   let body: AdminServiceMetadata;
   try {
     body = (await response.json()) as AdminServiceMetadata;
   } catch {
-    return [];
+    return undefined;
   }
 
   const tools: DiscoveredTool[] = [];

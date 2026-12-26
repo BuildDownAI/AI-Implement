@@ -1,0 +1,62 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"tools\":[{\"name\":\"list_orchestrator_tools\",\"description\":\"Lists every orchestrator tool you can use now, with its current description and input schema. Read this when a tool or an argument you expect is not in your own tool list.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"call_orchestrator_tool\",\"description\":\"Runs one orchestrator tool by name, with the same access checks and the same answer as a direct call. Read list_orchestrator_tools first for the current names and input schemas. It can run any write tool that you are allowed to run.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\",\"additionalProperties\":true}},\"required\":[\"name\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true}},{\"name\":\"get_runner_mode\",\"description\":\"Returns the global runner mode.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "tools": [
+        {
+          "name": "list_orchestrator_tools",
+          "description": "Lists every orchestrator tool you can use now, with its current description and input schema. Read this when a tool or an argument you expect is not in your own tool list.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {}
+          },
+          "annotations": {
+            "readOnlyHint": true
+          }
+        },
+        {
+          "name": "call_orchestrator_tool",
+          "description": "Runs one orchestrator tool by name, with the same access checks and the same answer as a direct call. Read list_orchestrator_tools first for the current names and input schemas. It can run any write tool that you are allowed to run.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true
+          }
+        },
+        {
+          "name": "get_runner_mode",
+          "description": "Returns the global runner mode.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      ]
+    }
+  }
+}

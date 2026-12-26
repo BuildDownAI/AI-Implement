@@ -110,7 +110,10 @@ import type { ProviderRegistry } from "./providers/registry.js";
 import { resolveInFlightSiblings, selectBlockers, fetchProviderSnapshots, selectForeignTrackerBlockers, type ForeignTrackerIssue, selectFileOverlapDeferrals, getOrFetchPlanningContexts } from "./poll-selection.js";
 import { count as countReservedCapacity } from "./dispatch-admission.js";
 import { listHeldReservations } from "./dispatch-admission.js";
-import { TOOL_NAME_SHAPE, IDEMPOTENCY_KEY_SHAPE, scopeIdempotencyKey } from "./mcp.js";
+import {
+  TOOL_NAME_SHAPE, IDEMPOTENCY_KEY_SHAPE, scopeIdempotencyKey,
+  CALL_ORCHESTRATOR_TOOL, LIST_ORCHESTRATOR_TOOLS, listToolsForCaller, toolListResult, unwrapToolCall,
+} from "./mcp.js";
 import { adminHtml } from "./admin-html.js";
 import {
   getOrchestratorSettings,
@@ -2645,6 +2648,22 @@ async function handleDeploymentStatus(
   });
 }
 
+function asToolArgs(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+/** The body's `args`. Answers 400 itself, and returns undefined, when the body is not JSON. */
+async function readToolArgs(req: http.IncomingMessage, res: http.ServerResponse): Promise<Record<string, unknown> | undefined> {
+  const raw = await readBody(req);
+  if (!raw.trim()) return {};
+  try {
+    return asToolArgs((JSON.parse(raw) as { args?: unknown }).args);
+  } catch {
+    json(res, 400, { error: "Invalid JSON body" });
+    return undefined;
+  }
+}
+
 // `IDEMPOTENCY_KEY_SHAPE` and `scopeIdempotencyKey` (imported above from src/mcp.ts — this
 // file may import src/restate/* as types only, per src/__tests__/restate-boundary.test.ts)
 // are the same contract `/mcp`'s `tools/call` applies to `params._meta.idempotencyKey`
@@ -2670,6 +2689,9 @@ async function handleDeploymentStatus(
  * and could resolve outside `ORCHESTRATOR_TOOLS_SERVICE` entirely. Deliberately not a
  * static allowlist: AII-711 moves every tool to discovery, and a route-local list here
  * would drift from it.
+ *
+ * `call_orchestrator_tool` is unwrapped first, so the inner call takes the same checks below as
+ * a direct one. `list_orchestrator_tools` is answered here rather than by a handler.
  */
 async function handleToolCall(
   req: http.IncomingMessage,
@@ -2679,7 +2701,25 @@ async function handleToolCall(
   toolName: string,
   deps: AdminDeps,
 ): Promise<void> {
-  if (!TOOL_NAME_SHAPE.test(toolName)) {
+  let name: unknown = toolName;
+  let args: Record<string, unknown> | undefined;
+  if (toolName === CALL_ORCHESTRATOR_TOOL) {
+    // The inner name is in the body, so a wrapped call reads it before the idempotency check.
+    const outer = await readToolArgs(req, res);
+    if (!outer) return;
+    const inner = await unwrapToolCall(outer, caller.kind, [LIST_ORCHESTRATOR_TOOLS]);
+    if ("unavailable" in inner) {
+      json(res, 503, { error: "restate-unavailable" });
+      return;
+    }
+    if ("refusal" in inner) {
+      json(res, inner.unknown ? 404 : 400, { error: inner.unknown ? "unknown tool" : inner.refusal });
+      return;
+    }
+    name = inner.name;
+    args = asToolArgs(inner.arguments);
+  }
+  if (typeof name !== "string" || !TOOL_NAME_SHAPE.test(name)) {
     json(res, 404, { error: "unknown tool" });
     return;
   }
@@ -2689,7 +2729,7 @@ async function handleToolCall(
   }
   let idempotencyKey: string | undefined;
   // No discovery without a key; only a handler that publishes `operation: "write"` takes one.
-  if (req.headers["idempotency-key"] !== undefined && (await deps.toolOperation?.(toolName)) === "write") {
+  if (req.headers["idempotency-key"] !== undefined && (await deps.toolOperation?.(name)) === "write") {
     const idempotencyKeyHeader = req.headers["idempotency-key"];
     if (Array.isArray(idempotencyKeyHeader)) {
       json(res, 400, { error: "Idempotency-Key must be sent once" });
@@ -2704,21 +2744,14 @@ async function handleToolCall(
       idempotencyKey = scopeIdempotencyKey(idempotencyScope, supplied);
     }
   }
-  const raw = await readBody(req);
-  let args: Record<string, unknown> = {};
-  if (raw.trim()) {
-    try {
-      const parsed = JSON.parse(raw) as { args?: unknown };
-      if (parsed.args !== undefined && typeof parsed.args === "object" && parsed.args !== null && !Array.isArray(parsed.args)) {
-        args = parsed.args as Record<string, unknown>;
-      }
-    } catch {
-      json(res, 400, { error: "Invalid JSON body" });
-      return;
-    }
+  args ??= await readToolArgs(req, res);
+  if (!args) return;
+  if (name === LIST_ORCHESTRATOR_TOOLS) {
+    json(res, 200, toolListResult(await listToolsForCaller(caller)));
+    return;
   }
   try {
-    const result = await deps.callTool(toolName, args, caller, idempotencyKey ? { idempotencyKey } : undefined);
+    const result = await deps.callTool(name, args, caller, idempotencyKey ? { idempotencyKey } : undefined);
     if (result.status === "unavailable") {
       json(res, 503, { error: "restate-unavailable" });
       return;

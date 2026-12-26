@@ -3,8 +3,9 @@ import { verifyMcpToken, resolveClientPath, getRefreshExpiry } from "./mcp-oauth
 import { recordAuthEvent, type AuthEventCause } from "./mcp-auth-events.js";
 import { recheckIdentity, type AccessRole } from "./access-entries.js";
 import { type MemoryProvider, KG_TOOL_CAPABILITY, getKgMemoryProvider } from "./kg-provider.js";
-import type { Caller } from "./mcp-identity.js";
-import { toolAllowsCaller, discoverTools, toolOperation, callTool } from "./restate/tools-client.js";
+import type { Caller, IdentityKind } from "./mcp-identity.js";
+import type { ToolListAnswer } from "./mcp-tool-list.js";
+import { toolAllowsCaller, discoverTools, tryDiscoverTools, toolOperation, callTool } from "./restate/tools-client.js";
 import { refreshRunnerBackendCache } from "./orchestrator-settings.js";
 
 interface JsonRpcRequest {
@@ -30,8 +31,8 @@ function bufferBody(req: http.IncomingMessage): Promise<Buffer> {
 
 // ---- Orchestrator-native diagnostic tools ----
 
-// get_session_identity is the one read tool that stays here rather than moving onto the
-// orchestratorTools Restate service (AII-711): it reports the door's own state (the
+// The door serves three tools itself; every other tool is a handler on the orchestratorTools
+// Restate service (AII-711). get_session_identity reports the door's own state (the
 // identity/role this very request resolved to), which only exists at this layer.
 const GET_SESSION_IDENTITY_TOOL = {
   name: "get_session_identity",
@@ -40,12 +41,41 @@ const GET_SESSION_IDENTITY_TOOL = {
   inputSchema: { type: "object", properties: {} },
 };
 
-// tools/call sends every well-formed name to the orchestratorTools Restate service
-// (src/restate/tools.ts) through callTool(); the door keeps no tool list. Whether the
-// handler exists, its role, and its operation all come from Restate — tools/list sources
-// descriptions and schemas from discoverTools(), and idempotency handling asks
-// toolOperation() what the handler published. get_session_identity above is the one read
-// that stays here because it reports the door's own state (AII-711).
+export const LIST_ORCHESTRATOR_TOOLS = "list_orchestrator_tools";
+export const CALL_ORCHESTRATOR_TOOL = "call_orchestrator_tool";
+
+// Frozen: a client may hold an old copy of these names, arguments and annotations forever.
+const FIXED_TOOLS: ToolListAnswer["tools"] = [
+  {
+    name: LIST_ORCHESTRATOR_TOOLS,
+    description:
+      "Lists every orchestrator tool you can use now, with its current description and input schema. Read this when a tool or an argument you expect is not in your own tool list.",
+    inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: CALL_ORCHESTRATOR_TOOL,
+    description:
+      "Runs one orchestrator tool by name, with the same access checks and the same answer as a direct call. Read list_orchestrator_tools first for the current names and input schemas. It can run any write tool that you are allowed to run.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        arguments: { type: "object", additionalProperties: true },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+];
+
+// The two fixed tools and get_session_identity are answered here. tools/call sends every other
+// well-formed name to the orchestratorTools Restate service (src/restate/tools.ts) through
+// callTool(); the door keeps no list of those. Whether the handler exists, its role, and its
+// operation all come from Restate — tools/list sources descriptions and schemas from
+// discoverTools(), and idempotency handling asks toolOperation() what the handler published.
+// Only call_orchestrator_tool checks its inner name against discovery first (unwrapToolCall).
 // `params._meta.idempotencyKey` (AII-719, corrected 2026-09-17 on the AII-687 gate) is
 // checked against IDEMPOTENCY_KEY_SHAPE (below, shared with src/admin.ts so the two doors
 // cannot drift), scoped by the caller's identity with scopeIdempotencyKey (below), and then
@@ -102,6 +132,68 @@ function formatUnknownToolName(rawName: unknown): string {
   }
 }
 
+// Reads the live KG provider rather than the boot copy: a set_kg_graph_source switch can start
+// the sidecar and install a provider after boot, with no orchestrator restart.
+function kgToolVisible(name: string): boolean {
+  const capKey = KG_TOOL_CAPABILITY[name];
+  if (capKey === undefined && !name.startsWith("kg_")) return true;
+  const current = getKgMemoryProvider();
+  if (!current) return false;
+  return capKey === undefined || current.capabilities[capKey] === true;
+}
+
+/**
+ * The tools both doors list for a caller: the two fixed tools, then the discovered handlers.
+ * `/mcp` puts get_session_identity in front, which only that door serves.
+ *
+ * Hiding a tool the caller's role cannot use is a courtesy — the check in the handler is the
+ * boundary. A kg_* tool is also omitted when no KG sidecar is configured, or when the provider
+ * lacks that tool's capability (AII-641). When the admin API is unreachable, discoverTools()
+ * returns an empty list, so the discovered set drops out until it recovers.
+ */
+export async function listToolsForCaller(caller: Caller): Promise<ToolListAnswer["tools"]> {
+  const discovered = await discoverTools();
+  return [
+    ...FIXED_TOOLS,
+    ...discovered
+      .filter((t) => toolAllowsCaller(t, caller) && kgToolVisible(t.name))
+      .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+  ];
+}
+
+export function toolListResult(tools: ToolListAnswer["tools"]) {
+  const structuredContent: ToolListAnswer = { tools };
+  return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], isError: false, structuredContent };
+}
+
+// `undefined` when the catalogue cannot be read. Discovery is read live, so a new tool is callable at once.
+async function toolExists(name: string, doorTools: string[]): Promise<boolean | undefined> {
+  if (doorTools.includes(name)) return true;
+  return (await tryDiscoverTools())?.some((t) => t.name === name);
+}
+
+/**
+ * Turns the arguments of `call_orchestrator_tool` into the inner call, which each door then runs
+ * on its direct path. `doorTools` are the names that door answers itself. The log line carries
+ * the inner name only, never an argument.
+ */
+export async function unwrapToolCall(
+  args: unknown,
+  callerKind: IdentityKind,
+  doorTools: string[],
+): Promise<{ refusal: string; unknown?: true } | { unavailable: true } | { name: string; arguments: unknown }> {
+  const outer = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : {};
+  const { name } = outer;
+  if (name === CALL_ORCHESTRATOR_TOOL) return { refusal: `${CALL_ORCHESTRATOR_TOOL} cannot call itself` };
+  const unknown = { refusal: `Unknown tool: ${formatUnknownToolName(name)}`, unknown: true as const };
+  if (typeof name !== "string" || !TOOL_NAME_SHAPE.test(name)) return unknown;
+  const exists = await toolExists(name, doorTools);
+  if (exists === undefined) return { unavailable: true };
+  if (!exists) return unknown;
+  console.log(`[mcp] call tool=${name} via=${CALL_ORCHESTRATOR_TOOL} kind=${callerKind}`);
+  return { name, arguments: outer.arguments };
+}
+
 // ---- Main handler ----
 
 export async function handleMcpRequest(
@@ -154,6 +246,8 @@ export async function handleMcpRequest(
   if (recheck.status === "denied") return unauthorized("allowlist", identity.clientId, identity.email);
 
   const role: AccessRole | null = recheck.status === "ok" ? recheck.entry?.role ?? null : null;
+  const caller: Caller = { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] };
+  const sessionTools = async () => [GET_SESSION_IDENTITY_TOOL, ...(await listToolsForCaller(caller))];
 
   let body: Buffer;
   try {
@@ -208,42 +302,32 @@ export async function handleMcpRequest(
   }
 
   if (rpc?.method === "tools/list") {
-    // Every read tool, including the six kg_* proxies, is now a handler on the
-    // orchestratorTools Restate service (AII-711) — discovered live rather than duplicated
-    // as a literal here. get_session_identity is the one exception: it reports the door's
-    // own state, so it's listed unconditionally alongside the discovered set. Hiding a tool
-    // the caller's role cannot use is a courtesy — the check in tools/call below is the
-    // boundary. The kg_* handlers are discovered like every other tool, but the list keeps
-    // the AII-641 courtesy: a kg_* tool is omitted when no KG sidecar is configured, or when
-    // the provider lacks that tool's capability, so a client never sees a tool it can never
-    // call (tools/call still refuses it inside the handler if called from a stale list). A
-    // Restate-backed tool degrades the same way when the admin API itself is unreachable:
-    // discoverTools() returns an empty list, so the discovered set drops out until it recovers.
-    // Reads the live provider rather than the boot copy: a set_kg_graph_source switch can
-    // start the sidecar and install a provider after boot, with no orchestrator restart.
-    const kgToolVisible = (name: string): boolean => {
-      const capKey = KG_TOOL_CAPABILITY[name];
-      if (capKey === undefined && !name.startsWith("kg_")) return true;
-      const current = getKgMemoryProvider();
-      if (!current) return false;
-      return capKey === undefined || current.capabilities[capKey] === true;
-    };
-    const discovered = await discoverTools();
-    const restateTools = discovered
-      .filter((t) => toolAllowsCaller(t, { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] }) && kgToolVisible(t.name))
-      .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
-    json(res, 200, {
-      jsonrpc: "2.0",
-      id: rpc.id ?? null,
-      result: { tools: [GET_SESSION_IDENTITY_TOOL, ...restateTools] },
-    });
+    json(res, 200, { jsonrpc: "2.0", id: rpc.id ?? null, result: { tools: await sessionTools() } });
     return;
   }
 
   if (rpc?.method === "tools/call") {
-    const rawName = rpc.params?.name;
+    let rawName = rpc.params?.name;
+    let rawArgs = rpc.params?.arguments;
+    if (rawName === CALL_ORCHESTRATOR_TOOL) {
+      const inner = await unwrapToolCall(rawArgs, caller.kind, [LIST_ORCHESTRATOR_TOOLS, GET_SESSION_IDENTITY_TOOL.name]);
+      if ("unavailable" in inner) {
+        json(res, 503, { error: "restate-unavailable" });
+        return;
+      }
+      if ("refusal" in inner) {
+        json(res, 200, { jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32602, message: inner.refusal } });
+        return;
+      }
+      ({ name: rawName, arguments: rawArgs } = inner);
+    }
     const toolName = typeof rawName === "string" ? rawName : "";
-    const toolArgs = (rpc.params?.arguments as Record<string, unknown>) ?? {};
+    const toolArgs = (rawArgs as Record<string, unknown>) ?? {};
+
+    if (toolName === LIST_ORCHESTRATOR_TOOLS) {
+      json(res, 200, { jsonrpc: "2.0", id: rpc.id ?? null, result: toolListResult(await sessionTools()) });
+      return;
+    }
 
     if (toolName === "get_session_identity") {
       const refreshExpiresAt = await getRefreshExpiry(identity.clientId);
@@ -268,7 +352,6 @@ export async function handleMcpRequest(
     // ingress as a 4xx, which callTool() returns as a tool error (`404 ...`), the same answer
     // as POST /api/tools/<name>. A non-string or malformed name is still a JSON-RPC unknown tool.
     if (typeof rawName === "string" && TOOL_NAME_SHAPE.test(rawName)) {
-      const caller: Caller = { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] };
       // A write carries an idempotency key only when the caller states one explicitly via
       // the MCP `_meta` extension point (see IDEMPOTENCY_KEY_SHAPE above) — the server never
       // derives one, but it does scope the caller's key by the caller's identity

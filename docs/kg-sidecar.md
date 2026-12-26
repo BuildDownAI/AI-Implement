@@ -435,7 +435,7 @@ The active provider is chosen at boot from the `MEMORY_PROVIDER` environment var
 
 ## Orchestrator-native diagnostic tools
 
-These tools need no working sidecar. Since AII-711 they are handlers on the `orchestratorTools` Restate service (`src/restate/tools.ts`), discovered by `/mcp` from Restate's admin API; only `get_session_identity` is served by the door itself.
+These tools need no working sidecar. Since AII-711 they are handlers on the `orchestratorTools` Restate service (`src/restate/tools.ts`), discovered by `/mcp` from Restate's admin API; the door itself serves only `get_session_identity` and the two fixed tools ([mcp-server.md § The two fixed tools](mcp-server.md#the-two-fixed-tools)).
 
 | Tool | Description |
 |---|---|
