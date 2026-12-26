@@ -21,6 +21,8 @@ Two tiers, distinguished by what a file *is* rather than what it covers.
 | [open-model-providers.md](open-model-providers.md) | Which companies may serve an open model through OpenRouter: the rule against Chinese providers, the companies it covers, how the provider list limits a request, what leaves a request without a limit, and how to add a model |
 | [workflow-envelope.md](workflow-envelope.md) | The `RunConfigV1` dispatch envelope and the legacy per-field contract |
 | [runner-images.md](runner-images.md) | The image resolution ladder, publishing channels, and why a private image constrains the execution mode |
+| [run-observer.md](run-observer.md) | The local run observer in `tools/run-observer/`: what it records (callbacks, OTLP telemetry, transcripts), the read API, the trajectory views, and what is not verified |
+| [run-observer-architecture.md](run-observer-architecture.md) | How the run observer is built: ingest paths, the keys that join callbacks, telemetry and transcripts, how each view is derived, the one change to `src/dev-harness/index.ts`, how to add a harness, and what to check in review |
 | [kg-sidecar.md](kg-sidecar.md) | The knowledge-graph sidecar, the `/mcp` proxy and its OAuth flow, and the image build |
 | [mcp-server.md](mcp-server.md) | The `/mcp` door, the identity contract (kind, role, the caller object, the refresh path), which client holds which token, what ends a session, the tools service and discovery, the three entry points, every tool with its role, run identities, failure behaviour |
 | [deployment.md](deployment.md) | Deploy paths, client instances, and the AWS Bedrock setup |
