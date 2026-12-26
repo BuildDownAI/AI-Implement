@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadAddons, type AddonLoadResult } from "../addon-loader.js";
 import type { AddonRecord, AddonState } from "../addon-record.js";
 import { makeAddonManifest } from "./helpers/builders.js";
+import { ADDON_SEEN_AT, loadedAddon, seedAddonRecord } from "./helpers/fixtures/addons.js";
 import { testDb } from "./helpers/test-db.js";
 import { testDir } from "./helpers/test-dir.js";
 
@@ -26,22 +27,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const EARLIER = 1_000;
+/** When a seeded row was last seen, before this startup. */
+const EARLIER = ADDON_SEEN_AT;
 const NOW = 2_000;
-const ADMIN = "admin@example.com";
 
 /** A loaded result as the loader returns it: the manifest's name is its folder's. */
 function loaded(name: string, id: string = randomUUID()): Extract<AddonLoadResult, { state: "loaded" }> {
-  return { name, state: "loaded", manifest: makeAddonManifest({ id, name }) };
+  return loadedAddon(makeAddonManifest({ id, name }));
 }
 
 /** A row as an earlier startup left it, or, when its state is not `disabled`, as an admin's action left it after that. */
 function seedRow(id: string, name: string, state: AddonState): AddonRecord {
-  const changed = state === "disabled" ? { at: null, by: null } : { at: EARLIER, by: ADMIN };
-  dedup.getDb()
-    .prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at, state_changed_at, state_changed_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(id, name, state, EARLIER, EARLIER, changed.at, changed.by);
-  return { id, name, state, firstSeenAt: EARLIER, lastSeenAt: EARLIER, stateChangedAt: changed.at, stateChangedBy: changed.by };
+  return seedAddonRecord(dedup.getDb(), id, name, state);
 }
 
 function columns(table: string): { name: string; pk: number }[] {
@@ -95,6 +92,19 @@ describe("getAddonRecord", () => {
     seedRow(randomUUID(), "demo", "enabled");
 
     expect(record.getAddonRecord(randomUUID())).toBeUndefined();
+  });
+});
+
+describe("isAddonEnabled", () => {
+  it.each<[AddonState, boolean]>([["enabled", true], ["disabled", false], ["uninstalled", false]])("answers for a stored %s add-on: %s", (state, expected) => {
+    const row = seedRow(randomUUID(), "demo", state);
+
+    expect(record.isAddonEnabled(record.getAddonRecord(row.id))).toBe(expected);
+  });
+
+  it("answers false with no record", () => {
+    expect(record.isAddonEnabled(record.getAddonRecord(randomUUID()))).toBe(false);
+    expect(record.isAddonEnabled(null)).toBe(false);
   });
 });
 
@@ -261,16 +271,50 @@ describe("loadAndRecordAddons", () => {
   });
 });
 
+describe("contributingAddons", () => {
+  it("is empty before startup has loaded the add-ons", () => {
+    expect(record.contributingAddons()).toEqual([]);
+  });
+
+  it("returns each loaded add-on recorded as disabled or enabled, and leaves out an uninstalled one and a failure", async () => {
+    const fresh = loaded("fresh");
+    const on = loaded("on");
+    const gone = loaded("gone");
+    seedRow(on.manifest.id, "on", "enabled");
+    seedRow(gone.manifest.id, "gone", "uninstalled");
+    const broken: AddonLoadResult = { name: "broken", state: "failed", code: "import-failed", error: "boom" };
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await record.loadAndRecordAddons({ load: async () => [fresh, on, gone, broken], now: () => NOW });
+
+    expect(record.listAddonRecords().map(({ name, state }) => ({ name, state }))).toEqual([
+      { name: "fresh", state: "disabled" },
+      { name: "gone", state: "uninstalled" },
+      { name: "on", state: "enabled" },
+    ]);
+    expect(record.contributingAddons()).toEqual([fresh, on]);
+  });
+});
+
 describe("startup", () => {
-  // That main() calls initAddonRecordTables() at all is harnesses.test.ts' check; this one pins the order.
-  it("loads and records the add-ons after creating the record's tables and before main() reads its configuration", () => {
+  // That main() calls initAddonRecordTables() at all is harnesses.test.ts' check; this one pins the order and the loader's options.
+  it("loads and records the add-ons, with the tool doors' names and the tool builder, after creating the record's tables and before main() reads its configuration", () => {
     const main = readFileSync(join(import.meta.dirname, "../index.ts"), "utf8").split("async function main(")[1] ?? "";
     const init = main.search(/^\s*initAddonRecordTables\(\);$/m);
-    const load = main.search(/^\s*await loadAndRecordAddons\(\);$/m);
+    // Without either option, every add-on that has tools fails to load.
+    const load = main.search(/^\s*await loadAndRecordAddons\(\{ load: \(\) => loadAddons\(\{ isReservedToolName, buildAddonTool \}\) \}\);$/m);
     const config = main.search(/^\s*const config = loadConfig\(\);$/m);
 
     expect(init, "the pattern found initAddonRecordTables() in main()").toBeGreaterThan(-1);
-    expect(load, "main() awaits loadAndRecordAddons() after creating the record's tables").toBeGreaterThan(init);
+    expect(load, "main() awaits loadAndRecordAddons() with both options after creating the record's tables").toBeGreaterThan(init);
     expect(config, "main() reads its configuration after the add-ons are recorded").toBeGreaterThan(load);
+  });
+
+  // The gate tests start a fake endpoint, so only this pin holds which tool service startup registers.
+  it("registers the tool service built from the contributing add-ons, and no list holding the static one", () => {
+    const main = readFileSync(join(import.meta.dirname, "../index.ts"), "utf8").split("async function main(")[1] ?? "";
+
+    expect(main).toContain("restateServices(createOrchestratorTools(contributingAddons()))");
+    expect(main).not.toMatch(/restateServices\(\)/);
   });
 });

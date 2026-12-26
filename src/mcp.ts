@@ -4,7 +4,8 @@ import { recordAuthEvent, type AuthEventCause } from "./mcp-auth-events.js";
 import { recheckIdentity, type AccessRole } from "./access-entries.js";
 import { type MemoryProvider, KG_TOOL_CAPABILITY, getKgMemoryProvider } from "./kg-provider.js";
 import type { Caller } from "./mcp-identity.js";
-import { toolAllowsCaller, discoverTools, toolOperation, callTool } from "./restate/tools-client.js";
+import { toolAllowsCaller, discoverTools, toolOperation, callTool, type DiscoveredTool } from "./restate/tools-client.js";
+import { getAddonRecord, isAddonEnabled } from "./addon-record.js";
 import { refreshRunnerBackendCache } from "./orchestrator-settings.js";
 
 interface JsonRpcRequest {
@@ -33,7 +34,7 @@ function bufferBody(req: http.IncomingMessage): Promise<Buffer> {
 // get_session_identity is the one read tool that stays here rather than moving onto the
 // orchestratorTools Restate service (AII-711): it reports the door's own state (the
 // identity/role this very request resolved to), which only exists at this layer.
-const GET_SESSION_IDENTITY_TOOL = {
+export const GET_SESSION_IDENTITY_TOOL = {
   name: "get_session_identity",
   description:
     "Returns the caller's email, sign-in provider, and role (user | admin) as the allowlist resolves them now. Admin-only skills call this first.",
@@ -66,6 +67,41 @@ const GET_SESSION_IDENTITY_TOOL = {
  * an ingress URL; the shape is a traversal guard, not a tool list.
  */
 export const TOOL_NAME_SHAPE = /^[a-z][a-z0-9_]{0,63}$/;
+
+/** Whether a name is a knowledge-graph tool's, which `tools/list` hides while no graph serves it. */
+export function isKgToolName(name: string): boolean {
+  return name.startsWith("kg_");
+}
+
+/**
+ * Whether the knowledge-graph rule lets `tools/list` show a tool.
+ * A knowledge-graph tool, a `kg_` name or one in `KG_TOOL_CAPABILITY`,
+ * shows only while a graph serves that tool's capability (AII-641).
+ * Any other tool always shows.
+ * `provider` is the live one, since a `set_kg_graph_source` switch can install one after boot,
+ * with no restart (AII-1974).
+ */
+export function kgToolVisible(name: string, provider: MemoryProvider | null): boolean {
+  const capKey = KG_TOOL_CAPABILITY[name];
+  if (capKey === undefined && !isKgToolName(name)) return true;
+  if (!provider) return false;
+  return capKey === undefined || provider.capabilities[capKey] === true;
+}
+
+/**
+ * Whether `tools/list` shows a discovered tool, apart from the caller's role.
+ * Hiding is a courtesy, so a client never lists a tool it cannot call now.
+ * Each handler still refuses a call from a stale list itself.
+ * An add-on's tool shows only while its add-on is enabled,
+ * and any other tool as `kgToolVisible` says.
+ */
+export function toolVisible(
+  tool: Pick<DiscoveredTool, "name" | "addonId">,
+  provider: MemoryProvider | null,
+  addonEnabled: (addonId: string) => boolean,
+): boolean {
+  return tool.addonId !== undefined ? addonEnabled(tool.addonId) : kgToolVisible(tool.name, provider);
+}
 
 /**
  * Shape for a caller-supplied idempotency key (AII-719): the same check on both doors —
@@ -208,29 +244,18 @@ export async function handleMcpRequest(
   }
 
   if (rpc?.method === "tools/list") {
-    // Every read tool, including the six kg_* proxies, is now a handler on the
-    // orchestratorTools Restate service (AII-711) — discovered live rather than duplicated
-    // as a literal here. get_session_identity is the one exception: it reports the door's
-    // own state, so it's listed unconditionally alongside the discovered set. Hiding a tool
-    // the caller's role cannot use is a courtesy — the check in tools/call below is the
-    // boundary. The kg_* handlers are discovered like every other tool, but the list keeps
-    // the AII-641 courtesy: a kg_* tool is omitted when no KG sidecar is configured, or when
-    // the provider lacks that tool's capability, so a client never sees a tool it can never
-    // call (tools/call still refuses it inside the handler if called from a stale list). A
-    // Restate-backed tool degrades the same way when the admin API itself is unreachable:
-    // discoverTools() returns an empty list, so the discovered set drops out until it recovers.
-    // Reads the live provider rather than the boot copy: a set_kg_graph_source switch can
-    // start the sidecar and install a provider after boot, with no orchestrator restart.
-    const kgToolVisible = (name: string): boolean => {
-      const capKey = KG_TOOL_CAPABILITY[name];
-      if (capKey === undefined && !name.startsWith("kg_")) return true;
-      const current = getKgMemoryProvider();
-      if (!current) return false;
-      return capKey === undefined || current.capabilities[capKey] === true;
-    };
+    // Every tool but get_session_identity is a handler on the orchestratorTools Restate service,
+    // discovered live (AII-711).
+    // get_session_identity reports the door's own state, so it is always listed.
+    // Hiding a tool the caller's role cannot use is a courtesy:
+    // the check in tools/call below is the boundary.
+    // While the admin API is unreachable, discoverTools() returns an empty list,
+    // so the discovered tools drop out until it recovers.
     const discovered = await discoverTools();
+    const provider = getKgMemoryProvider();
+    const addonEnabled = (addonId: string): boolean => isAddonEnabled(getAddonRecord(addonId));
     const restateTools = discovered
-      .filter((t) => toolAllowsCaller(t, { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] }) && kgToolVisible(t.name))
+      .filter((t) => toolAllowsCaller(t, { kind: identity.kind, email: identity.email, sub: identity.sub, provider: identity.provider, role, grants: [] }) && toolVisible(t, provider, addonEnabled))
       .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
     json(res, 200, {
       jsonrpc: "2.0",

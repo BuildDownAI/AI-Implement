@@ -30,10 +30,13 @@ export type RestateService =
   | VirtualObjectDefinition<string, unknown>
   | WorkflowDefinition<string, unknown>;
 
-// `Operator` (AII-709) is the first bound object, `orchestratorTools` (AII-710) the first
-// bound service; a run kind's workflow module joins them here once one migrates (ADR 018
-// case 1: kg-refresh); the `PlanningRun` and `ImplementationRun` workflows are passed in by `src/index.ts`. `ChatGptPlanAccount` (AII-1200) refreshes hosted ChatGPT plan tokens.
-export const RESTATE_SERVICES: RestateService[] = [keyBinding, operatorObject, orchestratorTools, runnerBackend, chatGptPlanAccount, accessBinding, modelPrices, setupChecks, diskSpace, modelAbTest, modelSettings];
+/**
+ * The services every orchestrator registers, with `tools` as the tool service.
+ * `src/index.ts` registers the run workflows and the other services it composes beside these.
+ */
+export function restateServices(tools: RestateService = orchestratorTools): RestateService[] {
+  return [keyBinding, operatorObject, tools, runnerBackend, chatGptPlanAccount, accessBinding, modelPrices, setupChecks, diskSpace, modelAbTest, modelSettings];
+}
 
 let warnedUnsigned = false;
 
@@ -53,7 +56,7 @@ export function resolveIdentityKeys(sidecarKey?: string, env: NodeJS.ProcessEnv 
 }
 
 export function createRestateEndpointHandler(
-  services: RestateService[] = RESTATE_SERVICES,
+  services: RestateService[] = restateServices(),
   identityKeys?: string[],
 ) {
   return createEndpointHandler(identityKeys ? { services, identityKeys } : { services });
@@ -62,7 +65,7 @@ export function createRestateEndpointHandler(
 // Starts the SDK endpoint as an HTTP/2 server. Called from orchestrator boot
 // (src/index.ts) once the RestateSidecar reports readiness, then followed by register() from ./admin-api.ts.
 export function startRestateEndpoint(
-  services: RestateService[] = RESTATE_SERVICES,
+  services: RestateService[] = restateServices(),
   sidecarIdentityKey?: string,
 ): Promise<http2.Http2Server> {
   const { host, port } = restateBindAddress();

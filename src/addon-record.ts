@@ -57,6 +57,11 @@ export function getAddonRecord(id: string): AddonRecord | undefined {
   return getDb().prepare(`${SELECT_RECORDS} WHERE id = ?`).get(id) as AddonRecord | undefined;
 }
 
+/** Whether a recorded add-on may run its tools and show them: only while it is `enabled`, and never with no record. */
+export function isAddonEnabled(record: AddonRecord | null | undefined): boolean {
+  return record?.state === "enabled";
+}
+
 /**
  * Records each add-on that loaded: a new one as `disabled`, and a known one by the time it was seen, its state kept.
  * Returns the results with a failure in place of each add-on it refuses: `renamed` when the add-on's own row holds another name and is not uninstalled,
@@ -91,6 +96,15 @@ export function recordFoundAddons(results: readonly AddonLoadResult[], now: numb
 /** This process's load results, as recorded at startup, and empty before startup has loaded them. */
 export function getAddonLoadResults(): readonly AddonLoadResult[] {
   return loadResults;
+}
+
+/**
+ * The add-ons whose tools and other contributions this process registers: each one that loaded and is recorded as `disabled` or `enabled`.
+ * A disabled add-on contributes, so enabling it needs no restart. An uninstalled one contributes nothing, even when its folder loads again.
+ */
+export function contributingAddons(): Extract<AddonLoadResult, { state: "loaded" }>[] {
+  const contributing = new Set(listAddonRecords().filter((row) => row.state === "disabled" || row.state === "enabled").map((row) => row.id));
+  return loadResults.filter((result): result is Extract<AddonLoadResult, { state: "loaded" }> => result.state === "loaded" && contributing.has(result.manifest.id));
 }
 
 /** Loads the add-ons, records them, and logs one line per add-on that fails. It never throws for an add-on's own fault. */

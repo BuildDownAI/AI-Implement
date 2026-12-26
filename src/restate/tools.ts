@@ -7,7 +7,9 @@ import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
 import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
 import { unpark } from "../dispatch-breaker.js";
-import { getAddonRecord } from "../addon-record.js";
+import { getAddonRecord, isAddonEnabled } from "../addon-record.js";
+import type { AddonLoadResult } from "../addon-loader.js";
+import { GET_SESSION_IDENTITY_TOOL, isKgToolName } from "../mcp.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
 import { STAGE_NAMES } from "../agent-config.js";
 import { createAgentConfigAdminDeps } from "../model-auth-runtime.js";
@@ -216,7 +218,7 @@ export function tool<I extends z.ZodType>(
   return defineTool(opts, {}, handler);
 }
 
-/** `tool()`'s handler, publishing `metadata` beside the wrapper's own keys, which it cannot replace. Only `addonTool()` passes any. */
+/** `tool()`'s handler, publishing `metadata` beside the wrapper's own keys, which it cannot replace. Only `buildAddonTool()` passes any. */
 function defineTool<I extends z.ZodType>(
   opts: ToolOptions<I>,
   metadata: Readonly<Record<string, string>>,
@@ -298,29 +300,44 @@ function defineTool<I extends z.ZodType>(
   );
 }
 
-/**
- * An add-on's tool, returned as `{ addonId, handler }`. Its handler is built as `tool()` builds a built-in one, and publishes the add-on's id as `mcp.addon`.
- * It runs only while the add-on's recorded state is `enabled`. The state is read after `tool()`'s caller checks, so a caller who may not call the tool learns nothing about the add-on.
- */
+/** An add-on's tool as the add-on declares it: the options `tool()` takes and its handler's body, which only the host builds (`buildAddonTool`). */
+export interface AddonToolDeclaration<I extends z.ZodType> {
+  options: ToolOptions<I>;
+  handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>;
+}
+
+/** Declares an add-on's tool, typing its handler's input from its options. It builds nothing: the add-on's manifest lists what it returns. */
 export function addonTool<I extends z.ZodType>(
-  addonId: string,
-  opts: ToolOptions<I>,
+  options: ToolOptions<I>,
   handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>,
-) {
-  return {
-    addonId,
-    handler: defineTool(opts, { "mcp.addon": addonId }, async (ctx, input) => {
-      // Journaled, so a replayed call sees the state its first attempt saw.
-      const record = await ctx.run("addon-state", () => getAddonRecord(addonId) ?? null);
-      if (record?.state !== "enabled") {
-        const name = ctx.request().target.handler;
-        return toolError(record === null
-          ? `${name} is not available because its add-on ${addonId} is not recorded`
-          : `${name} is not available because its add-on ${record.name} (${addonId}) is ${record.state}`);
-      }
-      return handler(ctx, input);
-    }),
-  };
+): AddonToolDeclaration<I> {
+  return { options, handler };
+}
+
+/**
+ * Builds an add-on's tool as `tool()` builds a built-in one, publishing the add-on's id as `mcp.addon`.
+ * The handler runs only while the add-on's recorded state is `enabled`. The state is read after `tool()`'s caller checks, so a caller who may not call the tool learns nothing about the add-on.
+ * The loader builds each tool an add-on's manifest declares, with the manifest's id, so a tool that fails to build fails its add-on and an add-on tool is made no other way.
+ */
+export function buildAddonTool(addonId: string, declared: unknown) {
+  // The loader has checked the shape, and the add-on's own type check typed the options and the handler together.
+  const { options, handler } = declared as AddonToolDeclaration<z.ZodType>;
+  return defineTool(options, { "mcp.addon": addonId }, async (ctx, input) => {
+    // Journaled, so a replayed call sees the state its first attempt saw.
+    const record = await ctx.run("addon-state", () => getAddonRecord(addonId) ?? null);
+    if (!isAddonEnabled(record)) {
+      const name = ctx.request().target.handler;
+      const error = record === null
+        ? `${name} is not available because its add-on ${addonId} is not recorded`
+        : `${name} is not available because its add-on ${record.name} (${addonId}) is ${record.state}`;
+      return {
+        isError: true,
+        structuredContent: refusalDetail(409, { error, code: "addon-not-enabled" }),
+        content: [{ type: "text", text: error }],
+      };
+    }
+    return handler(ctx, input);
+  });
 }
 
 export const GET_TENANT_HEALTH_DESCRIPTION =
@@ -3118,7 +3135,25 @@ export const BUILTIN_TOOL_HANDLERS = {
   create_admin_sign_in_link: createAdminSignInLinkTool,
 };
 
-export const orchestratorTools = restate.service({
-  name: "orchestratorTools",
-  handlers: BUILTIN_TOOL_HANDLERS,
-});
+/**
+ * Whether the tool doors already answer a name, so no add-on tool may take it:
+ * a built-in tool, `get_session_identity`, which `/mcp` answers itself, or a knowledge-graph tool's name.
+ */
+export function isReservedToolName(name: string): boolean {
+  return Object.hasOwn(BUILTIN_TOOL_HANDLERS, name) || name === GET_SESSION_IDENTITY_TOOL.name || isKgToolName(name);
+}
+
+/**
+ * The tool service: every built-in tool, and every tool of each loaded add-on in `results`, as the loader built it.
+ * A failed add-on contributes nothing. The built-ins are spread last, so an add-on tool never replaces one.
+ */
+export function createOrchestratorTools(results: readonly AddonLoadResult[]) {
+  // The loader built each with `buildAddonTool`, whose handler type the loader's result cannot name, since the loader cannot import Restate code.
+  const addonHandlers = Object.fromEntries(results.flatMap((result) => result.state === "loaded"
+    ? Object.entries(result.toolHandlers).map(([name, handler]) => [name, handler as ReturnType<typeof buildAddonTool>])
+    : []));
+  return restate.service({ name: "orchestratorTools", handlers: { ...addonHandlers, ...BUILTIN_TOOL_HANDLERS } });
+}
+
+/** The service with the built-in tools alone, which the tests host. Startup registers the one `createOrchestratorTools` builds. */
+export const orchestratorTools = createOrchestratorTools([]);

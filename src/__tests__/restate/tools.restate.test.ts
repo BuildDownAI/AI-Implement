@@ -10,7 +10,9 @@ import { createModelAuthRuntime } from "../../model-auth-runtime.js";
 import { discoverTools, toolAllowsCaller, toolOperation, resetToolOperationCache, callTool, type DiscoverToolsDeps } from "../../restate/tools-client.js";
 import { getReviewerScorecard } from "../../report-card.js";
 import { createModelProtectedSecrets } from "../../model-protected-secrets.js";
-import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping, makeProvider, makeRegistry } from "../helpers/builders.js";
+import { makeStageAgentDefaults, makeStageAgentProfile, makeMapping, makeProvider, makeRegistry, makeAddonManifest } from "../helpers/builders.js";
+import { loadedAddon, seedAddonRecord } from "../helpers/fixtures/addons.js";
+import { initAddonRecordTables } from "../../addon-record.js";
 import { getProjectStageConfig, listAccountProfiles, getOrchestratorDefaults, saveAccountProfileRevision, setOrchestratorDefaults, setProjectConfigured } from "../../agent-config-store.js";
 import { createSession } from "../../admin-session.js";
 import { handleAdminRequest } from "../../admin.js";
@@ -29,7 +31,7 @@ import * as restate from "@restatedev/restate-sdk";
 import type { RestateEnvironment } from "./harness.js";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, setProviderRegistry, type ToolResponse } from "../../restate/tools.js";
+import { orchestratorTools, tool, addonTool, buildAddonTool, createOrchestratorTools, setGithubWebhookToolDeps, setOpenRouterCostCredentialDeps, setReviewFixAttemptsFacade, setProviderRegistry, type ToolResponse } from "../../restate/tools.js";
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
@@ -2233,4 +2235,78 @@ describe("a write cut off inside ctx.run by a restart, with the same handler in 
       await env.stop();
     }
   }, 90_000);
+});
+
+// AII-2377: an add-on's tools reach callTool through the one tool service startup builds, from the loaded add-ons.
+describe("an add-on's tools in the service startup builds (Restate, AII-2377)", () => {
+  const addonId = "6d1e0f2a-3b4c-4d5e-8f60-718293a4b5c6";
+  const USER: Caller = { kind: "human", email: "user@example.com", role: "user", grants: [] };
+  const ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "admin", grants: [] };
+  let environments: Map<string, RestateEnvironment>;
+
+  const setAddonState = (state: string): void => {
+    dedup.getDb().prepare("UPDATE addons SET state = ? WHERE id = ?").run(state, addonId);
+  };
+
+  beforeAll(async () => {
+    dedup.getDb();
+    initAddonRecordTables();
+    seedAddonRecord(dedup.getDb(), addonId, "demo", "enabled");
+    const declared = {
+      demo_status: addonTool({ description: "demo status", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [{ type: "text", text: "demo status ran" }] })),
+      demo_admin: addonTool({ description: "demo admin read", input: z.object({}), role: "admin", operation: "read" }, async () => ({ content: [{ type: "text", text: "demo admin ran" }] })),
+    };
+    const service = createOrchestratorTools([loadedAddon(makeAddonManifest({ id: addonId, name: "demo", tools: declared }), buildAddonTool)]);
+    environments = await startVariants([service]);
+  }, 60_000);
+
+  afterAll(async () => {
+    await stopAll(environments);
+  });
+
+  const call = (label: string, name: string, caller: Caller) =>
+    callTool(name, {}, caller, { ingressBaseUrl: environments.get(label)!.baseUrl(), restateReady: () => true });
+
+  it.each(VARIANTS.map(([label]) => label))("answers a call to an add-on's tool while its add-on is enabled, and refuses it while it is disabled (%s)", async (label) => {
+    setAddonState("enabled");
+    expect(await call(label, "demo_status", USER)).toEqual({ status: "ok", content: [{ type: "text", text: "demo status ran" }] });
+
+    setAddonState("disabled");
+    const refusal = `demo_status is not available because its add-on demo (${addonId}) is disabled`;
+    expect(await call(label, "demo_status", USER)).toEqual({
+      status: "ok",
+      isError: true,
+      content: [{ type: "text", text: refusal }],
+      structuredContent: { refused: { status: 409, error: refusal, code: "addon-not-enabled" } },
+    });
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("gives a user calling a disabled add-on's admin tool tool()'s refusal, before the add-on's state is read (%s)", async (label) => {
+    setAddonState("disabled");
+
+    expect(await call(label, "demo_admin", USER)).toEqual({ status: "ok", isError: true, content: [{ type: "text", text: "forbidden: demo_admin requires the admin role" }] });
+    const refusal = `demo_admin is not available because its add-on demo (${addonId}) is disabled`;
+    expect(await call(label, "demo_admin", ADMIN)).toEqual({
+      status: "ok",
+      isError: true,
+      content: [{ type: "text", text: refusal }],
+      structuredContent: { refused: { status: 409, error: refusal, code: "addon-not-enabled" } },
+    });
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("discovers an add-on's tools with their add-on's id through the real registration, whatever its state, beside the built-in tools (%s)", async (label) => {
+    setAddonState("disabled");
+
+    const discovered = await discoverTools({ adminBaseUrl: environments.get(label)!.adminAPIBaseUrl() });
+    const addonTools = discovered
+      .filter((tool) => tool.addonId !== undefined)
+      .map(({ name, addonId: id, role }) => ({ name, addonId: id, role }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    expect(addonTools).toEqual([
+      { name: "demo_admin", addonId, role: "admin" },
+      { name: "demo_status", addonId, role: "user" },
+    ]);
+    expect(discovered.map((tool) => tool.name)).toContain("list_projects");
+  });
 });
