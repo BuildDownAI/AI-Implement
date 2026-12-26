@@ -24,7 +24,7 @@ import {
   type ImplementationRunInput,
   type ImplementationRunStatusResult,
 } from "../../restate/implementation-run-workflow.js";
-import { registerRunnerDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment } from "../../restate/admin-api.js";
 import type { OwnedRunStatus } from "../../restate/owned-run-wait.js";
 import {
   callWorkflow, eventually, gate, journalEntries, queryInvocations, startVariants, stopAll, waitForStep, type RestateEnvironment,

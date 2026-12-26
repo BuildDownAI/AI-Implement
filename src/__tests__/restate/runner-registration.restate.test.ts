@@ -13,8 +13,8 @@ import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import type { WorkflowContext } from "@restatedev/restate-sdk";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { BackendRunState } from "../../backend-run.js";
-import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
-import type { RegisterRunnerDeploymentResult } from "../../restate/endpoint.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
+import type { RegisterRunnerDeploymentResult } from "../../restate/admin-api.js";
 import {
   registerRunnerDeploymentWithRetry,
   type RunnerDeploymentRegistrationResult,

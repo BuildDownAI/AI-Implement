@@ -27,10 +27,11 @@ it("reads workflow and runner command metadata, retries and terminal failure wit
   await callWorkflow(env.baseUrl(), workflow.name, key, "run");
   await callWorkflow(env.baseUrl(), workflow.name, key, "status");
   await expect(callWorkflow(env.baseUrl(), workflow.name, key, "terminal")).rejects.toThrow("terminal boom text");
-  // A send acknowledges admission while the handler continues retrying.
+  // A send acknowledges admission while the handler continues retrying. A read can show the
+  // retry count before the failure behind it, so the wait covers both.
   await callWorkflow(env.baseUrl(), workflow.name, key, "fail/send");
   const calls = await eventually(() => readRunCalls({ service: workflow.name, key }, { adminBaseUrl: env!.adminAPIBaseUrl() }),
-    calls => calls.some(call => call.target.endsWith("/fail") && call.retryCount > 0), { label: "retry count" });
+    calls => calls.some(call => call.target.endsWith("/fail") && call.retryCount > 0 && call.lastFailure !== null), { label: "a retry and its failure" });
   expect(calls.filter(call => call.journal !== undefined)).toHaveLength(2);
   expect(calls.find(call => call.target === `${workflow.name}/${key}/run`)?.journal).toContainEqual(expect.objectContaining({ type: "Run", name: "workflow-launch" }));
   expect(calls.find(call => call.target === `${runner.name}/run`)?.journal).toContainEqual(expect.objectContaining({ type: "Run", name: "runner-launch" }));

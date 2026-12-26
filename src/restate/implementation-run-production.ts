@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { implementationIntentStore } from "./implementation-launch-intent.js";
 import { modelPricesResponseSchema } from "./model-prices.js";
 import type { RunModelPrices } from "../run-config.js";
-import { removeDeployment } from "./endpoint.js";
+import { removeDeployment } from "./admin-api.js";
 import { RESTATE_INGRESS_BASE_URL } from "./server.js";
 /** Production composition for the `ImplementationRun` service (AII-1557): the real deps for
  * `createImplementationRunWorkflow` on GitHub Actions, Fly Machines and local Docker. Sibling of

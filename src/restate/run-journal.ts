@@ -1,4 +1,5 @@
 import { RESTATE_ADMIN_BASE_URL } from "./server.js";
+import { runIntrospectionQuery, sqlQuote } from "./admin-api.js";
 
 export interface RunCall {
   id: string; target: string; status: string;
@@ -15,8 +16,6 @@ export async function readRunCalls(
   ref: { service: string; key: string },
   deps: { fetchImpl?: typeof fetch; adminBaseUrl?: string } = {},
 ): Promise<RunCall[]> {
-  // endpoint imports tools, which imports this reader. Defer to avoid a boot cycle.
-  const { runIntrospectionQuery, sqlQuote } = await import("./endpoint.js");
   const query = (sql: string) => runIntrospectionQuery(deps.fetchImpl ?? fetch, deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL, sql);
   const rows = await query(`SELECT id, target, target_handler_name, status, created_at, modified_at, completed_at,
     completion_result, retry_count, completion_failure, last_failure, last_failure_related_command_name

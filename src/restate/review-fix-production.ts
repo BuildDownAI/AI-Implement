@@ -35,6 +35,7 @@ import type { ProviderRegistry } from "../providers/registry.js";
 import { createReviewFixAttempt, type ReviewFixAttemptDependencies } from "./review-fix-attempt.js";
 import { createReviewFixPR } from "./review-fix-pr.js";
 import type { RestateService } from "./endpoint.js";
+import { removeDeployment } from "./admin-api.js";
 import { getRetryPolicy } from "../orchestrator-settings.js";
 import { lateExternalReviewWorkflowKey, type LateExternalReviewInput } from "./late-external-review.js";
 import { clearPendingLateReview, getLatestWorkRowForPr, recordPendingLateReview } from "../log.js";
@@ -558,12 +559,7 @@ export function createProductionReviewFixServices(
       runRef,
       () => ({ flySessionsToken: config.flySessionsToken ?? null, flySessionsApp: config.flySessionsApp ?? null }),
     ),
-    // Loaded inside the step, not at module load: `endpoint.ts` pulls in the setup-check
-    // graph, and this module's tests mock `runner-mode.ts` without that graph (AII-2498).
-    removeRunnerDeployment: async (deploymentId) => {
-      const { removeDeployment } = await import("./endpoint.js");
-      await removeDeployment(deploymentId);
-    },
+    removeRunnerDeployment: (deploymentId) => removeDeployment(deploymentId),
     acceptReviewFixResult: acceptServedResult,
     closeJobRow: (attemptId, terminal) => {
       const row = getJobByDispatchId(attemptId);

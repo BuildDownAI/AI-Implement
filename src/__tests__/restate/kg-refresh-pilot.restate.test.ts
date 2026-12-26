@@ -98,13 +98,13 @@ vi.mock("../../restate/kg-refresh-workflow.js", async (importOriginal) => {
           readUri: () => sim.served.uris.get(jobId) ?? null,
           readContainerState: () => "started" as const,
           register: async (uri: string, name: string) => {
-            const { registerRunnerDeployment } = await import("../../restate/endpoint.js");
+            const { registerRunnerDeployment } = await import("../../restate/admin-api.js");
             return registerRunnerDeployment(uri, name, { adminBaseUrl: sim.served.adminUrl });
           },
         }),
         removeRunnerDeployment: async (deploymentId: string) => {
           sim.served.removals.push(deploymentId);
-          const { removeDeployment } = await import("../../restate/endpoint.js");
+          const { removeDeployment } = await import("../../restate/admin-api.js");
           await removeDeployment(deploymentId, { adminBaseUrl: sim.served.adminUrl });
         },
         kgRefreshReportFrom,

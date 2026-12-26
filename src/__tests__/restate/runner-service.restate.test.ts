@@ -30,7 +30,7 @@ import { recordInvocation } from "../../pipeline/job-accounting.js";
 import type { InvocationRecordV1, Step } from "../../pipeline/types.js";
 import { createImplementationRunWorkflow, type ImplementationRunDependencies } from "../../restate/implementation-run-workflow.js";
 import { createReviewFixAttempt } from "../../restate/review-fix-attempt.js";
-import { removeDeployment } from "../../restate/endpoint.js";
+import { removeDeployment } from "../../restate/admin-api.js";
 import { initSettingsTable } from "../../runner-mode.js";
 import {
   RunnerFlight,

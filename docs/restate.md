@@ -12,7 +12,7 @@ Restate is the durable-execution engine that holds workflow position for the run
 
 ## The endpoint module
 
-`src/restate/endpoint.ts` builds the SDK endpoint with the registered service set and exposes the bind address. AII-811 composes `ReviewFixPR` and `ReviewFixAttempt` with production adapters and registers them at boot. The project lifecycle setting still defaults to Legacy. The endpoint binds to localhost only: the server and the orchestrator share a machine, and the SDK endpoint must never be reachable from outside it.
+`src/restate/endpoint.ts` builds the SDK endpoint with the registered service set, and `src/restate/admin-api.ts` holds its bind address and the client for the admin API, which imports no service. AII-811 composes `ReviewFixPR` and `ReviewFixAttempt` with production adapters and registers them at boot. The endpoint binds to localhost only: the server and the orchestrator share a machine, and the SDK endpoint must never be reachable from outside it.
 
 ### Prepared review-fix attempts (AII-796)
 
@@ -120,7 +120,7 @@ An unattended Restate exit or error after serving logs `[main] Restate sidecar e
 | `exited` (`code`, `signal`) | The child process exited or errored, at any point — during startup, after becoming ready, or during the post-timeout background poll |
 | `missing-binary` | No `@restatedev/restate-server-<platform>` optional dependency is installed for this OS/arch; `start()` never spawned a child |
 
-`registration.state` — written by `createRestateRegistrationGate` (`src/index.ts`) after each `attempt()`, mapping the finer-grained `register()` outcome (`src/restate/endpoint.ts`) onto this coarser contract:
+`registration.state` — written by `createRestateRegistrationGate` (`src/index.ts`) after each `attempt()`, mapping the finer-grained `register()` outcome (`src/restate/admin-api.ts`) onto this coarser contract:
 
 | Value | Meaning | `register()` outcome(s) it covers |
 |---|---|---|
@@ -140,7 +140,7 @@ While `registration.state` is not `registered` (the boot window and `declined-co
 | `restate-server` ingress | `127.0.0.1:8081` | `RESTATE_INGRESS_BIND_ADDRESS` (`src/restate/server.ts`) |
 | `restate-server` admin API | `127.0.0.1:9070` | `RESTATE_ADMIN_BASE_URL` (`src/restate/server.ts`) |
 | `restate-server` node/fabric | `127.0.0.1:5122` | `RESTATE_BIND_ADDRESS` (`src/restate/server.ts`) |
-| SDK endpoint | `127.0.0.1:9080` by default | `restateBindAddress()` (`src/restate/endpoint.ts`), overridable with `RESTATE_ENDPOINT_HOST` / `RESTATE_ENDPOINT_PORT` |
+| SDK endpoint | `127.0.0.1:9080` by default | `restateBindAddress()` (`src/restate/admin-api.ts`), overridable with `RESTATE_ENDPOINT_HOST` / `RESTATE_ENDPOINT_PORT` |
 
 None of the four is an admin-UI setting — every consumer is a same-machine peer, so there is nothing for an operator to point elsewhere (ADR 023). The fabric port (`bind-address`) defaults to `0.0.0.0:5122` upstream and was the one listener not already on loopback until it was pinned here — on Fly, an all-interfaces port is reachable over the private network.
 
@@ -177,7 +177,7 @@ Any other path or method is not handled and the orchestrator's routing continues
 
 The admin-only `get_run_details` MCP tool reads call and journal metadata and failure text (cut to 2,000 characters) for one run from Restate, and never a stored input, result or state value. Failure text has no credential removal, so the rule that a handler never puts a credential in an error also protects this tool. A reply without `stepId` also carries `modelCalls`, read from SQLite rather than Restate: one entry for each `model_invocation_attribution` row of the job's dispatch id, in stored `rowid` order (not always the order of the calls), each with its `providerUse` rows (`null` when none). The provider error text in those rows is redacted when recorded and cut to 200 characters. Workflow records remain for the retention setting (14 days by default). The `Runner_<key>` call sets no retention of its own and can disappear earlier.
 
-The admin API is loopback. `runIntrospectionQuery` and `sqlQuote` in `endpoint.ts` query `sys_invocation` for the deploy drain (`queryNonCompletedInvocations`). The Restate UI door forwards `POST /query` to admins once the AII-1287 scrub row exists and this process's legacy-token check has confirmed none left (AII-1306), and refuses it before that (§ "Restate UI through the orchestrator", ADR 040, AII-1286, AII-1299). The orchestrator has no journal route: `GET /api/restate/journal` answers 404 (AII-1265), and there is no `journal` page grant (removed from `PAGE_ROUTES`, AII-1262). Journal viewing is through the Restate UI (§ "Reading a run's journal").
+The admin API is loopback. `runIntrospectionQuery` and `sqlQuote` in `admin-api.ts` query `sys_invocation` for the deploy drain (`queryNonCompletedInvocations`). The Restate UI door forwards `POST /query` to admins once the AII-1287 scrub row exists and this process's legacy-token check has confirmed none left (AII-1306), and refuses it before that (§ "Restate UI through the orchestrator", ADR 040, AII-1286, AII-1299). The orchestrator has no journal route: `GET /api/restate/journal` answers 404 (AII-1265), and there is no `journal` page grant (removed from `PAGE_ROUTES`, AII-1262). Journal viewing is through the Restate UI (§ "Reading a run's journal").
 
 ### Sidecar environment is an explicit allowlist, never `...process.env` (AII-728)
 
@@ -405,7 +405,7 @@ Restate scopes an idempotency key by (service, handler, key) and keeps the keyed
 
 ### Register the SDK endpoint without `force`, and force only after draining
 
-`register()` (`src/restate/endpoint.ts`) posts the deployment without `force` at boot: a new endpoint answers 201, an existing URI answers 200 without reading it, and a changed service set at the same URI answers a `META0004` conflict. `force: true` overrides the deployment but "can lead inflight invocations to an unrecoverable error state" (Restate's own guidance), so a real (non-dry-run) force is used only after confirming zero non-completed invocations on the deployment it would replace. Never force a registration to get past a conflict.
+`register()` (`src/restate/admin-api.ts`) posts the deployment without `force` at boot: a new endpoint answers 201, an existing URI answers 200 without reading it, and a changed service set at the same URI answers a `META0004` conflict. `force: true` overrides the deployment but "can lead inflight invocations to an unrecoverable error state" (Restate's own guidance), so a real (non-dry-run) force is used only after confirming zero non-completed invocations on the deployment it would replace. Never force a registration to get past a conflict.
 
 **An unchanged existing URI is not a conflict (AII-2471).** The duplicate-URI 200 means only that the address is known, not that the code changed. Before declining, `register()` sends the same request once more with `force: true, dry_run: true`: discovery runs and the answer carries the services, while nothing is registered and nothing changes (verified against restate-server 1.7.10 on 2026-12-16). An answer equal to the 200's — `revision` and the order of lists and keys ignored — is `registered-no-force` with the detail `services unchanged`, and the calls of the old process continue on the new code, which is already serving at that address. Any other answer, a failed or unreadable dry run, or a 200 with no `services` list declines the force exactly as before. The probe runs only for an existing URI's 200: a `META0004` conflict never sends a dry run, and a zero drain count still sends the ordinary forced re-registration without one. The comparison is `canonicalManifest()` in the same module: `revision` removed at every depth, object keys sorted, and every list sorted by its own canonical text, so a nested manifest that only reorders still compares equal.
 
@@ -469,7 +469,7 @@ Boot requires Restate and the completed registration hook; fatal boot failures e
 | `callTool()` (`src/restate/tools-client.ts`) — tool ingress | 60s | `{ status: "unavailable" }` |
 | `callTool()` while the sidecar is not `ready` or registration is not `registered` (AII-1281) | none (no request) | `{ status: "unavailable" }`, no ingress request |
 | `RestateRefreshAuthority.invoke()` (`src/restate/operator-object.ts`) — backs `issue`/`refresh`/`revoke`/`describe`/`identity` | 10s | `"unavailable"` (`rotate()` reports `{ status: "unavailable", cause: "restate" }`) |
-| `postDeployment()` inside `register()` (`src/restate/endpoint.ts`) — both the no-force call and the forced retry | 10s | `{ outcome: "unreachable" }` |
+| `postDeployment()` inside `register()` (`src/restate/admin-api.ts`) — both the no-force call and the forced retry | 10s | `{ outcome: "unreachable" }` |
 
 The `RestateSidecar`'s own readiness poll (`_pollReadiness`, `RESTATE_HEALTH_URL`) already bounds each attempt at 2s via `http.get(url, { timeout: 2_000 })` and is unaffected by this table — it was bounded before AII-728 and named here only so the four bounds above are not mistaken for a fifth.
 

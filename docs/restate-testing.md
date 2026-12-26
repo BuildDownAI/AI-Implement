@@ -170,7 +170,7 @@ One runtime serves every scenario file (AII-914, AII-1195): `src/__tests__/resta
 - Restate answers registration for a known URI with the old deployment and the old services. A test that registers its own deployment checks that the answer lists the expected service. Remove the deployment in cleanup with `removeDeployment`. See `runner-service.restate.test.ts`.
 - The `disableRetries` variant fails a throwing handler at once. A scenario that needs a retry to succeed runs against `alwaysReplay` only, with a comment.
 - Module-level setters (`setKgMemoryProvider`, `setActiveKgRefresh`, `setProviderRegistry`, `setRefreshAuthority`) are process globals. Set them in `beforeAll` or the test, and reset them in `afterEach` where a test changes them.
-- `startVariants` hosts the services on its own endpoint and is what every other file in this folder uses. `src/restate/endpoint.ts` (`startRestateEndpoint`, `register`, `RESTATE_SERVICES`) is the one exception: `endpoint.restate.test.ts` (AII-727, below) starts a binary with a probe service specifically so it can call those functions directly, rather than going through the harness's own internal registration.
+- `startVariants` hosts the services on its own endpoint and is what every other file in this folder uses. `startRestateEndpoint` and `RESTATE_SERVICES` in `src/restate/endpoint.ts`, with `register` in `src/restate/admin-api.ts`, are the one exception: `endpoint.restate.test.ts` (AII-727, below) starts a binary with a probe service specifically so it can call those functions directly, rather than going through the harness's own internal registration.
 
 ## Registration against a real server (AII-727, AII-1195)
 

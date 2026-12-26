@@ -45,7 +45,7 @@ import { setKgMemoryProvider, type KgToolResult, type MemoryProvider } from "../
 import { createSetupChecks } from "../../restate/setup-checks.js";
 import type { SetupCheckRun } from "../../setup-checks/index.js";
 import { VARIANTS, attachInvocation, eventually, journalEntries, journalText, callObject, callService, gate, queryInvocations, replaceEndpoint, startRetryEnabled, startVariants, stopAll } from "./harness.js";
-import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
+import { queryNonCompletedInvocations } from "../../restate/admin-api.js";
 import { getWorkflowSyncByTeam } from "../../workflow-sync-queue.js";
 
 // Supply valid inputs so registry-wide grant checks reach authorization even for

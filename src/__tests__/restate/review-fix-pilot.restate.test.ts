@@ -63,7 +63,7 @@ import { appendReviewFixActivityBatch, getReviewFixActivityGaps, getReviewFixCyc
 import { acceptReviewFixResult, handleRunnerActivity, handleRunnerResult, ReviewFixIntakeUnavailableError, type RunnerActivityBody } from "../../runner-callback.js";
 import { createRunnerService } from "../../runner-service.js";
 import { encodeRunConfig } from "../../run-config.js";
-import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
 import { makeReviewFixRunConfig } from "../helpers/builders.js";
 import { mintPreparedReviewFixToken } from "../../runner-tokens.js";
 import { toRecordedUsage } from "../../agent-usage.js";

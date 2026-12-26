@@ -161,7 +161,8 @@ import type { KgRefreshIngressClient } from "./restate/kg-refresh-production.js"
 import { createKgRefreshIngressClient } from "./restate/kg-refresh-production.js";
 import { RestateSidecar } from "./restate/server.js";
 import { handleRestateUiRequest } from "./restate/ui-proxy.js";
-import { startRestateEndpoint, register as registerRestateEndpoint, RESTATE_SERVICES } from "./restate/endpoint.js";
+import { startRestateEndpoint, RESTATE_SERVICES } from "./restate/endpoint.js";
+import { register as registerRestateEndpoint } from "./restate/admin-api.js";
 import {
   getRestateRetentionDays,
   getVolumeSnapshotRetentionDays,
@@ -192,7 +193,7 @@ import { checkPipelineSchedules } from "./restate/pipeline-schedule.js";
 import { checkKgSidecarHealth, probeKgSidecarAfterBoot } from "./restate/kg-sidecar-health.js";
 import { checkDiskSpace } from "./restate/disk-space.js";
 import { machineReaperFor, sweepMachines } from "./restate/machine-reaper.js";
-import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/endpoint.js";
+import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/admin-api.js";
 import { resolveReviewProcess } from "./review-process.js";
 import { createProductionTrackerExportServices, createTrackerExportIngressClient } from "./restate/tracker-export.js";
 import { MAX_PUBLICATION_BYTES, createPostPushReviewPublication, createProductionPostPushReviewPublicationDependencies } from "./restate/post-push-review-publication.js";
@@ -4351,7 +4352,7 @@ export function startServer(
   return server;
 }
 
-/** Maps the fine-grained registration outcome (src/restate/endpoint.ts) onto the shared, coarser status contract (src/restate/status.ts, AII-773). */
+/** Maps the fine-grained registration outcome (src/restate/admin-api.ts) onto the shared, coarser status contract (src/restate/status.ts, AII-773). */
 function restateRegistrationStatusFor(outcome: RestateRegisterOutcome): RestateRegistrationStatus {
   switch (outcome) {
     case "registered-no-force":

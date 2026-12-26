@@ -4,7 +4,7 @@ import { initSettingsTable } from "../../runner-mode.js";
 import { callToolAsSystem } from "../../restate/tools-client.js";
 import { decideAvailabilityAction } from "../../deploy-policy.js";
 import * as restate from "@restatedev/restate-sdk";
-import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
+import { queryNonCompletedInvocations } from "../../restate/admin-api.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { selfDeployRecovery, createSelfDeploy, createSelfDeployIngressClient, type SelfDeployConfig, type SelfDeployRecord, type SelfDeployStartResult, type SelfDeployStatus, type SelfDeploySetOptionsResult, type SelfDeployOptions } from "../../restate/self-deploy.js";
 import { callObject, callService, killInvocation, gate, eventually, journalEntries, journalText, queryInvocations, replaceEndpoint, setObjectState, startRetryEnabled, startVariants, stopAll, VARIANTS, type RestateEnvironment } from "./harness.js";

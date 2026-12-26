@@ -3,7 +3,7 @@
 // Docker requirement (npm test must stay green with Docker unavailable).
 import { execSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { loadAddons } from "../addon-loader.js";
@@ -188,12 +188,23 @@ describe("import allowlist: only the door adapters may import Restate from outsi
     }
   });
 
-  it("src/deploy.ts imports only the endpoint drain adapters, never the SDK", () => {
+  // endpoint.ts imports every service for its list, so a module that imports it at run time can
+  // close a cycle back to a service, and that service then fails when a process loads it first.
+  // The admin API's client lives in admin-api.ts, which imports no service.
+  it("only src/index.ts imports src/restate/endpoint.ts at run time, so no service module reaches the service list", () => {
+    const endpointImporters = allTsFiles.filter((file) => file !== "src/restate/endpoint.ts"
+      && extractImportSpecifiers(readFileSync(file, "utf8")).some((entry) => !entry.isTypeOnly
+        && entry.source.startsWith(".")
+        && join(dirname(file), entry.source).replace(/\.js$/, ".ts") === "src/restate/endpoint.ts"));
+    expect(endpointImporters).toEqual(["src/index.ts"]);
+  });
+
+  it("src/deploy.ts imports only the admin API's drain adapters, never the SDK", () => {
     const imports = extractImportSpecifiers(readFileSync("src/deploy.ts", "utf8"))
       .filter((entry) => isRestateSpecifier(entry.source))
       .map((entry) => entry.source)
       .sort();
-    expect(imports).toEqual(["./restate/drain.js", "./restate/endpoint.js", "./restate/server.js"]);
+    expect(imports).toEqual(["./restate/admin-api.js", "./restate/drain.js", "./restate/server.js"]);
   });
 
   // Regression proof for the allowlist test itself (acceptance criterion): temporarily adding

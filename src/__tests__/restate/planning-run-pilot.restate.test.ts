@@ -47,8 +47,8 @@ const sim = vi.hoisted(() => ({
 }));
 
 // The registration and the removal reach the admin API of the environment that runs the workflow, not the fixed sidecar port.
-vi.mock("../../restate/endpoint.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../restate/endpoint.js")>();
+vi.mock("../../restate/admin-api.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../restate/admin-api.js")>();
   return {
     ...actual,
     registerRunnerDeployment: async (uri: string, name: string, deps: Parameters<typeof actual.registerRunnerDeployment>[2] = {}) => {

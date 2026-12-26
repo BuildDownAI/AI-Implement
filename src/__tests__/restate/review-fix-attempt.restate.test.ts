@@ -15,7 +15,7 @@ import { getDb } from "../../dedup.js";
 import { toRecordedUsage } from "../../agent-usage.js";
 import { registerOwnedRunContract, type OwnedRunAdapter } from "./owned-run-contract.js";
 import { registerServedRunnerContract, type ServedRunnerAdapter, type ServedRunnerContext, type ServedRunnerCredentialHandoff, type ServedRunnerHandle } from "./served-runner-contract.js";
-import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
 import { RUNNER_SERVICE_RETRY_POLICY } from "../../runner-service.js";
 import type { HandleRunnerResultOutput } from "../../runner-callback.js";
 import { makeReviewFixResult } from "../helpers/builders.js";

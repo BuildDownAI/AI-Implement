@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canonicalManifest, resolveIdentityKeys, restateBindAddress, register, queryNonCompletedInvocations, RESTATE_SERVICES } from "../restate/endpoint.js";
+import { resolveIdentityKeys, RESTATE_SERVICES } from "../restate/endpoint.js";
+import { canonicalManifest, restateBindAddress, register, queryNonCompletedInvocations } from "../restate/admin-api.js";
 import { createProductionReviewFixServices } from "../restate/review-fix-production.js";
 import { makeRegistry } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";

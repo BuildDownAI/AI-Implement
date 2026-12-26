@@ -13,7 +13,7 @@ import { orchestratorTools, setKgRefreshToolDeps } from "../../restate/tools.js"
 import type { KgRefreshToolDeps } from "../../restate/kg-refresh-production.js";
 import { callToolAsSystem } from "../../restate/tools-client.js";
 import { createKgRefreshWorkflow, type KgRefreshReportBody } from "../../restate/kg-refresh-workflow.js";
-import { queryNonCompletedInvocations } from "../../restate/endpoint.js";
+import { queryNonCompletedInvocations } from "../../restate/admin-api.js";
 import {
   VARIANTS, attachInvocation, attachWorkflow, awaitSentInvocations, callObject, callWorkflow, cancelInvocation, eventually, gate, killInvocation, queryInvocations, replaceEndpoint, setObjectStates, settle,
   startRetryEnabled, startVariants, stopAll, waitForStep,

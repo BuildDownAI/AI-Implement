@@ -13,7 +13,7 @@ const require = createRequire(import.meta.url);
 
 /**
  * Admin API and ingress bind targets are fixed constants, not admin-UI settings — there
- * is no operator knob for them (ADR 023). endpoint.ts imports RESTATE_ADMIN_BASE_URL to
+ * is no operator knob for them (ADR 023). admin-api.ts imports RESTATE_ADMIN_BASE_URL to
  * reach POST /deployments; tools-client.ts (AII-710) imports both RESTATE_ADMIN_BASE_URL
  * and RESTATE_INGRESS_BASE_URL to discover and call tools through the same sidecar.
  */

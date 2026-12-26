@@ -1,4 +1,4 @@
-// Restate scenarios for registration helpers in src/restate/endpoint.ts against a real
+// Restate scenarios for registration helpers in src/restate/admin-api.ts against a real
 // 1.7.10 admin API. The first block covers the AII-721 drain check:
 // `queryNonCompletedInvocations()` — the exact route (`POST /query`), the header that
 // selects JSON over Arrow IPC, and whether persistent Virtual Object state leaks into the
@@ -16,7 +16,7 @@ import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import type { RestateEnvironment } from "./harness.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { queryNonCompletedInvocations, registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { queryNonCompletedInvocations, registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
 import { operatorObject } from "../../restate/operator-object.js";
 import { fakeFetch } from "../helpers/fake-fetch.js";
 import { startBinaryEnvironment } from "./binary-environment.js";
@@ -62,7 +62,7 @@ interface DeploymentsResponse {
 }
 
 /**
- * `register()` (src/restate/endpoint.ts) already knows its own endpoint's URI — it built
+ * `register()` (src/restate/admin-api.ts) already knows its own endpoint's URI — it built
  * the deployment. A test has no equivalent: `startVariants()` registers the
  * endpoint at an address it picks itself (`serviceEndpointAccess`), so the
  * only way to learn the exact string `sys_deployment.endpoint` holds is to ask the admin API

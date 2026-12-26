@@ -18,7 +18,7 @@
  * scrub, purge and row write all succeeded). It starts false and is never persisted.
  */
 import { getDb } from "../dedup.js";
-import { purgeInvocation, runIntrospectionQuery } from "./endpoint.js";
+import { purgeInvocation, runIntrospectionQuery } from "./admin-api.js";
 import { RESTATE_ADMIN_BASE_URL, RESTATE_INGRESS_BIND_ADDRESS } from "./server.js";
 import { restateCanServe } from "./status.js";
 

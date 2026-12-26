@@ -19,7 +19,7 @@ import * as http2 from "node:http2";
 import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
 import type { DispatchAdmissionReleaseReason } from "../../dispatch-admission.js";
 import type { OwnedRunStatus } from "../../restate/owned-run-wait.js";
 import {
