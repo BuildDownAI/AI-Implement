@@ -227,9 +227,11 @@ describe("tool()", () => {
     expect(() => tool({ description: "d", input: z.object({}), role: "user" }, handlerBody)).toThrow(/^options\.operation: /);
   });
 
-  it("refuses, where the tool is defined, an option the SDK reads only when the endpoint is built, a value the type check passes included", () => {
-    expect(() => tool({ description: "d", input: z.object({}), role: "user", operation: "read", inactivityTimeout: Number.NaN }, async () => ({ content: [] })))
+  it.each([Number.NaN, -1, 1.5, 1e30])("refuses, where the tool is defined, a timeout the SDK would publish to Restate's registration as %s, a value the type check passes", (timeout) => {
+    expect(() => tool({ description: "d", input: z.object({}), role: "user", operation: "read", inactivityTimeout: timeout }, async () => ({ content: [] })))
       .toThrow(/^options\.inactivityTimeout: /);
+    expect(() => tool({ description: "d", input: z.object({}), role: "user", operation: "read", abortTimeout: timeout }, async () => ({ content: [] })))
+      .toThrow(/^options\.abortTimeout: /);
   });
 
   it("refuses a caller with role: null against a role: \"user\" tool without invoking the handler", async () => {

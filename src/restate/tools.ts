@@ -160,18 +160,19 @@ interface ToolOptions<I extends z.ZodType> {
 /**
  * `ToolOptions` checked as values when a tool is defined. The SDK reads some options only when the endpoint is built, after every tool and add-on has loaded.
  * Checked here, a bad option fails where it is declared: a built-in tool as its module loads, and an add-on's tool inside the loader, which fails only that add-on.
- * The mapped type gives every option a check, so a new one cannot be left out.
+ * The mapped type gives every option a check whose value type is the option's own, so a new option cannot be left out and a check cannot widen.
+ * A timeout is a whole number of milliseconds within the safe integers, which the SDK publishes to Restate's registration unchanged.
  */
-const TOOL_OPTION_CHECKS: { [K in keyof ToolOptions<z.ZodType>]-?: z.ZodType } = {
+const TOOL_OPTION_CHECKS: { [K in keyof Required<ToolOptions<z.ZodType>>]: z.ZodType<ToolOptions<z.ZodType>[K]> } = {
   description: z.string(),
   input: z.custom<z.ZodType>((value) => value instanceof z.ZodType),
   role: CallerSchema.shape.role.unwrap(),
   grant: ToolGrant.optional(),
   grantOnly: z.boolean().optional(),
   operation: z.enum(["read", "write"]),
-  inactivityTimeout: z.number().nonnegative().optional(),
-  abortTimeout: z.number().nonnegative().optional(),
-  auditDetail: z.custom((value) => typeof value === "function").optional(),
+  inactivityTimeout: z.number().int().nonnegative().optional(),
+  abortTimeout: z.number().int().nonnegative().optional(),
+  auditDetail: z.custom<NonNullable<ToolOptions<z.ZodType>["auditDetail"]>>((value) => typeof value === "function").optional(),
 };
 
 const ToolOptionsSchema = z.strictObject(TOOL_OPTION_CHECKS);
