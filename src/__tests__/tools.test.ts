@@ -220,13 +220,16 @@ const HUMAN_ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "
 const NO_ROLE: Caller = { kind: "human", email: "user@example.com", role: null, grants: [] };
 
 describe("tool()", () => {
-  it("requires operation at the type level — a declaration without one does not typecheck", async () => {
+  it("requires operation, at the type level and where the tool is defined: there is no role-derived default", () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    // @ts-expect-error operation is required: there is no role-derived default.
-    const missingOperation = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
 
-    await missingOperation(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
-    expect(handlerBody).toHaveBeenCalledOnce();
+    // @ts-expect-error operation is required: there is no role-derived default.
+    expect(() => tool({ description: "d", input: z.object({}), role: "user" }, handlerBody)).toThrow(/^options\.operation: /);
+  });
+
+  it("refuses, where the tool is defined, an option the SDK reads only when the endpoint is built, a value the type check passes included", () => {
+    expect(() => tool({ description: "d", input: z.object({}), role: "user", operation: "read", inactivityTimeout: Number.NaN }, async () => ({ content: [] })))
+      .toThrow(/^options\.inactivityTimeout: /);
   });
 
   it("refuses a caller with role: null against a role: \"user\" tool without invoking the handler", async () => {
@@ -583,6 +586,43 @@ describe("an add-on's tool, as addonTool() declares it and buildAddonTool() buil
     expect(result.state === "failed" && result.error).toMatch(/^tools\.demo_status: cannot be built from its declaration \(.+\)$/);
   });
 
+  it("refuses to build a tool whose options tool() cannot take, naming every option at fault", () => {
+    const options = { description: "d", input: z.object({}), role: "owner", operation: "read", abortTimeout: null, timeout: 5 };
+
+    expect(() => tools.buildAddonTool(ADDON_ID, { options, handler: async () => ({ content: [] }) })).toThrow(
+      'options.role: Invalid option: expected one of "user"|"admin", options.abortTimeout: Invalid input: expected number, received null, options: Unrecognized key: "timeout"',
+    );
+  });
+
+  it("fails only the add-on whose tool has an option the SDK reads late, so the endpoint still builds with the add-on beside it", async () => {
+    const root = testDir("addons");
+    const OTHER_ID = "5f0e2c1d-8b7a-4c3d-9e6f-1a2b3c4d5e6f";
+    const declare = (extra: object) => tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read", ...extra }, async () => ({ content: [] }));
+    const manifests: Record<string, unknown> = {
+      demo: makeAddonManifest({ id: ADDON_ID, name: "demo", tools: { demo_status: declare({ abortTimeout: null }) } }),
+      other: makeAddonManifest({ id: OTHER_ID, name: "other", tools: { other_status: declare({}) } }),
+    };
+    for (const name of Object.keys(manifests)) {
+      mkdirSync(join(root, name), { recursive: true });
+      writeFileSync(join(root, name, "addon.ts"), "");
+    }
+
+    const results = await loadAddons({
+      root,
+      orchestratorVersion: "2.0.1",
+      importFn: async (url) => ({ default: manifests[url.split("/").at(-2)!] }),
+      isReservedToolName: tools.isReservedToolName,
+      buildAddonTool: tools.buildAddonTool,
+    });
+    const { createRestateEndpointHandler } = await import("../restate/endpoint.js");
+
+    expect(results.map((result) => [result.name, result.state, result.state === "failed" ? result.id : result.manifest.id])).toEqual([
+      ["demo", "failed", ADDON_ID],
+      ["other", "loaded", OTHER_ID],
+    ]);
+    expect(() => createRestateEndpointHandler([tools.createOrchestratorTools(results)])).not.toThrow();
+  });
+
   it("runs while its add-on is enabled, with the state read in a ctx.run step", async () => {
     recordAddon("enabled");
     const { handler, handlerBody } = demoTool("read");
@@ -719,15 +759,22 @@ describe("the tool service and the names it reserves", () => {
 
   it("serves every built-in tool and each loaded add-on's tools as the loader built them, and nothing from a failed add-on", () => {
     const demo = loadedDemo(["demo_status"]);
+    const other = loadedAddon(makeAddonManifest({
+      id: "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      name: "other",
+      tools: { other_status: tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] })) },
+    }), tools.buildAddonTool);
     const service = tools.createOrchestratorTools([
       demo,
       { name: "broken", state: "failed", code: "import-failed", error: "boom", id: "5f0e2c1d-8b7a-4c3d-9e6f-1a2b3c4d5e6f" },
+      other,
     ]);
     const handlers = handlersOf(service);
 
     expect(service.name).toBe("orchestratorTools");
-    expect(Object.keys(handlers).sort()).toEqual([...Object.keys(tools.BUILTIN_TOOL_HANDLERS), "demo_status"].sort());
+    expect(Object.keys(handlers).sort()).toEqual([...Object.keys(tools.BUILTIN_TOOL_HANDLERS), "demo_status", "other_status"].sort());
     expect(handlers.demo_status).toBe(demo.toolHandlers.demo_status);
+    expect(handlers.other_status).toBe(other.toolHandlers.other_status);
     for (const [name, handler] of Object.entries(tools.BUILTIN_TOOL_HANDLERS)) expect(handlers[name]).toBe(handler);
   });
 
@@ -1222,7 +1269,7 @@ describe("callToolAsSystem", () => {
 describe("toolOperation", () => {
   beforeEach(() => resetToolOperationCache());
 
-  const discovery = (handlers: Array<{ name: string; operation?: string }>): Reply => ({
+  const discovery = (handlers: Array<{ name: string; operation?: string; addon?: string }>): Reply => ({
     json: {
       handlers: handlers.map((handler) => ({
         name: handler.name,
@@ -1230,6 +1277,7 @@ describe("toolOperation", () => {
           "mcp.type": "tool",
           "mcp.role": "user",
           ...(handler.operation ? { "mcp.operation": handler.operation } : {}),
+          ...(handler.addon ? { "mcp.addon": handler.addon } : {}),
         },
         input_json_schema: { properties: { args: { type: "object", properties: {} } } },
       })),
@@ -1251,6 +1299,12 @@ describe("toolOperation", () => {
     expect(await toolOperation("no_such_tool", deps)).toBeUndefined();
     // All four answers came from one cached discovery: one admin-API request.
     expect(fake.calls).toHaveLength(1);
+  });
+
+  it("answers an add-on's write as a write, whatever its add-on's state, so a newly enabled add-on's write keeps the caller's idempotency key", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [discovery([{ name: "demo_start", operation: "write", addon: "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c" }])] });
+
+    expect(await toolOperation("demo_start", { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch })).toBe("write");
   });
 
   it("keeps a non-empty result for 60 seconds, then reads it again", async () => {

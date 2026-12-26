@@ -112,6 +112,8 @@ import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
 import { PickupLabelCaseError } from "../providers/types.js";
 import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
 
+const ToolGrant = z.enum(["deploy", "projects", "secrets", "webhooks", "access"]);
+
 const CallerSchema = z.object({
   kind: z.enum(["human", "system", "service"]),
   email: z.string().nullable(),
@@ -119,7 +121,7 @@ const CallerSchema = z.object({
   sub: z.string().nullable().optional(),
   provider: z.string().nullable().optional(),
   role: z.enum(["user", "admin"]).nullable(),
-  grants: z.array(z.enum(["deploy", "projects", "secrets", "webhooks", "access"])).readonly().default([]),
+  grants: z.array(ToolGrant).readonly().default([]),
 });
 
 const ToolResponse = z.object({
@@ -130,9 +132,7 @@ const ToolResponse = z.object({
 
 export type ToolResponse = z.infer<typeof ToolResponse>;
 
-// admin is a strict superset of user (docs/access-model.md § Roles) — same rule as
-// mcp.ts's roleAllows, kept local here so this module has no downward dependency on the
-// transport layer.
+// admin is a strict superset of user (docs/access-model.md § Roles).
 const roleAllows = (have: AccessRole | null, need: AccessRole): boolean =>
   have === "admin" || have === need;
 
@@ -141,7 +141,7 @@ interface ToolOptions<I extends z.ZodType> {
   input: I;
   role: AccessRole;
   /** Alternate authority, accepted only by tools that explicitly request it. */
-  grant?: "deploy" | "projects" | "secrets" | "webhooks" | "access";
+  grant?: z.infer<typeof ToolGrant>;
   /**
    * When true, the grant is the *only* authority: a role (including `admin`) never admits the
    * caller. `deliver_github_webhook` uses this because it forwards an event with no HMAC check,
@@ -156,6 +156,25 @@ interface ToolOptions<I extends z.ZodType> {
   /** Extra `key=value` text appended to this tool's write-audit line, for a write whose audit must name its target. */
   auditDetail?: (input: WireInput<I>, response?: ToolResponse) => string;
 }
+
+/**
+ * `ToolOptions` checked as values when a tool is defined. The SDK reads some options only when the endpoint is built, after every tool and add-on has loaded.
+ * Checked here, a bad option fails where it is declared: a built-in tool as its module loads, and an add-on's tool inside the loader, which fails only that add-on.
+ * The mapped type gives every option a check, so a new one cannot be left out.
+ */
+const TOOL_OPTION_CHECKS: { [K in keyof ToolOptions<z.ZodType>]-?: z.ZodType } = {
+  description: z.string(),
+  input: z.custom<z.ZodType>((value) => value instanceof z.ZodType),
+  role: CallerSchema.shape.role.unwrap(),
+  grant: ToolGrant.optional(),
+  grantOnly: z.boolean().optional(),
+  operation: z.enum(["read", "write"]),
+  inactivityTimeout: z.number().nonnegative().optional(),
+  abortTimeout: z.number().nonnegative().optional(),
+  auditDetail: z.custom((value) => typeof value === "function").optional(),
+};
+
+const ToolOptionsSchema = z.strictObject(TOOL_OPTION_CHECKS);
 
 function wireInputSchema<I extends z.ZodType>(input: I) {
   return z.object({ caller: CallerSchema, args: input });
@@ -224,6 +243,10 @@ function defineTool<I extends z.ZodType>(
   metadata: Readonly<Record<string, string>>,
   handler: (ctx: restate.Context, input: WireInput<I>) => Promise<ToolResponse>,
 ) {
+  const checked = ToolOptionsSchema.safeParse(opts);
+  if (!checked.success) {
+    throw new Error(checked.error.issues.map((issue) => `${["options", ...issue.path].join(".")}: ${issue.message}`).join(", "));
+  }
   const wireInput = wireInputSchema(opts.input);
   return restate.handlers.handler(
     {
