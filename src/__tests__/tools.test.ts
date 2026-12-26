@@ -104,7 +104,8 @@ import type { SetupCheckRun } from "../setup-checks/index.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 import { testDir } from "./helpers/test-dir.js";
-import { loadAddons } from "../addon-loader.js";
+import { loadAddons, type AddonLoadResult } from "../addon-loader.js";
+import { loadedAddon, seedAddonRecord } from "./helpers/fixtures/addons.js";
 import { readDiskSpace } from "../disk-space.js";
 import { sidecarHealth } from "../kg-provider.js";
 
@@ -219,13 +220,18 @@ const HUMAN_ADMIN: Caller = { kind: "human", email: "admin@example.com", role: "
 const NO_ROLE: Caller = { kind: "human", email: "user@example.com", role: null, grants: [] };
 
 describe("tool()", () => {
-  it("requires operation at the type level — a declaration without one does not typecheck", async () => {
+  it("requires operation, at the type level and where the tool is defined: there is no role-derived default", () => {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    // @ts-expect-error operation is required: there is no role-derived default.
-    const missingOperation = tool({ description: "d", input: z.object({}), role: "user" }, handlerBody);
 
-    await missingOperation(fakeContext("my_tool"), { caller: HUMAN_USER, args: {} });
-    expect(handlerBody).toHaveBeenCalledOnce();
+    // @ts-expect-error operation is required: there is no role-derived default.
+    expect(() => tool({ description: "d", input: z.object({}), role: "user" }, handlerBody)).toThrow(/^options\.operation: /);
+  });
+
+  it.each([Number.NaN, -1, 1.5, 1e30])("refuses, where the tool is defined, a timeout the SDK would publish to Restate's registration as %s, a value the type check passes", (timeout) => {
+    expect(() => tool({ description: "d", input: z.object({}), role: "user", operation: "read", inactivityTimeout: timeout }, async () => ({ content: [] })))
+      .toThrow(/^options\.inactivityTimeout: /);
+    expect(() => tool({ description: "d", input: z.object({}), role: "user", operation: "read", abortTimeout: timeout }, async () => ({ content: [] })))
+      .toThrow(/^options\.abortTimeout: /);
   });
 
   it("refuses a caller with role: null against a role: \"user\" tool without invoking the handler", async () => {
@@ -482,7 +488,8 @@ describe("tool()", () => {
 
 // ---- AII-2376: an add-on's tool runs only while its add-on is enabled.
 // It reads that state after tool()'s caller checks, so a caller who may not call it learns nothing about the add-on.
-describe("addonTool()", () => {
+// AII-2377: an add-on declares its tools with addonTool(), and only the host builds them (buildAddonTool), so none skips the check.
+describe("an add-on's tool, as addonTool() declares it and buildAddonTool() builds it", () => {
   const ADDON_ID = "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c";
   let tools: typeof ToolsModule;
   let dedup: typeof import("../dedup.js");
@@ -495,46 +502,127 @@ describe("addonTool()", () => {
     vi.restoreAllMocks();
   });
 
-  /**
-   * A row as startup leaves it, or, when its state is not `disabled`, as an admin's action left it after that.
-   * The state is a string, since a hand-edited row can hold one no change has written, which the table's missing CHECK allows.
-   */
+  /** The demo add-on's row in this test's database, in any state, one no change has written included. */
   function recordAddon(state: string): void {
-    const changed = state === "disabled" ? { at: null, by: null } : { at: 1_000, by: "admin@example.com" };
-    dedup.getDb()
-      .prepare("INSERT INTO addons (id, name, state, first_seen_at, last_seen_at, state_changed_at, state_changed_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(ADDON_ID, "demo", state, 1_000, 1_000, changed.at, changed.by);
+    seedAddonRecord(dedup.getDb(), ADDON_ID, "demo", state);
   }
 
   function demoTool(operation: "read" | "write", role: "user" | "admin" = "user") {
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
-    return { ...tools.addonTool(ADDON_ID, { description: "d", input: z.object({}), role, operation }, handlerBody), handlerBody };
+    return { handler: tools.buildAddonTool(ADDON_ID, tools.addonTool({ description: "d", input: z.object({}), role, operation }, handlerBody)), handlerBody };
   }
 
-  it("returns its add-on's id, and publishes it as mcp.addon beside the metadata and single attempt tool() gives", () => {
-    const { addonId, handler } = demoTool("write");
+  /** The refusal while the add-on is not enabled: `error` as the text and as the refusal's error, under its fixed code. */
+  function notEnabled(error: string) {
+    return { isError: true, structuredContent: { refused: { status: 409, error, code: "addon-not-enabled" } }, content: [{ type: "text", text: error }] };
+  }
+
+  /** Loads one add-on, `demo`, whose manifest is `manifest`, with the tools module's own checks. */
+  async function loadDemo(manifest: unknown) {
+    const root = testDir("addons");
+    mkdirSync(join(root, "demo"), { recursive: true });
+    writeFileSync(join(root, "demo", "addon.ts"), "");
+    return loadAddons({ root, orchestratorVersion: "2.0.1", importFn: async () => ({ default: manifest }), isReservedToolName: tools.isReservedToolName, buildAddonTool: tools.buildAddonTool });
+  }
+
+  it("declares a tool without building it: addonTool() returns its options and its handler as given", () => {
+    const options = { description: "d", input: z.object({}), role: "user", operation: "read" } as const;
+    const handlerBody = async () => ({ content: [] });
+
+    const declared = tools.addonTool(options, handlerBody);
+
+    expect(declared).toEqual({ options, handler: handlerBody });
+    expect(declared.handler).toBe(handlerBody);
+  });
+
+  it("publishes its add-on's id as mcp.addon beside the metadata and single attempt tool() gives", () => {
+    const { handler } = demoTool("write");
     const wrapper = Object.getOwnPropertySymbols(handler)
       .map((symbol) => (handler as unknown as Record<symbol, unknown>)[symbol])
       .find((value) => typeof value === "object" && value !== null && "options" in value) as { options: { metadata: Record<string, string>; retryPolicy: unknown } };
 
-    expect(addonId).toBe(ADDON_ID);
     expect(wrapper.options.metadata).toEqual({ "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "write", "mcp.addon": ADDON_ID });
     expect(wrapper.options.retryPolicy).toEqual({ maxAttempts: 1, onMaxAttempts: "kill" });
   });
 
-  it("builds a tool the loader accepts in an add-on's manifest", async () => {
-    const root = testDir("addons");
-    mkdirSync(join(root, "demo"), { recursive: true });
-    writeFileSync(join(root, "demo", "addon.ts"), "");
-    const manifest = makeAddonManifest({
-      id: ADDON_ID,
+  it("is built by the loader for the manifest's id, from what addonTool() declares, and runs the add-on's handler once enabled", async () => {
+    recordAddon("enabled");
+    const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "ran" }] }));
+    const manifest = makeAddonManifest({ id: ADDON_ID, name: "demo", tools: { demo_status: tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, handlerBody) } });
+
+    const [result] = await loadDemo(manifest);
+    if (result.state !== "loaded") throw new Error(`demo did not load: ${result.error}`);
+    const built = result.toolHandlers.demo_status as ReturnType<typeof tools.buildAddonTool>;
+    const answer = await built(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
+
+    expect(result.manifest).toEqual(manifest);
+    expect(Object.keys(result.toolHandlers)).toEqual(["demo_status"]);
+    expect(answer).toEqual({ content: [{ type: "text", text: "ran" }] });
+    expect(handlerBody).toHaveBeenCalledOnce();
+  });
+
+  it("leaves an add-on no other way to make a tool: a tool() handler, or AII-2376's { addonId, handler } shape, fails the add-on", async () => {
+    const plain = tools.tool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] }));
+    const manifest = makeAddonManifest({ id: ADDON_ID, name: "demo", tools: { demo_status: plain, demo_start: { addonId: ADDON_ID, handler: plain } } });
+
+    expect(await loadDemo(manifest)).toEqual([{
       name: "demo",
-      tools: { demo_status: tools.addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] })) },
+      state: "failed",
+      code: "invalid-manifest",
+      error: [
+        "tools.demo_status: must be declared with addonTool()",
+        "tools.demo_start.options: must be the tool's options, as addonTool() takes them",
+        "tools.demo_start: must be declared with addonTool()",
+      ].join("; "),
+      id: ADDON_ID,
+    }]);
+  });
+
+  it("fails an add-on whose tool cannot be built, with its id, instead of throwing", async () => {
+    const declared = { options: { description: "d", input: "not a schema", role: "user", operation: "read" }, handler: async () => ({ content: [] }) };
+    const manifest = makeAddonManifest({ id: ADDON_ID, name: "demo", tools: { demo_status: declared } });
+
+    const [result] = await loadDemo(manifest);
+
+    expect(result).toMatchObject({ name: "demo", state: "failed", code: "invalid-manifest", id: ADDON_ID });
+    expect(result.state === "failed" && result.error).toMatch(/^tools\.demo_status: cannot be built from its declaration \(.+\)$/);
+  });
+
+  it("refuses to build a tool whose options tool() cannot take, naming every option at fault", () => {
+    const options = { description: "d", input: z.object({}), role: "owner", operation: "read", abortTimeout: null, timeout: 5 };
+
+    expect(() => tools.buildAddonTool(ADDON_ID, { options, handler: async () => ({ content: [] }) })).toThrow(
+      'options.role: Invalid option: expected one of "user"|"admin", options.abortTimeout: Invalid input: expected number, received null, options: Unrecognized key: "timeout"',
+    );
+  });
+
+  it("fails only the add-on whose tool has an option the SDK reads late, so the endpoint still builds with the add-on beside it", async () => {
+    const root = testDir("addons");
+    const OTHER_ID = "5f0e2c1d-8b7a-4c3d-9e6f-1a2b3c4d5e6f";
+    const declare = (extra: object) => tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read", ...extra }, async () => ({ content: [] }));
+    const manifests: Record<string, unknown> = {
+      demo: makeAddonManifest({ id: ADDON_ID, name: "demo", tools: { demo_status: declare({ abortTimeout: null }) } }),
+      other: makeAddonManifest({ id: OTHER_ID, name: "other", tools: { other_status: declare({}) } }),
+    };
+    for (const name of Object.keys(manifests)) {
+      mkdirSync(join(root, name), { recursive: true });
+      writeFileSync(join(root, name, "addon.ts"), "");
+    }
+
+    const results = await loadAddons({
+      root,
+      orchestratorVersion: "2.0.1",
+      importFn: async (url) => ({ default: manifests[url.split("/").at(-2)!] }),
+      isReservedToolName: tools.isReservedToolName,
+      buildAddonTool: tools.buildAddonTool,
     });
+    const { createRestateEndpointHandler } = await import("../restate/endpoint.js");
 
-    const results = await loadAddons({ root, orchestratorVersion: "2.0.1", importFn: async () => ({ default: manifest }), isReservedToolName: () => false });
-
-    expect(results).toEqual([{ name: "demo", state: "loaded", manifest }]);
+    expect(results.map((result) => [result.name, result.state, result.state === "failed" ? result.id : result.manifest.id])).toEqual([
+      ["demo", "failed", ADDON_ID],
+      ["other", "loaded", OTHER_ID],
+    ]);
+    expect(() => createRestateEndpointHandler([tools.createOrchestratorTools(results)])).not.toThrow();
   });
 
   it("runs while its add-on is enabled, with the state read in a ctx.run step", async () => {
@@ -559,7 +647,7 @@ describe("addonTool()", () => {
 
     const result = await handler(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
 
-    expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on demo (${ADDON_ID}) is ${state}` }] });
+    expect(result).toEqual(notEnabled(`demo_status is not available because its add-on demo (${ADDON_ID}) is ${state}`));
     expect(handlerBody).not.toHaveBeenCalled();
   });
 
@@ -568,7 +656,7 @@ describe("addonTool()", () => {
 
     const result = await handler(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
 
-    expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on ${ADDON_ID} is not recorded` }] });
+    expect(result).toEqual(notEnabled(`demo_status is not available because its add-on ${ADDON_ID} is not recorded`));
     expect(handlerBody).not.toHaveBeenCalled();
   });
 
@@ -578,7 +666,7 @@ describe("addonTool()", () => {
 
     const result = await handler(fakeContext("demo_status"), { caller: HUMAN_USER, args: {} });
 
-    expect(result).toEqual({ isError: true, content: [{ type: "text", text: `demo_status is not available because its add-on demo (${ADDON_ID}) is uninstalling` }] });
+    expect(result).toEqual(notEnabled(`demo_status is not available because its add-on demo (${ADDON_ID}) is uninstalling`));
     expect(handlerBody).not.toHaveBeenCalled();
   });
 
@@ -600,7 +688,7 @@ describe("addonTool()", () => {
     recordAddon("enabled");
     vi.spyOn(console, "log").mockImplementation(() => {});
     const handlerBody = vi.fn(async () => ({ content: [{ type: "text", text: "started" }] }));
-    const { handler } = tools.addonTool(ADDON_ID, { description: "d", input: z.object({ version: z.string() }), role: "admin", operation: "write" }, handlerBody);
+    const handler = tools.buildAddonTool(ADDON_ID, tools.addonTool({ description: "d", input: z.object({ version: z.string() }), role: "admin", operation: "write" }, handlerBody));
     const ctx = fakeContext("demo_start");
 
     await handler(ctx, { caller: HUMAN_ADMIN, args: { version: "1.2.0" } });
@@ -641,6 +729,65 @@ describe("addonTool()", () => {
     expect(result).toEqual({ isError: true, content: [{ type: "text", text: "forbidden: demo_write is not available to a machine caller" }] });
     expect(runCalls).toEqual([]);
     expect(handlerBody).not.toHaveBeenCalled();
+  });
+});
+
+describe("the tool service and the names it reserves", () => {
+  const ADDON_ID = "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c";
+  let tools: typeof ToolsModule;
+
+  beforeEach(async () => {
+    ({ tools } = (await testDb({ modules: { tools: () => import("../restate/tools.js") } })).modules);
+  });
+
+  /** The handlers a service definition holds, by name; the SDK keeps them in `service` at run time. */
+  function handlersOf(service: unknown): Record<string, unknown> {
+    return (service as { service: Record<string, unknown> }).service;
+  }
+
+  /** A loaded `demo` add-on with these tools, each declared and built as the loader would. */
+  function loadedDemo(toolNames: readonly string[]): Extract<AddonLoadResult, { state: "loaded" }> {
+    const declared = Object.fromEntries(toolNames.map((name) => [name, tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] }))]));
+    return loadedAddon(makeAddonManifest({ id: ADDON_ID, name: "demo", tools: declared }), tools.buildAddonTool);
+  }
+
+  it("reserves every built-in tool's name, get_session_identity and the kg_ names, and no other name", () => {
+    expect(Object.keys(tools.BUILTIN_TOOL_HANDLERS).every((name) => tools.isReservedToolName(name))).toBe(true);
+    expect(tools.isReservedToolName("get_session_identity")).toBe(true);
+    expect(tools.isReservedToolName("kg_anything")).toBe(true);
+    expect(tools.isReservedToolName("demo_status")).toBe(false);
+    expect(tools.isReservedToolName("create_issue_now")).toBe(false);
+  });
+
+  it("serves every built-in tool and each loaded add-on's tools as the loader built them, and nothing from a failed add-on", () => {
+    const demo = loadedDemo(["demo_status"]);
+    const other = loadedAddon(makeAddonManifest({
+      id: "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
+      name: "other",
+      tools: { other_status: tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] })) },
+    }), tools.buildAddonTool);
+    const service = tools.createOrchestratorTools([
+      demo,
+      { name: "broken", state: "failed", code: "import-failed", error: "boom", id: "5f0e2c1d-8b7a-4c3d-9e6f-1a2b3c4d5e6f" },
+      other,
+    ]);
+    const handlers = handlersOf(service);
+
+    expect(service.name).toBe("orchestratorTools");
+    expect(Object.keys(handlers).sort()).toEqual([...Object.keys(tools.BUILTIN_TOOL_HANDLERS), "demo_status", "other_status"].sort());
+    expect(handlers.demo_status).toBe(demo.toolHandlers.demo_status);
+    expect(handlers.other_status).toBe(other.toolHandlers.other_status);
+    for (const [name, handler] of Object.entries(tools.BUILTIN_TOOL_HANDLERS)) expect(handlers[name]).toBe(handler);
+  });
+
+  it("never lets an add-on's tool replace a built-in one, even when the loader's name check was skipped", () => {
+    const service = tools.createOrchestratorTools([loadedDemo(["list_projects"])]);
+
+    expect(handlersOf(service).list_projects).toBe(tools.BUILTIN_TOOL_HANDLERS.list_projects);
+  });
+
+  it("holds the built-in tools alone in the static orchestratorTools, which the tests host", () => {
+    expect(Object.keys(handlersOf(tools.orchestratorTools))).toEqual(Object.keys(tools.BUILTIN_TOOL_HANDLERS));
   });
 });
 
@@ -818,6 +965,37 @@ describe("discoverTools", () => {
         role: "user",
         operation: undefined,
       },
+    ]);
+  });
+
+  it("returns an add-on's tool with its add-on's id from mcp.addon, and a built-in tool without one", async () => {
+    const addonId = crypto.randomUUID();
+    const fake = fakeFetch({
+      [DISCOVERY]: [{
+        json: {
+          handlers: [
+            {
+              name: "demo_status",
+              documentation: "An add-on's tool",
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read", "mcp.addon": addonId },
+              input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+            },
+            {
+              name: "get_widget",
+              documentation: "A built-in tool",
+              metadata: { "mcp.type": "tool", "mcp.role": "user", "mcp.operation": "read" },
+              input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+            },
+          ],
+        },
+      }],
+    });
+
+    const tools = await discoverTools({ adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch });
+
+    expect(tools).toEqual([
+      { name: "demo_status", description: "An add-on's tool", inputSchema: { type: "object", properties: {} }, role: "user", operation: "read", addonId },
+      { name: "get_widget", description: "A built-in tool", inputSchema: { type: "object", properties: {} }, role: "user", operation: "read" },
     ]);
   });
 
@@ -1093,7 +1271,7 @@ describe("callToolAsSystem", () => {
 describe("toolOperation", () => {
   beforeEach(() => resetToolOperationCache());
 
-  const discovery = (handlers: Array<{ name: string; operation?: string }>): Reply => ({
+  const discovery = (handlers: Array<{ name: string; operation?: string; addon?: string }>): Reply => ({
     json: {
       handlers: handlers.map((handler) => ({
         name: handler.name,
@@ -1101,6 +1279,7 @@ describe("toolOperation", () => {
           "mcp.type": "tool",
           "mcp.role": "user",
           ...(handler.operation ? { "mcp.operation": handler.operation } : {}),
+          ...(handler.addon ? { "mcp.addon": handler.addon } : {}),
         },
         input_json_schema: { properties: { args: { type: "object", properties: {} } } },
       })),
@@ -1122,6 +1301,12 @@ describe("toolOperation", () => {
     expect(await toolOperation("no_such_tool", deps)).toBeUndefined();
     // All four answers came from one cached discovery: one admin-API request.
     expect(fake.calls).toHaveLength(1);
+  });
+
+  it("answers an add-on's write as a write, whatever its add-on's state, so a newly enabled add-on's write keeps the caller's idempotency key", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [discovery([{ name: "demo_start", operation: "write", addon: "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c" }])] });
+
+    expect(await toolOperation("demo_start", { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch })).toBe("write");
   });
 
   it("keeps a non-empty result for 60 seconds, then reads it again", async () => {

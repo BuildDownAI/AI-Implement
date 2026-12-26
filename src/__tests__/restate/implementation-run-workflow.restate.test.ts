@@ -16,7 +16,7 @@ import * as http2 from "node:http2";
 import { createRunnerService, RUNNER_SERVICE_RETRY_POLICY } from "../../runner-service.js";
 import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
-import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
 // Real Restate coverage for the ImplementationRun workflow (AII-1553). Every dependency is an in-process
 // fake keyed by dispatch id; each scenario holds the workflow at a named step with `gate` and
 // `waitForStep` from harness.ts, never a sleep. Three seam sets serve the scenarios: `slow` (long
@@ -452,7 +452,7 @@ describe("ImplementationRun durable workflow", () => {
     const { implementationIntentStore } = await import("../../restate/implementation-launch-intent.js");
     const owners = await import("../../restate/implementation-run-owner.js");
     const docker = await import("../../local-docker.js");
-    const endpoint = await import("../../restate/endpoint.js");
+    const endpoint = await import("../../restate/admin-api.js");
     const { acquireDispatch } = await import("../../dispatch-gate.js");
     const run: ImplementationRunInput = { dispatchId: `serve-recovery-${counter++}`, teamKey: "ENG", issueId: `recovery-${counter}`, issueIdentifier: "ENG-1", launchContext: {}, maxJobMinutes: 90, backend };
     const events: string[] = [];
@@ -911,7 +911,7 @@ describe("ImplementationRun durable workflow", () => {
       const { createProductionImplementationRunServices } = await import("../../restate/implementation-run-production.js");
       const owners = await import("../../restate/implementation-run-owner.js");
       const docker = await import("../../local-docker.js");
-      const endpoint = await import("../../restate/endpoint.js");
+      const endpoint = await import("../../restate/admin-api.js");
       const { acquireDispatch } = await import("../../dispatch-gate.js");
       const run: ImplementationRunInput = { dispatchId: w.dispatchId, issueId: `issue-${w.dispatchId}`,
         issueIdentifier: "ENG-1", teamKey: "ENG", launchContext: {}, maxJobMinutes: 90, backend };

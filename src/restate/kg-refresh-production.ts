@@ -35,7 +35,7 @@ import { resolveWorkflowCapabilities } from "../workflow-probe.js";
 import { buildKgRefreshRunConfig } from "../run-config.js";
 import { readBackendRun, servedRunnerReaders, stopBackendRun } from "../backend-run.js";
 import { kgRefreshReportFrom } from "../runner-callback.js";
-import { removeDeployment } from "./endpoint.js";
+import { removeDeployment } from "./admin-api.js";
 import { getRunnerMode, getKgExecutionMode, resolveKgBackend, type KgBackendResolution } from "../runner-mode.js";
 import { mintLaunchTokens } from "../runner-tokens.js";
 import type { JobStatus } from "../log.js";

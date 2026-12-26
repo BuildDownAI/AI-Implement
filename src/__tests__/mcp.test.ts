@@ -2,7 +2,8 @@ import { PassThrough, Writable } from "node:stream";
 import http from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
-import { handleMcpRequest } from "../mcp.js";
+import { handleMcpRequest, kgToolVisible, toolVisible } from "../mcp.js";
+import { getAddonRecord, type AddonState } from "../addon-record.js";
 import { SidecarMemoryProvider, sidecarHealth, sidecarHealthFields, setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider, KgToolResult } from "../kg-provider.js";
 import { setKgRefreshToolDeps } from "../restate/tools.js";
@@ -279,6 +280,12 @@ vi.mock("../restate/tools-client.js", async (importOriginal) => ({
   discoverTools: vi.fn(),
   toolOperation: vi.fn(),
   callTool: vi.fn(),
+}));
+
+// The stubbed getDb answers no real row, so tools/list reads an add-on's record from this stand-in.
+vi.mock("../addon-record.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../addon-record.js")>()),
+  getAddonRecord: vi.fn(),
 }));
 
 const BASE_URL = "https://orchestrator.example.com";
@@ -571,6 +578,48 @@ function mockRole(role: "user" | "admin" | null): void {
   });
 }
 
+/** A served graph with only the capabilities given. */
+function servedGraph(capabilities: Partial<MemoryProvider["capabilities"]> = {}): MemoryProvider {
+  return {
+    id: "sidecar",
+    capabilities: { hybridSearch: false, neighbors: false, path: false, provenance: false, stalenessStamp: false, ...capabilities },
+    listTools: async () => [],
+    callKgTool: async () => ({ ok: true as const, result: {} }),
+  };
+}
+
+describe("kgToolVisible", () => {
+  it("shows a tool with a capability only while a graph serves that capability", () => {
+    expect(kgToolVisible("kg_neighbors", null)).toBe(false);
+    expect(kgToolVisible("kg_neighbors", servedGraph({ neighbors: false }))).toBe(false);
+    expect(kgToolVisible("kg_neighbors", servedGraph({ neighbors: true }))).toBe(true);
+  });
+
+  it("shows a kg_ name with no capability while any graph is served, and any other tool always", () => {
+    expect(kgToolVisible("kg_future_tool", null)).toBe(false);
+    expect(kgToolVisible("kg_future_tool", servedGraph())).toBe(true);
+    expect(kgToolVisible("get_runner_mode", null)).toBe(true);
+  });
+});
+
+describe("toolVisible", () => {
+  const addonId = crypto.randomUUID();
+
+  it("shows an add-on's tool exactly when its add-on is enabled, asking by the tool's add-on id", () => {
+    expect(toolVisible({ name: "demo_status", addonId }, servedGraph(), (id) => id === addonId)).toBe(true);
+    expect(toolVisible({ name: "demo_status", addonId }, servedGraph(), () => false)).toBe(false);
+  });
+
+  it("leaves any other tool to the knowledge-graph rule, never reading an add-on's state for it", () => {
+    const addonEnabled = vi.fn(() => true);
+
+    expect(toolVisible({ name: "get_runner_mode" }, null, addonEnabled)).toBe(true);
+    expect(toolVisible({ name: "kg_neighbors" }, null, addonEnabled)).toBe(false);
+    expect(toolVisible({ name: "kg_neighbors" }, servedGraph({ neighbors: true }), addonEnabled)).toBe(true);
+    expect(addonEnabled).not.toHaveBeenCalled();
+  });
+});
+
 describe("handleMcpRequest", () => {
   describe("not configured (missing baseUrl)", () => {
     it("returns 503 when baseUrl is null", async () => {
@@ -842,6 +891,28 @@ describe("handleMcpRequest", () => {
       );
       const parsed = JSON.parse(result.body);
       expect(parsed.id).toBe(42);
+    });
+
+    it("lists an add-on's tool only while its add-on is enabled, reading that add-on's record, and keeps every built-in tool either way", async () => {
+      const addonId = crypto.randomUUID();
+      vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([
+        ...DISCOVERED_TOOLS,
+        { name: "demo_status", description: "An add-on's tool", inputSchema: {}, role: "user", operation: "read", addonId },
+      ]);
+      const listed = async (state: AddonState): Promise<string[]> => {
+        vi.mocked(getAddonRecord).mockReturnValueOnce({ id: addonId, name: "demo", state, firstSeenAt: 0, lastSeenAt: 0, stateChangedAt: null, stateChangedBy: null });
+        const result = await callMcp({ authorization: "Bearer tok" }, true, null, BASE_URL, "POST", '{"jsonrpc":"2.0","id":1,"method":"tools/list"}');
+        return JSON.parse(result.body).result.tools.map((t: { name: string }) => t.name);
+      };
+
+      const enabled = await listed("enabled");
+      const disabled = await listed("disabled");
+
+      expect(enabled).toContain("demo_status");
+      expect(disabled).not.toContain("demo_status");
+      expect(enabled.filter((name) => name !== "demo_status")).toEqual(disabled);
+      expect(disabled).toContain("get_runner_mode");
+      expect(vi.mocked(getAddonRecord).mock.calls).toEqual([[addonId], [addonId]]);
     });
 
     it("still answers 200 without get_tenant_health when discoverTools resolves an empty list", async () => {

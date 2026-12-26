@@ -3,7 +3,7 @@
 // Docker requirement (npm test must stay green with Docker unavailable).
 import { execSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { loadAddons } from "../addon-loader.js";
@@ -188,12 +188,23 @@ describe("import allowlist: only the door adapters may import Restate from outsi
     }
   });
 
-  it("src/deploy.ts imports only the endpoint drain adapters, never the SDK", () => {
+  // endpoint.ts imports every service for its list, so a module that imports it at run time can
+  // close a cycle back to a service, and that service then fails when a process loads it first.
+  // The admin API's client lives in admin-api.ts, which imports no service.
+  it("only src/index.ts imports src/restate/endpoint.ts at run time, so no service module reaches the service list", () => {
+    const endpointImporters = allTsFiles.filter((file) => file !== "src/restate/endpoint.ts"
+      && extractImportSpecifiers(readFileSync(file, "utf8")).some((entry) => !entry.isTypeOnly
+        && entry.source.startsWith(".")
+        && join(dirname(file), entry.source).replace(/\.js$/, ".ts") === "src/restate/endpoint.ts"));
+    expect(endpointImporters).toEqual(["src/index.ts"]);
+  });
+
+  it("src/deploy.ts imports only the admin API's drain adapters, never the SDK", () => {
     const imports = extractImportSpecifiers(readFileSync("src/deploy.ts", "utf8"))
       .filter((entry) => isRestateSpecifier(entry.source))
       .map((entry) => entry.source)
       .sort();
-    expect(imports).toEqual(["./restate/drain.js", "./restate/endpoint.js", "./restate/server.js"]);
+    expect(imports).toEqual(["./restate/admin-api.js", "./restate/drain.js", "./restate/server.js"]);
   });
 
   // Regression proof for the allowlist test itself (acceptance criterion): temporarily adding
@@ -231,8 +242,9 @@ function toolTableNames(section: string): string[] {
 function extractHandlerEntries(source: string): Array<{ toolName: string; identifier: string }> {
   const mapMatch = source.match(/export const BUILTIN_TOOL_HANDLERS = \{\n([\s\S]*?)\n\};/);
   if (!mapMatch) throw new Error("could not locate BUILTIN_TOOL_HANDLERS in src/restate/tools.ts");
-  if (!/export const orchestratorTools = restate\.service\(\{\s*name: "orchestratorTools",\s*handlers: BUILTIN_TOOL_HANDLERS,\s*\}\);/.test(source)) {
-    throw new Error("orchestratorTools no longer takes its handlers from BUILTIN_TOOL_HANDLERS in src/restate/tools.ts");
+  if (!/restate\.service\(\{\s*name: "orchestratorTools",\s*handlers: \{\s*\.\.\.addonHandlers,\s*\.\.\.BUILTIN_TOOL_HANDLERS\s*\}\s*\}\)/.test(source)
+    || !/export const orchestratorTools = createOrchestratorTools\(\[\]\);/.test(source)) {
+    throw new Error("the tool service no longer takes its built-in handlers from BUILTIN_TOOL_HANDLERS, after the add-ons' (createOrchestratorTools, src/restate/tools.ts)");
   }
   return toolMapEntries(mapMatch[1]);
 }
@@ -259,6 +271,14 @@ describe("orchestratorTools' handlers carry mcp.type/mcp.role metadata and match
       const declaredViaWrapper = new RegExp(`export const ${identifier} = (?:tool|kgTool)\\(`).test(TOOLS_SOURCE);
       expect(declaredViaWrapper, `${identifier} is not declared via tool()/kgTool() in src/restate/tools.ts`).toBe(true);
     }
+  });
+
+  it("every tool declared with tool() or kgTool() is in BUILTIN_TOOL_HANDLERS, so none is declared and never served", () => {
+    const declared = [...TOOLS_SOURCE.matchAll(/^export const (\w+) = (?:tool|kgTool)\(/gm)].map((match) => match[1]);
+    const mapped = new Set(handlerEntries.map((entry) => entry.identifier));
+
+    expect(declared.length).toBeGreaterThan(0);
+    expect(declared.filter((identifier) => !mapped.has(identifier))).toEqual([]);
   });
 
   it("every handler has a row in docs/mcp-server.md's tools tables", () => {
@@ -386,7 +406,7 @@ function addonToolViolations({ name, addon, tools, doc }: AddonSources): string[
   const documented = extractAddonDocToolNames(doc);
   const violations: string[] = [];
   if (extractImportSpecifiers(tools).some((entry) => /^\.\.\/addon(?:\.js)?$/.test(entry.source))) {
-    violations.push(`${name}: src/addons/${name}/restate/tools.ts imports ../addon.js, which imports it back, so ADDON_ID is read before it is set; take the id from ../id.js`);
+    violations.push(`${name}: src/addons/${name}/restate/tools.ts imports ../addon.js, which imports it back, so the two load in a cycle`);
   }
   for (const { toolName, identifier } of entries) {
     if (!new RegExp(`export const ${identifier} = addonTool\\(`).test(tools)) {
@@ -419,11 +439,10 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
   const SOUND: AddonSources = {
     name: "demo",
     addon: [
-      'import { ADDON_ID } from "./id.js";',
       'import { demoStart, demoStatus } from "./restate/tools.js";',
       "",
       "export default {",
-      '  id: ADDON_ID, name: "demo", title: "Demo", description: "Does one thing.", orchestratorMajor: 2,',
+      '  id: "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c", name: "demo", title: "Demo", description: "Does one thing.", orchestratorMajor: 2,',
       "  tools: {",
       "    demo_status: demoStatus,",
       "    demo_start: demoStart,",
@@ -432,11 +451,10 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
       "",
     ].join("\n"),
     tools: [
-      'import { ADDON_ID } from "../id.js";',
       'import { addonTool } from "../../../restate/tools.js";',
       "",
-      'export const demoStatus = addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] }));',
-      'export const demoStart = addonTool(ADDON_ID, { description: "d", input: z.object({}), role: "admin", operation: "write" }, async (ctx) => {',
+      'export const demoStatus = addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] }));',
+      'export const demoStart = addonTool({ description: "d", input: z.object({}), role: "admin", operation: "write" }, async (ctx) => {',
       '  await ctx.run("demo-start", () => start());',
       "  return { content: [] };",
       "});",
@@ -525,11 +543,11 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
     expect(addonToolViolations({ ...SOUND, doc })).toEqual(["demo: docs/addons/demo.md documents demo_stop, which is not one of its tools"]);
   });
 
-  it("names a tool file that takes its id from addon.ts, which imports the tool file back", () => {
-    const tools = SOUND.tools.replace('import { ADDON_ID } from "../id.js";', 'import { ADDON_ID } from "../addon.js";');
+  it("names a tool file that imports addon.ts, which imports the tool file back", () => {
+    const tools = `import manifest from "../addon.js";\n${SOUND.tools}`;
 
     expect(addonToolViolations({ ...SOUND, tools })).toEqual([
-      "demo: src/addons/demo/restate/tools.ts imports ../addon.js, which imports it back, so ADDON_ID is read before it is set; take the id from ../id.js",
+      "demo: src/addons/demo/restate/tools.ts imports ../addon.js, which imports it back, so the two load in a cycle",
     ]);
   });
 
@@ -541,10 +559,14 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
     expect(unreadToolNames(SOUND.addon.replace("  tools: {\n    demo_status: demoStatus,\n    demo_start: demoStart,\n  },", "  tools: { demo_status: demoStatus, demo_start: demoStart },"), loaded)).toEqual(loaded);
   });
 
-  it("finds nothing wrong with any add-on in the tree, and reads every tool the loader finds there", async () => {
+  it("loads every add-on in the tree with the tool doors' own checks, and reads every tool the loader finds there", async () => {
     const read = (path: string): string => (existsSync(path) ? readFileSync(path, "utf8") : "");
+    const { buildAddonTool, isReservedToolName } = await import("../restate/tools.js");
+    const results = await loadAddons({ isReservedToolName, buildAddonTool });
 
-    const violations = (await loadAddons({ isReservedToolName: () => false })).flatMap((result) => {
+    // An add-on the loader refuses contributes no tools to read below, so it would pass unseen.
+    expect(results.filter((result) => result.state === "failed")).toEqual([]);
+    const violations = results.flatMap((result) => {
       const sources = {
         name: result.name,
         addon: read(`src/addons/${result.name}/addon.ts`),

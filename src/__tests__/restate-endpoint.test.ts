@@ -1,16 +1,54 @@
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as restate from "@restatedev/restate-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { canonicalManifest, resolveIdentityKeys, restateBindAddress, register, queryNonCompletedInvocations, RESTATE_SERVICES } from "../restate/endpoint.js";
+import { resolveIdentityKeys, restateServices } from "../restate/endpoint.js";
+import { canonicalManifest, restateBindAddress, register, queryNonCompletedInvocations } from "../restate/admin-api.js";
 import { createProductionReviewFixServices } from "../restate/review-fix-production.js";
 import { makeRegistry } from "./helpers/builders.js";
 import { fakeFetch, hangUntilAborted, type Reply } from "./helpers/fake-fetch.js";
+import { testDir } from "./helpers/test-dir.js";
 
-// AII-727: a static pin, unit-tier only. Dropping either service from RESTATE_SERVICES
+// AII-727: a static pin, unit-tier only. Dropping either service from restateServices()
 // passes every other test in this file (they all fake the admin API), and a real container
 // only catches it in endpoint.restate.test.ts — this is the fast, no-Docker half of that
 // same regression.
-describe("RESTATE_SERVICES", () => {
+describe("restateServices", () => {
   it("names exactly KeyBinding, Operator, orchestratorTools, RunnerBackend, ChatGptPlanAccount, AccessBinding, ModelPrices, SetupChecks, DiskSpace, ModelAbTest and ModelSettings", () => {
-    expect(RESTATE_SERVICES.map((service) => service.name)).toEqual(["KeyBinding", "Operator", "orchestratorTools", "RunnerBackend", "ChatGptPlanAccount", "AccessBinding", "ModelPrices", "SetupChecks", "DiskSpace", "ModelAbTest", "ModelSettings"]);
+    expect(restateServices().map((service) => service.name)).toEqual(["KeyBinding", "Operator", "orchestratorTools", "RunnerBackend", "ChatGptPlanAccount", "AccessBinding", "ModelPrices", "SetupChecks", "DiskSpace", "ModelAbTest", "ModelSettings"]);
+  });
+
+  it("puts the tool service it is given in the static one's place, so only one orchestratorTools is registered", () => {
+    const tools = restate.service({ name: "orchestratorTools", handlers: {} });
+    const services = restateServices(tools);
+    expect(services.map((service) => service.name)).toEqual(restateServices().map((service) => service.name));
+    expect(services.filter((service) => service.name === "orchestratorTools")).toEqual([tools]);
+    expect(services[2]).toBe(tools);
+  });
+});
+
+// A service module can be the first module a process loads, since none reaches endpoint.ts,
+// which imports every service. Under real Node a cycle back to it would throw, and vitest's
+// transform hides that, so each module is loaded first in a Node process of its own.
+describe("a service module loaded first under Node", () => {
+  const workspaceRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
+
+  it.each(["src/restate/tools.ts", "src/restate/setup-checks.ts"])("%s loads before anything else has", (modulePath) => {
+    // tsx keeps its cache under the OS temp directory, so the child's goes to this test's.
+    // Node loads tsx itself rather than through tsx's command, which opens a socket under that
+    // directory, and a socket path this deep can pass the system's length limit.
+    const childTmp = testDir("tsx-tmp");
+    const script = `import(${JSON.stringify(`./${modulePath}`)}).then(() => process.exit(0), (error) => { console.error(String(error)); process.exit(1); })`;
+    const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
+      cwd: workspaceRoot,
+      env: { ...process.env, TMPDIR: childTmp, TEMP: childTmp, TMP: childTmp },
+      timeout: 30_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const output = (result.stderr?.toString() ?? "") + (result.stdout?.toString() ?? "");
+    expect(output).not.toMatch(/before initialization/);
+    expect(result.status).toBe(0);
   });
 });
 
@@ -19,7 +57,7 @@ describe("production review-fix services", () => {
     const services = createProductionReviewFixServices({ githubAppId: "test", githubAppPrivateKey: "test",
       runnerCallbackBaseUrl: null, runnerTokenSecret: null, sessionImage: "ghcr.io/x/runner:latest", runnerImageExplicit: false },
       makeRegistry());
-    expect([...RESTATE_SERVICES, ...services].map((service) => service.name)).toEqual([
+    expect([...restateServices(), ...services].map((service) => service.name)).toEqual([
       "KeyBinding", "Operator", "orchestratorTools", "RunnerBackend", "ChatGptPlanAccount", "AccessBinding", "ModelPrices", "SetupChecks", "DiskSpace", "ModelAbTest", "ModelSettings", "ReviewFixPR", "ReviewFixAttempt",
     ]);
   });

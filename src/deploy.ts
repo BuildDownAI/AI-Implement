@@ -9,7 +9,7 @@ import { mintSourceTokenOrJwt } from "./github-app-auth.js";
 import { fetchRepoTarball } from "./github.js";
 import { getDb } from "./dedup.js";
 import type { RestateDrainProbes } from "./restate/drain.js";
-import { queryNonCompletedInvocations, restateBindAddress } from "./restate/endpoint.js";
+import { queryNonCompletedInvocations, restateBindAddress } from "./restate/admin-api.js";
 import { RESTATE_ADMIN_BASE_URL } from "./restate/server.js";
 import type { SelfDeployTarget } from "./deploy-availability.js";
 

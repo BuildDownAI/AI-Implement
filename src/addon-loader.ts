@@ -18,7 +18,7 @@ export const AddonManifestSchema = z.object({
   description: z.string().min(1),
   /** The orchestrator major version the add-on was built for. */
   orchestratorMajor: z.number().int().nonnegative(),
-  /** The add-on's tools by their full names, each built by `addonTool()`, which the loader checks by shape since it cannot import Restate code. */
+  /** The add-on's tools by their full names, each declared with `addonTool()`, which the host builds as the add-on loads. */
   tools: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
@@ -30,10 +30,11 @@ export type AddonLoadFailure = "no-entry" | "import-failed" | "invalid-manifest"
 
 /**
  * `name` is the name of the add-on's folder, known even when its manifest cannot be read.
+ * A loaded result's `toolHandlers` are its tools as the host built them, by their full names.
  * A failed result's `id` is the manifest's, given whenever its manifest was read, so the add-on record can be matched to it.
  */
 export type AddonLoadResult =
-  | { name: string; state: "loaded"; manifest: AddonManifest }
+  | { name: string; state: "loaded"; manifest: AddonManifest; toolHandlers: Readonly<Record<string, unknown>> }
   | { name: string; state: "failed"; code: AddonLoadFailure; error: string; id?: string };
 
 export interface LoadAddonsOptions {
@@ -50,6 +51,11 @@ export interface LoadAddonsOptions {
    * Without it, an add-on that has tools fails, since its names cannot be checked.
    */
   isReservedToolName?: (name: string) => boolean;
+  /**
+   * Builds a tool an add-on declares, with the add-on's id. The caller passes the tools module's own builder, which the loader cannot import.
+   * Without it, an add-on that has tools fails, since its tools cannot be built.
+   */
+  buildAddonTool?: (addonId: string, declared: unknown) => unknown;
 }
 
 /** Long enough for any real import, and short enough that a hung add-on fails instead of stalling startup. */
@@ -125,8 +131,8 @@ function faultText(issues: readonly z.core.$ZodIssue[], under: readonly Property
 }
 
 /**
- * A manifest's tools: each named after its add-on, at most 64 characters so it fits `TOOL_NAME_SHAPE` (`src/mcp.ts`), and built by `addonTool()` for this add-on.
- * It needs the manifest's name and id, so it is built for each manifest after the base parse, which keeps the id on its faults.
+ * A manifest's tools: each named after its add-on, at most 64 characters so it fits `TOOL_NAME_SHAPE` (`src/mcp.ts`), and declared with `addonTool()`, as its options and its handler.
+ * It needs the manifest's name, so it is built for each manifest after the base parse, which keeps the id on its faults.
  * The name holds only lowercase letters and digits by then, so it is safe inside the pattern.
  */
 function toolsSchema(manifest: AddonManifest) {
@@ -134,23 +140,46 @@ function toolsSchema(manifest: AddonManifest) {
     z.string()
       .max(64, "is longer than 64 characters")
       .regex(new RegExp(`^${manifest.name}_[a-z0-9_]+$`), `is not named ${manifest.name}_ followed by lowercase letters, digits and underscores`),
-    z.object({
-      addonId: z.literal(manifest.id, `must be this add-on's id, ${manifest.id}`),
-      handler: z.custom<object>((value) => typeof value === "function", "must be the handler addonTool() builds"),
-    }, { error: "must be built by addonTool()" }),
+    z.strictObject({
+      options: z.looseObject({}, { error: "must be the tool's options, as addonTool() takes them" }),
+      handler: z.custom<object>((value) => typeof value === "function", "must be the tool's handler, as addonTool() takes it"),
+    }, { error: "must be declared with addonTool()" }),
   );
+}
+
+/**
+ * Each tool an add-on's manifest declares, built with the add-on's id by the orchestrator's add-on tool builder, or why one cannot be.
+ * Without the builder, no add-on tool can be built, so an add-on that has any fails.
+ */
+function buildAddonTools(addonId: string, declared: Readonly<Record<string, unknown>>, buildAddonTool: LoadAddonsOptions["buildAddonTool"]): { handlers: Record<string, unknown> } | { fault: string } {
+  const toolNames = Object.keys(declared);
+  if (toolNames.length === 0) return { handlers: {} };
+  if (buildAddonTool === undefined) {
+    return { fault: "add-on tools (orchestrator fault): cannot be built, since the orchestrator loaded its add-ons without its add-on tool builder" };
+  }
+  const handlers: Record<string, unknown> = {};
+  for (const toolName of toolNames) {
+    try {
+      handlers[toolName] = buildAddonTool(addonId, declared[toolName]);
+    } catch (err) {
+      return { fault: `tools.${toolName}: cannot be built from its declaration (${errorText(err)})` };
+    }
+  }
+  return { handlers };
 }
 
 /** Why a manifest's tools conflict with the names the tool doors answer, or `null` when none does. Without the doors' rules, none can be checked, so every tool conflicts. */
 function toolConflict(toolNames: readonly string[], isReservedToolName: ((name: string) => boolean) | undefined): string | null {
   if (toolNames.length === 0) return null;
-  if (isReservedToolName === undefined) return "tools: cannot be checked against the names the tool doors answer, since the loader was not given them";
+  if (isReservedToolName === undefined) {
+    return "add-on tools (orchestrator fault): cannot be checked against the tool names the orchestrator already serves, since the orchestrator loaded its add-ons without those names";
+  }
   const taken = toolNames.filter((toolName) => isReservedToolName(toolName));
   return taken.length === 0 ? null : taken.map((toolName) => `tools.${toolName}: is a name the tool doors already answer`).join("; ");
 }
 
 /** `loadAddons`' options with each default applied, as every add-on's load reads them. */
-type LoadSettings = Required<Pick<LoadAddonsOptions, "root" | "importFn" | "importTimeLimitMs">> & Pick<LoadAddonsOptions, "isReservedToolName"> & { major: number };
+type LoadSettings = Required<Pick<LoadAddonsOptions, "root" | "importFn" | "importTimeLimitMs">> & Pick<LoadAddonsOptions, "isReservedToolName" | "buildAddonTool"> & { major: number };
 
 async function loadOne(name: string, settings: LoadSettings): Promise<AddonLoadResult> {
   const dir = join(settings.root, name);
@@ -181,16 +210,19 @@ async function loadOne(name: string, settings: LoadSettings): Promise<AddonLoadR
     return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${settings.major}`, manifest.id);
   }
   // safeParse reports only the schema's own faults, so a tool's getter that throws is caught here, where the failure can keep the manifest's id.
-  let tools: z.ZodSafeParseResult<unknown>;
+  let tools: z.ZodSafeParseResult<Record<string, unknown>>;
   try {
     tools = toolsSchema(manifest).safeParse(manifest.tools ?? {});
   } catch (err) {
     return failed(name, "import-failed", errorText(err), manifest.id);
   }
   if (!tools.success) return failed(name, "invalid-manifest", faultText(tools.error.issues, ["tools"]), manifest.id);
-  const conflict = toolConflict(Object.keys(manifest.tools ?? {}), settings.isReservedToolName);
+  const conflict = toolConflict(Object.keys(tools.data), settings.isReservedToolName);
   if (conflict !== null) return failed(name, "tool-conflict", conflict, manifest.id);
-  return { name, state: "loaded", manifest };
+  // Built from the parsed copy, whose values the parse has already read, and only once every check has passed.
+  const built = buildAddonTools(manifest.id, tools.data, settings.buildAddonTool);
+  if ("fault" in built) return failed(name, "invalid-manifest", built.fault, manifest.id);
+  return { name, state: "loaded", manifest, toolHandlers: built.handlers };
 }
 
 /**
@@ -208,6 +240,7 @@ export async function loadAddons(options: LoadAddonsOptions = {}): Promise<Addon
     importFn: options.importFn ?? ((url: string) => import(url)),
     importTimeLimitMs: options.importTimeLimitMs ?? ADDON_IMPORT_TIME_LIMIT_MS,
     isReservedToolName: options.isReservedToolName,
+    buildAddonTool: options.buildAddonTool,
   };
   const names = readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())

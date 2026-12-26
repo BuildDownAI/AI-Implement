@@ -256,7 +256,7 @@ describe("canSelfDeploy", () => {
 
 describe("self-deploy drain exclusion", () => {
   it("excludes only the supplied invocation and preserves the default query", async () => {
-    const { queryNonCompletedInvocations } = await import("../restate/endpoint.js");
+    const { queryNonCompletedInvocations } = await import("../restate/admin-api.js");
     const fake = fakeFetch({ "POST /query": { json: { rows: [{ count: 0 }] } } });
     await queryNonCompletedInvocations(fake.fetch, "http://admin", "http://endpoint", "inv'123");
     const excluded = JSON.parse(fake.calls[0].body).query as string;

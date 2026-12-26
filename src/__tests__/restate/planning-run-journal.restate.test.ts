@@ -21,7 +21,7 @@ import * as http2 from "node:http2";
 import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { registerRunnerDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment } from "../../restate/admin-api.js";
 import {
   PLANNING_CONTEXT_ISSUE_TITLE_KEY,
   PLANNING_CONTEXT_LESSON_QUERIES_KEY,

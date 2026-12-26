@@ -26,7 +26,7 @@ import type { Step, InvocationRecordV1 } from "../pipeline/types.js";
 import { acceptOwnedRunReport, startServedRunner, type OwnedRunReportResult, readBoundedOwnedRun, readOwnedRunStatus } from "./owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
 import type { RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
-import { removeDeployment } from "./endpoint.js";
+import { removeDeployment } from "./admin-api.js";
 import { restateRetentionMs } from "./retention.js";
 
 /** How often the wait reads the run's status. */

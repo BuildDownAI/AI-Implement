@@ -20,9 +20,10 @@
 import * as restate from "@restatedev/restate-sdk";
 import type { WorkflowContext, WorkflowSharedContext } from "@restatedev/restate-sdk";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
-import type {
-  RunnerDeploymentRegistrationOptions,
-  RunnerDeploymentRegistrationResult,
+import {
+  registerRunnerDeploymentWithRetry,
+  type RunnerDeploymentRegistrationOptions,
+  type RunnerDeploymentRegistrationResult,
 } from "./runner-registration.js";
 
 const STEP_ATTEMPTS = 3;
@@ -86,10 +87,6 @@ export async function startServedRunner(
   ctx: WorkflowContext,
   opts: ServedRunnerOptions,
 ): Promise<ServedRunnerStartResult> {
-  // Loaded here, not at module load: `runner-registration` imports `endpoint`, whose service
-  // registry pulls in setup checks. The kit is imported by run kinds other than served runners
-  // (ReviewFixAttempt), and they must not inherit that graph just to use the lifecycle functions.
-  const { registerRunnerDeploymentWithRetry } = await import("./runner-registration.js");
   const registered = await registerRunnerDeploymentWithRetry(ctx, opts);
   if (!registered.ok) return registered;
   // Ownership is taken before the journaled step: a cancel or a failure inside the step must not
@@ -125,7 +122,7 @@ export interface EndServedRunnerOptions {
   callEnded?: boolean;
   /** Stops the machine or container. It must be safe to run twice. */
   stop: () => Promise<void> | void;
-  /** Removes the runner's deployment. The caller supplies it because this file must not load `endpoint.ts`. */
+  /** Removes the runner's deployment, as the caller supplies it. */
   removeDeployment: (deploymentId: string) => Promise<void> | void;
   /** The deployment to remove. Absent skips the removal step. */
   deploymentId?: string;
@@ -149,8 +146,7 @@ export interface EndServedRunnerOptions {
  * 4. remove the deployment in the `remove-runner-deployment` step.
  *
  * A failure of `stop` is kept and thrown after the last part. Every other failure, including a 409 and a
- * `CancelledError`, is logged and swallowed. The caller passes `removeDeployment` because this file must
- * not load `endpoint.ts`.
+ * `CancelledError`, is logged and swallowed.
  */
 export async function endServedRunner(ctx: WorkflowContext, opts: EndServedRunnerOptions): Promise<void> {
   const label = opts.label ?? "owned-run";

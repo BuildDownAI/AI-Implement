@@ -2,6 +2,7 @@
 import * as restateClients from "@restatedev/restate-sdk-clients";
 import { getDb } from "./dedup.js";
 import { RESTATE_ADMIN_BASE_URL, RESTATE_INGRESS_BASE_URL } from "./restate/server.js";
+import { runIntrospectionQuery } from "./restate/admin-api.js";
 import type { RunnerBackendDefinition } from "./restate/runner-backend.js";
 import { DEFAULT_RETRY_POLICY, normalizeRetryPolicy, type RetryPolicy } from "./pipeline/retry-backoff.js";
 
@@ -142,8 +143,6 @@ export interface RunnerBackendCacheDeps {
 export async function readFlyMachinesViaAdminQuery(
   deps: { fetchImpl?: typeof fetch; adminBaseUrl?: string } = {},
 ): Promise<{ app?: string | null; region?: string | null } | null> {
-  // Endpoint services import settings too; defer loading them until this read to avoid a boot cycle.
-  const { runIntrospectionQuery } = await import("./restate/endpoint.js");
   const rows = await runIntrospectionQuery(
     deps.fetchImpl ?? fetch,
     deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL,

@@ -98,7 +98,7 @@ export function createDiskSpace(deps: DiskSpaceDeps) {
 
 export type DiskSpaceDefinition = ReturnType<typeof createDiskSpace>;
 
-/** The object the orchestrator registers in `RESTATE_SERVICES`. */
+/** The object the orchestrator registers through `restateServices()` (`src/restate/endpoint.ts`). */
 export const diskSpace = createDiskSpace({ read: readDiskSpace });
 
 // --- the poll-loop caller -------------------------------------------------------------------------

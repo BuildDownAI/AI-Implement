@@ -29,6 +29,8 @@ export interface DiscoveredTool {
   operation?: "read" | "write";
   grant?: Caller["grants"][number];
   grantOnly?: boolean;
+  /** The id of the add-on the tool belongs to, from its `mcp.addon` metadata; a built-in tool has none. */
+  addonId?: string;
 }
 
 /** Shape of the fields this module reads from the admin API's GET /services/<name> response. */
@@ -58,6 +60,9 @@ export interface DiscoverToolsDeps {
  * `tools/list`. `inputSchema` is projected back to the handler's own `args` shape:
  * the wire schema is `{ caller, args }` (tools.ts), but a caller of tools/list should see
  * only the tool's own arguments, matching what the pre-migration DIAG_TOOLS literal showed.
+ * An add-on's tool is returned whatever its add-on's state, with `addonId`: `tools/list` hides
+ * it while the add-on is not enabled (`toolVisible`, src/mcp.ts), and `toolOperation` must
+ * still see a newly enabled add-on's writes, so a caller's idempotency key reaches them.
  * A connection failure, a non-2xx response, or an unparsable body all degrade to an empty
  * list — the same silent-omission precedent the kg_* tools already use when their capability
  * doesn't exist for a session (src/mcp.ts's tools/list).
@@ -103,6 +108,7 @@ export async function discoverTools(deps: DiscoverToolsDeps = {}): Promise<Disco
       operation,
       ...(handler.metadata["mcp.grant"] ? { grant: handler.metadata["mcp.grant"] as Caller["grants"][number] } : {}),
       ...(handler.metadata["mcp.grantOnly"] === "true" ? { grantOnly: true } : {}),
+      ...(handler.metadata["mcp.addon"] ? { addonId: handler.metadata["mcp.addon"] } : {}),
     });
   }
   return tools;

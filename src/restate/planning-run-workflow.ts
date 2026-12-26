@@ -32,7 +32,7 @@ import type { InvocationRecordV1 } from "../pipeline/types.js";
 import { acceptOwnedRunReport, cleanupOwnedRun, readBoundedOwnedRun, readOwnedRunStatus, reportOwnedRunOutcome, reserveOwnedRun, startServedRunner, type OwnedRunReportResult } from "./owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "./owned-run-wait.js";
 import type { RunnerDeploymentRegistrationOptions } from "./runner-registration.js";
-import { removeDeployment } from "./endpoint.js";
+import { removeDeployment } from "./admin-api.js";
 import { restateRetentionMs } from "./retention.js";
 
 export const PLANNING_CONTEXT_ISSUE_TITLE_KEY = "issueTitle";

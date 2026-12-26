@@ -7,7 +7,7 @@ makes only outbound calls; all its listeners bind loopback.
 
 The Restate sidecar binds ingress `127.0.0.1:8081`, admin `127.0.0.1:9070`, and the node port
 `127.0.0.1:5122` (`src/restate/server.ts`). The orchestrator's own SDK endpoint binds
-`127.0.0.1:9080` by default (`RESTATE_ENDPOINT_HOST`, `src/restate/endpoint.ts`). The Restate
+`127.0.0.1:9080` by default (`RESTATE_ENDPOINT_HOST`, `src/restate/admin-api.ts`). The Restate
 server signs each request with the request-identity key, and an SDK endpoint checks it with
 `identityKeys`.
 

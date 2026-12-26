@@ -8,13 +8,13 @@
 // state readers, because those belong to the backend (local Docker or Fly); this
 // helper owns only the bounded attempt sequence. Pattern anchors:
 // `registerRunnerDeployment`
-// in endpoint.ts and the tick loop of `awaitOwnedRun` in owned-run-wait.ts.
+// in admin-api.ts and the tick loop of `awaitOwnedRun` in owned-run-wait.ts.
 import type { WorkflowContext } from "@restatedev/restate-sdk";
 import type { BackendRunState } from "../backend-run.js";
 import {
   registerRunnerDeployment,
   type RegisterRunnerDeploymentResult,
-} from "./endpoint.js";
+} from "./admin-api.js";
 
 /** One registration attempt. The default is `registerRunnerDeployment`. */
 export type RegisterRunnerDeploymentAttempt = (

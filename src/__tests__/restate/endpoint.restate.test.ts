@@ -1,5 +1,6 @@
-// Real-endpoint, real-registration coverage for src/restate/endpoint.ts (AII-727). Every
-// other Restate-tier test in this repo boots its server through startVariants()
+// Real-endpoint, real-registration coverage for src/restate/endpoint.ts (AII-727).
+// The registration it covers is in src/restate/admin-api.ts.
+// Every other Restate-tier test in this repo boots its server through startVariants()
 // (src/__tests__/restate/harness.ts), which auto-registers its OWN internal endpoint —
 // proving the harness, not this file's own startRestateEndpoint()/register(). This file
 // starts a `restate-server` binary whose only registered service is a probe, then calls
@@ -17,7 +18,8 @@ import { randomUUID } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { RESTATE_SERVICES, queryNonCompletedInvocations, register, restateBindAddress, startRestateEndpoint } from "../../restate/endpoint.js";
+import { restateServices, startRestateEndpoint } from "../../restate/endpoint.js";
+import { queryNonCompletedInvocations, register, restateBindAddress } from "../../restate/admin-api.js";
 import { callTool } from "../../restate/tools-client.js";
 import { resetRestateStatus, setRestateStatus } from "../../restate/status.js";
 import { systemCaller } from "../../mcp-identity.js";
@@ -71,7 +73,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
   let ingressBaseUrl: string;
   let changedServer: http2.Http2Server;
   let changedPort: number;
-  let changedHandler = createEndpointHandler({ services: [...RESTATE_SERVICES, declinedWindowControl] });
+  let changedHandler = createEndpointHandler({ services: [...restateServices(), declinedWindowControl] });
 
   beforeAll(async () => {
     dedup.getDb();
@@ -81,7 +83,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
     // not collide with another test file's, since each runs in its own worker but could
     // still share a host port range.
     vi.stubEnv("RESTATE_ENDPOINT_PORT", "0");
-    server = await startRestateEndpoint(RESTATE_SERVICES);
+    server = await startRestateEndpoint(restateServices());
     const address = server.address();
     if (address === null || typeof address === "string") {
       throw new Error("expected the endpoint to bind a TCP port");
@@ -139,7 +141,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
       expect(refreshed.status).toBe("ok");
 
       // orchestratorTools (the service) answers through the same real ingress. If a future
-      // edit drops either service from RESTATE_SERVICES, this call — or the Operator calls
+      // edit drops either service from restateServices(), this call — or the Operator calls
       // above — fails, since the dropped service is simply absent from the server.
       const runnerMode = await callService<{ content?: Array<{ text: string }>; isError?: boolean }>(
         ingressBaseUrl,
@@ -197,7 +199,7 @@ describe("startRestateEndpoint() / register() against a real server 1.7.10 (AII-
       const declined = await register({ adminBaseUrl });
       expect(declined.outcome).toBe("declined-conflict");
 
-      // Same scope as queryNonCompletedInvocations (src/restate/endpoint.ts), narrowed to one
+      // Same scope as queryNonCompletedInvocations (src/restate/admin-api.ts), narrowed to one
       // service: only that service's invocations on the deployment under test, never the Operator call.
       const oldDeployments = `(SELECT id FROM sys_deployment WHERE endpoint = '${oldUri}' OR endpoint = '${oldUri}/')`;
       const pinnedInvocations = async (service: string): Promise<string[]> =>

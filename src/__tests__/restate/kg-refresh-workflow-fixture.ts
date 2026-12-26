@@ -15,7 +15,7 @@ import type { KgRailDeps } from "../../kg-refresh-rail.js";
 import { GHA_RUN_PROFILE_DEFAULTS } from "../../restate/gha-run-profile.js";
 import { FLY_MACHINE_PROFILE_DEFAULTS, mergeProfile, type FlyMachineProfileConfig } from "../../restate/fly-machine-profile.js";
 import { createKgRepo, type KgRepoTriggerResult } from "../../restate/kg-repo.js";
-import { registerRunnerDeployment, removeDeployment } from "../../restate/endpoint.js";
+import { registerRunnerDeployment, removeDeployment } from "../../restate/admin-api.js";
 import { kgRefreshReportFrom } from "../../runner-callback.js";
 import { recordUsage } from "../../agent-usage.js";
 import {

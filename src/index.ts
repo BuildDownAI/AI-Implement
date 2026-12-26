@@ -79,7 +79,8 @@ import { allowlistHasNoAdmin, initAccessEntriesTable } from "./access-entries.js
 import { initAccessAuditTable } from "./access-audit.js";
 import { initAuthEventsTable } from "./mcp-auth-events.js";
 import { initAccessPageGrantsTable } from "./access-page-grants.js";
-import { initAddonRecordTables, loadAndRecordAddons } from "./addon-record.js";
+import { contributingAddons, initAddonRecordTables, loadAndRecordAddons } from "./addon-record.js";
+import { loadAddons } from "./addon-loader.js";
 import { createModelAuthRoutes } from "./model-auth-routes.js";
 import { createAgentConfigAdminDeps, getModelAuthRuntime, type ModelAuthRuntime } from "./model-auth-runtime.js";
 import {
@@ -161,7 +162,8 @@ import type { KgRefreshIngressClient } from "./restate/kg-refresh-production.js"
 import { createKgRefreshIngressClient } from "./restate/kg-refresh-production.js";
 import { RestateSidecar } from "./restate/server.js";
 import { handleRestateUiRequest } from "./restate/ui-proxy.js";
-import { startRestateEndpoint, register as registerRestateEndpoint, RESTATE_SERVICES } from "./restate/endpoint.js";
+import { startRestateEndpoint, restateServices } from "./restate/endpoint.js";
+import { register as registerRestateEndpoint } from "./restate/admin-api.js";
 import {
   getRestateRetentionDays,
   getVolumeSnapshotRetentionDays,
@@ -182,7 +184,7 @@ import { createProductionPlanningRunServices, PLANNING_CONTEXT_ISSUE_TITLE_KEY, 
 import { PLANNING_CONTEXT_LESSON_QUERIES_KEY } from "./restate/planning-run-workflow.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "./restate/planning-run-client.js";
 import { setKgRefreshToolDeps, setKgGraphSourceToolDeps, STARDOG_TEST_PAUSE_MS, type KgGraphSourceToolDeps } from "./restate/tools.js";
-import { setGithubWebhookToolDeps } from "./restate/tools.js";
+import { setGithubWebhookToolDeps, createOrchestratorTools, buildAddonTool, isReservedToolName } from "./restate/tools.js";
 import { createStardogClient } from "./stardog-client.js";
 import { isRemoteKgStore, KG_DIR } from "./kg-sidecar.js";
 import { setKgGraphSource, type KgGraphSource } from "./kg-graph-source.js";
@@ -192,7 +194,7 @@ import { checkPipelineSchedules } from "./restate/pipeline-schedule.js";
 import { checkKgSidecarHealth, probeKgSidecarAfterBoot } from "./restate/kg-sidecar-health.js";
 import { checkDiskSpace } from "./restate/disk-space.js";
 import { machineReaperFor, sweepMachines } from "./restate/machine-reaper.js";
-import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/endpoint.js";
+import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/admin-api.js";
 import { resolveReviewProcess } from "./review-process.js";
 import { createProductionTrackerExportServices, createTrackerExportIngressClient } from "./restate/tracker-export.js";
 import { MAX_PUBLICATION_BYTES, createPostPushReviewPublication, createProductionPostPushReviewPublicationDependencies } from "./restate/post-push-review-publication.js";
@@ -4351,7 +4353,7 @@ export function startServer(
   return server;
 }
 
-/** Maps the fine-grained registration outcome (src/restate/endpoint.ts) onto the shared, coarser status contract (src/restate/status.ts, AII-773). */
+/** Maps the fine-grained registration outcome (src/restate/admin-api.ts) onto the shared, coarser status contract (src/restate/status.ts, AII-773). */
 function restateRegistrationStatusFor(outcome: RestateRegisterOutcome): RestateRegistrationStatus {
   switch (outcome) {
     case "registered-no-force":
@@ -4773,7 +4775,8 @@ async function main(): Promise<void> {
   await restateSidecar.start();
 
   // The loader never throws for an add-on's own fault, so startup goes on whatever the add-ons do.
-  await loadAndRecordAddons();
+  // It checks each add-on tool's name and handler with the tools module's own rules.
+  await loadAndRecordAddons({ load: () => loadAddons({ isReservedToolName, buildAddonTool }) });
 
   const config = loadConfig();
   const graph = getStardogValues();
@@ -4969,7 +4972,7 @@ async function main(): Promise<void> {
   const mergeCapture = createMergeCapture({ appId: config.githubAppId,
     privateKey: config.githubAppPrivateKey, getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone });
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
-    startRestateEndpoint: () => startRestateEndpoint([...RESTATE_SERVICES, claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices, machineReaperFor(() => reaperConfig(config))], restateSidecar.identityKey),
+    startRestateEndpoint: () => startRestateEndpoint([...restateServices(createOrchestratorTools(contributingAddons())), claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices, machineReaperFor(() => reaperConfig(config))], restateSidecar.identityKey),
     registerRestateEndpoint,
     refreshCache: () => refreshRunnerBackendCache({ readFlyMachines: readFlyMachinesViaAdminQuery }),
     cacheLoaded: () => getRunnerBackendSource() === "restate",

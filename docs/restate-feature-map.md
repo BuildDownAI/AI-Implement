@@ -90,7 +90,7 @@ Every owned-run result uses the authenticated dispatch id as its forwarding idem
 | Zod input schemas (`serde.zod`, `.strict()`) | yes (AII-938) | no | yes | |
 | Hooks | no | no | no | |
 | Request identity keys (`identityKeys`) | yes | yes | yes | Endpoint-wide (AII-976); see [restate.md § Request identity](restate.md#request-identity-aii-976) |
-| Admin API: registration with drain check | shared | shared | shared | `endpoint.ts` |
+| Admin API: registration with drain check | shared | shared | shared | `admin-api.ts` |
 | Admin API: SQL introspection (`sys_invocation` …) | shared | shared | shared | deploy drain, census |
 | Admin API: cancel / kill / purge / restart | no | no | no | |
 | Binary-runtime scenario tests (`alwaysReplay` / `disableRetries`) | yes | yes | yes | |
@@ -185,7 +185,7 @@ mechanism the pilot still carries (§ 5.2).
 | **`enableLazyState`** | State loaded on access, not per invocation | `KgRepo` now holds `pending` plus one `outcome:` and one `sha:` key per PR |
 | **Hooks** | One interceptor for handler and `ctx.run` logging / tracing | Replace the `tool()` wrapper's audit lines and the per-step `console.*` calls |
 | **Admin cancel / kill / purge / restart-as-new** | Operator recovery without code | The Deployments page cancel; a stuck `KgRefresh` today needs the SQL census + a manual force |
-| **Versioned deployments** (register each build at a new URI) | In-flight invocations stay pinned to the old code; new code registers at once | The drain-then-force registration in `endpoint.ts` blocks new code while any 4 h workflow runs |
+| **Versioned deployments** (register each build at a new URI) | In-flight invocations stay pinned to the old code; new code registers at once | The drain-then-force registration in `admin-api.ts` blocks new code while any 4 h workflow runs |
 | **Kafka / event ingestion** | Not applicable today | — |
 | **Virtual queues, rate-limiting patterns** | Per-key admission with fairness | The `dispatch_admissions` team-capacity table once every dispatch kind is on Restate (a capacity Virtual Object) |
 

@@ -27,7 +27,7 @@ import type { Step, InvocationRecordV1 } from "../../../pipeline/types.js";
 import { acceptOwnedRunReport, type OwnedRunReportResult, readBoundedOwnedRun, readOwnedRunStatus } from "../../../restate/owned-run-lifecycle.js";
 import { awaitOwnedRun, type OwnedRunStatus } from "../../../restate/owned-run-wait.js";
 import { registerRunnerDeploymentWithRetry, type RunnerDeploymentRegistrationOptions } from "../../../restate/runner-registration.js";
-import { removeDeployment } from "../../../restate/endpoint.js";
+import { removeDeployment } from "../../../restate/admin-api.js";
 import { restateRetentionMs } from "../../../restate/retention.js";
 
 /** How often the wait reads the run's status. */
