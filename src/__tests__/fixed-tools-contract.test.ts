@@ -46,7 +46,9 @@ describe("recorded fixed-tool exchanges", () => {
 
   it("call_orchestrator_tool", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const recorded = await recordExchange("call_orchestrator_tool", { args: { name: "get_runner_mode", arguments: {} } });
+    const recorded = await recordExchange("call_orchestrator_tool", { args: { name: "get_runner_mode", arguments: {} } }, {
+      routes: { "GET /services/orchestratorTools": { json: DISCOVERY } },
+    });
     expect(recorded.response.status).toBe(200);
     expect(recorded.response.body.isError).toBeFalsy();
     checkExchange("call_orchestrator_tool", "ok", recorded);

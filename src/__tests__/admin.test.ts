@@ -5360,11 +5360,27 @@ describe("control-plane token on /api (AII-1514)", () => {
       expect(deps.callTool).not.toHaveBeenCalled();
     });
 
-    it("answers a well-formed unknown name as the direct path does", async () => {
-      const callTool = vi.fn<CallTool>(async () => ({ status: "ok" as const, isError: true, content: [{ type: "text" as const, text: "404 handler not found" }] }));
+    it.each(["no_such_tool", "get_session_identity"])("refuses %s, which this door does not have, before any other work", async (name) => {
+      const deps = fakeDeps();
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        const res = await wrapped(name, await cpToken(), {}, deps, { "idempotency-key": "k" });
+        expect(res.statusCode).toBe(404);
+        expect(JSON.parse(res.body)).toEqual({ error: "unknown tool" });
+        expect(deps.toolOperation).not.toHaveBeenCalled();
+        expect(deps.callTool).not.toHaveBeenCalled();
+        expect(log.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes("via="))).toEqual([]);
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it("takes the direct path when discovery finds nothing", async () => {
       const token = await cpToken();
-      expect(await wrapped("no_such_tool", token, {}, { callTool })).toEqual(await direct("no_such_tool", token, {}, { callTool }));
-      expect(callTool.mock.calls.map((c) => c[0])).toEqual(["no_such_tool", "no_such_tool"]);
+      fakeFetch({ ...oidcRoutes, "GET /services/orchestratorTools": { status: 503, json: {} } }).install();
+      const callTool = vi.fn<CallTool>(async () => ({ status: "unavailable" as const }));
+      expect((await wrapped("get_runner_mode", token, {}, { callTool })).statusCode).toBe(503);
+      expect(callTool.mock.calls.map((c) => c[0])).toEqual(["get_runner_mode"]);
     });
 
     it("treats inner arguments that are not an object as empty, and answers 400 to a body that is not JSON", async () => {

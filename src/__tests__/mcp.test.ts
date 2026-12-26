@@ -3405,6 +3405,10 @@ describe("list_orchestrator_tools and call_orchestrator_tool (AII-2590)", () => 
     direct("call_orchestrator_tool", { name, arguments: args }, meta);
   const listed = async (): Promise<Listed[]> => JSON.parse((await rpc("tools/list", {})).body).result.tools;
   const callToolCalls = () => vi.mocked(toolsClientMock.callTool).mock.calls;
+  const alsoDiscover = (name: string) =>
+    vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([
+      ...DISCOVERED_TOOLS, { name, description: name, inputSchema: {}, role: "admin", operation: "write" },
+    ]);
 
   beforeEach(() => {
     mockRole("admin");
@@ -3497,6 +3501,7 @@ describe("list_orchestrator_tools and call_orchestrator_tool (AII-2590)", () => 
   });
 
   it("refuses an admin a grant-only tool with the direct refusal", async () => {
+    alsoDiscover("deliver_github_webhook");
     vi.mocked(toolsClientMock.callTool).mockImplementation(async (name, args, caller) => {
       const result = await (deliverGithubWebhookTool as unknown as FixtureToolHandler)(fakeRestateContext(name), { caller, args });
       return { status: "ok", content: result.content, isError: result.isError };
@@ -3556,14 +3561,21 @@ describe("list_orchestrator_tools and call_orchestrator_tool (AII-2590)", () => 
     expect(toolsClientMock.callTool).not.toHaveBeenCalled();
   });
 
-  it("answers a well-formed unknown name with the direct 404 tool error", async () => {
-    vi.mocked(toolsClientMock.callTool).mockResolvedValue({
-      status: "ok", isError: true, content: [{ type: "text", text: "404 handler not found" }],
-    });
-    const b = await wrapped("no_such_tool", {});
-    expect(callToolCalls()[0][0]).toBe("no_such_tool");
-    expect(b.body).toBe((await direct("no_such_tool", {})).body);
-    expect(JSON.parse(b.body).result.isError).toBe(true);
+  it("refuses a well-formed unknown name before any other work", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const result = await wrapped("no_such_tool", {}, { idempotencyKey: "k" });
+    expect(JSON.parse(result.body).error).toEqual({ code: -32602, message: "Unknown tool: no_such_tool" });
+    expect(toolsClientMock.toolOperation).not.toHaveBeenCalled();
+    expect(toolsClientMock.callTool).not.toHaveBeenCalled();
+    expect(log.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes("via="))).toEqual([]);
+  });
+
+  it("takes the direct path when discovery finds nothing", async () => {
+    vi.mocked(toolsClientMock.discoverTools).mockResolvedValue([]);
+    vi.mocked(toolsClientMock.callTool).mockResolvedValue({ status: "unavailable" });
+    const b = await wrapped("get_runner_mode");
+    expect(callToolCalls()[0][0]).toBe("get_runner_mode");
+    expect(b.statusCode).toBe(503);
   });
 
   it("logs the inner name with a via mark and no argument value or key", async () => {
@@ -3581,6 +3593,7 @@ describe("list_orchestrator_tools and call_orchestrator_tool (AII-2590)", () => 
   });
 
   it("refreshes the runner-backend cache after a wrapped set_runner_backend", async () => {
+    alsoDiscover("set_runner_backend");
     vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({ status: "ok", content: [{ type: "text", text: "{}" }] });
     await wrapped("set_runner_backend", { backend: "fly-machines", patch: {} });
     expect(refreshRunnerBackendCache).toHaveBeenCalledTimes(1);

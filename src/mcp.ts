@@ -75,6 +75,7 @@ const FIXED_TOOLS: ToolListAnswer["tools"] = [
 // callTool(); the door keeps no list of those. Whether the handler exists, its role, and its
 // operation all come from Restate — tools/list sources descriptions and schemas from
 // discoverTools(), and idempotency handling asks toolOperation() what the handler published.
+// Only call_orchestrator_tool checks its inner name against discovery first (unwrapToolCall).
 // `params._meta.idempotencyKey` (AII-719, corrected 2026-09-17 on the AII-687 gate) is
 // checked against IDEMPOTENCY_KEY_SHAPE (below, shared with src/admin.ts so the two doors
 // cannot drift), scoped by the caller's identity with scopeIdempotencyKey (below), and then
@@ -165,18 +166,32 @@ export function toolListResult(tools: ToolListAnswer["tools"]) {
   return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], isError: false, structuredContent };
 }
 
+// An empty discovery means the catalogue could not be read, not that the name is unknown, so the
+// direct path answers then. Discovery is read live, so a new tool is callable at once.
+async function toolExists(name: string, doorTools: string[]): Promise<boolean> {
+  if (doorTools.includes(name)) return true;
+  const discovered = await discoverTools();
+  return discovered.length === 0 || discovered.some((t) => t.name === name);
+}
+
 /**
  * Turns the arguments of `call_orchestrator_tool` into the inner call, which each door then runs
- * on its direct path. The log line carries the inner name only, never an argument.
+ * on its direct path. `doorTools` are the names that door answers itself. The log line carries
+ * the inner name only, never an argument.
  */
-export function unwrapToolCall(args: unknown, callerKind: IdentityKind): { refusal: string } | { name: unknown; arguments: unknown } {
+export async function unwrapToolCall(
+  args: unknown,
+  callerKind: IdentityKind,
+  doorTools: string[],
+): Promise<{ refusal: string; unknown?: true } | { name: string; arguments: unknown }> {
   const outer = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : {};
-  if (outer.name === CALL_ORCHESTRATOR_TOOL) return { refusal: `${CALL_ORCHESTRATOR_TOOL} cannot call itself` };
-  // Only a well-formed name is logged, so the line cannot be forged.
-  if (typeof outer.name === "string" && TOOL_NAME_SHAPE.test(outer.name)) {
-    console.log(`[mcp] call tool=${outer.name} via=${CALL_ORCHESTRATOR_TOOL} kind=${callerKind}`);
+  const { name } = outer;
+  if (name === CALL_ORCHESTRATOR_TOOL) return { refusal: `${CALL_ORCHESTRATOR_TOOL} cannot call itself` };
+  if (typeof name !== "string" || !TOOL_NAME_SHAPE.test(name) || !(await toolExists(name, doorTools))) {
+    return { refusal: `Unknown tool: ${formatUnknownToolName(name)}`, unknown: true };
   }
-  return { name: outer.name, arguments: outer.arguments };
+  console.log(`[mcp] call tool=${name} via=${CALL_ORCHESTRATOR_TOOL} kind=${callerKind}`);
+  return { name, arguments: outer.arguments };
 }
 
 // ---- Main handler ----
@@ -295,7 +310,7 @@ export async function handleMcpRequest(
     let rawName = rpc.params?.name;
     let rawArgs = rpc.params?.arguments;
     if (rawName === CALL_ORCHESTRATOR_TOOL) {
-      const inner = unwrapToolCall(rawArgs, caller.kind);
+      const inner = await unwrapToolCall(rawArgs, caller.kind, [LIST_ORCHESTRATOR_TOOLS, GET_SESSION_IDENTITY_TOOL.name]);
       if ("refusal" in inner) {
         json(res, 200, { jsonrpc: "2.0", id: rpc.id ?? null, error: { code: -32602, message: inner.refusal } });
         return;

@@ -2707,9 +2707,9 @@ async function handleToolCall(
     // The inner name is in the body, so a wrapped call reads it before the idempotency check.
     const outer = await readToolArgs(req, res);
     if (!outer) return;
-    const inner = unwrapToolCall(outer, caller.kind);
+    const inner = await unwrapToolCall(outer, caller.kind, [LIST_ORCHESTRATOR_TOOLS]);
     if ("refusal" in inner) {
-      json(res, 400, { error: inner.refusal });
+      json(res, inner.unknown ? 404 : 400, { error: inner.unknown ? "unknown tool" : inner.refusal });
       return;
     }
     name = inner.name;
