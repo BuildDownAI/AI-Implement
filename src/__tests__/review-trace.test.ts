@@ -136,6 +136,110 @@ describe("traceChangedNames", () => {
     expect(result.text).toBe("barValue: no callers found");
   });
 
+  it("finds a typed constant and a typed export const", () => {
+    const diff = addedDiff([
+      "const maxRetries: number = 3",
+      "export const handlerFn: Handler = () => {}",
+    ]);
+    const { spawn, calls } = makeSpawn();
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(calls.map((args) => args[args.length - 1])).toEqual(["maxRetries", "handlerFn"]);
+    expect(result.names).toBe(2);
+  });
+
+  it("finds a method from a hunk header and from a changed method line", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -10,7 +10,7 @@" + "  async runReview(input: Input): Promise<void> {",
+      "-  async runReview(input: Input): Promise<void> {",
+      "+  private static buildTrace(diff: string) {",
+      "",
+    ].join("\n");
+    const { spawn, calls } = makeSpawn();
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(calls.map((args) => args[args.length - 1])).toEqual(["runReview", "buildTrace"]);
+    expect(result.names).toBe(2);
+  });
+
+  it("finds a getter declared with modifiers", () => {
+    const diff = addedDiff(["  get reviewerId() {"]);
+    const { spawn, calls } = makeSpawn();
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(calls.map((args) => args[args.length - 1])).toEqual(["reviewerId"]);
+    expect(result.names).toBe(1);
+  });
+
+  it("gives no name for a control statement that looks like a method line", () => {
+    const diff = addedDiff([
+      "  if (ready) {",
+      "  for (const item of items) {",
+      "  return compute(value) {",
+      // Four or more characters with no space before `(`, so only the
+      // control-word exclusion rejects these.
+      "  while(ready) {",
+      "  catch(error) {",
+    ]);
+    const { spawn, calls } = makeSpawn();
+
+    expect(traceChangedNames(diff, spawn)).toEqual({ text: "", names: 0, hits: 0, truncated: false });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("gives no name for a call that takes a callback", () => {
+    const diff = addedDiff(["  forEach((item) => {"]);
+    const { spawn, calls } = makeSpawn();
+
+    expect(traceChangedNames(diff, spawn)).toEqual({ text: "", names: 0, hits: 0, truncated: false });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("stops a type annotation at a semicolon so the next declaration is found", () => {
+    const diff = addedDiff(["let pendingValue: number; const activeValue = 1;"]);
+    const { spawn, calls } = makeSpawn();
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(calls.map((args) => args[args.length - 1])).toEqual(["activeValue"]);
+    expect(result.names).toBe(1);
+  });
+
+  it("drops a hit line that declares the traced method", () => {
+    const diff = addedDiff(["  private static buildTrace(diff: string) {"]);
+    const declaringLine = "src/a.ts:5:  private static buildTrace(diff: string) {";
+    const { spawn } = makeSpawn({
+      buildTrace: {
+        exitCode: 0,
+        stdout: `${declaringLine}\nsrc/b.ts:9:this.buildTrace(input);\n`,
+      },
+    });
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(result.text).toBe("buildTrace\nsrc/b.ts:9:this.buildTrace(input);");
+    expect(result.hits).toBe(1);
+  });
+
+  it("drops a hit line that declares the typed constant it traces", () => {
+    const diff = addedDiff(["let pendingValue: number; const activeValue = 1;"]);
+    const declaringLine = "src/a.ts:1:let pendingValue: number; const activeValue = 1;";
+    const { spawn } = makeSpawn({
+      activeValue: { exitCode: 0, stdout: `${declaringLine}\nsrc/b.ts:2:activeValue++;\n` },
+    });
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(result.text).toBe("activeValue\nsrc/b.ts:2:activeValue++;");
+    expect(result.hits).toBe(1);
+  });
+
   it("drops a hit line for every name it declares", () => {
     const diff = addedDiff(["const firstValue = 1; const secondValue = 2;"]);
     const declaringLine = "src/a.ts:5:const firstValue = 1; const secondValue = 2;";

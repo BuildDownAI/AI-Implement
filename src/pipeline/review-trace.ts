@@ -40,15 +40,106 @@ const MIN_NAME_LENGTH = 4;
 
 /**
  * A declaration, at the start of the line or after a code boundary (`;`, `{`,
- * `}`), with optional indentation and `export`/`async`. Requiring a boundary
- * keeps prose such as "calls the function that…" from producing a name, while
- * still finding a second declaration on one line (`const a = 1; const b = 2;`)
- * or one inside an inline block (`if (ready) { const b = 1; }`). Only the forms
- * the issue lists are recognised: no typed or destructured constants, no `var`,
- * no generators, no `default`, no `declare`/`abstract`.
+ * `}`), with optional indentation and `export`/`async`:
+ *
+ *   function NAME / class NAME / interface NAME / type NAME / enum NAME
+ *   const NAME = / let NAME = / const NAME: TYPE = / let NAME: TYPE =
+ *
+ * Requiring a boundary keeps prose such as "calls the function that…" from
+ * producing a name, while still finding a second declaration on one line
+ * (`const a = 1; const b = 2;`) or one inside an inline block
+ * (`if (ready) { const b = 1; }`). The type annotation stops at `;`, so it
+ * cannot run past the end of its own declaration into the next statement.
+ * Other forms are not recognised: no destructured constants, no `var`, no
+ * generators, no `default`, no `declare`/`abstract`.
+ *
+ * Class methods are matched separately by `methodName`, because they are
+ * anchored to the whole line and need a balanced parameter list.
  */
 const DECLARATION =
-  /(?:^|[;{}])[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?(?:(?:function|class|interface|type|enum)[ \t]+([A-Za-z_$][\w$]*)|(?:const|let)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=)/g;
+  /(?:^|[;{}])[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?(?:(?:function|class|interface|type|enum)[ \t]+([A-Za-z_$][\w$]*)|(?:const|let)[ \t]+([A-Za-z_$][\w$]*)(?::[^=;\n]+)?[ \t]*=)/g;
+
+/** Modifiers that may precede a class method's name. */
+const METHOD_MODIFIERS = new Set([
+  "public",
+  "private",
+  "protected",
+  "static",
+  "async",
+  "readonly",
+  "override",
+  "get",
+  "set",
+]);
+
+/** Control words that begin a statement, never a method declaration. */
+const CONTROL_WORDS = new Set(["if", "for", "while", "switch", "catch", "function", "return"]);
+
+function isIdentifierStart(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z_$]/.test(ch);
+}
+
+function isIdentifierPart(ch: string | undefined): boolean {
+  return ch !== undefined && /[\w$]/.test(ch);
+}
+
+/**
+ * The name a class method line declares, if any.
+ *
+ * A method line is indentation, optional modifiers, the name, a parameter list,
+ * and a body that opens on the same line:
+ *
+ *   async runReview(input: Input): Promise<void> {
+ *   private static buildTrace(diff: string) {
+ *   get reviewerId() {
+ *
+ * The parameter list is balanced by counting parentheses, so a call that takes
+ * a callback (`forEach((item) => {`) is not mistaken for a declaration. Control
+ * words are rejected, so `if (ready) {`, `for (…) {` and `return f(x) {` give
+ * no name.
+ */
+function methodName(text: string): string | undefined {
+  let i = 0;
+  while (text[i] === " " || text[i] === "\t") i++;
+
+  // Consume leading modifiers, each followed by whitespace.
+  for (;;) {
+    const start = i;
+    while (isIdentifierPart(text[i])) i++;
+    const word = text.slice(start, i);
+    if (word !== "" && METHOD_MODIFIERS.has(word) && (text[i] === " " || text[i] === "\t")) {
+      while (text[i] === " " || text[i] === "\t") i++;
+      continue;
+    }
+    // Not a modifier: rewind and read the name from here.
+    i = start;
+    break;
+  }
+
+  const nameStart = i;
+  if (!isIdentifierStart(text[i])) return undefined;
+  i++;
+  while (isIdentifierPart(text[i])) i++;
+  const name = text.slice(nameStart, i);
+  if (CONTROL_WORDS.has(name)) return undefined;
+  if (text[i] !== "(") return undefined;
+
+  // Balance the parameter list. A call with an unclosed outer parenthesis, such
+  // as `forEach((item) => {`, never reaches depth zero and is not a method.
+  let depth = 0;
+  for (; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")") {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  if (depth !== 0) return undefined;
+
+  // The body must open on this line; a declaration split over lines is not a
+  // method line.
+  return /\{[ \t]*$/.test(text.slice(i + 1)) ? name : undefined;
+}
 
 /** Every name the text declares, in the order it declares them. */
 function declaredNames(text: string): string[] {
@@ -62,6 +153,10 @@ function declaredNames(text: string): string[] {
     // A zero-length match would loop forever; none of the forms can match empty.
     if (match.index === DECLARATION.lastIndex) DECLARATION.lastIndex++;
   }
+  // Method lines are anchored to the whole line and need a balanced parameter
+  // list, so they are matched separately rather than by the regex above.
+  const method = methodName(text);
+  if (method) names.push(method);
   return names;
 }
 
