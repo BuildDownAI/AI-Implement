@@ -169,6 +169,14 @@ export function validateFallbackModel(value: unknown, stage: string): void {
   }
 }
 
+/**
+ * A named fallback account may share entry 1's account only as the other A/B row, which
+ * needs its own model: an identical account and model cannot help after a usage limit.
+ */
+function fallbackAccountCollision(stage: string): string {
+  return `${stage}.fallbackAccountProfileId must differ from the account of entry 1 when fallbackModel equals the model of entry 1`;
+}
+
 /** Project account paired with the project fallback model on an A/B-testable stage. */
 export function validateFallbackAccountProfileId(patch: StageSelectionPatch, stage: string, project: boolean): void {
   if (!Object.prototype.hasOwnProperty.call(patch, "fallbackAccountProfileId")) return;
@@ -182,8 +190,10 @@ export function validateFallbackAccountProfileId(patch: StageSelectionPatch, sta
   if (value !== null && (patch.fallbackModel === undefined || patch.fallbackModel === null)) {
     throw new Error(`${stage}.fallbackAccountProfileId requires ${stage}.fallbackModel`);
   }
-  if (value !== null && patch.accountProfileId != null && patch.accountProfileId === value) {
-    throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
+  // The stored model is all that is known here; an inherited entry 1 model is checked
+  // against its effective value in `stageAccountCandidates`.
+  if (value !== null && patch.accountProfileId != null && patch.accountProfileId === value && patch.model === patch.fallbackModel) {
+    throw new Error(fallbackAccountCollision(stage));
   }
 }
 
@@ -205,8 +215,7 @@ export function validateProjectFallbackAccount(
     if (patch?.fallbackModel == null) {
       throw new Error(`${stage}.fallbackAccountProfileId requires ${stage}.fallbackModel`);
     }
-    const profile = profileById.get(fallbackAccountProfileId);
-    if (!profile) {
+    if (!profileById.has(fallbackAccountProfileId)) {
       throw new Error(`${stage}.fallbackAccountProfileId does not reference a known profile`);
     }
     const input: ResolveStageAgentConfigInput = {
@@ -217,14 +226,9 @@ export function validateProjectFallbackAccount(
       requireFallbackAccount: true,
     };
     // Validation forms the named entry as row 2 would, before any issue has a row.
-    const { entries, check } = stageAccountCandidates({ ...input, abTestRows: { [stage]: "second" } }, stage, profileById);
-    const primary = entries[0];
-    if (primary.accountProfileId === fallbackAccountProfileId) {
-      throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
-    }
-    const fallbackEntry = entries[1];
-    const reason = fallbackEntry ? check(fallbackEntry, 1) : "resolution_failed";
-    if (reason) throw new StageAccountError(stage, reason);
+    // `stageAccountCandidates` refuses the entry only when its account and effective model
+    // both equal entry 1's, so a shared account with another model is accepted here.
+    stageAccountCandidates({ ...input, abTestRows: { [stage]: "second" } }, stage, profileById);
   }
 }
 
@@ -437,22 +441,24 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
     return { ...entry, ...(index === 0 ? resolved.selection : {}), profileRevision: p?.revision ?? 0,
       agent: index === 0 ? resolved.selection.agent : p?.agent!, provider: index === 0 ? resolved.selection.provider : p?.provider!, authMode: p?.authMode! };
   });
-  const fallbackCollision = fallbackAccountProfileId != null && entries[1]?.accountProfileId === entries[0].accountProfileId;
+  // A named fallback on entry 1's account is the other A/B row, so it needs its own model;
+  // an identical account and model cannot help after a usage limit or an auth failure.
+  const sharedAccount = fallbackAccountProfileId != null && entries[1]?.accountProfileId === entries[0].accountProfileId;
+  const secondModel = entries[1] && (entries[1].model.trim() ? entries[1].model : entries[0].model);
+  const identical = sharedAccount && secondModel === entries[0].model;
   const check = (entry: StageAccount, index?: number): AccountFailure | null => {
-    if (fallbackCollision && index === 1) return "resolution_failed";
+    if (identical && index === 1) return "resolution_failed";
     const p = profileById.get(entry.accountProfileId);
     try { if (!p) throw new Error(); validateAgentProvider(stage, { ...resolved.selection, ...entry }, p); }
     catch { return "resolution_failed"; }
     return input.checkAccount?.(entry) ?? null;
   };
-  if (fallbackAccountProfileId != null) {
-    if (fallbackCollision && input.requireFallbackAccount) {
-      throw new Error(`${stage}.fallbackAccountProfileId must differ from the account of entry 1`);
-    }
+  if (fallbackAccountProfileId != null && input.requireFallbackAccount) {
+    if (identical) throw new Error(fallbackAccountCollision(stage));
     const reason = check(entries[1], 1);
-    if (reason && input.requireFallbackAccount) throw new StageAccountError(stage, reason);
+    if (reason) throw new StageAccountError(stage, reason);
   }
-  return { resolved, entries, check };
+  return { resolved, entries, check, sharedAccount };
 }
 
 /** Inspect only this stage's second entry; unrelated stages may have unusable primaries. */
@@ -491,7 +497,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
   const accountFallbacks: ConfiguredStageResolution["accountFallbacks"] = {};
   for (const stage of STAGE_NAMES) {
     const defaults = defaultsStage(input, stage);
-    const { resolved, entries, check } = stageAccountCandidates(input, stage, profileById);
+    const { resolved, entries, check, sharedAccount } = stageAccountCandidates(input, stage, profileById);
     const projectFallback = input.projectConfig.stages?.[stage]?.fallbackModel;
     const namedFallbackAccountProfileId = input.projectConfig.stages?.[stage]?.fallbackAccountProfileId;
     const fallbackAccountProfileId = isAbTestStage(stage) && usesNamedFallbackAccount(input, stage)
@@ -509,7 +515,12 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     const candidates = secondRow
       ? entries.map(entry => ({ ...entry, model: entry.model.trim() ? entry.model : entries[0].model })).slice(1)
       : entries;
-    const choice = chooseStageAccount(candidates, secondRow ? (entry, index) => check(entry, index + 1) : check);
+    // A named fallback on entry 1's account is the other A/B row only: a run that is not
+    // row 2 never selects it and never lists it as an account fallback. A row 2 run accepts
+    // it as its selection, and its candidates already start at entry 2.
+    const choice = chooseStageAccount(candidates, secondRow
+      ? (entry, index) => check(entry, index + 1)
+      : (entry, index) => sharedAccount && index === 1 ? "resolution_failed" : check(entry, index));
     if (secondRow && choice.chosen) {
       choice.chosen.index += 1;
       for (const skipped of choice.skipped) skipped.index += 1;
@@ -532,7 +543,9 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     // row, then the remaining accounts. A row 2 run starts its candidates at entry 2, so
     // entry 1 is prepended when it passes its check. Entry 1 is the account the operator
     // selected as the main one, so it stays in front of the list whatever its auth mode,
-    // as does a named fallback account. Copy exactly the six `StageAccount` keys:
+    // as does a named fallback account. An entry on entry 1's own account is the other A/B
+    // row alone: it is never prepended (the accounts are equal) and row 1 never lists it.
+    // Copy exactly the six `StageAccount` keys:
     // entry 1 in `entries` also carries `invocationTimeoutMs`, which `copyAccountFallbacks`
     // refuses, so spreading it would make every row-2 launch fail.
     if (secondRow) {

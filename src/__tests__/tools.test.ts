@@ -3844,11 +3844,42 @@ describe("model administration acceptance through shared actions", () => {
     });
   });
 
+  it.each(["legacy", "configured"] as const)("stores a fallback account shared with entry 1 in %s mode through set_project_stage", async mode => {
+    const { store, tools } = await setup();
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
+    if (mode === "configured") store.setProjectConfigured("AII", true);
+    const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
+      teamKey: "AII", stage: "implementation", fallbackAccountProfileId: "health-test", fallbackModel: "second-model",
+    });
+    expect(result.isError).toBeUndefined();
+    expect(store.getProjectStageConfig("AII")!.config.stages!.implementation).toMatchObject({
+      fallbackAccountProfileId: "health-test", fallbackModel: "second-model",
+    });
+  });
+
+  it("refuses a shared-account fallback with entry 1's model through set_project_stage", async () => {
+    const { store, tools } = await setup();
+    store.saveAccountProfileRevision(makeStageAgentProfile());
+    store.setOrchestratorDefaults(makeStageAgentDefaults());
+    const before = store.setProjectStageConfig("AII", { version: 1, mode: "legacy" }, "seed");
+    const result = await invokeModelTool(tools.setProjectStageTool, "set_project_stage", {
+      teamKey: "AII", stage: "implementation", fallbackAccountProfileId: "health-test", fallbackModel: "test-model",
+    });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      status: 400,
+      body: { error: "implementation.fallbackAccountProfileId must differ from the account of entry 1 when fallbackModel equals the model of entry 1" },
+    });
+    expect(store.getProjectStageConfig("AII")).toEqual(before);
+  });
+
   it.each([
     { name: "unknown profile", patch: { fallbackAccountProfileId: "missing", fallbackModel: "m" } },
     { name: "disabled profile", patch: { fallbackAccountProfileId: "disabled", fallbackModel: "m" } },
     { name: "missing model", patch: { fallbackAccountProfileId: "fallback" } },
-    { name: "entry 1 account", patch: { fallbackAccountProfileId: "health-test", fallbackModel: "m" } },
+    { name: "entry 1 account", patch: { fallbackAccountProfileId: "health-test", fallbackModel: "test-model" } },
     { name: "review missing model", stage: "review", patch: { fallbackAccountProfileId: "fallback" } },
   ])("matches the admin route refusal for $name through set_project_stage", async ({ stage = "implementation", patch }) => {
     const { admin, store, tools, deps } = await setup();
