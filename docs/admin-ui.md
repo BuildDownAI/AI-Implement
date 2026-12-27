@@ -110,7 +110,12 @@ and the active account profiles as options. Saving it with **Save agent settings
 stores `fallbackAccountProfileId`; Inherit clears it with `null`. The fallback model
 hint explains that without a fallback account the model is the overload fallback for
 the rest of the run, while with one it runs on that account as the first fallback and
-as row 2 of the A/B test. Stored profile IDs and identities are escaped as text.
+as row 2 of the A/B test. The fallback account may be the stage's own account when the
+fallback model differs from the stage's model. That entry is then row 2 of the A/B test
+only: row 1 never selects it and never lists it as an account or overload fallback, and
+the same account with the same model is refused. See
+[stage agent configuration](stage-agent-configuration.md#defaults-overrides-and-the-account-list)
+for the resolution rule. Stored profile IDs and identities are escaped as text.
 
 ### The stub routes
 
