@@ -65,6 +65,11 @@ export interface ReviewerPromptInput {
   humanComments?: string;
   /** Guarded past lessons for context only, not acceptance criteria. */
   pastLessons?: string;
+  /**
+   * Callers and readers of the names the diff changes. Code builds it from `git grep`, and it is
+   * empty when the diff declares no names. It is PR-branch text, so a prompt must guard it.
+   */
+  callerTrace?: string;
 }
 
 /**
