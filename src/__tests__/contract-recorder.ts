@@ -163,6 +163,7 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   create_issue: "src/__tests__/project-tools-contract.test.ts",
   list_projects: "src/__tests__/project-tools-contract.test.ts",
   get_issue_dispatch_status: "src/__tests__/project-tools-contract.test.ts",
+  update_project_settings: "src/__tests__/project-tools-contract.test.ts",
   list_orchestrator_tools: "src/__tests__/fixed-tools-contract.test.ts",
   call_orchestrator_tool: "src/__tests__/fixed-tools-contract.test.ts",
 };

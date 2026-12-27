@@ -2854,6 +2854,7 @@ describe("migrated write handlers (AII-713)", () => {
       expect(JSON.parse(result.content[0].text)).toEqual({
         teamKey: "AII", dryRun: false, changed: { maxTurns: { from: 12, to: 30 } },
       });
+      expect(result.structuredContent).toEqual(JSON.parse(result.content[0].text));
       expect(runCalls).toEqual([{
         name: "update-project-settings",
         options: { maxRetryAttempts: 1 },
@@ -2862,20 +2863,28 @@ describe("migrated write handlers (AII-713)", () => {
     });
 
     it.each([
-      ["no-settings", { ok: false, code: "no-settings" }],
-      ["mapping-not-found", { ok: false, code: "mapping-not-found" }],
-    ] as const)("returns the bare refusal %s", async (text, result) => {
+      ["no-settings", 400, { ok: false, code: "no-settings" }],
+      ["mapping-not-found", 404, { ok: false, code: "mapping-not-found" }],
+    ] as const)("returns the bare refusal %s", async (text, status, result) => {
       vi.mocked(updateProjectSettingsAction).mockReturnValue(result);
       expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
         caller: admin, args: { teamKey: "AII", settings: { maxTurns: 30 } },
-      })).toEqual({ isError: true, content: [{ type: "text", text }] });
+      })).toEqual({
+        isError: true,
+        structuredContent: { refused: { status, error: text } },
+        content: [{ type: "text", text }],
+      });
     });
 
     it("returns the save's own message for a refused value", async () => {
       vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "invalid", error: "CPUs must be a whole number of 1 or more." });
       expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
         caller: admin, args: { teamKey: "AII", settings: { machineCpus: 0 } },
-      })).toEqual({ isError: true, content: [{ type: "text", text: "CPUs must be a whole number of 1 or more." }] });
+      })).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 400, error: "CPUs must be a whole number of 1 or more." } },
+        content: [{ type: "text", text: "CPUs must be a whole number of 1 or more." }],
+      });
     });
 
     it("prefixes a Fly refusal with fly-not-eligible", async () => {
@@ -2884,7 +2893,11 @@ describe("migrated write handlers (AII-713)", () => {
       });
       expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {
         caller: admin, args: { teamKey: "AII", settings: { executionMode: "fly-machines" } },
-      })).toEqual({ isError: true, content: [{ type: "text", text: "fly-not-eligible: no Fly sessions app configured (FLY_SESSIONS_APP)" }] });
+      })).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 409, error: "fly-not-eligible" } },
+        content: [{ type: "text", text: "fly-not-eligible: no Fly sessions app configured (FLY_SESSIONS_APP)" }],
+      });
     });
 
     it("passes dryRun: true through and omits syncJobId when the action returns none", async () => {
@@ -2897,6 +2910,8 @@ describe("migrated write handlers (AII-713)", () => {
       expect(updateProjectSettingsAction).toHaveBeenCalledWith("AII", { maxTurns: 30 }, true, expect.any(Object), expect.any(Object));
       expect(JSON.parse(result.content[0].text)).not.toHaveProperty("syncJobId");
       expect(JSON.parse(result.content[0].text).dryRun).toBe(true);
+      expect(result.structuredContent).not.toHaveProperty("syncJobId");
+      expect(result.structuredContent).toEqual(JSON.parse(result.content[0].text));
     });
 
     it("includes syncJobId when the action returns one", async () => {
@@ -2908,6 +2923,7 @@ describe("migrated write handlers (AII-713)", () => {
         caller: admin, args: { teamKey: "AII", settings: { workflowFile: "b.yml" } },
       });
       expect(JSON.parse(result.content[0].text)).toMatchObject({ syncJobId: 17 });
+      expect(result.structuredContent).toEqual(JSON.parse(result.content[0].text));
     });
 
     it("audits the changed field names and dryRun, never an Extra Env name or value", async () => {
@@ -2938,6 +2954,19 @@ describe("migrated write handlers (AII-713)", () => {
       expect(logSpy).toHaveBeenCalledWith(
         "[mcp] write tool=update_project_settings actor=admin@example.com role=admin result=error kind=human teamKey=AII changed=none dryRun=false",
       );
+      logSpy.mockRestore();
+    });
+
+    it("audits teamKey=invalid for a value that could forge a line", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "mapping-not-found" });
+      await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: { kind: "service", email: null, role: null, grants: ["projects"] },
+        args: { teamKey: "AII\n[mcp] write tool=forged", settings: { maxTurns: 30 } },
+      });
+      expect(logSpy.mock.calls).toEqual([[
+        "[mcp] write tool=update_project_settings actor=control-plane role=null result=error kind=service teamKey=invalid changed=none dryRun=false",
+      ]]);
       logSpy.mockRestore();
     });
 
