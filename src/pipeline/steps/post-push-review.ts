@@ -31,6 +31,7 @@ import {
   type ReviewLedgerSource,
   reviewContractFindingGates,
 } from "../review-ledger.js";
+import { traceChangedNames } from "../review-trace.js";
 import {
   buildDispositionInstructions,
   buildClosedFindingsMarker,
@@ -80,6 +81,8 @@ interface PostPushReviewInputs extends Record<string, unknown> {
   reviewWaitTimeoutMs?: number;
   ghSpawn?: (args: string[]) => SpawnResult;
   gitSpawn?: (args: string[]) => SpawnResult;
+  /** Git caller for the caller trace only; the default allows more output than `gitSpawn`. */
+  callerTraceGitSpawn?: (args: string[]) => SpawnResult;
   sleep?: (ms: number) => Promise<void>;
   /** Injectable credential refresh for tests. */
   refreshCredentials?: () => Promise<void>;
@@ -150,6 +153,8 @@ const DEFAULT_REVIEW_WAIT_POLL_MS = 5000;
 // `gh pr diff` on a large pull request can exceed Node's 1 MiB spawnSync default.
 // The review step must read the whole diff, so both default gh callers share this bound.
 const GH_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+// `git grep` for a common name can return more than the 1 MiB default, which would lose its callers.
+const CALLER_TRACE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 // November 3–10, 2026: comment p90 6m14s; retrieved check-job p90 6m53s.
 // Ten minutes leaves over three minutes of margin while keeping the wait bounded.
 const DEFAULT_REVIEW_WAIT_TIMEOUT_MS = 600_000;
@@ -238,6 +243,17 @@ function makeDefaultGitSpawn(cwd: string) {
       stdout: r.stdout?.toString() ?? "",
       stderr: r.stderr?.toString() ?? "",
       exitCode: r.status ?? 1,
+    };
+  };
+}
+
+function makeCallerTraceGitSpawn(cwd: string) {
+  return (args: string[]) => {
+    const r = spawnSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"], maxBuffer: CALLER_TRACE_MAX_BUFFER_BYTES });
+    return {
+      stdout: r.stdout?.toString() ?? "",
+      stderr: r.error ? `${r.error.message}\n${r.stderr?.toString() ?? ""}` : r.stderr?.toString() ?? "",
+      exitCode: r.error ? 1 : r.status ?? 1,
     };
   };
 }
@@ -1718,6 +1734,7 @@ async function runSelectedInternalReviewers(params: {
   diff: string;
   previousFindings: string;
   humanComments?: string;
+  callerTrace?: string;
   model: string;
   sleep: (ms: number) => Promise<void>;
   referenceRepoResults?: readonly ReferenceRepoResult[];
@@ -1796,6 +1813,7 @@ async function runSelectedInternalReviewers(params: {
           : "None.",
         humanComments: params.humanComments,
         pastLessons: params.context.data.pastLessons,
+        callerTrace: params.callerTrace,
       });
       if (params.referenceRepoResults && params.referenceRepoResults.length > 0) {
         prompt += `\n\n${buildReferenceReposSection(params.referenceRepoResults, "post-push-review")}`;
@@ -2118,6 +2136,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
   async run(context, inputs, reporter) {
     const ghSpawn = inputs.ghSpawn ?? makeDefaultGhSpawn(inputs.workspaceDir, GH_MAX_BUFFER_BYTES);
     const gitSpawn = inputs.gitSpawn ?? makeDefaultGitSpawn(inputs.workspaceDir);
+    const callerTraceGitSpawn = inputs.callerTraceGitSpawn ?? makeCallerTraceGitSpawn(inputs.workspaceDir);
     const maxIterations = inputs.maxIterations ?? DEFAULT_MAX_ITERATIONS;
     const model = inputs.model ?? context.data.model ?? DEFAULT_MODEL;
     const prNumber = String(inputs.prNumber ?? "");
@@ -2293,6 +2312,21 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         ...configuredReviewerSelection,
         ...advisoryConfigReviewers.map((reviewer) => reviewer.selection),
       ];
+      const traceStartedAt = new Date().toISOString();
+      const callerTrace = traceChangedNames(diffRes.stdout, callerTraceGitSpawn);
+      // Counts only: the trace text can be 24,000 characters. `iteration` stays out of `inputs`
+      // so this row cannot be mistaken for the pass's aggregate row.
+      await reporter.report({
+        id: `post-push-review.${iteration}.caller-trace`,
+        type: "custom",
+        status: "completed",
+        started_at: traceStartedAt,
+        ended_at: new Date().toISOString(),
+        parent_step_id: "post-push-review",
+        inputs: { prNumber },
+        outputs: { names: callerTrace.names, hits: callerTrace.hits, truncated: callerTrace.truncated },
+        logs_url: null,
+      });
       const selectedReviewerResult = await runSelectedInternalReviewers({
         context,
         reporter,
@@ -2303,6 +2337,7 @@ export const postPushReviewStep: StepModule<PostPushReviewInputs, PostPushReview
         diff: diffRes.stdout,
         previousFindings,
         humanComments,
+        callerTrace: callerTrace.text,
         model,
         sleep,
         referenceRepoResults: inputs.referenceRepoResults,
