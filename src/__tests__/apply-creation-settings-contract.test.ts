@@ -8,6 +8,7 @@ import { checkExchange, recordExchange, type Exchange } from "./contract-recorde
 
 const SECRET = "contract-test-runner-token-secret";
 const CREDENTIAL = "contract-test-oauth-token";
+const OPENROUTER_CREDENTIAL = "contract-test-openrouter-key";
 
 beforeEach(async () => {
   // A fresh database per test; the recorder imports the handlers after this reset.
@@ -151,4 +152,46 @@ it("records repo prompt files alongside stage defaults through the real route", 
     repoPromptFiles: { status: "applied" },
   });
   checkExchange("apply_creation_settings", "repo-prompt-files", recorded);
+});
+
+// The control plane sends every setting in one call and replays by exact request match, so keep this order.
+const ALL_SETTINGS = { settings: { stageDefaults: "configured", repoPromptFiles: "ignore", openRouterAccount: "adopt" } };
+
+function stubOpenRouterEnv(openRouterKey: string): void {
+  vi.stubEnv("RUNNER_TOKEN_SECRET", SECRET);
+  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+  vi.stubEnv("ANTHROPIC_API_KEY", "");
+  vi.stubEnv("OPENROUTER_API_KEY", openRouterKey);
+}
+
+it("records the OpenRouter adoption as applied then unchanged", async () => {
+  stubOpenRouterEnv(OPENROUTER_CREDENTIAL);
+  const applied = await recordExchange("apply_creation_settings", { args: ALL_SETTINGS }, { scope: "orchestrator:projects" });
+  expectResults(applied, {
+    stageDefaults: { status: "skipped", reason: "no_credential" },
+    repoPromptFiles: { status: "applied" },
+    openRouterAccount: { status: "applied" },
+  });
+  expect(JSON.stringify(applied)).not.toContain(OPENROUTER_CREDENTIAL);
+  checkExchange("apply_creation_settings", "openrouter-applied", applied);
+
+  const unchanged = await recordExchange("apply_creation_settings", { args: ALL_SETTINGS }, { scope: "orchestrator:projects" });
+  expectResults(unchanged, {
+    stageDefaults: { status: "skipped", reason: "no_credential" },
+    repoPromptFiles: { status: "unchanged" },
+    openRouterAccount: { status: "unchanged" },
+  });
+  expect(JSON.stringify(unchanged)).not.toContain(OPENROUTER_CREDENTIAL);
+  checkExchange("apply_creation_settings", "openrouter-unchanged", unchanged);
+});
+
+it("records a missing OpenRouter key as skipped no_credential", async () => {
+  stubOpenRouterEnv("");
+  const recorded = await recordExchange("apply_creation_settings", { args: ALL_SETTINGS }, { scope: "orchestrator:projects" });
+  expectResults(recorded, {
+    stageDefaults: { status: "skipped", reason: "no_credential" },
+    repoPromptFiles: { status: "applied" },
+    openRouterAccount: { status: "skipped", reason: "no_credential" },
+  });
+  checkExchange("apply_creation_settings", "openrouter-no-credential", recorded);
 });

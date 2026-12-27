@@ -16,7 +16,7 @@ On Models & providers an admin adds a profile with the form (`POST /api/model-ac
 | Provider | `anthropic`, `openai`, `openrouter` or `bedrock` |
 | Authentication | `anthropic-api-key`, `openai-api-key`, `openrouter-api-key`, `codex-subscription`, `claude-subscription` or `bedrock` |
 
-To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it. The badge shows **set** after saving; the saved key is never displayed. OpenRouter has no environment credential to import. Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
+To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it. The badge shows **set** after saving; the saved key is never displayed. The orchestrator can also create both OpenRouter profiles from `OPENROUTER_API_KEY` in its own environment (see [Adopt the OpenRouter key](#adopt-the-openrouter-key)). Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
 
 The page makes the profile ID from the Name: lowercase, each run outside `[a-z0-9._-]` replaced by `-`, leading and trailing hyphens removed, then leading punctuation removed so the ID starts with a letter or digit. It cuts the result to 64 characters and uses `account` when nothing is left. When an ID is loaded already, it adds `-2`, `-3`, …, shortening the base so the entire ID stays within 64 characters. If another admin creates the same ID before submission, the form shows the route's error message.
 
@@ -127,7 +127,7 @@ Import and remove API-key and Bedrock credentials with `secret-import` and `secr
 
 ### OpenRouter API credentials
 
-`OPENROUTER_API_KEY` is a reserved name; do not use it in a project's Extra Env or as a forwarded secret name.
+`OPENROUTER_API_KEY` is a reserved name; do not use it in a project's Extra Env or as a forwarded secret name. The orchestrator's own Fly secret of the same name is separate: it is read only to [adopt the key](#adopt-the-openrouter-key).
 
 For an `openrouter-api-key` profile, the selected model environment contains these four values:
 
@@ -251,6 +251,45 @@ repair logic. When replacing legacy defaults, `adopt-env` repairs a missing or
 unreadable credential from the environment before configuring the stages;
 already configured defaults remain a no-op, so use the tool to repair their
 credential.
+
+### Adopt the OpenRouter key
+
+The creation setting `openRouterAccount`, with the one value `adopt`, stores the
+orchestrator's `OPENROUTER_API_KEY` as two active `openrouter-api-key` profiles:
+
+| Profile id | Agent |
+|---|---|
+| `adopted-env-openrouter-claude` | `claude` |
+| `adopted-env-openrouter-codex` | `codex` |
+
+Call `apply_creation_settings` with
+`{ "args": { "settings": { "openRouterAccount": "adopt" } } }`. On Fly, set the key
+as a secret on the orchestrator app and call the tool after the machine restarts.
+Never send the key as a tool argument, because Restate journals tool arguments.
+
+Each profile holds its own encrypted copy at `model-account:<profile-id>`, under
+the same `RUNNER_TOKEN_SECRET` rule as the Claude adoption. The setting is
+independent of `stageDefaults`, works whether or not defaults are configured, and
+sets no stage default or model: select the profiles per project or in the
+orchestrator defaults.
+
+| Answer | Meaning |
+|---|---|
+| `applied` | A profile was created, or a stored copy was written because it was missing, unreadable, or differed from the environment key |
+| `unchanged` | Both stored copies already match the environment key |
+| `skipped` / `no_credential` | `OPENROUTER_API_KEY` is not set |
+| `skipped` / `adopted_profile_disabled` | One or both adopted profiles are disabled or archived |
+| `skipped` / `resolution_failed` | `RUNNER_TOKEN_SECRET` is not set, an adopted id or reference is already used by something else, or storage failed |
+| `unsupported` / `invalid_value` | The value is not `adopt` |
+
+A `skipped` or `unsupported` answer changes nothing; both profiles are written in
+one transaction.
+
+- To change the key, change the environment secret and apply the setting again.
+  The environment key also replaces a value an admin set on an adopted profile.
+- Removing only a stored key does not last: the next apply stores it again.
+  Disabling either profile stops the adoption of both, so the other one also
+  keeps its old key until both are active or an admin sets its key by hand.
 
 ## Adopting existing projects
 

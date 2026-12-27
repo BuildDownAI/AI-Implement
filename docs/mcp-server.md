@@ -274,8 +274,12 @@ side effect runs in one journaled `ctx.run` step under the one-attempt retry pol
 invocation does not apply the settings again.
 
 Recorded schema and exchanges (`applied`, `unchanged`, `no-credential`,
-`unknown-setting`, `invalid-args`, `read-scope-refused`) live in
+`unknown-setting`, `invalid-args`, `read-scope-refused`, `repo-prompt-files`,
+`openrouter-applied`, `openrouter-unchanged`, `openrouter-no-credential`) live in
 [contracts/apply_creation_settings/](contracts/apply_creation_settings/).
+The three `openrouter-*` exchanges send `stageDefaults`, `repoPromptFiles` and
+`openRouterAccount` together, and the scenario name states the result of
+`openRouterAccount`.
 `src/__tests__/apply-creation-settings-contract.test.ts` checks them; regenerate
 with `UPDATE_CONTRACT_FIXTURES=1`. The control-plane consumer copies these files.
 
