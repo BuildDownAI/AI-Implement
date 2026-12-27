@@ -1,0 +1,55 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "BASE",
+      "settings": {
+        "reviewers": [
+          {
+            "id": "gap-analysis",
+            "gates": true
+          },
+          {
+            "id": "code-review",
+            "gates": true
+          },
+          {
+            "id": "review-check",
+            "gates": true
+          }
+        ]
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"teamKey\":\"BASE\",\"dryRun\":false,\"changed\":{\"reviewers\":{\"from\":null,\"to\":[{\"id\":\"gap-analysis\",\"gates\":true},{\"id\":\"code-review\",\"gates\":true},{\"id\":\"review-check\",\"gates\":true}]}}}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "BASE",
+      "dryRun": false,
+      "changed": {
+        "reviewers": {
+          "from": null,
+          "to": [
+            {
+              "id": "gap-analysis",
+              "gates": true
+            },
+            {
+              "id": "code-review",
+              "gates": true
+            },
+            {
+              "id": "review-check",
+              "gates": true
+            }
+          ]
+        }
+      }
+    }
+  }
+}

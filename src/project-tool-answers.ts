@@ -51,6 +51,15 @@ export const IssueDispatchStatusAnswerSchema = z.object({
   recentDispatches: z.array(DispatchSummarySchema),
 });
 
+/** `update_project_settings`: `changed` is empty when the call changes nothing. */
+export const UpdateProjectSettingsAnswerSchema = z.object({
+  teamKey: z.string(),
+  dryRun: z.boolean(),
+  changed: z.record(z.string(), z.object({ from: z.unknown(), to: z.unknown() })),
+  syncJobId: z.number().optional(),
+});
+
+export type UpdateProjectSettingsAnswer = z.infer<typeof UpdateProjectSettingsAnswerSchema>;
 export type AddProjectAnswer = z.infer<typeof AddProjectAnswerSchema>;
 export type ListProjectsAnswer = z.infer<typeof ListProjectsAnswerSchema>;
 export type CreateIssueAnswer = z.infer<typeof CreateIssueAnswerSchema>;
