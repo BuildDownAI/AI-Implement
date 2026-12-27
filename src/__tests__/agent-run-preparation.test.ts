@@ -1133,6 +1133,66 @@ describe("explicit A/B rows", () => {
       ["fallback", "project-fallback"], ["brk", "second"], ["sub", "third"],
     ]);
   });
+
+  it("prepares row 1 and row 2 on one account with two models, one binding each", async () => {
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = {
+      invocationTimeoutMs: 60_000,
+      accounts: [{ accountProfileId: "api", model: "first" }, { accountProfileId: "sub", model: "third" }],
+    };
+    store.setOrchestratorDefaults(config);
+    optIn();
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: {
+      fallbackAccountProfileId: "api", fallbackModel: "second",
+    } } });
+
+    const row1 = ready(await prep.prepareAgentRun(request({
+      dispatchId: "shared-row-1", abTests: [{ stage: "implementation", row: "first", issueId: "issue" }],
+    }), deps));
+    expect(row1.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(row1.accountFallbacks?.implementation?.map(entry => entry.accountProfileId)).toEqual(["sub"]);
+    expect(row1.takeBootstrap()!.bindings.filter(binding => binding.stage === "implementation" && binding.profileId === "api")).toHaveLength(1);
+
+    const noRow = ready(await prep.prepareAgentRun(request({ dispatchId: "shared-no-row" }), deps));
+    expect(noRow.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
+    expect(noRow.accountFallbacks?.implementation?.map(entry => entry.accountProfileId)).toEqual(["sub"]);
+
+    const row2 = ready(await prep.prepareAgentRun(request({
+      dispatchId: "shared-row-2", abTests: [{ stage: "implementation", row: "second", issueId: "issue" }],
+    }), deps));
+    expect(row2.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "second" });
+    expect(row2.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    expect(row2.accountFallbacks?.implementation?.map(entry => entry.accountProfileId)).toEqual(["sub"]);
+    expect(prep.loadStoredAbTests("shared-row-2")).toEqual([
+      { stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 },
+    ]);
+    expect(row2.takeBootstrap()!.bindings.filter(binding => binding.stage === "implementation" && binding.profileId === "api")).toHaveLength(1);
+  });
+
+  it("runs row 1 and falls back with no-second-row when a defaults change makes the models equal", async () => {
+    const config = store.getOrchestratorDefaults()!.config;
+    config.stages!.implementation = { invocationTimeoutMs: 60_000, accounts: [{ accountProfileId: "api", model: "first" }] };
+    store.setOrchestratorDefaults(config);
+    optIn();
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: { implementation: {
+      fallbackAccountProfileId: "api", fallbackModel: "second",
+    } } });
+    const changed = store.getOrchestratorDefaults()!.config;
+    changed.stages!.implementation = { ...changed.stages!.implementation!, accounts: [{ accountProfileId: "api", model: "second" }] };
+    store.setOrchestratorDefaults(changed);
+
+    const row1 = ready(await prep.prepareAgentRun(request({
+      dispatchId: "equal-row-1", abTests: [{ stage: "implementation", row: "first", issueId: "issue" }],
+    }), deps));
+    expect(row1.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "second" });
+    const row2 = ready(await prep.prepareAgentRun(request({
+      dispatchId: "equal-row-2", abTests: [{ stage: "implementation", row: "second", issueId: "issue" }],
+    }), deps));
+    expect(row2.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "second" });
+    expect(prep.loadStoredAbTests("equal-row-2")).toEqual([
+      { stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 },
+    ]);
+  });
 });
 
 describe("loadStoredAbTests", () => {

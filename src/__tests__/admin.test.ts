@@ -8092,7 +8092,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
     for (const body of [
       { stages: { review: { fallbackAccountProfileId: "cl-fallback", fallbackModel: null } } },
       { stages: { implementation: { fallbackAccountProfileId: "cl-fallback" } } },
-      { stages: { implementation: { fallbackAccountProfileId: "oai-1", fallbackModel: "m" } } },
+      { stages: { implementation: { fallbackAccountProfileId: "oai-1", fallbackModel: "gpt-x" } } },
       { stages: { implementation: { fallbackAccountProfileId: "", fallbackModel: "m" } } },
     ]) {
       const r = await call("/api/mappings/APP/agent-config", "PUT", t, body, deps);

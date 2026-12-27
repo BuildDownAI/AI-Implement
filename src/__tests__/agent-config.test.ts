@@ -887,11 +887,109 @@ describe("project fallback account", () => {
     { name: "orchestrator defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, implementation: { ...defaults.stages!.implementation!, fallbackAccountProfileId: "claude-api" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
     { name: "review defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, review: { ...defaults.stages!.review!, fallbackAccountProfileId: "claude-api", fallbackModel: "m" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
     { name: "missing fallback model", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "claude-api" }), accountProfiles, requireFallbackAccount: true }) },
-    { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
-    { name: "inherited entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "project-first" }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "inherited entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "default-first" } }), accountProfiles, requireFallbackAccount: true }) },
     { name: "unknown profile", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "missing", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
   ])("refuses $name", ({ build }) => {
     expect(() => resolveStageAgentConfig(build() as Parameters<typeof resolveStageAgentConfig>[0])).toThrow();
+  });
+
+  it.each([
+    { name: "project entry 1 model", projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "project-first" }) },
+    { name: "inherited entry 1 model", projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "default-first" } }) },
+  ])("refuses a same-account fallback that equals entry 1's model: $name", ({ projectConfig }) => {
+    expect(() => resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, requireFallbackAccount: true }))
+      .toThrow("implementation.fallbackAccountProfileId must differ from the account of entry 1 when fallbackModel equals the model of entry 1");
+  });
+
+  it("accepts row 2 on entry 1's account with another model, as the other row only", () => {
+    const projectConfig = project({ fallbackAccountProfileId: "openai-api", fallbackModel: "project-second" });
+    const row1 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "first" } });
+    if (row1.mode !== "configured") throw new Error("expected configured");
+    expect(row1.accountEntries!.implementation!.map(e => [e.accountProfileId, e.model, e.passes, e.reason])).toEqual([
+      ["openai-api", "project-first", true, null],
+      ["openai-api", "project-second", true, null],
+      ["claude-subscription", "default-first", true, null],
+    ]);
+    expect(row1.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "project-first" });
+    expect(row1.selection.implementation).toEqual({ chosen: 0, skipped: [] });
+    // A same account cannot help after a usage limit, so it is never an account fallback.
+    expect(row1.accountFallbacks.implementation!.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+
+    const noRow = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles });
+    if (noRow.mode !== "configured") throw new Error("expected configured");
+    expect(noRow.stages.implementation).toEqual(row1.stages.implementation);
+    expect(noRow.selection.implementation).toEqual(row1.selection.implementation);
+    expect(noRow.accountFallbacks.implementation).toEqual(row1.accountFallbacks.implementation);
+
+    const row2 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "second" } });
+    if (row2.mode !== "configured") throw new Error("expected configured");
+    expect(row2.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "project-second" });
+    expect(row2.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    // Entry 1 is not prepended: the accounts are equal.
+    expect(row2.accountFallbacks.implementation!.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+  });
+
+  it("accepts an inherited entry 1 on the shared account with another model", () => {
+    const projectConfig = configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } });
+    const row1 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "first" } });
+    if (row1.mode !== "configured") throw new Error("expected configured");
+    expect(row1.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "default-first" });
+    expect(row1.accountFallbacks.implementation!.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+    const row2 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "second" } });
+    if (row2.mode !== "configured") throw new Error("expected configured");
+    expect(row2.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "inherited-second" });
+    expect(row2.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+  });
+
+  it("does not select a same-account entry 2 when entry 1 fails its check", () => {
+    const profiles = accountProfiles.map(profile => profile.id === "openai-api" ? { ...profile, disabled: true } : profile);
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaults,
+      projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } }),
+      accountProfiles: profiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.stages.implementation).toMatchObject({ accountProfileId: "claude-subscription", model: "default-first" });
+    expect(result.selection.implementation).toEqual({ chosen: 2, skipped: [
+      { index: 0, accountProfileId: "openai-api", reason: "resolution_failed" },
+      { index: 1, accountProfileId: "openai-api", reason: "resolution_failed" },
+    ] });
+    // The resolved view still reports the disabled same-account entry as failing.
+    expect(result.accountEntries!.implementation![1]).toEqual({
+      index: 1, accountProfileId: "openai-api", model: "inherited-second", passes: false, reason: "resolution_failed",
+    });
+  });
+
+  it("fails a same-account entry 2 whose profile the backend does not support", () => {
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaults,
+      projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } }),
+      accountProfiles,
+      checkAccount: entry => entry.accountProfileId === "openai-api" ? "unsupported_combination" : null,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountEntries!.implementation![1]).toEqual({
+      index: 1, accountProfileId: "openai-api", model: "inherited-second", passes: false, reason: "unsupported_combination",
+    });
+  });
+
+  it.each([
+    { stage: "planning", accountProfileId: "claude-api", fallbackModel: "planning-second" },
+    { stage: "review", accountProfileId: "claude-bedrock", fallbackModel: "review-second" },
+  ] as const)("marks no other row when $stage shares one account", ({ stage, accountProfileId, fallbackModel }) => {
+    for (const row of ["first", "second"] as const) {
+      const result = resolveStageAgentConfig({
+        orchestratorDefaults: defaults,
+        projectConfig: stage === "planning"
+          ? configuredProject({ planning: { fallbackAccountProfileId: accountProfileId, fallbackModel } })
+          : configuredProject({ review: { fallbackAccountProfileId: accountProfileId, fallbackModel } }),
+        accountProfiles,
+        abTestRows: stage === "planning" ? { planning: row } : { review: row },
+      });
+      if (result.mode !== "configured") throw new Error("expected configured");
+      expect(result.accountFallbacks[stage] ?? []).not.toContainEqual(expect.objectContaining({ otherRow: true }));
+    }
   });
 
   it("accepts a planning fallback account without applying it to the planning run", () => {
