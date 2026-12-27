@@ -18,6 +18,7 @@ import {
   EnvironmentCredentialError,
   hasDisabledAdoptedProfile,
   importEnvironmentCredentialDefaults,
+  importOpenRouterEnvironmentCredential,
 } from "./model-account-cli.js";
 
 export type CreationSettingStatus = "applied" | "unchanged" | "skipped" | "unsupported";
@@ -63,7 +64,9 @@ export function applyCreationSettings(
       ? applyStageDefaultsSafely(value, deps)
       : name === "repoPromptFiles"
         ? applyRepoPromptFilesSafely(value)
-        : { status: "unsupported", reason: "unknown_setting" },
+        : name === "openRouterAccount"
+          ? applyOpenRouterAccountSafely(value, deps)
+          : { status: "unsupported", reason: "unknown_setting" },
   ]));
   // Names and statuses only; a credential value never reaches a log line.
   const summary = Object.entries(results).map(([name, result]) => `${name}=${result.status}`).join(" ");
@@ -98,6 +101,20 @@ function applyStageDefaults(value: string, deps: CreationSettingsDeps): Creation
       importEnvironmentCredentialDefaults(deps.env, deps.secrets());
       return { status: "applied" };
     }).immediate();
+  } catch (error) {
+    return error instanceof EnvironmentCredentialError && error.status === 404
+      ? { status: "skipped", reason: "no_credential" }
+      : { status: "skipped", reason: "resolution_failed" };
+  }
+}
+
+function applyOpenRouterAccountSafely(value: string, deps: CreationSettingsDeps): CreationSettingResult {
+  if (value !== "adopt") return { status: "unsupported", reason: "invalid_value" };
+  try {
+    const outcome = importOpenRouterEnvironmentCredential(deps.env, deps.secrets());
+    return outcome === "disabled"
+      ? { status: "skipped", reason: "adopted_profile_disabled" }
+      : { status: outcome };
   } catch (error) {
     return error instanceof EnvironmentCredentialError && error.status === 404
       ? { status: "skipped", reason: "no_credential" }
