@@ -95,7 +95,6 @@ export function validateDefaultAccounts(config: StageAgentConfigurationV1, profi
     if (!patch?.accounts) continue;
     validateAccounts(patch.accounts, stage);
     const seen = new Set<string>();
-    let subscription = false;
     let first: AccountProfile | undefined;
     for (const [index, entry] of patch.accounts.entries()) {
       const context = `${stage}.accounts[${index}]`;
@@ -109,9 +108,6 @@ export function validateDefaultAccounts(config: StageAgentConfigurationV1, profi
       first ??= profile;
       if (profile.agent !== first.agent && !entry.model.trim()) throw new Error(`${context} requires a model for another agent`);
       if (profile.provider !== first.provider && !entry.model.trim()) throw new Error(`${context} requires a model for another provider`);
-      const isSubscription = profile.authMode.endsWith("subscription");
-      if (subscription && !isSubscription) throw new Error(`${context} cannot use paid API after subscription`);
-      subscription ||= isSubscription;
     }
     Object.assign(patch, patch.accounts[0], { agent: first!.agent, provider: first!.provider });
     if (patch.accounts.length === 1) delete patch.accounts;
@@ -270,10 +266,11 @@ function validateConfigShape(config: StageAgentConfigurationV1, name: string): v
   }
 }
 
-function asStageSelection(value: Partial<Record<StageSelectionField, unknown>>, stage: StageName): StageSelection {
+function asStageSelection(value: Partial<Record<StageSelectionField, unknown>>, stage: StageName, defaultsOff: boolean): StageSelection {
+  const suffix = defaultsOff ? ": the orchestrator has no stage defaults" : "";
   for (const field of STAGE_SELECTION_FIELDS) {
     if (value[field] === undefined || value[field] === null || value[field] === "") {
-      throw new Error(`${stage}.${field} is required`);
+      throw new Error(`${stage}.${field} is required${suffix}`);
     }
   }
   const selection = value as StageSelection;
@@ -364,6 +361,7 @@ function resolveStage(
   defaults: StageSelectionPatch | undefined,
   override: StageSelectionPatch | undefined,
   remainingJobMs: number | undefined,
+  defaultsOff: boolean,
 ): { selection: StageSelection; sources: Record<StageSelectionField, FieldSource> } {
   const merged: Partial<Record<StageSelectionField, unknown>> = {};
   const sources = {} as Record<StageSelectionField, FieldSource>;
@@ -377,7 +375,7 @@ function resolveStage(
     merged[field] = defaults?.[field];
     sources[field] = "orchestrator-default";
   }
-  const selection = asStageSelection(merged, stage);
+  const selection = asStageSelection(merged, stage, defaultsOff);
   if (remainingJobMs !== undefined) {
     if (!Number.isInteger(remainingJobMs) || remainingJobMs <= 0) throw new Error("remainingJobMs must be a positive integer");
     if (selection.invocationTimeoutMs > remainingJobMs) {
@@ -398,14 +396,19 @@ function usesNamedFallbackAccount(input: ResolveStageAgentConfigInput, stage: St
     || Object.prototype.hasOwnProperty.call(input.abTestRows ?? {}, stage);
 }
 
+/** A stage's orchestrator defaults, or none while the defaults are off: a legacy row supplies nothing. */
+function defaultsStage(input: ResolveStageAgentConfigInput, stage: StageName): StageSelectionPatch | undefined {
+  return input.orchestratorDefaults.mode === "configured" ? input.orchestratorDefaults.stages?.[stage] : undefined;
+}
+
 /** Shared effective merge and checks for preparation and current diagnostics. */
 function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: StageName, profileById: Map<string, AccountProfile>) {
-  const defaults = input.orchestratorDefaults.stages?.[stage];
+  const defaults = defaultsStage(input, stage);
   const override = input.projectConfig?.stages?.[stage];
   const first = defaults?.accounts?.[0];
   const firstProfile = first && profileById.get(first.accountProfileId);
   const base = first ? { ...defaults, ...first, agent: firstProfile?.agent ?? defaults?.agent ?? "claude", provider: firstProfile?.provider ?? defaults?.provider ?? "anthropic" } : defaults;
-  const resolved = resolveStage(stage, base, override, input.remainingJobMs);
+  const resolved = resolveStage(stage, base, override, input.remainingJobMs, input.orchestratorDefaults.mode !== "configured");
   const projectAccount = override?.accountProfileId != null;
   // Implementation keeps its named fallback account with the test off. Planning
   // applies its named entry only while planning is the stage under test.
@@ -423,13 +426,9 @@ function stageAccountCandidates(input: ResolveStageAgentConfigInput, stage: Stag
     // Normalize defaults before appending: blank models belong to the defaults,
     // even when their first entry is deduplicated against the project account.
     const seen = new Set(raw.map(entry => entry.accountProfileId));
-    let subscription = raw.some(entry => profileById.get(entry.accountProfileId)?.authMode.endsWith("subscription") ?? false);
     for (const entry of defaultEntries) {
       if (seen.has(entry.accountProfileId)) continue;
-      const isSubscription = profileById.get(entry.accountProfileId)?.authMode.endsWith("subscription") ?? false;
-      if (subscription && !isSubscription) continue;
       seen.add(entry.accountProfileId);
-      subscription ||= isSubscription;
       raw.push({ ...entry, model: entry.model.trim() ? entry.model : defaultEntries[0].model });
     }
   }
@@ -475,9 +474,6 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
   validateConfigShape(input.projectConfig, "projectConfig");
   if (input.projectConfig.mode === "legacy") return { mode: "legacy" };
   validateConfigShape(input.orchestratorDefaults, "orchestratorDefaults");
-  if (input.orchestratorDefaults.mode !== "configured") {
-    throw new Error("project is configured for stage agents but the orchestrator stage defaults are off");
-  }
 
   const profileById = new Map<string, AccountProfile>();
   for (const profile of input.accountProfiles) {
@@ -494,7 +490,7 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
   const selection: ConfiguredStageResolution["selection"] = {};
   const accountFallbacks: ConfiguredStageResolution["accountFallbacks"] = {};
   for (const stage of STAGE_NAMES) {
-    const defaults = input.orchestratorDefaults.stages?.[stage];
+    const defaults = defaultsStage(input, stage);
     const { resolved, entries, check } = stageAccountCandidates(input, stage, profileById);
     const projectFallback = input.projectConfig.stages?.[stage]?.fallbackModel;
     const namedFallbackAccountProfileId = input.projectConfig.stages?.[stage]?.fallbackAccountProfileId;
@@ -535,8 +531,8 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
     // One order for every stage: its own account (the chosen entry), then the other A/B
     // row, then the remaining accounts. A row 2 run starts its candidates at entry 2, so
     // entry 1 is prepended when it passes its check. Entry 1 is the account the operator
-    // selected as the main one, so the subscription→API filter never removes it, as it
-    // never removes a named fallback account. Copy exactly the six `StageAccount` keys:
+    // selected as the main one, so it stays in front of the list whatever its auth mode,
+    // as does a named fallback account. Copy exactly the six `StageAccount` keys:
     // entry 1 in `entries` also carries `invocationTimeoutMs`, which `copyAccountFallbacks`
     // refuses, so spreading it would make every row-2 launch fail.
     if (secondRow) {

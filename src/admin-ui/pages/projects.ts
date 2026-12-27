@@ -1061,7 +1061,7 @@ export const projectsScript = `
 
   function agBuildState(key, cfg, defaults, accounts) {
     var stored = (cfg && cfg.stages && typeof cfg.stages === 'object') ? cfg.stages : {};
-    var defs = (defaults && defaults.stages && typeof defaults.stages === 'object') ? defaults.stages : {};
+    var defs = (defaults && defaults.mode === 'configured' && defaults.stages && typeof defaults.stages === 'object') ? defaults.stages : {};
     agentState = { key: key, mode: cfg && cfg.mode === 'configured' ? 'configured' : 'legacy', stored: stored, defaults: defs, accounts: Array.isArray(accounts) ? accounts : [], draft: {}, abTest: {}, abTestStages: cfg && Array.isArray(cfg.abTestStages) ? cfg.abTestStages : [] };
     agAbTestStages().forEach(function (stage) {
       agentState.abTest[stage] = !!(stored[stage] && stored[stage].abTest);

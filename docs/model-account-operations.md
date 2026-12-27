@@ -254,7 +254,7 @@ credential.
 
 ## Adopting existing projects
 
-Existing projects keep their mode. To configure projects without a stored row, an operator can run `adopt-projects`; for a stored legacy row, use `set_project_agent_mode`:
+Existing projects keep their mode. To configure projects without a stored row, an operator can run `adopt-projects`, which needs configured defaults; `set_project_agent_mode` also accepts a project that sets all three stages itself, even when the defaults are off:
 
 ```bash
 npx tsx --env-file-if-exists=.env src/model-account-cli.ts adopt-projects --dry-run
@@ -283,7 +283,7 @@ may use a different provider from entry 1. The same field is accepted by the
 active, compatible profile; the fallback model is not also used as an overload
 fallback on entry 1.
 
-OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile and set its write-only key on Models & providers (see [Add an account profile](#add-an-account-profile)). In orchestrator defaults, an OpenRouter entry cannot follow a subscription because a run never moves from subscription use to paid API use by itself. The operator-named project fallback account is exempt from that filter. Claude Code routing uses the environment described in [OpenRouter API credentials](#openrouter-api-credentials); Codex routing is delivered ([AII-1893](https://linear.app/eudoxus/issue/AII-1893/send-codex-through-openrouter-for-an-openrouter-account)).
+OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile and set its write-only key on Models & providers (see [Add an account profile](#add-an-account-profile)). In orchestrator defaults, an OpenRouter entry may follow a subscription in any order the operator chooses, so a plan that hits its limit can continue on the BuildDown OpenRouter account. Claude Code routing uses the environment described in [OpenRouter API credentials](#openrouter-api-credentials); Codex routing is delivered ([AII-1893](https://linear.app/eudoxus/issue/AII-1893/send-codex-through-openrouter-for-an-openrouter-account)).
 
 A provider or auth mode change requires removing the stored key first. Delete the credential,
 PATCH the profile, then store the key for its new destination. See [Stored key safety](key-safety.md).

@@ -77,16 +77,27 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
     run: ({ env, orchestratorDefaults, projectStageConfig, mappings }) => {
       const hasEnv = Boolean(env.ANTHROPIC_API_KEY || env.CLAUDE_CODE_OAUTH_TOKEN);
       const configured = orchestratorDefaults()?.config.mode === "configured";
-      if (hasEnv && !configured) return [{
-        state: "warn",
-        detail: "An environment model credential exists without configured defaults",
-        fix: "Run node dist/model-account-cli.js adopt-env.",
-      }];
       const keys = Object.keys(mappings());
-      if (!configured) return keys.length === 0
-        ? [{ state: "pass", detail: "No environment model credential or project mappings" }]
-        : [{ state: "fail", detail: "no model access configured", fix: "Configure model access and orchestrator defaults before adopting projects." }];
       const pending = keys.filter((key) => projectStageConfig(key)?.config.mode !== "configured");
+      if (!configured) {
+        // Defaults off: a project with all three stages set runs on its own stages, so a mapped
+        // set of configured projects has model access even with no environment credential.
+        if (keys.length > 0 && pending.length === 0) {
+          return [{ state: "pass", detail: "All mapped projects are configured with their own stages; orchestrator defaults are off" }];
+        }
+        if (hasEnv) return [{
+          state: "warn",
+          detail: "An environment model credential exists without configured defaults",
+          fix: "Run node dist/model-account-cli.js adopt-env.",
+        }];
+        return keys.length === 0
+          ? [{ state: "pass", detail: "No environment model credential or project mappings" }]
+          : [{
+            state: "fail",
+            detail: "no model access configured",
+            fix: "Configure model access and orchestrator defaults before adopting projects, or set all three stages of each project and switch it to configured.",
+          }];
+      }
       if (pending.length > 0) return [{
         state: "warn",
         detail: `Projects without configured model access: ${pending.join(", ")}`,
