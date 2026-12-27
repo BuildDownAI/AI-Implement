@@ -1,0 +1,44 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "BASE"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"teamKey\":\"BASE\",\"agentMode\":\"legacy\",\"revision\":null,\"accounts\":[{\"profileId\":\"adopted-env-claude-subscription\",\"agent\":\"claude\",\"provider\":\"anthropic\",\"authMode\":\"claude-subscription\",\"status\":\"active\"},{\"profileId\":\"adopted-env-openrouter-claude\",\"agent\":\"claude\",\"provider\":\"openrouter\",\"authMode\":\"openrouter-api-key\",\"status\":\"active\"},{\"profileId\":\"adopted-env-openrouter-codex\",\"agent\":\"codex\",\"provider\":\"openrouter\",\"authMode\":\"openrouter-api-key\",\"status\":\"active\"}]}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "BASE",
+      "agentMode": "legacy",
+      "revision": null,
+      "accounts": [
+        {
+          "profileId": "adopted-env-claude-subscription",
+          "agent": "claude",
+          "provider": "anthropic",
+          "authMode": "claude-subscription",
+          "status": "active"
+        },
+        {
+          "profileId": "adopted-env-openrouter-claude",
+          "agent": "claude",
+          "provider": "openrouter",
+          "authMode": "openrouter-api-key",
+          "status": "active"
+        },
+        {
+          "profileId": "adopted-env-openrouter-codex",
+          "agent": "codex",
+          "provider": "openrouter",
+          "authMode": "openrouter-api-key",
+          "status": "active"
+        }
+      ]
+    }
+  }
+}

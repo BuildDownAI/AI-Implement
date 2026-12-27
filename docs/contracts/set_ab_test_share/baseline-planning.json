@@ -1,0 +1,27 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "BASE",
+      "every": 10,
+      "stage": "planning"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"teamKey\": \"BASE\",\n  \"every\": 2,\n  \"stages\": {\n    \"planning\": 10,\n    \"implementation\": 2,\n    \"review\": 2\n  }\n}"
+      }
+    ],
+    "structuredContent": {
+      "teamKey": "BASE",
+      "every": 2,
+      "stages": {
+        "planning": 10,
+        "implementation": 2,
+        "review": 2
+      }
+    }
+  }
+}

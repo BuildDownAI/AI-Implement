@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "BASE",
+      "mode": "configured"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"teamKey\":\"BASE\",\"agentMode\":\"configured\"}"
+      }
+    ]
+  }
+}
