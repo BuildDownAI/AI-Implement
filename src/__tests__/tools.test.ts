@@ -2957,6 +2957,19 @@ describe("migrated write handlers (AII-713)", () => {
       logSpy.mockRestore();
     });
 
+    it("audits teamKey=invalid for a value that could forge a line", async () => {
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.mocked(updateProjectSettingsAction).mockReturnValue({ ok: false, code: "mapping-not-found" });
+      await updateProjectSettingsTool(fakeContext("update_project_settings"), {
+        caller: { kind: "service", email: null, role: null, grants: ["projects"] },
+        args: { teamKey: "AII\n[mcp] write tool=forged", settings: { maxTurns: 30 } },
+      });
+      expect(logSpy.mock.calls).toEqual([[
+        "[mcp] write tool=update_project_settings actor=control-plane role=null result=error kind=service teamKey=invalid changed=none dryRun=false",
+      ]]);
+      logSpy.mockRestore();
+    });
+
     it("refuses a caller without the admin role before the action runs", async () => {
       vi.mocked(updateProjectSettingsAction).mockClear();
       expect(await updateProjectSettingsTool(fakeContext("update_project_settings"), {

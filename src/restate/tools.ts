@@ -2602,7 +2602,7 @@ export const updateProjectSettingsTool = tool(
     operation: "write",
     auditDetail: (input, response) => {
       const names = updateProjectSettingsChangedNames(response);
-      return `teamKey=${input.args.teamKey} changed=${names.length ? names.join(",") : "none"} dryRun=${input.args.dryRun === true}`;
+      return `teamKey=${auditValue(input.args.teamKey)} changed=${names.length ? names.join(",") : "none"} dryRun=${input.args.dryRun === true}`;
     },
   },
   async (ctx, input): Promise<ToolResponse> => {
