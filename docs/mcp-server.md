@@ -242,6 +242,10 @@ Recorded schema and exchanges (`set-configured`, `resolution-failed`,
 `read-scope-refused`) live in [contracts/set_project_agent_mode/](contracts/set_project_agent_mode/).
 `src/__tests__/set-project-agent-mode-contract.test.ts` checks them; regenerate
 with `UPDATE_CONTRACT_FIXTURES=1`. CON-137 takes these files after this repo ships.
+The `baseline` exchange (team key `BASE`, mode `configured`) belongs to the
+[BuildDown baseline](#builddown-baseline-recordings) sequence and is recorded by
+`src/__tests__/model-setup-contract.test.ts`; the recorder's regenerate hint still
+names the other file.
 
 ### Creation settings
 
@@ -343,6 +347,40 @@ Recorded argument schemas and exchanges live in
 `provider-merge-<backend>` recordings use literal maps, never the built-in defaults;
 the provider-merge scenarios replace `body.provider` of `test/merge-model` and keep
 `test/current-model`.
+
+### BuildDown baseline recordings
+
+Thirteen `baseline-*` exchanges record what the control plane sends when it applies
+the BuildDown baseline to a project ([AII-2601](https://linear.app/eudoxus/issue/AII-2601),
+[CON-317](https://linear.app/eudoxus/issue/CON-317), consumer CON-350). They are
+recorded by `src/__tests__/model-setup-contract.test.ts`, which the recorder's
+regenerate hint names for every tool but `set_project_agent_mode`. The project-tool
+requests use team key `BASE`; the three `get_model_settings` requests are exactly
+`{ backend }` because that strict schema has no `teamKey`. Where two exchanges share a
+request, the control plane selects one by scenario name: the three
+`get_project_stage_settings` baseline reads all send `{ teamKey: "BASE" }`.
+
+- One test case, one database, with stage defaults off and no defaults row: a project
+  `BASE` in mode `legacy` with the two active OpenRouter accounts
+  `adopted-env-openrouter-claude` and `adopted-env-openrouter-codex` records, in order,
+  `get_project_stage_settings/baseline-openrouter.json`, the three
+  `set_project_stage/baseline-planning.json`, `baseline-implementation.json` and
+  `baseline-review.json` saves, `set_project_agent_mode/baseline.json` (mode
+  `configured`), and the three `set_ab_test_share/baseline-<stage>.json` saves at
+  `every: 10`. Every stage carries `abTest: true` and `invocationTimeoutMs: 5400000`;
+  each save overlays one stage and keeps the earlier ones. The three stage saves answer
+  revisions 1, 2 and 3 with different `configRevisionId` values; the third share answer
+  shows all three stages at 10. The fixed `randomUUID` sequence gives the five config
+  revisions of the sequence their own ids.
+- Two single-read cases, each in a new database with no stage set, record
+  `get_project_stage_settings/baseline-claude-plan.json` (the two OpenRouter accounts
+  plus `adopted-env-claude-subscription`) and `baseline-both-plans.json` (those three
+  plus the `customer-chatgpt-plan` `codex-subscription` profile).
+- `get_model_settings/baseline-<backend>.json` for `fly-machines`, `github-actions` and
+  `local-docker` records a literal map holding only `deepseek/deepseek-v4.1-flash-1017`,
+  with `contextTokens: 1000000` and the OpenRouter `body.provider` limit the control
+  plane sends. The control plane reads this answer before it saves the baseline stages;
+  with it, it has nothing to save.
 
 ### Project tools
 

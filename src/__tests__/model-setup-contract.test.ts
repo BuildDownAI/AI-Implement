@@ -1,8 +1,10 @@
-// The recorded exchanges of the six model setup tools (AII-2520): each
-// docs/contracts/<tool>/<scenario>.json holds one `{ request, status, response }` made through
-// the real route as the control-plane `service` caller — the request body, the HTTP status, and
-// the exact response body the route returns (the MCP envelope included). The control plane
-// copies these files, so a change to an answer must change them on purpose:
+// The recorded exchanges of the six model setup tools (AII-2520) and the `baseline-*`
+// exchanges the control plane replays when it applies the BuildDown baseline to a project
+// (AII-2601, CON-350): each docs/contracts/<tool>/<scenario>.json holds one
+// `{ request, status, response }` made through the real route as the control-plane `service`
+// caller — the request body, the HTTP status, and the exact response body the route returns
+// (the MCP envelope included). The control plane copies these files, so a change to an answer
+// must change them on purpose:
 // regenerate with UPDATE_CONTRACT_FIXTURES=1 npx vitest run src/__tests__/model-setup-contract.test.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,13 +32,26 @@ import { checkExchange, recordExchange, type Exchange } from "./contract-recorde
 
 const T = 1_800_000_000_000;
 // `appendConfig` mints a UUID and stamps `Date.now()`; the recorded file must not change per run.
-const { CONFIG_REVISION_ID } = vi.hoisted(() => ({
+// `revisionIds` supplies a fixed sequence for a test case that writes several config revisions in
+// one database; a test that does not push ids keeps the one constant, so every existing recording
+// stays as it was.
+const { CONFIG_REVISION_ID, revisionIds } = vi.hoisted(() => ({
   CONFIG_REVISION_ID: "11111111-1111-4111-8111-111111111111",
+  revisionIds: [] as string[],
 }));
 vi.mock("node:crypto", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:crypto")>();
-  return { ...actual, randomUUID: () => CONFIG_REVISION_ID };
+  return { ...actual, randomUUID: () => revisionIds.shift() ?? CONFIG_REVISION_ID };
 });
+
+/** One id per config revision the baseline sequence writes: three stage saves, the defaults row, then the mode row. */
+const BASELINE_REVISION_IDS = [
+  "22222222-2222-4222-8222-222222222201",
+  "22222222-2222-4222-8222-222222222202",
+  "22222222-2222-4222-8222-222222222203",
+  "22222222-2222-4222-8222-222222222204",
+  "22222222-2222-4222-8222-222222222205",
+];
 
 /**
  * Literal maps, never `DEFAULT_MODEL_SETTINGS`: a later change of the default must not change
@@ -46,6 +61,30 @@ const MERGE_FIXTURE_MAP = {
   "test/merge-model": { contextTokens: 1000000, env: { CLAUDE_CODE_EFFORT_LEVEL: "low" } },
   "test/current-model": { contextTokens: 1000000, body: { provider: { only: ["cohere/fp8"], allow_fallbacks: true } } },
 };
+
+/**
+ * The one open model the control plane's baseline provider lists reach. A literal map, never
+ * `DEFAULT_MODEL_SETTINGS`: the control plane reads this answer before it saves the baseline
+ * stages and has nothing to save, so the recorded file must not follow a later default change.
+ */
+const BASELINE_MODEL_MAP = {
+  "deepseek/deepseek-v4.1-flash-1017": {
+    contextTokens: 1000000,
+    body: { provider: {
+      only: ["cohere/fp8", "deepinfra/fp8", "morph/fp8", "inference-net/us"],
+      order: ["cohere/fp8", "deepinfra/fp8", "morph/fp8", "inference-net/us"],
+      allow_fallbacks: true,
+    } },
+  },
+};
+
+/** The active accounts the baseline recordings read; `get_project_stage_settings` lists them by profile id. */
+const BASELINE_PROFILES = {
+  openrouterClaude: { profileId: "adopted-env-openrouter-claude", agent: "claude", provider: "openrouter", authMode: "openrouter-api-key" },
+  openrouterCodex: { profileId: "adopted-env-openrouter-codex", agent: "codex", provider: "openrouter", authMode: "openrouter-api-key" },
+  claudeSubscription: { profileId: "adopted-env-claude-subscription", agent: "claude", provider: "anthropic", authMode: "claude-subscription" },
+  chatgptPlan: { profileId: "customer-chatgpt-plan", agent: "codex", provider: "openai", authMode: "codex-subscription" },
+} as const;
 
 /** The ordinary model write uses another id, so its request body never matches a `provider-merge-*` one. */
 const ORDINARY_MODEL = "test/set-model";
@@ -76,11 +115,12 @@ beforeEach(async () => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  revisionIds.length = 0;
 });
 
-/** The fake `ModelSettings` object: reads the literal map and replaces one entry per save. */
-function modelSettingsClient() {
-  let map = structuredClone(MERGE_FIXTURE_MAP) as Record<string, unknown>;
+/** The fake `ModelSettings` object: reads the given literal map and replaces one entry per save. */
+function modelSettingsClient(fixture: Record<string, unknown> = MERGE_FIXTURE_MAP) {
+  let map = structuredClone(fixture);
   return {
     get: async () => structuredClone(map),
     set: async ({ model, entry }: { model: string; entry: unknown }) => {
@@ -141,6 +181,24 @@ function expectRefusal(recorded: Exchange, status: number, error: string, code?:
   });
 }
 
+/** Map project `BASE` and store the given active accounts; no defaults row and no project config. */
+function seedBaselineProject(profiles: ReadonlyArray<typeof BASELINE_PROFILES[keyof typeof BASELINE_PROFILES]>): void {
+  config.upsertMapping("BASE", makeMapping());
+  for (const profile of profiles) {
+    store.saveAccountProfileRevision({
+      profileId: profile.profileId, identity: `${profile.profileId} identity`, revision: 1,
+      agent: profile.agent, provider: profile.provider, authMode: profile.authMode,
+    });
+  }
+}
+
+/** An `objectClient` that hands out one A/B object, so three share saves build on each other. */
+function sharedAbTestClient() {
+  const abTest = modelAbTestClient();
+  return (definition: unknown): unknown =>
+    (definition as { name?: string }).name === "ModelAbTest" ? abTest : objectClient(definition);
+}
+
 describe("published argument schemas", () => {
   for (const [tool, schema] of Object.entries(ARG_SCHEMAS)) {
     it(`records ${tool}'s strict argument schema`, () => {
@@ -163,6 +221,18 @@ describe("get_model_settings", () => {
     expect(expectAnswer(recorded, GetModelSettingsAnswerSchema)).toEqual({ backend, settings: MERGE_FIXTURE_MAP });
     expect(recorded.response.body.content[0].text).toBe(JSON.stringify(MERGE_FIXTURE_MAP, null, 2));
     checkExchange("get_model_settings", `ok-${backend}`, recorded);
+  });
+
+  it.each(["fly-machines", "github-actions", "local-docker"] as const)("records the baseline map read on %s", async (backend) => {
+    const baselineClient = (definition: unknown): unknown =>
+      (definition as { name?: string }).name === "ModelSettings"
+        ? modelSettingsClient(BASELINE_MODEL_MAP)
+        : objectClient(definition);
+    const recorded = await recordExchange("get_model_settings", { args: { backend } }, { scope: "orchestrator:projects", objectClient: baselineClient });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, GetModelSettingsAnswerSchema)).toEqual({ backend, settings: BASELINE_MODEL_MAP });
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(BASELINE_MODEL_MAP, null, 2));
+    checkExchange("get_model_settings", `baseline-${backend}`, recorded);
   });
 
   it("records an argument the strict schema refuses", async () => {
@@ -476,5 +546,140 @@ describe("set_project_stage", () => {
       content: [{ type: "text", text: "forbidden: set_project_stage requires the admin role" }],
     });
     checkExchange("set_project_stage", "read-scope-refused", recorded);
+  });
+});
+
+describe("BuildDown baseline recordings", () => {
+  const STAGE_TIMEOUT = 5_400_000;
+
+  it("records the eight exchanges of the adopted OpenRouter baseline in one database", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T);
+    // No defaults row and no project config: stage defaults are off and the project is legacy.
+    seedBaselineProject([BASELINE_PROFILES.openrouterClaude, BASELINE_PROFILES.openrouterCodex]);
+
+    // 1. The read the control plane makes before it saves a stage.
+    const read = await recordExchange("get_project_stage_settings", { args: { teamKey: "BASE" } }, { scope: "orchestrator:projects" });
+    expect(read.response.body.isError).toBeFalsy();
+    expect(expectAnswer(read, GetProjectStageSettingsAnswerSchema)).toEqual({
+      teamKey: "BASE",
+      agentMode: "legacy",
+      revision: null,
+      accounts: [
+        { profileId: "adopted-env-openrouter-claude", agent: "claude", provider: "openrouter", authMode: "openrouter-api-key", status: "active" },
+        { profileId: "adopted-env-openrouter-codex", agent: "codex", provider: "openrouter", authMode: "openrouter-api-key", status: "active" },
+      ],
+    });
+    checkExchange("get_project_stage_settings", "baseline-openrouter", read);
+
+    // The read above loaded every module that draws a UUID at import; give this case its own sequence.
+    revisionIds.push(...BASELINE_REVISION_IDS);
+
+    // 2-4. One stage save each; a legacy save overlays the stage and keeps the earlier ones.
+    const stages = [
+      { stage: "planning", selection: {
+        agent: "claude", provider: "openrouter", model: "anthropic/claude-opus-5.5",
+        accountProfileId: "adopted-env-openrouter-claude",
+        fallbackAccountProfileId: "adopted-env-openrouter-codex", fallbackModel: "openai/gpt-6.1-sol",
+        abTest: true, invocationTimeoutMs: STAGE_TIMEOUT,
+      } },
+      { stage: "implementation", selection: {
+        agent: "claude", provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017",
+        accountProfileId: "adopted-env-openrouter-claude",
+        fallbackAccountProfileId: "adopted-env-openrouter-claude", fallbackModel: "anthropic/claude-sonnet-5.6",
+        abTest: true, invocationTimeoutMs: STAGE_TIMEOUT,
+      } },
+      { stage: "review", selection: {
+        agent: "codex", provider: "openrouter", model: "openai/gpt-6.1-sol",
+        accountProfileId: "adopted-env-openrouter-codex",
+        fallbackAccountProfileId: "adopted-env-openrouter-claude", fallbackModel: "anthropic/claude-sonnet-5.6",
+        abTest: true, invocationTimeoutMs: STAGE_TIMEOUT,
+      } },
+    ] as const;
+    const accumulated: Record<string, Record<string, unknown>> = {};
+    for (const [index, { stage, selection }] of stages.entries()) {
+      accumulated[stage] = selection;
+      const recorded = await recordExchange("set_project_stage", {
+        args: { teamKey: "BASE", stage, ...selection },
+      }, { scope: "orchestrator:projects" });
+      expect(recorded.response.body.isError).toBeFalsy();
+      expect(expectAnswer(recorded, SetProjectStageAnswerSchema)).toEqual({
+        projectKey: "BASE",
+        enabled: false,
+        mode: "legacy",
+        stages: structuredClone(accumulated),
+        abTestStages: ["implementation", "planning", "review"],
+        revision: index + 1,
+        configRevisionId: BASELINE_REVISION_IDS[index],
+        updatedAt: T,
+      });
+      checkExchange("set_project_stage", `baseline-${stage}`, recorded);
+    }
+
+    // 5. The project turns configured, which writes the defaults row and then the mode row.
+    const mode = await recordExchange("set_project_agent_mode", {
+      args: { teamKey: "BASE", mode: "configured" },
+    }, { scope: "orchestrator:projects" });
+    expect(mode.response.status).toBe(200);
+    expect(mode.response.body.isError).toBeFalsy();
+    expect(JSON.parse(mode.response.body.content[0].text)).toEqual({ teamKey: "BASE", agentMode: "configured" });
+    expect(revisionIds).toEqual([]);
+    checkExchange("set_project_agent_mode", "baseline", mode);
+
+    // 6. One A/B object for the three saves, so each answer shows the stages the earlier ones set.
+    const shareClient = sharedAbTestClient();
+    const expectedShares = {
+      planning: { every: 2, stages: { planning: 10, implementation: 2, review: 2 } },
+      implementation: { every: 2, stages: { planning: 10, implementation: 10, review: 2 } },
+      review: { every: 2, stages: { planning: 10, implementation: 10, review: 10 } },
+    };
+    for (const stage of ["planning", "implementation", "review"] as const) {
+      const recorded = await recordExchange("set_ab_test_share", {
+        args: { teamKey: "BASE", every: 10, stage },
+      }, { scope: "orchestrator:projects", objectClient: shareClient });
+      expect(recorded.response.body.isError).toBeFalsy();
+      expect(expectAnswer(recorded, AbTestShareAnswerSchema)).toEqual({ teamKey: "BASE", ...expectedShares[stage] });
+      checkExchange("set_ab_test_share", `baseline-${stage}`, recorded);
+    }
+  });
+
+  it("records the baseline read with the adopted Claude plan", async () => {
+    seedBaselineProject([
+      BASELINE_PROFILES.openrouterClaude, BASELINE_PROFILES.openrouterCodex, BASELINE_PROFILES.claudeSubscription,
+    ]);
+    const recorded = await recordExchange("get_project_stage_settings", { args: { teamKey: "BASE" } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, GetProjectStageSettingsAnswerSchema)).toEqual({
+      teamKey: "BASE",
+      agentMode: "legacy",
+      revision: null,
+      accounts: [
+        { profileId: "adopted-env-claude-subscription", agent: "claude", provider: "anthropic", authMode: "claude-subscription", status: "active" },
+        { profileId: "adopted-env-openrouter-claude", agent: "claude", provider: "openrouter", authMode: "openrouter-api-key", status: "active" },
+        { profileId: "adopted-env-openrouter-codex", agent: "codex", provider: "openrouter", authMode: "openrouter-api-key", status: "active" },
+      ],
+    });
+    checkExchange("get_project_stage_settings", "baseline-claude-plan", recorded);
+  });
+
+  it("records the baseline read with both subscription plans", async () => {
+    seedBaselineProject([
+      BASELINE_PROFILES.openrouterClaude, BASELINE_PROFILES.openrouterCodex,
+      BASELINE_PROFILES.claudeSubscription, BASELINE_PROFILES.chatgptPlan,
+    ]);
+    const recorded = await recordExchange("get_project_stage_settings", { args: { teamKey: "BASE" } }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeFalsy();
+    expect(expectAnswer(recorded, GetProjectStageSettingsAnswerSchema)).toEqual({
+      teamKey: "BASE",
+      agentMode: "legacy",
+      revision: null,
+      accounts: [
+        { profileId: "adopted-env-claude-subscription", agent: "claude", provider: "anthropic", authMode: "claude-subscription", status: "active" },
+        { profileId: "adopted-env-openrouter-claude", agent: "claude", provider: "openrouter", authMode: "openrouter-api-key", status: "active" },
+        { profileId: "adopted-env-openrouter-codex", agent: "codex", provider: "openrouter", authMode: "openrouter-api-key", status: "active" },
+        { profileId: "customer-chatgpt-plan", agent: "codex", provider: "openai", authMode: "codex-subscription", status: "active" },
+      ],
+    });
+    checkExchange("get_project_stage_settings", "baseline-both-plans", recorded);
   });
 });
