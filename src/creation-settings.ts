@@ -6,8 +6,8 @@
  * issue is the only entry point. It changes no project: a mapping created afterward follows the existing
  * `upsertMappingAction` rule and starts configured when the orchestrator defaults are configured.
  *
- * `legacy` never turns configured defaults off: doing so strands every configured project, whose issues are
- * refused and parked.
+ * `legacy` never turns configured defaults off: doing so strands every configured project that does not set all
+ * three of its own stages, whose issues are refused and parked.
  */
 import { getOrchestratorDefaults } from "./agent-config-store.js";
 import { getDb } from "./dedup.js";

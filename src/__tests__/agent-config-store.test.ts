@@ -179,9 +179,9 @@ describe("stage configuration", () => {
     expect(store.getProjectStageConfig("AII")).toBeNull();
   });
 
-  it("cannot opt in without valid defaults", () => {
+  it("refuses an incomplete project, naming the stage and field, and writes nothing", () => {
     const before = dump();
-    expect(() => store.setProjectConfigured("AII", true)).toThrow();
+    expect(() => store.setProjectConfigured("AII", true)).toThrow("planning.agent is required: the orchestrator has no stage defaults");
     expect(dump()).toBe(before);
     expect(store.isProjectConfigured("AII")).toBe(false);
   });
@@ -287,6 +287,53 @@ describe("stage configuration", () => {
     const json = JSON.stringify(store.resolveProjectStageConfig("AII"));
     expect(json).not.toContain("vault/claude-main");
     expect(json).not.toContain("metadata");
+  });
+});
+
+describe("the defaults row an opt-in writes", () => {
+  const orchestratorRows = () => dedup.getDb().prepare(
+    "SELECT config_json FROM stage_agent_config_revisions WHERE scope_kind = 'orchestrator' ORDER BY rowid",
+  ).all() as { config_json: string }[];
+  const completeStages = {
+    planning: stage("claude-main", "claude", "anthropic"),
+    implementation: stage("codex-main", "codex", "openai"),
+    review: stage("claude-main", "claude", "anthropic"),
+  };
+
+  it("writes one legacy defaults row on the first successful opt-in and no second row", () => {
+    store.saveAccountProfileRevision(claudeProfile());
+    store.saveAccountProfileRevision(codexProfile());
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: completeStages });
+    expect(orchestratorRows()).toEqual([]);
+    expect(store.setProjectConfigured("AII", true)).toBe(true);
+    expect(orchestratorRows()).toEqual([{ config_json: JSON.stringify({ version: 1, mode: "legacy" }) }]);
+    const resolution = store.resolveProjectStageConfig("AII");
+    if (resolution.resolution.mode !== "configured") throw new Error("expected configured");
+    for (const stage of ["planning", "implementation", "review"] as const) {
+      expect(resolution.resolution.sources[stage]).toEqual({
+        agent: "project", provider: "project", model: "project", accountProfileId: "project", invocationTimeoutMs: "project",
+      });
+    }
+    expect(resolution.configReferences!.orchestratorDefault.configRevisionId).toBe(store.getOrchestratorDefaults()!.configRevisionId);
+    store.setProjectConfigured("AII", false);
+    store.setProjectConfigured("AII", true);
+    expect(orchestratorRows()).toHaveLength(1);
+  });
+
+  it("writes no defaults row when the opt-in is refused", () => {
+    store.saveAccountProfileRevision(claudeProfile());
+    store.saveAccountProfileRevision(codexProfile());
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: { planning: stage("claude-main", "claude", "anthropic") } });
+    expect(() => store.setProjectConfigured("AII", true)).toThrow("implementation.agent is required: the orchestrator has no stage defaults");
+    expect(orchestratorRows()).toEqual([]);
+    expect(store.isProjectConfigured("AII")).toBe(false);
+  });
+
+  it("writes no orchestrator row when a defaults row already exists", () => {
+    seed();
+    const before = orchestratorRows().length;
+    store.setProjectConfigured("AII", true);
+    expect(orchestratorRows()).toHaveLength(before);
   });
 });
 
@@ -433,26 +480,37 @@ describe("default account list writes", () => {
     expect(() => store.setOrchestratorDefaults(config)).toThrow(new Error(message));
     expect(dump()).toBe(before);
   });
-  it("refuses OpenRouter after a subscription without saving a revision", () => {
+  it("keeps a subscription account followed by paid accounts, in order", () => {
     store.saveAccountProfileRevision(claudeProfile({ profileId: "plan", authMode: "claude-subscription" }));
     store.saveAccountProfileRevision(claudeProfile({ profileId: "router", provider: "openrouter", authMode: "openrouter-api-key" }));
+    store.saveAccountProfileRevision(claudeProfile({ profileId: "brk", provider: "bedrock", authMode: "bedrock" }));
     const config = defaults();
-    config.stages!.planning!.accounts = [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "router", model: "m" }];
-    const before = dump();
-    expect(() => store.setOrchestratorDefaults(config)).toThrow("cannot use paid API after subscription");
-    expect(dump()).toBe(before);
+    config.stages!.planning!.accounts = [
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "router", model: "m" },
+      { accountProfileId: "brk", model: "m" },
+    ];
+    const saved = store.setOrchestratorDefaults(config);
+    expect(saved.config.stages!.planning!.accounts).toEqual([
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "router", model: "m" },
+      { accountProfileId: "brk", model: "m" },
+    ]);
   });
 
-  it("accepts Claude subscriptions and refuses paid entries after them", () => {
+  it("keeps a paid entry after a Claude subscription, and the stored order", () => {
     store.saveAccountProfileRevision(claudeProfile({ profileId: "plan", authMode: "claude-subscription" }));
     const config = defaults();
     config.stages!.planning!.accounts = [{ accountProfileId: "claude-main", model: "m" }, { accountProfileId: "plan", model: "" }];
-    expect(() => store.setOrchestratorDefaults(config)).not.toThrow();
-    config.stages!.planning!.accounts.reverse();
-    config.stages!.planning!.accounts[0].model = "m";
-    const before = dump();
-    expect(() => store.setOrchestratorDefaults(config)).toThrow(new Error("planning.accounts[1] cannot use paid API after subscription"));
-    expect(dump()).toBe(before);
+    expect(store.setOrchestratorDefaults(config).config.stages!.planning!.accounts).toEqual([
+      { accountProfileId: "claude-main", model: "m" },
+      { accountProfileId: "plan", model: "" },
+    ]);
+    config.stages!.planning!.accounts = [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "claude-main", model: "m" }];
+    expect(store.setOrchestratorDefaults(config).config.stages!.planning!.accounts).toEqual([
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "claude-main", model: "m" },
+    ]);
   });
 });
 

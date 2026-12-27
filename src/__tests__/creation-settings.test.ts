@@ -352,3 +352,15 @@ describe("repoPromptFiles", () => {
     });
   });
 });
+
+describe("a legacy defaults row written by a project opt-in", () => {
+  it("does not block stageDefaults = configured", () => {
+    addExistingProfile();
+    accounts.setProjectStageConfig("opt-in-project", { version: 1, mode: "legacy", stages: stages("existing") });
+    expect(accounts.setProjectConfigured("opt-in-project", true)).toBe(true);
+    expect(accounts.getOrchestratorDefaults()?.config.mode).toBe("legacy");
+
+    expect(apply({ stageDefaults: "configured" })).toStrictEqual({ stageDefaults: applied() });
+    expect(accounts.getOrchestratorDefaults()?.config.mode).toBe("configured");
+  });
+});

@@ -1889,3 +1889,28 @@ describe("planning other-row fallback", () => {
     expect(again.snapshot).toEqual(first.snapshot);
   });
 });
+
+describe("a project with three complete stages and no orchestrator defaults row", () => {
+  it("opts in, resolves from its own stages, and names the defaults revision it writes", async () => {
+    dedup.getDb().prepare("DELETE FROM stage_agent_config_revisions").run();
+    store.setProjectStageConfig("AII", {
+      version: 1,
+      mode: "legacy",
+      stages: {
+        planning: stage("api", "claude", "anthropic"),
+        implementation: stage("sub", "claude", "anthropic"),
+        review: stage("api", "claude", "anthropic"),
+      },
+    });
+    expect(store.getOrchestratorDefaults()).toBeNull();
+    expect(store.setProjectConfigured("AII", true)).toBe(true);
+    const defaults = store.getOrchestratorDefaults();
+    expect(defaults?.config.mode).toBe("legacy");
+    const run = ready(await prep.prepareAgentRun(request(), deps));
+    expect(run.snapshot.configRevisions.orchestratorDefault).toEqual({
+      configRevisionId: defaults!.configRevisionId,
+      revision: defaults!.revision,
+    });
+    expect(run.snapshot.sources.planning.accountProfileId).toBe("project");
+  });
+});

@@ -7659,7 +7659,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
       enabled: true, mode: "configured", resolved: false,
       error: {
         code: "resolution_failed",
-        message: "project is configured for stage agents but the orchestrator stage defaults are off",
+        message: "planning.agent is required: the orchestrator has no stage defaults",
       },
     });
     for (const stage of ["planning", "implementation", "review"]) {
@@ -7715,7 +7715,6 @@ describe("model accounts and stage configuration (AII-962)", () => {
     { accounts: [{ accountProfileId: "oai-1", model: "m", extra: true }], message: "planning.accounts[0] is malformed" },
     { accounts: [{ accountProfileId: "disabled", model: "m" }], message: "planning.accounts[0] does not resolve" },
     { accounts: [{ accountProfileId: "invalid", model: "m" }], message: "planning.accounts[0] does not resolve" },
-    { accounts: [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "oai-1", model: "m" }], message: "planning.accounts[1] cannot use paid API after subscription" },
   ])("rejects invalid defaults without appending a revision: $message", async ({ accounts, message }) => {
     const t = await seed();
     await call("/api/model-accounts", "POST", t, profileBody({ profileId: "disabled" }));
@@ -7733,6 +7732,32 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect(result.status).toBe(400);
     expect(result.json.error).toBe(message);
     expect(count("stage_agent_config_revisions")).toBe(before);
+  });
+
+  it("accepts a subscription account followed by a paid account and keeps the order", async () => {
+    const t = await seed();
+    await call("/api/model-accounts", "POST", t, profileBody({ profileId: "plan", authMode: "codex-subscription" }));
+    const config = structuredClone(defaults);
+    Object.assign(config.stages.planning, { accounts: [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "oai-1", model: "m" }] });
+    const result = await call("/api/agent-defaults", "PUT", t, config);
+    expect(result.status).toBe(200);
+    expect(result.json.stages.planning.accounts).toEqual([
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "oai-1", model: "m" },
+    ]);
+  });
+
+  it("saves stages, opts in and saves another stage with the defaults off", async () => {
+    const t = adminTok();
+    await request("/api/mappings", "POST", "secret", { teamKey: "APP", owner: "org", repo: "app" }, t);
+    expect((await call("/api/model-accounts", "POST", t, profileBody())).status).toBe(201);
+    const stages = Object.fromEntries(["planning", "implementation", "review"].map((s) => [s, {
+      agent: "codex", provider: "openai", model: "gpt-x", accountProfileId: "oai-1", invocationTimeoutMs: 600000,
+    }]));
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages })).status).toBe(200);
+    expect(admin.setProjectAgentModeAction("APP", "configured", "operator")).toEqual({ ok: true, teamKey: "APP", agentMode: "configured" });
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { review: { model: "gpt-review" } } }, readyDeps())).status).toBe(200);
+    expect(modules.agentConfigStore.getProjectStageConfig("APP")).toMatchObject({ config: { mode: "configured", stages: { review: { model: "gpt-review" } } } });
   });
 
   it.each([
