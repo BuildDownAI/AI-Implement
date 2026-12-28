@@ -854,8 +854,19 @@ describe("Stardog password mode", () => {
     modules.kg.setStardogValues({ db: "" });
     stubLogin();
     const fake = routes().install();
-    await expect(modules.client.createStardogClient().ready()).rejects.toThrow("Stardog database is not set");
+    const error = await modules.client.createStardogClient().ready().then(() => undefined, (err: unknown) => err);
+    expect(error).toBeInstanceOf(modules.client.StardogConfigError);
+    expect((error as Error).message).toBe("Stardog database is not set");
     expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["is not a URL", "not a url"],
+    ["is not HTTPS", "http://query.stardog.example"],
+  ])("reports a query address that %s as a configuration error", async (_label, endpoint) => {
+    const { modules } = await fixture();
+    stubLogin(endpoint);
+    await expect(modules.client.createStardogClient().ready()).rejects.toBeInstanceOf(modules.client.StardogConfigError);
   });
 
   it("refuses a non-HTTPS query address before any request", async () => {

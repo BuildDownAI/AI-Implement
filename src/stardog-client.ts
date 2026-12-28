@@ -61,6 +61,9 @@ interface StardogJson {
   [key: string]: unknown;
 }
 
+/** A password-mode setting is missing or invalid, so a retry cannot succeed. */
+export class StardogConfigError extends Error {}
+
 /** The call's one deadline expired; the message names the step but never a value or header. */
 class StardogDeadlineError extends Error {
   constructor(label: string) {
@@ -211,7 +214,13 @@ async function signIn(fetchImpl: typeof fetch, deadline: AbortSignal): Promise<{
   const values = getStardogValues();
   if (values.passwordMode) {
     const credentials = Buffer.from(`${values.user}:${getStardogPassword()}`, "utf8").toString("base64");
-    return { authorization: `Basic ${credentials}`, endpoint: httpsBase(values.endpoint, "endpoint") };
+    let endpoint: string;
+    try {
+      endpoint = httpsBase(values.endpoint, "endpoint");
+    } catch (err) {
+      throw new StardogConfigError((err as Error).message);
+    }
+    return { authorization: `Basic ${credentials}`, endpoint };
   }
   const apiToken = getStardogRunToken();
   if (!apiToken) throw new Error("Stardog Run token is not set");
@@ -282,7 +291,7 @@ async function ready(fetchImpl: typeof fetch): Promise<void> {
   const session = await signIn(fetchImpl, deadline);
   if (!values.passwordMode) return;
   // Password sign-in makes no request, so only a query proves the password and that the endpoint is awake.
-  if (!values.db) throw new Error("Stardog database is not set");
+  if (!values.db) throw new StardogConfigError("Stardog database is not set");
   await postQuery(fetchImpl, session, values.db, new URLSearchParams({ query: "ASK {}" }), "ready query", deadline);
 }
 
