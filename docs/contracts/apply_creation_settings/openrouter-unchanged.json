@@ -1,0 +1,20 @@
+{
+  "request": {
+    "args": {
+      "settings": {
+        "stageDefaults": "configured",
+        "repoPromptFiles": "ignore",
+        "openRouterAccount": "adopt"
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\":{\"stageDefaults\":{\"status\":\"skipped\",\"reason\":\"no_credential\"},\"repoPromptFiles\":{\"status\":\"unchanged\"},\"openRouterAccount\":{\"status\":\"unchanged\"}}}"
+      }
+    ]
+  }
+}

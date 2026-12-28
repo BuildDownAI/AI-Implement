@@ -1716,6 +1716,25 @@ describe("account fallback", () => {
     expect(claude.invoke.mock.calls[2][0].model).toBe("bedrock-model");
   });
 
+  it("applies the frozen model fallback after moving to another account of the same agent and provider", async () => {
+    const limit = { category: "auth" as const, code: "ACCOUNT_USAGE_LIMIT", stage: "implement", attempt: 1, retryable: false, message: "limit", evidence: { truncated: false } };
+    const overloaded = { category: "transient" as const, code: "PROVIDER_OVERLOADED", stage: "implement", attempt: 1, retryable: false, message: "overloaded", evidence: { truncated: false } };
+    const claude = fakeExec();
+    claude.invoke.mockResolvedValueOnce({ ...ok, failure: limit })
+      .mockResolvedValueOnce({ ...ok, failure: overloaded });
+    const executor = createStageExecutor({ workspaceDir: "/tmp", legacy: fakeExec(), snapshot, auth: fakeAuth(),
+      accountFallbacks: { implementation: [B] }, fallbackModels: { implementation: "claude-fallback" }, createClaude: () => claude });
+    const params = { ...base, agentStage: "implementation" as const };
+    await executor.invoke(params);
+    const switched = await executor.invoke(params);
+    expect(switched.failure).toMatchObject({
+      code: "PROVIDER_OVERLOADED", modelFallback: { stage: "implementation", from: "claude-next", to: "claude-fallback" },
+    });
+    const last = await executor.invoke(params);
+    expect(last.attribution).toMatchObject({ profileId: "B", agent: "claude", provider: "anthropic", model: "claude-fallback" });
+    expect(claude.invoke.mock.calls.map(([p]) => p.model)).toEqual(["claude-impl", "claude-next", "claude-fallback"]);
+  });
+
   it("routes a Codex primary to Claude through auth with effective attribution", async () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const primary = structuredClone(snapshot);

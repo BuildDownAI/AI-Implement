@@ -79,7 +79,7 @@ import type {
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
-import type { AddProjectAnswer, CreateIssueAnswer, IssueDispatchStatusAnswer, ListProjectsAnswer } from "../project-tool-answers.js";
+import type { AddProjectAnswer, CreateIssueAnswer, IssueDispatchStatusAnswer, ListProjectsAnswer, UpdateProjectSettingsAnswer } from "../project-tool-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
 import type { KgRefreshToolDeps } from "./kg-refresh-production.js";
@@ -2597,11 +2597,12 @@ export const updateProjectSettingsTool = tool(
   {
     description: UPDATE_PROJECT_SETTINGS_DESCRIPTION,
     input: UpdateProjectSettingsArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
     auditDetail: (input, response) => {
       const names = updateProjectSettingsChangedNames(response);
-      return `teamKey=${input.args.teamKey} changed=${names.length ? names.join(",") : "none"} dryRun=${input.args.dryRun === true}`;
+      return `teamKey=${auditValue(input.args.teamKey)} changed=${names.length ? names.join(",") : "none"} dryRun=${input.args.dryRun === true}`;
     },
   },
   async (ctx, input): Promise<ToolResponse> => {
@@ -2617,22 +2618,24 @@ export const updateProjectSettingsTool = tool(
       ),
     { maxRetryAttempts: 1 });
     if (!result.ok) {
+      const refuse = (status: number, error: string, text: string): ToolResponse =>
+        ({ ...toolError(text), structuredContent: refusalDetail(status, { error }) });
       switch (result.code) {
-        case "fly-not-eligible": return toolError(`fly-not-eligible: ${result.reason}`);
-        case "invalid": return toolError(result.error);
-        default: return toolError(result.code);
+        case "fly-not-eligible": return refuse(409, result.code, `fly-not-eligible: ${result.reason}`);
+        case "invalid": return refuse(400, result.error, result.error);
+        case "mapping-not-found": return refuse(404, result.code, result.code);
+        case "no-settings": return refuse(400, result.code, result.code);
       }
     }
+    const answer = {
+      teamKey: result.teamKey,
+      dryRun: result.dryRun,
+      changed: result.changed,
+      ...(result.syncJobId !== undefined ? { syncJobId: result.syncJobId } : {}),
+    } satisfies UpdateProjectSettingsAnswer;
     return {
-      content: [{
-        type: "text",
-        text: JSON.stringify({
-          teamKey: result.teamKey,
-          dryRun: result.dryRun,
-          changed: result.changed,
-          ...(result.syncJobId !== undefined ? { syncJobId: result.syncJobId } : {}),
-        }),
-      }],
+      structuredContent: answer,
+      content: [{ type: "text", text: JSON.stringify(answer) }],
     };
   },
 );

@@ -1,6 +1,7 @@
 /** Checks of the orchestrator's own environment and settings: the `orchestrator` group. */
 
 import { hasEphemeralFullAccessOptIn } from "../model-auth-contract.js";
+import { projectSetsOwnStages } from "../agent-config.js";
 import { getStardogValues } from "../kg-graph-source.js";
 import { dirname } from "node:path";
 import { isRemoteKgStore } from "../kg-sidecar.js";
@@ -77,16 +78,33 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
     run: ({ env, orchestratorDefaults, projectStageConfig, mappings }) => {
       const hasEnv = Boolean(env.ANTHROPIC_API_KEY || env.CLAUDE_CODE_OAUTH_TOKEN);
       const configured = orchestratorDefaults()?.config.mode === "configured";
-      if (hasEnv && !configured) return [{
-        state: "warn",
-        detail: "An environment model credential exists without configured defaults",
-        fix: "Run node dist/model-account-cli.js adopt-env.",
-      }];
       const keys = Object.keys(mappings());
-      if (!configured) return keys.length === 0
-        ? [{ state: "pass", detail: "No environment model credential or project mappings" }]
-        : [{ state: "fail", detail: "no model access configured", fix: "Configure model access and orchestrator defaults before adopting projects." }];
-      const pending = keys.filter((key) => projectStageConfig(key)?.config.mode !== "configured");
+      const projectConfigs = new Map(keys.map((key) => [key, projectStageConfig(key)?.config ?? null]));
+      const pending = keys.filter((key) => projectConfigs.get(key)?.mode !== "configured");
+      if (!configured) {
+        // Defaults off: a project runs only on its own stages, and dispatch refuses an
+        // incomplete stage. `mode` alone is not enough, because a project saved while the
+        // defaults were on may inherit fields that the defaults no longer supply.
+        const stranded = keys.filter((key) => {
+          const config = projectConfigs.get(key);
+          return config?.mode === "configured" && !projectSetsOwnStages(config);
+        });
+        if (keys.length > 0 && pending.length === 0 && stranded.length === 0) {
+          return [{ state: "pass", detail: "All mapped projects are configured with their own stages; orchestrator defaults are off" }];
+        }
+        if (hasEnv) return [{
+          state: "warn",
+          detail: "An environment model credential exists without configured defaults",
+          fix: "Run node dist/model-account-cli.js adopt-env.",
+        }];
+        return keys.length === 0
+          ? [{ state: "pass", detail: "No environment model credential or project mappings" }]
+          : [{
+            state: "fail",
+            detail: "no model access configured",
+            fix: "Configure model access and orchestrator defaults before adopting projects, or set all three stages of each project and switch it to configured.",
+          }];
+      }
       if (pending.length > 0) return [{
         state: "warn",
         detail: `Projects without configured model access: ${pending.join(", ")}`,

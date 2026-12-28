@@ -623,7 +623,13 @@ export function setProjectConfigured(projectKey: string, configured: boolean, cr
       const currentlyConfigured = current?.mode === "configured";
       if (currentlyConfigured === configured) return configured;
       const next: StageAgentConfigurationV1 = { ...(current ?? LEGACY_CONFIG), mode: configured ? "configured" : "legacy" };
-      if (configured) assertProjectResolves(db, next);
+      if (configured) {
+        assertProjectResolves(db, next);
+        // The run snapshot names a defaults revision, so a configured project needs a defaults row even when
+        // the project supplies every stage. Write it once, here, and only after the project resolves: resolution
+        // itself stays read-only. A legacy row supplies nothing and does not stop a later Claude adoption.
+        if (!currentDefaults(db)) appendConfig(db, "orchestrator", ORCHESTRATOR_SCOPE_KEY, LEGACY_CONFIG, createdBy);
+      }
       appendConfig(db, "project", projectKey, next, createdBy);
       return configured;
     })

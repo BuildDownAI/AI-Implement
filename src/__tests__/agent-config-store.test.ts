@@ -179,9 +179,9 @@ describe("stage configuration", () => {
     expect(store.getProjectStageConfig("AII")).toBeNull();
   });
 
-  it("cannot opt in without valid defaults", () => {
+  it("refuses an incomplete project, naming the stage and field, and writes nothing", () => {
     const before = dump();
-    expect(() => store.setProjectConfigured("AII", true)).toThrow();
+    expect(() => store.setProjectConfigured("AII", true)).toThrow("planning.agent is required: the orchestrator has no stage defaults");
     expect(dump()).toBe(before);
     expect(store.isProjectConfigured("AII")).toBe(false);
   });
@@ -287,6 +287,53 @@ describe("stage configuration", () => {
     const json = JSON.stringify(store.resolveProjectStageConfig("AII"));
     expect(json).not.toContain("vault/claude-main");
     expect(json).not.toContain("metadata");
+  });
+});
+
+describe("the defaults row an opt-in writes", () => {
+  const orchestratorRows = () => dedup.getDb().prepare(
+    "SELECT config_json FROM stage_agent_config_revisions WHERE scope_kind = 'orchestrator' ORDER BY rowid",
+  ).all() as { config_json: string }[];
+  const completeStages = {
+    planning: stage("claude-main", "claude", "anthropic"),
+    implementation: stage("codex-main", "codex", "openai"),
+    review: stage("claude-main", "claude", "anthropic"),
+  };
+
+  it("writes one legacy defaults row on the first successful opt-in and no second row", () => {
+    store.saveAccountProfileRevision(claudeProfile());
+    store.saveAccountProfileRevision(codexProfile());
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: completeStages });
+    expect(orchestratorRows()).toEqual([]);
+    expect(store.setProjectConfigured("AII", true)).toBe(true);
+    expect(orchestratorRows()).toEqual([{ config_json: JSON.stringify({ version: 1, mode: "legacy" }) }]);
+    const resolution = store.resolveProjectStageConfig("AII");
+    if (resolution.resolution.mode !== "configured") throw new Error("expected configured");
+    for (const stage of ["planning", "implementation", "review"] as const) {
+      expect(resolution.resolution.sources[stage]).toEqual({
+        agent: "project", provider: "project", model: "project", accountProfileId: "project", invocationTimeoutMs: "project",
+      });
+    }
+    expect(resolution.configReferences!.orchestratorDefault.configRevisionId).toBe(store.getOrchestratorDefaults()!.configRevisionId);
+    store.setProjectConfigured("AII", false);
+    store.setProjectConfigured("AII", true);
+    expect(orchestratorRows()).toHaveLength(1);
+  });
+
+  it("writes no defaults row when the opt-in is refused", () => {
+    store.saveAccountProfileRevision(claudeProfile());
+    store.saveAccountProfileRevision(codexProfile());
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: { planning: stage("claude-main", "claude", "anthropic") } });
+    expect(() => store.setProjectConfigured("AII", true)).toThrow("implementation.agent is required: the orchestrator has no stage defaults");
+    expect(orchestratorRows()).toEqual([]);
+    expect(store.isProjectConfigured("AII")).toBe(false);
+  });
+
+  it("writes no orchestrator row when a defaults row already exists", () => {
+    seed();
+    const before = orchestratorRows().length;
+    store.setProjectConfigured("AII", true);
+    expect(orchestratorRows()).toHaveLength(before);
   });
 });
 
@@ -433,26 +480,37 @@ describe("default account list writes", () => {
     expect(() => store.setOrchestratorDefaults(config)).toThrow(new Error(message));
     expect(dump()).toBe(before);
   });
-  it("refuses OpenRouter after a subscription without saving a revision", () => {
+  it("keeps a subscription account followed by paid accounts, in order", () => {
     store.saveAccountProfileRevision(claudeProfile({ profileId: "plan", authMode: "claude-subscription" }));
     store.saveAccountProfileRevision(claudeProfile({ profileId: "router", provider: "openrouter", authMode: "openrouter-api-key" }));
+    store.saveAccountProfileRevision(claudeProfile({ profileId: "brk", provider: "bedrock", authMode: "bedrock" }));
     const config = defaults();
-    config.stages!.planning!.accounts = [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "router", model: "m" }];
-    const before = dump();
-    expect(() => store.setOrchestratorDefaults(config)).toThrow("cannot use paid API after subscription");
-    expect(dump()).toBe(before);
+    config.stages!.planning!.accounts = [
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "router", model: "m" },
+      { accountProfileId: "brk", model: "m" },
+    ];
+    const saved = store.setOrchestratorDefaults(config);
+    expect(saved.config.stages!.planning!.accounts).toEqual([
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "router", model: "m" },
+      { accountProfileId: "brk", model: "m" },
+    ]);
   });
 
-  it("accepts Claude subscriptions and refuses paid entries after them", () => {
+  it("keeps a paid entry after a Claude subscription, and the stored order", () => {
     store.saveAccountProfileRevision(claudeProfile({ profileId: "plan", authMode: "claude-subscription" }));
     const config = defaults();
     config.stages!.planning!.accounts = [{ accountProfileId: "claude-main", model: "m" }, { accountProfileId: "plan", model: "" }];
-    expect(() => store.setOrchestratorDefaults(config)).not.toThrow();
-    config.stages!.planning!.accounts.reverse();
-    config.stages!.planning!.accounts[0].model = "m";
-    const before = dump();
-    expect(() => store.setOrchestratorDefaults(config)).toThrow(new Error("planning.accounts[1] cannot use paid API after subscription"));
-    expect(dump()).toBe(before);
+    expect(store.setOrchestratorDefaults(config).config.stages!.planning!.accounts).toEqual([
+      { accountProfileId: "claude-main", model: "m" },
+      { accountProfileId: "plan", model: "" },
+    ]);
+    config.stages!.planning!.accounts = [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "claude-main", model: "m" }];
+    expect(store.setOrchestratorDefaults(config).config.stages!.planning!.accounts).toEqual([
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "claude-main", model: "m" },
+    ]);
   });
 });
 
@@ -593,9 +651,9 @@ describe("stored project fallback account", () => {
   it.each([
     { name: "defaults", stage: "implementation", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m" }, defaults: true },
     { name: "review defaults", stage: "review", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m" }, defaults: true },
-    { name: "review", stage: "review", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m" }, defaults: false },
+    { name: "review", stage: "review", patch: { fallbackAccountProfileId: "claude-main", fallbackModel: "m-1" }, defaults: false },
     { name: "missing model", stage: "implementation", patch: { fallbackAccountProfileId: "claude-main" }, defaults: false },
-    { name: "entry 1", stage: "implementation", patch: { fallbackAccountProfileId: "codex-main", fallbackModel: "m" }, defaults: false },
+    { name: "entry 1", stage: "implementation", patch: { fallbackAccountProfileId: "codex-main", fallbackModel: "m-1" }, defaults: false },
     { name: "unknown profile", stage: "implementation", patch: { fallbackAccountProfileId: "missing", fallbackModel: "m" }, defaults: false },
   ])("refuses $name without writing", ({ stage, patch, defaults: isDefaults }) => {
     seed();
@@ -664,12 +722,78 @@ describe("stored project fallback account", () => {
     expect(dump()).toBe(before);
   });
 
-  it("refuses a legacy fallback equal to the inherited primary account", () => {
+  it("refuses a legacy fallback equal to the inherited primary account and model", () => {
     seed();
     const before = dump();
     expect(() => store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: {
-      implementation: { fallbackAccountProfileId: "codex-main", fallbackModel: "m" },
+      implementation: { fallbackAccountProfileId: "codex-main", fallbackModel: "m-1" },
     } })).toThrow("implementation.fallbackAccountProfileId must differ from the account of entry 1");
+    expect(dump()).toBe(before);
+  });
+
+  it("accepts a legacy fallback on the inherited primary account with another model", () => {
+    seed();
+    const saved = store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: {
+      implementation: { fallbackAccountProfileId: "codex-main", fallbackModel: "m" },
+    } });
+    expect(saved.config.stages!.implementation).toEqual({ fallbackAccountProfileId: "codex-main", fallbackModel: "m" });
+  });
+
+  it("accepts a shared-account stage through setProjectConfigured and a later save", () => {
+    seed();
+    // The seeded implementation entry 1 is codex-main at m-1; the named fallback names that
+    // same account with another model, which is the other A/B row.
+    store.setProjectStageConfig("AII", { version: 1, mode: "legacy", stages: {
+      implementation: { fallbackAccountProfileId: "codex-main", fallbackModel: "fallback-model" },
+    } });
+    expect(store.setProjectConfigured("AII", true)).toBe(true);
+    const resolved = store.resolveProjectStageConfig("AII").resolution;
+    if (resolved.mode !== "configured") throw new Error("expected configured");
+    expect(resolved.accountEntries!.implementation!.map(e => [e.accountProfileId, e.model])).toEqual([
+      ["codex-main", "m-1"], ["codex-main", "fallback-model"],
+    ]);
+    const later = store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: { fallbackAccountProfileId: "codex-main", fallbackModel: "fallback-model-2" },
+    } });
+    expect(later.config.stages!.implementation).toMatchObject({ fallbackAccountProfileId: "codex-main", fallbackModel: "fallback-model-2" });
+  });
+
+  it("refuses a save that makes a shared account's account and model equal", () => {
+    seed();
+    store.setProjectConfigured("AII", true);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: {
+        agent: "claude", provider: "anthropic", accountProfileId: "claude-main", model: "first-model",
+        fallbackAccountProfileId: "claude-main", fallbackModel: "second-model",
+      },
+    } });
+    const before = dump();
+    expect(() => store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: {
+        agent: "claude", provider: "anthropic", accountProfileId: "claude-main", model: "second-model",
+        fallbackAccountProfileId: "claude-main", fallbackModel: "second-model",
+      },
+    } })).toThrow("implementation.fallbackAccountProfileId must differ from the account of entry 1 when fallbackModel equals the model of entry 1");
+    expect(dump()).toBe(before);
+  });
+
+  it("refuses clearing the model when the inherited model equals the fallback model", () => {
+    seed();
+    store.setProjectConfigured("AII", true);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: {
+        agent: "claude", provider: "anthropic", accountProfileId: "claude-main", model: "first-model",
+        fallbackAccountProfileId: "claude-main", fallbackModel: "second-model",
+      },
+    } });
+    const changed = defaults();
+    changed.stages!.implementation = {
+      ...changed.stages!.implementation!, agent: "claude", provider: "anthropic", accountProfileId: "claude-main", model: "second-model",
+    };
+    store.setOrchestratorDefaults(changed);
+    const before = dump();
+    expect(() => store.clearProjectStageField("AII", "implementation", "model"))
+      .toThrow("implementation.fallbackAccountProfileId must differ from the account of entry 1 when fallbackModel equals the model of entry 1");
     expect(dump()).toBe(before);
   });
 
@@ -706,17 +830,45 @@ describe("stored project fallback account", () => {
 
     const first = store.resolveProjectStageConfig("AII").resolution;
     if (first.mode !== "configured") throw new Error("expected configured");
-    expect(first.accountEntries!.implementation!.map(entry => [entry.accountProfileId, entry.passes])).toEqual([
-      ["claude-main", true], ["claude-main", false], ["claude-subscription", true],
+    expect(first.accountEntries!.implementation!.map(entry => [entry.accountProfileId, entry.model, entry.passes])).toEqual([
+      ["claude-main", "m-1", true], ["claude-main", "fallback-model", true], ["claude-subscription", "m-2", true],
     ]);
     expect(first.stages.implementation).toMatchObject({ accountProfileId: "claude-main", model: "m-1" });
+    // Row 1 never lists the same-account entry as an account fallback.
     expect(first.accountFallbacks.implementation?.map(entry => entry.accountProfileId)).toEqual(["claude-subscription"]);
-    expect(first.fallbackModels).toEqual({});
+    // The other row's model is the model fallback instead.
+    expect(first.fallbackModels).toEqual({ implementation: "fallback-model" });
+    expect(first.fallbackModelSources).toEqual({ implementation: "project" });
 
     const second = store.resolveProjectStageConfig("AII", undefined, undefined, { implementation: "second" }).resolution;
     if (second.mode !== "configured") throw new Error("expected configured");
-    expect(second.stages.implementation).toMatchObject({ accountProfileId: "claude-subscription", model: "m-2" });
-    expect(second.selection.implementation).toMatchObject({ chosen: 2 });
+    expect(second.stages.implementation).toMatchObject({ accountProfileId: "claude-main", model: "fallback-model" });
+    expect(second.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    expect(second.accountFallbacks.implementation?.map(entry => entry.accountProfileId)).toEqual(["claude-subscription"]);
+    expect(second.fallbackModels).toEqual({ implementation: "m-1" });
+    expect(second.fallbackModelSources).toEqual({ implementation: "project" });
+  });
+
+  it("keeps row 2 unavailable when a defaults change makes a shared account's models equal", () => {
+    seed();
+    store.setProjectConfigured("AII", true);
+    store.setProjectStageConfig("AII", { version: 1, mode: "configured", stages: {
+      implementation: { fallbackAccountProfileId: "claude-main", fallbackModel: "fallback-model" },
+    } });
+    const changed = defaults();
+    changed.stages!.implementation = {
+      ...changed.stages!.implementation!, agent: "claude", provider: "anthropic", accountProfileId: "claude-main", model: "fallback-model",
+    };
+    store.setOrchestratorDefaults(changed);
+
+    const resolved = store.resolveProjectStageConfig("AII").resolution;
+    if (resolved.mode !== "configured") throw new Error("expected configured");
+    expect(resolved.stages.implementation).toMatchObject({ accountProfileId: "claude-main", model: "fallback-model" });
+    expect(resolved.accountEntries!.implementation!.map(entry => entry.passes)).toEqual([true, false]);
+    // Equal models give no fallback model, and resolution still does not throw.
+    expect(resolved.fallbackModels).toEqual({});
+    expect(resolved.fallbackModelSources).toEqual({});
+    expect(store.resolveProjectSecondRowAccount("AII", "implementation")).toBeNull();
   });
 });
 

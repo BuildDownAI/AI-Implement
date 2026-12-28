@@ -2,6 +2,7 @@ import { accountCombinations } from "./helpers/account-combinations.js";
 import { describe, expect, it } from "vitest";
 import {
   describeInvocationLimit,
+  projectSetsOwnStages,
   StageAccountError,
   resolveStageAgentConfig,
   stagesUnderTest,
@@ -577,7 +578,7 @@ describe("project accounts followed by orchestrator defaults", () => {
     { name: "preserves model-only list overrides", accounts: true, patch: { model: "project-model" }, expected: [["claude-api", "project-model"], ["claude-subscription", "project-model"]] },
     { name: "preserves model-only flat overrides", accounts: false, patch: { model: "project-model" }, expected: [["claude-api", "project-model"]] },
     { name: "deduplicates a flat default", accounts: false, patch: { accountProfileId: "claude-api", model: "project-model" }, expected: [["claude-api", "project-model"]] },
-    { name: "drops paid defaults after a subscription project", accounts: true, patch: { accountProfileId: "openai-subscription", agent: "codex", provider: "openai", model: "project-model" }, expected: [["openai-subscription", "project-model"], ["claude-subscription", "default-model"]] },
+    { name: "keeps paid defaults after a subscription project", accounts: true, patch: { accountProfileId: "openai-subscription", agent: "codex", provider: "openai", model: "project-model" }, expected: [["openai-subscription", "project-model"], ["claude-api", "default-model"], ["claude-subscription", "default-model"]] },
   ])("$name", ({ accounts, patch, expected }) => {
     const defaults = structuredClone(orchestratorDefaults);
     if (accounts) defaults.stages!.planning!.accounts = structuredClone(list);
@@ -587,13 +588,13 @@ describe("project accounts followed by orchestrator defaults", () => {
     expect([result.stages.planning, ...(result.accountFallbacks.planning ?? [])].map(e => [e.accountProfileId, e.model])).toEqual(expected);
   });
 
-  it("drops paid entries after an earlier retained subscription", () => {
+  it("keeps paid entries after an earlier retained subscription", () => {
     const defaults = structuredClone(orchestratorDefaults);
     defaults.stages!.planning!.accounts = [...list, { accountProfileId: "openai-api", model: "paid" }];
     const result = resolveStageAgentConfig({ orchestratorDefaults: defaults,
       projectConfig: configuredProject({ planning: { accountProfileId: "claude-bedrock", provider: "bedrock" } }), accountProfiles });
     if (result.mode !== "configured") throw new Error("expected configured");
-    expect(result.accountEntries!.planning!.map(e => e.accountProfileId)).toEqual(["claude-bedrock", "claude-api", "claude-subscription"]);
+    expect(result.accountEntries!.planning!.map(e => e.accountProfileId)).toEqual(["claude-bedrock", "claude-api", "claude-subscription", "openai-api"]);
   });
 
   it.each(["missing", "disabled", "backend"] as const)("refuses a %s project account even when a default passes", reason => {
@@ -604,6 +605,74 @@ describe("project accounts followed by orchestrator defaults", () => {
       accountProfiles: accountProfiles.map(p => ({ ...p, disabled: reason === "disabled" && p.id === "claude-bedrock" })),
       checkAccount: e => reason === "backend" && e.accountProfileId === "claude-bedrock" ? "unsupported_combination" : null,
     })).toThrow(new StageAccountError("planning", reason === "backend" ? "unsupported_combination" : "resolution_failed"));
+  });
+});
+
+describe("with the orchestrator stage defaults off", () => {
+  const off: StageAgentConfigurationV1 = { version: 1, mode: "legacy" };
+  const complete: StageAgentConfigurationV1 = {
+    version: 1,
+    mode: "configured",
+    stages: {
+      planning: { agent: "claude", provider: "anthropic", model: "plan", accountProfileId: "claude-api", invocationTimeoutMs: 60_000 },
+      implementation: { agent: "codex", provider: "openai", model: "impl", accountProfileId: "openai-api", invocationTimeoutMs: 60_000 },
+      review: { agent: "claude", provider: "bedrock", model: "review", accountProfileId: "claude-bedrock", invocationTimeoutMs: 60_000 },
+    },
+  };
+
+  it("recognizes only a project that sets every stage field as running on its own stages", () => {
+    expect(projectSetsOwnStages(complete)).toBe(true);
+    expect(projectSetsOwnStages(off)).toBe(false);
+    expect(projectSetsOwnStages(null)).toBe(false);
+    const inherited = structuredClone(complete);
+    delete inherited.stages!.review!.model;
+    expect(projectSetsOwnStages(inherited)).toBe(false);
+    const empty = structuredClone(complete);
+    empty.stages = {};
+    expect(projectSetsOwnStages(empty)).toBe(false);
+    const blank = structuredClone(complete);
+    blank.stages!.planning!.accountProfileId = "";
+    expect(projectSetsOwnStages(blank)).toBe(false);
+  });
+
+  it("resolves a project that sets all three stages from its own stages", () => {
+    const result = resolveStageAgentConfig({ orchestratorDefaults: off, projectConfig: complete, accountProfiles });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    for (const stage of ["planning", "implementation", "review"] as const) {
+      expect(result.sources[stage]).toEqual({
+        agent: "project", provider: "project", model: "project", accountProfileId: "project", invocationTimeoutMs: "project",
+      });
+    }
+    expect(result.accountFallbacks).toEqual({});
+    expect(result.fallbackModels).toEqual({});
+  });
+
+  it("names the stage and the missing field", () => {
+    const project = structuredClone(complete);
+    delete project.stages!.review!.invocationTimeoutMs;
+    expect(() => resolveStageAgentConfig({ orchestratorDefaults: off, projectConfig: project, accountProfiles }))
+      .toThrow("review.invocationTimeoutMs is required: the orchestrator has no stage defaults");
+  });
+
+  it("ignores the stages of a legacy defaults row", () => {
+    // An admin can save legacy defaults that still hold stages. They supply no field, no appended account
+    // and no fallback model, so a stage the project leaves incomplete is still refused.
+    const legacyWithStages = structuredClone(orchestratorDefaults);
+    legacyWithStages.mode = "legacy";
+    legacyWithStages.stages!.planning!.accounts = [
+      { accountProfileId: "claude-api", model: "legacy-first" },
+      { accountProfileId: "claude-subscription", model: "legacy-second" },
+    ];
+    legacyWithStages.stages!.planning!.fallbackModel = "legacy-fallback";
+    const incomplete = structuredClone(complete);
+    delete incomplete.stages!.planning!.invocationTimeoutMs;
+    expect(() => resolveStageAgentConfig({ orchestratorDefaults: legacyWithStages, projectConfig: incomplete, accountProfiles }))
+      .toThrow("planning.invocationTimeoutMs is required: the orchestrator has no stage defaults");
+    const result = resolveStageAgentConfig({ orchestratorDefaults: legacyWithStages, projectConfig: complete, accountProfiles });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountFallbacks).toEqual({});
+    expect(result.fallbackModels).toEqual({});
+    expect(result.sources.planning.accountProfileId).toBe("project");
   });
 });
 
@@ -766,7 +835,7 @@ describe("project fallback account", () => {
     expect(result.fallbackModelSources).toEqual({});
   });
 
-  it("lets the named fallback survive the subscription filter and deduplicates its own account", () => {
+  it("keeps the named fallback and deduplicates its own account", () => {
     const subscriptionDefaults = structuredClone(orchestratorDefaults);
     subscriptionDefaults.stages!.implementation = {
       ...subscriptionDefaults.stages!.implementation,
@@ -834,11 +903,151 @@ describe("project fallback account", () => {
     { name: "orchestrator defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, implementation: { ...defaults.stages!.implementation!, fallbackAccountProfileId: "claude-api" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
     { name: "review defaults", build: () => ({ orchestratorDefaults: { ...defaults, stages: { ...defaults.stages, review: { ...defaults.stages!.review!, fallbackAccountProfileId: "claude-api", fallbackModel: "m" } } }, projectConfig: configuredProject(), accountProfiles, requireFallbackAccount: true }) },
     { name: "missing fallback model", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "claude-api" }), accountProfiles, requireFallbackAccount: true }) },
-    { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
-    { name: "inherited entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "m" } }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "project-first" }), accountProfiles, requireFallbackAccount: true }) },
+    { name: "inherited entry 1 account", build: () => ({ orchestratorDefaults: defaults, projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "default-first" } }), accountProfiles, requireFallbackAccount: true }) },
     { name: "unknown profile", build: () => ({ orchestratorDefaults: defaults, projectConfig: project({ fallbackAccountProfileId: "missing", fallbackModel: "m" }), accountProfiles, requireFallbackAccount: true }) },
   ])("refuses $name", ({ build }) => {
     expect(() => resolveStageAgentConfig(build() as Parameters<typeof resolveStageAgentConfig>[0])).toThrow();
+  });
+
+  it.each([
+    { name: "project entry 1 model", projectConfig: project({ fallbackAccountProfileId: "openai-api", fallbackModel: "project-first" }) },
+    { name: "inherited entry 1 model", projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "default-first" } }) },
+  ])("refuses a same-account fallback that equals entry 1's model: $name", ({ projectConfig }) => {
+    expect(() => resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, requireFallbackAccount: true }))
+      .toThrow("implementation.fallbackAccountProfileId must differ from the account of entry 1 when fallbackModel equals the model of entry 1");
+  });
+
+  it("accepts row 2 on entry 1's account with another model, as the other row only", () => {
+    const projectConfig = project({ fallbackAccountProfileId: "openai-api", fallbackModel: "project-second" });
+    const row1 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "first" } });
+    if (row1.mode !== "configured") throw new Error("expected configured");
+    expect(row1.accountEntries!.implementation!.map(e => [e.accountProfileId, e.model, e.passes, e.reason])).toEqual([
+      ["openai-api", "project-first", true, null],
+      ["openai-api", "project-second", true, null],
+      ["claude-subscription", "default-first", true, null],
+    ]);
+    expect(row1.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "project-first" });
+    expect(row1.selection.implementation).toEqual({ chosen: 0, skipped: [] });
+    // A same account cannot help after a usage limit, so it is never an account fallback.
+    expect(row1.accountFallbacks.implementation!.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+    // The other row's model is the model fallback: one account, one binding, a second model.
+    expect(row1.fallbackModels).toEqual({ implementation: "project-second" });
+    expect(row1.fallbackModelSources).toEqual({ implementation: "project" });
+
+    const noRow = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles });
+    if (noRow.mode !== "configured") throw new Error("expected configured");
+    expect(noRow.stages.implementation).toEqual(row1.stages.implementation);
+    expect(noRow.selection.implementation).toEqual(row1.selection.implementation);
+    expect(noRow.accountFallbacks.implementation).toEqual(row1.accountFallbacks.implementation);
+    expect(noRow.fallbackModels).toEqual(row1.fallbackModels);
+
+    const row2 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "second" } });
+    if (row2.mode !== "configured") throw new Error("expected configured");
+    expect(row2.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "project-second" });
+    expect(row2.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    // Entry 1 is not prepended: the accounts are equal.
+    expect(row2.accountFallbacks.implementation!.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+    expect(row2.fallbackModels).toEqual({ implementation: "project-first" });
+    expect(row2.fallbackModelSources).toEqual({ implementation: "project" });
+  });
+
+  it("accepts an inherited entry 1 on the shared account with another model", () => {
+    const projectConfig = configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } });
+    const row1 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "first" } });
+    if (row1.mode !== "configured") throw new Error("expected configured");
+    expect(row1.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "default-first" });
+    expect(row1.accountFallbacks.implementation!.map(e => e.accountProfileId)).toEqual(["claude-subscription"]);
+    expect(row1.fallbackModels).toEqual({ implementation: "inherited-second" });
+    expect(row1.fallbackModelSources).toEqual({ implementation: "project" });
+    const row2 = resolveStageAgentConfig({ orchestratorDefaults: defaults, projectConfig, accountProfiles, abTestRows: { implementation: "second" } });
+    if (row2.mode !== "configured") throw new Error("expected configured");
+    expect(row2.stages.implementation).toMatchObject({ accountProfileId: "openai-api", model: "inherited-second" });
+    expect(row2.selection.implementation).toEqual({ chosen: 1, skipped: [] });
+    // Row 2's fallback model is row 1's model, inherited from the orchestrator defaults.
+    expect(row2.fallbackModels).toEqual({ implementation: "default-first" });
+    expect(row2.fallbackModelSources).toEqual({ implementation: "project" });
+  });
+
+  it("does not select a same-account entry 2 when entry 1 fails its check", () => {
+    const profiles = accountProfiles.map(profile => profile.id === "openai-api" ? { ...profile, disabled: true } : profile);
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaults,
+      projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } }),
+      accountProfiles: profiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.stages.implementation).toMatchObject({ accountProfileId: "claude-subscription", model: "default-first" });
+    expect(result.selection.implementation).toEqual({ chosen: 2, skipped: [
+      { index: 0, accountProfileId: "openai-api", reason: "resolution_failed" },
+      { index: 1, accountProfileId: "openai-api", reason: "resolution_failed" },
+    ] });
+    // The resolved view still reports the disabled same-account entry as failing.
+    expect(result.accountEntries!.implementation![1]).toEqual({
+      index: 1, accountProfileId: "openai-api", model: "inherited-second", passes: false, reason: "resolution_failed",
+    });
+    // The run moved to another account, so it does not get the shared account's other model.
+    expect(result.fallbackModels).not.toHaveProperty("implementation");
+    expect(result.fallbackModelSources).not.toHaveProperty("implementation");
+  });
+
+  it("gives no shared-account model when the run moves to a later entry of the same agent and provider", () => {
+    const sameProviderDefaults = structuredClone(defaults);
+    sameProviderDefaults.stages!.implementation = {
+      ...sameProviderDefaults.stages!.implementation,
+      accounts: [
+        { accountProfileId: "openai-api", model: "default-first" },
+        { accountProfileId: "openai-subscription", model: "default-third" },
+      ],
+    };
+    const profiles = accountProfiles.map(profile => profile.id === "openai-api" ? { ...profile, disabled: true } : profile);
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: sameProviderDefaults,
+      projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } }),
+      accountProfiles: profiles,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.stages.implementation).toMatchObject({ accountProfileId: "openai-subscription", model: "default-third" });
+    expect(result.selection.implementation).toEqual({ chosen: 2, skipped: [
+      { index: 0, accountProfileId: "openai-api", reason: "resolution_failed" },
+      { index: 1, accountProfileId: "openai-api", reason: "resolution_failed" },
+    ] });
+    expect(result.fallbackModels).not.toHaveProperty("implementation");
+    expect(result.fallbackModelSources).not.toHaveProperty("implementation");
+  });
+
+  it("fails a same-account entry 2 whose profile the backend does not support", () => {
+    const result = resolveStageAgentConfig({
+      orchestratorDefaults: defaults,
+      projectConfig: configuredProject({ implementation: { fallbackAccountProfileId: "openai-api", fallbackModel: "inherited-second" } }),
+      accountProfiles,
+      checkAccount: entry => entry.accountProfileId === "openai-api" ? "unsupported_combination" : null,
+    });
+    if (result.mode !== "configured") throw new Error("expected configured");
+    expect(result.accountEntries!.implementation![1]).toEqual({
+      index: 1, accountProfileId: "openai-api", model: "inherited-second", passes: false, reason: "unsupported_combination",
+    });
+  });
+
+  it.each([
+    { stage: "planning", accountProfileId: "claude-api", fallbackModel: "planning-second", firstModel: "claude-sonnet-5-5" },
+    { stage: "review", accountProfileId: "claude-bedrock", fallbackModel: "review-second", firstModel: "anthropic.claude-sonnet-5-5-v1:0" },
+  ] as const)("marks no other row when $stage shares one account", ({ stage, accountProfileId, fallbackModel, firstModel }) => {
+    for (const row of ["first", "second"] as const) {
+      const result = resolveStageAgentConfig({
+        orchestratorDefaults: defaults,
+        projectConfig: stage === "planning"
+          ? configuredProject({ planning: { fallbackAccountProfileId: accountProfileId, fallbackModel } })
+          : configuredProject({ review: { fallbackAccountProfileId: accountProfileId, fallbackModel } }),
+        accountProfiles,
+        abTestRows: stage === "planning" ? { planning: row } : { review: row },
+      });
+      if (result.mode !== "configured") throw new Error("expected configured");
+      expect(result.accountFallbacks[stage] ?? []).not.toContainEqual(expect.objectContaining({ otherRow: true }));
+      // Each row's fallback model is the other row's model on the shared account.
+      expect(result.fallbackModels).toEqual({ [stage]: row === "first" ? fallbackModel : firstModel });
+      expect(result.fallbackModelSources).toEqual({ [stage]: "project" });
+    }
   });
 
   it("accepts a planning fallback account without applying it to the planning run", () => {
@@ -1035,9 +1244,9 @@ describe("one fallback order for every stage", () => {
       accountProfiles: subscriptionProfiles,
       abTestRows: { implementation: "second" },
     });
-    // The subscription→API filter drops paid appended defaults, but entry 1 is the
-    // operator's main account and must stay in front of the list.
-    expect(fallbackIds(result, "implementation")).toEqual(["A"]);
+    // Entry 1 is the operator's main account and stays in front of the list, and every
+    // appended default follows it whatever its auth mode.
+    expect(fallbackIds(result, "implementation")).toEqual(["A", "C"]);
   });
 
   it.each(["planning", "implementation", "review"] as const)("copies row 2 entry 1 with only the StageAccount keys for %s", stage => {

@@ -7659,7 +7659,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
       enabled: true, mode: "configured", resolved: false,
       error: {
         code: "resolution_failed",
-        message: "project is configured for stage agents but the orchestrator stage defaults are off",
+        message: "planning.agent is required: the orchestrator has no stage defaults",
       },
     });
     for (const stage of ["planning", "implementation", "review"]) {
@@ -7715,7 +7715,6 @@ describe("model accounts and stage configuration (AII-962)", () => {
     { accounts: [{ accountProfileId: "oai-1", model: "m", extra: true }], message: "planning.accounts[0] is malformed" },
     { accounts: [{ accountProfileId: "disabled", model: "m" }], message: "planning.accounts[0] does not resolve" },
     { accounts: [{ accountProfileId: "invalid", model: "m" }], message: "planning.accounts[0] does not resolve" },
-    { accounts: [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "oai-1", model: "m" }], message: "planning.accounts[1] cannot use paid API after subscription" },
   ])("rejects invalid defaults without appending a revision: $message", async ({ accounts, message }) => {
     const t = await seed();
     await call("/api/model-accounts", "POST", t, profileBody({ profileId: "disabled" }));
@@ -7733,6 +7732,32 @@ describe("model accounts and stage configuration (AII-962)", () => {
     expect(result.status).toBe(400);
     expect(result.json.error).toBe(message);
     expect(count("stage_agent_config_revisions")).toBe(before);
+  });
+
+  it("accepts a subscription account followed by a paid account and keeps the order", async () => {
+    const t = await seed();
+    await call("/api/model-accounts", "POST", t, profileBody({ profileId: "plan", authMode: "codex-subscription" }));
+    const config = structuredClone(defaults);
+    Object.assign(config.stages.planning, { accounts: [{ accountProfileId: "plan", model: "m" }, { accountProfileId: "oai-1", model: "m" }] });
+    const result = await call("/api/agent-defaults", "PUT", t, config);
+    expect(result.status).toBe(200);
+    expect(result.json.stages.planning.accounts).toEqual([
+      { accountProfileId: "plan", model: "m" },
+      { accountProfileId: "oai-1", model: "m" },
+    ]);
+  });
+
+  it("saves stages, opts in and saves another stage with the defaults off", async () => {
+    const t = adminTok();
+    await request("/api/mappings", "POST", "secret", { teamKey: "APP", owner: "org", repo: "app" }, t);
+    expect((await call("/api/model-accounts", "POST", t, profileBody())).status).toBe(201);
+    const stages = Object.fromEntries(["planning", "implementation", "review"].map((s) => [s, {
+      agent: "codex", provider: "openai", model: "gpt-x", accountProfileId: "oai-1", invocationTimeoutMs: 600000,
+    }]));
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages })).status).toBe(200);
+    expect(admin.setProjectAgentModeAction("APP", "configured", "operator")).toEqual({ ok: true, teamKey: "APP", agentMode: "configured" });
+    expect((await call("/api/mappings/APP/agent-config", "PUT", t, { stages: { review: { model: "gpt-review" } } }, readyDeps())).status).toBe(200);
+    expect(modules.agentConfigStore.getProjectStageConfig("APP")).toMatchObject({ config: { mode: "configured", stages: { review: { model: "gpt-review" } } } });
   });
 
   it.each([
@@ -8067,7 +8092,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
     for (const body of [
       { stages: { review: { fallbackAccountProfileId: "cl-fallback", fallbackModel: null } } },
       { stages: { implementation: { fallbackAccountProfileId: "cl-fallback" } } },
-      { stages: { implementation: { fallbackAccountProfileId: "oai-1", fallbackModel: "m" } } },
+      { stages: { implementation: { fallbackAccountProfileId: "oai-1", fallbackModel: "gpt-x" } } },
       { stages: { implementation: { fallbackAccountProfileId: "", fallbackModel: "m" } } },
     ]) {
       const r = await call("/api/mappings/APP/agent-config", "PUT", t, body, deps);
@@ -8776,6 +8801,101 @@ describe("model accounts and stage configuration (AII-962)", () => {
       } finally {
         dedup.getDb().exec("DROP TRIGGER fail_credential_write");
       }
+    });
+
+    describe.each(["claude", "codex"])("the adopted OpenRouter %s account", (agent) => {
+      const profileId = `adopted-env-openrouter-${agent}`;
+      const ref = `model-account:${profileId}`;
+      const refusal = { error: "this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it" };
+      const binding = () => dedup.getDb().prepare("SELECT destination FROM key_bindings WHERE key_ref = ?").get(ref);
+      const seedAdopted = () => seedProfile({ profileId, agent, provider: "openrouter", authMode: "openrouter-api-key", credentialRef: ref });
+
+      it.each(["active", "disabled", "archived"])("keeps its key when %s: DELETE answers 409", async (status) => {
+        const t = await seedAdopted();
+        expect((await call(url(profileId), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        if (status !== "active") expect((await call(`/api/model-accounts/${profileId}`, "PATCH", t, { status })).status).toBe(200);
+        const clearKeyBinding = vi.fn(async () => 1);
+        const r = await call(url(profileId), "DELETE", t, undefined, { clearKeyBinding });
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(refusal);
+        expect(clearKeyBinding).not.toHaveBeenCalled();
+        expect(store().resolve(ref)).toBe(KEY);
+        expect(binding()).toEqual({ destination: "openrouter/openrouter-api-key" });
+      });
+
+      it("is marked in the list, and another OpenRouter account still loses its key", async () => {
+        const t = await seedAdopted();
+        await seedProfile({ agent, provider: "openrouter", authMode: "openrouter-api-key" });
+        expect((await call(url("oai-1"), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        const rows = (await call("/api/model-accounts", "GET", t)).json.accounts;
+        expect(Object.fromEntries(rows.map((a: { profileId: string; credentialFromEnvironment: boolean }) => [a.profileId, a.credentialFromEnvironment])))
+          .toEqual({ [profileId]: true, "oai-1": false });
+        expect((await call(url("oai-1"), "DELETE", t)).status).toBe(200);
+        expect(store().resolve(REF)).toBeNull();
+      });
+
+      const reserved = { error: "this credential reference is reserved for an adopted OpenRouter account; use another credentialRef" };
+      const otherId = `adopted-env-openrouter-${agent === "claude" ? "codex" : "claude"}`;
+      const alias = { profileId: "alias-1", agent, provider: "openrouter", authMode: "openrouter-api-key" };
+      // Put directly in the store: the routes refuse to make this row.
+      const seedAlias = () => modules.agentConfigStore.saveAccountProfileRevision({
+        profileId: "alias-1", identity: "Alias", revision: 1, agent: agent as never,
+        provider: "openrouter", authMode: "openrouter-api-key", metadata: { credentialRef: ref },
+      });
+      const listed = async (t: string, id: string) =>
+        (await call("/api/model-accounts", "GET", t)).json.accounts.find((a: { profileId: string }) => a.profileId === id);
+
+      it.each(["alias-1", otherId])("refuses to create %s with this reference and writes no row", async (id) => {
+        const t = adminTok();
+        const r = await call("/api/model-accounts", "POST", t, profileBody({ ...alias, profileId: id, credentialRef: ref }));
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(reserved);
+        expect(count("model_account_profile_revisions")).toBe(0);
+      });
+
+      it.each(["alias-1", otherId])("refuses to PATCH %s onto this reference and writes no revision", async (id) => {
+        const t = await seedProfile({ ...alias, profileId: id, credentialRef: undefined });
+        const revs = count("model_account_profile_revisions");
+        const r = await call(`/api/model-accounts/${id}`, "PATCH", t, { credentialRef: ref });
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(reserved);
+        expect(count("model_account_profile_revisions")).toBe(revs);
+      });
+
+      it("keeps its key when DELETE comes through an alias, which the list marks", async () => {
+        const t = await seedAdopted();
+        expect((await call(url(profileId), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        seedAlias();
+        expect((await listed(t, "alias-1")).credentialFromEnvironment).toBe(true);
+        const clearKeyBinding = vi.fn(async () => 1);
+        const r = await call(url("alias-1"), "DELETE", t, undefined, { clearKeyBinding });
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(refusal);
+        expect(clearKeyBinding).not.toHaveBeenCalled();
+        expect(store().resolve(ref)).toBe(KEY);
+        expect(binding()).toEqual({ destination: "openrouter/openrouter-api-key" });
+      });
+
+      it("lets an existing alias be renamed, disabled and detached", async () => {
+        const t = adminTok();
+        seedAlias();
+        for (const body of [{ identity: "Renamed" }, { status: "disabled" }, { credentialRef: null }]) {
+          expect((await call("/api/model-accounts/alias-1", "PATCH", t, body)).status, JSON.stringify(body)).toBe(200);
+        }
+        expect((await listed(t, "alias-1")).credentialFromEnvironment).toBe(false);
+      });
+
+      it("keeps its key when detached, and can be pointed back at its own reference", async () => {
+        const t = await seedAdopted();
+        expect((await call(url(profileId), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        expect((await call(`/api/model-accounts/${profileId}`, "PATCH", t, { credentialRef: null })).status).toBe(200);
+        expect((await listed(t, profileId)).credentialFromEnvironment).toBe(true);
+        const r = await call(url(profileId), "DELETE", t);
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(refusal);
+        expect(store().resolve(ref)).toBe(KEY);
+        expect((await call(`/api/model-accounts/${profileId}`, "PATCH", t, { credentialRef: ref })).status).toBe(200);
+      });
     });
 
     it("derives model-account:<id> and appends one revision for a profile without a ref", async () => {

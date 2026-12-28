@@ -1,0 +1,39 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "ABSENT",
+      "settings": {
+        "reviewers": [
+          {
+            "id": "gap-analysis",
+            "gates": true
+          },
+          {
+            "id": "code-review",
+            "gates": true
+          },
+          {
+            "id": "review-check",
+            "gates": true
+          }
+        ]
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "mapping-not-found"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 404,
+        "error": "mapping-not-found"
+      }
+    }
+  }
+}

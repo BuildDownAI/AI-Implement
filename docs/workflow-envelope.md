@@ -444,10 +444,16 @@ clear fallback models from every stored configuration.
 
 The optional `run_config.accountFallbacks` carries the ordered account fallback
 lists frozen in `resolved_config_json.accountFallbacks`. Every stage uses one
-order: its own account, then the other A/B row, then the remaining accounts. Each
-stage maps to an array of complete entries: `{accountProfileId, profileRevision,
-agent, provider, authMode, model}`, plus the optional `otherRow: true` on the
-planning or review entry that is the other A/B row. Preparation returns the stored list
+order: its own account, then the other A/B row, then the remaining accounts. An
+entry on entry 1's own account is the other A/B row alone: row 1 omits it from the
+account fallback list, and row 2 does not prepend entry 1 on the same account, so
+neither case supplies an account fallback for that pair. Instead, the other row's model
+is delivered as the stage's overload fallback model in `run_config.modelFallbacks`:
+entry 2's model for a row 1 or no-row run, entry 1's model for a row 2 run. See
+[stage agent configuration](stage-agent-configuration.md#defaults-overrides-and-the-account-list)
+for the rule. Each stage maps to an array of complete entries: `{accountProfileId,
+profileRevision, agent, provider, authMode, model}`, plus the optional `otherRow: true`
+on the planning or review entry that is the other A/B row. Preparation returns the stored list
 unchanged on reuse and `managedRunConfigFields` copies it into every managed
 launch envelope. Absent or empty lists mean no fallback accounts; the snapshot
 schema is unchanged. The strict copier rejects unknown stages, missing fields and
@@ -458,6 +464,8 @@ the `otherRow` key, so the runner image of a release is published before the
 orchestrator deploys. For `planning` and `review` the entry of the other A/B row
 is marked (row 1 carries entry 2, row 2 carries entry 1) when that stage has an
 A/B record and the entry is usable and can supply a different model or provider.
+An entry on the run's own account is never marked, so two rows on one account
+supply no mark.
 GitHub Actions envelopes keep the review list, so review marks reach those runners
 too: a runner image that predates `otherRow` refuses the whole run.
 Without a planning A/B record the planning list

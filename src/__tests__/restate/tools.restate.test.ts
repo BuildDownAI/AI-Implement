@@ -637,7 +637,7 @@ describe("orchestratorTools (Restate)", () => {
       paused: true, issueId: "test-issue", dispatchId: "test-dispatch" };
     // Only the project tools are reachable with the projects grant.
     for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings",
-      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share", "add_project", "create_issue"].includes(handler.name))) {
+      "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share", "add_project", "create_issue", "update_project_settings"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
@@ -1665,6 +1665,35 @@ describe("orchestratorTools (Restate)", () => {
       } finally {
         db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
         db.prepare("DELETE FROM workflow_sync_queue WHERE team_key = ?").run(teamKey);
+      }
+    },
+  );
+
+  it.each(VARIANTS.map(([label]) => label))(
+    "update_project_settings lets a projects-grant service caller set reviewers on a stored project (%s)",
+    async (label) => {
+      const env = environments.get(label)!;
+      const db = dedup.getDb();
+      const teamKey = `SVCUPD-${label}`;
+      const reviewers = [
+        { id: "gap-analysis", gates: true },
+        { id: "code-review", gates: true },
+        { id: "review-check", gates: true },
+      ];
+      try {
+        upsertMapping(teamKey, makeMapping({ owner: "BuildDownAI", repo: "svc-update-fixture" }));
+        const result = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "update_project_settings", {
+          caller: serviceCaller({ grants: ["projects"] }), args: { teamKey, settings: { reviewers } },
+        });
+        expect(result.isError).not.toBe(true);
+        expect(result.structuredContent).toEqual({
+          teamKey, dryRun: false, changed: { reviewers: { from: null, to: reviewers } },
+        });
+        expect(result.content[0].text).toBe(JSON.stringify(result.structuredContent));
+        const row = db.prepare("SELECT reviewers FROM mappings WHERE team_key = ?").get(teamKey) as { reviewers: string };
+        expect(JSON.parse(row.reviewers)).toEqual(reviewers);
+      } finally {
+        db.prepare("DELETE FROM mappings WHERE team_key = ?").run(teamKey);
       }
     },
   );

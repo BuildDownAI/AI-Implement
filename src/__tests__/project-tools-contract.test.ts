@@ -7,8 +7,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { addProjectArgsSchema, CreateIssueArgsSchema, GetIssueDispatchStatusArgsSchema, ListProjectsArgsSchema } from "../restate/tools.js";
-import { AddProjectAnswerSchema, CreateIssueAnswerSchema, IssueDispatchStatusAnswerSchema, ListProjectsAnswerSchema } from "../project-tool-answers.js";
+import { addProjectArgsSchema, CreateIssueArgsSchema, GetIssueDispatchStatusArgsSchema, ListProjectsArgsSchema, UpdateProjectSettingsArgsSchema } from "../restate/tools.js";
+import { AddProjectAnswerSchema, CreateIssueAnswerSchema, IssueDispatchStatusAnswerSchema, ListProjectsAnswerSchema, UpdateProjectSettingsAnswerSchema } from "../project-tool-answers.js";
 import { ModelSetupRefusalSchema } from "../model-setup-answers.js";
 import { makeAppendLogEntry, makeMapping } from "./helpers/builders.js";
 import { testDb } from "./helpers/test-db.js";
@@ -19,6 +19,7 @@ const ARG_SCHEMAS = {
   create_issue: CreateIssueArgsSchema,
   get_issue_dispatch_status: GetIssueDispatchStatusArgsSchema,
   list_projects: ListProjectsArgsSchema,
+  update_project_settings: UpdateProjectSettingsArgsSchema,
 } as const;
 
 let config: typeof import("../config.js");
@@ -72,7 +73,7 @@ describe("regenerate hints", () => {
     request: { method: "POST", path: "/api/tools/x", body: { args: {} } },
     response: { status: 200, body: { content: [{ type: "text", text: "" }] } },
   };
-  it.each(["add_project", "create_issue", "get_issue_dispatch_status", "list_projects"])("names this contract test for %s", (tool) => {
+  it.each(["add_project", "create_issue", "get_issue_dispatch_status", "list_projects", "update_project_settings"])("names this contract test for %s", (tool) => {
     if (process.env.UPDATE_CONTRACT_FIXTURES === "1") return;
     expect(() => checkExchange(tool, "missing-scenario-for-hint", absent)).toThrow(
       "src/__tests__/project-tools-contract.test.ts",
@@ -148,6 +149,70 @@ describe("add_project", () => {
     expect(config.getMappings().ENVREFUSED).toBeUndefined();
     expect(queue.getWorkflowSyncByTeam("ENVREFUSED")).toBeNull();
     checkExchange("add_project", "extra-env-refused", recorded);
+  });
+});
+
+describe("update_project_settings", () => {
+  // The control plane replays this request as the reviewers call of the BuildDown baseline.
+  const reviewers = [
+    { id: "gap-analysis", gates: true },
+    { id: "code-review", gates: true },
+    { id: "review-check", gates: true },
+  ];
+  const request = { args: { teamKey: "BASE", settings: { reviewers } } };
+
+  const seed = () => config.upsertMapping("BASE", makeMapping({ owner: "BuildDownAI", repo: "base-fixture" }));
+
+  it("records a projects token setting the reviewers of an existing project", async () => {
+    seed();
+    const recorded = await recordExchange("update_project_settings", request, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBeUndefined();
+    const answer = expectAnswer(recorded, UpdateProjectSettingsAnswerSchema);
+    expect(answer).toEqual({ teamKey: "BASE", dryRun: false, changed: { reviewers: { from: null, to: reviewers } } });
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(answer));
+    expect(config.getMappings().BASE.reviewers).toEqual(reviewers);
+    checkExchange("update_project_settings", "ok", recorded);
+  });
+
+  it("answers a repeated call with an empty change set", async () => {
+    seed();
+    await recordExchange("update_project_settings", request, { scope: "orchestrator:projects" });
+    const repeated = await recordExchange("update_project_settings", request, { scope: "orchestrator:projects" });
+    expect(repeated.response.body.isError).toBeUndefined();
+    expect(expectAnswer(repeated, UpdateProjectSettingsAnswerSchema)).toEqual({ teamKey: "BASE", dryRun: false, changed: {} });
+  });
+
+  it("records an unknown project as refused", async () => {
+    const recorded = await recordExchange("update_project_settings", {
+      args: { ...request.args, teamKey: "ABSENT" },
+    }, { scope: "orchestrator:projects" });
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe("mapping-not-found");
+    expectStructuredRefusal(recorded, 404, "mapping-not-found");
+    checkExchange("update_project_settings", "mapping-not-found", recorded);
+  });
+
+  it("records an unknown setting the ingress refuses", async () => {
+    const recorded = await recordExchange("update_project_settings", {
+      args: { teamKey: "BASE", settings: { notASetting: true } },
+    }, { scope: "orchestrator:projects" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    checkExchange("update_project_settings", "invalid-args", recorded);
+  });
+
+  it("records a read-scoped token as forbidden, with the row unchanged", async () => {
+    seed();
+    const before = config.getMappings().BASE;
+    const recorded = await recordExchange("update_project_settings", request, { scope: "orchestrator:read" });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: update_project_settings requires the admin role" }],
+    });
+    expect(config.getMappings().BASE).toEqual(before);
+    checkExchange("update_project_settings", "read-scope-refused", recorded);
   });
 });
 

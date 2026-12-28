@@ -14,32 +14,53 @@ An account profile is a named account an operator creates on Models & providers,
 
 A new project starts configured when the orchestrator stage defaults are on and no project configuration row already exists. Existing projects keep their mode, including projects deleted and created again. With defaults off or absent, new projects start legacy; if configuration cannot resolve, the mapping still saves in legacy mode with a warning. Environment-seeded mappings remain legacy. For configured projects, the stage defaults select the models, not the repository's model files. Until a new project's workflow sync pull request merges, dispatch starts no run for it and the ticket gets the "Managed dispatch refused" comment.
 
+A configured project also runs when the orchestrator defaults are off, provided it sets all three stages itself: a stage is complete when it has an `agent`, `provider`, `model`, `accountProfileId` and `invocationTimeoutMs`. An incomplete stage is refused, naming the stage and its first missing field, as in `review.invocationTimeoutMs is required: the orchestrator has no stage defaults`. A project becomes configured through `set_project_agent_mode`, at creation on an orchestrator with configured defaults, or through `adopt-projects` (which needs configured defaults). The first successful opt-in without a defaults row stores a `legacy` orchestrator defaults row, so a run snapshot always names a defaults revision; that row supplies nothing and does not stop a later `adopt-env`.
+
 The orchestrator holds the default configuration, and each project may override it field by field (`stage_agent_config_revisions`, every write a new revision). In the defaults, each stage can hold an ordered list of account entries, `accounts: [{ accountProfileId, model }]`. The first entry supplies the stage's initial account; the later entries are candidates for fallbacks. An entry's agent and provider come from its profile, and a blank model means the first entry's model. The first entry must have a nonblank model. When both flat fields and `accounts` are supplied, the first account's profile and model take precedence. A stage with a single entry is stored in the flat shape (`agent`, `provider`, `model`, `accountProfileId`), for rollback compatibility. Configuration version remains 1.
 
 On Models & providers, the Orchestrator stage defaults card edits this list with Add account, Remove, Move up and Move down controls. Each row selects an active profile by Name and ID and supplies its model; row 1 supplies the stage model. A later model may be blank only for the same agent as row 1. Save displays server validation errors and keeps unsaved edits. A project that overrides the account profile on its Agents tab uses these defaults as fallbacks after its project account.
 
-- Projects do not store a list. A project that overrides `accountProfileId` runs with its project account first, followed by the defaults in order without repeating that profile. Blank default models inherit the first default model, not the project model. Defaults that would move from a subscription to paid API use are omitted. A project that overrides other fields keeps the default's fallbacks.
+- Projects do not store a list. A project that overrides `accountProfileId` runs with its project account first, followed by the defaults in order without repeating that profile. Blank default models inherit the first default model, not the project model. The account order is the operator's: a subscription entry may be followed by a paid API, Bedrock or OpenRouter entry, and that order is kept. A project that overrides other fields keeps the default's fallbacks.
 - `invocationTimeoutMs` is a stage field, merged field by field. A project `fallbackModel` takes precedence over the default. If a project overrides `provider` or `accountProfileId` without setting its own `fallbackModel`, the stage has no fallback model, even when the override equals the default value. Otherwise, the default `fallbackModel` is inherited, including for model-only overrides. The effective `fallbackModel` must differ from the stage model.
+
+These inheritance rules apply while the orchestrator defaults are on. With defaults off, a configured project resolves from its own stages only: it inherits no field, no appended account and no fallback model, and the `stages`, `accounts` and `fallbackModel` of a legacy defaults row supply nothing.
 
 The implementation, planning and review stages can also store `fallbackAccountProfileId`,
 paired with `fallbackModel`. It is refused in orchestrator defaults.
 A save is refused when the account is set without a project `fallbackModel`, when it
-equals entry 1's account, or when its profile is unknown, disabled, incompatible or
-unsupported by the backend. `null` clears it. When set, entry 2 is that account with
-the project fallback model; its agent, provider and authentication come from the
-profile. The default entries follow, without repeating an account already listed, and
-the subscription-to-paid filter does not apply to the operator-named entry. The
-fallback model belongs to that account, so `fallbackModels` is empty for the stage and
-the model is not used as a same-account overload fallback on entry 1. Without the
-field, `fallbackModel` keeps its existing same-account behavior. Row 2 of the A/B test
-is entry 2, so a fallback account makes row 2 that account and model. When planning is
+equals entry 1's effective account **and** entry 1's effective model, or when its
+profile is unknown, disabled, incompatible or unsupported by the backend. `null` clears
+it. When set, entry 2 is that account with the project fallback model; its agent,
+provider and authentication come from the profile. The default entries follow, without
+repeating an account already listed. When that account differs from entry 1's, the
+fallback model belongs to it, so `fallbackModels` is empty for the stage and the model
+is not used as a same-account overload fallback on entry 1. Without the field,
+`fallbackModel` keeps its existing same-account behavior. Row 2 of the A/B test is
+entry 2, so a fallback account makes row 2 that account and model. When planning is
 the stage under test, that named entry and model are row 2 of a planning run; otherwise
 the stored planning pair has no runtime effect.
-If a later orchestrator defaults change makes entry 1 use the saved fallback account,
-dispatch skips that named entry like any other unusable fallback and continues with
-later defaults; the next project save is refused until the collision is cleared.
 
-A project account that does not resolve is refused at save; the default accounts after it are fallbacks for a failure during a run. Saving refuses an entry that does not resolve, a profile listed twice, an entry of another agent with a blank model, and an API-key or Bedrock entry after a subscription entry: a run never moves from subscription use to paid API use by itself. Errors name the stage and account index (starting at zero). The local harness uses these same rules for `stages`; its project-like `selections` block refuses lists.
+Entry 2 may name entry 1's own account when its model differs from entry 1's effective
+model. That entry is the other A/B row only: a row 2 run selects it, while a row 1 run
+and a run with no row never select it and never list it as an account fallback, because
+the same account cannot help after a usage limit, an authentication failure or a
+configuration failure. Instead, each row's fallback model is the other row's model on
+that account (`fallbackModels[stage]`, source `project`): entry 2's model for a row 1
+run or a run with no row, entry 1's model for a row 2 run. One account and one binding
+are enough; the second model is the overload fallback. A run whose preparation selects
+a later account gets no such fallback model. A run that selects the shared account and
+later moves during execution to an account of the same agent and provider can still use
+the frozen other model after an overload; a move to a different agent or provider does
+not. Equal models give no fallback model. Two different accounts keep the behavior
+above unchanged.
+
+If a later orchestrator defaults change makes entry 1 use the saved fallback account,
+the entry stays usable while the two models differ, and dispatch does not throw. When
+the change also makes the two models equal, dispatch skips that named entry like any
+other unusable fallback and continues with later defaults; the next project save is
+refused until the collision is cleared.
+
+A project account that does not resolve is refused at save; the default accounts after it are fallbacks for a failure during a run. Saving refuses an entry that does not resolve, a profile listed twice, and an entry of another agent or provider with a blank model. Account order is the operator's choice: a paid API, Bedrock or OpenRouter entry after a subscription entry is accepted, so a run may move from subscription use to paid API use when a plan hits its limit. Errors name the stage and account index (starting at zero). The local harness uses these same rules for `stages`; its project-like `selections` block refuses lists.
 
 The Projects Agents tab has no mode control. It shows the project mode and names the admin tool `set_project_agent_mode` for changing it. Stage overrides and their save button remain available for both modes; saves send only `stages`. Legacy runs ignore stored overrides until the project becomes configured. Unsaved projects show “Save the mapping first”.
 
@@ -142,15 +163,18 @@ keeps its planning tool list and read-only policy; the row changes only its acco
 
 Every stage uses one fallback order: its own account (the chosen entry), then the other A/B row,
 then the remaining accounts of its list. A row 1 run therefore has entries 2, 3 and later, while a
-row 2 run has entry 1 first, then entry 3 and later. Entry 1 is the account the operator selected as
-the main one, so the subscription→API filter never removes it, as it never removes a named fallback
+row 2 run has entry 1 first, then entry 3 and later. An entry on entry 1's own account is the other
+A/B row alone, so a row 1 run leaves it out of the list and a row 2 run does not prepend entry 1
+(the accounts are equal). Entry 1 is the account the operator selected as
+the main one, so it stays in front of the list whatever its auth mode, as does a named fallback
 account. It is copied with exactly the six `StageAccount` keys (`accountProfileId`,
 `profileRevision`, `agent`, `provider`, `authMode`, `model`); entry 1 in the resolver also carries
 `invocationTimeoutMs`, which the runner's strict copier refuses, so the copy omits it. An entry that
 fails its check is left out, and entry 1 is dropped when it is the chosen account.
 The second row is usable only when the chosen entry for the stage under test is entry 2 (stored
 chosen index 1). If resolution selects any other entry, fails, chooses the same provider and model
-as entry 1 (including an inherited blank model), or its credential is not ready, or the account
+as entry 1 (including an inherited blank model, and including entry 2 on entry 1's own account with
+that same model), or its credential is not ready, or the account
 requires a reservation, preparation uses ordinary resolution for that stage only and keeps the
 assigned row `second` with reason `no-second-row`. This is a moved run in group `second`, never a
 refusal. The same fallback applies when the chosen row-2 account fails the runner capability check
@@ -167,7 +191,10 @@ order: the run's own account, then the other A/B row, then the remaining account
 record for that stage, the entry of the other row carries `otherRow: true` — entry 2 on row 1,
 entry 1 on row 2. It is marked only while it is in the list, its account differs from the run's,
 and its model or provider differs from the run's; an entry that cannot supply a different model or
-provider is not marked. The mark is set for planning and review, never for implementation.
+provider is not marked. An entry on the run's own account therefore never carries the mark: with
+one account shared by both rows, no entry supplies an other-row mark, and the plan check and the
+review check use the stage's own selection. The mark is set for planning and review, never for
+implementation.
 Preparation uses it when trimming bindings. The plan check and the review check use it: it tells
 them that the stage's A/B test is on. It is absent when the other row's entry does not resolve or
 when its credential is dropped later. An ordinary call ignores the mark.
@@ -265,7 +292,7 @@ Repeated refusals count as dispatch failures and park the issue at the limit.
 Recover by setting the project to legacy, or by merging the workflow sync pull request
 and removing the park.
 
-OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry cannot follow a subscription; the operator-named project fallback account is exempt from that filter. Both harnesses route their requests through this invocation's loopback meter (see below): Claude Code receives the meter origin as `ANTHROPIC_BASE_URL`, and Codex receives its `openrouter` provider base URL, using the selected key.
+OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile through `POST /api/model-accounts` and store its write-only key through `PUT /api/model-accounts/:id/credential`. In orchestrator defaults, an OpenRouter entry may follow a subscription in any order the operator chooses. Both harnesses route their requests through this invocation's loopback meter (see below): Claude Code receives the meter origin as `ANTHROPIC_BASE_URL`, and Codex receives its `openrouter` provider base URL, using the selected key.
 
 ### Model settings
 

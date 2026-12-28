@@ -1,0 +1,70 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "BASE",
+      "stage": "review",
+      "agent": "codex",
+      "provider": "openrouter",
+      "model": "openai/gpt-6.1-sol",
+      "accountProfileId": "adopted-env-openrouter-codex",
+      "fallbackAccountProfileId": "adopted-env-openrouter-claude",
+      "fallbackModel": "anthropic/claude-sonnet-5.6",
+      "abTest": true,
+      "invocationTimeoutMs": 5400000
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"projectKey\":\"BASE\",\"enabled\":false,\"mode\":\"legacy\",\"stages\":{\"planning\":{\"agent\":\"claude\",\"provider\":\"openrouter\",\"model\":\"anthropic/claude-opus-5.5\",\"fallbackModel\":\"openai/gpt-6.1-sol\",\"fallbackAccountProfileId\":\"adopted-env-openrouter-codex\",\"accountProfileId\":\"adopted-env-openrouter-claude\",\"invocationTimeoutMs\":5400000,\"abTest\":true},\"implementation\":{\"agent\":\"claude\",\"provider\":\"openrouter\",\"model\":\"deepseek/deepseek-v4.1-flash-1017\",\"fallbackModel\":\"anthropic/claude-sonnet-5.6\",\"fallbackAccountProfileId\":\"adopted-env-openrouter-claude\",\"accountProfileId\":\"adopted-env-openrouter-claude\",\"invocationTimeoutMs\":5400000,\"abTest\":true},\"review\":{\"agent\":\"codex\",\"provider\":\"openrouter\",\"model\":\"openai/gpt-6.1-sol\",\"fallbackModel\":\"anthropic/claude-sonnet-5.6\",\"fallbackAccountProfileId\":\"adopted-env-openrouter-claude\",\"accountProfileId\":\"adopted-env-openrouter-codex\",\"invocationTimeoutMs\":5400000,\"abTest\":true}},\"abTestStages\":[\"implementation\",\"planning\",\"review\"],\"revision\":3,\"configRevisionId\":\"22222222-2222-4222-8222-222222222203\",\"updatedAt\":1800000000000}"
+      }
+    ],
+    "structuredContent": {
+      "projectKey": "BASE",
+      "enabled": false,
+      "mode": "legacy",
+      "stages": {
+        "planning": {
+          "agent": "claude",
+          "provider": "openrouter",
+          "model": "anthropic/claude-opus-5.5",
+          "fallbackModel": "openai/gpt-6.1-sol",
+          "fallbackAccountProfileId": "adopted-env-openrouter-codex",
+          "accountProfileId": "adopted-env-openrouter-claude",
+          "invocationTimeoutMs": 5400000,
+          "abTest": true
+        },
+        "implementation": {
+          "agent": "claude",
+          "provider": "openrouter",
+          "model": "deepseek/deepseek-v4.1-flash-1017",
+          "fallbackModel": "anthropic/claude-sonnet-5.6",
+          "fallbackAccountProfileId": "adopted-env-openrouter-claude",
+          "accountProfileId": "adopted-env-openrouter-claude",
+          "invocationTimeoutMs": 5400000,
+          "abTest": true
+        },
+        "review": {
+          "agent": "codex",
+          "provider": "openrouter",
+          "model": "openai/gpt-6.1-sol",
+          "fallbackModel": "anthropic/claude-sonnet-5.6",
+          "fallbackAccountProfileId": "adopted-env-openrouter-claude",
+          "accountProfileId": "adopted-env-openrouter-codex",
+          "invocationTimeoutMs": 5400000,
+          "abTest": true
+        }
+      },
+      "abTestStages": [
+        "implementation",
+        "planning",
+        "review"
+      ],
+      "revision": 3,
+      "configRevisionId": "22222222-2222-4222-8222-222222222203",
+      "updatedAt": 1800000000000
+    }
+  }
+}

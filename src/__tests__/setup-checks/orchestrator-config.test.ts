@@ -741,17 +741,82 @@ describe("model.credentials-adopted", () => {
     configRevisionId: "revision", revision: 1, config: { version: 1, mode, stages: {} },
     createdAt: 0, createdBy: null, supersedesRevisionId: null,
   });
+  // A configured project that sets all three stages itself, so it resolves with the defaults off.
+  const ownStages = (): ReturnType<SetupCheckContext["orchestratorDefaults"]> => {
+    const selection = { agent: "claude" as const, provider: "anthropic" as const, model: "claude-sonnet-5-5", accountProfileId: "profile", invocationTimeoutMs: 1000 };
+    return {
+      configRevisionId: "revision", revision: 1,
+      config: { version: 1, mode: "configured", stages: { planning: selection, implementation: selection, review: selection } },
+      createdAt: 0, createdBy: null, supersedesRevisionId: null,
+    };
+  };
   const mappings = () => ({ ENG: makeMapping(), OPS: makeMapping(), READY: makeMapping() });
 
-  it.each(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])("warns to adopt %s before projects, for missing or legacy defaults", async (variable) => {
+  it.each(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])("warns to adopt %s for missing or legacy defaults when a project is not configured", async (variable) => {
     for (const defaults of [null, stored("legacy")]) {
       const result = await run("model.credentials-adopted", {
         env: { [variable]: "secret-sentinel" }, orchestratorDefaults: () => defaults, mappings,
-        projectStageConfig: () => { throw new Error("must not read projects before defaults are configured"); },
+        projectStageConfig: () => stored("legacy"),
       });
       expect(result).toMatchObject([{ state: "warn", fix: expect.stringContaining("adopt-env") }]);
       expect(JSON.stringify(result)).not.toContain("secret-sentinel");
     }
+  });
+
+  describe("with the defaults off", () => {
+    it.each([null, stored("legacy")])("passes when every mapped project sets all three stages itself, with or without an environment credential (%j)", async (defaults) => {
+      for (const env of [{}, { CLAUDE_CODE_OAUTH_TOKEN: "secret-sentinel" }]) {
+        const result = await run("model.credentials-adopted", {
+          env, mappings, orchestratorDefaults: () => defaults, projectStageConfig: () => ownStages(),
+        });
+        expect(result).toMatchObject([{ state: "pass", detail: "All mapped projects are configured with their own stages; orchestrator defaults are off" }]);
+        expect(JSON.stringify(result)).not.toContain("secret-sentinel");
+      }
+    });
+
+    it.each([null, stored("legacy")])("does not pass when a configured project inherits fields the defaults no longer supply (%j)", async (defaults) => {
+      // A project saved as configured while the defaults were on, overriding only implementation.
+      const inherited = ownStages()!;
+      inherited.config = {
+        version: 1, mode: "configured",
+        stages: { implementation: inherited.config.stages!.implementation },
+      };
+      const projectStageConfig = (key: string) => key === "READY" ? inherited : ownStages();
+      const noCredential = await run("model.credentials-adopted", {
+        env: {}, mappings, orchestratorDefaults: () => defaults, projectStageConfig,
+      });
+      expect(noCredential).toMatchObject([{ state: "fail", detail: "no model access configured" }]);
+      const withCredential = await run("model.credentials-adopted", {
+        env: { ANTHROPIC_API_KEY: "secret-sentinel" }, mappings, orchestratorDefaults: () => defaults, projectStageConfig,
+      });
+      expect(withCredential).toMatchObject([{ state: "warn", fix: expect.stringContaining("adopt-env") }]);
+      expect(JSON.stringify(withCredential)).not.toContain("secret-sentinel");
+    });
+
+    it.each([null, stored("legacy")])("warns with an environment credential when a project is not configured (%j)", async (defaults) => {
+      const result = await run("model.credentials-adopted", {
+        env: { ANTHROPIC_API_KEY: "secret-sentinel" }, mappings, orchestratorDefaults: () => defaults,
+        projectStageConfig: (key) => key === "READY" ? ownStages() : stored("legacy"),
+      });
+      expect(result).toMatchObject([{ state: "warn", fix: expect.stringContaining("adopt-env") }]);
+      expect(JSON.stringify(result)).not.toContain("secret-sentinel");
+    });
+
+    it.each([null, stored("legacy")])("fails without an environment credential when a project is not configured (%j)", async (defaults) => {
+      const result = await run("model.credentials-adopted", {
+        env: {}, mappings, orchestratorDefaults: () => defaults,
+        projectStageConfig: (key) => key === "READY" ? ownStages() : stored("legacy"),
+      });
+      expect(result).toMatchObject([{ state: "fail", detail: "no model access configured" }]);
+    });
+
+    it.each([null, stored("legacy")])("keeps the no-mapping results (%j)", async (defaults) => {
+      expect(await run("model.credentials-adopted", {
+        env: { ANTHROPIC_API_KEY: "secret-sentinel" }, orchestratorDefaults: () => defaults,
+      })).toMatchObject([{ state: "warn", fix: expect.stringContaining("adopt-env") }]);
+      expect(await run("model.credentials-adopted", { env: {}, orchestratorDefaults: () => defaults }))
+        .toMatchObject([{ state: "pass", detail: "No environment model credential or project mappings" }]);
+    });
   });
 
   it.each([{}, { ANTHROPIC_API_KEY: "secret-sentinel" }])("lists only mapped absent or legacy projects with configured defaults (%j)", async (env) => {

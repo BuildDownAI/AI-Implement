@@ -29,7 +29,7 @@ import { getDb, useReadOnlyDb } from "./dedup.js";
 import { createModelProtectedSecrets } from "./model-protected-secrets.js";
 import type { ModelProtectedSecrets, ProtectedSecretFailure } from "./model-protected-secrets.js";
 import { initKeyBindingsTable, readKeyBinding } from "./key-bindings.js";
-import { MODEL_ACCOUNT_REF_PATTERN } from "./model-credentials.js";
+import { isOpenRouterAdoptedRef, MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED } from "./model-credentials.js";
 import { createModelSessionKeyProvider } from "./model-session-keys.js";
 import { createModelSessionStore } from "./model-session-store.js";
 import type { ModelSessionStore } from "./model-session-store.js";
@@ -192,6 +192,10 @@ async function secretImport(ref: string, deps: CliDeps): Promise<void> {
 }
 
 async function secretDelete(ref: string, deps: CliDeps): Promise<void> {
+  // Before the binding check, whose message would send the operator to a removal that is also refused.
+  if (isOpenRouterAdoptedRef(ref)) {
+    throw new CliError(OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED);
+  }
   let binding: ReturnType<typeof readKeyBinding>;
   try {
     initKeyBindingsTable();
@@ -211,6 +215,15 @@ const ADOPTED_IDS = ["adopted-env-claude-subscription", "adopted-env-anthropic-a
 /** Fixed messages only: failures may be persisted in a Restate journal. */
 export class EnvironmentCredentialError extends TerminalError {
   constructor(public readonly status: number, message: string) { super(message, { errorCode: status }); }
+}
+
+/** Do not overwrite a reference owned by another profile or an orphaned import. */
+function assertAdoptedRefIsFree(profileId: string, ref: string, isNewProfile: boolean): void {
+  const owners = getDb().prepare("SELECT profile_id, metadata_json FROM model_account_profile_revisions").all() as Array<{ profile_id: string; metadata_json: string }>;
+  if (owners.some(row => row.profile_id !== profileId && JSON.parse(row.metadata_json).credentialRef === ref) ||
+      (isNewProfile && getDb().prepare("SELECT 1 FROM model_protected_secrets WHERE secret_ref = ?").get(ref))) {
+    throw new EnvironmentCredentialError(409, "adopted credential reference is already in use");
+  }
 }
 
 /** Imports only the account and sealed credential; never changes stage defaults. */
@@ -234,12 +247,7 @@ export function importEnvironmentCredential(env: NodeJS.ProcessEnv, secrets: Mod
           storedMetadataCredentialResolver.lookup(profileId, profile.revision) !== ref)) {
         throw new EnvironmentCredentialError(409, "adopted profile identifier is already in use");
       }
-      // Do not overwrite a reference owned by another profile or an orphaned import.
-      const owners = getDb().prepare("SELECT profile_id, metadata_json FROM model_account_profile_revisions").all() as Array<{ profile_id: string; metadata_json: string }>;
-      if (owners.some(row => row.profile_id !== profileId && JSON.parse(row.metadata_json).credentialRef === ref) ||
-          (!profile && getDb().prepare("SELECT 1 FROM model_protected_secrets WHERE secret_ref = ?").get(ref))) {
-        throw new EnvironmentCredentialError(409, "adopted credential reference is already in use");
-      }
+      assertAdoptedRefIsFree(profileId, ref, !profile);
       if (!profile) saveAccountProfileRevision({
         profileId, identity: "Adopted environment credential", revision: 1,
         agent: "claude", provider: "anthropic", authMode, metadata: { credentialRef: ref },
@@ -250,6 +258,52 @@ export function importEnvironmentCredential(env: NodeJS.ProcessEnv, secrets: Mod
         if (!result.ok) throw new EnvironmentCredentialError(result.code === "key_unavailable" ? 503 : 500, SECRET_FAILURES[result.code]);
       }
       return { profileId, authMode, result: needsWrite ? "created" as const : "already-imported" as const, keyIgnored: Boolean(token && key) };
+    }).immediate();
+  } catch (error) {
+    if (error instanceof EnvironmentCredentialError) throw error;
+    throw new EnvironmentCredentialError(500, "could not import the environment credential");
+  }
+}
+
+/**
+ * Stores OPENROUTER_API_KEY as one account per agent; never changes stage defaults.
+ * The environment is the source of the key, so a stored value that differs is replaced.
+ * These accounts are not in ADOPTED_IDS: they never affect `stageDefaults` or `adopt-env`.
+ */
+export function importOpenRouterEnvironmentCredential(
+  env: NodeJS.ProcessEnv, secrets: ModelProtectedSecrets,
+): "applied" | "unchanged" | "disabled" {
+  try {
+    return getDb().transaction(() => {
+      const key = env.OPENROUTER_API_KEY;
+      if (!key) throw new EnvironmentCredentialError(404, "no OpenRouter credential in the environment");
+      if (!env.RUNNER_TOKEN_SECRET) throw new EnvironmentCredentialError(503, SECRET_FAILURES.key_unavailable);
+      const targets = OPENROUTER_ADOPTED.map(({ profileId, agent }) => ({
+        profileId, agent, ref: `model-account:${profileId}`, profile: getAccountProfile(profileId),
+      }));
+      // A returned value commits, so every refusal must come before the first write.
+      // Kind comes before status: a retired profile of another kind is not a disabled adoption.
+      for (const { profileId, agent, ref, profile } of targets) {
+        if (profile && (profile.agent !== agent || profile.provider !== "openrouter" || profile.authMode !== "openrouter-api-key" ||
+            storedMetadataCredentialResolver.lookup(profileId, profile.revision) !== ref)) {
+          throw new EnvironmentCredentialError(409, "adopted profile identifier is already in use");
+        }
+      }
+      if (targets.some(({ profile }) => profile && profile.status !== "active")) return "disabled" as const;
+      for (const { profileId, ref, profile } of targets) assertAdoptedRefIsFree(profileId, ref, !profile);
+      let written = false;
+      for (const { profileId, agent, ref, profile } of targets) {
+        if (!profile) saveAccountProfileRevision({
+          profileId, identity: `Adopted OpenRouter credential (${agent})`, revision: 1,
+          agent, provider: "openrouter", authMode: "openrouter-api-key", metadata: { credentialRef: ref },
+        });
+        const stored = profile ? secrets.open(ref) : undefined;
+        if (stored?.ok && stored.value === key) continue;
+        const result = secrets.write(ref, key);
+        if (!result.ok) throw new EnvironmentCredentialError(result.code === "key_unavailable" ? 503 : 500, SECRET_FAILURES[result.code]);
+        written = true;
+      }
+      return written ? "applied" as const : "unchanged" as const;
     }).immediate();
   } catch (error) {
     if (error instanceof EnvironmentCredentialError) throw error;

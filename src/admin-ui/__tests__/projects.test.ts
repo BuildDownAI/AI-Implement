@@ -1272,6 +1272,14 @@ describe("projects page agents tab", () => {
     expect(puts(m)[0].body).toEqual({ stages: { review: { fallbackModel: value } } });
   });
 
+  it("shows a field as not set when the defaults row is legacy, even when it holds stages", async () => {
+    const m = mountAgents({ defaults: { ...defaults, mode: "legacy" } });
+    await open(m);
+    expect(preview(m.doc, "planning", "model")).toContain("not set");
+    expect(preview(m.doc, "planning", "model")).not.toContain("gpt-default");
+    expect(field(m.doc, "mode", "planning", "model").value).toBe("inherit");
+  });
+
   it("loads fallback overrides safely and clears them to inherit", async () => {
     const value = '"<img src=x onerror="alert(1)">';
     const m = mountAgents({ stored: { stages: { review: { fallbackModel: value } } } });

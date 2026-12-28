@@ -330,6 +330,43 @@ describe("secret-import / secret-delete", () => {
     leaks();
   });
 
+  it.each([
+    ["model-account:adopted-env-openrouter-claude", false],
+    ["model-account:adopted-env-openrouter-claude", true],
+    ["model-account:adopted-env-openrouter-codex", false],
+    ["model-account:adopted-env-openrouter-codex", true],
+  ])("refuses to delete the adopted key %s (bound: %s)", async (adopted, bound) => {
+    expect(secrets().write(adopted, KEY).ok).toBe(true);
+    if (bound) dedup.getDb().prepare("INSERT INTO key_bindings VALUES (?, ?, ?)").run(adopted, "openrouter/openrouter-api-key", 123);
+    keyBindings.initKeyBindingsTable();
+    const binding = keyBindings.readKeyBinding(adopted);
+    const d = deps("");
+    const secretStore = secrets();
+    const deleteSecret = vi.spyOn(secretStore, "delete");
+    d.secrets = () => secretStore;
+
+    expect(await cli.main(["secret-delete", "--ref", adopted], d)).toBe(1);
+    expect(deleteSecret).not.toHaveBeenCalled();
+    expect(secrets().resolve(adopted)).toBe(KEY);
+    expect(keyBindings.readKeyBinding(adopted)).toEqual(binding);
+    expect(out).toEqual([]);
+    expect(err).toEqual([`ref=${adopted} secret-delete failed: this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it`]);
+    leaks();
+  });
+
+  it.each(["claude", "codex"] as const)("refuses to delete the adopted %s key that an alias account also points at", async (agent) => {
+    const adopted = `model-account:adopted-env-openrouter-${agent}`;
+    expect(secrets().write(adopted, KEY).ok).toBe(true);
+    accounts.saveAccountProfileRevision({ profileId: "alias-1", identity: "Alias", revision: 1,
+      agent, provider: "openrouter", authMode: "openrouter-api-key", metadata: { credentialRef: adopted } });
+
+    expect(await run(["secret-delete", "--ref", adopted])).toBe(1);
+    expect(secrets().resolve(adopted)).toBe(KEY);
+    expect(out).toEqual([]);
+    expect(err).toEqual([`ref=${adopted} secret-delete failed: this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it`]);
+    leaks();
+  });
+
   it("deletes an unbound stored key", async () => {
     expect(secrets().write(REF, KEY).ok).toBe(true);
     expect(await run(["secret-delete", "--ref", REF])).toBe(0);
@@ -489,6 +526,150 @@ describe("importEnvironmentCredential", () => {
     expect(accounts.getOrchestratorDefaults()).toBeNull();
   });
 
+});
+
+describe("importOpenRouterEnvironmentCredential", () => {
+  const key = "SENTINEL-OPENROUTER-IMPORT";
+  const newKey = "SENTINEL-OPENROUTER-CHANGED";
+  const env = { RUNNER_TOKEN_SECRET: SECRET, OPENROUTER_API_KEY: key };
+  const changed = { ...env, OPENROUTER_API_KEY: newKey };
+  const CLAUDE = "adopted-env-openrouter-claude";
+  const CODEX = "adopted-env-openrouter-codex";
+  const ref = (id: string) => `model-account:${id}`;
+  const secretsFor = (e: NodeJS.ProcessEnv = env) => protectedSecrets.createModelProtectedSecrets({ env: e });
+  const snapshot = () => ["model_account_profiles", "model_account_profile_revisions", "model_protected_secrets", "stage_agent_config_revisions"]
+    .map(table => dedup.getDb().prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+  const revisions = () => dedup.getDb().prepare("SELECT * FROM model_account_profile_revisions").all();
+  const adopt = (e: NodeJS.ProcessEnv = env, store = secretsFor(e)) => cli.importOpenRouterEnvironmentCredential(e, store);
+
+  function refused(e: NodeJS.ProcessEnv, status: number, message: string, store = secretsFor(e)) {
+    let thrown: unknown;
+    try { adopt(e, store); } catch (error) { thrown = error; }
+    expect(thrown).toBeInstanceOf(cli.EnvironmentCredentialError);
+    expect(thrown).toMatchObject({ status, message });
+  }
+
+  it("creates one active account per agent, each with its own stored copy", () => {
+    expect(adopt()).toBe("applied");
+    for (const [id, agent] of [[CLAUDE, "claude"], [CODEX, "codex"]] as const) {
+      expect(accounts.getAccountProfile(id)).toMatchObject({
+        identity: `Adopted OpenRouter credential (${agent})`, agent,
+        provider: "openrouter", authMode: "openrouter-api-key", status: "active", revision: 1,
+      });
+      expect(secretsFor().resolve(ref(id))).toBe(key);
+    }
+    expect(dedup.getDb().prepare("SELECT secret_ref FROM model_protected_secrets ORDER BY secret_ref").all())
+      .toEqual([{ secret_ref: ref(CLAUDE) }, { secret_ref: ref(CODEX) }]);
+    expect(JSON.stringify(snapshot())).not.toContain(key);
+    expect(accounts.getOrchestratorDefaults()).toBeNull();
+  });
+
+  it("writes nothing on a second call", () => {
+    adopt();
+    const store = secretsFor();
+    const write = vi.spyOn(store, "write");
+    const before = snapshot();
+    expect(adopt(env, store)).toBe("unchanged");
+    expect(write).not.toHaveBeenCalled();
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("replaces both copies when the environment key changes, without a new revision", () => {
+    adopt();
+    const before = revisions();
+    expect(adopt(changed)).toBe("applied");
+    for (const id of [CLAUDE, CODEX]) expect(secretsFor(changed).resolve(ref(id))).toBe(newKey);
+    expect(revisions()).toEqual(before);
+  });
+
+  it.each(["set by an admin", "missing", "unreadable"])("rewrites only the copy that is %s", (state) => {
+    adopt();
+    const store = secretsFor();
+    if (state === "set by an admin") store.write(ref(CODEX), newKey);
+    if (state === "missing") store.delete(ref(CODEX));
+    if (state === "unreadable") secretsFor({ RUNNER_TOKEN_SECRET: "rotated-secret" }).write(ref(CODEX), key);
+    const before = revisions();
+    const write = vi.spyOn(store, "write");
+    expect(adopt(env, store)).toBe("applied");
+    expect(write).toHaveBeenCalledExactlyOnceWith(ref(CODEX), key);
+    expect(store.resolve(ref(CODEX))).toBe(key);
+    expect(revisions()).toEqual(before);
+  });
+
+  it.each([
+    ["no key", { RUNNER_TOKEN_SECRET: SECRET }, 404, "no OpenRouter credential in the environment"],
+    ["no RUNNER_TOKEN_SECRET", { OPENROUTER_API_KEY: key }, 503, "RUNNER_TOKEN_SECRET is not set; the encryption key derives from it"],
+  ] as const)("refuses with %s and writes nothing", (_name, e, status, message) => {
+    const before = snapshot();
+    refused(e, status, message);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each([
+    ["disabled", [CLAUDE]], ["disabled", [CODEX]], ["disabled", [CLAUDE, CODEX]],
+    ["archived", [CLAUDE]], ["archived", [CODEX]],
+  ] as const)("changes nothing when an adopted profile is %s (%j), even with a new key", (status, ids) => {
+    adopt();
+    for (const id of ids) accounts.retireAccountProfile(id, status);
+    const before = snapshot();
+    expect(adopt(changed)).toBe("disabled");
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each([CLAUDE, CODEX])("refuses when %s is a profile of a different kind", (id) => {
+    accounts.saveAccountProfileRevision({ profileId: id, identity: "Other", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" });
+    const before = snapshot();
+    refused(env, 409, "adopted profile identifier is already in use");
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each([
+    ["disabled", CLAUDE], ["disabled", CODEX], ["archived", CLAUDE], ["archived", CODEX],
+  ] as const)("refuses a %s profile of a different kind at %s instead of reporting it disabled", (status, id) => {
+    accounts.saveAccountProfileRevision({ profileId: id, identity: "Other", revision: 1,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" });
+    accounts.retireAccountProfile(id, status);
+    const before = snapshot();
+    refused(env, 409, "adopted profile identifier is already in use");
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("refuses when one adopted profile is disabled and the other id has a different kind", () => {
+    adopt();
+    accounts.retireAccountProfile(CLAUDE);
+    accounts.saveAccountProfileRevision({ profileId: CODEX, identity: "Other", revision: 2,
+      agent: "claude", provider: "anthropic", authMode: "anthropic-api-key" });
+    const before = snapshot();
+    refused(changed, 409, "adopted profile identifier is already in use");
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each(["another profile owns", "an orphan secret occupies"])("refuses when %s the codex reference", (state) => {
+    if (state === "another profile owns") accounts.saveAccountProfileRevision({ profileId: "other", identity: "Other", revision: 1,
+      agent: "codex", provider: "openrouter", authMode: "openrouter-api-key", metadata: { credentialRef: ref(CODEX) } });
+    else secretsFor().write(ref(CODEX), newKey);
+    const before = snapshot();
+    refused(env, 409, "adopted credential reference is already in use");
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("rolls back the first account when the second write fails", () => {
+    const store = secretsFor();
+    const write = store.write;
+    vi.spyOn(store, "write").mockImplementation((r, v) => r === ref(CODEX) ? { ok: false, code: "write_failed" } : write(r, v));
+    const before = snapshot();
+    refused(env, 500, "could not write the credential", store);
+    expect(store.write).toHaveBeenCalledTimes(2);
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("sanitizes a storage exception that carries the key", () => {
+    const store = secretsFor();
+    vi.spyOn(store, "write").mockImplementation(() => { throw new Error(`${key} ${ref(CLAUDE)}`); });
+    refused(env, 500, "could not import the environment credential", store);
+    expect(accounts.listAccountProfiles()).toEqual([]);
+  });
 });
 
 describe("adopt-env", () => {

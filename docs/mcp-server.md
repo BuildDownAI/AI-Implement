@@ -20,7 +20,7 @@ A **write** exists on `/mcp` only if it is a handler on the `orchestratorTools` 
 
 A caller's role satisfies a handler's declared role when it equals that role or is `admin` (the same superset rule `docs/access-model.md` § Roles uses). A caller whose role does not satisfy it gets a tool result with `isError: true` and the text `forbidden: <tool> requires the <role> role`; a grant-only tool instead requires `forbidden: <tool> requires the <grant> grant`, so even an admin is refused when `grantOnly` is declared and the grant is absent. A `service` caller is refused on every write when the role alone would have admitted it but it holds no matching declared grant — its `user` role is never enough — with the text `forbidden: <tool> is not available to a machine caller`; a write that declares a grant is open to a service caller that holds it. `tools/list` also omits the tools the caller's role and grants cannot use, but the check inside `tool()` is the boundary. Each write call, allowed or refused, is logged as one line with the actor's email, the tool, the role, and the result — written by the wrapper itself, so a call that reaches a handler through `POST /api/tools/<name>` or `callToolAsSystem` (see "Entry points" below) is audited too, not just a call through `/mcp`. (Mechanism: [AII-381](https://linear.app/eudoxus/issue/AII-381/mcp-write-tier-admin-role-tools-add-project-set-runner-mode-pause), moved onto the tools service by [AII-713](https://linear.app/eudoxus/issue/AII-713/migrate-the-declared-mcp-writes-into-the-tools-service-as-durable); the machine rule is [AII-2511](https://linear.app/eudoxus/issue/AII-2511/let-the-user-role-call-unpark-issue-and-keep-machine-callers-out); decision record: ADR 015.)
 
-`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant; for a `service` caller on a write, only the grant admits it, because the role alone (always `user`) is not enough. Thirteen production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project` and `create_issue` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other eleven grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project` and `create_issue` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
+`grants` is a readonly array of `"deploy" | "projects" | "secrets" | "webhooks" | "access"`, empty for human and system callers and for read-scoped service tokens. The wrapper accepts the required role **or** an explicitly declared matching grant; for a `service` caller on a write, only the grant admits it, because the role alone (always `user`) is not enough. Fourteen production tools declare a grant: `get_fly_setup` declares `grant: "secrets"`, `start_deploy` declares `grant: "deploy"`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project`, `create_issue` and `update_project_settings` declare `grant: "projects"`, `deliver_github_webhook` declares `grant: "webhooks"`, and `set_builddown_access` declares `grant: "access"`. The other twelve grant-declaring tools — `get_fly_setup`, `start_deploy`, `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`, `get_project_stage_settings`, `set_project_stage`, `set_model_settings`, `set_ab_test_share`, `add_project`, `create_issue` and `update_project_settings` — admit human admins, `systemCaller()`, and control-plane tokens with their matching scope; human users and read-scoped tokens are forbidden. `deliver_github_webhook` and `set_builddown_access` are **grant-only** (`grantOnly: true`): each requires its control-plane token to carry the matching grant — `orchestrator:webhooks` or `orchestrator:access` respectively — and refuses human admins, human users and `systemCaller()`, none of which carry a grant. `deliver_github_webhook` is grant-only because it forwards an event with no HMAC check, so a signed-in user or admin must not be able to inject one; `set_builddown_access` is grant-only because the access switch belongs to the control plane. A grant never promotes a service caller to `admin` and cannot reach admin tools without a matching grant declaration. Missing grants in older journaled wire inputs default to `[]`.
 
 ## Which client holds which token
 
@@ -159,7 +159,7 @@ Writes, declared:
 | `apply_creation_settings` | admin | Arguments: `{ settings: { "<name>": "<value>" } }` (strict; 1 to 32 names, each matching `^[a-zA-Z][a-zA-Z0-9]{0,63}$`, each value 1 to 64 characters). Applies the creation settings the control plane sends when it creates an orchestrator, and again when an admin presses Apply. Success text: JSON `{ results: { "<name>": { status, reason? } } }`, one entry per sent name, `status` one of `applied`, `unchanged`, `skipped`, `unsupported`, and `reason` at most 64 characters. An unknown name or a bad value is `unsupported` for that name only; the call does not fail as a whole. Idempotent: a second call with the same settings reports `unchanged` where the first reported `applied`. |
 | `add_project` | admin | Same as `POST /api/mappings`, the upsert behind the admin UI's New project stepper, but creates only. An existing `teamKey` is refused with `isError: true` and the exact text `project-exists: <teamKey>. Use update_project_settings to change it.`; nothing is saved and no workflow sync starts. Use `update_project_settings` to change an existing project. Also reachable with the control plane's `projects` grant (`orchestrator:projects`); a `service` caller must not send `extraEnv`. Recorded exchanges and the argument schema are in [contracts/add_project/](contracts/add_project/), described under [Project tools](#project-tools). |
 | `create_issue` | admin | Creates one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it. Strict args: `{ teamKey: string, title: string, body: string }` (1–64, 1–200, 0–20000 characters). Also reachable with the control plane's `projects` grant (`orchestrator:projects`). Answers `structuredContent` `{ identifier, url }` and the same object as JSON text. Refusals: `isError: true` with `mapping-not-found` (unknown teamKey, 404) or `tracker-not-supported` (a Jira or filesystem project, 400), neither of which makes a Linear call, or `pickup-label-case-mismatch` (409: the only usable pickup label differs in case, so no issue is created). A failed create is **not confirmed** — Linear can create the issue and then fail to answer. The write runs in one journaled `create-issue` step under the one-attempt policy; repeating a call needs the same `Idempotency-Key` (and a new key once an `isError` answer is kept for the old one). Recorded exchanges and the argument schema are in [contracts/create_issue/](contracts/create_issue/), described under [Project tools](#project-tools). |
-| `update_project_settings` | admin | Arguments: `{ teamKey: string, settings: object, dryRun?: boolean }` (strict at both levels; `settings` takes every `add_project` setting except `teamKey`, `owner`, `repo`, `extraEnv`, `ticketingProvider` and `ticketingConfig`, derived from the same schema, with `awsRegion` and `referenceRepos` also accepting null to clear). Changes only the named settings and keeps every other stored value; null resets a nullable setting to its default. Runs the admin save's own `buildMappingFromBody` validation, so both doors refuse the same values. `dryRun: true` validates and reports the changes with no write and no sync. Success text: JSON `{ teamKey, dryRun, changed: { <field>: { from, to } } }`, plus `syncJobId` when `defaultBranch`, `workflowFile` or `planningWorkflowFile` changed and a workflow sync started. Refusals: `isError: true` with bare text `no-settings` or `mapping-not-found`, the save's message for a refused value, or `fly-not-eligible: <reason>` when the change would put a project that cannot use Fly on `fly-machines`. Extra Env never appears in the reply or the audit line. |
+| `update_project_settings` | admin | Arguments: `{ teamKey: string, settings: object, dryRun?: boolean }` (strict at both levels; `settings` takes every `add_project` setting except `teamKey`, `owner`, `repo`, `extraEnv`, `ticketingProvider` and `ticketingConfig`, derived from the same schema, with `awsRegion` and `referenceRepos` also accepting null to clear). Changes only the named settings and keeps every other stored value; null resets a nullable setting to its default. Runs the admin save's own `buildMappingFromBody` validation, so both doors refuse the same values. `dryRun: true` validates and reports the changes with no write and no sync. Success text: JSON `{ teamKey, dryRun, changed: { <field>: { from, to } } }`, plus `syncJobId` when `defaultBranch`, `workflowFile` or `planningWorkflowFile` changed and a workflow sync started. Refusals: `isError: true` with bare text `no-settings` or `mapping-not-found`, the save's message for a refused value, or `fly-not-eligible: <reason>` when the change would put a project that cannot use Fly on `fly-machines`. Extra Env never appears in the reply or the audit line. Also reachable with the control plane's `projects` grant (`orchestrator:projects`). Success also carries the same object as `structuredContent`, and each of these refusals carries a structured refusal. Recorded exchanges and the argument schema are in [contracts/update_project_settings/](contracts/update_project_settings/), described under [Project tools](#project-tools). |
 | `trigger_workflow_sync` | admin | Same as `POST /api/mappings/<teamKey>/sync-workflows`: re-sync the workflow templates for one project. |
 | `clear_dispatch_dedup` | admin | Same as `DELETE /api/dedup/<issueId>`: clear a dedup entry so the issue can be re-dispatched. |
 | `release_dispatch_reservation` | admin | Release one stuck dispatch reservation (`{ dispatchId, force? }`, reason `cancelled`). Without `force` it releases only when `confirmAdmissionTerminated` confirms the backend run ended (a terminal job row alone is refused, with the job status in the reason, because the planning callback closes the row while the run may still execute), and otherwise refuses; `force: true` releases with no check. An unknown or already-released id answers `nothing_to_release` and changes nothing. The write audit line carries `dispatch=`, `owner=` and `force=`. A Restate-owned row's workflow later answers `not_owner` on its own release and ends. Also `POST /api/tools/release_dispatch_reservation` (the Release button on `/admin#deployments`). |
@@ -215,7 +215,7 @@ A token with `orchestrator:projects` receives the `projects` grant and keeps the
 `service` identity's `user` role. This grant authorizes the project tools —
 `set_project_agent_mode`, `set_project_execution_mode`, `apply_creation_settings`,
 `get_project_stage_settings`, `set_project_stage`, `set_model_settings`,
-`set_ab_test_share`, `add_project` and `create_issue` — and nothing else; it cannot start a deploy. A
+`set_ab_test_share`, `add_project`, `create_issue` and `update_project_settings` — and nothing else; it cannot start a deploy. A
 deploy-only or read-only token cannot change project modes or model setup.
 
 A token with `orchestrator:secrets` receives the `secrets` grant and keeps the
@@ -242,6 +242,10 @@ Recorded schema and exchanges (`set-configured`, `resolution-failed`,
 `read-scope-refused`) live in [contracts/set_project_agent_mode/](contracts/set_project_agent_mode/).
 `src/__tests__/set-project-agent-mode-contract.test.ts` checks them; regenerate
 with `UPDATE_CONTRACT_FIXTURES=1`. CON-137 takes these files after this repo ships.
+The `baseline` exchange (team key `BASE`, mode `configured`) belongs to the
+[BuildDown baseline](#builddown-baseline-recordings) sequence and is recorded by
+`src/__tests__/model-setup-contract.test.ts`; the recorder's regenerate hint still
+names the other file.
 
 ### Creation settings
 
@@ -274,8 +278,12 @@ side effect runs in one journaled `ctx.run` step under the one-attempt retry pol
 invocation does not apply the settings again.
 
 Recorded schema and exchanges (`applied`, `unchanged`, `no-credential`,
-`unknown-setting`, `invalid-args`, `read-scope-refused`) live in
+`unknown-setting`, `invalid-args`, `read-scope-refused`, `repo-prompt-files`,
+`openrouter-applied`, `openrouter-unchanged`, `openrouter-no-credential`) live in
 [contracts/apply_creation_settings/](contracts/apply_creation_settings/).
+The three `openrouter-*` exchanges send `stageDefaults`, `repoPromptFiles` and
+`openRouterAccount` together, and the scenario name states the result of
+`openRouterAccount`.
 `src/__tests__/apply-creation-settings-contract.test.ts` checks them; regenerate
 with `UPDATE_CONTRACT_FIXTURES=1`. The control-plane consumer copies these files.
 
@@ -340,15 +348,50 @@ Recorded argument schemas and exchanges live in
 the provider-merge scenarios replace `body.provider` of `test/merge-model` and keep
 `test/current-model`.
 
+### BuildDown baseline recordings
+
+Thirteen `baseline-*` exchanges record what the control plane sends when it applies
+the BuildDown baseline to a project ([AII-2601](https://linear.app/eudoxus/issue/AII-2601),
+[CON-317](https://linear.app/eudoxus/issue/CON-317), consumer CON-350). They are
+recorded by `src/__tests__/model-setup-contract.test.ts`, which the recorder's
+regenerate hint names for every tool but `set_project_agent_mode`. The project-tool
+requests use team key `BASE`; the three `get_model_settings` requests are exactly
+`{ backend }` because that strict schema has no `teamKey`. Where two exchanges share a
+request, the control plane selects one by scenario name: the three
+`get_project_stage_settings` baseline reads all send `{ teamKey: "BASE" }`.
+
+- One test case, one database, with stage defaults off and no defaults row: a project
+  `BASE` in mode `legacy` with the two active OpenRouter accounts
+  `adopted-env-openrouter-claude` and `adopted-env-openrouter-codex` records, in order,
+  `get_project_stage_settings/baseline-openrouter.json`, the three
+  `set_project_stage/baseline-planning.json`, `baseline-implementation.json` and
+  `baseline-review.json` saves, `set_project_agent_mode/baseline.json` (mode
+  `configured`), and the three `set_ab_test_share/baseline-<stage>.json` saves at
+  `every: 10`. Every stage carries `abTest: true` and `invocationTimeoutMs: 5400000`;
+  each save overlays one stage and keeps the earlier ones. The three stage saves answer
+  revisions 1, 2 and 3 with different `configRevisionId` values; the third share answer
+  shows all three stages at 10. The fixed `randomUUID` sequence gives the five config
+  revisions of the sequence their own ids.
+- Two single-read cases, each in a new database with no stage set, record
+  `get_project_stage_settings/baseline-claude-plan.json` (the two OpenRouter accounts
+  plus `adopted-env-claude-subscription`) and `baseline-both-plans.json` (those three
+  plus the `customer-chatgpt-plan` `codex-subscription` profile).
+- `get_model_settings/baseline-<backend>.json` for `fly-machines`, `github-actions` and
+  `local-docker` records a literal map holding only `deepseek/deepseek-v4.1-flash-1017`,
+  with `contextTokens: 1000000` and the OpenRouter `body.provider` limit the control
+  plane sends. The control plane reads this answer before it saves the baseline stages;
+  with it, it has nothing to save.
+
 ### Project tools
 
-Four tools let the control plane add a project to an orchestrator, create an issue in one,
-read an issue's dispatch status, and list its projects. Their exchanges were recorded on
-2026-12-24. Each is `POST /api/tools/<name>` with its arguments inside `args`; nothing outside
-`args` is read. `add_project` and `create_issue` declare the `projects` grant, so a
-control-plane token with `orchestrator:projects` may call them; a token with only
-`orchestrator:read` is refused with `forbidden: add_project requires the admin role` (or
-`create_issue` in place of the name). `list_projects` and `get_issue_dispatch_status` are
+Five tools let the control plane add a project to an orchestrator, change its settings,
+create an issue in one, read an issue's dispatch status, and list its projects. Their
+exchanges were recorded on 2026-12-24, and those of `update_project_settings` on 2026-12-27.
+Each is `POST /api/tools/<name>` with its arguments inside `args`; nothing outside
+`args` is read. `add_project`, `update_project_settings` and `create_issue` declare the
+`projects` grant, so a control-plane token with `orchestrator:projects` may call them; a token
+with only `orchestrator:read` is refused with `forbidden: add_project requires the admin role`
+(or `update_project_settings` or `create_issue` in place of the name). `list_projects` and `get_issue_dispatch_status` are
 reads that any valid token may call. The existing text answers are unchanged; each answer also
 carries `structuredContent` for a code caller.
 
@@ -373,6 +416,25 @@ carries `structuredContent` for a code caller.
   the request; the refusal prevents its use, not its recording, so the control plane must
   never send it. A human or system caller keeps `extraEnv`, as before, and it is still
   absent from the structured answer.
+- `update_project_settings`: strict args `{ teamKey, settings, dryRun? }`, with the settings
+  listed in the write-tool table above. A token with `orchestrator:projects` can change
+  **every** one of them on an existing project, including `autoMerge`,
+  `trustedReviewAuthors`, `dependencyTokenScope` and `executionMode`, not only `reviewers`.
+  A named list setting replaces the whole stored list: `reviewers` drops any reviewer, and
+  any `maxTurns` in one, that the call leaves out. Success `structuredContent` is
+  `{ teamKey, dryRun, changed }`, where `changed` maps each changed setting to
+  `{ from, to }`, and the text is the same object as compact JSON. `syncJobId` is present
+  only when the write changed `defaultBranch`, `workflowFile` or `planningWorkflowFile`
+  and so started a workflow sync. A call that changes nothing succeeds with `changed: {}`.
+  Each refusal gives `isError: true` and `{ refused: { status, error } }`:
+
+  | Text | `status` | `error` |
+  |---|---|---|
+  | `mapping-not-found` | 404 | `mapping-not-found` |
+  | `no-settings` | 400 | `no-settings` |
+  | the save's message for a refused value | 400 | the same message |
+  | `fly-not-eligible: <reason>` | 409 | `fly-not-eligible` |
+
 - `create_issue`: strict args `{ teamKey, title, body }` — `teamKey` 1 to 64 characters,
   `title` 1 to 200, `body` 0 to 20000. It creates one **top-level** issue in the Linear
   project's team (the mapping key is the team key), carrying the pickup label, and adds no
@@ -425,7 +487,10 @@ control plane must handle a missing `structuredContent`.
 
 Recorded argument schemas and exchanges live in [contracts/add_project/](contracts/add_project/)
 (`ok`, `refused`, `project-exists`, `invalid-args`, `read-scope-refused`,
-`extra-env-refused`), [contracts/create_issue/](contracts/create_issue/) (`ok`,
+`extra-env-refused`),
+[contracts/update_project_settings/](contracts/update_project_settings/) (`ok`,
+`mapping-not-found`, `invalid-args`, `read-scope-refused`),
+[contracts/create_issue/](contracts/create_issue/) (`ok`,
 `mapping-not-found`, `tracker-not-supported`, `pickup-label-case-mismatch`, `invalid-args`,
 `read-scope-refused`) and
 [contracts/list_projects/](contracts/list_projects/) (`ok`, `empty`) and

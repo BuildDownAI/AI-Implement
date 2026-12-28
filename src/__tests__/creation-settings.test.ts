@@ -318,6 +318,90 @@ describe("shared defaults function", () => {
   });
 });
 
+describe("openRouterAccount", () => {
+  const ROUTER_KEY = "SENTINEL-CREATION-OPENROUTER";
+  const ROUTER_IDS = ["adopted-env-openrouter-claude", "adopted-env-openrouter-codex"];
+  const routerEnv = { RUNNER_TOKEN_SECRET: SECRET, OPENROUTER_API_KEY: ROUTER_KEY };
+  const profileIds = () => accounts.listAccountProfiles().map(profile => profile.profileId).sort();
+
+  it("applies, then reports unchanged, then applies a changed key, without logging it", () => {
+    expect(apply({ openRouterAccount: "adopt" }, routerEnv)).toStrictEqual({ openRouterAccount: applied() });
+    expect(profileIds()).toEqual(ROUTER_IDS);
+    expect(apply({ openRouterAccount: "adopt" }, routerEnv)).toStrictEqual({ openRouterAccount: unchanged() });
+    expect(apply({ openRouterAccount: "adopt" }, { ...routerEnv, OPENROUTER_API_KEY: `${ROUTER_KEY}-2` }))
+      .toStrictEqual({ openRouterAccount: applied() });
+    expect(defaults()).toBeNull();
+    expect(logs).toEqual([
+      "[creation-settings] openRouterAccount=applied",
+      "[creation-settings] openRouterAccount=unchanged",
+      "[creation-settings] openRouterAccount=applied",
+    ]);
+  });
+
+  it("skips with no_credential and creates nothing without the key", () => {
+    const before = snapshot();
+    expect(apply({ openRouterAccount: "adopt" })).toStrictEqual({ openRouterAccount: skipped("no_credential") });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("skips with adopted_profile_disabled and changes nothing", () => {
+    apply({ openRouterAccount: "adopt" }, routerEnv);
+    accounts.retireAccountProfile(ROUTER_IDS[0]!);
+    const before = snapshot();
+    expect(apply({ openRouterAccount: "adopt" }, { ...routerEnv, OPENROUTER_API_KEY: `${ROUTER_KEY}-2` }))
+      .toStrictEqual({ openRouterAccount: skipped("adopted_profile_disabled") });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each(["no RUNNER_TOKEN_SECRET", "a profile of a different kind"])("skips with resolution_failed with %s", (state) => {
+    if (state === "a profile of a different kind") addExistingProfile(ROUTER_IDS[1]);
+    const before = snapshot();
+    const e = state === "no RUNNER_TOKEN_SECRET" ? { OPENROUTER_API_KEY: ROUTER_KEY } : routerEnv;
+    expect(apply({ openRouterAccount: "adopt" }, e)).toStrictEqual({ openRouterAccount: skipped("resolution_failed") });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it.each(["disabled", "archived"] as const)("skips with resolution_failed when a %s profile of a different kind holds an adopted id", (status) => {
+    addExistingProfile(ROUTER_IDS[0]);
+    accounts.retireAccountProfile(ROUTER_IDS[0]!, status);
+    const before = snapshot();
+    expect(apply({ openRouterAccount: "adopt" }, routerEnv)).toStrictEqual({ openRouterAccount: skipped("resolution_failed") });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("skips with resolution_failed when the secret store cannot be built", () => {
+    const before = snapshot();
+    expect(applyWith({ openRouterAccount: "adopt" }, {
+      env: routerEnv, secrets: () => { throw new Error(ROUTER_KEY); }, log: (line) => logs.push(line),
+    })).toStrictEqual({ openRouterAccount: skipped("resolution_failed") });
+    expect(snapshot()).toEqual(before);
+    expect(logs.join("\n")).not.toContain(ROUTER_KEY);
+  });
+
+  it.each(["configured", "", "Adopt"])("reports the value %j as unsupported and writes nothing", (value) => {
+    const before = snapshot();
+    expect(apply({ openRouterAccount: value }, routerEnv)).toStrictEqual({ openRouterAccount: unsupported("invalid_value") });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("gives its own result beside stageDefaults when only the OpenRouter key is set", () => {
+    expect(apply({ stageDefaults: "configured", openRouterAccount: "adopt" }, routerEnv)).toStrictEqual({
+      stageDefaults: skipped("no_credential"), openRouterAccount: applied(),
+    });
+    expect(profileIds()).toEqual(ROUTER_IDS);
+    expect(defaults()).toBeNull();
+  });
+
+  it("applies when defaults are already configured and leaves them unchanged", () => {
+    apply({ stageDefaults: "configured" });
+    const before = defaults();
+    expect(apply({ stageDefaults: "configured", openRouterAccount: "adopt" }, { ...env, OPENROUTER_API_KEY: ROUTER_KEY }))
+      .toStrictEqual({ stageDefaults: unchanged(), openRouterAccount: applied() });
+    expect(defaults()).toStrictEqual(before);
+    expect(projectRows()).toEqual([]);
+  });
+});
+
 describe("repoPromptFiles", () => {
   it.each(["ignore", "use"])("persists %s, repeats unchanged, and switches values", async (value) => {
     const { REPO_PROMPT_FILES_KEY } = await import("../orchestrator-settings.js");
@@ -350,5 +434,17 @@ describe("repoPromptFiles", () => {
     expect(apply({ stageDefaults: "configured", repoPromptFiles: "ignore" }, {})).toEqual({
       stageDefaults: skipped("no_credential"), repoPromptFiles: applied(),
     });
+  });
+});
+
+describe("a legacy defaults row written by a project opt-in", () => {
+  it("does not block stageDefaults = configured", () => {
+    addExistingProfile();
+    accounts.setProjectStageConfig("opt-in-project", { version: 1, mode: "legacy", stages: stages("existing") });
+    expect(accounts.setProjectConfigured("opt-in-project", true)).toBe(true);
+    expect(accounts.getOrchestratorDefaults()?.config.mode).toBe("legacy");
+
+    expect(apply({ stageDefaults: "configured" })).toStrictEqual({ stageDefaults: applied() });
+    expect(accounts.getOrchestratorDefaults()?.config.mode).toBe("configured");
   });
 });

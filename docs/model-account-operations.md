@@ -16,7 +16,7 @@ On Models & providers an admin adds a profile with the form (`POST /api/model-ac
 | Provider | `anthropic`, `openai`, `openrouter` or `bedrock` |
 | Authentication | `anthropic-api-key`, `openai-api-key`, `openrouter-api-key`, `codex-subscription`, `claude-subscription` or `bedrock` |
 
-To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it. The badge shows **set** after saving; the saved key is never displayed. OpenRouter has no environment credential to import. Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
+To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it (the [adopted accounts](#adopt-the-openrouter-key), and any account that points at their key reference, are the exception). The badge shows **set** after saving; the saved key is never displayed. The orchestrator can also create both OpenRouter profiles from `OPENROUTER_API_KEY` in its own environment (see [Adopt the OpenRouter key](#adopt-the-openrouter-key)). Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
 
 The page makes the profile ID from the Name: lowercase, each run outside `[a-z0-9._-]` replaced by `-`, leading and trailing hyphens removed, then leading punctuation removed so the ID starts with a letter or digit. It cuts the result to 64 characters and uses `account` when nothing is left. When an ID is loaded already, it adds `-2`, `-3`, …, shortening the base so the entire ID stays within 64 characters. If another admin creates the same ID before submission, the form shows the route's error message.
 
@@ -26,7 +26,7 @@ The ID is the profile's key and never changes. A caller of the route itself send
 
 The table reads Name, Agent, Provider, Authentication, Status, Readiness and API key, with the immutable profile ID below the Name. For an admin, **Edit** changes the Name and status (`active`, `disabled` or `archived`); **Save** sends only changed `identity` and `status` fields to `PATCH /api/model-accounts/:id`, and **Cancel** discards the edit. Non-admins have no Edit action or add form. Name, Status, Save and Cancel are disabled while saving; a failed save keeps the draft available to retry. Stage edits, profile drafts and unsubmitted keys survive account refreshes, as do focus on profile editing controls and the Name selection.
 
-The admin-only route may accept `identity`, `agent`, `provider`, `authMode`, `credentialRef` and `status`; any other key is a 400. It copies the current head, applies the body, and saves a new revision (`handlePatchModelAccount`, `src/admin.ts`). The credential reference is kept unless the body sets `credentialRef` to `null`. The profile ID is the path and cannot change: stage defaults, credential references and run attribution store it. The same validation as create applies (`validateProfileInput`, `src/agent-config-store.ts`).
+The admin-only route may accept `identity`, `agent`, `provider`, `authMode`, `credentialRef` and `status`; any other key is a 400. It copies the current head, applies the body, and saves a new revision (`handlePatchModelAccount`, `src/admin.ts`). The credential reference is kept unless the body sets `credentialRef` to `null`. A body that sets the reference of an [adopted OpenRouter account](#adopt-the-openrouter-key) on any other account answers 409, on create as on edit. The profile ID is the path and cannot change: stage defaults, credential references and run attribution store it. The same validation as create applies (`validateProfileInput`, `src/agent-config-store.ts`).
 
 - **Readiness.** Credential readiness comes from the profile's own credential status (`accountStatus`, `src/admin.ts`), whether or not any project uses it. Every active profile is usable by every project; disable or archive a profile to stop its use.
 - **Every stage needs a profile.** A configured project needs a usable profile for each of planning, implementation and review (`STAGE_NAMES` loop in `resolveStageAgentConfig`, `src/agent-config.ts`). A stage with an unknown, disabled or archived profile, or one whose agent or provider does not match the stage, throws. A project that wants Codex only for review must still give planning and implementation a profile.
@@ -111,7 +111,7 @@ sign in again on the laptop (step 1), then import again (step 2).
 
 ## API credentials
 
-Import and remove API-key and Bedrock credentials with `secret-import` and `secret-delete` (AII-1422). The value enters only through stdin, never argv. Output is the reference and a fixed result (`ref=model-account:<name> secret-import ok`); failures print fixed text and never a value. Browser entry also exists (AII-1500): on Models & providers an admin can add a profile and, for `openai-api-key` and `anthropic-api-key` profiles, set or remove a write-only key, or for `claude-subscription` profiles, a write-only setup-token. It uses `PUT` / `DELETE /api/model-accounts/:id/credential` with body `{ "apiKey": "..." }`, writes through the same store as `secret-import`, uses the profile's `credentialRef` or else `model-account:<profileId>` (saved as a new revision), and answers `{ ref, result }` only. When the profile has no `credentialRef` and another profile already uses the fallback reference, `PUT` answers 409 and writes nothing, and `DELETE` is a no-op success. A failed revision save restores a row that existed before the request. `bedrock` is refused with 400, a profile id that does not fit the reference pattern is refused rather than transformed, and 503 means `RUNNER_TOKEN_SECRET` is unset. `GET /api/model-accounts` reports `credentialSet` and `credentialUpdatedAt`, never the reference or value.
+Import and remove API-key and Bedrock credentials with `secret-import` and `secret-delete` (AII-1422). The value enters only through stdin, never argv. Output is the reference and a fixed result (`ref=model-account:<name> secret-import ok`); failures print fixed text and never a value. Browser entry also exists (AII-1500): on Models & providers an admin can add a profile and, for `openai-api-key` and `anthropic-api-key` profiles, set or remove a write-only key, or for `claude-subscription` profiles, a write-only setup-token. It uses `PUT` / `DELETE /api/model-accounts/:id/credential` with body `{ "apiKey": "..." }`, writes through the same store as `secret-import`, uses the profile's `credentialRef` or else `model-account:<profileId>` (saved as a new revision), and answers `{ ref, result }` only. When the profile has no `credentialRef` and another profile already uses the fallback reference, `PUT` answers 409 and writes nothing, and `DELETE` is a no-op success. `DELETE` for an account that uses the key reference of an [adopted OpenRouter account](#adopt-the-openrouter-key) answers 409 and removes nothing. A failed revision save restores a row that existed before the request. `bedrock` is refused with 400, a profile id that does not fit the reference pattern is refused rather than transformed, and 503 means `RUNNER_TOKEN_SECRET` is unset. `GET /api/model-accounts` reports `credentialSet` and `credentialUpdatedAt`, never the reference or value.
 
 - **Import.** Over Fly SSH, pipe the value in. An API key is the whole of stdin; one trailing newline is dropped and nothing else is trimmed:
 
@@ -121,13 +121,13 @@ Import and remove API-key and Bedrock credentials with `secret-import` and `secr
 
   A Bedrock credential is a JSON object on stdin with `region`, `accessKeyId`, `secretAccessKey` and optional `sessionToken`. Stdin that parses as a JSON object is always read as a bundle, so an API key that is itself JSON object text cannot be imported. The reference must match `model-account:` followed by lowercase letters, digits, `.`, `_` or `-`. A bad reference or value, or an unset `RUNNER_TOKEN_SECRET`, fails before anything is written.
 - **Replace.** Importing again to the same reference overwrites the stored value.
-- **Delete.** `node dist/model-account-cli.js secret-delete --ref model-account:team-key` refuses a key that was stored on Models & providers and has a destination binding; remove it there or with `DELETE /api/model-accounts/:id/credential`. For an unbound key, it removes the row and succeeds when none exists. Afterwards the profile prepares as `authentication-required`.
+- **Delete.** `node dist/model-account-cli.js secret-delete --ref model-account:team-key` refuses a key that was stored on Models & providers and has a destination binding; remove it there or with `DELETE /api/model-accounts/:id/credential`. For an unbound key, it removes the row and succeeds when none exists. Afterwards the profile prepares as `authentication-required`. The key references of the two [adopted OpenRouter accounts](#adopt-the-openrouter-key) are the exception to key removal.
 - **Backup and restore.** Rows are sealed under a key derived from the current `RUNNER_TOKEN_SECRET` and bound to their reference. A restored database works only under the same secret, and a row copied to another reference fails authentication.
 - **Rotation.** Rotating `RUNNER_TOKEN_SECRET` orphans every stored credential. Re-import each one after the rotation.
 
 ### OpenRouter API credentials
 
-`OPENROUTER_API_KEY` is a reserved name; do not use it in a project's Extra Env or as a forwarded secret name.
+`OPENROUTER_API_KEY` is a reserved name; do not use it in a project's Extra Env or as a forwarded secret name. The orchestrator's own Fly secret of the same name is separate: it is read only to [adopt the key](#adopt-the-openrouter-key).
 
 For an `openrouter-api-key` profile, the selected model environment contains these four values:
 
@@ -252,9 +252,58 @@ unreadable credential from the environment before configuring the stages;
 already configured defaults remain a no-op, so use the tool to repair their
 credential.
 
+### Adopt the OpenRouter key
+
+The creation setting `openRouterAccount`, with the one value `adopt`, stores the
+orchestrator's `OPENROUTER_API_KEY` as two active `openrouter-api-key` profiles:
+
+| Profile id | Agent |
+|---|---|
+| `adopted-env-openrouter-claude` | `claude` |
+| `adopted-env-openrouter-codex` | `codex` |
+
+Call `apply_creation_settings` with
+`{ "args": { "settings": { "openRouterAccount": "adopt" } } }`. On Fly, set the key
+as a secret on the orchestrator app and call the tool after the machine restarts.
+Never send the key as a tool argument, because Restate journals tool arguments.
+
+Each profile holds its own encrypted copy at `model-account:<profile-id>`, under
+the same `RUNNER_TOKEN_SECRET` rule as the Claude adoption. The setting is
+independent of `stageDefaults`, works whether or not defaults are configured, and
+sets no stage default or model: select the profiles per project or in the
+orchestrator defaults.
+
+| Answer | Meaning |
+|---|---|
+| `applied` | A profile was created, or a stored copy was written because it was missing, unreadable, or differed from the environment key |
+| `unchanged` | Both stored copies already match the environment key |
+| `skipped` / `no_credential` | `OPENROUTER_API_KEY` is not set |
+| `skipped` / `adopted_profile_disabled` | One or both adopted profiles are disabled or archived |
+| `skipped` / `resolution_failed` | `RUNNER_TOKEN_SECRET` is not set, an adopted id or reference is already used by something else, or storage failed |
+| `unsupported` / `invalid_value` | The value is not `adopt` |
+
+A `skipped` or `unsupported` answer changes nothing; both profiles are written in
+one transaction.
+
+- To change the key, change the environment secret and apply the setting again.
+  The environment key also replaces a value an admin set on an adopted profile.
+- The environment is the source of the key, so the stored key of these two
+  profiles cannot be removed: disable the account to stop it. The refusal applies
+  to the key reference (`model-account:<adopted-profile-id>`), not only to the
+  account id: `secret-delete` and `DELETE /api/model-accounts/:id/credential`
+  refuse for every account that points at it, and Models & providers shows no
+  **Remove key** button. An adopted account whose `credentialRef` is `null` falls
+  back to its own reference, so it refuses too. Disabling either profile stops the
+  adoption of both, so the other one also keeps its old key until both are active
+  or an admin sets its key by hand.
+- `POST /api/model-accounts` and
+  `PATCH /api/model-accounts/:id` answer 409 when they set one of these two
+  references on any account but its own. An account that already points at one can
+  still be renamed, disabled or detached with `"credentialRef": null`.
+
 ## Adopting existing projects
 
-Existing projects keep their mode. To configure projects without a stored row, an operator can run `adopt-projects`; for a stored legacy row, use `set_project_agent_mode`:
+Existing projects keep their mode. To configure projects without a stored row, an operator can run `adopt-projects`, which needs configured defaults; `set_project_agent_mode` also accepts a project that sets all three stages itself, even when the defaults are off:
 
 ```bash
 npx tsx --env-file-if-exists=.env src/model-account-cli.ts adopt-projects --dry-run
@@ -272,7 +321,7 @@ After adoption, gap-fill runs read the snapshot, not config.yml at the PR head. 
 
 ### Stage fallback accounts
 
-On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, authentication failure or configuration failure (`ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH`, `PROVIDER_CONFIG`), preserving workspace changes and reporting the account that actually ran. Planning switches too, even when planning is the stage under test: after a usage limit, authentication or configuration failure, the failed study or plan call is repeated on the next unused account after its comment files are removed. Every stage uses one fallback order: its own account, then the other A/B row, then the remaining accounts (row 1 carries entry 2, row 2 carries entry 1). For planning and review, the entry of the other A/B row carries `otherRow: true` when that stage is under A/B test and the entry is usable and can supply a different model or provider; the mark tells the plan check or the review check that the test is on. With a marked entry, the `plan-check` call uses the first entry whose model differs from the planner's current model — the overload fallback when one is active, otherwise the moved-to account's model, otherwise the stage model — as a fixed account and never switches, so it never reviews the planner's own model. An account the planner has already used stays eligible; with no entry whose model differs it uses the stage's own (possibly moved-to) account. Without a planning A/B record the list still holds the remaining eligible accounts in order, with no entry marked, so the plan check uses the stage's own (possibly moved-to) account and model. The list is absent on GitHub Actions, and an issue that names its planning model keeps none. The `review-check` reviewer call passes `otherRow` too and does not switch accounts: with a marked review entry it uses a different model, without one it uses the stage's own account and model. When that first call fails on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG`, the review step repeats it once without `otherRow`, on the stage's own selection. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
+On Models & providers, use Add account and Move up/Move down in the Orchestrator stage defaults card, then Save. This sets the stage's ordered `accounts: [{ accountProfileId, model }]` list in the stage defaults configuration (see [stage agent configuration](stage-agent-configuration.md)). The first account is primary; later accounts are fallback candidates, in order. Profiles must be configured and authorized in the run grant. Implementation and review switch once per account after a usage limit, authentication failure or configuration failure (`ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH`, `PROVIDER_CONFIG`), preserving workspace changes and reporting the account that actually ran. Planning switches too, even when planning is the stage under test: after a usage limit, authentication or configuration failure, the failed study or plan call is repeated on the next unused account after its comment files are removed. Every stage uses one fallback order: its own account, then the other A/B row, then the remaining accounts (row 1 carries entry 2, row 2 carries entry 1). An entry on entry 1's own account is the other A/B row alone: row 1 leaves it out of its list and row 2 does not prepend entry 1, so the same account never appears as an account fallback for row 1 and supplies no `otherRow` mark for that pair. For planning and review, the entry of the other A/B row carries `otherRow: true` when that stage is under A/B test and the entry is usable and can supply a different model or provider; the mark tells the plan check or the review check that the test is on. With a marked entry, the `plan-check` call uses the first entry whose model differs from the planner's current model — the overload fallback when one is active, otherwise the moved-to account's model, otherwise the stage model — as a fixed account and never switches, so it never reviews the planner's own model. An account the planner has already used stays eligible; with no entry whose model differs it uses the stage's own (possibly moved-to) account. Without a planning A/B record the list still holds the remaining eligible accounts in order, with no entry marked, so the plan check uses the stage's own (possibly moved-to) account and model. The list is absent on GitHub Actions, and an issue that names its planning model keeps none. The `review-check` reviewer call passes `otherRow` too and does not switch accounts: with a marked review entry it uses a different model, without one it uses the stage's own account and model. When that first call fails on `ACCOUNT_USAGE_LIMIT`, `PROVIDER_AUTH` or `PROVIDER_CONFIG`, the review step repeats it once without `otherRow`, on the stage's own selection. Exhaustion names all exhausted profile ids; a checkout failure stops with its own authentication or recovery error.
 
 On a project's Agents tab, **Fallback account profile** on the implementation, planning or review stage
 names a second account paired with **Fallback model**. It becomes entry 2 of that
@@ -280,13 +329,24 @@ project's account list, ahead of the orchestrator defaults, and row 2 of the A/B
 Its agent, provider and authentication come from the profile, so the fallback model
 may use a different provider from entry 1. The same field is accepted by the
 `set_project_stage` tool as `fallbackAccountProfileId`. The named account must be an
-active, compatible profile; the fallback model is not also used as an overload
-fallback on entry 1.
+active, compatible profile; when it is a different account, the fallback model is not
+also used as an overload fallback on entry 1.
 
-OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile and set its write-only key on Models & providers (see [Add an account profile](#add-an-account-profile)). In orchestrator defaults, an OpenRouter entry cannot follow a subscription because a run never moves from subscription use to paid API use by itself. The operator-named project fallback account is exempt from that filter. Claude Code routing uses the environment described in [OpenRouter API credentials](#openrouter-api-credentials); Codex routing is delivered ([AII-1893](https://linear.app/eudoxus/issue/AII-1893/send-codex-through-openrouter-for-an-openrouter-account)).
+The named account may be entry 1's own account when **Fallback model** differs from
+entry 1's effective model. Such an entry is the other A/B row only: row 2 runs it with
+its own model, while row 1 never lists it as an account fallback, because the same
+account cannot help after a usage limit, an authentication failure or a configuration
+failure. Instead, each row's fallback model is the other row's model on that account
+(see [stage agent configuration](stage-agent-configuration.md)). A save with the same account and the same model is refused, naming the stage
+and saying that the fallback account must differ when the fallback model equals entry
+1's model. A later save or field clear that makes the two models equal is refused too,
+and dispatch continues to run row 1 when a defaults change produces that state.
+
+OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key` with either `claude` or `codex`, on every backend. Create the profile and set its write-only key on Models & providers (see [Add an account profile](#add-an-account-profile)). In orchestrator defaults, an OpenRouter entry may follow a subscription in any order the operator chooses, so a plan that hits its limit can continue on the BuildDown OpenRouter account. Claude Code routing uses the environment described in [OpenRouter API credentials](#openrouter-api-credentials); Codex routing is delivered ([AII-1893](https://linear.app/eudoxus/issue/AII-1893/send-codex-through-openrouter-for-an-openrouter-account)).
 
 A provider or auth mode change requires removing the stored key first. Delete the credential,
 PATCH the profile, then store the key for its new destination. See [Stored key safety](key-safety.md).
+The key references of the [adopted OpenRouter accounts](#adopt-the-openrouter-key) are the exception to key removal; detach any other account that points at one with `"credentialRef": null`.
 
 ## A/B test comparisons
 
@@ -399,10 +459,11 @@ Complete these steps in order before deploying code from before OpenRouter suppo
    Before reverting this change, remove `stages.review.abTest` and `stages.review.fallbackAccountProfileId` with `clearProjectStageField(projectKey, "review", "abTest")` and `clearProjectStageField(projectKey, "review", "fallbackAccountProfileId")`. Verify both keys are absent: earlier code rejects them during shape validation and refuses the whole project config.
    Also remove `stages.planning.fallbackAccountProfileId` before rolling back to code that supports that field only for implementation. Call `clearProjectStageField(projectKey, "planning", "fallbackAccountProfileId")`; it deletes the key (like `abTest`, not storing `null`), so verify with `getProjectStageConfig(projectKey)` that the key is absent.
 2. Remove each OpenRouter account from the orchestrator stage defaults and from each project.
-3. For each OpenRouter account, including disabled and archived accounts, remove its key with `DELETE /api/model-accounts/:id/credential`.
+3. For each OpenRouter account, including disabled and archived accounts, remove its key with `DELETE /api/model-accounts/:id/credential`. Skip this step for the two [adopted OpenRouter accounts](#adopt-the-openrouter-key). Any other account that points at an adopted key reference answers 409 here; detach it with `"credentialRef": null` in step 4.
 4. For each OpenRouter account, including disabled and archived accounts, use `PATCH /api/model-accounts/:id` to set a provider and auth mode the old code knows, with `status: "disabled"`:
    - For a `claude` profile: `{ "provider": "anthropic", "authMode": "anthropic-api-key", "status": "disabled" }`.
    - For a `codex` profile: `{ "provider": "openai", "authMode": "openai-api-key", "status": "disabled" }`.
+   - For the two adopted accounts, add `"credentialRef": null` to the body. This detaches the stored key, which stays encrypted in the database. To undo this after you return to the current code, first PATCH `provider` and `authMode` back to `openrouter` and `openrouter-api-key`, then PATCH `credentialRef` back to `model-account:<profile-id>`.
 5. Then deploy the old code.
 
 Step 4 is necessary because a disabled OpenRouter profile still stops the old resolver: it validates every stored profile head, including disabled and archived accounts. Remove the key before changing its provider or auth mode because the stored key is bound to its destination. This procedure comes from code reading and was not run against the old code.

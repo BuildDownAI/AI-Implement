@@ -63,14 +63,32 @@ binding may survive a later storage failure or a timeout; a binding without a ke
 DELETE removes the secret first, then clears through the object. A clear failure returns
 a sanitized 503 and leaves the binding available for a retry. It never restores the key.
 
-`secret-delete` refuses a key stored on Models & providers that has a destination binding; remove it there or with `DELETE /api/model-accounts/:id/credential`.
-To repair an account whose key was deleted by an older `secret-delete`, send
-`DELETE /api/model-accounts/:id/credential` to clear the remaining binding.
+The key references of the two [adopted OpenRouter accounts](model-account-operations.md#adopt-the-openrouter-key)
+(`model-account:adopted-env-openrouter-claude` and `model-account:adopted-env-openrouter-codex`)
+are the exception to key removal, because the environment is the source of their key. The rule
+follows the reference, so it covers the two accounts and any other account (an alias) that
+points at one. In every profile status, `DELETE /api/model-accounts/:id/credential` answers 409
+before it removes the secret or clears the binding, and `secret-delete` refuses the references.
+To stop such an account, disable it; an alias can also be detached with
+`"credentialRef": null`.
+
+For every account that does not use an adopted reference, `secret-delete` refuses a key stored
+on Models & providers that has a destination binding; remove it there or with
+`DELETE /api/model-accounts/:id/credential`. To repair such an account whose key was deleted by
+an older `secret-delete`, send `DELETE /api/model-accounts/:id/credential` to clear the
+remaining binding. To repair an adopted OpenRouter account,
+[apply `openRouterAccount` again](model-account-operations.md#adopt-the-openrouter-key),
+which stores the missing key. If another account has ever pointed at an adopted reference, the
+apply is skipped, even after that account is detached, because the check reads every profile
+revision. In that case set the key on the adopted account by hand on Models & providers.
 
 PATCH refuses a provider or auth mode change while retaining a reference backed by either
 a binding or a protected-secret row, including an unreadable secret. Remove the stored key
-first. A manually selected reference bound to another destination also returns 409.
-Identity and status edits still work when the binding matches.
+first. An adopted reference does not allow that removal: detach an alias with
+`"credentialRef": null`; to roll back to older code, follow the
+[rollback steps](model-account-operations.md#roll-back-after-openrouter), which also detach the
+adopted accounts. A manually selected reference bound to another destination also
+returns 409. Identity and status edits still work when the binding matches.
 
 Checkout checks the binding after validating the reference and before resolving a secret.
 A destination mismatch returns `account_mismatch` without a secret read. Legacy keys without
