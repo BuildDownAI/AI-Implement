@@ -6,7 +6,14 @@
  * the console `pass` at the edge for the endpoint token — the same two hops the
  * KG base's `StardogRunStore` makes. Neither the token, the password nor a header
  * ever enters a log line or an error message.
+ *
+ * An import has two paths. Token mode posts the package to the platform's kit
+ * import and follows its events. Password mode, whose user has no API token,
+ * loads the package straight into the database with the Graph Store protocol:
+ * one `CLEAR SILENT ALL` update, then one `PUT` per `kit.yaml` entry, and no
+ * request to the console or the platform.
  */
+import { openAsBlob } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -34,6 +41,25 @@ const STARDOG_DATA_FILE = /^data\/[A-Za-z0-9._-]+\.nt$/;
 /** An `http`/`https` IRI without the characters that could break out of a `CLEAR GRAPH` term. */
 const STARDOG_GRAPH_IRI = /^https?:\/\/[^\x00-\x20<>"{}|\\^`]+$/u;
 
+/**
+ * The named graph the cards part loads into in password mode. This is a contract value with
+ * the control plane: its slot script puts this graph in the semantic search option of each
+ * new database (CON-376). Do not change it.
+ */
+export const STARDOG_CARDS_GRAPH = "tag:builddown:kg:cards";
+
+/** The part redirected to `STARDOG_CARDS_GRAPH`; every other file keeps the graph of its entry. */
+const STARDOG_CARDS_FILE = "data/cards.nt";
+
+/** The one graph `ontology.ttl` may name; password mode refuses any other. */
+const STARDOG_ONTOLOGY_GRAPH = "tag:stardog:api:context:schema";
+
+/** One clear or one file `PUT` in password mode; a whole package is large and slow to load. */
+const STARDOG_LOAD_TIMEOUT_MS = 5 * 60_000;
+
+/** Every failure after an accepted clear leaves the database with no good graph. */
+const CLEARED_NO_GOOD_GRAPH = "; the KG graphs were cleared and Stardog has no good graph until a new import passes";
+
 export type StardogImportEvent = "done" | { failed: string } | null;
 
 export interface StardogTarget {
@@ -44,7 +70,9 @@ export interface StardogTarget {
 export interface StardogClient {
   /** Signs in; in password mode also sends one `ASK {}` query. Safe to repeat before starting an import. */
   ready(): Promise<void>;
+  /** Token mode posts the package to the platform; password mode clears the database and `PUT`s each file. */
   startImport(packageDir: string, files: string[], target: StardogTarget): Promise<{ kitId: string; publishId: string }>;
+  /** Follows a platform import. Password mode loaded the package already, so it answers `"done"` without a request. */
   readEvents(kitId: string, publishId: string, options: { maxMs: number }): Promise<StardogImportEvent>;
   /** Signs in and runs one COUNT query. An explicit target freezes identity; credentials are read on every call. */
   countTriples(target?: StardogTarget): Promise<number>;
@@ -356,12 +384,12 @@ async function countTriplesPerGraph(
   return { db, graphs };
 }
 
-/** Import credentials exist only within a call, never in the returned import handle. */
+/** Import credentials exist only within a call, never in the returned import handle. Token mode only. */
 async function importAuth(fetchImpl: typeof fetch, signal: AbortSignal) {
   const apiToken = getStardogRunToken();
   if (!apiToken) throw new Error("Stardog Run token is not set");
   const { authorization, bearer, endpoint } = await signIn(fetchImpl, signal);
-  // Refused before the clear: the kit import cannot use a password sign-in.
+  // Token mode only: a password sign-in has no bearer, and its import never reaches this call.
   if (!bearer) throw new Error("Stardog import needs token mode");
   return { apiToken, authorization, bearer, endpoint, platform: httpsBase(getStardogValues().runPlatform, "platform") };
 }
@@ -390,13 +418,18 @@ function safeDetail(text: string, secrets: string[]): string {
   return (result + text.slice(redactedTo)).slice(0, 2000);
 }
 
-/** The graphs the import loads, read and validated before any request to Stardog. */
-async function importGraphs(packageDir: string): Promise<string[]> {
+/** The `kit.yaml` `data` list. A missing list fails in both import modes before any request. */
+async function kitData(packageDir: string): Promise<unknown[]> {
   const kit: unknown = parseYaml(await readFile(join(packageDir, "kit.yaml"), "utf8"));
   const data = kit && typeof kit === "object" && !Array.isArray(kit) ? (kit as { data?: unknown }).data : undefined;
   if (!Array.isArray(data)) throw new Error("Stardog Run import kit.yaml has no data list");
+  return data;
+}
+
+/** The graphs the token import clears, read and validated before any request to Stardog. */
+async function importGraphs(packageDir: string): Promise<string[]> {
   const graphs: string[] = [];
-  for (const entry of data) {
+  for (const entry of await kitData(packageDir)) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const file = (entry as { file?: unknown }).file;
     if (typeof file !== "string" || !STARDOG_DATA_FILE.test(file)) continue;
@@ -409,24 +442,104 @@ async function importGraphs(packageDir: string): Promise<string[]> {
   return graphs;
 }
 
+/** One file of a direct load, with the graph and content type its `PUT` uses. */
+interface StardogLoadEntry {
+  file: string;
+  graph: string;
+  contentType: string;
+}
+
+/**
+ * The entries a direct load sends, checked before any request. The token import skips an
+ * entry it cannot use; a direct load has no kit to skip it, so it refuses instead.
+ */
+async function loadEntries(packageDir: string): Promise<StardogLoadEntry[]> {
+  const entries: StardogLoadEntry[] = [];
+  for (const entry of await kitData(packageDir)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error("Stardog Run import kit.yaml has an invalid data entry");
+    }
+    const file = (entry as { file?: unknown }).file;
+    const graph = (entry as { graph?: unknown }).graph;
+    if (typeof file !== "string" || typeof graph !== "string") {
+      throw new Error("Stardog Run import kit.yaml has an invalid data entry");
+    }
+    if (file === "ontology.ttl") {
+      if (graph !== STARDOG_ONTOLOGY_GRAPH) throw new Error("Stardog Run import kit.yaml has an invalid ontology graph");
+      entries.push({ file, graph, contentType: "text/turtle" });
+      continue;
+    }
+    if (!STARDOG_DATA_FILE.test(file) || file.includes("..")) {
+      throw new Error("Stardog Run import kit.yaml has an invalid data file");
+    }
+    if (!STARDOG_GRAPH_IRI.test(graph)) throw new Error("Stardog Run import kit.yaml has an invalid data graph");
+    // The cards part loads into the graph the control plane's semantic search reads.
+    entries.push({ file, graph: file === STARDOG_CARDS_FILE ? STARDOG_CARDS_GRAPH : graph, contentType: "application/n-triples" });
+  }
+  return entries;
+}
+
 /** One SPARQL update; Stardog may apply a clear whose answer is lost, so only a refusal means nothing changed. */
-async function clearGraphs(fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, graphs: string[]): Promise<void> {
-  const signal = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
-  const update = graphs.map(graph => `CLEAR SILENT GRAPH <${graph}>`).join(";");
+async function clearGraphs(
+  fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, update: string, timeoutMs: number,
+): Promise<void> {
+  const signal = AbortSignal.timeout(timeoutMs);
   const response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}/update`, {
     method: "POST",
     headers: { Authorization: authorization, "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ update }).toString(),
     signal,
   }).catch(() => {
-    if (signal.aborted) throw new Error(`Stardog Run clear timed out after ${STARDOG_REQUEST_TIMEOUT_MS} ms; the KG graphs may be cleared`);
+    if (signal.aborted) throw new Error(`Stardog Run clear timed out after ${timeoutMs} ms; the KG graphs may be cleared`);
     throw new Error("Stardog Run clear request failed: transport error; the KG graphs may be cleared");
   });
   void response.body?.cancel().catch(() => {});
   if (!response.ok) throw new Error(`Stardog Run clear answered HTTP ${response.status}`);
 }
 
+/** `PUT`s one package file into its graph; every failure after the accepted clear leaves no good graph. */
+async function putGraph(
+  fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, entry: StardogLoadEntry, body: Blob,
+): Promise<void> {
+  const signal = AbortSignal.timeout(STARDOG_LOAD_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}?graph=${encodeURIComponent(entry.graph)}`, {
+      method: "PUT",
+      headers: { Authorization: authorization, "Content-Type": entry.contentType },
+      body,
+      signal,
+    });
+  } catch {
+    // A fixed text: a transport error or an abort reason is upstream-supplied and may carry a header.
+    if (signal.aborted) throw new Error(`Stardog load timed out after ${STARDOG_LOAD_TIMEOUT_MS} ms for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
+    throw new Error(`Stardog load request failed: transport error for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
+  }
+  // The body is deliberately not read into the error: an upstream echo could carry a credential.
+  void response.body?.cancel().catch(() => {});
+  if (!response.ok) throw new Error(`Stardog load answered HTTP ${response.status} for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
+}
+
+/**
+ * Loads the package straight into the database with the Graph Store protocol. The slot
+ * database holds one package only, so the clear removes every graph a previous package
+ * left; the clear and the `PUT`s together make a repeated step safe.
+ */
+async function directImport(fetchImpl: typeof fetch, packageDir: string, target: StardogTarget) {
+  const entries = await loadEntries(packageDir);
+  // Open every body before the clear, so a missing file cannot leave a cleared database.
+  const bodies = await Promise.all(entries.map(entry => openAsBlob(join(packageDir, entry.file))));
+  // Password sign-in makes no request and consumes no signal, so no request deadline starts here.
+  const { authorization, endpoint } = await signIn(fetchImpl, new AbortController().signal);
+  await clearGraphs(fetchImpl, endpoint, target.db, authorization, "CLEAR SILENT ALL", STARDOG_LOAD_TIMEOUT_MS);
+  for (const [index, entry] of entries.entries()) {
+    await putGraph(fetchImpl, endpoint, target.db, authorization, entry, bodies[index]);
+  }
+  return { kitId: "direct", publishId: "direct" };
+}
+
 async function startImport(fetchImpl: typeof fetch, packageDir: string, files: string[], target: StardogTarget) {
+  if (getStardogValues().passwordMode) return directImport(fetchImpl, packageDir, target);
   const graphs = await importGraphs(packageDir);
   const form = new FormData();
   for (const file of files) {
@@ -438,7 +551,8 @@ async function startImport(fetchImpl: typeof fetch, packageDir: string, files: s
   const auth = await importAuth(fetchImpl, AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS));
   const cleared = graphs.length > 0;
   if (cleared) {
-    await clearGraphs(fetchImpl, auth.endpoint, target.db, auth.authorization, graphs);
+    const update = graphs.map(graph => `CLEAR SILENT GRAPH <${graph}>`).join(";");
+    await clearGraphs(fetchImpl, auth.endpoint, target.db, auth.authorization, update, STARDOG_REQUEST_TIMEOUT_MS);
   }
   try {
     const signal = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
@@ -459,11 +573,13 @@ async function startImport(fetchImpl: typeof fetch, packageDir: string, files: s
   } catch (err) {
     if (!cleared) throw err;
     // This try begins only after an accepted clear, so every failure here leaves no good graph.
-    throw new Error(`${err instanceof Error ? err.message : String(err)}; the KG graphs were cleared and Stardog has no good graph until a new import passes`);
+    throw new Error(`${err instanceof Error ? err.message : String(err)}${CLEARED_NO_GOOD_GRAPH}`);
   }
 }
 
 async function readEvents(fetchImpl: typeof fetch, kitId: string, publishId: string, { maxMs }: { maxMs: number }): Promise<StardogImportEvent> {
+  // A direct load finished before it returned, so there is no platform event to follow.
+  if (getStardogValues().passwordMode) return "done";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), maxMs);
   const signal = controller.signal;
