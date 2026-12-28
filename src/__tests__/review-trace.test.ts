@@ -281,6 +281,34 @@ describe("traceChangedNames", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it.each([
+    ["destructuring", ["const { fooName } = source;"]],
+    ["var", ["var fooName = 1;"]],
+    ["a generator", ["function* fooName() {"]],
+    ["a default export", ["export default function fooName() {"]],
+    ["a declare declaration", ["declare function fooName(): void;"]],
+    ["an abstract declaration", ["abstract class FooName {"]],
+    ["a multiline method signature", ["  async runReview(", "    input: Input,", "  ): Promise<void> {"]],
+  ])("gives an empty trace with no truncation notice for %s", (_form, lines) => {
+    const { spawn, calls } = makeSpawn();
+
+    expect(traceChangedNames(addedDiff(lines), spawn)).toEqual({ text: "", names: 0, hits: 0, truncated: false });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("leaves an unrecognised name out of a trace that lists a recognised one", () => {
+    const diff = addedDiff(["const knownName = 1;", "var missedName = 2;"]);
+    const { spawn, calls } = makeSpawn();
+
+    expect(traceChangedNames(diff, spawn)).toEqual({
+      text: "knownName: no callers found",
+      names: 1,
+      hits: 0,
+      truncated: false,
+    });
+    expect(calls.map((args) => args[args.length - 1])).toEqual(["knownName"]);
+  });
+
   it("shows no callers found for a name whose search finds nothing", () => {
     const diff = addedDiff(["function lonelyName() {}"]);
     const { spawn } = makeSpawn();
