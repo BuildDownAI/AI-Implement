@@ -5,7 +5,7 @@ import { recheckIdentity, type AccessRole } from "./access-entries.js";
 import { type MemoryProvider, KG_TOOL_CAPABILITY, getKgMemoryProvider } from "./kg-provider.js";
 import type { Caller, IdentityKind } from "./mcp-identity.js";
 import type { ToolListAnswer } from "./mcp-tool-list.js";
-import { toolAllowsCaller, discoverTools, tryDiscoverTools, toolOperation, callTool } from "./restate/tools-client.js";
+import { toolAllowsCaller, discoverTools, toolIsDiscovered, toolOperation, callTool } from "./restate/tools-client.js";
 import { refreshRunnerBackendCache } from "./orchestrator-settings.js";
 
 interface JsonRpcRequest {
@@ -75,7 +75,9 @@ const FIXED_TOOLS: ToolListAnswer["tools"] = [
 // callTool(); the door keeps no list of those. Whether the handler exists, its role, and its
 // operation all come from Restate — tools/list sources descriptions and schemas from
 // discoverTools(), and idempotency handling asks toolOperation() what the handler published.
-// Only call_orchestrator_tool checks its inner name against discovery first (unwrapToolCall).
+// Only call_orchestrator_tool checks its inner name first (unwrapToolCall), through the same
+// short-lived cached list toolOperation() reads (toolIsDiscovered), so one discovery read
+// serves many wrapped calls and both doors check names the same way.
 // `params._meta.idempotencyKey` (AII-719, corrected 2026-09-17 on the AII-687 gate) is
 // checked against IDEMPOTENCY_KEY_SHAPE (below, shared with src/admin.ts so the two doors
 // cannot drift), scoped by the caller's identity with scopeIdempotencyKey (below), and then
@@ -166,10 +168,11 @@ export function toolListResult(tools: ToolListAnswer["tools"]) {
   return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], isError: false, structuredContent };
 }
 
-// `undefined` when the catalogue cannot be read. Discovery is read live, so a new tool is callable at once.
+// `undefined` when the catalogue cannot be read and no cached list exists. A name missing from
+// a fresh cached list forces one new read, so a tool added by a deploy is callable at once.
 async function toolExists(name: string, doorTools: string[]): Promise<boolean | undefined> {
   if (doorTools.includes(name)) return true;
-  return (await tryDiscoverTools())?.some((t) => t.name === name);
+  return toolIsDiscovered(name);
 }
 
 /**

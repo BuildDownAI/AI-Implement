@@ -18,7 +18,10 @@ const DISCOVER_TOOLS_TIMEOUT_MS = 5_000;
 /** Tool ingress bound (AII-728): a hung ingress must not hang a tools/call caller forever. */
 export const CALL_TOOL_TIMEOUT_MS = 60_000;
 
-/** How long a non-empty discovery result answers `toolOperation` before it is read again. */
+/**
+ * How long a non-empty discovery result answers a name check and `toolOperation` before it is
+ * read again. One cached list serves many wrapped calls.
+ */
 const TOOL_OPERATION_CACHE_MS = 60_000;
 
 export interface DiscoveredTool {
@@ -131,35 +134,93 @@ interface ToolOperationCacheEntry {
 // future second deployment must not share one URL's discovery with another's.
 const toolOperationCache = new Map<string, ToolOperationCacheEntry>();
 
-/** Clears the `toolOperation` cache; tests use it so one scenario's URL/clock never leaks into the next. */
+/** Clears the shared tool-list cache; tests use it so one scenario's URL/clock never leaks into the next. */
 export function resetToolOperationCache(): void {
   toolOperationCache.clear();
 }
 
+type ToolListDeps = DiscoverToolsDeps & { now?: () => number };
+
+/**
+ * Reads the catalogue and replaces the cached entry with the result. A failed read
+ * (`undefined`) leaves the entry's list alone but moves its expiry out by a full window, so a
+ * stale list keeps answering without every call paying the discovery timeout — including a
+ * read forced by a missing name, which still reports `undefined` to its caller. A readable
+ * empty catalogue deletes the entry, because an empty catalogue is a real answer and must not
+ * keep an older list alive.
+ */
+async function refreshToolList(deps: ToolListDeps): Promise<DiscoveredTool[] | undefined> {
+  const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
+  const now = deps.now ?? Date.now;
+  const tools = await tryDiscoverTools(deps);
+  if (tools === undefined) {
+    const cached = toolOperationCache.get(adminBaseUrl);
+    if (cached) cached.expiresAt = now() + TOOL_OPERATION_CACHE_MS;
+    return undefined;
+  }
+  if (tools.length === 0) {
+    toolOperationCache.delete(adminBaseUrl);
+  } else {
+    toolOperationCache.set(adminBaseUrl, { tools, expiresAt: now() + TOOL_OPERATION_CACHE_MS });
+  }
+  return tools;
+}
+
+/**
+ * The shared cached tool list, and where it came from. `cached` and `read` are fresh; `stale`
+ * is an older list kept because the refresh failed, with its expiry extended so a hung admin
+ * API does not cost every call the discovery timeout. `undefined` means there is no list and
+ * the read failed.
+ */
+async function cachedToolList(deps: ToolListDeps): Promise<{ tools: DiscoveredTool[]; source: "cached" | "read" | "stale" } | undefined> {
+  const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
+  const now = deps.now ?? Date.now;
+  const cached = toolOperationCache.get(adminBaseUrl);
+  if (cached && now() < cached.expiresAt) return { tools: cached.tools, source: "cached" };
+
+  const tools = await refreshToolList(deps);
+  if (tools === undefined) {
+    if (!cached) return undefined;
+    return { tools: cached.tools, source: "stale" };
+  }
+  return { tools, source: "read" };
+}
+
+/**
+ * Whether a wrapped call may run `name`. Both doors reach this through `unwrapToolCall`
+ * (`src/mcp.ts`), so they check names against one cached list. A name in the list is known. A
+ * name missing from a fresh cached list causes one new read, so a tool added by a deploy works
+ * at once; a name missing from a list this call has just read, or just failed to refresh, is
+ * refused without a second read. `undefined` means the catalogue could not be read and no
+ * cached list exists, which the door answers as `503 restate-unavailable`.
+ */
+export async function toolIsDiscovered(name: string, deps: ToolListDeps = {}): Promise<boolean | undefined> {
+  const list = await cachedToolList(deps);
+  if (list === undefined) return undefined;
+  if (list.tools.some((tool) => tool.name === name)) return true;
+  if (list.source !== "cached") return list.source === "read" ? false : undefined;
+
+  const refreshed = await refreshToolList(deps);
+  if (refreshed === undefined) return undefined;
+  return refreshed.some((tool) => tool.name === name);
+}
+
 /**
  * Returns the operation a handler publishes via `mcp.operation`, or `undefined` when the
- * handler is not known, publishes no operation, or discovery fails. Both doors decide whether
- * a caller-supplied idempotency key applies from this answer, so neither keeps a tool list.
- * Only a non-empty discovery result is cached, for `TOOL_OPERATION_CACHE_MS`, keyed by the
- * admin base URL; an empty or failed result is retried on the next call. `now` is injectable so
+ * handler is not known or publishes no operation. Both doors decide whether a caller-supplied
+ * idempotency key applies from this answer, so neither keeps a tool list of its own. It reads
+ * the same cached list `toolIsDiscovered` does: one read serves both a wrapped call's name
+ * check and its idempotency lookup, and a failed refresh keeps the last list rather than
+ * dropping the key. A missing name never causes a second read here. `now` is injectable so
  * tests exercise the window without a real clock.
  */
 export async function toolOperation(
   name: string,
-  deps: DiscoverToolsDeps & { now?: () => number } = {},
+  deps: ToolListDeps = {},
 ): Promise<"read" | "write" | undefined> {
-  const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
-  const now = deps.now ?? Date.now;
-  const cached = toolOperationCache.get(adminBaseUrl);
-  let tools: DiscoveredTool[];
-  if (cached && now() < cached.expiresAt) {
-    tools = cached.tools;
-  } else {
-    tools = await discoverTools(deps);
-    if (tools.length === 0) return undefined;
-    toolOperationCache.set(adminBaseUrl, { tools, expiresAt: now() + TOOL_OPERATION_CACHE_MS });
-  }
-  return tools.find((tool) => tool.name === name)?.operation;
+  const list = await cachedToolList(deps);
+  if (list === undefined) return undefined;
+  return list.tools.find((tool) => tool.name === name)?.operation;
 }
 
 export type CallToolResult =

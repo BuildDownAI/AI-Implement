@@ -2669,10 +2669,11 @@ async function readToolArgs(req: http.IncomingMessage, res: http.ServerResponse)
 // are the same contract `/mcp`'s `tools/call` applies to `params._meta.idempotencyKey`
 // (AII-719). Neither surface derives a key: a CI script that wants a retry deduped states the
 // key itself. Checked and attached only when `deps.toolOperation` reports the handler's
-// published `operation: "write"` — a read, an unknown tool, or a discovery failure ignores the
-// header entirely, same as `/mcp` ignores `_meta.idempotencyKey`. The header is scoped by the
-// session's identity before it reaches `deps.idempotencyKey`, so two sessions that reuse one
-// literal key cannot attach to each other's cached result.
+// published `operation: "write"` — a read or an unknown tool ignores the header entirely, and a
+// failed discovery ignores it only when no cached list exists: with one, the last-known
+// operation applies, same as `/mcp` ignores `_meta.idempotencyKey` only when it has no answer.
+// The header is scoped by the session's identity before it reaches `deps.idempotencyKey`, so two
+// sessions that reuse one literal key cannot attach to each other's cached result.
 
 /**
  * POST /api/tools/<name> — the REST entry point to the tools service (AII-712), for a

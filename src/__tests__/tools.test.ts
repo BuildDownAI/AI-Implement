@@ -65,7 +65,7 @@ import {
   STARDOG_TEST_PAUSE_MS,
 } from "../restate/tools.js";
 import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
-import { discoverTools, tryDiscoverTools, callTool, callToolAsSystem, toolCatalog, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
+import { discoverTools, tryDiscoverTools, callTool, callToolAsSystem, toolCatalog, toolIsDiscovered, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
 import { setDeployHold, clearDeployHold } from "../deploy-hold.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
 import { PickupLabelCaseError } from "../providers/types.js";
@@ -931,22 +931,22 @@ describe("callToolAsSystem", () => {
   });
 });
 
+const discovery = (handlers: Array<{ name: string; operation?: string }>): Reply => ({
+  json: {
+    handlers: handlers.map((handler) => ({
+      name: handler.name,
+      metadata: {
+        "mcp.type": "tool",
+        "mcp.role": "user",
+        ...(handler.operation ? { "mcp.operation": handler.operation } : {}),
+      },
+      input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+    })),
+  },
+});
+
 describe("toolOperation", () => {
   beforeEach(() => resetToolOperationCache());
-
-  const discovery = (handlers: Array<{ name: string; operation?: string }>): Reply => ({
-    json: {
-      handlers: handlers.map((handler) => ({
-        name: handler.name,
-        metadata: {
-          "mcp.type": "tool",
-          "mcp.role": "user",
-          ...(handler.operation ? { "mcp.operation": handler.operation } : {}),
-        },
-        input_json_schema: { properties: { args: { type: "object", properties: {} } } },
-      })),
-    },
-  });
 
   it("returns a published operation, and undefined for an unknown handler or one with no operation", async () => {
     const fake = fakeFetch({
@@ -1016,6 +1016,24 @@ describe("toolOperation", () => {
     expect(fake.calls).toHaveLength(3);
   });
 
+  it("keeps answering from the old list for another 60 seconds after a failed refresh", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        () => { throw new Error("ECONNREFUSED"); },
+      ],
+    });
+    let clock = 0;
+    const deps = { adminBaseUrl: "http://admin.example", fetchImpl: fake.fetch, now: () => clock };
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    clock += 60_000;
+    // The refresh fails, so the old list answers and its expiry moves out by another window.
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    clock += 59_999;
+    expect(await toolOperation("set_runner_mode", deps)).toBe("write");
+    expect(fake.calls).toHaveLength(2);
+  });
+
   it("resetToolOperationCache forces the next call to discover again", async () => {
     const fake = fakeFetch({
       [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "write" }]), discovery([{ name: "set_runner_mode", operation: "read" }])],
@@ -1024,6 +1042,166 @@ describe("toolOperation", () => {
     expect(await toolOperation("set_runner_mode", deps)).toBe("write");
     resetToolOperationCache();
     expect(await toolOperation("set_runner_mode", deps)).toBe("read");
+    expect(fake.calls).toHaveLength(2);
+  });
+});
+
+describe("toolIsDiscovered", () => {
+  beforeEach(() => resetToolOperationCache());
+
+  const deps = (fake: ReturnType<typeof fakeFetch>, now: () => number) => ({
+    adminBaseUrl: "http://admin.example",
+    fetchImpl: fake.fetch,
+    now,
+  });
+
+  it("answers true from the cached list without a second read", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [discovery([{ name: "set_runner_mode", operation: "write" }])] });
+    const d = deps(fake, () => 0);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("forces exactly one new read for a name missing from a fresh cached list, and answers from it", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "get_runner_mode", operation: "read" }]),
+        discovery([{ name: "get_runner_mode", operation: "read" }, { name: "new_tool", operation: "read" }]),
+      ],
+    });
+    const d = deps(fake, () => 0);
+    expect(await toolIsDiscovered("get_runner_mode", d)).toBe(true);
+    expect(await toolIsDiscovered("new_tool", d)).toBe(true);
+    expect(fake.calls).toHaveLength(2);
+    // The forced read replaced the cached list, so the new name is cached too.
+    expect(await toolIsDiscovered("new_tool", d)).toBe(true);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("answers false for a missing name from a list this call has just read, with no second read", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [discovery([{ name: "get_runner_mode", operation: "read" }])] });
+    const d = deps(fake, () => 0);
+    expect(await toolIsDiscovered("no_such_tool", d)).toBe(false);
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("answers unavailable for a missing name from a stale list, with no second read", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        () => { throw new Error("ECONNREFUSED"); },
+      ],
+    });
+    let clock = 0;
+    const d = deps(fake, () => clock);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    clock += 60_000;
+    expect(await toolIsDiscovered("no_such_tool", d)).toBeUndefined();
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("serves a stale list for another 60 seconds after a failed refresh", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        () => { throw new Error("ECONNREFUSED"); },
+      ],
+    });
+    let clock = 0;
+    const d = deps(fake, () => clock);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    clock += 60_000;
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    clock += 59_999;
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("answers unavailable when there is no cached list and the read fails", async () => {
+    const fake = fakeFetch({ [DISCOVERY]: [() => { throw new Error("ECONNREFUSED"); }] });
+    expect(await toolIsDiscovered("set_runner_mode", deps(fake, () => 0))).toBeUndefined();
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("answers unavailable when a missing name's forced read fails, with no second read", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "get_runner_mode", operation: "read" }]),
+        () => { throw new Error("ECONNREFUSED"); },
+      ],
+    });
+    const d = deps(fake, () => 0);
+    expect(await toolIsDiscovered("get_runner_mode", d)).toBe(true);
+    expect(await toolIsDiscovered("no_such_tool", d)).toBeUndefined();
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("extends the cached list's expiry after a missing name's forced read fails", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        () => { throw new Error("ECONNREFUSED"); },
+      ],
+    });
+    let clock = 0;
+    const d = deps(fake, () => clock);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    clock += 59_000;
+    // The missing name forces a read that fails: this call is unavailable, but the retained
+    // list's expiry moves out by a full window.
+    expect(await toolIsDiscovered("no_such_tool", d)).toBeUndefined();
+    expect(fake.calls).toHaveLength(2);
+    // Two seconds later, and past the original 60 s window, the known name is served from the
+    // retained list: no third read.
+    clock += 2_000;
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("treats a readable empty catalogue as an answer and removes the older list", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+        { json: { handlers: [] } },
+        discovery([{ name: "set_runner_mode", operation: "write" }]),
+      ],
+    });
+    let clock = 0;
+    const d = deps(fake, () => clock);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    clock += 60_000;
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(false);
+    // The empty answer was not cached, so the next call reads again.
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    expect(fake.calls).toHaveLength(3);
+  });
+
+  it("shares one cached list with toolOperation", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [discovery([
+        { name: "set_runner_mode", operation: "write" },
+        { name: "get_runner_mode", operation: "read" },
+      ])],
+    });
+    const d = deps(fake, () => 0);
+    expect(await toolIsDiscovered("set_runner_mode", d)).toBe(true);
+    expect(await toolOperation("set_runner_mode", d)).toBe("write");
+    expect(await toolOperation("get_runner_mode", d)).toBe("read");
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it("lets a forced read that finds a new tool feed toolOperation without another read", async () => {
+    const fake = fakeFetch({
+      [DISCOVERY]: [
+        discovery([{ name: "get_runner_mode", operation: "read" }]),
+        discovery([{ name: "get_runner_mode", operation: "read" }, { name: "new_write", operation: "write" }]),
+      ],
+    });
+    const d = deps(fake, () => 0);
+    expect(await toolIsDiscovered("get_runner_mode", d)).toBe(true);
+    expect(await toolIsDiscovered("new_write", d)).toBe(true);
+    expect(await toolOperation("new_write", d)).toBe("write");
     expect(fake.calls).toHaveLength(2);
   });
 });
