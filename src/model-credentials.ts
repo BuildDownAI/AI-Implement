@@ -44,8 +44,12 @@ export const OPENROUTER_ADOPTED = [
 export const OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED =
   "this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it";
 
-export function isOpenRouterAdoptedProfile(profileId: string): boolean {
-  return OPENROUTER_ADOPTED.some((adopted) => adopted.profileId === profileId);
+export const OPENROUTER_ADOPTED_REF_RESERVED =
+  "this credential reference is reserved for an adopted OpenRouter account; use another credentialRef";
+
+/** The rule follows the key reference, so it holds for every account that points at it. */
+export function isOpenRouterAdoptedRef(ref: string): boolean {
+  return OPENROUTER_ADOPTED.some((adopted) => ref === `${MODEL_ACCOUNT_REF_PREFIX}${adopted.profileId}`);
 }
 
 export type CredentialFailureCode =

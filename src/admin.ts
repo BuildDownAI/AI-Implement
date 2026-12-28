@@ -79,7 +79,7 @@ import {
   type AccountProfileProjection,
 } from "./agent-config-store.js";
 import type { AgentReadiness, AgentRunRequest } from "./agent-run-preparation.js";
-import { getCredentialStatus, isOpenRouterAdoptedProfile, MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED, type ModelCredentialDeps } from "./model-credentials.js";
+import { getCredentialStatus, isOpenRouterAdoptedRef, MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED, OPENROUTER_ADOPTED_REF_RESERVED, type ModelCredentialDeps } from "./model-credentials.js";
 import { createModelProtectedSecrets, type ProtectedSecretFailure } from "./model-protected-secrets.js";
 import { mintPairingCode, readPairingStatus, PAIRING_OPERATOR } from "./chatgpt-pairing.js";
 import { createModelSessionStore } from "./model-session-store.js";
@@ -4554,21 +4554,23 @@ function handleListModelAccounts(res: http.ServerResponse, deps: AdminDeps): voi
     authMode: p.authMode,
     profileStatus: p.status,
     account: accountStatus(p, deps),
-    credentialFromEnvironment: isOpenRouterAdoptedProfile(p.profileId),
     ...credentialView(p),
   }));
   json(res, 200, { accounts });
 }
 
 /** `credentialSet` reads the row directly (not the resolver), so an unset or rotated RUNNER_TOKEN_SECRET cannot make a stored key look unset. Never returns the reference. */
-function credentialView(p: AccountProfileProjection): { credentialSet: boolean; credentialUpdatedAt: number | null } {
+function credentialView(p: AccountProfileProjection): { credentialFromEnvironment: boolean; credentialSet: boolean; credentialUpdatedAt: number | null } {
+  let credentialFromEnvironment = false;
   try {
     const ref = lookupCredentialReference(p.profileId, p.revision);
-    if (ref === null) return { credentialSet: false, credentialUpdatedAt: null };
+    // The same effective reference DELETE checks, so the list never offers a removal that is refused.
+    credentialFromEnvironment = isOpenRouterAdoptedRef(ref ?? `model-account:${p.profileId}`);
+    if (ref === null) return { credentialFromEnvironment, credentialSet: false, credentialUpdatedAt: null };
     const row = getDb().prepare("SELECT updated_at FROM model_protected_secrets WHERE secret_ref = ?").get(ref) as { updated_at: number } | undefined;
-    return row ? { credentialSet: true, credentialUpdatedAt: row.updated_at } : { credentialSet: false, credentialUpdatedAt: null };
+    return row ? { credentialFromEnvironment, credentialSet: true, credentialUpdatedAt: row.updated_at } : { credentialFromEnvironment, credentialSet: false, credentialUpdatedAt: null };
   } catch {
-    return { credentialSet: false, credentialUpdatedAt: null };
+    return { credentialFromEnvironment, credentialSet: false, credentialUpdatedAt: null };
   }
 }
 
@@ -4675,7 +4677,9 @@ async function handleModelAccountCredential(
       json(res, 404, { error: "account profile not found" });
       return;
     }
-    if (!isPut && isOpenRouterAdoptedProfile(profileId)) {
+    const existingRef = lookupCredentialReference(profileId, head.revision);
+    const ref = existingRef ?? `model-account:${profileId}`;
+    if (!isPut && isOpenRouterAdoptedRef(ref)) {
       json(res, 409, { error: OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED });
       return;
     }
@@ -4683,8 +4687,6 @@ async function handleModelAccountCredential(
       json(res, 400, { error: "only openai-api-key, openrouter-api-key, anthropic-api-key and claude-subscription profiles take a browser credential" });
       return;
     }
-    const existingRef = lookupCredentialReference(profileId, head.revision);
-    const ref = existingRef ?? `model-account:${profileId}`;
     if (!MODEL_ACCOUNT_REF_PATTERN.test(ref)) {
       json(res, 400, { error: "this profile has no usable credential reference; set a credentialRef by hand (model-account:<lowercase-name>)" });
       return;
@@ -4767,6 +4769,11 @@ function accountWriteView(p: AccountProfileProjection, deps: AdminDeps): Record<
   return { ...rest, profileStatus: status, account: accountStatus(p, deps) };
 }
 
+/** An adopted reference belongs to its own profile: an alias would block the adoption. */
+function claimsAdoptedRef(profileId: string, credentialRef: unknown): boolean {
+  return typeof credentialRef === "string" && credentialRef !== `model-account:${profileId}` && isOpenRouterAdoptedRef(credentialRef);
+}
+
 async function handleCreateModelAccount(req: http.IncomingMessage, res: http.ServerResponse, deps: AdminDeps): Promise<void> {
   const body = await readJsonObject(req, res);
   if (!body) return;
@@ -4789,6 +4796,9 @@ export function createModelAccountAction(body: Record<string, unknown>, deps: Ad
   if (body.status !== undefined && body.status !== "active") {
     return { status: 400, body: { error: "a new account profile must be created active" } };
   }
+  if (claimsAdoptedRef(profileId, body.credentialRef)) {
+    return { status: 409, body: { error: OPENROUTER_ADOPTED_REF_RESERVED } };
+  }
   return saveAccountWriteAction(deps, profileId, 1, body, 201);
 }
 
@@ -4804,6 +4814,11 @@ async function handlePatchModelAccount(req: http.IncomingMessage, res: http.Serv
     const head = getAccountProfile(profileId);
     if (!head) {
       json(res, 404, { error: "account profile not found" });
+      return;
+    }
+    // Only the body: an existing alias can still be renamed, disabled or detached.
+    if (claimsAdoptedRef(profileId, body.credentialRef)) {
+      json(res, 409, { error: OPENROUTER_ADOPTED_REF_RESERVED });
       return;
     }
     const merged: Record<string, unknown> = {
