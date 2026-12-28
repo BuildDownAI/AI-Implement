@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { loadAddons } from "../addon-loader.js";
+import { runnerServiceName } from "../runner-service.js";
 
 function gitGrepFiles(pattern: string, paths: string[]): string[] {
   try {
@@ -54,6 +55,20 @@ function extractImportSpecifiers(content: string): Array<{ isTypeOnly: boolean; 
   return results;
 }
 
+function listTsFiles(dir: string): string[] {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  let files: string[] = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files = files.concat(listTsFiles(full));
+    } else if (entry.name.endsWith(".ts")) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
 describe("dependency direction: the main pipeline never reaches into Restate (AII-687)", () => {
   it("no file under src/pipeline/, workflows/, or src/github.ts imports @restatedev/* or src/restate/", () => {
     // Matches "restate/" rather than "src/restate/" literally: a relative import from
@@ -84,20 +99,6 @@ describe("import allowlist: only the door adapters may import Restate from outsi
   // per-run Restate service and imports no orchestrator service graph.
   // model-auth-runtime.ts reaches ModelAbTest through the ingress client only.
   const ALLOWLIST = new Set(["src/comment-gapfill-drain.ts", "src/health-body.ts", "src/model-account-cli.ts", "src/model-auth-runtime.ts", "src/orchestrator-settings.ts", "src/mcp.ts", "src/mcp-oauth.ts", "src/oauth/routes.ts", "src/admin.ts", "src/index.ts", "src/deploy.ts", "src/runner-callback.ts", "src/reaper.ts", "src/runner-service.ts", "src/webhook.ts"]);
-
-  function listTsFiles(dir: string): string[] {
-    const entries = readdirSync(dir, { withFileTypes: true });
-    let files: string[] = [];
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        files = files.concat(listTsFiles(full));
-      } else if (entry.name.endsWith(".ts")) {
-        files.push(full);
-      }
-    }
-    return files;
-  }
 
   const isRestateSpecifier = (source: string): boolean => source.startsWith("@restatedev/") || /(^|\/)restate\//.test(source);
 
@@ -242,7 +243,8 @@ function toolTableNames(section: string): string[] {
 function extractHandlerEntries(source: string): Array<{ toolName: string; identifier: string }> {
   const mapMatch = source.match(/export const BUILTIN_TOOL_HANDLERS = \{\n([\s\S]*?)\n\};/);
   if (!mapMatch) throw new Error("could not locate BUILTIN_TOOL_HANDLERS in src/restate/tools.ts");
-  if (!/restate\.service\(\{\s*name: "orchestratorTools",\s*handlers: \{\s*\.\.\.addonHandlers,\s*\.\.\.BUILTIN_TOOL_HANDLERS\s*\}\s*\}\)/.test(source)
+  if (!/restate\.service\(\{\s*name: TOOL_SERVICE_NAME,\s*handlers: \{\s*\.\.\.addonHandlers,\s*\.\.\.BUILTIN_TOOL_HANDLERS\s*\}\s*\}\)/.test(source)
+    || !/^const TOOL_SERVICE_NAME = "orchestratorTools";$/m.test(source)
     || !/export const orchestratorTools = createOrchestratorTools\(\[\]\);/.test(source)) {
     throw new Error("the tool service no longer takes its built-in handlers from BUILTIN_TOOL_HANDLERS, after the add-ons' (createOrchestratorTools, src/restate/tools.ts)");
   }
@@ -562,7 +564,12 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
   it("loads every add-on in the tree with the tool doors' own checks, and reads every tool the loader finds there", async () => {
     const read = (path: string): string => (existsSync(path) ? readFileSync(path, "utf8") : "");
     const { buildAddonTool, isReservedToolName } = await import("../restate/tools.js");
-    const results = await loadAddons({ isReservedToolName, buildAddonTool });
+    const { createRestateEndpointHandler } = await import("../restate/endpoint.js");
+    const results = await loadAddons({
+      isReservedToolName,
+      buildAddonTool,
+      buildEndpointHandler: (services) => createRestateEndpointHandler(services as Parameters<typeof createRestateEndpointHandler>[0]),
+    });
 
     // An add-on the loader refuses contributes no tools to read below, so it would pass unseen.
     expect(results.filter((result) => result.state === "failed")).toEqual([]);
@@ -581,6 +588,123 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
     });
 
     expect(violations).toEqual([]);
+  });
+});
+
+// ---- AII-2378: the names Restate definitions outside the tests give themselves. An add-on's services are named `addon<Name>…`, so no
+// other code may take that prefix, and an endpoint refuses two services with one name, so a repeat in the core's list stops boot.
+
+/**
+ * Each `restate.service`, `restate.object` and `restate.workflow` call in `content`, read from its syntax tree, with the name it is given
+ * when the source states it: a string literal, or a constant the same file declares as one. Every module imports the SDK as `restate`.
+ */
+function restateDefinitions(content: string): Array<{ line: number; name: string | undefined; written: string }> {
+  const file = ts.createSourceFile("source.ts", content, ts.ScriptTarget.Latest, true);
+  const constants = new Map<string, string>();
+  const found: Array<{ line: number; initializer: ts.Expression | undefined }> = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+      const value = unwrapped(node.initializer);
+      if (ts.isStringLiteralLike(value)) constants.set(node.name.text, value.text);
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+      && node.expression.expression.text === "restate" && ["service", "object", "workflow"].includes(node.expression.name.text)) {
+      const options = node.arguments[0] === undefined ? undefined : unwrapped(node.arguments[0]);
+      const name = options !== undefined && ts.isObjectLiteralExpression(options)
+        ? options.properties.find((property) => ts.isPropertyAssignment(property) && ts.isIdentifier(property.name) && property.name.text === "name")
+        : undefined;
+      found.push({ line: file.getLineAndCharacterOfPosition(node.getStart()).line + 1, initializer: name !== undefined && ts.isPropertyAssignment(name) ? unwrapped(name.initializer) : undefined });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found.map(({ line, initializer }) => {
+    const name = initializer === undefined ? undefined
+      : ts.isStringLiteralLike(initializer) ? initializer.text
+      : ts.isIdentifier(initializer) ? constants.get(initializer.text)
+      : undefined;
+    return { line, name, written: initializer?.getText(file) ?? "(no name)" };
+  });
+}
+
+type SourceFile = { file: string; content: string };
+type FileDefinition = ReturnType<typeof restateDefinitions>[number] & { file: string };
+
+function definitionsIn(sources: SourceFile[]): FileDefinition[] {
+  return sources.flatMap(({ file, content }) => restateDefinitions(content).map((definition) => ({ file, ...definition })));
+}
+
+function namedOnly(definitions: FileDefinition[]): Array<FileDefinition & { name: string }> {
+  return definitions.filter((definition): definition is FileDefinition & { name: string } => definition.name !== undefined);
+}
+
+/** Each definition outside `src/addons/` whose name takes the add-ons' `addon` prefix, in any case, by where it is. */
+function addonPrefixTaken(definitions: FileDefinition[]): string[] {
+  return namedOnly(definitions).filter(({ file, name }) => !file.startsWith("src/addons/") && /^addon/i.test(name)).map(({ file, line, name }) => `${file}:${line} ${name}`);
+}
+
+/** Each name two or more definitions give themselves, with where each is. */
+function repeatedNames(definitions: FileDefinition[]): string[] {
+  const byName = new Map<string, string[]>();
+  for (const { file, line, name } of namedOnly(definitions)) byName.set(name, [...(byName.get(name) ?? []), `${file}:${line}`]);
+  return [...byName].filter(([, sharing]) => sharing.length > 1).map(([name, sharing]) => `${name}: ${sharing.join(", ")}`);
+}
+
+describe("the names Restate definitions give themselves (AII-2378)", () => {
+  /** A definition whose name is computed, by file and the expression that computes it, with what makes the name. */
+  const COMPUTED_NAMES = new Map([
+    // The runner's per-run service, served in its own container and registered as a runner deployment.
+    ["src/runner-service.ts", "runnerServiceName(runId)"],
+  ]);
+
+  const definitions = definitionsIn(listTsFiles("src")
+    .filter((file) => !file.split("/").includes("__tests__"))
+    .map((file) => ({ file, content: readFileSync(file, "utf8") })));
+  const named = namedOnly(definitions);
+
+  /** A module defining one object under `name`, written as a TypeScript expression, on its second line. */
+  const objectNamed = (name: string): string =>
+    `import * as restate from "@restatedev/restate-sdk";\nexport const thing = restate.object({ name: ${name}, handlers: {} });\n`;
+
+  it("reads a name written as a literal and one written as a constant, so the scan matched both shapes", () => {
+    expect(named).toContainEqual(expect.objectContaining({ file: "src/restate/operator-object.ts", name: "Operator" }));
+    expect(named).toContainEqual(expect.objectContaining({ file: "src/restate/tools.ts", name: "orchestratorTools", written: "TOOL_SERVICE_NAME" }));
+  });
+
+  it("finds every definition's name in its source, apart from the computed ones listed here, and each listed one still in its file", () => {
+    const unread = definitions.filter((definition) => definition.name === undefined).map(({ file, written }) => `${file}: ${written}`);
+    expect(unread).toEqual([...COMPUTED_NAMES].map(([file, written]) => `${file}: ${written}`));
+  });
+
+  it("names no definition outside src/addons/ addon…, in any case, since that prefix is the add-ons' own", () => {
+    expect(addonPrefixTaken(definitions)).toEqual([]);
+    expect(runnerServiceName("run-1")).not.toMatch(/^addon/i);
+  });
+
+  it("names a source outside src/addons/ that defines addon… in any case, and leaves the same name inside src/addons/ and the prefix mid-name", () => {
+    const sources = [
+      { file: "src/restate/thing.ts", content: objectNamed(`"addonX"`) },
+      { file: "src/restate/other.ts", content: `const NAME = "AddonY";\n${objectNamed("NAME")}` },
+      { file: "src/addons-index.ts", content: objectNamed(`"ADDONZ"`) },
+      { file: "src/addons/x/restate/thing.ts", content: objectNamed(`"addonXThing"`) },
+      { file: "src/restate/padding.ts", content: objectNamed(`"paddingAddon"`) },
+    ];
+
+    expect(addonPrefixTaken(definitionsIn(sources))).toEqual(["src/restate/thing.ts:2 addonX", "src/restate/other.ts:3 AddonY", "src/addons-index.ts:2 ADDONZ"]);
+  });
+
+  it("gives no two definitions one name, since an endpoint refuses two services with one name and a repeat in the core's list stops boot", () => {
+    expect(repeatedNames(definitions)).toEqual([]);
+  });
+
+  it("names a name two sources give, literal or constant, with where each is, and not a name one source gives", () => {
+    const sources = [
+      { file: "src/a.ts", content: objectNamed(`"Shared"`) },
+      { file: "src/b.ts", content: `const NAME = "Shared";\n${objectNamed("NAME")}` },
+      { file: "src/c.ts", content: objectNamed(`"Alone"`) },
+    ];
+
+    expect(repeatedNames(definitionsIn(sources))).toEqual(["Shared: src/a.ts:2, src/b.ts:3"]);
   });
 });
 

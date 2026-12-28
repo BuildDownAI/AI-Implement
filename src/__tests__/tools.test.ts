@@ -748,7 +748,7 @@ describe("the tool service and the names it reserves", () => {
   /** A loaded `demo` add-on with these tools, each declared and built as the loader would. */
   function loadedDemo(toolNames: readonly string[]): Extract<AddonLoadResult, { state: "loaded" }> {
     const declared = Object.fromEntries(toolNames.map((name) => [name, tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] }))]));
-    return loadedAddon(makeAddonManifest({ id: ADDON_ID, name: "demo", tools: declared }), tools.buildAddonTool);
+    return loadedAddon(makeAddonManifest({ id: ADDON_ID, name: "demo", tools: declared }), { buildAddonTool: tools.buildAddonTool });
   }
 
   it("reserves every built-in tool's name, get_session_identity and the kg_ names, and no other name", () => {
@@ -765,7 +765,7 @@ describe("the tool service and the names it reserves", () => {
       id: "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f",
       name: "other",
       tools: { other_status: tools.addonTool({ description: "d", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [] })) },
-    }), tools.buildAddonTool);
+    }), { buildAddonTool: tools.buildAddonTool });
     const service = tools.createOrchestratorTools([
       demo,
       { name: "broken", state: "failed", code: "import-failed", error: "boom", id: "5f0e2c1d-8b7a-4c3d-9e6f-1a2b3c4d5e6f" },
@@ -5027,5 +5027,62 @@ describe("model settings tools", () => {
     expect(write).toContain("JSON text");
     expect(write).toContain('role: "admin"');
     expect(write).toContain('operation: "write"');
+  });
+});
+
+// AII-2378: the core's rule for a change that may register while invocations are open.
+describe("allowForceForAddonTools", () => {
+  const ADDON_ID = "0b6a3f9e-4c1d-4e8a-9f2b-5d7c8e1a2b3c";
+  let tools: typeof ToolsModule;
+
+  beforeEach(async () => {
+    ({ tools } = (await testDb({ modules: { tools: () => import("../restate/tools.js") } })).modules);
+  });
+
+  /** A tool handler in the shape a registration answer gives one: its metadata as the tool wrapper publishes it. */
+  function handler(name: string, metadata: Record<string, unknown> = {}): Record<string, unknown> {
+    return { name, ty: "Shared", input: { required: false }, metadata: { "mcp.type": "tool", "mcp.role": "user", ...metadata } };
+  }
+  const builtin = (name: string, metadata: Record<string, unknown> = {}) => handler(name, metadata);
+  const addon = (name: string, metadata: Record<string, unknown> = {}) => handler(name, { "mcp.addon": ADDON_ID, ...metadata });
+
+  /** The core's manifest: the tool service with these handlers, beside the other services, each at a revision a dry run answers one higher. */
+  function core(toolHandlers: Record<string, unknown>[], others: Record<string, unknown>[] = [{ name: "Operator", ty: "VirtualObject", revision: 4, handlers: [{ name: "refresh" }] }], revision = 7): Record<string, unknown> {
+    return { id: "dp_core", services: [{ name: "orchestratorTools", ty: "Service", revision, handlers: toolHandlers }, ...others] };
+  }
+
+  const KNOWN = core([builtin("get_runner_mode"), addon("demo_status")]);
+
+  it("allows a change that only adds, removes or changes add-on tools", () => {
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), addon("demo_start")]))).toBe("only add-on tools changed");
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode")]))).toBe("only add-on tools changed");
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status", { "mcp.role": "admin" })]))).toBe("only add-on tools changed");
+  });
+
+  it("refuses a change to a built-in tool, alone or beside an add-on tool's", () => {
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode", { "mcp.role": "admin" }), addon("demo_status")]))).toBeUndefined();
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), builtin("get_tenant_health"), addon("demo_status")]))).toBeUndefined();
+    expect(tools.allowForceForAddonTools(KNOWN, core([addon("demo_status")]))).toBeUndefined();
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode", { "mcp.role": "admin" }), addon("demo_status"), addon("demo_start")]))).toBeUndefined();
+  });
+
+  it("refuses a change to any other service, or to the tool service's own fields", () => {
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), addon("demo_start")], [{ name: "Operator", ty: "VirtualObject", revision: 4, handlers: [{ name: "refresh" }, { name: "rotate" }] }]))).toBeUndefined();
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), addon("demo_start")], []))).toBeUndefined();
+    expect(tools.allowForceForAddonTools(KNOWN, { id: "dp_core", services: [{ name: "orchestratorTools", ty: "VirtualObject", revision: 7, handlers: [builtin("get_runner_mode"), addon("demo_status"), addon("demo_start")] }, { name: "Operator", ty: "VirtualObject", revision: 4, handlers: [{ name: "refresh" }] }] })).toBeUndefined();
+  });
+
+  it("gives no reason when nothing changed but the revisions a dry run answers", () => {
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status")], [{ name: "Operator", ty: "VirtualObject", revision: 5, handlers: [{ name: "refresh" }] }], 8))).toBeUndefined();
+  });
+
+  it("gives no reason when the tool service changed in a way no handler shows, so a change it cannot read waits for the drain", () => {
+    const stray = "not a handler" as unknown as Record<string, unknown>;
+
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), stray]))).toBeUndefined();
+  });
+
+  it("reads only a string mcp.addon as an add-on tool", () => {
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), builtin("demo_start", { "mcp.addon": true })]))).toBeUndefined();
   });
 });

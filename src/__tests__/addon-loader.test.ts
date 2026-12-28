@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import * as restate from "@restatedev/restate-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult } from "../addon-loader.js";
+import { createRestateEndpointHandler } from "../restate/endpoint.js";
 import { TOOL_NAME_SHAPE } from "../mcp.js";
 import { makeAddonManifest } from "./helpers/builders.js";
 import { testDir } from "./helpers/test-dir.js";
@@ -42,6 +44,29 @@ const standInBuild = (addonId: string, declared: unknown): unknown => ({ builtFo
 /** The add-on's folder name, from the `addon.js` URL the loader imports. */
 function folderOf(url: string): string {
   return new URL(url).pathname.split("/").at(-2) ?? "";
+}
+
+/** A request identity public key in the SDK's format, so a real endpoint build validates signatures and logs no unsigned warning. */
+const TEST_IDENTITY_KEY = "publickeyv1_7zRnddcNVsSaCEDgDRvNZGk5JwnQmuWaWvCgjGUFNAWN";
+
+/**
+ * A root holding one empty folder per manifest, imported through an importFn that hands each folder its manifest.
+ * Services are definitions and functions, which no JSON source can hold, so the manifests are given as values.
+ */
+function rootOf(manifests: Record<string, Record<string, unknown>>): { root: string; importFn: (url: string) => Promise<unknown> } {
+  const root = testDir("addons");
+  for (const folder of Object.keys(manifests)) addAddon(root, folder, "");
+  return { root, importFn: (url) => Promise.resolve({ default: manifests[folderOf(url)] }) };
+}
+
+/** Startup's endpoint builder, with a test key in place of the sidecar's. */
+function realBuild(services: readonly unknown[]): unknown {
+  return createRestateEndpointHandler(services as Parameters<typeof createRestateEndpointHandler>[0], [TEST_IDENTITY_KEY]);
+}
+
+/** A Restate object as an add-on's `restate/` folder declares one. */
+function gate(name: string) {
+  return restate.object({ name, handlers: { get: async () => "open" } });
 }
 
 describe("loadAddons", () => {
@@ -343,9 +368,9 @@ describe("loadAddons", () => {
     ]);
   });
 
-  it("loads every add-on in the repository's own tree, with the tool doors' own checks", async () => {
+  it("loads every add-on in the repository's own tree, with the tool doors' own checks and the endpoint's own builder", async () => {
     const { buildAddonTool, isReservedToolName } = await import("../restate/tools.js");
-    const failed = (await loadAddons({ isReservedToolName, buildAddonTool })).filter((result) => result.state === "failed");
+    const failed = (await loadAddons({ isReservedToolName, buildAddonTool, buildEndpointHandler: realBuild })).filter((result) => result.state === "failed");
 
     expect(failed).toEqual([]);
   });
@@ -543,5 +568,162 @@ describe("an add-on's tools", () => {
         demo_start_release: { builtFor: demo.id, declared },
       },
     });
+  });
+});
+
+// AII-2378: each row of the body's state table for a manifest's services, one case per row, then the checks the build adds.
+describe("an add-on's services", () => {
+  const options = { orchestratorVersion: VERSION, isReservedToolName: () => false, buildAddonTool: standInBuild };
+
+  it("loads a manifest with no services field, or an empty list, as before, and builds no endpoint", async () => {
+    const none = manifest("none");
+    const empty = manifest("empty", { services: [] });
+    const buildEndpointHandler = vi.fn(realBuild);
+
+    expect(await loadAddons({ ...options, ...rootOf({ empty, none }), buildEndpointHandler })).toEqual([
+      { name: "empty", state: "loaded", manifest: empty, toolHandlers: {} },
+      { name: "none", state: "loaded", manifest: none, toolHandlers: {} },
+    ]);
+    expect(buildEndpointHandler).not.toHaveBeenCalled();
+  });
+
+  it("fails each service that is not an object with a string name as invalid-manifest, naming its position, with the add-on's id", async () => {
+    const release = manifest("release", { services: [gate("addonReleaseGate"), "addonReleaseText", null, { handlers: {} }, { name: 7 }] });
+    const buildEndpointHandler = vi.fn(realBuild);
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: [
+        "services.1: Invalid input: expected object, received string",
+        "services.2: Invalid input: expected object, received null",
+        "services.3.name: Invalid input: expected string, received undefined",
+        "services.4.name: Invalid input: expected string, received number",
+      ].join("; "),
+      id: release.id,
+    }]);
+    expect(buildEndpointHandler).not.toHaveBeenCalled();
+  });
+
+  it("fails each service whose name breaks the rule as invalid-manifest, naming the service, with the add-on's id", async () => {
+    const misnamed = ["releaseGate", "addonRelease_gate", "addonReleasegate", "addonRelease", "addonRelease9", "addonOtherGate", "AddonReleaseGate", "addonReleaseGate_2", "myaddonReleaseGate"];
+    const release = manifest("release", { services: misnamed.map(gate) });
+    const rule = "is not named addonRelease followed by an upper case letter, then letters and digits";
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler: realBuild })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: misnamed.map((name, position) => `services.${position}.name: ${JSON.stringify(name)} ${rule}`).join("; "),
+      id: release.id,
+    }]);
+  });
+
+  it("ends the add-on's name at the first upper case letter, so a shorter add-on cannot take a longer one's service", async () => {
+    // For the add-on rel, "addonReleaseGate" is "addonRel" followed by a lowercase letter, which breaks the rule, so rel and release never name one service.
+    const rel = manifest("rel", { services: [gate("addonRelEase"), gate("addonReleaseGate")] });
+    const release = manifest("release", { services: [gate("addonReleaseGate")] });
+
+    const [relResult, releaseResult] = await loadAddons({ ...options, ...rootOf({ rel, release }), buildEndpointHandler: realBuild });
+
+    expect(relResult).toEqual({
+      name: "rel",
+      state: "failed",
+      code: "invalid-manifest",
+      error: 'services.1.name: "addonReleaseGate" is not named addonRel followed by an upper case letter, then letters and digits',
+      id: rel.id,
+    });
+    expect(releaseResult).toMatchObject({ name: "release", state: "loaded" });
+  });
+
+  it("fails two services with one name as invalid-manifest, since the endpoint build refuses them, and loads the add-on beside it", async () => {
+    const twice = manifest("twice", { services: [gate("addonTwiceGate"), gate("addonTwiceRecord"), gate("addonTwiceGate")] });
+    const release = manifest("release", { services: [gate("addonReleaseGate")] });
+
+    const [releaseResult, twiceResult] = await loadAddons({ ...options, ...rootOf({ release, twice }), buildEndpointHandler: realBuild });
+
+    expect(twiceResult).toEqual({
+      name: "twice",
+      state: "failed",
+      code: "invalid-manifest",
+      error: "services: cannot be built into a Restate endpoint (two services are named addonTwiceGate, and an endpoint serves one service per name)",
+      id: twice.id,
+    });
+    expect(releaseResult).toMatchObject({ name: "release", state: "loaded", endpointHandler: expect.any(Function) });
+  });
+
+  it("fails a service that throws while it is checked as import-failed, with the add-on's id", async () => {
+    const release = manifest("release", { services: [{ get name(): string { throw new Error("the name could not be computed"); } }] });
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler: realBuild })).toEqual([
+      { name: "release", state: "failed", code: "import-failed", error: "the name could not be computed", id: release.id },
+    ]);
+  });
+
+  it("fails an add-on with services as invalid-manifest when the loader is not given the endpoint builder", async () => {
+    const release = manifest("release", { services: [gate("addonReleaseGate")] });
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }) })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: "add-on services (orchestrator fault): cannot be built, since the orchestrator loaded its add-ons without its Restate endpoint builder",
+      id: release.id,
+    }]);
+  });
+
+  it("fails services the SDK refuses to build as invalid-manifest with the SDK's text, with the add-on's id, and loads the add-on beside it", async () => {
+    const plain = manifest("plain", { services: [{ name: "addonPlainGate" }] });
+    const release = manifest("release", { services: [gate("addonReleaseGate")] });
+
+    const [plainResult, releaseResult] = await loadAddons({ ...options, ...rootOf({ plain, release }), buildEndpointHandler: realBuild });
+
+    expect(plainResult).toEqual({
+      name: "plain",
+      state: "failed",
+      code: "invalid-manifest",
+      error: "services: cannot be built into a Restate endpoint (cannot bind addonPlainGate, can only bind a service or a virtual object or a workflow definition)",
+      id: plain.id,
+    });
+    expect(releaseResult).toMatchObject({ name: "release", state: "loaded", endpointHandler: expect.any(Function) });
+  });
+
+  it("builds a loaded add-on's services into one endpoint, from copies of the definitions it declared, in their order, and keeps the endpoint handler on its result", async () => {
+    const services = [gate("addonReleaseGate"), restate.service({ name: "addonReleaseNotes", handlers: { draft: async () => "notes" } })];
+    const release = manifest("release", { services });
+    // A request handler, as startup's builder returns, kept to check the result holds this one.
+    const endpointHandler = (): void => {};
+    const buildEndpointHandler = vi.fn((_services: readonly unknown[]): unknown => endpointHandler);
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler })).toEqual([
+      { name: "release", state: "loaded", manifest: release, toolHandlers: {}, endpointHandler },
+    ]);
+    expect(buildEndpointHandler).toHaveBeenCalledTimes(1);
+    expect(buildEndpointHandler.mock.calls[0][0]).toEqual(services);
+  });
+
+  it("builds each service under the name its rule checked, even when a getter would answer another name on a second read", async () => {
+    let reads = 0;
+    const shifting = { ...gate("addonReleaseGate"), get name(): string { reads += 1; return reads === 1 ? "addonReleaseGate" : "addonOtherGate"; } };
+    const release = manifest("release", { services: [shifting] });
+    const buildEndpointHandler = vi.fn(realBuild);
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler })).toMatchObject([{ name: "release", state: "loaded", endpointHandler: expect.any(Function) }]);
+    expect((buildEndpointHandler.mock.calls[0][0][0] as { name: string }).name).toBe("addonReleaseGate");
+  });
+
+  it("builds no endpoint for an add-on whose tools conflict, since it builds only once every check has passed", async () => {
+    const release = manifest("release", { services: [gate("addonReleaseGate")], tools: { release_status: { options: { description: "d" }, handler: async () => ({ content: [] }) } } });
+    const buildEndpointHandler = vi.fn(realBuild);
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), isReservedToolName: () => true, buildEndpointHandler })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "tool-conflict",
+      error: "tools.release_status: is a name the tool doors already answer",
+      id: release.id,
+    }]);
+    expect(buildEndpointHandler).not.toHaveBeenCalled();
   });
 });

@@ -3,15 +3,18 @@ import type { AddonLoadResult, AddonManifest, LoadAddonsOptions } from "../../..
 import type { AddonRecord, AddonState } from "../../../addon-record.js";
 
 /**
- * The result the loader gives for a manifest that loads: each tool it declares built with `build`, as startup's loader builds it with `buildAddonTool`.
- * A manifest that declares tools needs `build`, which a test passes from the tools module.
+ * The result the loader gives for a manifest that loads, built as startup's loader builds it: each tool it declares with `buildAddonTool`, and its services, when it declares any, with `buildEndpointHandler`.
+ * A manifest that declares tools needs `buildAddonTool`, which a test passes from the tools module, and one that declares services needs `buildEndpointHandler`.
  */
-export function loadedAddon(manifest: AddonManifest, build?: NonNullable<LoadAddonsOptions["buildAddonTool"]>): Extract<AddonLoadResult, { state: "loaded" }> {
-  const builder = build ?? ((): never => {
+export function loadedAddon(manifest: AddonManifest, builders: Pick<LoadAddonsOptions, "buildAddonTool" | "buildEndpointHandler"> = {}): Extract<AddonLoadResult, { state: "loaded" }> {
+  const buildTool = builders.buildAddonTool ?? ((): never => {
     throw new Error(`loadedAddon: ${manifest.name} declares tools, so it needs the tools module's buildAddonTool`);
   });
-  const toolHandlers = Object.fromEntries(Object.entries(manifest.tools ?? {}).map(([name, declared]) => [name, builder(manifest.id, declared)]));
-  return { name: manifest.name, state: "loaded", manifest, toolHandlers };
+  const toolHandlers = Object.fromEntries(Object.entries(manifest.tools ?? {}).map(([name, declared]) => [name, buildTool(manifest.id, declared)]));
+  const services = manifest.services ?? [];
+  if (services.length === 0) return { name: manifest.name, state: "loaded", manifest, toolHandlers };
+  if (builders.buildEndpointHandler === undefined) throw new Error(`loadedAddon: ${manifest.name} declares services, so it needs an endpoint builder`);
+  return { name: manifest.name, state: "loaded", manifest, toolHandlers, endpointHandler: builders.buildEndpointHandler(services) };
 }
 
 /** When a seeded row was first and last seen, and when an admin's action changed it. */

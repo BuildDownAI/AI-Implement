@@ -55,7 +55,7 @@ export interface PlanningRunProductionInput {
   /** The full config: `preparePlanningLaunch` reads from it. */
   config: AppConfig;
   /** The Restate request-identity public key (`restateSidecar.identityKey`), the same value
-   *  `startRestateEndpoint` receives. Launches Fly and local Docker planning runners in serve mode.
+   *  `startRestateEndpoints` receives. Launches Fly and local Docker planning runners in serve mode.
    *  It is the public half, not a secret. */
   restateIdentityKey?: string;
   /** Maps a team key to its mapping. Defaults to `getMappings()[teamKey]`. */

@@ -883,7 +883,7 @@ describe("SelfDeploy durable phase machine", () => {
       const env = envs.get(label)!; await prepare(env);
       const uri = `http://127.0.0.1:${env.endpointPort()}`;
       f.deps.drainProbes = vi.fn(own => ({
-        oldDeploymentInvocations: () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri, own),
+        oldDeploymentInvocations: () => queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri, { excludeInvocationId: own }),
         unresolvedLaunches: async () => 0, unresolvedTerminations: async () => 0, activeOwners: async () => 0,
       }));
       const g = gate("old build runs"); f.deps.flyctl = vi.fn(async () => { await g.wait(); });
@@ -978,7 +978,7 @@ describe("SelfDeploy durable phase machine", () => {
       fixture.deps.drainProbes = vi.fn(own => ({
         oldDeploymentInvocations: async () => {
           await probeGate.wait();
-          const excluded = await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri, own);
+          const excluded = await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri, { excludeInvocationId: own });
           const defaultCount = await queryNonCompletedInvocations(fetch, env.adminAPIBaseUrl(), uri);
           observations.push({ own, excluded, defaultCount });
           return excluded;
