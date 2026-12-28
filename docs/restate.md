@@ -958,8 +958,9 @@ an unconfigured client or, in password mode, a missing database or a query addre
 that is not a valid HTTPS URL fail immediately. The workflow exposes `step: "stardog-ready"`
 while waiting.
 `stardog-import` uses `maxRetryAttempts: 1`: it checks the manifest, metadata and
-listed files and posts `kit.yaml` followed by each `data` entry's `file`, in list
-order. The `kit.yaml` `data` list contains objects with a string `file` field:
+listed files, then loads them in one of two ways. In **token mode** it posts
+`kit.yaml` followed by each `data` entry's `file`, in list order. The `kit.yaml`
+`data` list contains objects with a string `file` field:
 `ontology.ttl` or `data/[A-Za-z0-9._-]+\.nt`, with no `..`. Plain string entries
 are rejected. Before any request, the client reads each `data` entry's `graph`:
 `data: []` sends no clear, and a missing or non-array `data` list, or an invalid
@@ -971,18 +972,35 @@ a Stardog system graph and no test proves a clear of it is safe. Every cleared
 graph must match `/^https?:\/\/[^\x00-\x20<>"{}|\\^`]+$/u`, which blocks a SPARQL
 injection and any `tag:stardog:` graph; set `namespace:` in `sources.yml` to an
 `http://` or `https://` IRI that matches, or every import fails before any
-request. Sign-in, the clear and the import POST each get
+request. In token mode, sign-in, the clear and the import POST each get
 their own 30-second deadline, and the import deadline starts after the clear.
 Only `response.ok` is read and the clear's body is cancelled unparsed.
-Import identifiers must be nonempty strings of at most 256 characters, contain no control or whitespace characters, and contain neither the API token nor the bearer; all other values are accepted.
-Its saved result contains `{ kitId, publishId, expectedTriples, target }`. A lost acknowledgement
+In token mode, import identifiers must be nonempty strings of at most 256 characters, contain no control or whitespace characters, and contain neither the API token nor the bearer; all other values are accepted.
+In token mode, a lost acknowledgement
 across a restart can repeat the POST; `replace=true` does not replace the earlier
 import, which is why the clear is explicit, and a repeated `stardog-import` step
 clears and imports again. The repeat can clear while the first import still runs;
 the result stays correct because both imports load the same package, and
 `stardog-verify` checks the count after.
+
+In **password mode** `stardog-import` sends no console or platform request. It
+reads and checks every `data` entry before any request — a `.nt` file's graph
+must be an `http(s)` IRI, `ontology.ttl` must name
+`tag:stardog:api:context:schema`, and any other or malformed entry fails the
+step — then sends one `CLEAR SILENT ALL` update to the same endpoint and
+database, then one `PUT` per entry in list order to
+`?graph=<iri>`, with `application/n-triples` for `.nt` and `text/turtle` for the
+ontology; `data/cards.nt` loads into `tag:builddown:kg:cards`, the graph the
+control plane's semantic search option names. The clear and each `PUT` get their
+own five-minute deadline, started just before that request. A refused `PUT`, or
+one that times out or fails in transport, names the file and ends with the
+warning that Stardog has no good graph, and never carries the response body.
+Its saved result contains `{ kitId, publishId, expectedTriples, target }`, with
+`kitId` and `publishId` both `direct`.
 `stardog-wait` reads at most four minutes per attempt and throws when no terminal
-event arrives. Its options are `maxRetryDuration: 1200000`,
+event arrives. In password mode the load finished inside `stardog-import`, so
+`readEvents` answers `done` without a request and the step returns at once. Its
+options are `maxRetryDuration: 1200000`,
 `initialRetryInterval: 30000`, `maxRetryInterval: 30000`, `retryIntervalFactor: 1`.
 Setting both intervals avoids the SDK's default ten-second cap. Restate owns the
 retries and restart recovery; the workflow has no polling loop or clock deadline.
@@ -996,8 +1014,12 @@ times out or fails in transport may have been applied, because Stardog can apply
 a clear whose answer is lost.
 
 The import wait budget is twenty minutes. Deploy drain counts all open
-invocations and waits at most 75 minutes, including runner time; import attempts
-stay below the twenty-minute invocation abort timeout. `package-cleanup` removes
+invocations and waits at most 75 minutes, including runner time. In token mode an
+import attempt stays below the twenty-minute invocation abort timeout. In
+password mode the five minutes are per request with no total, so a large package
+on a slow database can pass the fifteen-minute inactivity limit and the step is
+cut off and run again; a rerun clears and loads the same package.
+`package-cleanup` removes
 the entire Stardog package root on final base outcomes, preserving only packages
 handed off to a hold. Tokens are read inside client calls and never journaled.
 

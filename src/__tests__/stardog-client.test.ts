@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testDir } from "./helpers/test-dir.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -882,27 +882,215 @@ describe("Stardog password mode", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
-  it.each([
-    ["with a stored token", TOKEN, "Stardog import needs token mode"],
-    ["with no token", "", "Stardog Run token is not set"],
-  ])("refuses the import and its events %s before any request", async (_label, token, expected) => {
+  const SCHEMA_GRAPH = "tag:stardog:api:context:schema";
+  const CARDS_GRAPH = "tag:builddown:kg:cards";
+
+  /** The package shape of a real refresh: the ontology, one part, the cards and the card fields. */
+  function writePackage(dir: string, kit?: unknown): string[] {
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify(kit ?? {
+      data: [
+        { file: "ontology.ttl", graph: SCHEMA_GRAPH },
+        { file: "data/issues.nt", graph: "https://kg.example/issues" },
+        { file: "data/cards.nt", graph: "https://kg.example/cards" },
+        { file: "data/card-fields.nt", graph: "https://kg.example/card-fields" },
+      ],
+      // Password mode does not apply these; a request carrying one would fail the route table.
+      options: { "search.semantic.index.contexts.filter": CARDS_GRAPH },
+    }));
+    const contents: Record<string, string> = {
+      "ontology.ttl": "ontology",
+      "data/issues.nt": "issues",
+      "data/cards.nt": "cards",
+      "data/card-fields.nt": "card-fields",
+    };
+    for (const [file, body] of Object.entries(contents)) writeFileSync(join(dir, file), body);
+    return ["kit.yaml", ...Object.keys(contents)];
+  }
+
+  function directRoutes(overrides: Parameters<typeof fakeFetch>[0] = {}) {
+    return routes({
+      "POST /builddown-kg/update": { status: 204 },
+      "PUT /builddown-kg": { status: 201 },
+      ...overrides,
+    });
+  }
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])(
+    "loads the package with one clear and one PUT per entry in list order, %s", async (_label, token) => {
+      const { modules } = await fixture();
+      modules.kg.setStardogValues({ token });
+      stubLogin();
+      const dir = testDir("stardog-password");
+      const files = writePackage(dir);
+      expect(modules.kg.getStardogValues().passwordMode).toBe(true);
+      const fake = directRoutes().install();
+      const client = modules.client.createStardogClient({ fetchImpl: fake.fetch });
+      const handle = await client.startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+      expect(handle).toEqual({ kitId: "direct", publishId: "direct" });
+      // The cards graph is a contract value with the control plane (CON-376).
+      expect(modules.client.STARDOG_CARDS_GRAPH).toBe(CARDS_GRAPH);
+      expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+        "POST /builddown-kg/update",
+        "PUT /builddown-kg", "PUT /builddown-kg", "PUT /builddown-kg", "PUT /builddown-kg",
+      ]);
+      // Every request goes to the query address: no console and no platform call.
+      for (const call of fake.calls) expect(call.url.origin).toBe(QUERY_ADDRESS);
+      const [clear, ...puts] = fake.calls;
+      expect(new URLSearchParams(clear.body).get("update")).toBe("CLEAR SILENT ALL");
+      expect(clear.headers.get("authorization")).toBe(BASIC);
+      expect(clear.headers.get("content-type")).toBe("application/x-www-form-urlencoded");
+      expect(puts.map(c => c.url.searchParams.get("graph"))).toEqual([
+        SCHEMA_GRAPH, "https://kg.example/issues", CARDS_GRAPH, "https://kg.example/card-fields",
+      ]);
+      expect(puts.map(c => c.headers.get("content-type"))).toEqual([
+        "text/turtle", "application/n-triples", "application/n-triples", "application/n-triples",
+      ]);
+      expect(puts.map(c => c.headers.get("authorization"))).toEqual([BASIC, BASIC, BASIC, BASIC]);
+      expect(puts.map(c => c.body)).toEqual(["ontology", "issues", "cards", "card-fields"]);
+      // The kit's options are not applied: no request carries them.
+      expect(fake.calls.map(c => `${c.body} ${JSON.stringify(Object.fromEntries(c.headers))}`).join("\n")).not.toContain("search.semantic");
+    });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("answers done for the events without a request, %s", async (_label, token) => {
     const { modules } = await fixture();
     modules.kg.setStardogValues({ token });
     stubLogin();
-    const dir = testDir("stardog-password");
-    mkdirSync(join(dir, "data"), { recursive: true });
-    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
-    writeFileSync(join(dir, "data/issues.nt"), "triples");
-    expect(modules.kg.getStardogValues().passwordMode).toBe(true);
     const fake = routes().install();
-    const client = modules.client.createStardogClient();
-    const imported = await failure(() => client.startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }));
-    expect(imported).toBe(expected);
-    expect(await failure(() => client.readEvents("k", "p", { maxMs: 1000 }))).toBe(expected);
+    expect(await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("direct", "direct", { maxMs: 1000 })).toBe("done");
     expect(fake.calls).toHaveLength(0);
   });
 
-  // Events are read in token mode only, so the blank user keeps password mode off with a password set.
+  it.each([
+    ["a tag: graph for a .nt file", { file: "data/issues.nt", graph: SCHEMA_GRAPH }, "Stardog Run import kit.yaml has an invalid data graph"],
+    ["a tag: graph for the cards file", { file: "data/cards.nt", graph: CARDS_GRAPH }, "Stardog Run import kit.yaml has an invalid data graph"],
+    ["a non-schema graph for ontology.ttl", { file: "ontology.ttl", graph: "https://kg.example/ontology" }, "Stardog Run import kit.yaml has an invalid ontology graph"],
+    ["a plain string entry", "data/issues.nt", "Stardog Run import kit.yaml has an invalid data entry"],
+    ["an entry with no file", { graph: "https://kg.example/issues" }, "Stardog Run import kit.yaml has an invalid data entry"],
+    ["an entry with no graph", { file: "data/issues.nt" }, "Stardog Run import kit.yaml has an invalid data entry"],
+    ["an unknown file type", { file: "data/readme.txt", graph: "https://kg.example/readme" }, "Stardog Run import kit.yaml has an invalid data file"],
+    ["a file name with ..", { file: "data/..nt", graph: "https://kg.example/issues" }, "Stardog Run import kit.yaml has an invalid data file"],
+  ])("refuses %s before any request", async (_label, entry, expected) => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    writePackage(dir, { data: [entry] });
+    const fake = directRoutes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow(expected);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("refuses a kit.yaml with no data list before any request", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    writeFileSync(join(dir, "kit.yaml"), "other: []\n");
+    const fake = directRoutes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow("Stardog Run import kit.yaml has no data list");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("refuses a missing file before the clear, so the database is not emptied", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    writePackage(dir);
+    rmSync(join(dir, "data/cards.nt"));
+    const fake = directRoutes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow(/ENOENT/);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("names the refused file and the database state without the response body or a credential", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const fake = directRoutes({
+      // The first file loads; the second is refused, and no later file is sent.
+      "PUT /builddown-kg": [{ status: 201 }, { status: 403, text: `forbidden ${BASIC} ${PASSWORD} ${TOKEN} ${BEARER}` }],
+    }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toContain("Stardog load answered HTTP 403");
+    expect(message).toContain("data/issues.nt");
+    expect(message.endsWith("; the KG graphs were cleared and Stardog has no good graph until a new import passes")).toBe(true);
+    expect(message).not.toContain("forbidden");
+    for (const secret of [TOKEN, BEARER, PASSWORD, BASIC]) expect(message).not.toContain(secret);
+    expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+      "POST /builddown-kg/update", "PUT /builddown-kg", "PUT /builddown-kg",
+    ]);
+  });
+
+  it("names the file and the database state when a PUT times out, without the raw abort reason", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    let calls = 0;
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      if (ms !== 300_000) throw new Error(`unexpected deadline ${ms}`);
+      // The clear keeps a real deadline; the first PUT's signal aborts at once.
+      if (++calls !== 2) return original(ms);
+      const controller = new AbortController();
+      queueMicrotask(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
+      return controller.signal;
+    });
+    const fake = directRoutes({ "PUT /builddown-kg": hangUntilAborted }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toBe("Stardog load timed out after 300000 ms for ontology.ttl; the KG graphs were cleared and Stardog has no good graph until a new import passes");
+    expect(deadline).toHaveBeenCalledTimes(2);
+    expectNoSecret(message);
+  });
+
+  it("names the file and the database state on a transport fault, without the raw error", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const fake = directRoutes({ "PUT /builddown-kg": () => { throw new Error(`socket hang up ${PASSWORD} ${BASIC}`); } }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toBe("Stardog load request failed: transport error for ontology.ttl; the KG graphs were cleared and Stardog has no good graph until a new import passes");
+    expectNoSecret(message);
+  });
+
+  it("gives the clear and each PUT their own 5 minute deadline, started just before its request", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const order: string[] = [];
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      order.push("timeout");
+      return original(ms);
+    });
+    const fake = directRoutes({
+      "POST /builddown-kg/update": () => { order.push("clear"); return { status: 204 }; },
+      "PUT /builddown-kg": () => { order.push("put"); return { status: 201 }; },
+    }).install();
+    await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    expect(deadline).toHaveBeenCalledTimes(5);
+    for (const call of deadline.mock.calls) expect(call).toEqual([300_000]);
+    expect(order).toEqual(["timeout", "clear", "timeout", "put", "timeout", "put", "timeout", "put", "timeout", "put"]);
+    // Every request has its own signal, created just before that request.
+    expect(fake.calls.every(c => c.signal !== undefined)).toBe(true);
+    expect(new Set(fake.calls.map(c => c.signal)).size).toBe(5);
+  });
+
+  // The redaction path is token mode only, so the blank user keeps password mode off with a password set.
   it.each([
     ["an echoed Basic header", `bad ${BASIC} end`],
     ["an echoed password", `bad ${PASSWORD} end`],

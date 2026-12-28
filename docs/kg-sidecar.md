@@ -82,12 +82,19 @@ The container runs as the unprivileged `node` user.
 ## Serving from a remote store
 
 Base refresh publication runs on the orchestrator in `KgRefresh`: upload package,
-import through the stored `kg_stardog_run_platform` (default
-`https://app.stardog.run`, distinct from the console), wait for the replayable SSE
-terminal event, verify the alias triple count, then record the baseline. Clean
-runs and accepted holds use the same saved steps. The runner never receives the
-Stardog token. Import replaces the old graph first: a failed import leaves no
-good graph until a new import passes; the previous baseline remains unchanged.
+import it, verify the count, then record the baseline. Clean runs and accepted
+holds use the same saved steps. The runner never receives the Stardog token.
+Import replaces the old graph first: a failed import leaves no good graph until
+a new import passes; the previous baseline remains unchanged.
+
+The import has two paths. **Token mode** imports through the stored
+`kg_stardog_run_platform` (default `https://app.stardog.run`, distinct from the
+console), waits for the replayable SSE terminal event, and verifies the alias
+triple count. **Password mode** loads the package straight into the database
+with the Graph Store protocol: one `CLEAR SILENT ALL` update, then one `PUT` per
+`kit.yaml` entry, with no platform request and no event wait, and verifies with
+the dataset `tag:stardog:api:context:all`. See
+[kg-architecture](kg-architecture.md) § The two Stardog import paths.
 
 
 The KG page (`/admin#kg-pipelines`) is the home of the Stardog values; the image
@@ -114,9 +121,12 @@ In password mode the orchestrator sends HTTP basic authentication to
 `<KG_STARDOG_ENDPOINT>/<database>/query`, makes no console call, does not use the
 access token to sign in, and uses the dataset `tag:stardog:api:context:all`,
 whatever the graph name. The database is still the `kg_stardog_db` row. The kit
-import works in token mode only: in password mode it fails before it clears any
-graph. The sidecar start, source switch and graph count checks described below
-accept either a stored token or password mode.
+import needs a person's API token, so password mode loads the package directly
+instead: one `CLEAR SILENT ALL`, then one `PUT` per `kit.yaml` entry to
+`<KG_STARDOG_ENDPOINT>/<database>?graph=<graph>`, with `data/cards.nt` loaded
+into `tag:builddown:kg:cards`. The database must hold this package only, because
+the clear removes everything in it. The sidecar start, source switch and graph
+count checks described below accept either a stored token or password mode.
 
 `src/kg-graph-source.ts` holds the stored values the sidecar reads at start. The
 environment above, except the three password-mode variables, seeds them at first

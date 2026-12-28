@@ -72,7 +72,7 @@ no local graph, and takes its sidecar code from the base KG repo.
 | How to tell it apart | No `/app/kg/.base-only` marker | `/app/kg/.base-only` present |
 | Local graph in the image | Yes (baked and/or staged overlay) | No |
 | What search reads | The local sidecar graph | Stardog, through the sidecar's `stardog_run` store |
-| What a refresh updates | The local graph: the staged overlay, and the image on the next deploy | Stardog: the base-mode refresh imports through `kg_stardog_run_platform` |
+| What a refresh updates | The local graph: the staged overlay, and the image on the next deploy | Stardog: the base-mode refresh loads the package into the database, through `kg_stardog_run_platform` in token mode and directly in password mode |
 
 `isRemoteKgStore()` is the one test of the image type: it answers from the marker
 alone. `KG_BACKEND` and the stored `kg_graph_source` row do not select the source.
@@ -91,6 +91,37 @@ the deploy.
 A later source type (the Databricks ontology) is not built. When it is, it joins
 at the same rule: the image decides the source, and changing to or from it is a
 deploy of the other image.
+
+### The two Stardog import paths
+
+A base-mode refresh imports the package into Stardog in one of two ways, chosen
+by the same password mode that chooses the sign-in. Both run inside the same
+journaled `stardog-import` step and return the same result shape, so the
+workflow, its step names and its journal are the same in either mode.
+
+- **Token mode** posts the package to the platform's kit import and follows its
+  events. Before the POST it sends one `CLEAR SILENT GRAPH <iri>` for each data
+  graph named in `kit.yaml`, and never clears the schema graph.
+- **Password mode** loads the package straight into the database with the Graph
+  Store protocol, because the kit import needs a person's API token and a
+  Stardog user has none. It sends one `CLEAR SILENT ALL` update, then one `PUT`
+  per `kit.yaml` entry, in list order, each with its own five-minute deadline.
+  It makes no request to the console or the platform, `stardog-wait` answers
+  `done` without a request, and the package's `options` are not applied.
+
+A slot database holds one package only, which is why password mode clears the
+whole database: a part the new package does not have must not stay, and the
+verify step counts every graph in it. Point password mode only at a database
+that holds nothing but this package.
+
+`data/cards.nt` loads into `tag:builddown:kg:cards`, not the graph its `kit.yaml`
+entry names. This is a contract value with the control plane: its slot script
+puts that graph in the semantic search option of each new database (CON-376), so
+the semantic search finds a card only when the cards load into it. Every other
+file keeps the graph of its entry, and `ontology.ttl` must name
+`tag:stardog:api:context:schema`. A database that password mode has loaded keeps
+its `tag:builddown:kg:cards` graph if it later goes back to token mode, because
+the token clear names only the data graphs in `kit.yaml`.
 
 ### A code deploy is a data refresh
 
