@@ -1,15 +1,16 @@
 /**
- * The Stardog Run sign-in and query seam (AII-1974). Every call reads the stored
- * values from `kg-graph-source.ts`, exchanges the stored Run API token for a
- * short-lived bearer at the console, then trades the console `pass` at the edge
- * for the endpoint token — the same two hops the KG base's `StardogRunStore`
- * makes. Neither the stored token nor a header ever enters a log line or an
- * error message.
+ * The Stardog Run sign-in and query seam (AII-1974). Every call reads the values
+ * from `kg-graph-source.ts`. In password mode it sends HTTP basic authentication
+ * to the query address and makes no sign-in request. In token mode it exchanges
+ * the stored Run API token for a short-lived bearer at the console, then trades
+ * the console `pass` at the edge for the endpoint token — the same two hops the
+ * KG base's `StardogRunStore` makes. Neither the token, the password nor a header
+ * ever enters a log line or an error message.
  */
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { getStardogRunToken, getStardogValues, stardogDataset } from "./kg-graph-source.js";
+import { getStardogPassword, getStardogRunToken, getStardogValues, stardogDataset } from "./kg-graph-source.js";
 
 /**
  * One `countTriples()` call — endpoint discovery, both token exchanges and the query,
@@ -41,7 +42,7 @@ export interface StardogTarget {
 }
 
 export interface StardogClient {
-  /** Signs in only; safe to repeat before starting an import. */
+  /** Signs in; in password mode also sends one `ASK {}` query. Safe to repeat before starting an import. */
   ready(): Promise<void>;
   startImport(packageDir: string, files: string[], target: StardogTarget): Promise<{ kitId: string; publishId: string }>;
   readEvents(kitId: string, publishId: string, options: { maxMs: number }): Promise<StardogImportEvent>;
@@ -94,7 +95,7 @@ function httpsBase(raw: string, label: string): string {
   } catch {
     throw new Error(`Stardog Run ${label} is not a valid URL`);
   }
-  // The stored token goes only to Stardog over HTTPS.
+  // A token or password goes only to Stardog over HTTPS.
   if (url.protocol !== "https:" || url.username || url.password) {
     throw new Error(`Stardog Run ${label} must be an HTTPS URL without userinfo`);
   }
@@ -205,8 +206,13 @@ function stringField(body: StardogJson, field: string, label: string): string {
   return value;
 }
 
-async function signIn(fetchImpl: typeof fetch, deadline: AbortSignal): Promise<{ bearer: string; endpoint: string }> {
+/** `bearer` is the raw endpoint token; password mode has none. */
+async function signIn(fetchImpl: typeof fetch, deadline: AbortSignal): Promise<{ authorization: string; endpoint: string; bearer?: string }> {
   const values = getStardogValues();
+  if (values.passwordMode) {
+    const credentials = Buffer.from(`${values.user}:${getStardogPassword()}`, "utf8").toString("base64");
+    return { authorization: `Basic ${credentials}`, endpoint: httpsBase(values.endpoint, "endpoint") };
+  }
   const apiToken = getStardogRunToken();
   if (!apiToken) throw new Error("Stardog Run token is not set");
 
@@ -237,36 +243,61 @@ async function signIn(fetchImpl: typeof fetch, deadline: AbortSignal): Promise<{
     );
   }
 
+  const bearer = stringField(body, "token", "sign-in");
   return {
-    bearer: stringField(body, "token", "sign-in"),
+    authorization: `Bearer ${bearer}`,
     endpoint: httpsBase(stringField(body, "endpoint", "sign-in"), "endpoint"),
+    bearer,
   };
+}
+
+async function postQuery(
+  fetchImpl: typeof fetch,
+  { endpoint, authorization }: { endpoint: string; authorization: string },
+  db: string,
+  form: URLSearchParams,
+  label: string,
+  deadline: AbortSignal,
+): Promise<StardogJson> {
+  return fetchJson(
+    fetchImpl,
+    `${endpoint}/${encodeURIComponent(db)}/query`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: authorization,
+        Accept: "application/sparql-results+json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: form.toString(),
+    },
+    label,
+    deadline,
+  );
+}
+
+async function ready(fetchImpl: typeof fetch): Promise<void> {
+  const deadline = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
+  const values = getStardogValues();
+  const session = await signIn(fetchImpl, deadline);
+  if (!values.passwordMode) return;
+  // Password sign-in makes no request, so only a query proves the password and that the endpoint is awake.
+  if (!values.db) throw new Error("Stardog database is not set");
+  await postQuery(fetchImpl, session, values.db, new URLSearchParams({ query: "ASK {}" }), "ready query", deadline);
 }
 
 async function countTriples(fetchImpl: typeof fetch, target?: StardogTarget): Promise<number> {
   // One deadline for the whole attempt: the four requests cannot stack their own 30 s.
   const deadline = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
   const values = getStardogValues();
-  const { bearer, endpoint } = await signIn(fetchImpl, deadline);
+  const session = await signIn(fetchImpl, deadline);
   const form = new URLSearchParams({ query: STARDOG_COUNT_TRIPLES_QUERY });
-  const dataset = target ? `tag:stardog:kit:alias:${target.graphName.replaceAll("-", "_")}` : stardogDataset();
+  const dataset = target && !values.passwordMode
+    ? `tag:stardog:kit:alias:${target.graphName.replaceAll("-", "_")}`
+    : stardogDataset();
   if (dataset) form.set("default-graph-uri", dataset);
 
-  const body = await fetchJson(
-    fetchImpl,
-    `${endpoint}/${encodeURIComponent(target ? target.db : values.db)}/query`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        Accept: "application/sparql-results+json",
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: form.toString(),
-    },
-    "count query",
-    deadline,
-  );
+  const body = await postQuery(fetchImpl, session, target ? target.db : values.db, form, "count query", deadline);
 
   const results = body.results;
   const bindings = results && typeof results === "object" ? (results as { bindings?: unknown }).bindings : undefined;
@@ -287,26 +318,12 @@ async function countTriplesPerGraph(
   // One deadline for the whole attempt, exactly as `countTriples`.
   const deadline = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
   const values = getStardogValues();
-  const { bearer, endpoint } = await signIn(fetchImpl, deadline);
+  const session = await signIn(fetchImpl, deadline);
   // No `default-graph-uri`: the fixed query names every graph itself.
   const form = new URLSearchParams({ query: STARDOG_COUNT_TRIPLES_PER_GRAPH_QUERY });
   const db = target ? target.db : values.db;
 
-  const body = await fetchJson(
-    fetchImpl,
-    `${endpoint}/${encodeURIComponent(db)}/query`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        Accept: "application/sparql-results+json",
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: form.toString(),
-    },
-    "count query",
-    deadline,
-  );
+  const body = await postQuery(fetchImpl, session, db, form, "count query", deadline);
 
   const results = body.results;
   if (!results || typeof results !== "object" || Array.isArray(results)) {
@@ -334,15 +351,34 @@ async function countTriplesPerGraph(
 async function importAuth(fetchImpl: typeof fetch, signal: AbortSignal) {
   const apiToken = getStardogRunToken();
   if (!apiToken) throw new Error("Stardog Run token is not set");
-  const { bearer, endpoint } = await signIn(fetchImpl, signal);
-  return { apiToken, bearer, endpoint, platform: httpsBase(getStardogValues().runPlatform, "platform") };
+  const { authorization, bearer, endpoint } = await signIn(fetchImpl, signal);
+  // Refused before the clear: the kit import cannot use a password sign-in.
+  if (!bearer) throw new Error("Stardog import needs token mode");
+  return { apiToken, authorization, bearer, endpoint, platform: httpsBase(getStardogValues().runPlatform, "platform") };
 }
 
+/** Every match is found in the original text, so redacting one can never hide another. `secrets` must be nonempty. */
 function safeDetail(text: string, secrets: string[]): string {
-  let result = text;
-  for (const secret of secrets) result = result.split(secret).join("[redacted]");
-  return result.replace(/(?:authorization|x-voicebox-auth)[^\r\n]*/gi, "[redacted]")
-    .replace(/Bearer\s+[^\s"',}]+/gi, "[redacted]").slice(0, 2000);
+  const spans: { start: number; end: number }[] = [];
+  for (const secret of secrets) {
+    for (let at = text.indexOf(secret); at !== -1; at = text.indexOf(secret, at + 1)) {
+      spans.push({ start: at, end: at + secret.length });
+    }
+  }
+  for (const pattern of [/(?:authorization|x-voicebox-auth)[^\r\n]*/gi, /Bearer\s+[^\s"',}]+/gi, /Basic\s+[^\s"',}]+/gi]) {
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+      spans.push({ start: match.index, end: match.index + match[0].length });
+      pattern.lastIndex = match.index + 1;
+    }
+  }
+  spans.sort((a, b) => a.start - b.start);
+  let result = "";
+  let redactedTo = 0;
+  for (const { start, end } of spans) {
+    if (start >= redactedTo) result += `${text.slice(redactedTo, start)}[redacted]`;
+    redactedTo = Math.max(redactedTo, end);
+  }
+  return (result + text.slice(redactedTo)).slice(0, 2000);
 }
 
 /** The graphs the import loads, read and validated before any request to Stardog. */
@@ -365,12 +401,12 @@ async function importGraphs(packageDir: string): Promise<string[]> {
 }
 
 /** One SPARQL update; Stardog may apply a clear whose answer is lost, so only a refusal means nothing changed. */
-async function clearGraphs(fetchImpl: typeof fetch, endpoint: string, db: string, bearer: string, graphs: string[]): Promise<void> {
+async function clearGraphs(fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, graphs: string[]): Promise<void> {
   const signal = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
   const update = graphs.map(graph => `CLEAR SILENT GRAPH <${graph}>`).join(";");
   const response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}/update`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { Authorization: authorization, "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ update }).toString(),
     signal,
   }).catch(() => {
@@ -393,7 +429,7 @@ async function startImport(fetchImpl: typeof fetch, packageDir: string, files: s
   const auth = await importAuth(fetchImpl, AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS));
   const cleared = graphs.length > 0;
   if (cleared) {
-    await clearGraphs(fetchImpl, auth.endpoint, target.db, auth.bearer, graphs);
+    await clearGraphs(fetchImpl, auth.endpoint, target.db, auth.authorization, graphs);
   }
   try {
     const signal = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
@@ -443,7 +479,11 @@ async function readEvents(fetchImpl: typeof fetch, kitId: string, publishId: str
         let event: { type?: string; error?: unknown; message?: unknown };
         try { event = JSON.parse(data); } catch { return null; }
         if (event?.type === "done") return "done";
-        if (event?.type === "failed") return { failed: safeDetail(String(event.error ?? event.message ?? "import failed"), [auth.apiToken, auth.bearer]) };
+        if (event?.type === "failed") {
+          const password = getStardogPassword();
+          const secrets = [auth.apiToken, auth.bearer, ...(password !== undefined ? [password] : [])];
+          return { failed: safeDetail(String(event.error ?? event.message ?? "import failed"), secrets) };
+        }
         return null;
       };
       while (!signal.aborted) {
@@ -470,13 +510,11 @@ async function readEvents(fetchImpl: typeof fetch, kitId: string, publishId: str
   }
 }
 
-/** Builds the production client. Stored credentials are read inside every call. */
+/** Builds the production client. Credentials are read inside every call. */
 export function createStardogClient(deps: StardogClientDeps = {}): StardogClient {
   const fetchImpl = deps.fetchImpl ?? fetch;
   return {
-    ready: async () => {
-      await signIn(fetchImpl, AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS));
-    },
+    ready: () => ready(fetchImpl),
     countTriples: (target) => countTriples(fetchImpl, target),
     countTriplesPerGraph: (target) => countTriplesPerGraph(fetchImpl, target),
     startImport: (dir, files, target) => startImport(fetchImpl, dir, files, target),

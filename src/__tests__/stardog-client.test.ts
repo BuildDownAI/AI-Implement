@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testDir } from "./helpers/test-dir.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fakeFetch, hangUntilAborted, stubAbortTimeout } from "./helpers/fake-fetch.js";
+import { fakeFetch, hangUntilAborted, stubAbortTimeout, type FetchCall } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
 const CONSOLE = "https://console.stardog.run";
@@ -731,5 +731,193 @@ describe("Stardog import client", () => {
     const fake = routes({ "POST /voicebox/kits/import": { status: 500, text: `Authorization: Bearer ${TOKEN}` } });
     await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
       .rejects.toThrow("Stardog Run import answered HTTP 500");
+  });
+});
+
+describe("Stardog password mode", () => {
+  const QUERY_ADDRESS = "https://builddown-dev.stardog.example";
+  const USER = "tenant-user";
+  const PASSWORD = "SENTINEL-stardog-password";
+  const basic = (user: string, password: string) => `Basic ${Buffer.from(`${user}:${password}`, "utf8").toString("base64")}`;
+  const BASIC = basic(USER, PASSWORD);
+  const ALL = "tag:stardog:api:context:all";
+
+  function stubLogin(endpoint = QUERY_ADDRESS, user = USER, password = PASSWORD) {
+    vi.stubEnv("KG_STARDOG_ENDPOINT", endpoint);
+    vi.stubEnv("KG_STARDOG_USER", user);
+    vi.stubEnv("KG_STARDOG_PASSWORD", password);
+  }
+
+  async function failure(run: () => Promise<unknown>): Promise<string> {
+    const result = await run().then(() => undefined, (err: Error) => err);
+    expect(result).toBeInstanceOf(Error);
+    return (result as Error).message;
+  }
+
+  function expectNoSecret(value: unknown) {
+    for (const secret of [PASSWORD, BASIC, BASIC.slice("Basic ".length)]) expect(JSON.stringify(value)).not.toContain(secret);
+  }
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("counts with one basic-auth query to the query address, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes().install();
+    const count = await modules.client.createStardogClient().countTriples();
+    expect(count).toBe(1234);
+    expect(fake.calls).toHaveLength(1);
+    const [call] = fake.calls;
+    expect(call.url.origin).toBe(QUERY_ADDRESS);
+    expect(call.path).toBe("/builddown-kg/query");
+    expect(call.headers.get("authorization")).toBe(BASIC);
+    expect(new URLSearchParams(call.body).get("default-graph-uri")).toBe(ALL);
+  });
+
+  it("counts a target in its database with every graph, not the kit alias", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const fake = routes({ "POST /other-db/query": { json: { results: { bindings: [{ count: { value: "5" } }] } } } }).install();
+    expect(await modules.client.createStardogClient().countTriples({ db: "other-db", graphName: "some-graph" })).toBe(5);
+    expect(fake.calls).toHaveLength(1);
+    expect(new URLSearchParams(fake.calls[0].body).get("default-graph-uri")).toBe(ALL);
+  });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("counts per graph with the basic header and no default-graph-uri, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes({ "POST /builddown-kg/query": { json: { results: { bindings: [] } } } }).install();
+    expect(await modules.client.createStardogClient().countTriplesPerGraph()).toEqual({ db: "builddown-kg", graphs: [] });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].url.origin).toBe(QUERY_ADDRESS);
+    expect(fake.calls[0].headers.get("authorization")).toBe(BASIC);
+    expect(new URLSearchParams(fake.calls[0].body).has("default-graph-uri")).toBe(false);
+  });
+
+  it("trims the values, encodes the password as UTF-8 and reads it again at each call", async () => {
+    const { modules } = await fixture();
+    stubLogin(` ${QUERY_ADDRESS}/ `, ` ${USER} `, " pässwörd-€ ");
+    const fake = routes().install();
+    const client = modules.client.createStardogClient();
+    await client.countTriples();
+    expect(fake.calls[0].url.href).toBe(`${QUERY_ADDRESS}/builddown-kg/query`);
+    expect(fake.calls[0].headers.get("authorization")).toBe(basic(USER, "pässwörd-€"));
+    vi.stubEnv("KG_STARDOG_PASSWORD", "rotated");
+    await client.countTriples();
+    expect(fake.calls[1].headers.get("authorization")).toBe(basic(USER, "rotated"));
+  });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("ready sends one ASK query, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes({ "POST /builddown-kg/query": { json: { head: {}, boolean: true } } }).install();
+    expect(await modules.client.createStardogClient().ready()).toBeUndefined();
+    expect(fake.calls).toHaveLength(1);
+    const [call] = fake.calls;
+    expect(call.url.origin).toBe(QUERY_ADDRESS);
+    expect(call.headers.get("authorization")).toBe(BASIC);
+    const form = new URLSearchParams(call.body);
+    expect(Object.fromEntries(form)).toEqual({ query: "ASK {}" });
+  });
+
+  it("ready throws on a 401 without the password or the header", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const log = vi.spyOn(console, "log");
+    const error = vi.spyOn(console, "error");
+    const warn = vi.spyOn(console, "warn");
+    routes({ "POST /builddown-kg/query": { status: 401, text: `${BASIC} ${PASSWORD}` } }).install();
+    const message = await failure(() => modules.client.createStardogClient().ready());
+    expect(message).toBe("Stardog Run ready query answered HTTP 401");
+    expectNoSecret([message, log.mock.calls, error.mock.calls, warn.mock.calls]);
+  });
+
+  it("ready fails at the 30-second deadline when the endpoint does not answer", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const controller = new AbortController();
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    // The deadline expires once the request is out, as it does for a sleeping endpoint.
+    const fake = routes({ "POST /builddown-kg/query": (call) => {
+      controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+      return (hangUntilAborted as (request: FetchCall) => Promise<never>)(call);
+    } }).install();
+    await expect(modules.client.createStardogClient().ready()).rejects.toThrow("ready query timed out after 30000 ms");
+    expect(deadline).toHaveBeenCalledExactlyOnceWith(30_000);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].signal).toBe(controller.signal);
+  });
+
+  it("ready refuses a missing database before any request", async () => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ db: "" });
+    stubLogin();
+    const fake = routes().install();
+    await expect(modules.client.createStardogClient().ready()).rejects.toThrow("Stardog database is not set");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("refuses a non-HTTPS query address before any request", async () => {
+    const { modules } = await fixture();
+    stubLogin("http://query.stardog.example");
+    const fake = routes().install();
+    const client = modules.client.createStardogClient();
+    for (const run of [() => client.ready(), () => client.countTriples(), () => client.countTriplesPerGraph()]) {
+      const message = await failure(run);
+      expect(message).toMatch(/HTTPS/);
+      expectNoSecret(message);
+    }
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["with a stored token", TOKEN, "Stardog import needs token mode"],
+    ["with no token", "", "Stardog Run token is not set"],
+  ])("refuses the import and its events %s before any request", async (_label, token, expected) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const dir = testDir("stardog-password");
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [{ file: "data/issues.nt", graph: "https://kg.example/issues" }] }));
+    writeFileSync(join(dir, "data/issues.nt"), "triples");
+    expect(modules.kg.getStardogValues().passwordMode).toBe(true);
+    const fake = routes().install();
+    const client = modules.client.createStardogClient();
+    const imported = await failure(() => client.startImport(dir, ["kit.yaml", "data/issues.nt"], { db: "builddown-kg", graphName: "builddown-kg" }));
+    expect(imported).toBe(expected);
+    expect(await failure(() => client.readEvents("k", "p", { maxMs: 1000 }))).toBe(expected);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  // Events are read in token mode only, so the blank user keeps password mode off with a password set.
+  it.each([
+    ["an echoed Basic header", `bad ${BASIC} end`],
+    ["an echoed password", `bad ${PASSWORD} end`],
+  ])("redacts %s in an import failure", async (_label, detail) => {
+    const { modules } = await fixture();
+    stubLogin(QUERY_ADDRESS, "", PASSWORD);
+    const fake = routes({ "GET /voicebox/kits/k/publish/p/events": { text: `data: ${JSON.stringify({ type: "failed", error: detail })}\n\n` } });
+    const result = await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("k", "p", { maxMs: 1000 });
+    expect(result).toEqual({ failed: "bad [redacted] end" });
+    expectNoSecret(result);
+  });
+
+  // A password that shares text with a redaction pattern must not stop either match.
+  it.each([
+    ["Basic", "bad Basic dXNlcjpwYXNz end"],
+    ["a", "Basic dXNlcjpwYXNz"],
+    ["left Basic right", "bad left Basic right end"],
+    ["left-authorization-right", "bad left-authorization-right"],
+    ["unused", "bad Basic Basic dXNlcjpwYXNz end"],
+  ])("leaks nothing when the password is %s", async (password, detail) => {
+    const { modules } = await fixture();
+    stubLogin(QUERY_ADDRESS, "", password);
+    const fake = routes({ "GET /voicebox/kits/k/publish/p/events": { text: `data: ${JSON.stringify({ type: "failed", error: detail })}\n\n` } });
+    const result = await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("k", "p", { maxMs: 1000 });
+    const failed = (result as { failed: string }).failed;
+    for (const secret of ["dXNlcjpwYXNz", "left", "right"]) expect(failed).not.toContain(secret);
+    expect(failed).toContain("[redacted]");
   });
 });
