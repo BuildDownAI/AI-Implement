@@ -188,11 +188,12 @@ async function cachedToolList(deps: ToolListDeps): Promise<{ tools: DiscoveredTo
 
 /**
  * Whether a wrapped call may run `name`. Both doors reach this through `unwrapToolCall`
- * (`src/mcp.ts`), so they check names against one cached list. A name in the list is known. A
- * name missing from a fresh cached list causes one new read, so a tool added by a deploy works
- * at once; a name missing from a list this call has just read, or just failed to refresh, is
- * refused without a second read. `undefined` means the catalogue could not be read and no
- * cached list exists, which the door answers as `503 restate-unavailable`.
+ * (`src/mcp.ts`), so they check names against one cached list. A name in the list is known,
+ * even when the refresh read fails. A name missing from a fresh cached list causes one new
+ * read, so a tool added by a deploy works at once; a name missing from a list this call has
+ * just read is refused without a second read. `undefined` means no successful read placed the
+ * name in a list — there is no cached list, the held list is stale, or the forced read failed —
+ * which the door answers as `503 restate-unavailable`.
  */
 export async function toolIsDiscovered(name: string, deps: ToolListDeps = {}): Promise<boolean | undefined> {
   const list = await cachedToolList(deps);

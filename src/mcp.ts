@@ -168,8 +168,9 @@ export function toolListResult(tools: ToolListAnswer["tools"]) {
   return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], isError: false, structuredContent };
 }
 
-// `undefined` when the catalogue cannot be read and no cached list exists. A name missing from
-// a fresh cached list forces one new read, so a tool added by a deploy is callable at once.
+// `undefined` when no successful read placed the name in a list — there is no cached list, the
+// held list is stale, or the forced read for a missing name failed. A name missing from a fresh
+// cached list forces one new read, so a tool added by a deploy is callable at once.
 async function toolExists(name: string, doorTools: string[]): Promise<boolean | undefined> {
   if (doorTools.includes(name)) return true;
   return toolIsDiscovered(name);

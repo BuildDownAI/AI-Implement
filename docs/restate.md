@@ -466,7 +466,7 @@ Boot requires Restate and the completed registration hook; fatal boot failures e
 | Call | Bound | Degrades to |
 |---|---|---|
 | `discoverTools()` (`src/restate/tools-client.ts`) — admin discovery | 5s | `[]` (drops out of `tools/list`, same as an unreachable admin API) |
-| `tryDiscoverTools()` behind `toolIsDiscovered()`/`toolOperation()` — the cached name list | 5s | `undefined`; a cached list keeps serving (stale), otherwise the wrapped call answers `503` |
+| `tryDiscoverTools()` behind `toolIsDiscovered()`/`toolOperation()` — the cached name list | 5s | `undefined`; a name the cached list holds keeps serving (stale), while a name it does not hold — including when the forced read for a missing name fails — answers `503` |
 | `callTool()` (`src/restate/tools-client.ts`) — tool ingress | 60s | `{ status: "unavailable" }` |
 | `callTool()` while the sidecar is not `ready` or registration is not `registered` (AII-1281) | none (no request) | `{ status: "unavailable" }`, no ingress request |
 | `RestateRefreshAuthority.invoke()` (`src/restate/operator-object.ts`) — backs `issue`/`refresh`/`revoke`/`describe`/`identity` | 10s | `"unavailable"` (`rotate()` reports `{ status: "unavailable", cause: "restate" }`) |
