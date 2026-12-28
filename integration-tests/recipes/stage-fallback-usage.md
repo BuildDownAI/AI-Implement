@@ -6,7 +6,7 @@ timeout_minutes: 15
 
 # Stage fallback model usage (AII-2145)
 
-Manual: requires an A/B implementation project with a configured stage fallback model and a managed dispatch that switches to it after primary-model overload, using the same account.
+Manual: requires an A/B implementation project with a configured stage fallback model and a managed dispatch that switches to it after primary-model overload, using the same account. For two A/B rows on one named account, see [shared-account-ab-fallback.md](shared-account-ab-fallback.md).
 
 ## Steps
 

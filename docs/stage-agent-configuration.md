@@ -47,9 +47,12 @@ the same account cannot help after a usage limit, an authentication failure or a
 configuration failure. Instead, each row's fallback model is the other row's model on
 that account (`fallbackModels[stage]`, source `project`): entry 2's model for a row 1
 run or a run with no row, entry 1's model for a row 2 run. One account and one binding
-are enough; the second model is the overload fallback. A run that moves to a later
-account does not take the shared account's other model, and equal models give no
-fallback model. Two different accounts keep the behavior above unchanged.
+are enough; the second model is the overload fallback. A run whose preparation selects
+a later account gets no such fallback model. A run that selects the shared account and
+later moves during execution to an account of the same agent and provider can still use
+the frozen other model after an overload; a move to a different agent or provider does
+not. Equal models give no fallback model. Two different accounts keep the behavior
+above unchanged.
 
 If a later orchestrator defaults change makes entry 1 use the saved fallback account,
 the entry stays usable while the two models differ, and dispatch does not throw. When
