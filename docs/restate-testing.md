@@ -31,7 +31,7 @@ import { VARIANTS, callService, startVariants, stopAll } from "./harness.js";
 
 | Export | What it is |
 |---|---|
-| `VARIANTS` | Two ways to configure the server: `alwaysReplay` and `disableRetries`. Each entry is a one-element `[label]` tuple |
+| `VARIANTS` | The one server configuration, `strict`: immediate journal replay (an inactivity timeout of 0 s, so a waiting call suspends at once) with one attempt, killed after it. A scenario that exercises engine retries uses `startRetryEnabled` instead. Each entry is a one-element `[label]` tuple |
 | `startVariants(services)` | Boots one `restate-server` per variant with `startBinaryEnvironment`, registering exactly the services passed. Returns a `Map<label, environment>` |
 | `stopAll(environments)` | Stops every server. Always called from `afterAll` |
 | `callService`, `callObject`, `callWorkflow` | POST helpers that build the ingress URL the way `@restatedev/restate-sdk-clients` does (`/<service>/<handler>`, `/<object>/<key>/<handler>`) and read the response with the empty-body rule |
