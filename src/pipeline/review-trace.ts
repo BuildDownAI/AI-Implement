@@ -11,7 +11,9 @@
  * gate and a trace failure must not fail the review.
  *
  * The returned text is PR-branch file text, so a caller that puts it in a
- * prompt must guard it the same way it guards the diff.
+ * prompt must guard it the same way it guards the diff. The one thing this
+ * module does to the text itself is escape the `<` of a `caller_trace` tag in a
+ * hit line, so repository text cannot close the block the prompts wrap it in.
  */
 
 export interface GitSpawnResult {
@@ -188,31 +190,39 @@ function hasOutput(text: string | undefined): boolean {
   return text !== undefined && text !== "";
 }
 
-/** Hit lines with the lines that declare the traced name removed. */
-function filterHits(stdout: string, name: string): string[] {
-  const lines = stdout.split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  return lines.filter((line) => {
-    const match = /^(.*?):\d+:(.*)$/.exec(line);
-    // A line that declares another name but uses this one is a reader, so it
-    // stays. Declarations are collected exactly as for the diff itself, so a
-    // line with several declarations is filtered for each of the names it declares.
-    return !(match && declaredNames(match[2]!).includes(name));
-  });
+/**
+ * The one edit made to a hit line: the `<` of a `caller_trace` tag becomes
+ * `&lt;`, in either letter case and for both the opening and closing form.
+ * Applied to the whole line, because a file path can carry the tag too. Other
+ * `<` characters, such as the one in `Promise<void>`, are left alone.
+ */
+function escapeTraceTag(line: string): string {
+  return line.replace(/<(?=\/?caller_trace)/gi, "&lt;");
 }
 
-type SearchResult = { hits: string[] } | { failed: true };
+type SearchResult = { hits: string[]; total: number } | { failed: true };
 
 function searchName(name: string, gitSpawn: GitSpawn): SearchResult {
   try {
     const result = gitSpawn(["grep", "-n", "-I", "-w", "-F", "-e", name]);
-    if (result.exitCode === 0) return { hits: filterHits(result.stdout, name) };
+    if (result.exitCode === 0) {
+      const lines = result.stdout.split("\n");
+      // Only the empty element after the final newline is dropped; an interior
+      // empty line is output and stays a hit.
+      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      return {
+        // Slice before escaping, so only the lines that can be listed are
+        // scanned. `total` keeps the count of every hit for the `Trace cut` line.
+        hits: lines.slice(0, MAX_HITS_PER_NAME).map(escapeTraceTag),
+        total: lines.length,
+      };
+    }
     // Exit 1 with no output at all is git's "no match". Exit 1 with any output
     // is a failure: a spawn that overflows its buffer reports exit 1 with
     // partial stdout and no stderr, and must not look like "no callers". The
     // check is exact, not trimmed — whitespace-only output is still output.
     if (result.exitCode === 1 && !hasOutput(result.stdout) && !hasOutput(result.stderr)) {
-      return { hits: [] };
+      return { hits: [], total: 0 };
     }
     return { failed: true };
   } catch {
@@ -223,7 +233,10 @@ function searchName(name: string, gitSpawn: GitSpawn): SearchResult {
 interface NameTrace {
   name: string;
   failed: boolean;
+  /** At most `MAX_HITS_PER_NAME` lines, already escaped. */
   hits: string[];
+  /** How many hit lines the search returned before the per-name limit. */
+  total: number;
 }
 
 function traceCutLine(names: number, hits: number): string {
@@ -238,9 +251,11 @@ function traceCutLine(names: number, hits: number): string {
  *
  * `text` puts each name on its own line followed by its `git grep -n` hits
  * (`path:line:text`), or `NAME: no callers found` when the search found none.
- * At most 40 names, 15 hits per name, and 24,000 characters are kept; when a
- * limit cuts the list, `truncated` is true and `text` ends with one line that
- * says how many names or hits were left out.
+ * Hit lines are listed exactly as `git grep` prints them, declaring lines
+ * included; a declaring line counts toward the 15 hits for its name. At most
+ * 40 names, 15 hits per name, and 24,000 characters are kept; when a limit cuts
+ * the list, `truncated` is true and `text` ends with one line that says how
+ * many names or hits were left out.
  */
 export function traceChangedNames(diff: string, gitSpawn: GitSpawn): TraceResult {
   const names = collectNames(diff);
@@ -249,8 +264,8 @@ export function traceChangedNames(diff: string, gitSpawn: GitSpawn): TraceResult
   const searched = names.slice(0, MAX_NAMES).map((name): NameTrace => {
     const result = searchName(name, gitSpawn);
     return "failed" in result
-      ? { name, failed: true, hits: [] }
-      : { name, failed: false, hits: result.hits };
+      ? { name, failed: true, hits: [], total: 0 }
+      : { name, failed: false, hits: result.hits, total: result.total };
   });
 
   const leftOutNamesByLimit = names.length - searched.length;
@@ -258,23 +273,31 @@ export function traceChangedNames(diff: string, gitSpawn: GitSpawn): TraceResult
   let totalHits = 0;
   for (const trace of searched) {
     if (trace.failed) continue;
-    totalHits += trace.hits.length;
-    leftOutHitsByLimit += Math.max(0, trace.hits.length - MAX_HITS_PER_NAME);
+    // Counts use every hit the search returned, not the at-most-15 listed, so
+    // the `Trace cut` line is right even when a name is cut hard.
+    totalHits += trace.total;
+    leftOutHitsByLimit += Math.max(0, trace.total - MAX_HITS_PER_NAME);
   }
 
+  // `trace.hits` holds at most 15 lines, so no call here spreads an unbounded
+  // number of arguments. The length is summed as lines are added and `join`
+  // runs only when the whole text fits: a single hit can be near the 16 MiB
+  // buffer, and 40 of those would exceed V8's string limit and throw.
   const fullLines: string[] = [];
+  let fullLength = 0;
   for (const trace of searched) {
-    if (trace.failed) {
-      fullLines.push(`${trace.name}: not traced (search failed)`);
-    } else if (trace.hits.length === 0) {
-      fullLines.push(`${trace.name}: no callers found`);
-    } else {
-      fullLines.push(trace.name, ...trace.hits);
+    const lines = trace.failed
+      ? [`${trace.name}: not traced (search failed)`]
+      : trace.hits.length === 0
+        ? [`${trace.name}: no callers found`]
+        : [trace.name, ...trace.hits];
+    for (const line of lines) {
+      fullLength += (fullLines.length === 0 ? 0 : 1) + line.length;
+      fullLines.push(line);
     }
   }
-  const fullText = fullLines.join("\n");
-  if (leftOutNamesByLimit === 0 && leftOutHitsByLimit === 0 && fullText.length <= MAX_TRACE_CHARS) {
-    return { text: fullText, names: searched.length, hits: totalHits, truncated: false };
+  if (leftOutNamesByLimit === 0 && leftOutHitsByLimit === 0 && fullLength <= MAX_TRACE_CHARS) {
+    return { text: fullLines.join("\n"), names: searched.length, hits: totalHits, truncated: false };
   }
 
   // Reserve room for the final line using upper bounds, so the counts it
@@ -308,15 +331,16 @@ export function traceChangedNames(diff: string, gitSpawn: GitSpawn): TraceResult
       else leftOutNames++;
       continue;
     }
-    const considered = trace.hits.slice(0, MAX_HITS_PER_NAME);
+    // `searchName` already cut the hits to the per-name limit and escaped them,
+    // so the budget counts the text that will be listed.
     if (!push(trace.name)) {
       // A name whose own line does not fit takes its hits with it.
       leftOutNames++;
-      leftOutHits += considered.length;
+      leftOutHits += trace.hits.length;
       continue;
     }
     listedNames++;
-    for (const hit of considered) {
+    for (const hit of trace.hits) {
       if (push(hit)) listedHits++;
       else leftOutHits++;
     }
