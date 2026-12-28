@@ -1,5 +1,5 @@
-// The `structuredContent` shapes of the six model setup tools (AII-2520) and of
-// `get_chatgpt_plan_status`. This module has no Restate import (docs/mcp-server.md
+// The `structuredContent` shapes of the six model setup tools (AII-2520), of
+// `get_chatgpt_plan_status` and of `add_model_account`. This module has no Restate import (docs/mcp-server.md
 // § "A tool that code calls"), so it declares its own backend enum rather than importing
 // `modelSettingsBackendSchema` from `src/restate/model-settings.ts`, which imports the SDK.
 import { z } from "zod";
@@ -68,7 +68,17 @@ export const ChatGptPlanStatusAnswerSchema = z.object({
   lastRefresh: z.string(),
 });
 
-/** A refusal answer. `error` and `code` are independently optional, as each source supplies them. */
+/** `add_model_account`: the fields a caller uses; the answer carries more. */
+export const AddModelAccountAnswerSchema = z.looseObject({
+  profileId: z.string(),
+  identity: z.string(),
+  agent: z.string(),
+  provider: z.string(),
+  authMode: z.string(),
+  profileStatus: z.string(),
+});
+
+/** A refusal answer.`error` and `code` are independently optional, as each source supplies them. */
 export const ModelSetupRefusalSchema = z.object({
   refused: z.object({
     status: z.number(),
@@ -83,4 +93,5 @@ export type AbTestShareAnswer = z.infer<typeof AbTestShareAnswerSchema>;
 export type GetProjectStageSettingsAnswer = z.infer<typeof GetProjectStageSettingsAnswerSchema>;
 export type SetProjectStageAnswer = z.infer<typeof SetProjectStageAnswerSchema>;
 export type ChatGptPlanStatusAnswer = z.infer<typeof ChatGptPlanStatusAnswerSchema>;
-export type ModelSetupRefusal = z.infer<typeof ModelSetupRefusalSchema>;
+export type AddModelAccountAnswer = z.infer<typeof AddModelAccountAnswerSchema>;
+export type ModelSetupRefusal =z.infer<typeof ModelSetupRefusalSchema>;

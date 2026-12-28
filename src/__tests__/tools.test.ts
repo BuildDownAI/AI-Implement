@@ -3587,6 +3587,7 @@ describe("model tools shared action dispatch", () => {
     });
     expect(accountCalls).toHaveLength(1);
     expect(JSON.parse(created.content[0].text)).toEqual({ profileStatus: "active" });
+    expect(created.structuredContent).toEqual({ profileStatus: "active" });
   });
 
   it("names each write target in the audit line and never the entry", async () => {
@@ -3739,6 +3740,7 @@ describe("model administration acceptance through shared actions", () => {
     const result = await invokeModelTool(fresh.tools.addModelAccountTool, "add_model_account", account, calls);
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(result.content[0].text)).toEqual(expected.body);
+    expect(result.structuredContent).toEqual(expected.body);
     expect(fresh.store.getAccountProfile(account.profileId)).toEqual(expectedHead);
     expect(expectedHead).toEqual({ ...account, revision: 1, status: "active" });
     expect(fresh.store.getAccountProfileRevision(account.profileId, 2)).toBeNull();
@@ -3748,6 +3750,7 @@ describe("model administration acceptance through shared actions", () => {
       const refused = await invokeModelTool(fresh.tools.addModelAccountTool, "add_model_account", args);
       expect(refused.isError).toBe(true);
       expect(JSON.parse(refused.content[0].text)).toEqual(refusal);
+      expect(refused.structuredContent).toEqual({ refused: { status: args === account ? 409 : 400, error: refusal.body.error } });
       expect(fresh.store.listAccountProfiles()).toEqual([expectedHead]);
     }
   });

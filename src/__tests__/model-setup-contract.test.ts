@@ -1,5 +1,5 @@
 // The recorded exchanges of the six model setup tools (AII-2520), of
-// `get_chatgpt_plan_status`, and the `baseline-*`
+// `get_chatgpt_plan_status`, of `add_model_account`, and the `baseline-*`
 // exchanges the control plane replays when it applies the BuildDown baseline to a project
 // (AII-2601, CON-350): each docs/contracts/<tool>/<scenario>.json holds one
 // `{ request, status, response }` made through the real route as the control-plane `service`
@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { z } from "zod";
 import {
+  AddModelAccountArgsSchema,
   GetAbTestShareArgsSchema,
   GetChatGptPlanStatusArgsSchema,
   GetModelSettingsArgsSchema,
@@ -22,6 +23,7 @@ import {
 } from "../restate/tools.js";
 import {
   AbTestShareAnswerSchema,
+  AddModelAccountAnswerSchema,
   ChatGptPlanStatusAnswerSchema,
   GetModelSettingsAnswerSchema,
   GetProjectStageSettingsAnswerSchema,
@@ -100,6 +102,7 @@ const ARG_SCHEMAS = {
   get_project_stage_settings: GetProjectStageSettingsArgsSchema,
   set_project_stage: SetProjectStageArgsSchema,
   get_chatgpt_plan_status: GetChatGptPlanStatusArgsSchema,
+  add_model_account: AddModelAccountArgsSchema,
 } as const;
 
 let config: typeof import("../config.js");
@@ -557,6 +560,70 @@ describe("get_chatgpt_plan_status", () => {
       isError: true,
       content: [{ type: "text", text: "forbidden: get_chatgpt_plan_status requires the admin role" }],
     });
+    checkExchange(TOOL, "read-scope-refused", recorded);
+  });
+});
+
+describe("add_model_account", () => {
+  const TOOL = "add_model_account";
+  // The control plane replays this request.
+  const PLAN_ARGS = {
+    profileId: "chatgpt-plan", identity: "ChatGPT plan", agent: "codex", provider: "openai", authMode: "codex-subscription",
+  };
+  const record = (args: Record<string, unknown>, scope = "orchestrator:projects") =>
+    recordExchange(TOOL, { args }, { scope });
+
+  it("records a ChatGPT plan account created by a projects token", async () => {
+    const recorded = await record(PLAN_ARGS);
+    expect(recorded.response.body.isError).toBeFalsy();
+    const answer = expectAnswer(recorded, AddModelAccountAnswerSchema);
+    expect(answer).toMatchObject({ ...PLAN_ARGS, profileStatus: "active" });
+    // The schema lets the fields a caller does not use pass through.
+    expect(AddModelAccountAnswerSchema.parse(answer)).toEqual(answer);
+    expect(answer).toHaveProperty("revision");
+    expect(answer).toHaveProperty("account");
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(answer));
+    expect(store.getAccountProfile(PLAN_ARGS.profileId)).toEqual({ ...PLAN_ARGS, revision: 1, status: "active" });
+    checkExchange(TOOL, "ok", recorded);
+  });
+
+  it("records a second call with the same profile id", async () => {
+    await record(PLAN_ARGS);
+    const recorded = await record(PLAN_ARGS);
+    const error = "account profile already exists; PATCH it to append a revision";
+    expectRefusal(recorded, 409, error);
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({ status: 409, body: { error } }));
+    checkExchange(TOOL, "already-exists", recorded);
+  });
+
+  it("records an unsupported agent, provider and authentication combination", async () => {
+    const recorded = await record({
+      profileId: "wrong-plan", identity: "ChatGPT plan", agent: "claude", provider: "anthropic", authMode: "codex-subscription",
+    });
+    const error = "profile agent/provider/authentication combination is unsupported";
+    expectRefusal(recorded, 400, error);
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({ status: 400, body: { error } }));
+    expect(store.listAccountProfiles()).toEqual([]);
+    checkExchange(TOOL, "unsupported-combination", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await record({ ...PLAN_ARGS, credentialRef: "model-account:chatgpt-plan" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    expect(store.listAccountProfiles()).toEqual([]);
+    checkExchange(TOOL, "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    const recorded = await record(PLAN_ARGS, "orchestrator:read");
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: add_model_account requires the admin role" }],
+    });
+    expect(store.listAccountProfiles()).toEqual([]);
     checkExchange(TOOL, "read-scope-refused", recorded);
   });
 });

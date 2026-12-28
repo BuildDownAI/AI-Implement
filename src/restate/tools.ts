@@ -2283,14 +2283,23 @@ export const addModelAccountTool = tool(
   {
     description: "Create an active model account profile. No credential values are accepted; use Set key on /admin#models.",
     input: AddModelAccountArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("add-model-account", () =>
       createModelAccountAction(input.args, modelAdminDeps()), { maxRetryAttempts: 1 });
-    if (result.status >= 400) return toolError(JSON.stringify(result));
-    return { content: [{ type: "text", text: JSON.stringify(result.body) }] };
+    if (result.status >= 400) {
+      return {
+        ...toolError(JSON.stringify(result)),
+        structuredContent: refusalDetail(result.status, result.body),
+      };
+    }
+    return {
+      structuredContent: result.body,
+      content: [{ type: "text", text: JSON.stringify(result.body) }],
+    };
   },
 );
 
