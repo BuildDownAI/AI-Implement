@@ -20,6 +20,8 @@ export const AddonManifestSchema = z.object({
   orchestratorMajor: z.number().int().nonnegative(),
   /** The add-on's tools by their full names, each declared with `addonTool()`, which the host builds as the add-on loads. */
   tools: z.record(z.string(), z.unknown()).optional(),
+  /** The add-on's Restate services, objects and workflows, each named after the add-on (`addonReleaseGate`), which the host builds into an endpoint of their own as the add-on loads. */
+  services: z.array(z.unknown()).optional(),
 }).strict();
 
 /** The schema is the manifest's one definition, so a field added to it is added here too. */
@@ -31,10 +33,11 @@ export type AddonLoadFailure = "no-entry" | "import-failed" | "invalid-manifest"
 /**
  * `name` is the name of the add-on's folder, known even when its manifest cannot be read.
  * A loaded result's `toolHandlers` are its tools as the host built them, by their full names.
+ * Its `endpointHandler`, given when it declares services, is the Restate endpoint handler the host built from those services alone, which serves them.
  * A failed result's `id` is the manifest's, given whenever its manifest was read, so the add-on record can be matched to it.
  */
 export type AddonLoadResult =
-  | { name: string; state: "loaded"; manifest: AddonManifest; toolHandlers: Readonly<Record<string, unknown>> }
+  | { name: string; state: "loaded"; manifest: AddonManifest; toolHandlers: Readonly<Record<string, unknown>>; endpointHandler?: unknown }
   | { name: string; state: "failed"; code: AddonLoadFailure; error: string; id?: string };
 
 export interface LoadAddonsOptions {
@@ -56,6 +59,11 @@ export interface LoadAddonsOptions {
    * Without it, an add-on that has tools fails, since its tools cannot be built.
    */
   buildAddonTool?: (addonId: string, declared: unknown) => unknown;
+  /**
+   * Builds one add-on's services into a Restate endpoint handler of their own. The caller passes the endpoint's builder with the orchestrator's request identity keys, which the loader cannot import.
+   * Without it, an add-on that has services fails, since its services cannot be built.
+   */
+  buildEndpointHandler?: (services: readonly unknown[]) => unknown;
 }
 
 /** Long enough for any real import, and short enough that a hung add-on fails instead of stalling startup. */
@@ -77,7 +85,8 @@ function majorOf(version: string): number {
   return major;
 }
 
-function failed(name: string, code: AddonLoadFailure, error: string, id?: string): AddonLoadResult {
+/** A failed load result, carrying the add-on's id once its manifest was read. The add-on record builds the failures it sets with it too. */
+export function failed(name: string, code: AddonLoadFailure, error: string, id?: string): Extract<AddonLoadResult, { state: "failed" }> {
   return id === undefined ? { name, state: "failed", code, error } : { name, state: "failed", code, error, id };
 }
 
@@ -148,6 +157,34 @@ function toolsSchema(manifest: AddonManifest) {
 }
 
 /**
+ * A manifest's services, each named `addon`, then the add-on's name with its first letter in upper case, then an upper case letter and only letters and digits.
+ * An add-on's name holds only lowercase letters and digits, so it ends where the next upper case letter starts: no two add-ons can name one service, and no built-in service name begins with `addon`.
+ * Whether each is a Restate definition is the endpoint build's to judge, so the schema reads only the name its rule needs.
+ * It needs the manifest's name, so it is built for each manifest after the base parse, as the tools schema is.
+ */
+function servicesSchema(manifest: AddonManifest) {
+  const prefix = `addon${manifest.name.charAt(0).toUpperCase()}${manifest.name.slice(1)}`;
+  return z.array(z.looseObject({
+    name: z.string().regex(new RegExp(`^${prefix}[A-Z][A-Za-z0-9]*$`), {
+      error: (issue) => `${JSON.stringify(issue.input)} is not named ${prefix} followed by an upper case letter, then letters and digits`,
+    }),
+  }));
+}
+
+/** An add-on's services built into one Restate endpoint handler, none when it declares no services, or why they cannot be built. Without the builder, an add-on that has services fails. */
+function buildAddonServices(services: readonly unknown[], buildEndpointHandler: LoadAddonsOptions["buildEndpointHandler"]): { endpointHandler?: unknown } | { fault: string } {
+  if (services.length === 0) return {};
+  if (buildEndpointHandler === undefined) {
+    return { fault: "add-on services (orchestrator fault): cannot be built, since the orchestrator loaded its add-ons without its Restate endpoint builder" };
+  }
+  try {
+    return { endpointHandler: buildEndpointHandler(services) };
+  } catch (err) {
+    return { fault: `services: cannot be built into a Restate endpoint (${errorText(err)})` };
+  }
+}
+
+/**
  * Each tool an add-on's manifest declares, built with the add-on's id by the orchestrator's add-on tool builder, or why one cannot be.
  * Without the builder, no add-on tool can be built, so an add-on that has any fails.
  */
@@ -179,7 +216,7 @@ function toolConflict(toolNames: readonly string[], isReservedToolName: ((name: 
 }
 
 /** `loadAddons`' options with each default applied, as every add-on's load reads them. */
-type LoadSettings = Required<Pick<LoadAddonsOptions, "root" | "importFn" | "importTimeLimitMs">> & Pick<LoadAddonsOptions, "isReservedToolName" | "buildAddonTool"> & { major: number };
+type LoadSettings = Required<Pick<LoadAddonsOptions, "root" | "importFn" | "importTimeLimitMs">> & Pick<LoadAddonsOptions, "isReservedToolName" | "buildAddonTool" | "buildEndpointHandler"> & { major: number };
 
 async function loadOne(name: string, settings: LoadSettings): Promise<AddonLoadResult> {
   const dir = join(settings.root, name);
@@ -209,20 +246,27 @@ async function loadOne(name: string, settings: LoadSettings): Promise<AddonLoadR
   if (manifest.orchestratorMajor !== settings.major) {
     return failed(name, "wrong-major", `built for orchestrator major ${manifest.orchestratorMajor}, and this orchestrator is major ${settings.major}`, manifest.id);
   }
-  // safeParse reports only the schema's own faults, so a tool's getter that throws is caught here, where the failure can keep the manifest's id.
+  // safeParse reports only the schemas' own faults, so a getter on a tool or a service that throws is caught here, where the failure can keep the manifest's id.
   let tools: z.ZodSafeParseResult<Record<string, unknown>>;
+  let services: z.ZodSafeParseResult<{ name: string }[]>;
   try {
     tools = toolsSchema(manifest).safeParse(manifest.tools ?? {});
+    services = servicesSchema(manifest).safeParse(manifest.services ?? []);
   } catch (err) {
     return failed(name, "import-failed", errorText(err), manifest.id);
   }
   if (!tools.success) return failed(name, "invalid-manifest", faultText(tools.error.issues, ["tools"]), manifest.id);
   const conflict = toolConflict(Object.keys(tools.data), settings.isReservedToolName);
   if (conflict !== null) return failed(name, "tool-conflict", conflict, manifest.id);
-  // Built from the parsed copy, whose values the parse has already read, and only once every check has passed.
+  if (!services.success) return failed(name, "invalid-manifest", faultText(services.error.issues, ["services"]), manifest.id);
+  // Built from the parsed copies, whose values the parse has already read, so a service is registered under the name its rule checked, and only once every check has passed.
   const built = buildAddonTools(manifest.id, tools.data, settings.buildAddonTool);
   if ("fault" in built) return failed(name, "invalid-manifest", built.fault, manifest.id);
-  return { name, state: "loaded", manifest, toolHandlers: built.handlers };
+  const builtServices = buildAddonServices(services.data, settings.buildEndpointHandler);
+  if ("fault" in builtServices) return failed(name, "invalid-manifest", builtServices.fault, manifest.id);
+  return builtServices.endpointHandler === undefined
+    ? { name, state: "loaded", manifest, toolHandlers: built.handlers }
+    : { name, state: "loaded", manifest, toolHandlers: built.handlers, endpointHandler: builtServices.endpointHandler };
 }
 
 /**
@@ -241,6 +285,7 @@ export async function loadAddons(options: LoadAddonsOptions = {}): Promise<Addon
     importTimeLimitMs: options.importTimeLimitMs ?? ADDON_IMPORT_TIME_LIMIT_MS,
     isReservedToolName: options.isReservedToolName,
     buildAddonTool: options.buildAddonTool,
+    buildEndpointHandler: options.buildEndpointHandler,
   };
   const names = readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())

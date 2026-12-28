@@ -17,9 +17,15 @@ import crypto from "node:crypto";
 import { randomUUID } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { createEndpointHandler } from "@restatedev/restate-sdk/node";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { restateServices, startRestateEndpoint } from "../../restate/endpoint.js";
-import { queryNonCompletedInvocations, register, restateBindAddress } from "../../restate/admin-api.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AddonLoadResult } from "../../addon-loader.js";
+import { addonDeploymentPath, contributingAddons, getAddonLoadResults, initAddonRecordTables, loadAndRecordAddons, serveAndRegisterAddons, type AddonEndpoints } from "../../addon-record.js";
+import { createRestateEndpointHandler, restateServices, startRestateEndpoint, startRestateEndpoints, type MountedRestateEndpoints, type RestateService } from "../../restate/endpoint.js";
+import { listDeploymentsUnder, queryNonCompletedInvocations, register, registerByForce, removeIdleDeployment, restateBindAddress } from "../../restate/admin-api.js";
+import { addonTool, allowForceForAddonTools, buildAddonTool, createOrchestratorTools } from "../../restate/tools.js";
+import { z } from "zod";
+import { makeAddonManifest } from "../helpers/builders.js";
+import { loadedAddon } from "../helpers/fixtures/addons.js";
 import { callTool } from "../../restate/tools-client.js";
 import { resetRestateStatus, setRestateStatus } from "../../restate/status.js";
 import { systemCaller } from "../../mcp-identity.js";
@@ -28,7 +34,7 @@ import { initSettingsTable } from "../../runner-mode.js";
 import { readFlyMachinesViaAdminQuery } from "../../orchestrator-settings.js";
 import { runnerBackend } from "../../restate/runner-backend.js";
 import { startBinaryEnvironment, type BinaryEnvironment } from "./binary-environment.js";
-import { callObject, callService, callWorkflow, eventually, killInvocation, queryInvocations } from "./harness.js";
+import { callObject, callService, callWorkflow, cancelInvocationIfLive, eventually, killInvocation, queryInvocations, removeDeploymentsAt } from "./harness.js";
 
 function sha256(value: string): string {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -568,4 +574,413 @@ describe("request identity (AII-976)", () => {
     // The server signs its own calls: an ingress call reaches a handler through the endpoint.
     expect(await callService(env.baseUrl(), "identityEcho", "ping", { value: "x" })).toEqual({ echoed: "x" });
   });
+});
+
+// ---- AII-2378: each test below starts its own endpoint server, registers what it needs at that server's address, and removes it
+// in its own cleanup (docs/restate-testing.md), so no test reads another's deployments, even on a port the system gives out again.
+
+/** The endpoint servers the running test started, each with its address and open HTTP/2 sessions, for that test's cleanup. */
+const startedServers: Array<{ server: http2.Http2Server; address: string; sessions: Set<http2.ServerHttp2Session> }> = [];
+
+/** Starts an endpoint server on a port of its own and points registration's address at that port, keeping the server for the test's cleanup. */
+async function startOwn<Started>(start: () => Promise<Started>, serverOf: (started: Started) => http2.Http2Server): Promise<Started> {
+  vi.stubEnv("RESTATE_ENDPOINT_PORT", "0");
+  const started = await start();
+  const server = serverOf(started);
+  const bound = server.address();
+  if (bound === null || typeof bound === "string") throw new Error("expected the endpoint to bind a TCP port");
+  // Registration builds its address from the port, which is known only once the server listens.
+  vi.stubEnv("RESTATE_ENDPOINT_PORT", String(bound.port));
+  const { host, port } = restateBindAddress();
+  const sessions = new Set<http2.ServerHttp2Session>();
+  server.on("session", (session) => {
+    sessions.add(session);
+    session.once("close", () => sessions.delete(session));
+  });
+  startedServers.push({ server, address: `http://${host}:${port}`, sessions });
+  return started;
+}
+
+/** A test's cleanup: removes every deployment at each server it started, then closes the server, whose HTTP/2 sessions Restate would otherwise keep open. */
+async function cleanUpStartedServers(adminBaseUrl: string): Promise<void> {
+  const results = await Promise.allSettled(startedServers.splice(0).map(async ({ server, address, sessions }) => {
+    await removeDeploymentsAt(adminBaseUrl, address);
+    for (const session of sessions) session.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }));
+  vi.unstubAllEnvs();
+  const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failures.length > 0) throw new AggregateError(failures.map((failure) => failure.reason), "endpoint cleanup failed");
+}
+
+// AII-2378: an add-on's services are a deployment of their own, served under a path on the main endpoint's server.
+describe("a mounted endpoint beside the main one, against a real server 1.7.10 (AII-2378)", () => {
+  const coreThing = restate.object({ name: "mountProbeCore", handlers: { get: async () => "core ok" } });
+  const demoGate = restate.object({ name: "addonDemoGate", handlers: { get: async () => "demo ok" } });
+  let env: BinaryEnvironment;
+
+  /** The main endpoint with one add-on's mounted beside it, started in one phase. */
+  const startWithDemo = () => startOwn(() => startRestateEndpoint([coreThing], undefined, {
+    prefix: "/addons",
+    handlers: new Map([["demo", createRestateEndpointHandler([demoGate])]]),
+  }), (server) => server);
+
+  beforeAll(async () => {
+    env = await startBinaryEnvironment({ services: [probe] });
+  }, 120_000);
+
+  afterEach(async () => {
+    await cleanUpStartedServers(env.adminAPIBaseUrl());
+  });
+
+  afterAll(async () => {
+    await env?.stop();
+  });
+
+  it("registers the main endpoint and the mounted one as two deployments, each serving its own services", async () => {
+    await startWithDemo();
+    const adminBaseUrl = env.adminAPIBaseUrl();
+    expect(await register({ adminBaseUrl })).toEqual({ outcome: "registered-no-force" });
+    expect(await register({ adminBaseUrl, path: "/addons/demo" })).toEqual({ outcome: "registered-no-force" });
+
+    expect(await callObject(env.baseUrl(), "mountProbeCore", "k1", "get", null)).toBe("core ok");
+    expect(await callObject(env.baseUrl(), "addonDemoGate", "k1", "get", null)).toBe("demo ok");
+    const { host, port } = restateBindAddress();
+    const listed = await (await fetch(`${adminBaseUrl}/deployments`)).json() as { deployments: Array<{ uri?: string; services: Array<{ name: string }> }> };
+    const ours = listed.deployments
+      .filter((deployment) => deployment.uri?.startsWith(`http://${host}:${port}`))
+      .map((deployment) => ({ uri: deployment.uri?.replace(/\/$/, ""), services: deployment.services.map((service) => service.name) }));
+    expect(ours).toEqual(expect.arrayContaining([
+      { uri: `http://${host}:${port}`, services: ["mountProbeCore"] },
+      { uri: `http://${host}:${port}/addons/demo`, services: ["addonDemoGate"] },
+    ]));
+    expect(ours).toHaveLength(2);
+  }, 60_000);
+
+  it("refuses to register an address under the prefix that no mounted endpoint serves, so the main endpoint's services never move there", async () => {
+    await startWithDemo();
+    const adminBaseUrl = env.adminAPIBaseUrl();
+    expect(await register({ adminBaseUrl })).toEqual({ outcome: "registered-no-force" });
+
+    const refused = await register({ adminBaseUrl, path: "/addons/gone" });
+
+    expect(refused.outcome).toBe("unreachable");
+    expect(refused.detail).toMatch(/404/);
+    expect(await callObject(env.baseUrl(), "mountProbeCore", "k1", "get", null)).toBe("core ok");
+  }, 60_000);
+});
+
+// AII-2378: the server serves the add-ons' endpoints first and its main endpoint only once they have registered.
+describe("an endpoint server started in two phases, against a real server 1.7.10 (AII-2378)", () => {
+  const coreThing = restate.object({ name: "phasedProbeCore", handlers: { get: async () => "core ok" } });
+  const demoGate = restate.object({ name: "addonPhasedGate", handlers: { get: async () => "demo ok" } });
+  let env: BinaryEnvironment;
+
+  /** The server started in two phases with one add-on's endpoint mounted, and the map it reads, which the test owns. */
+  async function startPhased() {
+    const handlers = new Map([["demo", createRestateEndpointHandler([demoGate])]]);
+    const endpoints = await startOwn(() => startRestateEndpoints(undefined, { prefix: "/addons", handlers }), (started) => started.server);
+    return { endpoints, handlers };
+  }
+
+  beforeAll(async () => {
+    env = await startBinaryEnvironment({ services: [probe] });
+  }, 120_000);
+
+  afterEach(async () => {
+    await cleanUpStartedServers(env.adminAPIBaseUrl());
+  });
+
+  afterAll(async () => {
+    await env?.stop();
+  });
+
+  it("refuses the root until its main endpoint is served, registers an add-on meanwhile, and registers the root once served", async () => {
+    const { endpoints } = await startPhased();
+    const adminBaseUrl = env.adminAPIBaseUrl();
+    const early = await register({ adminBaseUrl });
+    expect(early.outcome).toBe("unreachable");
+    expect(early.detail).toMatch(/503/);
+
+    expect(await register({ adminBaseUrl, path: "/addons/demo" })).toEqual({ outcome: "registered-no-force" });
+    endpoints.serveMain([coreThing]);
+    expect(await register({ adminBaseUrl })).toEqual({ outcome: "registered-no-force" });
+
+    expect(await callObject(env.baseUrl(), "phasedProbeCore", "k1", "get", null)).toBe("core ok");
+    expect(await callObject(env.baseUrl(), "addonPhasedGate", "k1", "get", null)).toBe("demo ok");
+  }, 60_000);
+
+  it("stops serving an add-on whose endpoint is withdrawn from the map, so its address can no longer be registered", async () => {
+    const { handlers } = await startPhased();
+    handlers.delete("demo");
+
+    const refused = await register({ adminBaseUrl: env.adminAPIBaseUrl(), path: "/addons/demo" });
+
+    expect(refused.outcome).toBe("unreachable");
+    expect(refused.detail).toMatch(/404/);
+  }, 60_000);
+});
+
+// AII-2378: boot's own path, the add-on record serving and registering each contributing add-on through the real admin API,
+// holds the add-ons' promises where boot keeps them, not where a failure is reported.
+describe("add-on deployments at boot, against a real server 1.7.10 (AII-2378)", () => {
+  const coreThing = restate.object({ name: "bootProbeCore", handlers: { get: async () => "core ok" } });
+  let env: BinaryEnvironment;
+  let adminBaseUrl: string;
+
+  /** A loaded add-on whose one object answers with the add-on's name, built into its endpoint handler as startup's loader builds it. */
+  function addon(name: string, options: { refusedAtRegistration?: boolean } = {}): Extract<AddonLoadResult, { state: "loaded" }> {
+    const get = options.refusedAtRegistration
+      // The SDK builds a negative timeout, and Restate refuses it at registration (the AII-2378 probes).
+      ? restate.handlers.object.shared({ inactivityTimeout: -1 }, async () => `${name} ok`)
+      : async () => `${name} ok`;
+    const gate = restate.object({ name: gateOf(name), handlers: { get } });
+    return loadedAddon(makeAddonManifest({ name, services: [gate] }), { buildEndpointHandler: (services) => createRestateEndpointHandler(services as RestateService[]) });
+  }
+
+  /** The add-on's one object, named as the loader's naming rule asks. */
+  function gateOf(name: string): string {
+    return `addon${name[0].toUpperCase()}${name.slice(1)}Gate`;
+  }
+
+  /**
+   * Records the add-ons and runs boot's serving and registration with the real admin API, then serves the main endpoint and registers it.
+   * Returns once the cleanup of leftover deployments boot starts in the background has listed them and settled each removal, so none of its work outlives the test.
+   */
+  async function boot(results: AddonLoadResult[], options: { boundMs?: number; restartOf?: Booted } = {}): Promise<Booted> {
+    await loadAndRecordAddons({ load: async () => results });
+    let listing: Promise<unknown> = Promise.resolve();
+    const removals: Promise<unknown>[] = [];
+    let mounted: AddonEndpoints | undefined;
+    const endpoints = await serveAndRegisterAddons({
+      start: async (addonEndpoints) => {
+        mounted = addonEndpoints;
+        if (options.restartOf === undefined) {
+          return startOwn(() => startRestateEndpoints(undefined, addonEndpoints as MountedRestateEndpoints), (started) => started.server);
+        }
+        // A restart serves the new add-on endpoints at the same address. The first boot's server stays up and takes them into the map
+        // it reads on every request, since releasing its port and taking it again could hand the port to another test.
+        const served = options.restartOf.mounted.handlers as Map<string, unknown>;
+        served.clear();
+        for (const [id, handler] of addonEndpoints.handlers) served.set(id, handler);
+        return options.restartOf.endpoints;
+      },
+      register: (path) => register({ adminBaseUrl, path }),
+      registerByForce: (path) => registerByForce({ adminBaseUrl, path }),
+      boundMs: options.boundMs ?? 300_000,
+      deploymentsUnder: (prefix) => {
+        const listed = listDeploymentsUnder(prefix, { adminBaseUrl });
+        listing = listed;
+        return listed;
+      },
+      removeIfIdle: (deployment) => {
+        const removal = removeIdleDeployment(deployment, { adminBaseUrl });
+        removals.push(removal);
+        return removal;
+      },
+    });
+    endpoints.serveMain([coreThing]);
+    // A first boot registers the core anew. A restart registers it again at the same address with nothing open, so by force.
+    expect(await register({ adminBaseUrl })).toEqual({ outcome: options.restartOf === undefined ? "registered-no-force" : "registered-drained-force" });
+    // The cleanup starts each removal as soon as its listing answers, before this await resumes.
+    await listing;
+    await Promise.allSettled(removals);
+    if (mounted === undefined) throw new Error("boot started no endpoint server");
+    return { endpoints, mounted: options.restartOf?.mounted ?? mounted };
+  }
+
+  /** What a boot left serving: the endpoint server, and the add-on endpoints it reads on every request. */
+  interface Booted {
+    endpoints: Awaited<ReturnType<typeof startRestateEndpoints>>;
+    mounted: AddonEndpoints;
+  }
+
+  beforeAll(async () => {
+    initAddonRecordTables();
+    // The variant every other scenario file runs (VARIANTS in harness.ts), whose zero inactivity timeout suspends a waiting call at once.
+    env = await startBinaryEnvironment({ services: [probe], variant: "strict" });
+    adminBaseUrl = env.adminAPIBaseUrl();
+  }, 120_000);
+
+  afterEach(async () => {
+    await cleanUpStartedServers(adminBaseUrl);
+    await loadAndRecordAddons({ load: async () => [] });
+    dedup.getDb().exec("DELETE FROM addons; DELETE FROM addons_owned;");
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await env?.stop();
+  });
+
+  it("registers a dozen add-ons beside the core, each as a deployment of its own at /addons/<id>, and each answers from it", async () => {
+    const addons = Array.from({ length: 12 }, (_, index) => addon(`scale${index + 1}`));
+
+    await boot(addons);
+
+    expect((await listDeploymentsUnder("/addons", { adminBaseUrl })).map(({ path }) => path).sort())
+      .toEqual(addons.map((result) => addonDeploymentPath(result.manifest.id)).sort());
+    for (const result of addons) expect(await callObject(env.baseUrl(), gateOf(result.name), "k1", "get", null)).toBe(`${result.name} ok`);
+    expect(await callObject(env.baseUrl(), "bootProbeCore", "k1", "get", null)).toBe("core ok");
+  }, 120_000);
+
+  it("fails an add-on Restate refuses alone: its result is replaced and its endpoint withdrawn, while the core and the add-on beside it still answer", async () => {
+    const healthy = addon("healthy");
+    const refused = addon("refused", { refusedAtRegistration: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await boot([refused, healthy]);
+
+    expect(getAddonLoadResults()).toContainEqual(expect.objectContaining({ name: "refused", state: "failed", code: "invalid-manifest" }));
+    expect(contributingAddons()).toEqual([healthy]);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/^\[addons\] refused failed to load \(invalid-manifest\): its services could not be registered as a Restate deployment \(/));
+    expect((await register({ adminBaseUrl, path: addonDeploymentPath(refused.manifest.id) })).detail).toMatch(/404/);
+    expect((await listDeploymentsUnder("/addons", { adminBaseUrl })).map(({ path }) => path)).toEqual([addonDeploymentPath(healthy.manifest.id)]);
+    expect(await callObject(env.baseUrl(), "addonHealthyGate", "k1", "get", null)).toBe("healthy ok");
+    expect(await callObject(env.baseUrl(), "bootProbeCore", "k1", "get", null)).toBe("core ok");
+  }, 120_000);
+
+  it("registers an add-on whose own drain declines by force at its bound, parking the call to a handler it removed, which resumes once the handler returns", async () => {
+    const id = randomUUID();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    /** The add-on at one id, in a version with the handler that waits on an awakeable, or one without it. */
+    const drain = (withWait: boolean) => {
+      const handlers = {
+        get: async () => (withWait ? "drain with wait" : "drain without wait"),
+        awakeableId: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext) => ctx.get<string>("awakeable")),
+        ...(withWait ? {
+          wait: async (ctx: restate.ObjectContext) => {
+            const awakeable = ctx.awakeable<string>();
+            ctx.set("awakeable", awakeable.id);
+            return awakeable.promise;
+          },
+        } : {}),
+      };
+      return loadedAddon(makeAddonManifest({ id, name: "drain", services: [restate.object({ name: "addonDrainGate", handlers })] }), { buildEndpointHandler: (services) => createRestateEndpointHandler(services as RestateService[]) });
+    };
+    const forced = () => eventually(() => warn.mock.calls.flat().join("\n"), (logged) => logged.includes("[addons] drain's deployment registered by force"), { label: "drain's deployment to register by force" });
+
+    const first = await boot([drain(true)]);
+    const sent = await fetch(`${env.baseUrl()}/addonDrainGate/k1/wait/send`, { method: "POST", headers: { "content-type": "application/json" }, body: "null" });
+    const { invocationId } = await sent.json() as { invocationId: string };
+    const statusOf = async () => (await queryInvocations(adminBaseUrl, `id = '${invocationId}'`))[0]?.status;
+    try {
+      await eventually(statusOf, (status) => status === "suspended", { label: "the call to wait to suspend" });
+
+      // The next version drops `wait`, so its registration declines while the call is open, then registers by force at the bound.
+      await boot([drain(false)], { restartOf: first, boundMs: 1_000 });
+      await forced();
+      // Another key, since `get` is exclusive and would queue behind the parked call on `k1`.
+      expect(await callObject(env.baseUrl(), "addonDrainGate", "k2", "get", null)).toBe("drain without wait");
+      expect(await statusOf()).toBe("suspended");
+
+      // `wait` comes back: the next registration declines on the parked call as well, and registers by force at the bound again.
+      warn.mockClear();
+      await boot([drain(true)], { restartOf: first, boundMs: 1_000 });
+      await forced();
+      const awakeable = await callObject<string>(env.baseUrl(), "addonDrainGate", "k1", "awakeableId", null);
+      await fetch(`${env.baseUrl()}/restate/awakeables/${awakeable}/resolve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify("back") });
+
+      await eventually(statusOf, (status) => status === "completed", { label: "the parked call to complete" });
+      const [completed] = await queryInvocations(adminBaseUrl, `id = '${invocationId}'`);
+      expect(completed.completion_result).toBe("success");
+    } finally {
+      if (await statusOf() !== "completed") await killInvocation(adminBaseUrl, invocationId);
+    }
+  }, 120_000);
+
+  it("registers the core by force with a call open on it when only an add-on's tools changed, which the call survives, and declines without that rule", async () => {
+    const addonId = randomUUID();
+    /** The tool service startup builds, with the add-on's one tool in the version given. */
+    const toolsWith = (version: string) => createOrchestratorTools([loadedAddon(makeAddonManifest({ id: addonId, name: "demo", tools: {
+      demo_status: addonTool({ description: `demo status, ${version}`, input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [{ type: "text", text: version }] })),
+    } }), { buildAddonTool })]);
+    const waiterHandlers = {
+      wait: async (ctx: restate.ObjectContext) => {
+        const awakeable = ctx.awakeable<string>();
+        ctx.set("awakeable", awakeable.id);
+        return awakeable.promise;
+      },
+      awakeableId: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext) => ctx.get<string>("awakeable")),
+    };
+    const coreWaiter = restate.object({ name: "bootCoreWaiter", handlers: waiterHandlers });
+    const endpoints = await startOwn(() => startRestateEndpoints(undefined, { prefix: "/addons", handlers: new Map() }), (started) => started.server);
+    endpoints.serveMain([toolsWith("first"), coreWaiter]);
+    expect(await register({ adminBaseUrl, allowForce: allowForceForAddonTools })).toEqual({ outcome: "registered-no-force" });
+    const sent = await fetch(`${env.baseUrl()}/bootCoreWaiter/k1/wait/send`, { method: "POST", headers: { "content-type": "application/json" }, body: "null" });
+    const { invocationId } = await sent.json() as { invocationId: string };
+    const statusOf = async () => (await queryInvocations(adminBaseUrl, `id = '${invocationId}'`))[0]?.status;
+    try {
+      await eventually(statusOf, (status) => status === "suspended", { label: "the core's call to suspend" });
+
+      // A restart at the same address whose only change is the add-on's tool.
+      endpoints.serveMain([toolsWith("second"), coreWaiter]);
+      expect((await register({ adminBaseUrl })).outcome).toBe("declined-conflict");
+      expect(await register({ adminBaseUrl, allowForce: allowForceForAddonTools })).toEqual({ outcome: "registered-allowed-force", detail: "only add-on tools changed" });
+
+      // A restart that also changes a built-in service still waits for the open call, the rule or not.
+      endpoints.serveMain([toolsWith("third"), restate.object({ name: "bootCoreWaiter", handlers: { ...waiterHandlers, ping: async () => "pong" } })]);
+      expect((await register({ adminBaseUrl, allowForce: allowForceForAddonTools })).outcome).toBe("declined-conflict");
+
+      const awakeable = await callObject<string>(env.baseUrl(), "bootCoreWaiter", "k1", "awakeableId", null);
+      await fetch(`${env.baseUrl()}/restate/awakeables/${awakeable}/resolve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify("done") });
+      await eventually(statusOf, (status) => status === "completed", { label: "the core's call to complete" });
+      const [completed] = await queryInvocations(adminBaseUrl, `id = '${invocationId}'`);
+      expect(completed.completion_result).toBe("success");
+    } finally {
+      if (await statusOf() !== "completed") await killInvocation(adminBaseUrl, invocationId);
+    }
+  }, 120_000);
+
+  it("removes at the next boot the deployment of an add-on that no longer loads, keeps and names one with a call open on it, and registers the add-on that stays again", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stays = addon("stays");
+    const goes = addon("goes");
+    const busy = loadedAddon(makeAddonManifest({ name: "busy", services: [restate.object({ name: "addonBusyGate", handlers: {
+      wait: async (ctx: restate.ObjectContext) => ctx.awakeable<string>().promise,
+    } })] }), { buildEndpointHandler: (services) => createRestateEndpointHandler(services as RestateService[]) });
+    const first = await boot([stays, goes, busy]);
+    const sent = await fetch(`${env.baseUrl()}/addonBusyGate/k1/wait/send`, { method: "POST", headers: { "content-type": "application/json" }, body: "null" });
+    const { invocationId } = await sent.json() as { invocationId: string };
+    try {
+      await eventually(async () => (await queryInvocations(adminBaseUrl, `id = '${invocationId}'`))[0]?.status, (status) => status === "suspended", { label: "busy's call to suspend" });
+      warn.mockClear();
+
+      // The next boot loads only the add-on that stays, as when the other two folders leave the image.
+      await boot([stays], { restartOf: first });
+
+      expect((await listDeploymentsUnder("/addons", { adminBaseUrl })).map(({ path }) => path).sort())
+        .toEqual([addonDeploymentPath(stays.manifest.id), addonDeploymentPath(busy.manifest.id)].sort());
+      // The SDK warns too, building this test's main endpoint without identity keys.
+      expect(warn.mock.calls.flat().filter((line) => String(line).startsWith("[addons]")).sort()).toEqual([
+        `[addons] kept busy (${busy.manifest.id})'s leftover deployment, since 1 invocation(s) are still open on it. An admin can kill them, and the next boot removes it once none are`,
+        `[addons] removed goes (${goes.manifest.id})'s leftover deployment, since no add-on is served at it now and no invocation is open on it`,
+      ]);
+      expect(await callObject(env.baseUrl(), gateOf("stays"), "k1", "get", null)).toBe("stays ok");
+    } finally {
+      await killInvocation(adminBaseUrl, invocationId);
+    }
+  }, 120_000);
+
+  it("keeps at the next boot the deployment of an add-on that no longer loads while a delayed send to it waits, which would fail with no deployment to run on", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const later = addon("later");
+    const first = await boot([later]);
+    const sent = await fetch(`${env.baseUrl()}/${gateOf("later")}/k1/get/send?delay=600s`, { method: "POST", headers: { "content-type": "application/json" }, body: "null" });
+    const { invocationId } = await sent.json() as { invocationId: string };
+    try {
+      await eventually(async () => (await queryInvocations(adminBaseUrl, `id = '${invocationId}'`))[0]?.status, (status) => status === "scheduled", { label: "the delayed send to be scheduled" });
+      warn.mockClear();
+
+      // The next boot loads no add-on, as when the folder leaves the image.
+      await boot([], { restartOf: first });
+
+      expect((await listDeploymentsUnder("/addons", { adminBaseUrl })).map(({ path }) => path)).toEqual([addonDeploymentPath(later.manifest.id)]);
+      expect(warn.mock.calls.flat().filter((line) => String(line).startsWith("[addons]"))).toEqual([
+        `[addons] kept later (${later.manifest.id})'s leftover deployment, since 1 invocation(s) are still open on it. An admin can kill them, and the next boot removes it once none are`,
+      ]);
+    } finally {
+      await cancelInvocationIfLive(adminBaseUrl, invocationId);
+    }
+  }, 120_000);
 });

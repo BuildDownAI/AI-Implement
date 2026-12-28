@@ -7,6 +7,7 @@ import { createEndpointHandler } from "@restatedev/restate-sdk/node";
 import * as http2 from "node:http2";
 import * as net from "node:net";
 import type { AddressInfo } from "node:net";
+import { removeDeployment, runIntrospectionQuery } from "../../restate/admin-api.js";
 import { startBinaryEnvironment } from "./binary-environment.js";
 import type { BinaryEnvironment, BinaryEnvironmentOptions } from "./binary-environment.js";
 
@@ -404,4 +405,19 @@ export function gate<T = void>(label: string): Gate<T> {
     },
     isReached: () => reached,
   };
+}
+
+/**
+ * Removes every deployment registered at `address` (a server's `http://host:port`, its root and every path under it), then checks each is gone.
+ * A test that registers its own deployments calls this in its cleanup (docs/restate-testing.md), so a later test that reuses the port never meets them.
+ */
+export async function removeDeploymentsAt(adminBaseUrl: string, address: string): Promise<void> {
+  const rows = await runIntrospectionQuery(fetch, adminBaseUrl, "SELECT id, endpoint FROM sys_deployment");
+  const ours = rows.filter((row): row is { id: string; endpoint: string } => typeof row.id === "string" && typeof row.endpoint === "string"
+    && (row.endpoint === address || row.endpoint.startsWith(`${address}/`)));
+  for (const { id } of ours) {
+    await removeDeployment(id, { adminBaseUrl });
+    const response = await fetch(`${adminBaseUrl}/deployments/${encodeURIComponent(id)}`);
+    if (response.status !== 404) throw new Error(`deployment ${id} at ${address} must be removed, but GET answers HTTP ${response.status}`);
+  }
 }

@@ -100,7 +100,7 @@ export interface ImplementationRunProductionInput {
   /** The full config: the launch functions read from it. */
   config: AppConfig;
   /** The Restate request-identity public key (`restateSidecar.identityKey`), the same value
-   *  `startRestateEndpoint` receives. Launches local ImplementationRun runners in
+   *  `startRestateEndpoints` receives. Launches local ImplementationRun runners in
    *  serve mode. It is the public half, not a secret. */
   restateIdentityKey?: string;
   /** Maps a team key to its mapping. Defaults to `getMappings()[teamKey]`. */

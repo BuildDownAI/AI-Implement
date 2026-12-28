@@ -2256,7 +2256,7 @@ describe("an add-on's tools in the service startup builds (Restate, AII-2377)", 
       demo_status: addonTool({ description: "demo status", input: z.object({}), role: "user", operation: "read" }, async () => ({ content: [{ type: "text", text: "demo status ran" }] })),
       demo_admin: addonTool({ description: "demo admin read", input: z.object({}), role: "admin", operation: "read" }, async () => ({ content: [{ type: "text", text: "demo admin ran" }] })),
     };
-    const service = createOrchestratorTools([loadedAddon(makeAddonManifest({ id: addonId, name: "demo", tools: declared }), buildAddonTool)]);
+    const service = createOrchestratorTools([loadedAddon(makeAddonManifest({ id: addonId, name: "demo", tools: declared }), { buildAddonTool })]);
     environments = await startVariants([service]);
   }, 60_000);
 

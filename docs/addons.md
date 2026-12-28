@@ -1,6 +1,6 @@
 # Add-ons
 
-An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled. The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons and records each one that loads, in the add-on record (`src/addon-record.ts`). An add-on can declare tools in its manifest ([Tools](#tools)), which the orchestrator serves through both tool doors. Later changes let it contribute Restate services, tables and admin pages, each with a section here.
+An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled, apart from its Restate deployment, which boot removes once no call is open on it, keeping its services' state ([Restate services](#restate-services)). The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons and records each one that loads, in the add-on record (`src/addon-record.ts`). An add-on can declare tools in its manifest ([Tools](#tools)), which the orchestrator serves through both tool doors, and Restate services ([Restate services](#restate-services)), which it registers as a Restate deployment of the add-on's own. Later changes let it contribute tables and admin pages, each with a section here.
 
 ## Where an add-on lives
 
@@ -30,6 +30,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | `description` | What enabling the add-on does, in one or two sentences for an operator | Not empty |
 | `orchestratorMajor` | The orchestrator major version the add-on was built for | A whole number, equal to the running orchestrator's major |
 | `tools` | The add-on's tools, by their full names | Optional. Each name is the add-on's name, an underscore, then lowercase letters, digits and underscores, at most 64 characters. Each value is what `addonTool()` returns, the tool's options and its handler, which the host builds as the add-on loads ([Tools](#tools)) |
+| `services` | The add-on's Restate services, virtual objects and workflows | Optional. Each is named `addon`, then the add-on's name with its first letter in upper case, then an upper case letter and only letters and digits, such as `addonReleaseGate` for the `release` add-on. The host builds them into an endpoint of their own as the add-on loads ([Restate services](#restate-services)) |
 
 **The id.** The author writes it when the add-on is created, with `node -e "console.log(crypto.randomUUID())"`, which prints a lowercase UUID, so two ids compare as plain strings. It never changes, even when the add-on's name or title does. A name can be used again once an add-on is uninstalled, and the id keeps the two add-ons apart.
 
@@ -39,7 +40,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 
 ## What the loader gives
 
-`loadAddons(options?)` returns one result per folder under its root, sorted by folder name. A result is `loaded`, with the manifest and its tools as the host built them (`toolHandlers`, by their full names), or `failed`, with a failure code, its error text and, once the manifest was read, the add-on's `id`, so the add-on record can be matched to a folder that failed. The loader never throws because of an add-on's own fault.
+`loadAddons(options?)` returns one result per folder under its root, sorted by folder name. A result is `loaded`, with the manifest, its tools as the host built them (`toolHandlers`, by their full names) and, when it declares services, the endpoint handler the host built from them (`endpointHandler`), or `failed`, with a failure code, its error text and, once the manifest was read, the add-on's `id`, so the add-on record can be matched to a folder that failed. The loader never throws because of an add-on's own fault.
 
 | What the loader finds | Result |
 | -- | -- |
@@ -57,6 +58,9 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | A manifest with tools, when the loader is not told which names the tool doors answer | `failed`, `tool-conflict`, labeled `add-on tools (orchestrator fault):` |
 | A manifest with a tool that cannot be built from its declaration | `failed`, `invalid-manifest`, naming the tool and the builder's error |
 | A manifest with tools, when the loader is not given the add-on tool builder | `failed`, `invalid-manifest`, labeled `add-on tools (orchestrator fault):` |
+| A manifest with a service that is misnamed | `failed`, `invalid-manifest`, naming the service's name and the rule |
+| A manifest whose services cannot be built into one endpoint, such as a value that is not a Restate definition, or two services with one name | `failed`, `invalid-manifest`, `services: cannot be built into a Restate endpoint (<error>)` |
+| A manifest with services, when the loader is not given the endpoint builder | `failed`, `invalid-manifest`, labeled `add-on services (orchestrator fault):` |
 | Two folders whose manifests are otherwise valid and give the same `id` | Both `failed`, `duplicate-id`, each naming the other folder |
 | A valid manifest | `loaded` |
 
@@ -66,7 +70,7 @@ Two folders with one id are almost always a folder copied to start a new add-on,
 
 `AddonLoadFailure` also holds `name-in-use` and `renamed`, which the loader never gives. The add-on record sets them at startup ([The add-on record](#the-add-on-record)).
 
-Each option of `loadAddons` defaults to the real value, except `isReservedToolName` and `buildAddonTool`, which its caller passes from the tools module, since the loader cannot import Restate code ([Tools](#tools)). A test passes its own:
+Each option of `loadAddons` defaults to the real value, except `isReservedToolName`, `buildAddonTool` and `buildEndpointHandler`, which its caller passes from the tools module and the endpoint module, since the loader cannot import Restate code ([Tools](#tools), [Restate services](#restate-services)). Startup assembles the three in one place. A test passes its own:
 
 | Option | Default |
 | -- | -- |
@@ -76,6 +80,7 @@ Each option of `loadAddons` defaults to the real value, except `isReservedToolNa
 | `importTimeLimitMs` | `ADDON_IMPORT_TIME_LIMIT_MS`, 30,000 |
 | `isReservedToolName` | None, so an add-on that has tools fails as `tool-conflict` ([Tools](#tools)) |
 | `buildAddonTool` | None, so an add-on that has tools fails as `invalid-manifest` ([Tools](#tools)) |
+| `buildEndpointHandler` | None, so an add-on that has services fails as `invalid-manifest` ([Restate services](#restate-services)) |
 
 ## One add-on never holds up another
 
@@ -96,7 +101,7 @@ Two tables hold the record:
 | Table | One row per | Holds |
 | -- | -- | -- |
 | `addons` | Add-on that has loaded, by its `id` | The name it last loaded with, its state (`disabled`, `enabled` or `uninstalled`), when it was first and last seen, and when and by whom its state last changed |
-| `addons_owned` | Thing an add-on owns | The owner's `id`, the kind (`table` or `restate-service`) and the name. It stays empty until add-ons declare tables and Restate services |
+| `addons_owned` | Thing an add-on owns | The owner's `id`, the kind (`table` or `restate-service`) and the name. Nothing writes it yet. A later change records an add-on's tables and Restate services here, so an uninstall can still name them once the add-on's folder and its deployment are gone ([Restate services](#restate-services)) |
 
 Neither table has a CHECK constraint on its values, since widening a CHECK list later rebuilds the table ([sqlite-schema.md](sqlite-schema.md#openrouter-check-constraint-rebuilds-aii-1883)). The module writes only the values its types allow.
 
@@ -115,7 +120,7 @@ What startup does with each add-on, by the first row that matches:
 | An add-on loads, and has no row | Recorded as `disabled`, first and last seen now |
 | An add-on loads, and has a row | Its state kept, and its name and the time it was last seen updated |
 | An add-on fails to load | Nothing is written. An add-on is recorded only once it loads, and a manifest that cannot be read gives no id to record it by. The load results and the log carry its failure |
-| A recorded add-on's folder is gone | Its row stays as it was, and so does what it owns, until an uninstall |
+| A recorded add-on's folder is gone | Its row stays as it was, and so does what it owns, until an uninstall. Its Restate deployment is the exception: boot removes it once no call is open on it, and its services' state stays ([Restate services](#restate-services)) |
 
 **A rename waits for an admin.** An add-on's name is the prefix of everything it adds, so a rename recorded silently would leave its tables and Restate services under the old name, and free that name for another add-on to take them over. A recorded add-on that loads under a new name does not load until its rename is confirmed, an admin action a later change adds. An uninstalled add-on owns nothing, so it may come back under any name.
 
@@ -155,6 +160,30 @@ In every row, a caller `tool()`'s checks refuse gets its `forbidden: …` result
 - a write journals its side effect with `ctx.run(` or an object client call;
 - a write a user may call fails until an operator decides on it, recorded in ADR 015 as `unpark_issue` was, and it is added to the test's `ADDON_USER_WRITES`;
 - the tool file never imports `addon.ts`, which imports it back, so the two would load in a cycle.
+
+## Restate services
+
+Restate services are an add-on's second contribution point. Each contributing add-on's services, virtual objects and workflows are a Restate deployment of their own, served on the orchestrator's one endpoint server under `/addons/<id>`, so a fault in one add-on's services, when they are built or registered, and the wait for its own open calls stay with that add-on. A caller reaches an add-on's service by its name, as it reaches a built-in one.
+
+**Declaring a service.** An add-on defines each one in its `restate/` folder with the SDK (`restate.service`, `restate.object` or `restate.workflow`) and lists it in its manifest's `services`. Each name is `addon`, then the add-on's name with its first letter in upper case, then an upper case letter and only letters and digits (`servicesSchema`, `src/addon-loader.ts`), so no two add-ons' services share a name, and `restate-boundary.test.ts` fails any definition outside `src/addons/` named `addon…` in any case, and any two definitions in `src/` outside the tests that share a name.
+
+**Built as the add-on loads.** Once a manifest's services pass the naming rule, the loader builds them, alone, into one endpoint handler with its `buildEndpointHandler` option, and a loaded result carries it as `endpointHandler`. Startup passes `createRestateEndpointHandler` (`src/restate/endpoint.ts`) with the orchestrator's request identity keys, the ones the main endpoint uses, so the add-on's endpoint checks requests as the main endpoint does. A value that is not a Restate definition, or two services with one name, which the builder refuses because the SDK would keep the last and drop the other unseen, fails the add-on as `invalid-manifest`, so a broken add-on never stops boot.
+
+**Served and registered before the tool service.** At boot, the endpoint server starts in two phases (`startRestateEndpoints`, `src/restate/endpoint.ts`). It first serves each contributing add-on's endpoint under `/addons/<id>`, keyed by the add-on's id so an add-on that reuses an uninstalled one's name never registers over that one's deployment, while its root answers 503. `serveAndRegisterAddons` (`src/addon-record.ts`) registers each add-on's deployment at its path, side by side (`register()`, `src/restate/admin-api.ts`). Only then does startup build the tool service from the add-ons still contributing, serve the main endpoint and register the core. So the core's registration waits for each add-on's first registration to answer, never for an add-on's drain (below). Each `register()` makes at most four admin calls of 10 seconds each, so a slow admin API holds the core up to about 40 seconds. A path under `/addons/` that no add-on serves answers 404, so Restate never registers the main endpoint's services at such a path.
+
+| An add-on's registration | What follows |
+| -- | -- |
+| Registered | It contributes its services and its tools |
+| Refused, or the admin API does not answer | It fails as `invalid-manifest`, `its services could not be registered as a Restate deployment (<Restate's message>)`, logged as `[addons] <name> failed to load (invalid-manifest): …`. Its endpoint is withdrawn, so its path answers 404, and it contributes nothing more, its tools included |
+| Declined, because its services changed while calls are open on its old deployment | It keeps contributing, since its new code already serves at its path. It retries `ADDON_DRAIN_RETRIES` (5) times, spread evenly across the core's boot limit (`RESTATE_BOOT_DEADLINE_MS`, 5 minutes, so once a minute), then registers by force (`registerByForce`, `src/restate/admin-api.ts`). It logs one `[addons]` line when it starts waiting and one when the wait ends. Boot never waits for it |
+
+**A registration by force parks calls.** A call to a handler the new version removed stays parked: `suspended` when it was waiting, or `backing-off`, retrying, when a restart cut it off while it ran. An admin can kill it, and it resumes when a later version brings the handler back. The add-on's other calls carry on. A delayed send whose timer has not fired is the exception when the new version drops its whole service: it fails for good when it fires, and nothing counts it before the registration yet. A refusal during the retries only logs (`[addons] <name>'s deployment was refused while it waited: …`), since the add-on's tools are already built.
+
+**When an add-on's folder leaves the image, or it no longer loads.** Its deployment stays registered, with nothing serving its path. Once the add-ons have registered, boot removes each deployment under `/addons/` at its own address that no add-on is served at: one whose add-on is uninstalled, whose folder is gone, that failed to load or was refused, or that no longer declares services. It removes one only when no call is open on it, counted as `register()` counts them, with delayed sends whose timer has not fired counted too, since a send that fires once its deployment is gone finds nothing to run it and fails for good (`listDeploymentsUnder` and `removeIdleDeployment`, `src/restate/admin-api.ts`). It keeps and names each other one, `[addons] kept <name> (<id>)'s leftover deployment, since <n> invocation(s) are still open on it…`. An admin can kill those calls, and the next boot removes the deployment once none are open. Removing a deployment keeps its objects' state, so an add-on that comes back at its path finds its state again. This runs in the background, so boot never waits for it, and a leftover deployment never holds the core's registration, which counts only the core's own deployment's calls.
+
+**The core's registration and add-on tools.** An add-on's tools stay in the one tool service, in the core's deployment. A restart whose only change is to add-on tools registers the core by force even with calls open, answering `registered-allowed-force` (`allowForceForAddonTools`, `src/restate/tools.ts`), since a cut-off tool call is killed or runs once more ([restate.md](restate.md#register-the-sdk-endpoint-without-force-and-force-only-after-draining-or-for-a-stated-reason)).
+
+**What the add-on record imports.** `src/addon-record.ts` may not import Restate code, so startup hands it the admin-API client's functions, and it names their answers from `src/restate-admin-answers.ts`, which has no Restate import.
 
 ## The import rules
 

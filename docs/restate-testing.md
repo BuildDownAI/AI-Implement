@@ -31,7 +31,7 @@ import { VARIANTS, callService, startVariants, stopAll } from "./harness.js";
 
 | Export | What it is |
 |---|---|
-| `VARIANTS` | Two ways to configure the server: `alwaysReplay` and `disableRetries`. Each entry is a one-element `[label]` tuple |
+| `VARIANTS` | The one server configuration, `strict`: immediate journal replay (an inactivity timeout of 0 s, so a waiting call suspends at once) with one attempt, killed after it. A scenario that exercises engine retries uses `startRetryEnabled` instead. Each entry is a one-element `[label]` tuple |
 | `startVariants(services)` | Boots one `restate-server` per variant with `startBinaryEnvironment`, registering exactly the services passed. Returns a `Map<label, environment>` |
 | `stopAll(environments)` | Stops every server. Always called from `afterAll` |
 | `callService`, `callObject`, `callWorkflow` | POST helpers that build the ingress URL the way `@restatedev/restate-sdk-clients` does (`/<service>/<handler>`, `/<object>/<key>/<handler>`) and read the response with the empty-body rule |
@@ -167,10 +167,10 @@ The scenario runs set the Restate SDK log level to `WARN` (`vitest.restate.confi
 One runtime serves every scenario file (AII-914, AII-1195): `src/__tests__/restate/binary-environment.ts` spawns the `@restatedev/restate-server` platform binary that `RestateSidecar` runs in production, on three loopback ports with a temp base directory, with `RESTATE_LISTEN_MODE=tcp` because the default unix sockets under that directory overflow macOS's 104-byte `SUN_LEN` with its long `os.tmpdir()`. No Docker, so it works in a dispatched runner. The earlier Docker-container runtime and its `RESTATE_TEST_RUNTIME` switch are gone; the variable is ignored. A missing platform binary throws `RestateBinaryNotFoundError`; there is no fallback. `startedRestateServer.restart()` restarts the server child process. Things that trip a first-time author:
 
 - A deployment's handler metadata is empty until a handler has been invoked once in that environment. Call the handler, then read `GET <adminAPIBaseUrl>/services/<name>`.
-- Restate answers registration for a known URI with the old deployment and the old services. A test that registers its own deployment checks that the answer lists the expected service. Remove the deployment in cleanup with `removeDeployment`. See `runner-service.restate.test.ts`.
+- Restate answers registration for a known URI with the old deployment and the old services. A test that registers its own deployment checks that the answer lists the expected service. Remove the deployment in cleanup with `removeDeployment`, or every deployment at a server's address with `removeDeploymentsAt` in `harness.ts`, which checks each removal answers 404. See `runner-service.restate.test.ts` and `endpoint.restate.test.ts`.
 - The `disableRetries` variant fails a throwing handler at once. A scenario that needs a retry to succeed runs against `alwaysReplay` only, with a comment.
 - Module-level setters (`setKgMemoryProvider`, `setActiveKgRefresh`, `setProviderRegistry`, `setRefreshAuthority`) are process globals. Set them in `beforeAll` or the test, and reset them in `afterEach` where a test changes them.
-- `startVariants` hosts the services on its own endpoint and is what every other file in this folder uses. `startRestateEndpoint` and `restateServices()` in `src/restate/endpoint.ts`, with `register` in `src/restate/admin-api.ts`, are the one exception: `endpoint.restate.test.ts` (AII-727, below) starts a binary with a probe service specifically so it can call those functions directly, rather than going through the harness's own internal registration.
+- `startVariants` hosts the services on its own endpoint and is what every other file in this folder uses. `startRestateEndpoint` and `restateServices()` in `src/restate/endpoint.ts`, with `register` in `src/restate/admin-api.ts`, are the one exception: `endpoint.restate.test.ts` (AII-727, below) starts a binary with a probe service specifically so it can call those functions directly, rather than going through the harness's own internal registration. Its AII-2378 describes also start the two-phase server (`startRestateEndpoints`) and drive boot's add-on path (`serveAndRegisterAddons`) with the real admin API. Each of their tests starts a server of its own and removes every deployment at that server's address in its own cleanup, and a restart serves the next version through the same server's mounted map, so no port is released and taken again.
 
 ## Registration against a real server (AII-727, AII-1195)
 
@@ -486,6 +486,7 @@ hygiene test enforces this; the seams in use are:
 | Review-fix collection window (5 s) and run-status tick (60 s) | `timing` argument of `createProductionReviewFixServices` (`collectionWindowMs`, `runStatusTickMs`) | `review-fix-managed.restate.test.ts` |
 | Waits between scrub attempts (2 + 4 + 8 + 10 s) | `scrubInitialRetryMsOverride` on `FlyMachineProfileDeps` | `fly-machine-profile.restate.test.ts` |
 | Server invoker timeouts (one minute each by default) | `invokerTimeouts` option of `startVariants` / `startBinaryEnvironment` | `self-deploy.restate.test.ts`: the build outlasts two-second server timeouts, so only the `apply` handler's own timeouts keep it alive |
+| An add-on drain's bound (5 minutes, the core's boot limit) | `boundMs` in `serveAndRegisterAddons`' dependencies, which startup sets to `RESTATE_BOOT_DEADLINE_MS` rather than leaving unset | `endpoint.restate.test.ts`: the drain registers by force at a 1 s bound |
 
 A scenario that shortens the server's timeouts to prove a handler's own must fail when the handler's are removed: without
 `inactivityTimeout` and `abortTimeout` on `SelfDeploy.apply`, the server aborts the build and the scenario sees a second

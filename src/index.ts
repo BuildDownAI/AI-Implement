@@ -79,7 +79,7 @@ import { allowlistHasNoAdmin, initAccessEntriesTable } from "./access-entries.js
 import { initAccessAuditTable } from "./access-audit.js";
 import { initAuthEventsTable } from "./mcp-auth-events.js";
 import { initAccessPageGrantsTable } from "./access-page-grants.js";
-import { contributingAddons, initAddonRecordTables, loadAndRecordAddons } from "./addon-record.js";
+import { contributingAddons, initAddonRecordTables, loadAndRecordAddons, serveAndRegisterAddons } from "./addon-record.js";
 import { loadAddons } from "./addon-loader.js";
 import { createModelAuthRoutes } from "./model-auth-routes.js";
 import { createAgentConfigAdminDeps, getModelAuthRuntime, type ModelAuthRuntime } from "./model-auth-runtime.js";
@@ -162,8 +162,8 @@ import type { KgRefreshIngressClient } from "./restate/kg-refresh-production.js"
 import { createKgRefreshIngressClient } from "./restate/kg-refresh-production.js";
 import { RestateSidecar } from "./restate/server.js";
 import { handleRestateUiRequest } from "./restate/ui-proxy.js";
-import { startRestateEndpoint, restateServices } from "./restate/endpoint.js";
-import { register as registerRestateEndpoint } from "./restate/admin-api.js";
+import { startRestateEndpoint, startRestateEndpoints, restateServices, createRestateEndpointHandler, resolveIdentityKeys, type MountedRestateEndpoints, type RestateService } from "./restate/endpoint.js";
+import { listDeploymentsUnder, register as registerRestateEndpoint, registerByForce as registerRestateEndpointByForce, removeIdleDeployment } from "./restate/admin-api.js";
 import {
   getRestateRetentionDays,
   getVolumeSnapshotRetentionDays,
@@ -184,7 +184,7 @@ import { createProductionPlanningRunServices, PLANNING_CONTEXT_ISSUE_TITLE_KEY, 
 import { PLANNING_CONTEXT_LESSON_QUERIES_KEY } from "./restate/planning-run-workflow.js";
 import { createPlanningAdmissionTerminationHook, createPlanningRunIngressClient } from "./restate/planning-run-client.js";
 import { setKgRefreshToolDeps, setKgGraphSourceToolDeps, STARDOG_TEST_PAUSE_MS, type KgGraphSourceToolDeps } from "./restate/tools.js";
-import { setGithubWebhookToolDeps, createOrchestratorTools, buildAddonTool, isReservedToolName } from "./restate/tools.js";
+import { setGithubWebhookToolDeps, createOrchestratorTools, buildAddonTool, isReservedToolName, allowForceForAddonTools } from "./restate/tools.js";
 import { createStardogClient } from "./stardog-client.js";
 import { isRemoteKgStore, KG_DIR } from "./kg-sidecar.js";
 import { setKgGraphSource, type KgGraphSource } from "./kg-graph-source.js";
@@ -194,7 +194,7 @@ import { checkPipelineSchedules } from "./restate/pipeline-schedule.js";
 import { checkKgSidecarHealth, probeKgSidecarAfterBoot } from "./restate/kg-sidecar-health.js";
 import { checkDiskSpace } from "./restate/disk-space.js";
 import { machineReaperFor, sweepMachines } from "./restate/machine-reaper.js";
-import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate/admin-api.js";
+import type { RestateRegisterOutcome, RestateRegisterResult } from "./restate-admin-answers.js";
 import { resolveReviewProcess } from "./review-process.js";
 import { createProductionTrackerExportServices, createTrackerExportIngressClient } from "./restate/tracker-export.js";
 import { MAX_PUBLICATION_BYTES, createPostPushReviewPublication, createProductionPostPushReviewPublicationDependencies } from "./restate/post-push-review-publication.js";
@@ -4358,6 +4358,7 @@ function restateRegistrationStatusFor(outcome: RestateRegisterOutcome): RestateR
   switch (outcome) {
     case "registered-no-force":
     case "registered-drained-force":
+    case "registered-allowed-force":
       return { state: "registered" };
     case "declined-conflict":
       return { state: "declined-conflict" };
@@ -4776,7 +4777,15 @@ async function main(): Promise<void> {
 
   // The loader never throws for an add-on's own fault, so startup goes on whatever the add-ons do.
   // It checks each add-on tool's name and handler with the tools module's own rules.
-  await loadAndRecordAddons({ load: () => loadAddons({ isReservedToolName, buildAddonTool }) });
+  // It builds each add-on's services into an endpoint handler of their own with the core's identity keys, since that handler is the one served.
+  // The cast is checked by the build itself, which throws for anything that is not a service, object or workflow definition.
+  await loadAndRecordAddons({
+    load: () => loadAddons({
+      isReservedToolName,
+      buildAddonTool,
+      buildEndpointHandler: (services) => createRestateEndpointHandler(services as RestateService[], resolveIdentityKeys(restateSidecar.identityKey)),
+    }),
+  });
 
   const config = loadConfig();
   const graph = getStardogValues();
@@ -4972,8 +4981,22 @@ async function main(): Promise<void> {
   const mergeCapture = createMergeCapture({ appId: config.githubAppId,
     privateKey: config.githubAppPrivateKey, getInstallationToken, getAppSlug, capturePrMerge, markCaptureGone });
   const restateRegistration = createRestateRegistrationGate(() => shuttingDown, {
-    startRestateEndpoint: () => startRestateEndpoint([...restateServices(createOrchestratorTools(contributingAddons())), claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices, machineReaperFor(() => reaperConfig(config))], restateSidecar.identityKey),
-    registerRestateEndpoint,
+    // The add-ons' endpoints are served and registered first, so an add-on whose registration is refused is withdrawn
+    // before the tool service is built from the add-ons still contributing. The root answers 503 until then.
+    startRestateEndpoint: async () => {
+      const endpoints = await serveAndRegisterAddons({
+        // The loader built each add-on's endpoint handler with startup's builder, whose type its result cannot name.
+        start: (addonEndpoints) => startRestateEndpoints(restateSidecar.identityKey, addonEndpoints as MountedRestateEndpoints),
+        register: (path) => registerRestateEndpoint({ path }),
+        registerByForce: (path) => registerRestateEndpointByForce({ path }),
+        boundMs: RESTATE_BOOT_DEADLINE_MS,
+        deploymentsUnder: listDeploymentsUnder,
+        removeIfIdle: removeIdleDeployment,
+      });
+      endpoints.serveMain([...restateServices(createOrchestratorTools(contributingAddons())), claudeReviewStart, mergeCapture, claudeReviewRepair, ...reviewFixServices, ...kgServices, ...kgSwitchLockServices, ...planningRunServices, ...implementationRunServices, ...lateExternalReviewServices, postPushReviewPublication, ...trackerExportServices, ...selfDeployServices, machineReaperFor(() => reaperConfig(config))]);
+    },
+    // A change limited to add-on tools never holds the core's registration: a cut-off tool call is killed or runs once more.
+    registerRestateEndpoint: () => registerRestateEndpoint({ allowForce: allowForceForAddonTools }),
     refreshCache: () => refreshRunnerBackendCache({ readFlyMachines: readFlyMachinesViaAdminQuery }),
     cacheLoaded: () => getRunnerBackendSource() === "restate",
     onRegistered: async () => {

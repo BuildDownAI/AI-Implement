@@ -1,8 +1,9 @@
 // The client for the Restate server's admin API, and the endpoint's bind address it registers.
-// It registers this process's endpoint and a runner's, runs the introspection queries,
-// purges an invocation and removes a deployment.
+// It registers this process's endpoints and a runner's, runs the introspection queries,
+// purges an invocation, and lists and removes deployments.
 // It imports no service, so any module can use it without reaching `endpoint.ts`,
 // whose service list imports every service.
+import type { IdleRemovalResult, RegisteredDeployment, RestateForcedRegisterResult, RestateRegisterResult } from "../restate-admin-answers.js";
 import { RESTATE_ADMIN_BASE_URL } from "./server.js";
 
 const DEFAULT_HOST = "127.0.0.1";
@@ -21,23 +22,20 @@ export function restateBindAddress(): RestateBindAddress {
   return { host, port };
 }
 
-export type RestateRegisterOutcome =
-  | "registered-no-force"
-  | "registered-drained-force"
-  | "declined-conflict"
-  | "unreachable";
-
-export interface RestateRegisterResult {
-  outcome: RestateRegisterOutcome;
-  detail?: string;
+/** What the count of open invocations leaves out, or takes in beside the usual. */
+export interface OpenInvocationsOptions {
+  /** One invocation not to count: the caller's own, when it asks from inside a Restate call. */
+  excludeInvocationId?: string;
+  /** Counts delayed sends whose timer has not fired, which a removal must wait for, since nothing serves them once their deployment is gone. */
+  countScheduled?: boolean;
 }
 
-/** Signature of the drain check `register()` runs on a META0004 conflict before forcing. */
+/** Signature of the count of open invocations that `register()` reads before forcing, and `removeIdleDeployment()` before removing. */
 export type QueryNonCompletedInvocations = (
   fetchImpl: typeof fetch,
   adminBaseUrl: string,
   uri: string,
-  excludeInvocationId?: string,
+  options?: OpenInvocationsOptions,
 ) => Promise<number | null>;
 
 /** For testing: override the admin API base URL, the fetch implementation, and the drain check. */
@@ -45,6 +43,13 @@ export interface RegisterDeps {
   adminBaseUrl?: string;
   fetchImpl?: typeof fetch;
   queryNonCompletedInvocations?: QueryNonCompletedInvocations;
+  /** The deployment's path on the endpoint server: a mounted endpoint's (`startRestateEndpoints`), or none for the main endpoint at the root. */
+  path?: string;
+  /**
+   * The caller's rule for a change that may register by force while invocations are still open, given the manifest Restate knows and the one its dry run re-read.
+   * It answers why the change may, or nothing when the change has to drain first.
+   */
+  allowForce?: (known: Record<string, unknown>, candidate: Record<string, unknown>) => string | undefined;
 }
 
 const META0004_CONFLICT = "META0004";
@@ -99,7 +104,7 @@ export function sqlQuote(value: string): string {
 
 /**
  * Counts non-completed invocations pinned to the deployment currently registered at `uri` —
- * the deployment a forced re-registration would replace. Verified against the pinned 1.7.10
+ * the deployment a forced re-registration would replace, or a removal remove. Verified against the pinned 1.7.10
  * admin API (2026-09-25, spawned locally from the @restatedev/restate-server platform binary
  * this repo already depends on): `POST {adminBaseUrl}/query` with an `Accept: application/json`
  * header runs a DataFusion SQL statement over the server's introspection tables and answers
@@ -107,31 +112,33 @@ export function sqlQuote(value: string): string {
  * need `apache-arrow`, an undeclared transitive dependency (once pulled in only by a
  * since-removed test devDependency) this production module has no business on.
  *
- * `sys_deployment.endpoint` holds the registered URI with a trailing slash this module's own
- * `uri` never carries, so both forms are matched. Restate 1.7.10 does not always set
- * `pinned_deployment_id`: a running handler suspended on an awakeable has
+ * `sys_deployment.endpoint` holds the root's URI with a trailing slash this module's own `uri`
+ * never carries, and a path's without one, so both forms are matched.
+ * Restate 1.7.10 does not always set `pinned_deployment_id`: a running handler suspended on an awakeable has
  * `last_attempt_deployment_id` instead, while an exclusive handler queued behind it has
  * neither deployment ID yet. For that last case, `sys_service` maps its target service
  * to the deployment currently serving it. Count all three forms, scoped to deployments
  * registered at this URI. `status != 'completed'` covers every other
  * non-terminal state (pending, ready, running, backing-off, suspended, paused) with one
- * comparison rather than an enumerated allowlist. `scheduled` is deliberately excluded: it is
- * a delayed send whose timer has not fired, so it has no journal and no pinned deployment, and
+ * comparison rather than an enumerated allowlist. `scheduled` is excluded unless the caller asks for it:
+ * it is a delayed send whose timer has not fired, so it has no journal and no pinned deployment, and
  * when it fires it starts as a new invocation on whichever deployment then serves the service.
- * Counting it would hold a deploy for the whole delay (AII-1031). A suspended `KgRepo.watch`
- * is not scheduled but non-completed, so it counts: a live or paused refresh holds the drain (AII-1297). Persistent Virtual Object state lives in the separate
- * `state` table and never appears in `sys_invocation`, so it is never counted — durable state
- * alone is not active work (AII-721).
+ * Counting it would hold a deploy for the whole delay (AII-1031). A removal counts it (`countScheduled`),
+ * since once the deployment is gone no deployment serves the service, and the send fails when it fires
+ * ("no deployment was found to process the invocation", restate-server 1.7.10, 2026-12-27).
+ * A suspended `KgRepo.watch` is not scheduled but non-completed, so it counts: a live or paused refresh holds the drain (AII-1297).
+ * Persistent Virtual Object state lives in the separate `state` table and never appears in `sys_invocation`,
+ * so it is never counted — durable state alone is not active work (AII-721).
  *
  * A query error, a non-2xx response, or a response shape this function doesn't recognize all
  * resolve to `null` ("unknown"); `register()` treats that the same as a nonzero count and
- * declines the force. No deployment registered yet at `uri` resolves to `0` — nothing to drain.
+ * declines the force, and `removeIdleDeployment()` keeps the deployment. No deployment registered yet at `uri` resolves to `0` — nothing to drain.
  */
 export async function queryNonCompletedInvocations(
   fetchImpl: typeof fetch,
   adminBaseUrl: string,
   uri: string,
-  excludeInvocationId?: string,
+  options: OpenInvocationsOptions = {},
 ): Promise<number | null> {
   try {
     const normalized = uri.replace(/\/+$/, "");
@@ -141,8 +148,8 @@ export async function queryNonCompletedInvocations(
     const rows = await runIntrospectionQuery(
       fetchImpl,
       adminBaseUrl,
-      (excludeInvocationId ? `SELECT COUNT(*) AS count FROM sys_invocation WHERE id != '${sqlQuote(excludeInvocationId)}' AND ` : "SELECT COUNT(*) AS count FROM sys_invocation WHERE ") +
-      "status != 'completed' AND status != 'scheduled' AND (" +
+      (options.excludeInvocationId ? `SELECT COUNT(*) AS count FROM sys_invocation WHERE id != '${sqlQuote(options.excludeInvocationId)}' AND ` : "SELECT COUNT(*) AS count FROM sys_invocation WHERE ") +
+      (options.countScheduled ? "status != 'completed' AND (" : "status != 'completed' AND status != 'scheduled' AND (") +
         `pinned_deployment_id IN ${oldDeployments} OR ` +
         `last_attempt_deployment_id IN ${oldDeployments} OR ` +
         "(pinned_deployment_id IS NULL AND last_attempt_deployment_id IS NULL AND " +
@@ -158,7 +165,8 @@ export async function queryNonCompletedInvocations(
 }
 
 /**
- * Registers the SDK endpoint with Restate. On pinned server 1.7.10, the first
+ * Registers the SDK endpoint at `deps.path` (the main one at the server's root) with Restate.
+ * Every check below concerns the deployment at that address alone. On pinned server 1.7.10, the first
  * registration answers 201, but re-registering an existing URI answers 200
  * without re-discovering the endpoint at all — even if its service set changed.
  * For an existing URI, before deciding whether a forced discovery is needed, ask
@@ -172,6 +180,7 @@ export async function queryNonCompletedInvocations(
  * replacement with active invocations could strand their journals. The deploy
  * interlock normally drains them first; a caller that finds registration
  * declined should retry on a timer (createRestateRegistrationGate, src/index.ts).
+ * A changed manifest that the caller's `allowForce` rule gives a reason for registers by force even with calls open (`registered-allowed-force`).
  * The probe is only for an existing URI's 200 — a META0004 conflict never sends a
  * dry run. Every path is logged once. Boot waits for successful registration and
  * its hook; unreachable is fatal, while declined conflicts retry. Per-call checks
@@ -180,9 +189,7 @@ export async function queryNonCompletedInvocations(
 export async function register(deps: RegisterDeps = {}): Promise<RestateRegisterResult> {
   const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
   const fetchImpl = deps.fetchImpl ?? fetch;
-  const queryInvocations = deps.queryNonCompletedInvocations ?? queryNonCompletedInvocations;
-  const { host, port } = restateBindAddress();
-  const uri = `http://${host}:${port}`;
+  const uri = endpointAddress(deps.path);
 
   let response: Response;
   try {
@@ -211,31 +218,30 @@ export async function register(deps: RegisterDeps = {}): Promise<RestateRegister
 
   const existingUri = response.ok;
 
-  let nonCompleted: number | null;
-  let countFailure: string | undefined;
-  try {
-    nonCompleted = await queryInvocations(fetchImpl, adminBaseUrl, uri);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    countFailure = `invocation query threw (${message})`;
-    nonCompleted = null;
-  }
-  if (nonCompleted === null && countFailure === undefined) {
-    countFailure = "could not determine non-completed invocations on the old deployment";
-  }
+  const { count: nonCompleted, threw } = await countOpenInvocations(deps, fetchImpl, adminBaseUrl, uri);
+  const countFailure = threw !== undefined
+    ? `invocation query threw (${threw})`
+    : nonCompleted === null ? "could not determine non-completed invocations on the old deployment" : undefined;
 
   if (nonCompleted !== 0) {
     // A 200's two decline reasons (open calls, or a count it could not determine) both mean
     // the services might be the same as before, so ask Restate before declining (AII-2471).
     const probe = existingUri ? await probeServices(fetchImpl, adminBaseUrl, uri, body) : undefined;
+    const openCalls = nonCompleted === null
+      ? "an unknown number of non-completed invocations"
+      : `${nonCompleted} non-completed invocation(s)`;
     if (probe?.unchanged) {
-      const openCalls = nonCompleted === null
-        ? "an unknown number of non-completed invocations"
-        : `${nonCompleted} non-completed invocation(s)`;
       console.error(
         `[restate] endpoint services at ${uri} are unchanged with ${openCalls} — registering without forcing; the open calls continue on the running code`,
       );
       return { outcome: "registered-no-force", detail: "services unchanged" };
+    }
+    const forceAllowedBecause = probe?.candidate !== undefined && body !== undefined ? deps.allowForce?.(body, probe.candidate) : undefined;
+    if (forceAllowedBecause !== undefined) {
+      const forced = await postForcedDeployment(fetchImpl, adminBaseUrl, uri);
+      if (!forced.accepted) return forcedRegistrationFailed(uri, forced);
+      console.error(`[restate] endpoint registered at ${uri} by force with ${openCalls}, since ${forceAllowedBecause} (HTTP ${forced.status})`);
+      return { outcome: "registered-allowed-force", detail: forceAllowedBecause };
     }
     const detail = nonCompleted === null ? "invocation count unknown" : `${nonCompleted} non-completed invocation(s)`;
     const reason = countFailure ?? `${detail} on the old deployment`;
@@ -244,28 +250,79 @@ export async function register(deps: RegisterDeps = {}): Promise<RestateRegister
     return { outcome: "declined-conflict", detail };
   }
 
-  let forced: Response;
-  try {
-    forced = await postDeployment(fetchImpl, adminBaseUrl, uri, true);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[restate] endpoint registration: admin API unreachable on forced retry (${message})`);
-    return { outcome: "unreachable", detail: message };
-  }
-
-  if (!forced.ok) {
-    const forcedBody = await safeJson(forced);
-    const message = typeof forcedBody?.message === "string" ? forcedBody.message : `HTTP ${forced.status}`;
-    console.error(`[restate] forced endpoint registration failed: ${message}`);
-    return { outcome: "unreachable", detail: message };
-  }
-
+  const forced = await postForcedDeployment(fetchImpl, adminBaseUrl, uri);
+  if (!forced.accepted) return forcedRegistrationFailed(uri, forced);
   console.error(`[restate] endpoint registered at ${uri} (drained-force, zero non-completed invocations, HTTP ${forced.status})`);
   return { outcome: "registered-drained-force" };
 }
 
-/** `unchanged` when Restate re-read the same manifest; otherwise why the probe could not say so. */
-type ServiceProbe = { unchanged: true } | { unchanged: false; failure?: string };
+/**
+ * The invocations open on the deployment registered at `uri`, the one count every check before a forced registration or a removal reads.
+ * `count` is null when it could not be read, with the error when the count threw. Only 0 means nothing is open.
+ */
+async function countOpenInvocations(
+  deps: Pick<RegisterDeps, "queryNonCompletedInvocations">,
+  fetchImpl: typeof fetch,
+  adminBaseUrl: string,
+  uri: string,
+  options?: OpenInvocationsOptions,
+): Promise<{ count: number | null; threw?: string }> {
+  try {
+    return { count: await (deps.queryNonCompletedInvocations ?? queryNonCompletedInvocations)(fetchImpl, adminBaseUrl, uri, options) };
+  } catch (err) {
+    return { count: null, threw: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** A forced registration of the address: its HTTP status once Restate accepts it, or why not, Restate's message when it answered and the error when it did not. */
+async function postForcedDeployment(fetchImpl: typeof fetch, adminBaseUrl: string, uri: string): Promise<{ accepted: true; status: number } | { accepted: false; thrown: boolean; detail: string }> {
+  try {
+    const response = await postDeployment(fetchImpl, adminBaseUrl, uri, true);
+    if (response.ok) return { accepted: true, status: response.status };
+    const body = await safeJson(response);
+    return { accepted: false, thrown: false, detail: typeof body?.message === "string" ? body.message : `HTTP ${response.status}` };
+  } catch (err) {
+    return { accepted: false, thrown: true, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** `register()`'s answer to a forced registration Restate did not accept, logged once. */
+function forcedRegistrationFailed(uri: string, forced: { thrown: boolean; detail: string }): RestateRegisterResult {
+  logForcedRegistrationRefused(uri, forced);
+  return { outcome: "unreachable", detail: forced.detail };
+}
+
+/** The one line a forced registration Restate did not accept logs, for every caller: the address, then why. */
+function logForcedRegistrationRefused(uri: string, forced: { thrown: boolean; detail: string }): void {
+  console.error(forced.thrown
+    ? `[restate] forced endpoint registration at ${uri}: admin API unreachable (${forced.detail})`
+    : `[restate] forced endpoint registration at ${uri} failed: ${forced.detail}`);
+}
+
+/** The address an endpoint on this process's server registers at: the server's root, or a mounted endpoint's path under it. */
+function endpointAddress(path = ""): string {
+  const { host, port } = restateBindAddress();
+  return `http://${host}:${port}${path}`;
+}
+
+/**
+ * Registers the SDK endpoint at `deps.path` by force, whatever is still open on the deployment it replaces.
+ * Only an add-on's bounded drain uses it, once `register()` has declined for as long as the bound allows: invocations of handlers the new version removed stay parked until an admin kills them or the handlers return.
+ * The path is required, so it never forces the main endpoint at the root.
+ */
+export async function registerByForce(deps: Pick<RegisterDeps, "adminBaseUrl" | "fetchImpl"> & { path: string }): Promise<RestateForcedRegisterResult> {
+  const uri = endpointAddress(deps.path);
+  const forced = await postForcedDeployment(deps.fetchImpl ?? fetch, deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL, uri);
+  if (forced.accepted) {
+    console.error(`[restate] endpoint registered at ${uri} (forced at its drain's bound, HTTP ${forced.status})`);
+    return { registered: true };
+  }
+  logForcedRegistrationRefused(uri, forced);
+  return { registered: false, detail: forced.detail };
+}
+
+/** `unchanged` when Restate re-read the same manifest; otherwise the manifest it re-read, or why the probe could not say. */
+type ServiceProbe = { unchanged: true } | { unchanged: false; failure?: string; candidate?: Record<string, unknown> };
 
 /**
  * Asks Restate to re-read an existing URI and compares that manifest with the one the
@@ -296,7 +353,7 @@ async function probeServices(
   if (!response.ok) return { unchanged: false, failure: `answered HTTP ${response.status}` };
   const candidate = await safeJson(response);
   if (candidate === undefined || !Array.isArray(candidate.services)) return { unchanged: false, failure: "answered no services" };
-  return canonicalManifest(known) === canonicalManifest(candidate) ? { unchanged: true } : { unchanged: false };
+  return canonicalManifest(known) === canonicalManifest(candidate) ? { unchanged: true } : { unchanged: false, candidate };
 }
 
 /**
@@ -316,6 +373,27 @@ export function canonicalManifest(value: unknown): string {
     return `{${entries.join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
+}
+
+/** One entry of a manifest list (`services`, `handlers`) that differs between two manifests: its name, and its entry on each side, absent on the side it was added or removed. */
+export interface ChangedManifestEntry {
+  name: string;
+  known?: Record<string, unknown>;
+  candidate?: Record<string, unknown>;
+}
+
+/** The entries of two manifest lists that differ, matched by name and compared as `canonicalManifest` compares manifests. */
+export function changedManifestEntries(knownList: unknown, candidateList: unknown): ChangedManifestEntry[] {
+  const byName = (list: unknown) => new Map((Array.isArray(list) ? list : [])
+    .filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object")
+    .map((entry) => [String(entry.name), entry]));
+  const knownEntries = byName(knownList);
+  const candidateEntries = byName(candidateList);
+  return [...new Set([...knownEntries.keys(), ...candidateEntries.keys()])].flatMap((name) => {
+    const known = knownEntries.get(name);
+    const candidate = candidateEntries.get(name);
+    return known !== undefined && candidate !== undefined && canonicalManifest(known) === canonicalManifest(candidate) ? [] : [{ name, known, candidate }];
+  });
 }
 
 function postDeployment(
@@ -397,6 +475,36 @@ export async function removeDeployment(
   if (!response.ok && response.status !== 404) {
     throw new Error(`admin API removal of deployment ${deploymentId} failed: HTTP ${response.status}`);
   }
+}
+
+/**
+ * The deployments registered at addresses under `path` on this process's endpoint server, each with its own path.
+ * Restate keeps each address as it was registered, so a deployment at another host or port, such as a runner's, is never listed.
+ */
+export async function listDeploymentsUnder(path: string, deps: Pick<RegisterDeps, "adminBaseUrl" | "fetchImpl"> = {}): Promise<RegisteredDeployment[]> {
+  const root = endpointAddress();
+  const under = `${endpointAddress(path)}/`;
+  const rows = await runIntrospectionQuery(deps.fetchImpl ?? fetch, deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL, "SELECT id, endpoint FROM sys_deployment");
+  return rows.flatMap((row) => typeof row.id === "string" && typeof row.endpoint === "string" && row.endpoint.startsWith(under)
+    ? [{ id: row.id, path: row.endpoint.slice(root.length).replace(/\/+$/, "") }]
+    : []);
+}
+
+/**
+ * Removes a deployment when no invocation is open on it, counted as `register()` counts them, with delayed sends counted too, since nothing serves one once the deployment is gone.
+ * Otherwise it is kept, and the answer says how many are open, or `null` when the count could not be read.
+ * Restate removes a deployment only by force, so the count and the removal are two calls: remove only a deployment nothing should call any more.
+ */
+export async function removeIdleDeployment(
+  deployment: RegisteredDeployment,
+  deps: Pick<RegisterDeps, "adminBaseUrl" | "fetchImpl" | "queryNonCompletedInvocations"> = {},
+): Promise<IdleRemovalResult> {
+  const adminBaseUrl = deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const { count: openInvocations } = await countOpenInvocations(deps, fetchImpl, adminBaseUrl, endpointAddress(deployment.path), { countScheduled: true });
+  if (openInvocations !== 0) return { removed: false, openInvocations };
+  await removeDeployment(deployment.id, { adminBaseUrl, fetchImpl });
+  return { removed: true };
 }
 
 async function safeJson(response: Response): Promise<Record<string, unknown> | undefined> {

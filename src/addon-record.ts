@@ -3,8 +3,9 @@
  * It outlives the add-on's folder, so an uninstall can still drop what the add-on owned after its code is gone.
  */
 
-import { loadAddons, type AddonLoadResult } from "./addon-loader.js";
+import { failed, type AddonLoadResult } from "./addon-loader.js";
 import { getDb } from "./dedup.js";
+import type { IdleRemovalResult, RegisteredDeployment, RestateForcedRegisterResult, RestateRegisterResult } from "./restate-admin-answers.js";
 
 /** A new add-on starts `disabled`, and only an admin's action changes its state. */
 export type AddonState = "disabled" | "enabled" | "uninstalled";
@@ -80,11 +81,11 @@ export function recordFoundAddons(results: readonly AddonLoadResult[], now: numb
       const recorded = before.find((row) => row.id === id);
       // A rename waits for an admin, since everything the add-on owns is named under its recorded name. An uninstalled add-on owns nothing.
       if (recorded !== undefined && recorded.name !== result.name && recorded.state !== "uninstalled") {
-        return { name: result.name, state: "failed", code: "renamed", error: `it is add-on ${id}, recorded under the name "${recorded.name}", and it loads under its new name once its rename is confirmed`, id };
+        return failed(result.name, "renamed", `it is add-on ${id}, recorded under the name "${recorded.name}", and it loads under its new name once its rename is confirmed`, id);
       }
       const namesake = before.find((row) => row.id !== id && row.name === result.name && row.state !== "uninstalled");
       if (namesake !== undefined) {
-        return { name: result.name, state: "failed", code: "name-in-use", error: `its name is in use by add-on ${namesake.id}, which is ${namesake.state}`, id };
+        return failed(result.name, "name-in-use", `its name is in use by add-on ${namesake.id}, which is ${namesake.state}`, id);
       }
       if (recorded !== undefined) seen.run(result.name, now, id);
       else insert.run(id, result.name, "disabled" satisfies AddonState, now, now);
@@ -107,13 +108,164 @@ export function contributingAddons(): Extract<AddonLoadResult, { state: "loaded"
   return loadResults.filter((result): result is Extract<AddonLoadResult, { state: "loaded" }> => result.state === "loaded" && contributing.has(result.manifest.id));
 }
 
-/** Loads the add-ons, records them, and logs one line per add-on that fails. It never throws for an add-on's own fault. */
-export async function loadAndRecordAddons(deps: { load?: () => Promise<AddonLoadResult[]>; now?: () => number } = {}): Promise<void> {
-  const found = await (deps.load ?? loadAddons)();
-  loadResults = recordFoundAddons(found, (deps.now ?? Date.now)());
-  // Every line break is written as `\n`, so a warning stays one line, tied to its add-on by the prefix. The result keeps the error as it was.
-  const oneLine = (text: string): string => text.replace(/\r\n|\r|\n/g, "\\n");
-  for (const result of loadResults) {
-    if (result.state === "failed") console.warn(`[addons] ${result.name} failed to load (${result.code}): ${oneLine(result.error)}`);
+/** The add-ons' endpoints as the endpoint server mounts them: each handler under the prefix at its add-on's id. */
+export interface AddonEndpoints {
+  prefix: string;
+  handlers: ReadonlyMap<string, unknown>;
+}
+
+export interface AddonDeploymentDeps<Server> {
+  /** Starts the endpoint server with the add-ons' endpoints mounted; the server reads the handlers on every request. */
+  start: (addonEndpoints: AddonEndpoints) => Promise<Server>;
+  /** Registers the deployment at the path, declining while its services changed and invocations are open on its old deployment. */
+  register: (path: string) => Promise<RestateRegisterResult>;
+  /** Registers the deployment at the path by force, parking the open invocations of handlers its new version removed. */
+  registerByForce: (path: string) => Promise<RestateForcedRegisterResult>;
+  /** How long a declining add-on keeps trying before it registers by force; its retries are spread evenly across it. */
+  boundMs: number;
+  /** The deployments registered under the prefix on the endpoint server, each with its path. */
+  deploymentsUnder: (prefix: string) => Promise<readonly RegisteredDeployment[]>;
+  /** Removes the deployment when no invocation is open on it, or keeps it and says how many are open, `null` when they could not be counted. */
+  removeIfIdle: (deployment: RegisteredDeployment) => Promise<IdleRemovalResult>;
+}
+
+/** How many times a declining add-on retries within its bound before it registers by force. */
+export const ADDON_DRAIN_RETRIES = 5;
+
+/** The path under which every add-on's deployment is served, each at its id. */
+export const ADDON_DEPLOYMENT_PREFIX = "/addons";
+
+/** The path an add-on's deployment is served and registered at, keyed by its id, so an add-on that reuses an uninstalled one's name never registers over its leftover deployment. */
+export function addonDeploymentPath(id: string): string {
+  return `${ADDON_DEPLOYMENT_PREFIX}/${id}`;
+}
+
+/** Writes a line break as `\n`, so a warning stays one line, tied to its add-on by the prefix. */
+function oneLine(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, "\\n");
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** An unreferenced timer, so a drain still waiting never holds the process open. */
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref());
+}
+
+/**
+ * Starts the endpoint server with each contributing add-on's endpoint mounted, and registers each add-on's deployment, side by side, before startup builds the tool service.
+ * A refused registration fails that add-on alone: its result is replaced and its endpoint withdrawn, so it contributes nothing more, and the others carry on.
+ * A declining add-on keeps contributing, since its new code already serves at its address, and retries until the bound, then registers by force.
+ * Once the registrations have settled, it removes each leftover deployment under the prefix that no add-on is served at now.
+ * The wait and the removal run on after this returns, so boot never waits on an add-on's own drain or on a leftover.
+ */
+export async function serveAndRegisterAddons<Server>(deps: AddonDeploymentDeps<Server>): Promise<Server> {
+  const withServices = contributingAddons().filter((result) => result.endpointHandler !== undefined);
+  const handlers = new Map(withServices.map((result) => [result.manifest.id, result.endpointHandler] as const));
+  const server = await deps.start({ prefix: ADDON_DEPLOYMENT_PREFIX, handlers });
+  const settled = await Promise.allSettled(withServices.map(async (result) => deps.register(addonDeploymentPath(result.manifest.id))));
+  withServices.forEach((result, index) => {
+    const registration = settled[index];
+    const answer: RestateRegisterResult = registration.status === "fulfilled"
+      ? registration.value
+      : { outcome: "unreachable", detail: errorText(registration.reason) };
+    if (answer.outcome === "unreachable") {
+      const error = `its services could not be registered as a Restate deployment (${answer.detail ?? "the admin API did not answer"})`;
+      const refused = failed(result.name, "invalid-manifest", error, result.manifest.id);
+      loadResults = loadResults.map((current) => current === result ? refused : current);
+      handlers.delete(result.manifest.id);
+      warnLoadFailure(refused);
+    } else if (answer.outcome === "declined-conflict") {
+      console.warn(`[addons] ${result.name}'s deployment waits for its open invocations (${oneLine(answer.detail ?? "open invocations on its old deployment")}), retrying every ${deps.boundMs / ADDON_DRAIN_RETRIES / 1000} s and registering by force after ${deps.boundMs / 60_000} min`);
+      void drainThenForce(result.name, addonDeploymentPath(result.manifest.id), deps);
+    }
+  });
+  void removeLeftoverDeployments(new Set([...handlers.keys()].map(addonDeploymentPath)), deps);
+  return server;
+}
+
+/**
+ * Removes each deployment under the prefix that is not at a served add-on's path: an uninstalled add-on's, one whose folder is gone, one that failed to load or was refused, or one that no longer declares services.
+ * One with invocations still open on it is kept and named, since removing it would strand them. A removal keeps its objects' state, so an add-on that comes back at its path finds its state again.
+ * It never throws, and only logs, since boot has moved on.
+ */
+async function removeLeftoverDeployments(servedPaths: ReadonlySet<string>, deps: AddonDeploymentDeps<unknown>): Promise<void> {
+  let leftovers: readonly RegisteredDeployment[];
+  try {
+    leftovers = (await deps.deploymentsUnder(ADDON_DEPLOYMENT_PREFIX)).filter((deployment) => !servedPaths.has(deployment.path));
+  } catch (err) {
+    console.warn(`[addons] leftover deployments could not be listed: ${oneLine(errorText(err))}`);
+    return;
   }
+  const settled = await Promise.allSettled(leftovers.map((deployment) => deps.removeIfIdle(deployment)));
+  leftovers.forEach((deployment, index) => {
+    const label = leftoverLabel(deployment.path);
+    const removal = settled[index];
+    if (removal.status === "rejected") {
+      console.warn(`[addons] ${label}'s leftover deployment could not be removed: ${oneLine(errorText(removal.reason))}`);
+    } else if (removal.value.removed) {
+      console.warn(`[addons] removed ${label}'s leftover deployment, since no add-on is served at it now and no invocation is open on it`);
+    } else if (removal.value.openInvocations === null) {
+      console.warn(`[addons] kept ${label}'s leftover deployment, since the invocations open on it could not be counted. The next boot tries again`);
+    } else {
+      console.warn(`[addons] kept ${label}'s leftover deployment, since ${removal.value.openInvocations} invocation(s) are still open on it. An admin can kill them, and the next boot removes it once none are`);
+    }
+  });
+}
+
+/** Names a leftover deployment by its add-on's recorded name and id, or by its id alone when no add-on with that id was recorded. */
+function leftoverLabel(path: string): string {
+  const id = path.slice(ADDON_DEPLOYMENT_PREFIX.length + 1);
+  try {
+    const recorded = getAddonRecord(id);
+    return recorded === undefined ? `add-on ${id}` : `${recorded.name} (${id})`;
+  } catch {
+    // Nothing awaits the cleanup, so a record it cannot read names the deployment by its id rather than throwing.
+    return `add-on ${id}`;
+  }
+}
+
+/** Retries a declining add-on's registration until the bound, then registers it by force. It never throws, and only logs, since boot has moved on. */
+async function drainThenForce(name: string, path: string, deps: AddonDeploymentDeps<unknown>): Promise<void> {
+  try {
+    const startedAt = Date.now();
+    for (let retry = 1; retry <= ADDON_DRAIN_RETRIES; retry += 1) {
+      // Each retry is due at its share of the bound from the drain's start, however long the attempts before it took, so the force comes at the bound.
+      await wait(Math.max(0, startedAt + (deps.boundMs / ADDON_DRAIN_RETRIES) * retry - Date.now()));
+      const retried = await deps.register(path);
+      if (retried.outcome === "unreachable") {
+        console.warn(`[addons] ${name}'s deployment was refused while it waited: ${oneLine(retried.detail ?? "the admin API did not answer")}`);
+        return;
+      }
+      if (retried.outcome !== "declined-conflict") {
+        console.warn(`[addons] ${name}'s deployment registered once its open invocations finished`);
+        return;
+      }
+    }
+    const forced = await deps.registerByForce(path);
+    console.warn(forced.registered
+      ? `[addons] ${name}'s deployment registered by force after ${deps.boundMs / 60_000} min. Invocations of handlers it no longer has stay parked until an admin kills them or the handlers return`
+      : `[addons] ${name}'s deployment could not be registered by force: ${oneLine(forced.detail)}`);
+  } catch (err) {
+    console.warn(`[addons] ${name}'s deployment could not be registered: ${oneLine(errorText(err))}`);
+  }
+}
+
+/**
+ * Loads the add-ons with `load`, records them, and logs one line per add-on that fails. It never throws for an add-on's own fault.
+ * `load` has no default: the loader needs startup's builders and the tool doors' names to load an add-on that has tools or services.
+ */
+export async function loadAndRecordAddons(deps: { load: () => Promise<AddonLoadResult[]>; now?: () => number }): Promise<void> {
+  const found = await deps.load();
+  loadResults = recordFoundAddons(found, (deps.now ?? Date.now)());
+  for (const result of loadResults) {
+    if (result.state === "failed") warnLoadFailure(result);
+  }
+}
+
+/** The one line an add-on that fails logs, at its load or its registration. The warning is one line, and the result keeps the error as it was. */
+function warnLoadFailure(result: Extract<AddonLoadResult, { state: "failed" }>): void {
+  console.warn(`[addons] ${result.name} failed to load (${result.code}): ${oneLine(result.error)}`);
 }

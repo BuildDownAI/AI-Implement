@@ -250,6 +250,6 @@ The add-on record is the orchestrator's record of each add-on that has loaded, k
 
 ## Contribution point
 
-A contribution point is a kind of thing an add-on can add to the orchestrator, declared in its add-on manifest. Tools are the first, in the manifest's `tools` field; Restate services, tables and admin pages follow.
+A contribution point is a kind of thing an add-on can add to the orchestrator, declared in its add-on manifest. Tools are the first, in the manifest's `tools` field, and Restate services the second, in its `services` field; tables and admin pages follow.
 
 **Not to be confused with:** An extension point, which ADR 001 uses for the places a fork's `custom/` files override a built-in, and ADR 013 for the places a new run kind adds code to.

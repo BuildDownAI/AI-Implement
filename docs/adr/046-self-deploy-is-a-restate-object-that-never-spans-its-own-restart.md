@@ -56,3 +56,9 @@ Only a human orchestrator admin, the control plane's deploy-scoped token, and in
 
 The `KG_SOURCE_REPO` build is unchanged.
 
+## Amendment (2026-12-27): the boot registration can force with calls open, for a change limited to add-on tools
+
+**The Context's "forces only when that count is 0" no longer holds alone** ([AII-2378](https://linear.app/eudoxus/issue/AII-2378)). The count is now in `src/restate/admin-api.ts`, and the boot registration also forces with calls open when the caller's rule gives a reason: startup's `allowForceForAddonTools` gives one only when every handler that changed is an add-on tool, answering `registered-allowed-force` ([ADR 023's amendment of 2026-12-27](023-run-the-restate-server-as-an-orchestrator-sidecar.md#amendment-2026-12-27-two-registrations-force-with-calls-open-each-for-a-stated-reason)). The count itself is unchanged: the drain and the boot registration still leave out `scheduled` calls, so the delayed sends between `SelfDeploy`'s steps hold neither. The one check that counts them is the removal of an add-on's leftover deployment, since nothing serves a send once its deployment is gone, and that cleanup never touches the core's deployment.
+
+**The rejected alternative, re-checked** (standing rule 3). "A per-service exclusion in both checks" stays rejected, since the count is still by status. The add-on tools rule leaves the count as it is and decides only whether a changed manifest may force. It reads which handlers changed, not which service an open call belongs to, so a change to `SelfDeploy` or any other built-in service still waits for the drain.
+

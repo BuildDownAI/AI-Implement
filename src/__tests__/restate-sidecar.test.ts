@@ -852,6 +852,7 @@ describe("createRestateRegistrationGate", () => {
   it.each([
     ["registered-no-force", { state: "registered" }],
     ["registered-drained-force", { state: "registered" }],
+    ["registered-allowed-force", { state: "registered" }],
     ["declined-conflict", { state: "declined-conflict" }],
     ["unreachable", { state: "unreachable" }],
   ] as const)("maps registration outcome %s onto the shared status contract", async (outcome, expected) => {

@@ -90,6 +90,7 @@ import { KG_GRAPH_SOURCE_SWITCH_REPO_KEY, type KgRefreshDefinition, type KgRepoD
 import { getOrchestratorSettings, setOrchestratorSetting, getFlySessionsConfig, getRunnerBackendSource, getLinearPickupLabel } from "../orchestrator-settings.js";
 import { restateRefForJob, getIssueReportCard, getFleetReport, getReviewerScorecard } from "../report-card.js";
 import { getDeployPosture, type DeployPosture } from "../deploy-posture.js";
+import { canonicalManifest, changedManifestEntries } from "./admin-api.js";
 import { isActiveSelfDeploy, type SelfDeployDefinition, type SelfDeployRecord } from "./self-deploy.js";
 import {
   createModelAccountAction,
@@ -3167,6 +3168,9 @@ export function isReservedToolName(name: string): boolean {
   return Object.hasOwn(BUILTIN_TOOL_HANDLERS, name) || name === GET_SESSION_IDENTITY_TOOL.name || isKgToolName(name);
 }
 
+/** The service every tool is a handler of, which the tool doors discover and call. */
+const TOOL_SERVICE_NAME = "orchestratorTools";
+
 /**
  * The tool service: every built-in tool, and every tool of each loaded add-on in `results`, as the loader built it.
  * A failed add-on contributes nothing. The built-ins are spread last, so an add-on tool never replaces one.
@@ -3176,7 +3180,33 @@ export function createOrchestratorTools(results: readonly AddonLoadResult[]) {
   const addonHandlers = Object.fromEntries(results.flatMap((result) => result.state === "loaded"
     ? Object.entries(result.toolHandlers).map(([name, handler]) => [name, handler as ReturnType<typeof buildAddonTool>])
     : []));
-  return restate.service({ name: "orchestratorTools", handlers: { ...addonHandlers, ...BUILTIN_TOOL_HANDLERS } });
+  return restate.service({ name: TOOL_SERVICE_NAME, handlers: { ...addonHandlers, ...BUILTIN_TOOL_HANDLERS } });
+}
+
+/** Whether a handler in a manifest is an add-on tool, by the `mcp.addon` metadata `buildAddonTool` publishes. */
+function isAddonToolHandler(handler: Record<string, unknown> | undefined): boolean {
+  const metadata = handler?.metadata;
+  return metadata !== null && typeof metadata === "object" && typeof (metadata as Record<string, unknown>)["mcp.addon"] === "string";
+}
+
+/**
+ * The core's rule for a change that may register while invocations are open (`register()`'s `allowForce`): only a change limited to add-on tools may,
+ * where the tool service is the one service that changed, its own fields did not, and every handler that changed is an add-on tool on each side it is on,
+ * so one that moves between an add-on and the built-in tools waits for the drain as a built-in change does.
+ * A tool gets one attempt, so a call the restart cut off is killed or run once more on the new version, and a changed add-on tool strands nothing.
+ */
+export function allowForceForAddonTools(known: Record<string, unknown>, candidate: Record<string, unknown>): string | undefined {
+  const changedServices = changedManifestEntries(known.services, candidate.services);
+  const [toolService] = changedServices;
+  if (changedServices.length !== 1 || toolService.name !== TOOL_SERVICE_NAME || toolService.known === undefined || toolService.candidate === undefined) return undefined;
+  const { handlers: knownHandlers, ...knownFields } = toolService.known;
+  const { handlers: candidateHandlers, ...candidateFields } = toolService.candidate;
+  if (canonicalManifest(knownFields) !== canonicalManifest(candidateFields)) return undefined;
+  const changedHandlers = changedManifestEntries(knownHandlers, candidateHandlers);
+  const addonToolWherePresent = (handler: Record<string, unknown> | undefined): boolean => handler === undefined || isAddonToolHandler(handler);
+  return changedHandlers.length > 0 && changedHandlers.every((handler) => addonToolWherePresent(handler.known) && addonToolWherePresent(handler.candidate))
+    ? "only add-on tools changed"
+    : undefined;
 }
 
 /** The service with the built-in tools alone, which the tests host. Startup registers the one `createOrchestratorTools` builds. */
