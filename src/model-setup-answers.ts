@@ -1,7 +1,7 @@
-// The `structuredContent` shapes of the six model setup tools (AII-2520). This module has
-// no Restate import (docs/mcp-server.md § "A tool that code calls"), so it declares its own
-// backend enum rather than importing `modelSettingsBackendSchema` from
-// `src/restate/model-settings.ts`, which imports the SDK.
+// The `structuredContent` shapes of the six model setup tools (AII-2520), of
+// `get_chatgpt_plan_status` and of `add_model_account`. This module has no Restate import (docs/mcp-server.md
+// § "A tool that code calls"), so it declares its own backend enum rather than importing
+// `modelSettingsBackendSchema` from `src/restate/model-settings.ts`, which imports the SDK.
 import { z } from "zod";
 
 export const ModelSetupBackendSchema = z.enum(["fly-machines", "github-actions", "local-docker"]);
@@ -60,7 +60,25 @@ export const SetProjectStageAnswerSchema = z.object({
   updatedAt: z.number(),
 });
 
-/** A refusal answer. `error` and `code` are independently optional, as each source supplies them. */
+/** `get_chatgpt_plan_status`: the `PairingStatus` value; never a token. */
+export const ChatGptPlanStatusAnswerSchema = z.object({
+  connected: z.boolean(),
+  email: z.string().nullable(),
+  secondsLeft: z.number().nullable(),
+  lastRefresh: z.string(),
+});
+
+/** `add_model_account`: the fields a caller uses; the answer carries more. */
+export const AddModelAccountAnswerSchema = z.looseObject({
+  profileId: z.string(),
+  identity: z.string(),
+  agent: z.string(),
+  provider: z.string(),
+  authMode: z.string(),
+  profileStatus: z.string(),
+});
+
+/** A refusal answer.`error` and `code` are independently optional, as each source supplies them. */
 export const ModelSetupRefusalSchema = z.object({
   refused: z.object({
     status: z.number(),
@@ -74,4 +92,6 @@ export type SetModelSettingsAnswer = z.infer<typeof SetModelSettingsAnswerSchema
 export type AbTestShareAnswer = z.infer<typeof AbTestShareAnswerSchema>;
 export type GetProjectStageSettingsAnswer = z.infer<typeof GetProjectStageSettingsAnswerSchema>;
 export type SetProjectStageAnswer = z.infer<typeof SetProjectStageAnswerSchema>;
-export type ModelSetupRefusal = z.infer<typeof ModelSetupRefusalSchema>;
+export type ChatGptPlanStatusAnswer = z.infer<typeof ChatGptPlanStatusAnswerSchema>;
+export type AddModelAccountAnswer = z.infer<typeof AddModelAccountAnswerSchema>;
+export type ModelSetupRefusal =z.infer<typeof ModelSetupRefusalSchema>;

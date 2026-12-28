@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: get_chatgpt_plan_status requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

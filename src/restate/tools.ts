@@ -42,7 +42,11 @@ import {
   type Machine,
 } from "../fly-machines.js";
 import { getDb } from "../dedup.js";
-import { getOrchestratorDefaults, getProjectStageConfig, listAccountProfiles, isProjectConfigured } from "../agent-config-store.js";
+import { getAccountProfile, getOrchestratorDefaults, getProjectStageConfig, listAccountProfiles, isProjectConfigured } from "../agent-config-store.js";
+import { PAIRING_OPERATOR, readPairingStatus } from "../chatgpt-pairing.js";
+import { createModelSessionKeyProvider } from "../model-session-keys.js";
+import { createModelSessionStore } from "../model-session-store.js";
+import { chatGptPlanAccount } from "./chatgpt-plan-account.js";
 import { summarizeSetupChecks } from "../setup-checks/index.js";
 import { rowNeedsAttention } from "../setup-checks/recheck.js";
 import { breakersForIssue } from "../dispatch-breaker.js";
@@ -75,6 +79,7 @@ import { MODEL_SETTING_KEYS, checkModelSettings, type StoredModelSettings } from
 import type {
   AbTestShareAnswer,
   GetModelSettingsAnswer,
+  ChatGptPlanStatusAnswer,
   GetProjectStageSettingsAnswer,
   ModelSetupRefusal,
   SetModelSettingsAnswer,
@@ -2278,14 +2283,23 @@ export const addModelAccountTool = tool(
   {
     description: "Create an active model account profile. No credential values are accepted; use Set key on /admin#models.",
     input: AddModelAccountArgsSchema,
+    grant: "projects",
     role: "admin",
     operation: "write",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const result = await ctx.run("add-model-account", () =>
       createModelAccountAction(input.args, modelAdminDeps()), { maxRetryAttempts: 1 });
-    if (result.status >= 400) return toolError(JSON.stringify(result));
-    return { content: [{ type: "text", text: JSON.stringify(result.body) }] };
+    if (result.status >= 400) {
+      return {
+        ...toolError(JSON.stringify(result)),
+        structuredContent: refusalDetail(result.status, result.body),
+      };
+    }
+    return {
+      structuredContent: result.body,
+      content: [{ type: "text", text: JSON.stringify(result.body) }],
+    };
   },
 );
 
@@ -2324,6 +2338,52 @@ export const getProjectStageSettingsTool = tool(
       structuredContent: result,
       content: [{ type: "text", text: JSON.stringify(result) }],
     };
+  },
+);
+
+export const GetChatGptPlanStatusArgsSchema = z.object({ profileId: z.string() }).strict();
+
+export const getChatGptPlanStatusTool = tool(
+  {
+    description: "Read the state of a ChatGPT plan (codex-subscription) account: connected, email, secondsLeft, lastRefresh. connected is false also when the stored record cannot be read. No token is returned.",
+    input: GetChatGptPlanStatusArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "read",
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { profileId } = input.args;
+    const refuse = (status: number, error: string): ToolResponse =>
+      ({ ...toolError(error), structuredContent: refusalDetail(status, { error }) });
+    const head = getAccountProfile(profileId);
+    if (!head) return refuse(404, "account-profile-not-found");
+    if (head.authMode !== "codex-subscription") return refuse(400, "not-a-chatgpt-plan-account");
+    // The object call stays outside readPairingStatus, which catches every readState error
+    // and so would hide Restate's suspension signal.
+    let readState: Parameters<typeof readPairingStatus>[1]["readState"];
+    try {
+      const state = await ctx.objectClient(chatGptPlanAccount, profileId).lastOutcome();
+      readState = async () => state;
+    } catch (err) {
+      if (restate.internal.isSuspendedError(err)) throw err;
+    }
+    try {
+      const status = await readPairingStatus(profileId, {
+        store: () => createModelSessionStore({
+          keys: createModelSessionKeyProvider(),
+          verifyOwner: () => false,
+          authorizeOperator: (operator) => operator === PAIRING_OPERATOR,
+          db: () => getDb(),
+        }),
+        readState,
+        now: () => Date.now(),
+      });
+      const result = { ...status } satisfies ChatGptPlanStatusAnswer;
+      return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (err) {
+      if (restate.internal.isSuspendedError(err)) throw err;
+      return toolError("could-not-read-the-status");
+    }
   },
 );
 
@@ -3073,6 +3133,7 @@ export const orchestratorTools = restate.service({
     update_project_settings: updateProjectSettingsTool,
     add_model_account: addModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,
+    get_chatgpt_plan_status: getChatGptPlanStatusTool,
     set_project_stage: setProjectStageTool,
     set_project_agent_mode: setProjectAgentModeTool,
     apply_creation_settings: applyCreationSettingsTool,

@@ -1,0 +1,21 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan",
+      "identity": "ChatGPT plan",
+      "agent": "codex",
+      "provider": "openai",
+      "authMode": "codex-subscription"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: add_model_account requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

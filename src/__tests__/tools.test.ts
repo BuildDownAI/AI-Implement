@@ -3587,6 +3587,7 @@ describe("model tools shared action dispatch", () => {
     });
     expect(accountCalls).toHaveLength(1);
     expect(JSON.parse(created.content[0].text)).toEqual({ profileStatus: "active" });
+    expect(created.structuredContent).toEqual({ profileStatus: "active" });
   });
 
   it("names each write target in the audit line and never the entry", async () => {
@@ -3739,6 +3740,7 @@ describe("model administration acceptance through shared actions", () => {
     const result = await invokeModelTool(fresh.tools.addModelAccountTool, "add_model_account", account, calls);
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(result.content[0].text)).toEqual(expected.body);
+    expect(result.structuredContent).toEqual(expected.body);
     expect(fresh.store.getAccountProfile(account.profileId)).toEqual(expectedHead);
     expect(expectedHead).toEqual({ ...account, revision: 1, status: "active" });
     expect(fresh.store.getAccountProfileRevision(account.profileId, 2)).toBeNull();
@@ -3748,6 +3750,7 @@ describe("model administration acceptance through shared actions", () => {
       const refused = await invokeModelTool(fresh.tools.addModelAccountTool, "add_model_account", args);
       expect(refused.isError).toBe(true);
       expect(JSON.parse(refused.content[0].text)).toEqual(refusal);
+      expect(refused.structuredContent).toEqual({ refused: { status: args === account ? 409 : 400, error: refusal.body.error } });
       expect(fresh.store.listAccountProfiles()).toEqual([expectedHead]);
     }
   });
@@ -4743,5 +4746,55 @@ describe("model settings tools", () => {
     expect(write).toContain("JSON text");
     expect(write).toContain('role: "admin"');
     expect(write).toContain('operation: "write"');
+  });
+});
+
+describe("get_chatgpt_plan_status", () => {
+  let tools: typeof ToolsModule;
+  let pairing: typeof import("../chatgpt-pairing.js");
+
+  beforeEach(async () => {
+    const { modules } = await testDb({
+      modules: {
+        tools: () => import("../restate/tools.js"),
+        store: () => import("../agent-config-store.js"),
+        pairing: () => import("../chatgpt-pairing.js"),
+      },
+    });
+    ({ tools, pairing } = modules);
+    modules.store.saveAccountProfileRevision({
+      profileId: "chatgpt-plan", revision: 1, identity: "ChatGPT plan", agent: "codex",
+      provider: "openai", authMode: "codex-subscription",
+    });
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  function read(lastOutcome: () => Promise<unknown>) {
+    const ctx = { ...fakeContext("get_chatgpt_plan_status"), objectClient: () => ({ lastOutcome }) } as unknown as restate.Context;
+    return tools.getChatGptPlanStatusTool(ctx, { caller: serviceCaller({ grants: ["projects"] }), args: { profileId: "chatgpt-plan" } });
+  }
+
+  it("answers a fixed text, with no error detail or log line of it, when the status read throws", async () => {
+    vi.spyOn(pairing, "readPairingStatus").mockRejectedValue(new Error("secret-token-value"));
+    const logs = ["log", "warn", "error"].map((level) => vi.spyOn(console, level as "log").mockImplementation(() => {}));
+
+    const result = await read(async () => null);
+
+    expect(result).toEqual({ isError: true, content: [{ type: "text", text: "could-not-read-the-status" }] });
+    expect(JSON.stringify(logs.flatMap((spy) => spy.mock.calls))).not.toContain("secret-token-value");
+  });
+
+  it("reports lastRefresh unknown when the object call fails", async () => {
+    const result = await read(async () => { throw new Error("ingress down"); });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toEqual({ connected: false, email: null, secondsLeft: null, lastRefresh: "unknown" });
+  });
+
+  it("rethrows a suspension of the object call", async () => {
+    const suspended = new restate.RestateError("suspended", { errorCode: 599 });
+
+    await expect(read(async () => { throw suspended; })).rejects.toBe(suspended);
   });
 });
