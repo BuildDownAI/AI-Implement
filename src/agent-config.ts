@@ -606,6 +606,15 @@ export function resolveStageAgentConfig(input: ResolveStageAgentConfigInput): St
       }
     }
     for (const field of ["accountProfileId", "agent", "provider", "model"] as const) resolved.selection[field] = choice.chosen[field] as never;
+    // Rows on one account need no second binding: the other row's model is the model fallback.
+    // Only while the run stays on that account (entry 1 for row 1, entry 2 for row 2).
+    if (sharedAccount && choice.chosen.index === (secondRow ? 1 : 0)) {
+      const otherModel = entries[secondRow ? 0 : 1].model;
+      if (otherModel.trim() && otherModel !== choice.chosen.model) {
+        fallbackModels[stage] = otherModel;
+        fallbackModelSources[stage] = "project";
+      }
+    }
     if (choice.chosen.agent !== entries[0].agent || choice.chosen.provider !== entries[0].provider) {
       delete fallbackModels[stage];
       delete fallbackModelSources[stage];
