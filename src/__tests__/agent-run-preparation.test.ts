@@ -1152,10 +1152,15 @@ describe("explicit A/B rows", () => {
     expect(row1.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
     expect(row1.accountFallbacks?.implementation?.map(entry => entry.accountProfileId)).toEqual(["sub"]);
     expect(row1.takeBootstrap()!.bindings.filter(binding => binding.stage === "implementation" && binding.profileId === "api")).toHaveLength(1);
+    // The other row's model is the fallback, and the runner receives it.
+    expect(row1.fallbackModels).toEqual({ implementation: "second" });
+    expect(payload("shared-row-1").fallbackModels).toEqual({ implementation: "second" });
 
     const noRow = ready(await prep.prepareAgentRun(request({ dispatchId: "shared-no-row" }), deps));
     expect(noRow.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "first" });
     expect(noRow.accountFallbacks?.implementation?.map(entry => entry.accountProfileId)).toEqual(["sub"]);
+    expect(noRow.fallbackModels).toEqual({ implementation: "second" });
+    expect(payload("shared-no-row").fallbackModels).toEqual({ implementation: "second" });
 
     const row2 = ready(await prep.prepareAgentRun(request({
       dispatchId: "shared-row-2", abTests: [{ stage: "implementation", row: "second", issueId: "issue" }],
@@ -1167,6 +1172,8 @@ describe("explicit A/B rows", () => {
       { stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: undefined, chosen: 1 },
     ]);
     expect(row2.takeBootstrap()!.bindings.filter(binding => binding.stage === "implementation" && binding.profileId === "api")).toHaveLength(1);
+    expect(row2.fallbackModels).toEqual({ implementation: "first" });
+    expect(payload("shared-row-2").fallbackModels).toEqual({ implementation: "first" });
   });
 
   it("runs row 1 and falls back with no-second-row when a defaults change makes the models equal", async () => {
@@ -1185,10 +1192,14 @@ describe("explicit A/B rows", () => {
       dispatchId: "equal-row-1", abTests: [{ stage: "implementation", row: "first", issueId: "issue" }],
     }), deps));
     expect(row1.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "second" });
+    // Equal models give no fallback model for either row.
+    expect(row1.fallbackModels).toEqual({});
+    expect(payload("equal-row-1")).not.toHaveProperty("fallbackModels");
     const row2 = ready(await prep.prepareAgentRun(request({
       dispatchId: "equal-row-2", abTests: [{ stage: "implementation", row: "second", issueId: "issue" }],
     }), deps));
     expect(row2.snapshot.stages.implementation).toMatchObject({ accountProfileId: "api", model: "second" });
+    expect(row2.fallbackModels).toEqual({});
     expect(prep.loadStoredAbTests("equal-row-2")).toEqual([
       { stage: "implementation", row: "second", issueId: "issue", projectKey: "AII", reason: "no-second-row", chosen: 0 },
     ]);

@@ -319,14 +319,15 @@ project's account list, ahead of the orchestrator defaults, and row 2 of the A/B
 Its agent, provider and authentication come from the profile, so the fallback model
 may use a different provider from entry 1. The same field is accepted by the
 `set_project_stage` tool as `fallbackAccountProfileId`. The named account must be an
-active, compatible profile; the fallback model is not also used as an overload
-fallback on entry 1.
+active, compatible profile; when it is a different account, the fallback model is not
+also used as an overload fallback on entry 1.
 
 The named account may be entry 1's own account when **Fallback model** differs from
 entry 1's effective model. Such an entry is the other A/B row only: row 2 runs it with
 its own model, while row 1 never lists it as an account fallback, because the same
 account cannot help after a usage limit, an authentication failure or a configuration
-failure. A save with the same account and the same model is refused, naming the stage
+failure. Instead, each row's fallback model is the other row's model on that account
+(see [stage agent configuration](stage-agent-configuration.md)). A save with the same account and the same model is refused, naming the stage
 and saying that the fallback account must differ when the fallback model equals entry
 1's model. A later save or field clear that makes the two models equal is refused too,
 and dispatch continues to run row 1 when a defaults change produces that state.

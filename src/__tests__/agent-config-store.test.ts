@@ -836,13 +836,17 @@ describe("stored project fallback account", () => {
     expect(first.stages.implementation).toMatchObject({ accountProfileId: "claude-main", model: "m-1" });
     // Row 1 never lists the same-account entry as an account fallback.
     expect(first.accountFallbacks.implementation?.map(entry => entry.accountProfileId)).toEqual(["claude-subscription"]);
-    expect(first.fallbackModels).toEqual({});
+    // The other row's model is the model fallback instead.
+    expect(first.fallbackModels).toEqual({ implementation: "fallback-model" });
+    expect(first.fallbackModelSources).toEqual({ implementation: "project" });
 
     const second = store.resolveProjectStageConfig("AII", undefined, undefined, { implementation: "second" }).resolution;
     if (second.mode !== "configured") throw new Error("expected configured");
     expect(second.stages.implementation).toMatchObject({ accountProfileId: "claude-main", model: "fallback-model" });
     expect(second.selection.implementation).toEqual({ chosen: 1, skipped: [] });
     expect(second.accountFallbacks.implementation?.map(entry => entry.accountProfileId)).toEqual(["claude-subscription"]);
+    expect(second.fallbackModels).toEqual({ implementation: "m-1" });
+    expect(second.fallbackModelSources).toEqual({ implementation: "project" });
   });
 
   it("keeps row 2 unavailable when a defaults change makes a shared account's models equal", () => {
@@ -861,6 +865,9 @@ describe("stored project fallback account", () => {
     if (resolved.mode !== "configured") throw new Error("expected configured");
     expect(resolved.stages.implementation).toMatchObject({ accountProfileId: "claude-main", model: "fallback-model" });
     expect(resolved.accountEntries!.implementation!.map(entry => entry.passes)).toEqual([true, false]);
+    // Equal models give no fallback model, and resolution still does not throw.
+    expect(resolved.fallbackModels).toEqual({});
+    expect(resolved.fallbackModelSources).toEqual({});
     expect(store.resolveProjectSecondRowAccount("AII", "implementation")).toBeNull();
   });
 });

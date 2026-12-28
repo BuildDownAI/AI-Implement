@@ -112,7 +112,7 @@ hint explains that without a fallback account the model is the overload fallback
 the rest of the run, while with one it runs on that account as the first fallback and
 as row 2 of the A/B test. The fallback account may be the stage's own account when the
 fallback model differs from the stage's model. That entry is then row 2 of the A/B test
-only: row 1 never selects it and never lists it as an account or overload fallback, and
+only: row 1 never selects it and never lists it as an account fallback, and
 the same account with the same model is refused. See
 [stage agent configuration](stage-agent-configuration.md#defaults-overrides-and-the-account-list)
 for the resolution rule. Stored profile IDs and identities are escaped as text.

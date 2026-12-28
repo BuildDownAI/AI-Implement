@@ -32,20 +32,24 @@ equals entry 1's effective account **and** entry 1's effective model, or when it
 profile is unknown, disabled, incompatible or unsupported by the backend. `null` clears
 it. When set, entry 2 is that account with the project fallback model; its agent,
 provider and authentication come from the profile. The default entries follow, without
-repeating an account already listed. The fallback model belongs to that account, so
-`fallbackModels` is empty for the stage and the model is not used as a same-account
-overload fallback on entry 1. Without the field, `fallbackModel` keeps its existing
-same-account behavior. Row 2 of the A/B test is entry 2, so a fallback account makes
-row 2 that account and model. When planning is the stage under test, that named entry
-and model are row 2 of a planning run; otherwise the stored planning pair has no
-runtime effect.
+repeating an account already listed. When that account differs from entry 1's, the
+fallback model belongs to it, so `fallbackModels` is empty for the stage and the model
+is not used as a same-account overload fallback on entry 1. Without the field,
+`fallbackModel` keeps its existing same-account behavior. Row 2 of the A/B test is
+entry 2, so a fallback account makes row 2 that account and model. When planning is
+the stage under test, that named entry and model are row 2 of a planning run; otherwise
+the stored planning pair has no runtime effect.
 
 Entry 2 may name entry 1's own account when its model differs from entry 1's effective
 model. That entry is the other A/B row only: a row 2 run selects it, while a row 1 run
 and a run with no row never select it and never list it as an account fallback, because
 the same account cannot help after a usage limit, an authentication failure or a
-configuration failure. With one account, row 1 has no fallback to entry 2's model, not
-even for an overload. Two different accounts keep the behavior above unchanged.
+configuration failure. Instead, each row's fallback model is the other row's model on
+that account (`fallbackModels[stage]`, source `project`): entry 2's model for a row 1
+run or a run with no row, entry 1's model for a row 2 run. One account and one binding
+are enough; the second model is the overload fallback. A run that moves to a later
+account does not take the shared account's other model, and equal models give no
+fallback model. Two different accounts keep the behavior above unchanged.
 
 If a later orchestrator defaults change makes entry 1 use the saved fallback account,
 the entry stays usable while the two models differ, and dispatch does not throw. When
