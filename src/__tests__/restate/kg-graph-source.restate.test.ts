@@ -2,7 +2,7 @@
 // the save and the restart each run once per switch, and a test step that fails twice and
 // passes on the third try still switches. The Stardog client and the sidecar are recording
 // fakes, so the fake decides when a try passes — no wall clock and no fixed sleep decides.
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   orchestratorTools,
   setKgGraphSourceToolDeps,
@@ -118,6 +118,13 @@ function resetStoredValues(source: KgGraphSource = "sidecar"): void {
   setStardogValues({ db: "builddown-kg", namespace: "https://kg.example/", token: "test-run-token" });
 }
 
+function usePasswordModeWithoutToken(): void {
+  vi.stubEnv("KG_STARDOG_ENDPOINT", "https://stardog.example");
+  vi.stubEnv("KG_STARDOG_USER", "kg-user");
+  vi.stubEnv("KG_STARDOG_PASSWORD", "kg-password");
+  setStardogValues({ token: "" });
+}
+
 async function switchSource(env: RestateEnvironment, source: "sidecar" | "stardog_run", headers?: Record<string, string>): Promise<ToolResult> {
   return callService<ToolResult>(env.baseUrl(), "orchestratorTools", "set_kg_graph_source", { caller: ADMIN, args: { source } }, headers);
 }
@@ -163,6 +170,7 @@ describe("set_kg_graph_source (Restate)", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     for (const env of [...environments.values(), retryEnv]) {
       await setObjectStates(env.adminAPIBaseUrl(), "KgRepo", REPO_KEY, { inFlight: null, held: null }).catch(() => undefined);
     }
@@ -520,6 +528,16 @@ describe("set_kg_graph_source (Restate)", () => {
     expect(getDb().prepare("SELECT value FROM settings WHERE key = ?").get(KG_GRAPH_SOURCE_SETTING_KEY)).toBeUndefined();
   });
 
+  it.each(VARIANTS.map(([label]) => label))("switches to stardog_run in password mode with no token (%s)", async (label) => {
+    const env = environments.get(label)!;
+    usePasswordModeWithoutToken();
+    const result = await switchSource(env, "stardog_run");
+    expect(resultBody(result)).toEqual({ switched: true, source: "stardog_run", triples: 42 });
+    expect(fixture.calls).toBe(1);
+    expect(fixture.saves).toEqual(["stardog_run"]);
+    expect(fixture.restarts).toBe(1);
+  });
+
   it.each(VARIANTS.map(([label]) => label))("refuses stardog_run when only the namespace is missing (%s)", async (label) => {
     const env = environments.get(label)!;
     setStardogValues({ namespace: "" });
@@ -617,6 +635,7 @@ describe("get_kg_graph_counts (Restate)", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     bindFixture();
   });
 
@@ -678,6 +697,18 @@ describe("get_kg_graph_counts (Restate)", () => {
       graphs: [{ graph: "urn:a", triples: 3 }, { graph: "urn:b", triples: 4 }],
       totalTriples: 7,
     });
+  });
+
+  it("answers the counts in password mode with no token", async () => {
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({ sidecarGraphPresent: () => false }));
+    usePasswordModeWithoutToken();
+    const result = await callCounts();
+    expect(resultBody(result)).toEqual({
+      db: "builddown-kg",
+      graphs: [{ graph: "urn:a", triples: 3 }, { graph: "urn:b", triples: 4 }],
+      totalTriples: 7,
+    });
+    expect(fixture.graphCountCalls).toBe(1);
   });
 
   it("answers zero for no named graphs", async () => {

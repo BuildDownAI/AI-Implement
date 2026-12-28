@@ -2958,7 +2958,7 @@ export const setKgGraphSourceTool = tool(
       if (to === "stardog_run") {
         if (!deps.stardogQueryCodePresent()) return await failLogged("no-stardog-query-code", "The query code in this image has no Stardog store. Deploy an orchestrator image built from a newer base KG repository.");
         const values = getStardogValues();
-        if (!values.db || !values.namespace || !values.tokenSet) return await failLogged("stardog-values-missing", "Enter Database, Namespace and the token, then save.");
+        if (!values.db || !values.namespace || !values.credentialSet) return await failLogged("stardog-values-missing", "Enter Database, Namespace and the token, then save.");
         try {
           // One journaled step: Restate repeats it within the budget, and the pause between
           // tries is bounded by maxRetryInterval (15 s in production, not the SDK's 10 s cap).
@@ -3017,7 +3017,7 @@ export const getKgGraphCountsTool = tool(
     // A local graph is the only source on that image; refuse before any billed Stardog query.
     if (deps.sidecarGraphPresent()) return reply({ error: "not-stardog" });
     const values = getStardogValues();
-    if (!values.db || !values.namespace || !values.tokenSet) return reply({ error: "stardog-values-missing" });
+    if (!values.db || !values.namespace || !values.credentialSet) return reply({ error: "stardog-values-missing" });
     // One journaled, nonthrowing step: the journal holds the exact message, and a billed query
     // is never retried. A suspension still unwinds through the wrapper, so no outer catch.
     const result = await ctx.run("stardog-graph-counts", async () => {
