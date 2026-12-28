@@ -16,7 +16,7 @@ On Models & providers an admin adds a profile with the form (`POST /api/model-ac
 | Provider | `anthropic`, `openai`, `openrouter` or `bedrock` |
 | Authentication | `anthropic-api-key`, `openai-api-key`, `openrouter-api-key`, `codex-subscription`, `claude-subscription` or `bedrock` |
 
-To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it (the [adopted accounts](#adopt-the-openrouter-key) are the exception). The badge shows **set** after saving; the saved key is never displayed. The orchestrator can also create both OpenRouter profiles from `OPENROUTER_API_KEY` in its own environment (see [Adopt the OpenRouter key](#adopt-the-openrouter-key)). Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
+To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it (the [adopted accounts](#adopt-the-openrouter-key), and any account that points at their key reference, are the exception). The badge shows **set** after saving; the saved key is never displayed. The orchestrator can also create both OpenRouter profiles from `OPENROUTER_API_KEY` in its own environment (see [Adopt the OpenRouter key](#adopt-the-openrouter-key)). Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
 
 The page makes the profile ID from the Name: lowercase, each run outside `[a-z0-9._-]` replaced by `-`, leading and trailing hyphens removed, then leading punctuation removed so the ID starts with a letter or digit. It cuts the result to 64 characters and uses `account` when nothing is left. When an ID is loaded already, it adds `-2`, `-3`, …, shortening the base so the entire ID stays within 64 characters. If another admin creates the same ID before submission, the form shows the route's error message.
 
@@ -111,7 +111,7 @@ sign in again on the laptop (step 1), then import again (step 2).
 
 ## API credentials
 
-Import and remove API-key and Bedrock credentials with `secret-import` and `secret-delete` (AII-1422). The value enters only through stdin, never argv. Output is the reference and a fixed result (`ref=model-account:<name> secret-import ok`); failures print fixed text and never a value. Browser entry also exists (AII-1500): on Models & providers an admin can add a profile and, for `openai-api-key` and `anthropic-api-key` profiles, set or remove a write-only key, or for `claude-subscription` profiles, a write-only setup-token. It uses `PUT` / `DELETE /api/model-accounts/:id/credential` with body `{ "apiKey": "..." }`, writes through the same store as `secret-import`, uses the profile's `credentialRef` or else `model-account:<profileId>` (saved as a new revision), and answers `{ ref, result }` only. When the profile has no `credentialRef` and another profile already uses the fallback reference, `PUT` answers 409 and writes nothing, and `DELETE` is a no-op success. `DELETE` for an [adopted OpenRouter account](#adopt-the-openrouter-key) answers 409 and removes nothing. A failed revision save restores a row that existed before the request. `bedrock` is refused with 400, a profile id that does not fit the reference pattern is refused rather than transformed, and 503 means `RUNNER_TOKEN_SECRET` is unset. `GET /api/model-accounts` reports `credentialSet` and `credentialUpdatedAt`, never the reference or value.
+Import and remove API-key and Bedrock credentials with `secret-import` and `secret-delete` (AII-1422). The value enters only through stdin, never argv. Output is the reference and a fixed result (`ref=model-account:<name> secret-import ok`); failures print fixed text and never a value. Browser entry also exists (AII-1500): on Models & providers an admin can add a profile and, for `openai-api-key` and `anthropic-api-key` profiles, set or remove a write-only key, or for `claude-subscription` profiles, a write-only setup-token. It uses `PUT` / `DELETE /api/model-accounts/:id/credential` with body `{ "apiKey": "..." }`, writes through the same store as `secret-import`, uses the profile's `credentialRef` or else `model-account:<profileId>` (saved as a new revision), and answers `{ ref, result }` only. When the profile has no `credentialRef` and another profile already uses the fallback reference, `PUT` answers 409 and writes nothing, and `DELETE` is a no-op success. `DELETE` for an account that uses the key reference of an [adopted OpenRouter account](#adopt-the-openrouter-key) answers 409 and removes nothing. A failed revision save restores a row that existed before the request. `bedrock` is refused with 400, a profile id that does not fit the reference pattern is refused rather than transformed, and 503 means `RUNNER_TOKEN_SECRET` is unset. `GET /api/model-accounts` reports `credentialSet` and `credentialUpdatedAt`, never the reference or value.
 
 - **Import.** Over Fly SSH, pipe the value in. An API key is the whole of stdin; one trailing newline is dropped and nothing else is trimmed:
 
@@ -296,7 +296,7 @@ one transaction.
   back to its own reference, so it refuses too. Disabling either profile stops the
   adoption of both, so the other one also keeps its old key until both are active
   or an admin sets its key by hand.
-- `POST /api/model-accounts` (and the `add_model_account` tool) and
+- `POST /api/model-accounts` and
   `PATCH /api/model-accounts/:id` answer 409 when they set one of these two
   references on any account but its own. An account that already points at one can
   still be renamed, disabled or detached with `"credentialRef": null`.
@@ -346,7 +346,7 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 A provider or auth mode change requires removing the stored key first. Delete the credential,
 PATCH the profile, then store the key for its new destination. See [Stored key safety](key-safety.md).
-The [adopted OpenRouter accounts](#adopt-the-openrouter-key) are the exception to key removal.
+The key references of the [adopted OpenRouter accounts](#adopt-the-openrouter-key) are the exception to key removal; detach any other account that points at one with `"credentialRef": null`.
 
 ## A/B test comparisons
 
