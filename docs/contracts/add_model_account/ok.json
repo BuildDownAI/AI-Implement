@@ -1,0 +1,33 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan",
+      "identity": "ChatGPT plan",
+      "agent": "codex",
+      "provider": "openai",
+      "authMode": "codex-subscription"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"profileId\":\"chatgpt-plan\",\"identity\":\"ChatGPT plan\",\"revision\":1,\"agent\":\"codex\",\"provider\":\"openai\",\"authMode\":\"codex-subscription\",\"profileStatus\":\"active\",\"account\":{\"readiness\":\"sign-in required\",\"failureCode\":\"session_unavailable\"}}"
+      }
+    ],
+    "structuredContent": {
+      "profileId": "chatgpt-plan",
+      "identity": "ChatGPT plan",
+      "revision": 1,
+      "agent": "codex",
+      "provider": "openai",
+      "authMode": "codex-subscription",
+      "profileStatus": "active",
+      "account": {
+        "readiness": "sign-in required",
+        "failureCode": "session_unavailable"
+      }
+    }
+  }
+}

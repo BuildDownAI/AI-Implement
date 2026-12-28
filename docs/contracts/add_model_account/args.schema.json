@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "profileId": {
+      "type": "string"
+    },
+    "identity": {
+      "type": "string"
+    },
+    "agent": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "authMode": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "profileId",
+    "identity",
+    "agent",
+    "provider",
+    "authMode"
+  ],
+  "additionalProperties": false
+}
