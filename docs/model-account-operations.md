@@ -16,7 +16,7 @@ On Models & providers an admin adds a profile with the form (`POST /api/model-ac
 | Provider | `anthropic`, `openai`, `openrouter` or `bedrock` |
 | Authentication | `anthropic-api-key`, `openai-api-key`, `openrouter-api-key`, `codex-subscription`, `claude-subscription` or `bedrock` |
 
-To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it. The badge shows **set** after saving; the saved key is never displayed. The orchestrator can also create both OpenRouter profiles from `OPENROUTER_API_KEY` in its own environment (see [Adopt the OpenRouter key](#adopt-the-openrouter-key)). Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
+To add OpenRouter, enter a Name, choose either `claude` or `codex` as Agent, `openrouter` as Provider and `openrouter-api-key` as Authentication, then click **Add account profile**. In its row, enter the key and click **Set key**; use the same control to replace it or **Remove key** to delete it (the [adopted accounts](#adopt-the-openrouter-key) are the exception). The badge shows **set** after saving; the saved key is never displayed. The orchestrator can also create both OpenRouter profiles from `OPENROUTER_API_KEY` in its own environment (see [Adopt the OpenRouter key](#adopt-the-openrouter-key)). Select the profile in Orchestrator stage defaults or the project's Agents tab; the model field takes an OpenRouter model ID (for example, `anthropic/claude-sonnet-4`). Illegal combinations show the server's validation error and leave the form values available to correct.
 
 The page makes the profile ID from the Name: lowercase, each run outside `[a-z0-9._-]` replaced by `-`, leading and trailing hyphens removed, then leading punctuation removed so the ID starts with a letter or digit. It cuts the result to 64 characters and uses `account` when nothing is left. When an ID is loaded already, it adds `-2`, `-3`, …, shortening the base so the entire ID stays within 64 characters. If another admin creates the same ID before submission, the form shows the route's error message.
 
@@ -121,7 +121,7 @@ Import and remove API-key and Bedrock credentials with `secret-import` and `secr
 
   A Bedrock credential is a JSON object on stdin with `region`, `accessKeyId`, `secretAccessKey` and optional `sessionToken`. Stdin that parses as a JSON object is always read as a bundle, so an API key that is itself JSON object text cannot be imported. The reference must match `model-account:` followed by lowercase letters, digits, `.`, `_` or `-`. A bad reference or value, or an unset `RUNNER_TOKEN_SECRET`, fails before anything is written.
 - **Replace.** Importing again to the same reference overwrites the stored value.
-- **Delete.** `node dist/model-account-cli.js secret-delete --ref model-account:team-key` refuses a key that was stored on Models & providers and has a destination binding; remove it there or with `DELETE /api/model-accounts/:id/credential`. For an unbound key, it removes the row and succeeds when none exists. Afterwards the profile prepares as `authentication-required`.
+- **Delete.** `node dist/model-account-cli.js secret-delete --ref model-account:team-key` refuses a key that was stored on Models & providers and has a destination binding; remove it there or with `DELETE /api/model-accounts/:id/credential`. For an unbound key, it removes the row and succeeds when none exists. Afterwards the profile prepares as `authentication-required`. The two [adopted OpenRouter accounts](#adopt-the-openrouter-key) are the exception to key removal.
 - **Backup and restore.** Rows are sealed under a key derived from the current `RUNNER_TOKEN_SECRET` and bound to their reference. A restored database works only under the same secret, and a row copied to another reference fails authentication.
 - **Rotation.** Rotating `RUNNER_TOKEN_SECRET` orphans every stored credential. Re-import each one after the rotation.
 
@@ -287,9 +287,12 @@ one transaction.
 
 - To change the key, change the environment secret and apply the setting again.
   The environment key also replaces a value an admin set on an adopted profile.
-- Removing only a stored key does not last: the next apply stores it again.
-  Disabling either profile stops the adoption of both, so the other one also
-  keeps its old key until both are active or an admin sets its key by hand.
+- The environment is the source of the key, so the stored key of these two
+  profiles cannot be removed: disable the account to stop it. `secret-delete` and
+  `DELETE /api/model-accounts/:id/credential` refuse, and Models & providers shows
+  no **Remove key** button. Disabling either profile stops the adoption of both,
+  so the other one also keeps its old key until both are active or an admin sets
+  its key by hand.
 
 ## Adopting existing projects
 
@@ -335,6 +338,7 @@ OpenRouter profiles use provider `openrouter` and auth mode `openrouter-api-key`
 
 A provider or auth mode change requires removing the stored key first. Delete the credential,
 PATCH the profile, then store the key for its new destination. See [Stored key safety](key-safety.md).
+The [adopted OpenRouter accounts](#adopt-the-openrouter-key) are the exception to key removal.
 
 ## A/B test comparisons
 
@@ -447,10 +451,11 @@ Complete these steps in order before deploying code from before OpenRouter suppo
    Before reverting this change, remove `stages.review.abTest` and `stages.review.fallbackAccountProfileId` with `clearProjectStageField(projectKey, "review", "abTest")` and `clearProjectStageField(projectKey, "review", "fallbackAccountProfileId")`. Verify both keys are absent: earlier code rejects them during shape validation and refuses the whole project config.
    Also remove `stages.planning.fallbackAccountProfileId` before rolling back to code that supports that field only for implementation. Call `clearProjectStageField(projectKey, "planning", "fallbackAccountProfileId")`; it deletes the key (like `abTest`, not storing `null`), so verify with `getProjectStageConfig(projectKey)` that the key is absent.
 2. Remove each OpenRouter account from the orchestrator stage defaults and from each project.
-3. For each OpenRouter account, including disabled and archived accounts, remove its key with `DELETE /api/model-accounts/:id/credential`.
+3. For each OpenRouter account, including disabled and archived accounts, remove its key with `DELETE /api/model-accounts/:id/credential`. Skip this step for the two [adopted OpenRouter accounts](#adopt-the-openrouter-key).
 4. For each OpenRouter account, including disabled and archived accounts, use `PATCH /api/model-accounts/:id` to set a provider and auth mode the old code knows, with `status: "disabled"`:
    - For a `claude` profile: `{ "provider": "anthropic", "authMode": "anthropic-api-key", "status": "disabled" }`.
    - For a `codex` profile: `{ "provider": "openai", "authMode": "openai-api-key", "status": "disabled" }`.
+   - For the two adopted accounts, add `"credentialRef": null` to the body. This detaches the stored key, which stays encrypted in the database. To undo this after you return to the current code, first PATCH `provider` and `authMode` back to `openrouter` and `openrouter-api-key`, then PATCH `credentialRef` back to `model-account:<profile-id>`.
 5. Then deploy the old code.
 
 Step 4 is necessary because a disabled OpenRouter profile still stops the old resolver: it validates every stored profile head, including disabled and archived accounts. Remove the key before changing its provider or auth mode because the stored key is bound to its destination. This procedure comes from code reading and was not run against the old code.

@@ -186,6 +186,46 @@ describe.each(["claude-subscription", "openrouter-api-key"])("%s credentials", (
   });
 });
 
+describe("adopted account credentials", () => {
+  it("offers Set key but no Remove key for a key that comes from the environment", async () => {
+    const dom = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" });
+    const win = dom.window;
+    const accounts = [true, false].map((credentialFromEnvironment) => ({
+      profileId: credentialFromEnvironment ? "from-environment" : "by-hand",
+      identity: "OpenRouter",
+      agent: "claude",
+      provider: "openrouter",
+      authMode: "openrouter-api-key",
+      profileStatus: "active",
+      credentialSet: true,
+      credentialFromEnvironment,
+      account: { readiness: "ready" },
+    }));
+    win.isAdmin = () => true;
+    win.esc = win.escAttr = (value: unknown) => String(value ?? "");
+    win.api = vi.fn(async (path: string) => ({
+      ok: true,
+      json: async () => path === "/api/model-accounts" ? { accounts }
+        : path === "/api/agent-defaults" ? { mode: "legacy", stages: {} } : {},
+    }));
+    try {
+      let activate = () => {};
+      win.registerPage = (_route: string, callback: () => void) => { activate = callback; };
+      win.setInterval = (() => 0) as typeof win.setInterval;
+      win.eval(modelsAndProvidersScript);
+      activate();
+      await win.loadModelsAndProviders();
+      await vi.waitFor(() => expect(win.document.querySelectorAll("#mp-account-rows tr")).toHaveLength(2));
+      const buttons = (id: string) => Array.from(win.document.querySelectorAll(`#mp-account-rows button[data-profile="${id}"]`), b => b.textContent);
+      expect(buttons("from-environment")).toEqual(["Edit", "Set key"]);
+      expect(buttons("by-hand")).toEqual(["Edit", "Set key", "Remove key"]);
+      expect(modelsAndProvidersScript).not.toContain("adopted-env-openrouter");
+    } finally {
+      win.close();
+    }
+  });
+});
+
 describe("account profile names and editing", () => {
   async function setup(admin = true) {
     const dom = new JSDOM(modelsAndProvidersHtml, { runScripts: "outside-only" });

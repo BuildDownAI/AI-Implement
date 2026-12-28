@@ -79,7 +79,7 @@ import {
   type AccountProfileProjection,
 } from "./agent-config-store.js";
 import type { AgentReadiness, AgentRunRequest } from "./agent-run-preparation.js";
-import { getCredentialStatus, MODEL_ACCOUNT_REF_PATTERN, type ModelCredentialDeps } from "./model-credentials.js";
+import { getCredentialStatus, isOpenRouterAdoptedProfile, MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED, type ModelCredentialDeps } from "./model-credentials.js";
 import { createModelProtectedSecrets, type ProtectedSecretFailure } from "./model-protected-secrets.js";
 import { mintPairingCode, readPairingStatus, PAIRING_OPERATOR } from "./chatgpt-pairing.js";
 import { createModelSessionStore } from "./model-session-store.js";
@@ -4554,6 +4554,7 @@ function handleListModelAccounts(res: http.ServerResponse, deps: AdminDeps): voi
     authMode: p.authMode,
     profileStatus: p.status,
     account: accountStatus(p, deps),
+    credentialFromEnvironment: isOpenRouterAdoptedProfile(p.profileId),
     ...credentialView(p),
   }));
   json(res, 200, { accounts });
@@ -4672,6 +4673,10 @@ async function handleModelAccountCredential(
     const head = getAccountProfile(profileId);
     if (!head) {
       json(res, 404, { error: "account profile not found" });
+      return;
+    }
+    if (!isPut && isOpenRouterAdoptedProfile(profileId)) {
+      json(res, 409, { error: OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED });
       return;
     }
     if (!CREDENTIAL_AUTH_MODES.includes(head.authMode)) {

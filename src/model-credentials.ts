@@ -35,6 +35,19 @@ import {
 export const MODEL_ACCOUNT_REF_PREFIX = "model-account:";
 export const MODEL_ACCOUNT_REF_PATTERN = /^model-account:[a-z0-9][a-z0-9._-]{0,127}$/;
 
+/** The accounts adopted from OPENROUTER_API_KEY. */
+export const OPENROUTER_ADOPTED = [
+  { profileId: "adopted-env-openrouter-claude", agent: "claude" },
+  { profileId: "adopted-env-openrouter-codex", agent: "codex" },
+] as const;
+
+export const OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED =
+  "this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it";
+
+export function isOpenRouterAdoptedProfile(profileId: string): boolean {
+  return OPENROUTER_ADOPTED.some((adopted) => adopted.profileId === profileId);
+}
+
 export type CredentialFailureCode =
   | "invalid_request"
   | "profile_not_found"

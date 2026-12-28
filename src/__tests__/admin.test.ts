@@ -8803,6 +8803,38 @@ describe("model accounts and stage configuration (AII-962)", () => {
       }
     });
 
+    describe.each(["claude", "codex"])("the adopted OpenRouter %s account", (agent) => {
+      const profileId = `adopted-env-openrouter-${agent}`;
+      const ref = `model-account:${profileId}`;
+      const refusal = { error: "this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it" };
+      const binding = () => dedup.getDb().prepare("SELECT destination FROM key_bindings WHERE key_ref = ?").get(ref);
+      const seedAdopted = () => seedProfile({ profileId, agent, provider: "openrouter", authMode: "openrouter-api-key", credentialRef: ref });
+
+      it.each(["active", "disabled", "archived"])("keeps its key when %s: DELETE answers 409", async (status) => {
+        const t = await seedAdopted();
+        expect((await call(url(profileId), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        if (status !== "active") expect((await call(`/api/model-accounts/${profileId}`, "PATCH", t, { status })).status).toBe(200);
+        const clearKeyBinding = vi.fn(async () => 1);
+        const r = await call(url(profileId), "DELETE", t, undefined, { clearKeyBinding });
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(refusal);
+        expect(clearKeyBinding).not.toHaveBeenCalled();
+        expect(store().resolve(ref)).toBe(KEY);
+        expect(binding()).toEqual({ destination: "openrouter/openrouter-api-key" });
+      });
+
+      it("is marked in the list, and another OpenRouter account still loses its key", async () => {
+        const t = await seedAdopted();
+        await seedProfile({ agent, provider: "openrouter", authMode: "openrouter-api-key" });
+        expect((await call(url("oai-1"), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        const rows = (await call("/api/model-accounts", "GET", t)).json.accounts;
+        expect(Object.fromEntries(rows.map((a: { profileId: string; credentialFromEnvironment: boolean }) => [a.profileId, a.credentialFromEnvironment])))
+          .toEqual({ [profileId]: true, "oai-1": false });
+        expect((await call(url("oai-1"), "DELETE", t)).status).toBe(200);
+        expect(store().resolve(REF)).toBeNull();
+      });
+    });
+
     it("derives model-account:<id> and appends one revision for a profile without a ref", async () => {
       const t = adminTok();
       await call("/api/model-accounts", "POST", t, profileBody({ credentialRef: undefined }));
