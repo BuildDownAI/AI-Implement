@@ -131,7 +131,7 @@ The reviewer checks each numbered claim of the Acceptance Bar in the planning co
 1. Check the claims one by one.
 2. If a claim names a case, have a test for that exact case.
 3. Make sure that each new test fails when the new behavior is removed.
-4. Complete every file that the issue lists, documentation included.
+4. Complete every file that the issue or the plan lists, documentation included. Update each other doc that your change makes wrong or that the repository's own rules require you to update, also when the issue limits its file list, except when the issue says that a later issue updates it. Check each doc sentence that you write against the code.
 5. Do not change unrelated code to make tests run.`;
 
 let workspaceDir: string;
