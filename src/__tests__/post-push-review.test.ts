@@ -116,6 +116,8 @@ function runReview(...[ctx, inputs, reporter]: Parameters<typeof postPushReviewS
       reviewers: DEFAULT_REVIEWER_SELECTION,
       pushedSha: PR_HEAD_SHA,
       sleep: async () => undefined,
+      // The workspace is not a git repository; a real `git grep` would add "not traced" lines.
+      callerTraceGitSpawn: () => ({ stdout: "", exitCode: 1 }),
       ...inputs,
       ...(gitSpawn && { gitSpawn: (args: string[]) => {
         const result = gitSpawn(args);
@@ -9582,5 +9584,141 @@ describe("review-check reviewer", () => {
     expect(currentFindingsBlock(passTwoCheckerPrompt)).toContain("None.");
     expect(currentFindingsBlock(passTwoCheckerPrompt)).not.toContain("Pass one blocker");
     expect(out.approved).toBe(true);
+  });
+});
+
+describe("caller trace in post-push review", () => {
+  const diffDeclaring = (name: string) => `diff --git a/src/total.ts b/src/total.ts\n+export function ${name}(items) {\n`;
+  const cleanReview = () => structuredReviewResult({
+    approved: true, findings: [], summary: "clean",
+    checks: [{ check: "Diff review", result: "passed", evidence: "diff" }],
+  });
+  const ghWithDiff = (diff: string) => vi.fn((args: string[]) => ({ stdout: args[1] === "diff" ? diff : "", exitCode: 0 }));
+  const traceRows = (report: ReturnType<typeof vi.fn>) =>
+    (report.mock.calls as any[][]).map((call) => call[0]).filter((row) => row.id.endsWith(".caller-trace"));
+
+  it("reports the counts as a step and gives the trace text to code-review and review-check only", async () => {
+    const report = vi.fn(async () => undefined);
+    const invoke = vi.fn(async () => cleanReview());
+    const callerTraceGitSpawn = vi.fn(() => ({
+      stdout: "src/other.ts:3:  computeTotal(items);\nsrc/report.ts:9:  return computeTotal(rows);\n",
+      exitCode: 0,
+    }));
+
+    await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "gap-analysis", gates: true }, { id: "code-review", gates: true }, { id: "review-check", gates: true }],
+      ghSpawn: ghWithDiff(diffDeclaring("computeTotal")),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+      callerTraceGitSpawn,
+    }, { report });
+
+    expect(callerTraceGitSpawn).toHaveBeenCalledTimes(1);
+    expect(traceRows(report)).toEqual([{
+      id: "post-push-review.1.caller-trace",
+      type: "custom",
+      status: "completed",
+      started_at: expect.any(String),
+      ended_at: expect.any(String),
+      parent_step_id: "post-push-review",
+      inputs: { prNumber: "42" },
+      outputs: { names: 1, hits: 2, truncated: false },
+      logs_url: null,
+    }]);
+    const block = "<caller_trace>\ncomputeTotal\nsrc/other.ts:3:  computeTotal(items);\nsrc/report.ts:9:  return computeTotal(rows);\n</caller_trace>";
+    expect((invoke.mock.calls as any[][]).map((call) => call[0].callKind))
+      .toEqual(["post-push:gap-analysis", "post-push:code-review", "post-push:review-check"]);
+    expect(invokePrompt(invoke, 0)).not.toContain("<caller_trace>");
+    expect(invokePrompt(invoke, 1)).toContain(block);
+    expect(invokePrompt(invoke, 2)).toContain(block);
+  });
+
+  it("reports zero counts and adds no block when the diff declares no name", async () => {
+    const report = vi.fn(async () => undefined);
+    const invoke = vi.fn(async () => cleanReview());
+
+    await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      ghSpawn: ghWithDiff("diff"),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+    }, { report });
+
+    expect(traceRows(report).map((row) => row.outputs)).toEqual([{ names: 0, hits: 0, truncated: false }]);
+    expect(invokePrompt(invoke, 0)).not.toContain("<caller_trace>");
+  });
+
+  it("builds a new trace from each pass's diff", async () => {
+    const initialSha = "1".repeat(40);
+    const fixSha = "2".repeat(40);
+    const report = vi.fn(async () => undefined);
+    const invoke = vi.fn(async (_params: InvokeParams) => structuredReviewResult({
+      approved: false, findings: [{ severity: "blocking", body: "Fix validation." }], summary: "Fix validation.",
+      checks: [{ check: "Diff review", result: "passed", evidence: "diff" }],
+    }));
+    const gitSpawn = vi.fn((args: string[]) => {
+      if (args[0] === "status") return { stdout: "M file.ts\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") return { stdout: "ai-implement/aii-200-x\n", exitCode: 0 };
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return { stdout: `${fixSha}\n`, exitCode: 0 };
+      return { stdout: "", exitCode: 0 };
+    });
+    const ghSpawn = vi.fn((args: string[]) => {
+      const compare = args.find((arg) => arg.startsWith("repos/:owner/:repo/compare/"));
+      if (!compare) return { stdout: "", exitCode: 0 };
+      return { stdout: diffDeclaring(compare.endsWith(fixSha) ? "secondPassName" : "firstPassName"), exitCode: 0 };
+    });
+
+    await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 2, reviewProviders: [], pushedSha: initialSha, ghSpawn, gitSpawn,
+      reviewers: [{ id: "code-review", gates: true }],
+      callerTraceGitSpawn: (args) => ({ stdout: `src/use.ts:1:  ${args[args.length - 1]}();\n`, exitCode: 0 }),
+    }, { report });
+
+    expect(traceRows(report).map((row) => row.id)).toEqual(["post-push-review.1.caller-trace", "post-push-review.2.caller-trace"]);
+    const reviewPrompts = invoke.mock.calls.filter(([params]) => params.callKind === "post-push:code-review").map(([params]) => params.prompt);
+    expect(reviewPrompts).toHaveLength(2);
+    expect(reviewPrompts[0]).toContain("src/use.ts:1:  firstPassName();");
+    expect(reviewPrompts[1]).toContain("src/use.ts:1:  secondPassName();");
+    expect(reviewPrompts[1]).not.toContain("src/use.ts:1:  firstPassName();");
+  });
+
+  // These two run the step's own git caller: `callerTraceGitSpawn: undefined` removes the harness's fake.
+  async function runWithDefaultTraceSpawn() {
+    const report = vi.fn(async () => undefined);
+    const invoke = vi.fn(async () => cleanReview());
+    const out = await runReview(makeCtx(invoke), {
+      prNumber: "42", workspaceDir, maxIterations: 1, reviewProviders: [],
+      reviewers: [{ id: "code-review", gates: true }],
+      ghSpawn: ghWithDiff(diffDeclaring("commonName")),
+      gitSpawn: vi.fn(() => ({ stdout: "", exitCode: 0 })),
+      callerTraceGitSpawn: undefined,
+    }, { report });
+    return { out, outputs: traceRows(report).map((row) => row.outputs), prompt: invokePrompt(invoke, 0) };
+  }
+
+  it("lists the callers of a name whose search returns more than 1 MiB", async () => {
+    const line = `commonName(); // ${"x".repeat(100)}\n`;
+    fs.writeFileSync(path.join(workspaceDir, "uses.ts"), line.repeat(12_000));
+    expect(spawnSync("git", ["init", "-q"], { cwd: workspaceDir }).status).toBe(0);
+    expect(spawnSync("git", ["add", "uses.ts"], { cwd: workspaceDir }).status).toBe(0);
+
+    const { outputs, prompt } = await runWithDefaultTraceSpawn();
+
+    expect(outputs).toEqual([{ names: 1, hits: 15, truncated: true }]);
+    expect(prompt).toContain("uses.ts:1:commonName();");
+    expect(prompt).not.toContain("not traced");
+  });
+
+  it("shows a git that cannot start as a failed search and still reviews", async () => {
+    vi.stubEnv("PATH", workspaceDir);
+    try {
+      const { out, outputs, prompt } = await runWithDefaultTraceSpawn();
+
+      expect(outputs).toEqual([{ names: 1, hits: 0, truncated: false }]);
+      expect(prompt).toContain("<caller_trace>\ncommonName: not traced (search failed)\n</caller_trace>");
+      expect(out.approved).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
