@@ -105,7 +105,8 @@ workflow, its step names and its journal are the same in either mode.
 - **Password mode** loads the package straight into the database with the Graph
   Store protocol, because the kit import needs a person's API token and a
   Stardog user has none. It sends one `CLEAR SILENT ALL` update, then one `PUT`
-  per `kit.yaml` entry, in list order, each with its own five-minute deadline.
+  per `kit.yaml` entry, in list order. Each request stops at the earlier of its
+  own five minutes and the load's 12-minute total.
   It makes no request to the console or the platform, `stardog-wait` answers
   `done` without a request, and the package's `options` are not applied.
 

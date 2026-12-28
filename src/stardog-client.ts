@@ -57,6 +57,14 @@ const STARDOG_ONTOLOGY_GRAPH = "tag:stardog:api:context:schema";
 /** One clear or one file `PUT` in password mode; a whole package is large and slow to load. */
 const STARDOG_LOAD_TIMEOUT_MS = 5 * 60_000;
 
+/** A whole direct load; must stay below the 15-minute `inactivityTimeout` of `KgRefresh`. */
+export const STARDOG_DIRECT_LOAD_TOTAL_MS = 12 * 60_000;
+
+const DIRECT_LOAD_TIMED_OUT = `Stardog load timed out after ${STARDOG_DIRECT_LOAD_TOTAL_MS} ms in total`;
+
+/** The kit and publish id of a direct load, which has no platform import to follow. */
+export const STARDOG_DIRECT_IMPORT_ID = "direct";
+
 /** Every failure after an accepted clear leaves the database with no good graph. */
 const CLEARED_NO_GOOD_GRAPH = "; the KG graphs were cleared and Stardog has no good graph until a new import passes";
 
@@ -68,11 +76,14 @@ export interface StardogTarget {
 }
 
 export interface StardogClient {
-  /** Signs in; in password mode also sends one `ASK {}` query. Safe to repeat before starting an import. */
-  ready(): Promise<void>;
+  /**
+   * Signs in; in password mode also sends one `ASK {}` query to the target's database, or to the stored one
+   * without a target. Token mode ignores the target. Safe to repeat before starting an import.
+   */
+  ready(target?: StardogTarget): Promise<void>;
   /** Token mode posts the package to the platform; password mode clears the database and `PUT`s each file. */
   startImport(packageDir: string, files: string[], target: StardogTarget): Promise<{ kitId: string; publishId: string }>;
-  /** Follows a platform import. Password mode loaded the package already, so it answers `"done"` without a request. */
+  /** Follows a platform import. A direct load's id answers `"done"` without a request, whatever the current mode. */
   readEvents(kitId: string, publishId: string, options: { maxMs: number }): Promise<StardogImportEvent>;
   /** Signs in and runs one COUNT query. An explicit target freezes identity; credentials are read on every call. */
   countTriples(target?: StardogTarget): Promise<number>;
@@ -313,14 +324,15 @@ async function postQuery(
   );
 }
 
-async function ready(fetchImpl: typeof fetch): Promise<void> {
+async function ready(fetchImpl: typeof fetch, target?: StardogTarget): Promise<void> {
   const deadline = AbortSignal.timeout(STARDOG_REQUEST_TIMEOUT_MS);
   const values = getStardogValues();
   const session = await signIn(fetchImpl, deadline);
   if (!values.passwordMode) return;
   // Password sign-in makes no request, so only a query proves the password and that the endpoint is awake.
-  if (!values.db) throw new StardogConfigError("Stardog database is not set");
-  await postQuery(fetchImpl, session, values.db, new URLSearchParams({ query: "ASK {}" }), "ready query", deadline);
+  const db = target ? target.db : values.db;
+  if (!db) throw new StardogConfigError("Stardog database is not set");
+  await postQuery(fetchImpl, session, db, new URLSearchParams({ query: "ASK {}" }), "ready query", deadline);
 }
 
 async function countTriples(fetchImpl: typeof fetch, target?: StardogTarget): Promise<number> {
@@ -482,14 +494,18 @@ async function loadEntries(packageDir: string): Promise<StardogLoadEntry[]> {
 /** One SPARQL update; Stardog may apply a clear whose answer is lost, so only a refusal means nothing changed. */
 async function clearGraphs(
   fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, update: string, timeoutMs: number,
+  total?: AbortSignal,
 ): Promise<void> {
-  const signal = AbortSignal.timeout(timeoutMs);
+  if (total?.aborted) throw new Error(DIRECT_LOAD_TIMED_OUT);
+  const own = AbortSignal.timeout(timeoutMs);
+  const signal = total ? AbortSignal.any([own, total]) : own;
   const response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}/update`, {
     method: "POST",
     headers: { Authorization: authorization, "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ update }).toString(),
     signal,
   }).catch(() => {
+    if (total?.aborted) throw new Error(`${DIRECT_LOAD_TIMED_OUT}; the KG graphs may be cleared`);
     if (signal.aborted) throw new Error(`Stardog Run clear timed out after ${timeoutMs} ms; the KG graphs may be cleared`);
     throw new Error("Stardog Run clear request failed: transport error; the KG graphs may be cleared");
   });
@@ -500,8 +516,11 @@ async function clearGraphs(
 /** `PUT`s one package file into its graph; every failure after the accepted clear leaves no good graph. */
 async function putGraph(
   fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, entry: StardogLoadEntry, body: Blob,
+  total: AbortSignal,
 ): Promise<void> {
-  const signal = AbortSignal.timeout(STARDOG_LOAD_TIMEOUT_MS);
+  if (total.aborted) throw new Error(`${DIRECT_LOAD_TIMED_OUT}${CLEARED_NO_GOOD_GRAPH}`);
+  const own = AbortSignal.timeout(STARDOG_LOAD_TIMEOUT_MS);
+  const signal = AbortSignal.any([own, total]);
   let response: Response;
   try {
     response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}?graph=${encodeURIComponent(entry.graph)}`, {
@@ -512,6 +531,7 @@ async function putGraph(
     });
   } catch {
     // A fixed text: a transport error or an abort reason is upstream-supplied and may carry a header.
+    if (total.aborted) throw new Error(`${DIRECT_LOAD_TIMED_OUT}${CLEARED_NO_GOOD_GRAPH}`);
     if (signal.aborted) throw new Error(`Stardog load timed out after ${STARDOG_LOAD_TIMEOUT_MS} ms for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
     throw new Error(`Stardog load request failed: transport error for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
   }
@@ -526,16 +546,17 @@ async function putGraph(
  * left; the clear and the `PUT`s together make a repeated step safe.
  */
 async function directImport(fetchImpl: typeof fetch, packageDir: string, target: StardogTarget) {
+  const total = AbortSignal.timeout(STARDOG_DIRECT_LOAD_TOTAL_MS);
   const entries = await loadEntries(packageDir);
   // Open every body before the clear, so a missing file cannot leave a cleared database.
   const bodies = await Promise.all(entries.map(entry => openAsBlob(join(packageDir, entry.file))));
-  // Password sign-in makes no request and consumes no signal, so no request deadline starts here.
+  // Password sign-in makes no request and consumes no signal.
   const { authorization, endpoint } = await signIn(fetchImpl, new AbortController().signal);
-  await clearGraphs(fetchImpl, endpoint, target.db, authorization, "CLEAR SILENT ALL", STARDOG_LOAD_TIMEOUT_MS);
+  await clearGraphs(fetchImpl, endpoint, target.db, authorization, "CLEAR SILENT ALL", STARDOG_LOAD_TIMEOUT_MS, total);
   for (const [index, entry] of entries.entries()) {
-    await putGraph(fetchImpl, endpoint, target.db, authorization, entry, bodies[index]);
+    await putGraph(fetchImpl, endpoint, target.db, authorization, entry, bodies[index], total);
   }
-  return { kitId: "direct", publishId: "direct" };
+  return { kitId: STARDOG_DIRECT_IMPORT_ID, publishId: STARDOG_DIRECT_IMPORT_ID };
 }
 
 async function startImport(fetchImpl: typeof fetch, packageDir: string, files: string[], target: StardogTarget) {
@@ -579,7 +600,7 @@ async function startImport(fetchImpl: typeof fetch, packageDir: string, files: s
 
 async function readEvents(fetchImpl: typeof fetch, kitId: string, publishId: string, { maxMs }: { maxMs: number }): Promise<StardogImportEvent> {
   // A direct load finished before it returned, so there is no platform event to follow.
-  if (getStardogValues().passwordMode) return "done";
+  if (kitId === STARDOG_DIRECT_IMPORT_ID) return "done";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), maxMs);
   const signal = controller.signal;
@@ -639,7 +660,7 @@ async function readEvents(fetchImpl: typeof fetch, kitId: string, publishId: str
 export function createStardogClient(deps: StardogClientDeps = {}): StardogClient {
   const fetchImpl = deps.fetchImpl ?? fetch;
   return {
-    ready: () => ready(fetchImpl),
+    ready: (target) => ready(fetchImpl, target),
     countTriples: (target) => countTriples(fetchImpl, target),
     countTriplesPerGraph: (target) => countTriplesPerGraph(fetchImpl, target),
     startImport: (dir, files, target) => startImport(fetchImpl, dir, files, target),
