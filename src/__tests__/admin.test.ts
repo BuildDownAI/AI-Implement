@@ -220,6 +220,9 @@ beforeEach(async () => {
   modules = db.modules;
   ({ admin, config, dedup, log, queue, adminSession, accessEntries, accessAudit, accessGrants } = modules);
   modules.orchestratorSettings.resetRunnerBackendCache();
+  // The tools-client cache is module state, and this suite keeps modules loaded between tests;
+  // without the reset one test's discovery catalogue would answer the next test's name check.
+  modules.toolsClient.resetToolOperationCache();
   provider = new FakeProvider();
   // Every /api/* request re-checks the signed-in identity and requires Admin, and only a listed
   // address can be one — a domain-only list would admit the suite's identity as a user and 403 it.
@@ -5259,12 +5262,19 @@ describe("control-plane token on /api (AII-1514)", () => {
     /** Runs the real tool() wrapper, so a refusal is the handler's own. */
     const realHandlers: CallTool = async (name, args, caller) => {
       const tools = await import("../restate/tools.js");
-      const real = name === "set_runner_mode" ? tools.setRunnerModeTool : tools.getRunnerModeTool;
+      const real =
+        name === "unpark_issue" ? tools.unparkIssueTool
+        : name === "set_runner_mode" ? tools.setRunnerModeTool
+        : tools.getRunnerModeTool;
       const result = await (real as unknown as (ctx: unknown, input: unknown) => ReturnType<typeof tools.getRunnerModeTool>)(
         { request: () => ({ target: { handler: name } }) }, { caller, args },
       );
       return { status: "ok", content: result.content, isError: result.isError };
     };
+
+    /** Only the admin-API discovery reads, not the OIDC requests the fake also records. */
+    const discoveryCalls = (fake: ReturnType<typeof fakeFetch>) =>
+      fake.calls.filter((call) => call.method === "GET" && call.path === "/services/orchestratorTools");
 
     async function post(tool: string, token: string, body: unknown, deps: AdminModule.AdminDeps, headers: Record<string, string> = {}) {
       const req = new MockRequest(`/api/tools/${tool}`, "POST", { authorization: `Bearer ${token}`, ...headers }, typeof body === "string" ? body : JSON.stringify(body));
@@ -5346,6 +5356,49 @@ describe("control-plane token on /api (AII-1514)", () => {
       expect(deps.callTool).not.toHaveBeenCalled();
     });
 
+    it("serves two wrapped calls in a row from one discovery read", async () => {
+      const token = await cpToken();
+      const fake = fakeFetch({
+        ...oidcRoutes,
+        "GET /services/orchestratorTools": { json: { handlers: [handler("get_runner_mode", "user", "read")] } },
+      }).install();
+      const deps = fakeDeps();
+      expect((await wrapped("get_runner_mode", token, {}, deps)).statusCode).toBe(200);
+      expect((await wrapped("get_runner_mode", token, {}, deps)).statusCode).toBe(200);
+      expect(discoveryCalls(fake)).toHaveLength(1);
+    });
+
+    it("uses one discovery read for a wrapped write's name check and idempotency lookup", async () => {
+      const token = await cpToken(BASE_URL, "orchestrator:read orchestrator:projects");
+      const fake = fakeFetch({
+        ...oidcRoutes,
+        "GET /services/orchestratorTools": { json: { handlers: [handler("set_model_settings", "admin", "write", "projects")] } },
+      }).install();
+      const deps = {
+        callTool: vi.fn<CallTool>(async () => ({ status: "ok" as const, content: [{ type: "text" as const, text: "saved" }] })),
+        // The real client, so the name check and the key lookup share the cache.
+        toolOperation: modules.toolsClient.toolOperation,
+      };
+      const res = await wrapped("set_model_settings", token, {}, deps, { "idempotency-key": "retry-abc" });
+      expect(res.statusCode).toBe(200);
+      expect(discoveryCalls(fake)).toHaveLength(1);
+    });
+
+    it("refuses a service caller the user-role write unpark_issue on both paths", async () => {
+      const token = await cpToken();
+      fakeFetch({
+        ...oidcRoutes,
+        "GET /services/orchestratorTools": { json: { handlers: [handler("unpark_issue", "user", "write")] } },
+      }).install();
+      const callTool = vi.fn<CallTool>(realHandlers);
+      const args = { identifier: "AII-2592" };
+      const a = await direct("unpark_issue", token, args, { callTool });
+      const b = await wrapped("unpark_issue", token, args, { callTool });
+      expect(b).toEqual(a);
+      expect(JSON.parse(b.body).isError).toBe(true);
+      expect(JSON.parse(b.body).content[0].text).toBe("forbidden: unpark_issue is not available to a machine caller");
+    });
+
     it.each([
       ["its own name", "call_orchestrator_tool", 400, "call_orchestrator_tool cannot call itself"],
       ["a missing name", undefined, 404, "unknown tool"],
@@ -5384,6 +5437,39 @@ describe("control-plane token on /api (AII-1514)", () => {
       expect(JSON.parse(res.body)).toEqual({ error: "restate-unavailable" });
       expect(deps.toolOperation).not.toHaveBeenCalled();
       expect(deps.callTool).not.toHaveBeenCalled();
+    });
+
+    it("answers 503 for a name missing from the cached list when the forced read fails", async () => {
+      const token = await cpToken();
+      // Seed the cache with a readable catalogue that does not hold the name.
+      fakeFetch({
+        ...oidcRoutes,
+        "GET /services/orchestratorTools": { json: { handlers: [handler("get_runner_mode", "user", "read")] } },
+      }).install();
+      expect(await modules.toolsClient.toolIsDiscovered("get_runner_mode")).toBe(true);
+      fakeFetch({ ...oidcRoutes, "GET /services/orchestratorTools": { status: 503, json: {} } }).install();
+      const deps = fakeDeps();
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        const res = await wrapped("no_such_tool", token, {}, deps, { "idempotency-key": "k" });
+        expect(res.statusCode).toBe(503);
+        expect(JSON.parse(res.body)).toEqual({ error: "restate-unavailable" });
+        expect(deps.toolOperation).not.toHaveBeenCalled();
+        expect(deps.callTool).not.toHaveBeenCalled();
+        expect(log.mock.calls.map((c) => c.join(" ")).filter((l) => l.includes("via="))).toEqual([]);
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it("reads no catalogue for a direct call without a key", async () => {
+      const token = await cpToken();
+      const fake = fakeFetch({
+        ...oidcRoutes,
+        "GET /services/orchestratorTools": { json: { handlers: [handler("get_runner_mode", "user", "read")] } },
+      }).install();
+      expect((await direct("get_runner_mode", token, {}, fakeDeps())).statusCode).toBe(200);
+      expect(discoveryCalls(fake)).toHaveLength(0);
     });
 
     it("answers a wrapped list when the catalogue cannot be read", async () => {

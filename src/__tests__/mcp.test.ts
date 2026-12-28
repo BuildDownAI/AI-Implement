@@ -279,6 +279,7 @@ vi.mock("../restate/tools-client.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../restate/tools-client.js")>()),
   discoverTools: vi.fn(),
   tryDiscoverTools: vi.fn(),
+  toolIsDiscovered: vi.fn(),
   toolOperation: vi.fn(),
   callTool: vi.fn(),
 }));
@@ -438,6 +439,9 @@ beforeEach(async () => {
   // production logic end to end.
   (toolsClientMock.discoverTools as ReturnType<typeof vi.fn>).mockResolvedValue(DISCOVERED_TOOLS);
   vi.mocked(toolsClientMock.tryDiscoverTools).mockImplementation(() => toolsClientMock.discoverTools());
+  vi.mocked(toolsClientMock.toolIsDiscovered).mockImplementation(
+    async (name: string) => (await toolsClientMock.tryDiscoverTools())?.some((tool) => tool.name === name),
+  );
   (toolsClientMock.toolOperation as ReturnType<typeof vi.fn>).mockImplementation(
     async (name: string) => DISCOVERED_TOOLS.find((tool) => tool.name === name)?.operation,
   );
