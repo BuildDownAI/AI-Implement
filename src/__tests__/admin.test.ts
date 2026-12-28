@@ -8833,6 +8833,69 @@ describe("model accounts and stage configuration (AII-962)", () => {
         expect((await call(url("oai-1"), "DELETE", t)).status).toBe(200);
         expect(store().resolve(REF)).toBeNull();
       });
+
+      const reserved = { error: "this credential reference is reserved for an adopted OpenRouter account; use another credentialRef" };
+      const otherId = `adopted-env-openrouter-${agent === "claude" ? "codex" : "claude"}`;
+      const alias = { profileId: "alias-1", agent, provider: "openrouter", authMode: "openrouter-api-key" };
+      // Put directly in the store: the routes refuse to make this row.
+      const seedAlias = () => modules.agentConfigStore.saveAccountProfileRevision({
+        profileId: "alias-1", identity: "Alias", revision: 1, agent: agent as never,
+        provider: "openrouter", authMode: "openrouter-api-key", metadata: { credentialRef: ref },
+      });
+      const listed = async (t: string, id: string) =>
+        (await call("/api/model-accounts", "GET", t)).json.accounts.find((a: { profileId: string }) => a.profileId === id);
+
+      it.each(["alias-1", otherId])("refuses to create %s with this reference and writes no row", async (id) => {
+        const t = adminTok();
+        const r = await call("/api/model-accounts", "POST", t, profileBody({ ...alias, profileId: id, credentialRef: ref }));
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(reserved);
+        expect(count("model_account_profile_revisions")).toBe(0);
+      });
+
+      it.each(["alias-1", otherId])("refuses to PATCH %s onto this reference and writes no revision", async (id) => {
+        const t = await seedProfile({ ...alias, profileId: id, credentialRef: undefined });
+        const revs = count("model_account_profile_revisions");
+        const r = await call(`/api/model-accounts/${id}`, "PATCH", t, { credentialRef: ref });
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(reserved);
+        expect(count("model_account_profile_revisions")).toBe(revs);
+      });
+
+      it("keeps its key when DELETE comes through an alias, which the list marks", async () => {
+        const t = await seedAdopted();
+        expect((await call(url(profileId), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        seedAlias();
+        expect((await listed(t, "alias-1")).credentialFromEnvironment).toBe(true);
+        const clearKeyBinding = vi.fn(async () => 1);
+        const r = await call(url("alias-1"), "DELETE", t, undefined, { clearKeyBinding });
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(refusal);
+        expect(clearKeyBinding).not.toHaveBeenCalled();
+        expect(store().resolve(ref)).toBe(KEY);
+        expect(binding()).toEqual({ destination: "openrouter/openrouter-api-key" });
+      });
+
+      it("lets an existing alias be renamed, disabled and detached", async () => {
+        const t = adminTok();
+        seedAlias();
+        for (const body of [{ identity: "Renamed" }, { status: "disabled" }, { credentialRef: null }]) {
+          expect((await call("/api/model-accounts/alias-1", "PATCH", t, body)).status, JSON.stringify(body)).toBe(200);
+        }
+        expect((await listed(t, "alias-1")).credentialFromEnvironment).toBe(false);
+      });
+
+      it("keeps its key when detached, and can be pointed back at its own reference", async () => {
+        const t = await seedAdopted();
+        expect((await call(url(profileId), "PUT", t, { apiKey: KEY })).status).toBe(200);
+        expect((await call(`/api/model-accounts/${profileId}`, "PATCH", t, { credentialRef: null })).status).toBe(200);
+        expect((await listed(t, profileId)).credentialFromEnvironment).toBe(true);
+        const r = await call(url(profileId), "DELETE", t);
+        expect(r.status).toBe(409);
+        expect(r.json).toEqual(refusal);
+        expect(store().resolve(ref)).toBe(KEY);
+        expect((await call(`/api/model-accounts/${profileId}`, "PATCH", t, { credentialRef: ref })).status).toBe(200);
+      });
     });
 
     it("derives model-account:<id> and appends one revision for a profile without a ref", async () => {

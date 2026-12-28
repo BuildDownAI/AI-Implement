@@ -354,6 +354,19 @@ describe("secret-import / secret-delete", () => {
     leaks();
   });
 
+  it.each(["claude", "codex"] as const)("refuses to delete the adopted %s key that an alias account also points at", async (agent) => {
+    const adopted = `model-account:adopted-env-openrouter-${agent}`;
+    expect(secrets().write(adopted, KEY).ok).toBe(true);
+    accounts.saveAccountProfileRevision({ profileId: "alias-1", identity: "Alias", revision: 1,
+      agent, provider: "openrouter", authMode: "openrouter-api-key", metadata: { credentialRef: adopted } });
+
+    expect(await run(["secret-delete", "--ref", adopted])).toBe(1);
+    expect(secrets().resolve(adopted)).toBe(KEY);
+    expect(out).toEqual([]);
+    expect(err).toEqual([`ref=${adopted} secret-delete failed: this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it`]);
+    leaks();
+  });
+
   it("deletes an unbound stored key", async () => {
     expect(secrets().write(REF, KEY).ok).toBe(true);
     expect(await run(["secret-delete", "--ref", REF])).toBe(0);

@@ -29,7 +29,7 @@ import { getDb, useReadOnlyDb } from "./dedup.js";
 import { createModelProtectedSecrets } from "./model-protected-secrets.js";
 import type { ModelProtectedSecrets, ProtectedSecretFailure } from "./model-protected-secrets.js";
 import { initKeyBindingsTable, readKeyBinding } from "./key-bindings.js";
-import { MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED } from "./model-credentials.js";
+import { isOpenRouterAdoptedRef, MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED } from "./model-credentials.js";
 import { createModelSessionKeyProvider } from "./model-session-keys.js";
 import { createModelSessionStore } from "./model-session-store.js";
 import type { ModelSessionStore } from "./model-session-store.js";
@@ -193,7 +193,7 @@ async function secretImport(ref: string, deps: CliDeps): Promise<void> {
 
 async function secretDelete(ref: string, deps: CliDeps): Promise<void> {
   // Before the binding check, whose message would send the operator to a removal that is also refused.
-  if (OPENROUTER_ADOPTED.some(({ profileId }) => ref === `model-account:${profileId}`)) {
+  if (isOpenRouterAdoptedRef(ref)) {
     throw new CliError(OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED);
   }
   let binding: ReturnType<typeof readKeyBinding>;
