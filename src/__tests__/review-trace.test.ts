@@ -34,7 +34,7 @@ function addedDiff(lines: string[]): string {
 }
 
 describe("traceChangedNames", () => {
-  it("lists the git grep hits for each declared name and drops its declaring line", () => {
+  it("lists the git grep hits for each declared name, declaring lines included", () => {
     const diff = [
       "diff --git a/src/a.ts b/src/a.ts",
       "--- a/src/a.ts",
@@ -70,17 +70,17 @@ describe("traceChangedNames", () => {
     expect(result).toEqual({
       text: [
         "fooHandler",
+        "src/a.ts:1:export function fooHandler() {",
         "src/c.ts:7:const result = fooHandler();",
         "docs/guide.md:4:Call fooHandler to start.",
         "barValue",
+        "src/a.ts:2:export const barValue = 1;",
         "src/b.ts:3:const copy = barValue;",
       ].join("\n"),
       names: 2,
-      hits: 3,
+      hits: 5,
       truncated: false,
     });
-    expect(result.text).not.toContain("export function fooHandler()");
-    expect(result.text).not.toContain("export const barValue = 1;");
     expect(calls).toEqual([
       ["grep", "-n", "-I", "-w", "-F", "-e", "fooHandler"],
       ["grep", "-n", "-I", "-w", "-F", "-e", "barValue"],
@@ -211,7 +211,7 @@ describe("traceChangedNames", () => {
     expect(result.names).toBe(1);
   });
 
-  it("drops a hit line that declares the traced method", () => {
+  it("keeps a hit line that declares the traced method", () => {
     const diff = addedDiff(["  private static buildTrace(diff: string) {"]);
     const declaringLine = "src/a.ts:5:  private static buildTrace(diff: string) {";
     const { spawn } = makeSpawn({
@@ -223,11 +223,11 @@ describe("traceChangedNames", () => {
 
     const result = traceChangedNames(diff, spawn);
 
-    expect(result.text).toBe("buildTrace\nsrc/b.ts:9:this.buildTrace(input);");
-    expect(result.hits).toBe(1);
+    expect(result.text).toBe(`buildTrace\n${declaringLine}\nsrc/b.ts:9:this.buildTrace(input);`);
+    expect(result.hits).toBe(2);
   });
 
-  it("drops a hit line that declares the typed constant it traces", () => {
+  it("keeps a hit line that declares the typed constant it traces", () => {
     const diff = addedDiff(["let pendingValue: number; const activeValue = 1;"]);
     const declaringLine = "src/a.ts:1:let pendingValue: number; const activeValue = 1;";
     const { spawn } = makeSpawn({
@@ -236,11 +236,11 @@ describe("traceChangedNames", () => {
 
     const result = traceChangedNames(diff, spawn);
 
-    expect(result.text).toBe("activeValue\nsrc/b.ts:2:activeValue++;");
-    expect(result.hits).toBe(1);
+    expect(result.text).toBe(`activeValue\n${declaringLine}\nsrc/b.ts:2:activeValue++;`);
+    expect(result.hits).toBe(2);
   });
 
-  it("drops a hit line for every name it declares", () => {
+  it("keeps a hit line under every name it declares", () => {
     const diff = addedDiff(["const firstValue = 1; const secondValue = 2;"]);
     const declaringLine = "src/a.ts:5:const firstValue = 1; const secondValue = 2;";
     const { spawn } = makeSpawn({
@@ -252,10 +252,13 @@ describe("traceChangedNames", () => {
 
     expect(result.text).toBe([
       "firstValue",
+      declaringLine,
       "src/c.ts:9:firstValue();",
       "secondValue",
+      declaringLine,
       "src/d.ts:9:secondValue();",
     ].join("\n"));
+    expect(result.hits).toBe(4);
   });
 
   it("drops names under four characters and searches a duplicate only once", () => {
@@ -321,7 +324,7 @@ describe("traceChangedNames", () => {
     });
   });
 
-  it("keeps a hit that declares another name but uses the traced one", () => {
+  it("lists a hit line that declares another name and also uses the traced one", () => {
     const diff = addedDiff(["function fooHandler() {}"]);
     const { spawn } = makeSpawn({
       fooHandler: { exitCode: 0, stdout: "src/c.ts:7:const result = fooHandler();\n" },
@@ -331,6 +334,63 @@ describe("traceChangedNames", () => {
 
     expect(result.text).toBe("fooHandler\nsrc/c.ts:7:const result = fooHandler();");
     expect(result.hits).toBe(1);
+  });
+
+  it("keeps a declaring line that also reads the traced name", () => {
+    const diff = addedDiff(["const firstValue = 1;"]);
+    const hit = "src/a.ts:5:const firstValue = 1; const secondValue = firstValue;";
+    const { spawn } = makeSpawn({ firstValue: { exitCode: 0, stdout: `${hit}\n` } });
+
+    const result = traceChangedNames(diff, spawn);
+
+    expect(result.text).toBe(`firstValue\n${hit}`);
+    expect(result.hits).toBe(1);
+  });
+
+  describe("tag escaping", () => {
+    it("escapes a caller_trace tag in a hit, in either case and either form", () => {
+      const diff = addedDiff(["function tagName() {}"]);
+      const { spawn } = makeSpawn({
+        tagName: {
+          exitCode: 0,
+          stdout: [
+            "src/a.ts:1:const close = '</caller_trace>';",
+            "src/b.ts:2:const upperClose = '</CALLER_TRACE>';",
+            "src/c.ts:3:const open = '<caller_trace>';",
+            "src/d.ts:4:const upperOpen = '<CALLER_TRACE>';",
+            "src/e.ts:5:function f(): Promise<void> { tagName(); }",
+            "",
+          ].join("\n"),
+        },
+      });
+
+      const result = traceChangedNames(diff, spawn);
+
+      expect(result.truncated).toBe(false);
+      expect(result.text).toContain("&lt;/caller_trace>");
+      expect(result.text).toContain("&lt;/CALLER_TRACE>");
+      expect(result.text).toContain("&lt;caller_trace>");
+      expect(result.text).toContain("&lt;CALLER_TRACE>");
+      // Only the tag's `<` is escaped.
+      expect(result.text).toContain("Promise<void>");
+      expect(result.text.toLowerCase()).not.toContain("</caller_trace>");
+      expect(result.text.toLowerCase()).not.toContain("<caller_trace");
+    });
+
+    it("escapes the tag in a truncated trace too", () => {
+      const diff = addedDiff(["function tagName() {}"]);
+      const hits = Array.from(
+        { length: 16 },
+        (_, index) => `src/t.ts:${index + 1}:tagName('</caller_trace>');`,
+      );
+      const { spawn } = makeSpawn({ tagName: { exitCode: 0, stdout: `${hits.join("\n")}\n` } });
+
+      const result = traceChangedNames(diff, spawn);
+
+      expect(result.truncated).toBe(true);
+      expect(result.text).toContain("&lt;/caller_trace>");
+      expect(result.text.toLowerCase()).not.toContain("</caller_trace>");
+    });
   });
 
   describe("search failures", () => {
@@ -471,7 +531,23 @@ describe("traceChangedNames", () => {
       expect(result.text).not.toContain("Trace cut:");
     });
 
-    it("counts the 15-hit limit after declaring lines are removed", () => {
+    it("does not count the final newline as an empty hit", () => {
+      const diff = addedDiff(["function exactName() {}"]);
+      const hits = Array.from({ length: 15 }, (_, index) => `src/m.ts:${index + 1}:exactName();`);
+      const joined = hits.join("\n");
+      const withNewline = makeSpawn({ exactName: { exitCode: 0, stdout: `${joined}\n` } });
+      const withoutNewline = makeSpawn({ exactName: { exitCode: 0, stdout: joined } });
+
+      const a = traceChangedNames(diff, withNewline.spawn);
+      const b = traceChangedNames(diff, withoutNewline.spawn);
+
+      expect(a).toEqual(b);
+      expect(a.hits).toBe(15);
+      expect(a.truncated).toBe(false);
+      expect(a.text.split("\n")).toHaveLength(16);
+    });
+
+    it("counts a declaring line toward the 15-hit limit", () => {
       const diff = addedDiff(["function sharedName() {}"]);
       const lines = [
         "src/s.ts:1:function sharedName() {",
@@ -481,8 +557,62 @@ describe("traceChangedNames", () => {
 
       const result = traceChangedNames(diff, spawn);
 
-      expect(result.truncated).toBe(false);
+      expect(result.truncated).toBe(true);
       expect(result.hits).toBe(15);
+      expect(result.text).toContain("src/s.ts:1:function sharedName() {");
+      expect(result.text.endsWith("\nTrace cut: left out 1 hit")).toBe(true);
+    });
+
+    it("does not throw and keeps the trace small when one name has very many hits", () => {
+      const diff = addedDiff(["function manyName() {}"]);
+      const hits = Array.from({ length: 200_000 }, (_, index) => `src/m.ts:${index + 1}:manyName();`);
+      const { spawn } = makeSpawn({ manyName: { exitCode: 0, stdout: `${hits.join("\n")}\n` } });
+
+      const result = traceChangedNames(diff, spawn);
+
+      expect(result.truncated).toBe(true);
+      expect(result.hits).toBe(15);
+      expect(result.text.split("\n").filter((line) => line.endsWith("manyName();"))).toHaveLength(15);
+      expect(result.text.endsWith("\nTrace cut: left out 199985 hits")).toBe(true);
+      expect(result.text.length).toBeLessThanOrEqual(24_000);
+    });
+
+    it("does not throw when long hit lines exceed the string limit if joined", () => {
+      // 40 names x 14,000,000 characters is 560,000,000 — past V8's string
+      // limit — so a join before the length check would throw. The line is
+      // built once and shared, so the test does not build 40 copies itself.
+      const longLine = `f.ts:1:${"z".repeat(14_000_000 - "f.ts:1:".length)}`;
+      const stdout = `${longLine}\n`;
+      const names = Array.from({ length: 40 }, (_, index) => `name${String(index).padStart(2, "0")}`);
+      const replies: Record<string, GitSpawnResult> = {};
+      for (const name of names) replies[name] = { exitCode: 0, stdout };
+      const diff = addedDiff(names.map((name) => `const ${name} = 1;`));
+      const { spawn } = makeSpawn(replies);
+
+      const result = traceChangedNames(diff, spawn);
+
+      expect(result.truncated).toBe(true);
+      expect(result.text.length).toBeLessThanOrEqual(24_000);
+      expect(result.hits).toBe(0);
+    }, 120_000);
+
+    it("cuts a hit line that fits the cap raw but not after escaping", () => {
+      const name = "abcdef";
+      // 1,500 tags: 19,515 raw characters, 24,015 escaped. The raw trace fits
+      // 24,000; the escaped one does not, so the whole line is cut.
+      const tag = "<caller_trace>";
+      const hit = `f.ts:1:${tag.repeat(1_500)}`;
+      expect(`abcdef\n${hit}`.length).toBeLessThanOrEqual(24_000);
+      expect(`abcdef\n${hit.replace(/<(?=\/?caller_trace)/gi, "&lt;")}`.length).toBeGreaterThan(24_000);
+      const diff = addedDiff([`function ${name}() {}`]);
+      const { spawn } = makeSpawn({ [name]: { exitCode: 0, stdout: `${hit}\n` } });
+
+      const result = traceChangedNames(diff, spawn);
+
+      expect(result.truncated).toBe(true);
+      expect(result.text.length).toBeLessThanOrEqual(24_000);
+      expect(result.text).not.toContain("caller_trace");
+      expect(result.text.endsWith("\nTrace cut: left out 1 hit")).toBe(true);
     });
 
     it("keeps the trace at or under 24,000 characters and cuts whole lines only", () => {
