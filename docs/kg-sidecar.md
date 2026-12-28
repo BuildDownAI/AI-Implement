@@ -126,7 +126,7 @@ instead: one `CLEAR SILENT ALL`, then one `PUT` per `kit.yaml` entry to
 `<KG_STARDOG_ENDPOINT>/<database>?graph=<graph>`, with `data/cards.nt` loaded
 into `tag:builddown:kg:cards`. The database must hold this package only, because
 the clear removes everything in it. The sidecar start, source switch and graph
-count checks described below still require a stored token.
+count checks described below accept either a stored token or password mode.
 
 `src/kg-graph-source.ts` holds the stored values the sidecar reads at start. The
 environment above, except the three password-mode variables, seeds them at first
@@ -190,7 +190,8 @@ query, the save and the restart — so no query is billed and nothing changes. O
 `stardog_run` first refuses with `no-stardog-query-code` if the image lacks
 `kg_query/stardog_search.py`. Deploy an orchestrator image built from a newer base
 KG repository. That refusal also runs before checking values or billing a query.
-Missing Database, Namespace or token returns `stardog-values-missing` with “Enter
+Missing Database, Namespace or credential (a stored token or password mode)
+returns `stardog-values-missing` with “Enter
 Database, Namespace and the token, then save.” A source change is a deploy of the
 other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
 

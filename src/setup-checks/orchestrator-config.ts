@@ -189,7 +189,7 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
         detail: "The knowledge graph is served from the local sidecar store",
       }];
       const values = getStardogValues();
-      const required = { KG_STARDOG_RUN_TOKEN: values.tokenSet, KG_STARDOG_DB: values.db, KG_NAMESPACE: values.namespace };
+      const required = { KG_STARDOG_RUN_TOKEN: values.credentialSet, KG_STARDOG_DB: values.db, KG_NAMESPACE: values.namespace };
       const missing = Object.entries(required).filter(([, value]) => !value).map(([name]) => name);
       if (missing.length > 0) return [{
         state: "fail",
