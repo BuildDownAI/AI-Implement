@@ -127,7 +127,42 @@ describe("kg.remote-store", () => {
     return { ...f.modules, check };
   }
 
-  afterEach(() => { kgImage.remote = false; });
+  afterEach(() => {
+    kgImage.remote = false;
+    vi.unstubAllEnvs();
+  });
+
+  function stubPasswordMode() {
+    vi.stubEnv("KG_STARDOG_ENDPOINT", "https://stardog.example");
+    vi.stubEnv("KG_STARDOG_USER", "kg-user");
+    vi.stubEnv("KG_STARDOG_PASSWORD", "password-sentinel");
+  }
+
+  it("passes in password mode with a database and a namespace and no token", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode();
+    kg.setStardogValues({ db: "graph", namespace: "https://kg.example/", token: "" });
+    const result = await check.run(makeSetupCheckContext({ env: {} }));
+    expect(result).toEqual([{ state: "pass", detail: "The Stardog store values are set" }]);
+    expect(JSON.stringify(result)).not.toContain("password-sentinel");
+  });
+
+  it("names only the token when a database and a namespace have no credential", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
+    kg.setStardogValues({ db: "graph", namespace: "https://kg.example/", token: "" });
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toMatchObject([{ state: "fail", detail: "Missing: KG_STARDOG_RUN_TOKEN" }]);
+  });
+
+  it("names only the database and namespace in password mode", async () => {
+    const { check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode();
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toMatchObject([{ state: "fail", detail: "Missing: KG_STARDOG_DB, KG_NAMESPACE" }]);
+  });
 
   it("is not applicable on a local-graph image, whatever the row or KG_BACKEND says", async () => {
     const { kg, check } = await storedCheck();

@@ -116,7 +116,7 @@ access token to sign in, and uses the dataset `tag:stardog:api:context:all`,
 whatever the graph name. The database is still the `kg_stardog_db` row. The kit
 import works in token mode only: in password mode it fails before it clears any
 graph. The sidecar start, source switch and graph count checks described below
-still require a stored token.
+accept either a stored token or password mode.
 
 `src/kg-graph-source.ts` holds the stored values the sidecar reads at start. The
 environment above, except the three password-mode variables, seeds them at first
@@ -180,7 +180,8 @@ query, the save and the restart — so no query is billed and nothing changes. O
 `stardog_run` first refuses with `no-stardog-query-code` if the image lacks
 `kg_query/stardog_search.py`. Deploy an orchestrator image built from a newer base
 KG repository. That refusal also runs before checking values or billing a query.
-Missing Database, Namespace or token returns `stardog-values-missing` with “Enter
+Missing Database, Namespace or credential (a stored token or password mode)
+returns `stardog-values-missing` with “Enter
 Database, Namespace and the token, then save.” A source change is a deploy of the
 other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
 
