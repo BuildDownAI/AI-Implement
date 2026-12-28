@@ -2,6 +2,7 @@ import { accountCombinations } from "./helpers/account-combinations.js";
 import { describe, expect, it } from "vitest";
 import {
   describeInvocationLimit,
+  projectSetsOwnStages,
   StageAccountError,
   resolveStageAgentConfig,
   stagesUnderTest,
@@ -618,6 +619,21 @@ describe("with the orchestrator stage defaults off", () => {
       review: { agent: "claude", provider: "bedrock", model: "review", accountProfileId: "claude-bedrock", invocationTimeoutMs: 60_000 },
     },
   };
+
+  it("recognizes only a project that sets every stage field as running on its own stages", () => {
+    expect(projectSetsOwnStages(complete)).toBe(true);
+    expect(projectSetsOwnStages(off)).toBe(false);
+    expect(projectSetsOwnStages(null)).toBe(false);
+    const inherited = structuredClone(complete);
+    delete inherited.stages!.review!.model;
+    expect(projectSetsOwnStages(inherited)).toBe(false);
+    const empty = structuredClone(complete);
+    empty.stages = {};
+    expect(projectSetsOwnStages(empty)).toBe(false);
+    const blank = structuredClone(complete);
+    blank.stages!.planning!.accountProfileId = "";
+    expect(projectSetsOwnStages(blank)).toBe(false);
+  });
 
   it("resolves a project that sets all three stages from its own stages", () => {
     const result = resolveStageAgentConfig({ orchestratorDefaults: off, projectConfig: complete, accountProfiles });

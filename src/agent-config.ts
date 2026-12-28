@@ -79,6 +79,23 @@ export function stagesUnderTest(config: StageAgentConfigurationV1 | null | undef
   return AB_TEST_STAGE_NAMES.filter(stage => config?.stages?.[stage]?.abTest === true);
 }
 
+/**
+ * True when a configured project supplies every selection field for all three stages, so it
+ * resolves with the orchestrator defaults off. `mode: "configured"` alone does not say this:
+ * a project saved while the defaults were on may inherit fields, and dispatch refuses it once
+ * the defaults are turned off without resaving it.
+ */
+export function projectSetsOwnStages(config: StageAgentConfigurationV1 | null | undefined): boolean {
+  if (config?.mode !== "configured") return false;
+  return STAGE_NAMES.every((stage) => {
+    const patch = config.stages?.[stage];
+    return patch !== undefined && STAGE_SELECTION_FIELDS.every((field) => {
+      const value = patch[field];
+      return value !== undefined && value !== null && value !== "";
+    });
+  });
+}
+
 export function validateAccounts(value: unknown, stage: string): asserts value is AccountEntry[] {
   if (!Array.isArray(value) || !value.length) throw new Error(`${stage}.accounts[0] must be a non-empty account list`);
   value.forEach((entry, index) => {
