@@ -1,0 +1,23 @@
+{
+  "request": {
+    "args": {
+      "profileId": "unknown-plan"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "account-profile-not-found"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 404,
+        "error": "account-profile-not-found"
+      }
+    }
+  }
+}

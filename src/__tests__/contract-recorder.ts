@@ -155,6 +155,7 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   get_deploy_posture: "src/__tests__/deploy-tools-contract.test.ts",
   get_project_stage_settings: "src/__tests__/model-setup-contract.test.ts",
   set_project_stage: "src/__tests__/model-setup-contract.test.ts",
+  get_chatgpt_plan_status: "src/__tests__/model-setup-contract.test.ts",
   get_ab_test_share: "src/__tests__/model-setup-contract.test.ts",
   set_ab_test_share: "src/__tests__/model-setup-contract.test.ts",
   get_model_settings: "src/__tests__/model-setup-contract.test.ts",

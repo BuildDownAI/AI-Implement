@@ -1,0 +1,23 @@
+{
+  "request": {
+    "args": {
+      "profileId": "claude-key"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "not-a-chatgpt-plan-account"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 400,
+        "error": "not-a-chatgpt-plan-account"
+      }
+    }
+  }
+}

@@ -252,7 +252,7 @@ describe("every declared write handler wraps its side effect in ctx.run (AII-717
   );
 
   it("the admin reads are explicitly marked read-only", () => {
-    expect(adminReadEntries.map((e) => e.toolName).sort()).toEqual(["check_openrouter_costs", "get_fly_setup", "get_project_stage_settings", "get_review_fix_activity", "get_review_fix_attempt", "get_run_details"]);
+    expect(adminReadEntries.map((e) => e.toolName).sort()).toEqual(["check_openrouter_costs", "get_chatgpt_plan_status", "get_fly_setup", "get_project_stage_settings", "get_review_fix_activity", "get_review_fix_attempt", "get_run_details"]);
     for (const { identifier } of adminReadEntries) {
       const block = definitionBlockFor(identifier, TOOLS_SOURCE);
       expect(block).toContain('operation: "read"');

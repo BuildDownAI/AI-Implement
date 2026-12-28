@@ -1,4 +1,5 @@
-// The recorded exchanges of the six model setup tools (AII-2520) and the `baseline-*`
+// The recorded exchanges of the six model setup tools (AII-2520), of
+// `get_chatgpt_plan_status`, and the `baseline-*`
 // exchanges the control plane replays when it applies the BuildDown baseline to a project
 // (AII-2601, CON-350): each docs/contracts/<tool>/<scenario>.json holds one
 // `{ request, status, response }` made through the real route as the control-plane `service`
@@ -12,6 +13,7 @@ import { TerminalError } from "@restatedev/restate-sdk";
 import { z } from "zod";
 import {
   GetAbTestShareArgsSchema,
+  GetChatGptPlanStatusArgsSchema,
   GetModelSettingsArgsSchema,
   GetProjectStageSettingsArgsSchema,
   SetAbTestShareArgsSchema,
@@ -20,6 +22,7 @@ import {
 } from "../restate/tools.js";
 import {
   AbTestShareAnswerSchema,
+  ChatGptPlanStatusAnswerSchema,
   GetModelSettingsAnswerSchema,
   GetProjectStageSettingsAnswerSchema,
   ModelSetupRefusalSchema,
@@ -96,6 +99,7 @@ const ARG_SCHEMAS = {
   set_ab_test_share: SetAbTestShareArgsSchema,
   get_project_stage_settings: GetProjectStageSettingsArgsSchema,
   set_project_stage: SetProjectStageArgsSchema,
+  get_chatgpt_plan_status: GetChatGptPlanStatusArgsSchema,
 } as const;
 
 let config: typeof import("../config.js");
@@ -481,6 +485,79 @@ describe("get_project_stage_settings", () => {
       content: [{ type: "text", text: "forbidden: get_project_stage_settings requires the admin role" }],
     });
     checkExchange("get_project_stage_settings", "read-scope-refused", recorded);
+  });
+});
+
+describe("get_chatgpt_plan_status", () => {
+  const TOOL = "get_chatgpt_plan_status";
+
+  function seedChatGptPlan(): void {
+    store.saveAccountProfileRevision({
+      profileId: "chatgpt-plan", revision: 1, identity: "ChatGPT plan", agent: "codex",
+      provider: "openai", authMode: "codex-subscription",
+    });
+  }
+
+  it("records a plan account with no record", async () => {
+    seedChatGptPlan();
+    const recorded = await recordExchange(TOOL, { args: { profileId: "chatgpt-plan" } }, {
+      scope: "orchestrator:projects",
+      objectClient: (definition, key) => {
+        expect((definition as { name?: string }).name).toBe("ChatGptPlanAccount");
+        expect(key).toBe("chatgpt-plan");
+        return { lastOutcome: async () => null };
+      },
+    });
+    expect(recorded.response.body.isError).toBeFalsy();
+    const expected = { connected: false, email: null, secondsLeft: null, lastRefresh: "never run" };
+    expect(expectAnswer(recorded, ChatGptPlanStatusAnswerSchema)).toEqual(expected);
+    expect(JSON.parse(recorded.response.body.content[0].text)).toEqual(expected);
+    checkExchange(TOOL, "ok-not-connected", recorded);
+  });
+
+  it("accepts a connected state, an expired one included", () => {
+    const connected = { connected: true, email: "a@example.com", secondsLeft: -60, lastRefresh: "reauth_required" };
+    expect(ChatGptPlanStatusAnswerSchema.parse(connected)).toEqual(connected);
+  });
+
+  it("records an unknown profile", async () => {
+    const recorded = await recordExchange(TOOL, { args: { profileId: "unknown-plan" } }, { scope: "orchestrator:projects" });
+    expectRefusal(recorded, 404, "account-profile-not-found");
+    expect(recorded.response.body.content[0].text).toBe("account-profile-not-found");
+    checkExchange(TOOL, "profile-not-found", recorded);
+  });
+
+  it("records a profile of another auth mode", async () => {
+    store.saveAccountProfileRevision({
+      profileId: "claude-key", revision: 1, identity: "Claude key", agent: "claude",
+      provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    const recorded = await recordExchange(TOOL, { args: { profileId: "claude-key" } }, { scope: "orchestrator:projects" });
+    expectRefusal(recorded, 400, "not-a-chatgpt-plan-account");
+    expect(recorded.response.body.content[0].text).toBe("not-a-chatgpt-plan-account");
+    checkExchange(TOOL, "not-a-chatgpt-plan-account", recorded);
+  });
+
+  it.each([
+    ["an extra", { profileId: "chatgpt-plan", extra: true }],
+    ["a missing", {}],
+  ])("refuses %s argument with the strict schema", async (label, args) => {
+    const recorded = await recordExchange(TOOL, { args }, { scope: "orchestrator:projects" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    if (label === "an extra") checkExchange(TOOL, "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    seedChatGptPlan();
+    const recorded = await recordExchange(TOOL, { args: { profileId: "chatgpt-plan" } }, { scope: "orchestrator:read" });
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: get_chatgpt_plan_status requires the admin role" }],
+    });
+    checkExchange(TOOL, "read-scope-refused", recorded);
   });
 });
 

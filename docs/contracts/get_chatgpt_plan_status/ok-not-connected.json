@@ -1,0 +1,22 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"connected\":false,\"email\":null,\"secondsLeft\":null,\"lastRefresh\":\"never run\"}"
+      }
+    ],
+    "structuredContent": {
+      "connected": false,
+      "email": null,
+      "secondsLeft": null,
+      "lastRefresh": "never run"
+    }
+  }
+}
