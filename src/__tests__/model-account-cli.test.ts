@@ -330,6 +330,30 @@ describe("secret-import / secret-delete", () => {
     leaks();
   });
 
+  it.each([
+    ["model-account:adopted-env-openrouter-claude", false],
+    ["model-account:adopted-env-openrouter-claude", true],
+    ["model-account:adopted-env-openrouter-codex", false],
+    ["model-account:adopted-env-openrouter-codex", true],
+  ])("refuses to delete the adopted key %s (bound: %s)", async (adopted, bound) => {
+    expect(secrets().write(adopted, KEY).ok).toBe(true);
+    if (bound) dedup.getDb().prepare("INSERT INTO key_bindings VALUES (?, ?, ?)").run(adopted, "openrouter/openrouter-api-key", 123);
+    keyBindings.initKeyBindingsTable();
+    const binding = keyBindings.readKeyBinding(adopted);
+    const d = deps("");
+    const secretStore = secrets();
+    const deleteSecret = vi.spyOn(secretStore, "delete");
+    d.secrets = () => secretStore;
+
+    expect(await cli.main(["secret-delete", "--ref", adopted], d)).toBe(1);
+    expect(deleteSecret).not.toHaveBeenCalled();
+    expect(secrets().resolve(adopted)).toBe(KEY);
+    expect(keyBindings.readKeyBinding(adopted)).toEqual(binding);
+    expect(out).toEqual([]);
+    expect(err).toEqual([`ref=${adopted} secret-delete failed: this key comes from the environment (OPENROUTER_API_KEY) and cannot be removed; disable the account to stop it`]);
+    leaks();
+  });
+
   it("deletes an unbound stored key", async () => {
     expect(secrets().write(REF, KEY).ok).toBe(true);
     expect(await run(["secret-delete", "--ref", REF])).toBe(0);

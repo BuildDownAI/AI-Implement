@@ -29,7 +29,7 @@ import { getDb, useReadOnlyDb } from "./dedup.js";
 import { createModelProtectedSecrets } from "./model-protected-secrets.js";
 import type { ModelProtectedSecrets, ProtectedSecretFailure } from "./model-protected-secrets.js";
 import { initKeyBindingsTable, readKeyBinding } from "./key-bindings.js";
-import { MODEL_ACCOUNT_REF_PATTERN } from "./model-credentials.js";
+import { MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED } from "./model-credentials.js";
 import { createModelSessionKeyProvider } from "./model-session-keys.js";
 import { createModelSessionStore } from "./model-session-store.js";
 import type { ModelSessionStore } from "./model-session-store.js";
@@ -192,6 +192,10 @@ async function secretImport(ref: string, deps: CliDeps): Promise<void> {
 }
 
 async function secretDelete(ref: string, deps: CliDeps): Promise<void> {
+  // Before the binding check, whose message would send the operator to a removal that is also refused.
+  if (OPENROUTER_ADOPTED.some(({ profileId }) => ref === `model-account:${profileId}`)) {
+    throw new CliError(OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED);
+  }
   let binding: ReturnType<typeof readKeyBinding>;
   try {
     initKeyBindingsTable();
@@ -261,15 +265,10 @@ export function importEnvironmentCredential(env: NodeJS.ProcessEnv, secrets: Mod
   }
 }
 
-// Not part of ADOPTED_IDS: these profiles never affect `stageDefaults` or `adopt-env`.
-const OPENROUTER_ADOPTED = [
-  { profileId: "adopted-env-openrouter-claude", agent: "claude" },
-  { profileId: "adopted-env-openrouter-codex", agent: "codex" },
-] as const;
-
 /**
  * Stores OPENROUTER_API_KEY as one account per agent; never changes stage defaults.
  * The environment is the source of the key, so a stored value that differs is replaced.
+ * These accounts are not in ADOPTED_IDS: they never affect `stageDefaults` or `adopt-env`.
  */
 export function importOpenRouterEnvironmentCredential(
   env: NodeJS.ProcessEnv, secrets: ModelProtectedSecrets,
