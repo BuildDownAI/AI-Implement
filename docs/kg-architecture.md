@@ -49,7 +49,9 @@ decryptable token. Without those values, no sidecar starts or gets probed, and
 `/mcp` has no KG tools. First boot seeds the database, endpoint, console,
 namespace, and encrypted token from the environment; no variable or stored row
 selects the source, only the image. Stored values govern subsequent starts; the
-dataset remains an environment fallback when there is no stored graph name. Token
+dataset remains an environment fallback when there is no stored graph name. In
+[password mode](kg-sidecar.md#serving-from-a-remote-store) the dataset is
+`tag:stardog:api:context:all`. Token
 encryption requires `RUNNER_TOKEN_SECRET`; if storage fails, boot continues with a
 warning and no token row, and the next boot retries the seed.
 

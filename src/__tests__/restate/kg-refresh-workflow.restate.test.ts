@@ -9,6 +9,7 @@ import type { RestateEnvironment } from "./harness.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RefreshOutcome } from "../../kg-refresh.js";
 import { COMPLETION_MARKER } from "../../kg-sidecar.js";
+import { StardogConfigError } from "../../stardog-client.js";
 import { orchestratorTools } from "../../restate/tools.js";
 import {
   createKgRefreshWorkflow,
@@ -258,7 +259,7 @@ describe("KgRefresh durable workflow", () => {
     for (let i = 1; i < ordered.length; i++) expect(names.indexOf(ordered[i - 1])).toBeLessThan(names.indexOf(ordered[i]));
   });
 
-  it.each(["exhausted", "token", "client"] as const)("base readiness fails before upload: %s", async failure => {
+  it.each(["exhausted", "token", "config", "client"] as const)("base readiness fails before upload: %s", async failure => {
     const env = baseEnvFor("alwaysReplay");
     const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
     await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
@@ -266,8 +267,10 @@ describe("KgRefresh durable workflow", () => {
     packageFixture(triggerId);
     state.stardogReadyBudgetMs = failure === "exhausted" ? 0 : undefined;
     state.stardogMissing = failure === "client";
-    const message = failure === "token" ? "Stardog Run token is not set" : "starting";
-    stardog.ready.mockRejectedValue(new Error(message));
+    const error = failure === "config" ? new StardogConfigError("Stardog database is not set")
+      : new Error(failure === "token" ? "Stardog Run token is not set" : "starting");
+    const message = error.message;
+    stardog.ready.mockRejectedValue(error);
     const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
       hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
     } });

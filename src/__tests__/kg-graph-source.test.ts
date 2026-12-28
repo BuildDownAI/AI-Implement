@@ -30,6 +30,7 @@ describe("KG graph source", () => {
     expect(kg.getStardogValues()).toEqual({
       db: "", runEndpoint: "", runConsole: "", runPlatform: "https://app.stardog.run",
       namespace: "", graphName: "", tokenSet: false,
+      endpoint: "", user: "", passwordMode: false, credentialSet: false,
     });
     const token = "SENTINEL-" + "t".repeat(1191);
     expect(token).toHaveLength(1200);
@@ -38,7 +39,9 @@ describe("KG graph source", () => {
       runPlatform: "https://import.example/", namespace: "https://kg.example/", graphName: "builddown-kg",
     };
     kg.setStardogValues({ ...fields, token });
-    expect(kg.getStardogValues()).toEqual({ ...fields, tokenSet: true });
+    expect(kg.getStardogValues()).toEqual({
+      ...fields, tokenSet: true, endpoint: "", user: "", passwordMode: false, credentialSet: true,
+    });
     const settings = dedup.getDb().prepare("SELECT * FROM settings").all();
     expect(JSON.stringify(settings)).not.toContain(token);
     expect(settings).not.toContainEqual(expect.objectContaining({ key: "kg_stardog_dataset" }));
@@ -237,4 +240,73 @@ it.each([undefined, ""])("continues seeding without an encryption key (%s) and r
     expect(restarted.kg.stardogChildEnv().KG_STARDOG_RUN_TOKEN).toBe(env.KG_STARDOG_RUN_TOKEN);
     expect(restarted.dedup.getDb().prepare("SELECT 1 FROM settings WHERE key = ?").get(restarted.kg.KG_STARDOG_RUN_TOKEN_HANDLED_SETTING_KEY)).toBeDefined();
   } finally { warn.mockRestore(); }
+});
+
+const PASSWORD = "SENTINEL-stardog-password";
+const LOGIN = {
+  KG_STARDOG_ENDPOINT: "https://query.stardog.example",
+  KG_STARDOG_USER: "tenant-user",
+  KG_STARDOG_PASSWORD: PASSWORD,
+} as const;
+const stubLogin = (values: Partial<Record<keyof typeof LOGIN, string | undefined>> = LOGIN) => {
+  for (const [name, value] of Object.entries(values)) vi.stubEnv(name, value);
+};
+
+it("turns password mode on with the three variables and no token", async () => {
+  const { modules: { kg } } = await fixture();
+  stubLogin();
+  expect(kg.getStardogValues()).toMatchObject({
+    endpoint: LOGIN.KG_STARDOG_ENDPOINT, user: LOGIN.KG_STARDOG_USER,
+    passwordMode: true, tokenSet: false, credentialSet: true,
+  });
+  expect(kg.getStardogPassword()).toBe(PASSWORD);
+});
+
+it.each(Object.keys(LOGIN) as Array<keyof typeof LOGIN>)("leaves password mode off when %s is empty, unset or blank", async (name) => {
+  const { modules: { kg } } = await fixture();
+  for (const tokenSet of [false, true]) {
+    kg.setStardogValues({ token: tokenSet ? "stored-token" : "" });
+    for (const value of ["", undefined, "   "]) {
+      stubLogin();
+      vi.stubEnv(name, value);
+      expect(kg.getStardogValues()).toMatchObject({ passwordMode: false, tokenSet, credentialSet: tokenSet });
+    }
+  }
+});
+
+it("trims the three variables and reads them again at each call", async () => {
+  const { modules: { kg } } = await fixture();
+  expect(kg.getStardogPassword()).toBeUndefined();
+  stubLogin({
+    KG_STARDOG_ENDPOINT: ` ${LOGIN.KG_STARDOG_ENDPOINT} `,
+    KG_STARDOG_USER: `\t${LOGIN.KG_STARDOG_USER}\n`,
+    KG_STARDOG_PASSWORD: ` ${PASSWORD} `,
+  });
+  expect(kg.getStardogValues()).toMatchObject({ endpoint: LOGIN.KG_STARDOG_ENDPOINT, user: LOGIN.KG_STARDOG_USER });
+  expect(kg.getStardogPassword()).toBe(PASSWORD);
+  vi.stubEnv("KG_STARDOG_PASSWORD", "rotated");
+  expect(kg.getStardogPassword()).toBe("rotated");
+  vi.stubEnv("KG_STARDOG_PASSWORD", " ");
+  expect(kg.getStardogPassword()).toBeUndefined();
+  expect(kg.getStardogValues().passwordMode).toBe(false);
+});
+
+it("uses every graph as the dataset in password mode, over the graph name and the variable", async () => {
+  const { modules: { kg } } = await fixture();
+  kg.setStardogValues({ graphName: "builddown-kg" });
+  vi.stubEnv("KG_STARDOG_DATASET", "legacy-dataset");
+  stubLogin();
+  expect(kg.stardogDataset()).toBe("tag:stardog:api:context:all");
+  expect(kg.stardogChildEnv().KG_STARDOG_DATASET).toBe("tag:stardog:api:context:all");
+});
+
+it("never returns or stores the password", async () => {
+  const { modules: { kg, seed, dedup } } = await fixture();
+  stubLogin();
+  seed.seedSettingsFromEnv(process.env);
+  expect(kg.getStardogPassword()).toBe(PASSWORD);
+  expect(JSON.stringify(kg.getStardogValues())).not.toContain(PASSWORD);
+  expect(JSON.stringify(kg.stardogChildEnv())).not.toContain(PASSWORD);
+  expect(JSON.stringify(dedup.getDb().prepare("SELECT * FROM settings").all())).not.toContain(PASSWORD);
+  expect(dedup.getDb().prepare("SELECT * FROM model_protected_secrets").all()).toEqual([]);
 });

@@ -19,7 +19,7 @@
 import { readFile, stat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import type { StardogClient, StardogTarget } from "../stardog-client.js";
+import { StardogConfigError, type StardogClient, type StardogTarget } from "../stardog-client.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
 import { isDeepStrictEqual } from "node:util";
 import { recordUsage, type RecordedUsage } from "../agent-usage.js";
@@ -1144,7 +1144,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
             try {
               await deps.stardog.ready();
             } catch (err) {
-              if (err instanceof Error && err.message === "Stardog Run token is not set") {
+              if (err instanceof StardogConfigError || (err instanceof Error && err.message === "Stardog Run token is not set")) {
                 throw new restate.TerminalError(err.message);
               }
               throw err;
