@@ -163,6 +163,7 @@ describe("KgRefresh durable workflow", () => {
       expect(await done).toMatchObject({ ok: true, detail: "Stardog import verified" });
       expect(await readBaseline(env)).toEqual({ parts: { issues: 42 }, triggerId, at: expect.any(Number) });
       expect(stardog.startImport.mock.calls.slice(importsBefore)).toEqual([[dir, ["kit.yaml", "ontology.ttl", "data/issues.nt"], frozenTarget]]);
+      expect(stardog.ready.mock.calls.at(-1)).toEqual([frozenTarget]);
       expect(stardog.countTriples.mock.calls.at(-1)).toEqual([frozenTarget]);
       expect(existsSync(join(state.dataRoot, "stardog"))).toBe(false);
       const entries = await journalEntries(env.adminAPIBaseUrl(), await runInvocationId(env, triggerId));
@@ -181,6 +182,21 @@ describe("KgRefresh durable workflow", () => {
       expect(baseExternalEffects()).toEqual(beforeEffects);
       expect(state.fetchTarballCallCount).toBe(beforeFetch);
     }
+  });
+
+  it.each(baseVariants.map(([label]) => label))("base passes a direct load's journaled ids to the wait step (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    stardog.startImport.mockResolvedValueOnce({ kitId: "direct", publishId: "direct" });
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
+      hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
+    } });
+    expect(outcome).toMatchObject({ ok: true, detail: "Stardog import verified" });
+    expect(stardog.ready.mock.calls.at(-1)).toEqual([frozenTarget]);
+    expect(stardog.readEvents.mock.calls.at(-1)).toEqual(["direct", "direct", { maxMs: 240_000 }]);
+    const entries = await journalEntries(env.adminAPIBaseUrl(), await runInvocationId(env, triggerId));
+    expect(journaledRunResult(entries, "stardog-import")).toEqual({ kitId: "direct", publishId: "direct", expectedTriples: 42, target: frozenTarget });
   });
 
   it.each(baseVariants.map(([label]) => label))("base rejects malformed kit data before importing (%s)", async label => {

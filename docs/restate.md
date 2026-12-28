@@ -952,7 +952,8 @@ The boot-resolved refresh identity uses the code repo's `KgRepo` key in base mod
 
 `KgRefresh` shares one cancellation commit point before merge or Stardog import.
 `stardog-ready` signs in (in token mode that is all it does; in password mode it
-then sends one `ASK {}` query), retrying every 30 seconds for up to ten minutes
+then sends one `ASK {}` query to the database of the refresh's frozen target),
+retrying every 30 seconds for up to ten minutes
 to let a slow Stardog Run endpoint start before the upload. Missing credentials,
 an unconfigured client or, in password mode, a missing database or a query address
 that is not a valid HTTPS URL fail immediately. The workflow exposes `step: "stardog-ready"`
@@ -991,15 +992,20 @@ step — then sends one `CLEAR SILENT ALL` update to the same endpoint and
 database, then one `PUT` per entry in list order to
 `?graph=<iri>`, with `application/n-triples` for `.nt` and `text/turtle` for the
 ontology; `data/cards.nt` loads into `tag:builddown:kg:cards`, the graph the
-control plane's semantic search option names. The clear and each `PUT` get their
-own five-minute deadline, started just before that request. A refused `PUT`, or
-one that times out or fails in transport, names the file and ends with the
+control plane's semantic search option names. The whole load has one 12-minute
+total deadline, and each request stops at the earlier of that total and its own
+five minutes, started just before that request. A refused `PUT`, or one that
+passes its five minutes or fails in transport, names the file and ends with the
 warning that Stardog has no good graph, and never carries the response body.
+A load stopped by the total fails with `Stardog load timed out after 720000 ms in
+total`, which names no file and carries the same warning once the clear was
+accepted; while the clear is pending it says the KG graphs may be cleared.
 Its saved result contains `{ kitId, publishId, expectedTriples, target }`, with
 `kitId` and `publishId` both `direct`.
 `stardog-wait` reads at most four minutes per attempt and throws when no terminal
-event arrives. In password mode the load finished inside `stardog-import`, so
-`readEvents` answers `done` without a request and the step returns at once. Its
+event arrives. A direct load finished inside `stardog-import`, so for its saved
+kit id `direct` `readEvents` answers `done` without a request, whatever the mode
+is by then, and the step returns at once. Its
 options are `maxRetryDuration: 1200000`,
 `initialRetryInterval: 30000`, `maxRetryInterval: 30000`, `retryIntervalFactor: 1`.
 Setting both intervals avoids the SDK's default ten-second cap. Restate owns the
@@ -1016,9 +1022,9 @@ a clear whose answer is lost.
 The import wait budget is twenty minutes. Deploy drain counts all open
 invocations and waits at most 75 minutes, including runner time. In token mode an
 import attempt stays below the twenty-minute invocation abort timeout. In
-password mode the five minutes are per request with no total, so a large package
-on a slow database can pass the fifteen-minute inactivity limit and the step is
-cut off and run again; a rerun clears and loads the same package.
+password mode each request stops at the earlier of five minutes and the load's
+12-minute total, which is below the fifteen-minute inactivity limit; a load that
+reaches either fails the step, and the refresh ends `stardog-import-failed`.
 `package-cleanup` removes
 the entire Stardog package root on final base outcomes, preserving only packages
 handed off to a hold. Tokens are read inside client calls and never journaled.

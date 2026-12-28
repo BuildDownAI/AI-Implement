@@ -1142,7 +1142,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           await ctx.run("stardog-ready", async () => {
             if (!deps.stardog) throw new restate.TerminalError("Stardog client is not configured");
             try {
-              await deps.stardog.ready();
+              await deps.stardog.ready(stardogTarget);
             } catch (err) {
               if (err instanceof StardogConfigError || (err instanceof Error && err.message === "Stardog Run token is not set")) {
                 throw new restate.TerminalError(err.message);
