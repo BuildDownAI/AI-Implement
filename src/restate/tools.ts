@@ -3191,7 +3191,8 @@ function isAddonToolHandler(handler: Record<string, unknown> | undefined): boole
 
 /**
  * The core's rule for a change that may register while invocations are open (`register()`'s `allowForce`): only a change limited to add-on tools may,
- * where the tool service is the one service that changed, its own fields did not, and every handler that changed is an add-on tool on one side or the other.
+ * where the tool service is the one service that changed, its own fields did not, and every handler that changed is an add-on tool on each side it is on,
+ * so one that moves between an add-on and the built-in tools waits for the drain as a built-in change does.
  * A tool gets one attempt, so a call the restart cut off is killed or run once more on the new version, and a changed add-on tool strands nothing.
  */
 export function allowForceForAddonTools(known: Record<string, unknown>, candidate: Record<string, unknown>): string | undefined {
@@ -3202,7 +3203,8 @@ export function allowForceForAddonTools(known: Record<string, unknown>, candidat
   const { handlers: candidateHandlers, ...candidateFields } = toolService.candidate;
   if (canonicalManifest(knownFields) !== canonicalManifest(candidateFields)) return undefined;
   const changedHandlers = changedManifestEntries(knownHandlers, candidateHandlers);
-  return changedHandlers.length > 0 && changedHandlers.every((handler) => isAddonToolHandler(handler.known) || isAddonToolHandler(handler.candidate))
+  const addonToolWherePresent = (handler: Record<string, unknown> | undefined): boolean => handler === undefined || isAddonToolHandler(handler);
+  return changedHandlers.length > 0 && changedHandlers.every((handler) => addonToolWherePresent(handler.known) && addonToolWherePresent(handler.candidate))
     ? "only add-on tools changed"
     : undefined;
 }

@@ -542,6 +542,34 @@ describe("serveAndRegisterAddons", () => {
     expect(register).toHaveBeenCalledTimes(2);
   });
 
+  it("starts each retry at its share of the bound from the drain's start, and forces at the bound, however long each attempt takes", async () => {
+    vi.useFakeTimers();
+    const draining = withServices("draining");
+    await loadedWith([draining]);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const startedAt = Date.now();
+    const retriesAt: number[] = [];
+    const register = vi.fn(async (_path: string): Promise<RestateRegisterResult> => {
+      if (register.mock.calls.length > 1) {
+        retriesAt.push(Date.now() - startedAt);
+        // Each retry takes 12 s to answer, as against a slow admin API.
+        await new Promise((resolve) => setTimeout(resolve, 12_000));
+      }
+      return declined("1 non-completed invocation(s)");
+    });
+    const forcedAt: number[] = [];
+    const registerByForce = vi.fn(async (_path: string): Promise<RestateForcedRegisterResult> => {
+      forcedAt.push(Date.now() - startedAt);
+      return { registered: true };
+    });
+
+    await serve({ register, registerByForce });
+    await vi.advanceTimersByTimeAsync(400_000);
+
+    expect(retriesAt).toEqual([60_000, 120_000, 180_000, 240_000, 300_000]);
+    expect(forcedAt).toEqual([312_000]);
+  });
+
   it("registers a declining add-on by force once its retries have run out at the bound, and says its removed handlers' invocations stay parked", async () => {
     vi.useFakeTimers();
     const draining = withServices("draining");

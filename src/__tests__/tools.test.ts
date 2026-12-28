@@ -5066,6 +5066,11 @@ describe("allowForceForAddonTools", () => {
     expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode", { "mcp.role": "admin" }), addon("demo_status"), addon("demo_start")]))).toBeUndefined();
   });
 
+  it("refuses a handler that moves between an add-on and the built-in tools, in either direction, since its new or old version is a built-in tool", () => {
+    expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), builtin("demo_status")]))).toBeUndefined();
+    expect(tools.allowForceForAddonTools(core([builtin("get_runner_mode"), builtin("demo_status")]), KNOWN)).toBeUndefined();
+  });
+
   it("refuses a change to any other service, or to the tool service's own fields", () => {
     expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), addon("demo_start")], [{ name: "Operator", ty: "VirtualObject", revision: 4, handlers: [{ name: "refresh" }, { name: "rotate" }] }]))).toBeUndefined();
     expect(tools.allowForceForAddonTools(KNOWN, core([builtin("get_runner_mode"), addon("demo_status"), addon("demo_start")], []))).toBeUndefined();

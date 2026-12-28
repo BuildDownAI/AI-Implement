@@ -230,8 +230,10 @@ function leftoverLabel(path: string): string {
 /** Retries a declining add-on's registration until the bound, then registers it by force. It never throws, and only logs, since boot has moved on. */
 async function drainThenForce(name: string, path: string, deps: AddonDeploymentDeps<unknown>): Promise<void> {
   try {
+    const startedAt = Date.now();
     for (let retry = 1; retry <= ADDON_DRAIN_RETRIES; retry += 1) {
-      await wait(deps.boundMs / ADDON_DRAIN_RETRIES);
+      // Each retry is due at its share of the bound from the drain's start, however long the attempts before it took, so the force comes at the bound.
+      await wait(Math.max(0, startedAt + (deps.boundMs / ADDON_DRAIN_RETRIES) * retry - Date.now()));
       const retried = await deps.register(path);
       if (retried.outcome === "unreachable") {
         console.warn(`[addons] ${name}'s deployment was refused while it waited: ${oneLine(retried.detail ?? "the admin API did not answer")}`);

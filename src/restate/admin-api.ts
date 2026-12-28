@@ -308,8 +308,9 @@ function endpointAddress(path = ""): string {
 /**
  * Registers the SDK endpoint at `deps.path` by force, whatever is still open on the deployment it replaces.
  * Only an add-on's bounded drain uses it, once `register()` has declined for as long as the bound allows: invocations of handlers the new version removed stay parked until an admin kills them or the handlers return.
+ * The path is required, so it never forces the main endpoint at the root.
  */
-export async function registerByForce(deps: Pick<RegisterDeps, "adminBaseUrl" | "fetchImpl" | "path"> = {}): Promise<RestateForcedRegisterResult> {
+export async function registerByForce(deps: Pick<RegisterDeps, "adminBaseUrl" | "fetchImpl"> & { path: string }): Promise<RestateForcedRegisterResult> {
   const uri = endpointAddress(deps.path);
   const forced = await postForcedDeployment(deps.fetchImpl ?? fetch, deps.adminBaseUrl ?? RESTATE_ADMIN_BASE_URL, uri);
   if (forced.accepted) {
