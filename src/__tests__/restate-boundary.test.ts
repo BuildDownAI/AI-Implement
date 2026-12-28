@@ -594,21 +594,47 @@ describe("each add-on's tools get the built-in tools' checks (AII-2376)", () => 
 // ---- AII-2378: the names Restate definitions outside the tests give themselves. An add-on's services are named `addon<Name>…`, so no
 // other code may take that prefix, and an endpoint refuses two services with one name, so a repeat in the core's list stops boot.
 
+const RESTATE_SDK = "@restatedev/restate-sdk";
+const DEFINITION_KINDS = new Set(["service", "object", "workflow"]);
+
 /**
- * Each `restate.service`, `restate.object` and `restate.workflow` call in `content`, read from its syntax tree, with the name it is given
- * when the source states it: a string literal, or a constant the same file declares as one. Every module imports the SDK as `restate`.
+ * Each Restate service, object and workflow definition in `content`, read from its syntax tree, with the name it is given when the source states it.
+ * A definition is a call through the SDK's namespace under any name the file imports it as (and `restate`, as `src` imports it), or a definition function
+ * imported from the SDK by name. A name is read from a string literal, or from a constant the file declares once as one: a name declared more than once
+ * in the file is left unread rather than read from the wrong declaration.
  */
 function restateDefinitions(content: string): Array<{ line: number; name: string | undefined; written: string }> {
   const file = ts.createSourceFile("source.ts", content, ts.ScriptTarget.Latest, true);
-  const constants = new Map<string, string>();
-  const found: Array<{ line: number; initializer: ts.Expression | undefined }> = [];
-  const visit = (node: ts.Node): void => {
+  const namespaces = new Set(["restate"]);
+  const definers = new Set<string>();
+  const literals = new Map<string, string>();
+  const declarations = new Map<string, number>();
+  const declare = (name: ts.BindingName | undefined): void => {
+    if (name !== undefined && ts.isIdentifier(name)) declarations.set(name.text, (declarations.get(name.text) ?? 0) + 1);
+  };
+  const collect = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === RESTATE_SDK && node.importClause !== undefined && !node.importClause.isTypeOnly) {
+      const bound = node.importClause.namedBindings;
+      if (bound !== undefined && ts.isNamespaceImport(bound)) namespaces.add(bound.name.text);
+      if (bound !== undefined && ts.isNamedImports(bound)) {
+        for (const element of bound.elements) if (!element.isTypeOnly && DEFINITION_KINDS.has((element.propertyName ?? element.name).text)) definers.add(element.name.text);
+      }
+    }
+    if (ts.isVariableDeclaration(node) || ts.isParameter(node)) declare(node.name);
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name !== undefined) declare(node.name);
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
       const value = unwrapped(node.initializer);
-      if (ts.isStringLiteralLike(value)) constants.set(node.name.text, value.text);
+      if (ts.isStringLiteralLike(value)) literals.set(node.name.text, value.text);
     }
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
-      && node.expression.expression.text === "restate" && ["service", "object", "workflow"].includes(node.expression.name.text)) {
+    ts.forEachChild(node, collect);
+  };
+  collect(file);
+  const isDefinition = (callee: ts.Expression): boolean =>
+    (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && namespaces.has(callee.expression.text) && DEFINITION_KINDS.has(callee.name.text))
+    || (ts.isIdentifier(callee) && definers.has(callee.text));
+  const found: Array<{ line: number; initializer: ts.Expression | undefined }> = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && isDefinition(node.expression)) {
       const options = node.arguments[0] === undefined ? undefined : unwrapped(node.arguments[0]);
       const name = options !== undefined && ts.isObjectLiteralExpression(options)
         ? options.properties.find((property) => ts.isPropertyAssignment(property) && ts.isIdentifier(property.name) && property.name.text === "name")
@@ -621,7 +647,7 @@ function restateDefinitions(content: string): Array<{ line: number; name: string
   return found.map(({ line, initializer }) => {
     const name = initializer === undefined ? undefined
       : ts.isStringLiteralLike(initializer) ? initializer.text
-      : ts.isIdentifier(initializer) ? constants.get(initializer.text)
+      : ts.isIdentifier(initializer) && declarations.get(initializer.text) === 1 ? literals.get(initializer.text)
       : undefined;
     return { line, name, written: initializer?.getText(file) ?? "(no name)" };
   });
@@ -691,6 +717,29 @@ describe("the names Restate definitions give themselves (AII-2378)", () => {
     ];
 
     expect(addonPrefixTaken(definitionsIn(sources))).toEqual(["src/restate/thing.ts:2 addonX", "src/restate/other.ts:3 AddonY", "src/addons-index.ts:2 ADDONZ"]);
+  });
+
+  it("reads every kind of definition, through the SDK under another name or a definition function imported by name, and no other library's calls", () => {
+    const sources = [
+      { file: "src/restate/kinds.ts", content: `import * as restate from "@restatedev/restate-sdk";\nexport const a = restate.service({ name: "addonServed", handlers: {} });\nexport const b = restate.workflow({ name: "addonFlowed", handlers: {} });\n` },
+      { file: "src/restate/aliased.ts", content: `import * as sdk from "@restatedev/restate-sdk";\nexport const c = sdk.object({ name: "addonAliased", handlers: {} });\n` },
+      { file: "src/restate/named.ts", content: `import { object, workflow as defineWorkflow } from "@restatedev/restate-sdk";\nexport const d = object({ name: "addonNamed", handlers: {} });\nexport const e = defineWorkflow({ name: "addonRenamed", handlers: {} });\n` },
+      { file: "src/schema.ts", content: `import { z } from "zod";\nimport { object } from "zod";\nexport const f = z.object({ name: "addonZodNamespace" });\nexport const g = object({ name: "addonZodNamed" });\n` },
+    ];
+
+    expect(addonPrefixTaken(definitionsIn(sources))).toEqual([
+      "src/restate/kinds.ts:2 addonServed",
+      "src/restate/kinds.ts:3 addonFlowed",
+      "src/restate/aliased.ts:2 addonAliased",
+      "src/restate/named.ts:2 addonNamed",
+      "src/restate/named.ts:3 addonRenamed",
+    ]);
+  });
+
+  it("leaves a name unread when the constant it names is declared more than once in its file, rather than read the wrong declaration", () => {
+    const content = `import * as restate from "@restatedev/restate-sdk";\nconst NAME = "Outer";\nexport function define(NAME: string) {\n  return restate.object({ name: NAME, handlers: {} });\n}\n`;
+
+    expect(restateDefinitions(content)).toEqual([{ line: 4, name: undefined, written: "NAME" }]);
   });
 
   it("gives no two definitions one name, since an endpoint refuses two services with one name and a repeat in the core's list stops boot", () => {
